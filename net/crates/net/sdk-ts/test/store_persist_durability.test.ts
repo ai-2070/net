@@ -147,6 +147,28 @@ describe('persistStore durability (TSDK-01)', () => {
     expect(f.appended).toHaveLength(1);
     await saving.close();
   });
+
+  it('coalesces interval ticks while a snapshot fsync is stalled', async () => {
+    vi.useFakeTimers();
+    const f = fakeFile();
+    const s = store({ n: 1 });
+    let reads = 0;
+    const counted = { ...s, getState: () => ((reads += 1), s.getState()) };
+    const saving = persistStore(counted, { file: f.file, intervalMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.syncs).toHaveLength(1);
+    // A long storage stall: 100 more intervals pass with the fsync pending.
+    await vi.advanceTimersByTimeAsync(100_000);
+    f.syncs[0]!.resolve();
+    // A flush is serialized behind every queued run, so awaiting it drains
+    // them all.
+    expect(await saving.flush()).toBe(false);
+    // The stalled snapshot, at most one trailing tick, and the flush. Before
+    // the fix every tick queued its own run, each reading the document.
+    expect(reads).toBeLessThanOrEqual(3);
+    expect(f.appended).toHaveLength(1);
+    await saving.close();
+  });
 });
 
 describe('persistStore close retry (TSDK-07)', () => {
