@@ -652,3 +652,88 @@ async fn a_promoted_session_keeps_its_enrollment_reply_origin_for_the_fan_out() 
         "and only on its own reply channel — no other origin is vouched for"
     );
 }
+
+/// Seat `peer`'s session on an RTC endpoint (`install`, then move its
+/// transport there and map the endpoint back to it).
+fn seat_on_rtc(ctx: &DispatchCtx, peer: u64, slot: u32) -> PeerAddr {
+    let endpoint = PeerAddr::Rtc(crate::adapter::net::rtc::RtcPeerId {
+        slot,
+        generation: 1,
+    });
+    if let Some(mut entry) = ctx.peers.get_mut(&peer) {
+        entry.transport = PeerTransport::Direct { owned: endpoint };
+    }
+    ctx.addr_to_node.insert(endpoint, peer);
+    endpoint
+}
+
+/// ANCHOR-02 follow-up: a peer introduced through an admitted RTC
+/// session inherits that session's tenant, and one introduced through an
+/// upstream that is not (or is no longer) an admitted session on that
+/// endpoint starts provisional. `derived_admission` and
+/// `ingress_admission` read one rule (`admitted_rtc_tenant`), so they
+/// agree on every case.
+///
+/// Inverse: make `admitted_rtc_tenant` treat a missing peer entry as an
+/// admitted session with no tenant, and the evicted case is admitted
+/// with access to every tenant (its assertion fails).
+#[tokio::test]
+async fn a_derived_admission_inherits_only_an_admitted_upstreams_tenant() {
+    let node = node().await;
+    let ctx = node.dispatch_ctx();
+    let derived = |source: PeerAddr| MeshNode::derived_admission(source, &ctx);
+    let admits = |source: PeerAddr| {
+        matches!(
+            MeshNode::ingress_admission(&source, &ctx),
+            IngressAdmission::Permitted
+        )
+    };
+
+    // Admitted for game A: the introduced peer is confined to game A.
+    install(&ctx, 0xD1, "127.0.0.1:9".parse().unwrap(), Some(GAME_A));
+    let admitted = seat_on_rtc(&ctx, 0xD1, 1);
+    let inherited = derived(admitted);
+    assert!(!inherited.is_provisional());
+    assert_eq!(inherited.tenant(), Some(GAME_A));
+    assert!(admits(admitted));
+
+    // An endpoint nothing maps to.
+    let unknown = PeerAddr::Rtc(crate::adapter::net::rtc::RtcPeerId {
+        slot: 9,
+        generation: 1,
+    });
+    assert!(
+        derived(unknown).is_provisional(),
+        "an unresolvable upstream fails closed"
+    );
+    assert!(!admits(unknown));
+
+    // Evicted: the endpoint still maps to a node whose entry is gone.
+    install(&ctx, 0xD2, "127.0.0.1:9".parse().unwrap(), Some(GAME_B));
+    let evicted = seat_on_rtc(&ctx, 0xD2, 2);
+    ctx.peers.remove(&0xD2);
+    assert!(
+        derived(evicted).is_provisional(),
+        "an evicted upstream must not read as a tenant-less admitted session"
+    );
+    assert!(!admits(evicted));
+
+    // A retired incarnation: the node now sits on a different endpoint.
+    install(&ctx, 0xD3, "127.0.0.1:9".parse().unwrap(), Some(GAME_A));
+    let retired = seat_on_rtc(&ctx, 0xD3, 3);
+    seat_on_rtc(&ctx, 0xD3, 4);
+    assert!(derived(retired).is_provisional());
+    assert!(!admits(retired));
+
+    // A provisional upstream introduces a provisional peer.
+    install(&ctx, 0xD4, "127.0.0.1:9".parse().unwrap(), Some(GAME_A));
+    let provisional = seat_on_rtc(&ctx, 0xD4, 5);
+    make_provisional(&ctx, 0xD4);
+    assert!(derived(provisional).is_provisional());
+    assert!(!admits(provisional));
+
+    // A native upstream is unchanged: the default admission.
+    let native = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+    assert_eq!(derived(native).tenant(), PeerAdmission::default().tenant());
+    assert!(!derived(native).is_provisional());
+}

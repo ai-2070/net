@@ -44867,22 +44867,12 @@ impl MeshNode {
             return super::rtc::PeerAdmission::default();
         }
         // The admission check and the tenant read happen under ONE guard
-        // on the upstream's peer entry. Validating first (through
-        // `ingress_admission`) and re-reading the tenant afterwards left a
-        // gap: an upstream evicted in between read as "no tenant", which
+        // on the upstream's peer entry (`admitted_rtc_tenant`). Validating
+        // first and re-reading the tenant afterwards left a gap: an
+        // upstream evicted in between read as "no tenant", which
         // `introduced_through(None)` turns into an admitted peer that meets
-        // every tenant. An upstream that cannot be resolved now fails closed.
-        let upstream = ctx
-            .addr_to_node
-            .get(&source)
-            .map(|e| *e.value())
-            .and_then(|node_id| {
-                let entry = ctx.peers.get(&node_id)?;
-                let info = entry.value();
-                (info.addr() == source && !info.admission.is_provisional())
-                    .then(|| info.admission.tenant())
-            });
-        match upstream {
+        // every tenant. An upstream that cannot be resolved fails closed.
+        match Self::admitted_rtc_tenant(&source, ctx) {
             Some(upstream_tenant) => super::rtc::PeerAdmission::introduced_through(upstream_tenant),
             None => super::rtc::PeerAdmission::provisional(std::time::Instant::now()),
         }
@@ -45276,25 +45266,34 @@ impl MeshNode {
         let PeerAddr::Rtc(_) = source else {
             return IngressAdmission::Permitted;
         };
-        let Some(node_id) = ctx.addr_to_node.get(source).map(|e| *e.value()) else {
-            // Unknown RTC endpoint: pre-Noise, or post-removal.
-            // Neither may borrow an admitted peer's permissions.
-            return IngressAdmission::Denied;
-        };
-        let Some(entry) = ctx.peers.get(&node_id) else {
-            return IngressAdmission::Denied;
-        };
+        match Self::admitted_rtc_tenant(source, ctx) {
+            Some(_) => IngressAdmission::Permitted,
+            None => IngressAdmission::Denied,
+        }
+    }
+
+    /// The rule behind [`Self::ingress_admission`] and
+    /// [`Self::derived_admission`], read under one guard on the peer
+    /// entry: `Some(tenant)` when the session on `source` is resolvable,
+    /// still seated on `source`, and not provisional; `None` otherwise.
+    /// Both callers go through this so a change to the rule (a liveness
+    /// check, say) cannot reach one and miss the other.
+    #[cfg(feature = "webrtc")]
+    fn admitted_rtc_tenant(
+        source: &PeerAddr,
+        ctx: &DispatchCtx,
+    ) -> Option<Option<super::rtc::TenantId>> {
+        // Unknown RTC endpoint: pre-Noise, or post-removal. Neither may
+        // borrow an admitted peer's permissions.
+        let node_id = ctx.addr_to_node.get(source).map(|e| *e.value())?;
+        let entry = ctx.peers.get(&node_id)?;
         let info = entry.value();
-        if info.addr() != *source {
-            // The mapping points at a node whose live session sits
-            // on a different endpoint: this frame belongs to a
-            // retired incarnation.
-            return IngressAdmission::Denied;
+        // A mapping to a node whose live session sits on a different
+        // endpoint means the frame belongs to a retired incarnation.
+        if info.addr() != *source || info.admission.is_provisional() {
+            return None;
         }
-        if info.admission.is_provisional() {
-            return IngressAdmission::Denied;
-        }
-        IngressAdmission::Permitted
+        Some(info.admission.tenant())
     }
 
     /// Is the session on `source` provisional **or unknown**? Kept
