@@ -11737,6 +11737,24 @@ enum IngressAdmission {
     Denied,
 }
 
+/// What [`MeshNode::rtc_upstream`] found on an RTC endpoint. A named
+/// enum rather than `Option<Option<TenantId>>`: there, denial (outer
+/// `None`) and an admitted session with no tenant (`Some(None)`) sat
+/// one `.flatten()` apart, and the second is the widest access there is
+/// (it meets every tenant).
+#[cfg(feature = "webrtc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RtcUpstream {
+    /// Not a live, admitted session on this endpoint: unknown, evicted,
+    /// a retired incarnation, or provisional.
+    Denied,
+    /// A live, admitted session on this endpoint, with its tenant
+    /// (`None` = not confined to one).
+    Admitted {
+        tenant: Option<super::rtc::TenantId>,
+    },
+}
+
 struct PeerRecipient {
     addr: PeerAddr,
     session: Arc<NetSession>,
@@ -44867,14 +44885,18 @@ impl MeshNode {
             return super::rtc::PeerAdmission::default();
         }
         // The admission check and the tenant read happen under ONE guard
-        // on the upstream's peer entry (`admitted_rtc_tenant`). Validating
+        // on the upstream's peer entry (`rtc_upstream`). Validating
         // first and re-reading the tenant afterwards left a gap: an
         // upstream evicted in between read as "no tenant", which
         // `introduced_through(None)` turns into an admitted peer that meets
         // every tenant. An upstream that cannot be resolved fails closed.
-        match Self::admitted_rtc_tenant(&source, ctx) {
-            Some(upstream_tenant) => super::rtc::PeerAdmission::introduced_through(upstream_tenant),
-            None => super::rtc::PeerAdmission::provisional(std::time::Instant::now()),
+        match Self::rtc_upstream(&source, ctx) {
+            RtcUpstream::Admitted { tenant } => {
+                super::rtc::PeerAdmission::introduced_through(tenant)
+            }
+            RtcUpstream::Denied => {
+                super::rtc::PeerAdmission::provisional(std::time::Instant::now())
+            }
         }
     }
 
@@ -45266,34 +45288,37 @@ impl MeshNode {
         let PeerAddr::Rtc(_) = source else {
             return IngressAdmission::Permitted;
         };
-        match Self::admitted_rtc_tenant(source, ctx) {
-            Some(_) => IngressAdmission::Permitted,
-            None => IngressAdmission::Denied,
+        match Self::rtc_upstream(source, ctx) {
+            RtcUpstream::Admitted { .. } => IngressAdmission::Permitted,
+            RtcUpstream::Denied => IngressAdmission::Denied,
         }
     }
 
     /// The rule behind [`Self::ingress_admission`] and
     /// [`Self::derived_admission`], read under one guard on the peer
-    /// entry: `Some(tenant)` when the session on `source` is resolvable,
-    /// still seated on `source`, and not provisional; `None` otherwise.
-    /// Both callers go through this so a change to the rule (a liveness
+    /// entry: [`RtcUpstream::Admitted`] with the session's tenant when the
+    /// session on `source` is resolvable, still seated on `source`, and
+    /// not provisional; [`RtcUpstream::Denied`] otherwise. Both callers go through this so a change to the rule (a liveness
     /// check, say) cannot reach one and miss the other.
     #[cfg(feature = "webrtc")]
-    fn admitted_rtc_tenant(
-        source: &PeerAddr,
-        ctx: &DispatchCtx,
-    ) -> Option<Option<super::rtc::TenantId>> {
+    fn rtc_upstream(source: &PeerAddr, ctx: &DispatchCtx) -> RtcUpstream {
         // Unknown RTC endpoint: pre-Noise, or post-removal. Neither may
         // borrow an admitted peer's permissions.
-        let node_id = ctx.addr_to_node.get(source).map(|e| *e.value())?;
-        let entry = ctx.peers.get(&node_id)?;
+        let Some(node_id) = ctx.addr_to_node.get(source).map(|e| *e.value()) else {
+            return RtcUpstream::Denied;
+        };
+        let Some(entry) = ctx.peers.get(&node_id) else {
+            return RtcUpstream::Denied;
+        };
         let info = entry.value();
         // A mapping to a node whose live session sits on a different
         // endpoint means the frame belongs to a retired incarnation.
         if info.addr() != *source || info.admission.is_provisional() {
-            return None;
+            return RtcUpstream::Denied;
         }
-        Some(info.admission.tenant())
+        RtcUpstream::Admitted {
+            tenant: info.admission.tenant(),
+        }
     }
 
     /// Is the session on `source` provisional **or unknown**? Kept

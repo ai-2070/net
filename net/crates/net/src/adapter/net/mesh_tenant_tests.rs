@@ -671,10 +671,10 @@ fn seat_on_rtc(ctx: &DispatchCtx, peer: u64, slot: u32) -> PeerAddr {
 /// session inherits that session's tenant, and one introduced through an
 /// upstream that is not (or is no longer) an admitted session on that
 /// endpoint starts provisional. `derived_admission` and
-/// `ingress_admission` read one rule (`admitted_rtc_tenant`), so they
+/// `ingress_admission` read one rule (`rtc_upstream`), so they
 /// agree on every case.
 ///
-/// Inverse: make `admitted_rtc_tenant` treat a missing peer entry as an
+/// Inverse: make `rtc_upstream` treat a missing peer entry as an
 /// admitted session with no tenant, and the evicted case is admitted
 /// with access to every tenant (its assertion fails).
 #[tokio::test]
