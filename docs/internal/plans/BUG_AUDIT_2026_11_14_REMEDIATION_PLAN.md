@@ -22,7 +22,7 @@ How these numbers were produced: a script split the document at `## Security fix
 
 *Corrected 2026-11-28:* the first count also under-counted "fixed". The fix rounds write grouped IDs such as `SUBNET-01/03/04/05/07`, and the script read only the first ID of each group. With groups expanded, two more were already fixed: SUBNET-03 (High) and SUBNET-07 (Low/Medium). The High row above is corrected from 87 to 86. `git log --all --since=2026-11-17` found no commit naming any finding ID, so, as of this count (taken before Phase A), nothing had been fixed since the 2026-11-16 round.
 
-**Re-checked against source before Phase A (2026-11-28 baseline).** The defect was present for each of these; Phase A has since fixed them (see "Phase A as landed"):
+**Re-checked against source before Phase A (2026-11-28 baseline).** The defect was present for each of these. Phase A has since fixed all of them except DELEGATION-01, which is still open and deferred to Phase F1 (see "Phase A as landed"):
 
 - **LBAT-01:** `net/crates/net/src/adapter/net/linux.rs:138` uses `BytesMut::with_capacity`, then `:362` calls `set_len(MAX_PACKET_SIZE)` before `recvmmsg` writes anything.
 - **WIRE-09:** `net/crates/net/wire/src/pool.rs:134-135` sets `channel_hash`. Builds stamp it at `:232` and `:331`. Acquire/release resets origin but not channel hash.

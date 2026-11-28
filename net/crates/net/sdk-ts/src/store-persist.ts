@@ -154,8 +154,19 @@ export function persistStore<S>(store: PersistableStore<S>, options: PersistStor
   // not append after the close it was queued behind.
   const snapshotUnlessClosed = (): Promise<boolean> => (closed ? Promise.resolve(false) : writeSnapshot());
 
+  // Ticks coalesce: while one is queued and not yet running, later ticks
+  // add nothing, because the queued one reads the newest document when it
+  // runs. Without this a stalled `file.sync()` let every interval queue
+  // another run, so pending work grew for as long as the stall lasted. A
+  // tick that arrives while one is running still queues one trailing run.
+  let tickQueued = false;
   const tick = (): void => {
-    serialized(snapshotUnlessClosed).catch((error: unknown) => options.onError?.(error));
+    if (tickQueued) return;
+    tickQueued = true;
+    serialized(() => {
+      tickQueued = false;
+      return snapshotUnlessClosed();
+    }).catch((error: unknown) => options.onError?.(error));
   };
   const timer = intervalMs > 0 ? setInterval(tick, intervalMs) : null;
   // A snapshotter is not a reason to keep the process alive.
