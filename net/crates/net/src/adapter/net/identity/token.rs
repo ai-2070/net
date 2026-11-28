@@ -1032,9 +1032,13 @@ impl TokenChain {
                     // whatever the time now. An empty or inverted window
                     // (`not_after <= not_before`) was never valid at any
                     // time, so unlike an expired one it is not "the
-                    // credential that was installed": refuse it. (On the
-                    // clock path the wall-clock bounds already reject it,
-                    // which is why `check_window_width` lets it through.)
+                    // credential that was installed": refuse it. This
+                    // check is needed because `check_window_width`
+                    // saturates and passes such a window. (The clock path
+                    // is different: with skew `s`, its wall-clock bounds
+                    // still accept an empty window for up to `2 * s`
+                    // around it, the same tolerance they give every
+                    // window's edges; that is not changed here.)
                     t.verify()?;
                     if t.not_after <= t.not_before {
                         return Err(TokenError::InvalidFormat);
