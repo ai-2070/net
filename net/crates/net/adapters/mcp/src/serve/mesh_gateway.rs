@@ -371,18 +371,19 @@ impl MeshGateway {
 
     /// Invoke `capability` on one provider node, mapping the nRPC result:
     /// success / a tool-level error / a malformed-request or upstream error are
-    /// all `Ok(CallToolResult)` (the provider answered); an owner-scope
-    /// rejection is `Err(Denied)`; an unreachable provider is `Err(Transport)`
-    /// — the only error the caller fails over on.
-    async fn invoke_on(
+    /// all an `Answer(Ok(CallToolResult))` (the provider answered); an
+    /// owner-scope rejection is `Answer(Err(Denied))`. An unreachable provider
+    /// is `NotDelivered` or `Ambiguous`, keeping whether the failure proves
+    /// the tool never ran (MCP-01): the caller fails over only on those.
+    async fn attempt_on(
         &self,
         node: u64,
         capability: &str,
         body: Bytes,
         retriable: fn(&RpcError) -> bool,
         payment_headers: &[(String, Vec<u8>)],
-    ) -> Result<CallToolResult, GatewayError> {
-        match self
+    ) -> InvokeAttempt {
+        let answer = match self
             .call_retry(
                 node,
                 capability,
@@ -405,9 +406,45 @@ impl MeshGateway {
                 message,
                 headers,
             }) => map_invoke_server_error(status, message, &headers),
-            Err(e) => Err(GatewayError::Transport(e.to_string())),
-        }
+            // A failure that proves non-delivery (see `retriable_send_safe`)
+            // is safe to fail over; any other may have executed the tool.
+            Err(e) => return classify_transport_failure(&e),
+        };
+        InvokeAttempt::Answer(answer)
     }
+}
+
+/// Classify an invoke's non-answer: `NoRoute` proves the tool never ran;
+/// anything else may have executed it (see `retriable_send_safe`).
+fn classify_transport_failure(e: &RpcError) -> InvokeAttempt {
+    if retriable_send_safe(e) {
+        InvokeAttempt::NotDelivered(e.to_string())
+    } else {
+        InvokeAttempt::Ambiguous(e.to_string())
+    }
+}
+
+/// Whether a failed attempt may move on to another provider (MCP-01). An
+/// answer never fails over; a non-delivery always may; an ambiguous outcome
+/// only when duplicate execution is harmless.
+fn may_fail_over(attempt: &InvokeAttempt, safety: InvokeSafety) -> bool {
+    match attempt {
+        InvokeAttempt::Answer(_) => false,
+        InvokeAttempt::NotDelivered(_) => true,
+        InvokeAttempt::Ambiguous(_) => safety.allows_timeout_retry(),
+    }
+}
+
+/// The outcome of one invoke attempt on one provider.
+enum InvokeAttempt {
+    /// The provider answered: a result, or a real error another provider
+    /// would not change.
+    Answer(Result<CallToolResult, GatewayError>),
+    /// The call never reached a handler (`NoRoute`): the tool did not run.
+    NotDelivered(String),
+    /// A timeout or transport failure: the tool may have run and only the
+    /// reply was lost.
+    Ambiguous(String),
 }
 
 /// Map a provider application error (nRPC `ServerError`) from an *invoke* to a
@@ -589,6 +626,11 @@ impl CapabilityGateway for MeshGateway {
     /// Net: for a credentialed tool the whole path is at-most-once; for an
     /// uncredentialed one the operator has asserted duplicate execution is
     /// harmless (running on any provider yields the same result).
+    ///
+    /// An [`InvokeSafety::AtMostOnce`] call (a paid one, say) never fails
+    /// over from an *ambiguous* failure, a timeout after which the provider may
+    /// already have run the tool, whatever the providers' equivalence: only a
+    /// failure that proves non-delivery (`NoRoute`) moves it on (MCP-01).
     async fn invoke(
         &self,
         id: &CapabilityId,
@@ -626,44 +668,63 @@ impl CapabilityGateway for MeshGateway {
         } else {
             retriable_send_safe
         };
-        match self
-            .invoke_on(
+        // BUG_AUDIT_2026_11_14 MCP-01: an at-most-once invoke fails over
+        // only from a provider that provably never ran it. Before, any
+        // transport error failed over, so a paid primary that executed but
+        // timed out on the reply was executed again on an equivalent (and,
+        // since fingerprints ignored pricing, possibly free) provider.
+        let ambiguous_stop = |node: u64, reason: &str| {
+            GatewayError::Transport(format!(
+                "invoke of `{}` on node {node} has an unknown outcome ({reason});                  not retried on another provider because the call is at-most-once",
+                id.display()
+            ))
+        };
+        let attempt = self
+            .attempt_on(
                 primary,
                 &id.capability,
                 body.clone(),
                 retriable,
                 &payment_headers,
             )
-            .await
-        {
-            // Primary unreachable — fail over to an equivalent provider (see the
-            // duplicate-execution note above; only uncredentialed, collapsible
-            // tools ever have candidates here). Only a transport failure fails
-            // over: a `Denied` (authorization) or a tool-level error is a real
-            // answer another provider wouldn't change.
-            Err(GatewayError::Transport(primary_reason)) => {
-                for (node, _) in self.equivalent_providers(id, primary).await {
-                    match self
-                        .invoke_on(
-                            node,
-                            &id.capability,
-                            body.clone(),
-                            retriable,
-                            &payment_headers,
-                        )
-                        .await
-                    {
-                        Err(GatewayError::Transport(_)) => continue, // this one is down too
-                        answer => return answer,
-                    }
-                }
-                Err(GatewayError::Transport(format!(
-                    "all providers for `{}` are unreachable (primary: {primary_reason})",
-                    id.display()
-                )))
+            .await;
+        let fail_over = may_fail_over(&attempt, safety);
+        let primary_reason = match attempt {
+            InvokeAttempt::Answer(answer) => return answer,
+            InvokeAttempt::Ambiguous(reason) if !fail_over => {
+                return Err(ambiguous_stop(primary, &reason));
             }
-            answer => answer,
+            InvokeAttempt::NotDelivered(reason) | InvokeAttempt::Ambiguous(reason) => reason,
+        };
+        // Primary unreachable — fail over to an equivalent provider (see the
+        // duplicate-execution note above; only uncredentialed, collapsible
+        // tools ever have candidates here). Only a transport failure fails
+        // over: a `Denied` (authorization) or a tool-level error is a real
+        // answer another provider wouldn't change.
+        for (node, _) in self.equivalent_providers(id, primary).await {
+            let attempt = self
+                .attempt_on(
+                    node,
+                    &id.capability,
+                    body.clone(),
+                    retriable,
+                    &payment_headers,
+                )
+                .await;
+            let fail_over = may_fail_over(&attempt, safety);
+            match attempt {
+                InvokeAttempt::Answer(answer) => return answer,
+                InvokeAttempt::Ambiguous(reason) if !fail_over => {
+                    return Err(ambiguous_stop(node, &reason));
+                }
+                // This one is down too.
+                InvokeAttempt::NotDelivered(_) | InvokeAttempt::Ambiguous(_) => continue,
+            }
         }
+        Err(GatewayError::Transport(format!(
+            "all providers for `{}` are unreachable (primary: {primary_reason})",
+            id.display()
+        )))
     }
 }
 
@@ -772,6 +833,28 @@ mod tests {
         assert_eq!(parse_node("0x2a").unwrap(), 42);
         assert_eq!(parse_node(" 7 ").unwrap(), 7);
         assert!(parse_node("not-a-node").is_err());
+    }
+
+    /// BUG_AUDIT_2026_11_14 MCP-01: an at-most-once invoke whose outcome is
+    /// unknown (a timeout: the provider may have run it) does not fail over;
+    /// only a proven non-delivery does. Before the fix any transport error
+    /// failed over, re-executing a paid call on an equivalent provider.
+    #[test]
+    fn an_ambiguous_at_most_once_invoke_does_not_fail_over() {
+        let timeout = classify_transport_failure(&RpcError::Timeout { elapsed_ms: 10 });
+        assert!(matches!(timeout, InvokeAttempt::Ambiguous(_)));
+        assert!(!may_fail_over(&timeout, InvokeSafety::AtMostOnce));
+        assert!(may_fail_over(&timeout, InvokeSafety::DuplicateSafe));
+
+        let no_route = classify_transport_failure(&RpcError::NoRoute {
+            target: 1,
+            reason: "x".into(),
+        });
+        assert!(matches!(no_route, InvokeAttempt::NotDelivered(_)));
+        assert!(may_fail_over(&no_route, InvokeSafety::AtMostOnce));
+
+        let answered = InvokeAttempt::Answer(Err(GatewayError::denied("no")));
+        assert!(!may_fail_over(&answered, InvokeSafety::DuplicateSafe));
     }
 
     #[test]
