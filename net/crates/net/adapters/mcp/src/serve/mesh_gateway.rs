@@ -230,7 +230,7 @@ impl MeshGateway {
             let mut headers = if delegate {
                 self.delegation
                     .as_ref()
-                    .map(|s| s.headers(service, &body))
+                    .map(|s| s.headers(node, service, &body))
                     .unwrap_or_default()
             } else {
                 Vec::new()
