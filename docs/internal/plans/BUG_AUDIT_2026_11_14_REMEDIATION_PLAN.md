@@ -152,7 +152,7 @@ Before/after benchmarks of the send path go in `../performance/`. The Risks sect
 | Slice | Findings | Proof |
 |---|---|---|
 | D1 ✅ `6f15ae30d` | The owned-teardown helper | Unit test: cancel the first waiter, and a second waiter gets the same terminal result. |
-| D2 ✅ `609ead0af` `a473ae9c6` `c553ebbb1` `4400a5dc1` | **BUS-01/04/05.** BUS-02/03 ride along (shared terminal result, flush errors kept). | Abort `shutdown_via_ref()` at each await, then a second call completes. A late producer sending to a removed shard is refused. |
+| D2 ✅ `609ead0af` `a473ae9c6` `c553ebbb1` `4400a5dc1` | **BUS-01/04/05.** BUS-02/03 ride along (shared terminal result, flush errors kept). | Abort `shutdown_via_ref()` at each await, then a second call completes. A late producer racing a shard removal is re-routed to a live shard (or reports `Unrouted` after four tries), and a write through a stale `ShardRef` is refused. |
 | D3 ✅ `7d5e2c9d4` `5ef9843c1` `ab2d4ed5c` `a1e969e4d` | **MOS-01/03.** AGG-10 and MOS-13 ride along. | Timed shutdown leaves no detached task; ICE force operations accepted before a freeze are applied or explicitly refused. |
 
 #### Phase D as landed (2026-11-29)
