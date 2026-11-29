@@ -870,13 +870,61 @@ fn account_builder(config: &AcmeConfig) -> Result<instant_acme::AccountBuilder, 
     Ok(instant_acme::Account::builder_with_http(Box::new(http)))
 }
 
-/// Run one ACME order to completion, returning PEM (chain, key).
+/// The longest one ACME order may take, end to end: the account,
+/// every authorization, finalization and the certificate download
+/// (BUG_AUDIT_2026_11_14 TLS-03).
+///
+/// instant-acme awaits HTTP headers and bodies with no deadline of its
+/// own, and its `RetryPolicy` bounds only the waits between polls, not
+/// the I/O. A directory that completed TLS and then stalled therefore
+/// hung startup forever, or, during renewal, the one task that keeps the
+/// served certificate current, which then expired with no further
+/// attempt. Ten minutes is well beyond a healthy order (seconds) and
+/// still short against a 30-day renewal horizon.
+pub(crate) const ACME_ORDER_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: a shorter [`ACME_ORDER_TIMEOUT`] for orders driven
+    /// on this thread.
+    static ORDER_TIMEOUT_FOR_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn order_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = ORDER_TIMEOUT_FOR_TEST.with(std::cell::Cell::get) {
+        return limit;
+    }
+    ACME_ORDER_TIMEOUT
+}
+
+/// Run one ACME order to completion, returning PEM (chain, key), or
+/// fail once it has run for [`ACME_ORDER_TIMEOUT`]. Cancelling the
+/// order drops it, which retires any challenge it installed.
+async fn order_certificate(
+    config: &AcmeConfig,
+    challenges: &AcmeState,
+) -> Result<(String, String), BootstrapError> {
+    let limit = order_timeout();
+    match tokio::time::timeout(limit, order_certificate_unbounded(config, challenges)).await {
+        Ok(result) => result,
+        Err(_) => Err(BootstrapError::Acme(format!(
+            "the ACME order for {} did not complete within {limit:?}; the directory at {} \
+             stopped answering",
+            config.domain, config.directory_url
+        ))),
+    }
+}
+
+/// The order itself, with no deadline: only [`order_certificate`]
+/// calls it.
 ///
 /// The HTTP-01 key authorization is installed into `challenges`
 /// before the challenge is triggered and removed after the order
 /// finalizes, so the listener serves a token exactly while the
 /// directory may ask for it.
-async fn order_certificate(
+async fn order_certificate_unbounded(
     config: &AcmeConfig,
     challenges: &AcmeState,
 ) -> Result<(String, String), BootstrapError> {
@@ -1933,6 +1981,74 @@ mod tests {
             !rx.recv().await.unwrap(),
             "an unrelated CA is still refused — the seam adds a trust anchor, it does \
              not stop verifying"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 TLS-03: a directory that completes TLS and
+    /// then never answers must fail the order within its deadline, so
+    /// startup returns and renewal reaches its backoff. Before, the order
+    /// awaited the response forever.
+    #[tokio::test]
+    async fn a_stalled_directory_fails_the_order_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca_pem, chain_pem, key_pem) = issue_ca_and_loopback_leaf();
+        let root = dir.path().join("directory-ca.pem");
+        std::fs::write(&root, &ca_pem).unwrap();
+        let chain: Vec<_> = rustls_pemfile::certs(&mut chain_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+            .unwrap()
+            .unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (handshook, mut handshakes) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let handshook = handshook.clone();
+                tokio::spawn(async move {
+                    // Complete TLS, then hold the connection and say nothing.
+                    if let Ok(tls) = acceptor.accept(stream).await {
+                        let _ = handshook.send(());
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                        drop(tls);
+                    }
+                });
+            }
+        });
+
+        let config = AcmeConfig::new(
+            format!("https://127.0.0.1:{port}/dir"),
+            "anchor.example",
+            "o@example.invalid",
+            dir.path().join("cache"),
+        )
+        .with_directory_roots([root]);
+        ORDER_TIMEOUT_FOR_TEST.with(|limit| limit.set(Some(Duration::from_millis(500))));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            order_certificate(&config, &AcmeState::new()),
+        )
+        .await;
+        ORDER_TIMEOUT_FOR_TEST.with(|limit| limit.set(None));
+        let result = outcome.expect("the order must end at its own deadline, not hang");
+        let Err(BootstrapError::Acme(detail)) = result else {
+            panic!("a stalled directory cannot produce a certificate");
+        };
+        assert!(detail.contains("did not complete within"), "got: {detail}");
+        assert!(
+            handshakes.try_recv().is_ok(),
+            "precondition: the stall was after a completed TLS handshake"
         );
     }
 }
