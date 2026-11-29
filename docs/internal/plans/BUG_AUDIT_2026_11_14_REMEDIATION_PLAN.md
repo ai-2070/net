@@ -2,7 +2,7 @@
 
 ## Status
 
-In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500. **Phase E done 2026-11-29** on branch `audit-phase-e`, except REPL-07 (a design note awaits review) and LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), see "Phase E as landed". Phase F not started. No release target yet; each phase can ship on its own.
+In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500. **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (a design note awaits review) and LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), see "Phase E as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
 
 ## The gap
 
@@ -218,11 +218,30 @@ Every finding below was re-checked at the head of its slice and still present. E
 
 ### Phase F: decisions and housekeeping
 
-- F1 **DELEGATION-01**, once decision 1 is made.
-- F2 Record decisions 3–6 and 9 in the audit document. ORG-04 is implemented if decision 3 is accepted.
-- F3 **HERMES-03/05/06/07** (Mediums never started), and a CI job for the Hermes tests, which have never run in CI.
-- F4 The ANCHOR-04 race over the wire: two visitors competing for the last tenant slot.
-- F5 Fix the audit header's count (495 vs 483 headings) or explain the difference.
+- F1 ✅ `69b5cfd00` **DELEGATION-01**, once decision 1 is made.
+- F2 ✅ Record decisions 3–6 and 9 in the audit document. ORG-04 is implemented if decision 3 is accepted.
+- F3 ✅ `39e290580` `e348a57e8` `9d0808d34` **HERMES-03/05/06/07** (Mediums never started), and a CI job for the Hermes tests, which have never run in CI.
+- F4 ✅ `69985fa35` The ANCHOR-04 race over the wire: two visitors competing for the last tenant slot.
+- F5 ✅ `c652a6770` Fix the audit header's count (495 vs 483 headings) or explain the difference.
+
+#### Phase F as landed (2026-11-30)
+
+Branch `audit-phase-f`, stacked on Phase E.
+
+- **Decisions (maintainer, 2026-11-29):**
+  - 1, DELEGATION-01: no backward compatibility (v1 refused; no legacy flag).
+  - 3, ORG-04: document only; no code change.
+  - 4–6, CONSENT-04, MCP-11, CONSENT-03: accepted as recommended.
+  - 9, HERMES-02: ship as is. It and the NHS-01 line were already in the 0.47 release notes.
+
+  All of these are recorded in the audit's Phase F section.
+- **F1.** The challenge binds the provider's node id (`net-mcp-invoke-v2`). Tests: an invoke signed for another provider is refused (it fails with the provider dropped from the challenge), and so is a v1 envelope.
+- **F3.**
+  - HERMES-03: the real registry API; the test needs no wheel and fails with the old adapter.
+  - HERMES-05/06/07: one commit, since all three change the same service classes. Five lifecycle tests, all failing with the old `pins.py` and `federate.py`.
+  - The Hermes suite runs in `python-tests`, with a floor of 60.
+- **F4.** The race test passes; it fails with the cap enforcement at promotion disabled. The `rtc_admission` floor is 30.
+- **F5.** The header was right; twelve headings lacked the dash. The open-Medium figure is now ~237.
 
 ## Risks
 
