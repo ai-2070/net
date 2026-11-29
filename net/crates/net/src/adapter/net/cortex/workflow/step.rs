@@ -87,6 +87,19 @@ pub trait ClaimPipeline {
     /// be idempotent at the resource layer (releasing an island the
     /// caller no longer holds is a no-op).
     fn release(&mut self, claim: &ActiveClaim) -> Result<(), Self::Error>;
+
+    /// Renew a held [`ActiveClaim`] while its step runs, returning
+    /// whether it is still held. The worker calls this at least every
+    /// [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL);
+    /// on `Ok(false)` the exclusion is gone and the worker must stop the
+    /// step before anything else runs on the resource (GANG-01).
+    ///
+    /// The default holds forever, for pipelines whose claims do not
+    /// expire.
+    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, Self::Error> {
+        let _ = claim;
+        Ok(true)
+    }
 }
 
 /// What [`drive_capability_step`] did with the task.
@@ -319,6 +332,20 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             claim.island,
         )?;
         Ok(())
+    }
+
+    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, ClaimError> {
+        // Heartbeat the Active entry at the next generation (GANG-01).
+        let gen = self.next_gen();
+        let outcome = crate::adapter::net::behavior::gang::claim::renew_active_island(
+            self.ctx.reservations,
+            self.ctx.keypair,
+            self.ctx.node_id,
+            gen,
+            claim.island,
+            self.job,
+        )?;
+        Ok(outcome == ClaimOutcome::Won)
     }
 }
 
