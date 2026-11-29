@@ -83,9 +83,44 @@ static TRANSFER_STREAM_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Allocate a fresh transfer stream ID (unique within this process for
 /// the next 2^48 allocations).
+///
+/// Not unique across a peer pair: every process starts its counter at
+/// the same value. A fetch toward a peer uses
+/// [`next_transfer_stream_id_to`].
 pub fn next_transfer_stream_id() -> u64 {
     let nonce = TRANSFER_STREAM_NONCE.fetch_add(1, Ordering::Relaxed);
     transfer_stream_id(nonce)
+}
+
+/// Nonce bit 47: which side of a peer pair allocated a transfer id.
+const TRANSFER_INITIATOR_BIT: u64 = 1 << 47;
+
+/// The transfer stream id `nonce` names when `local` fetches from
+/// `peer`: the two nodes of a pair allocate from disjoint halves of the
+/// id space, chosen by which node id is larger.
+///
+/// BUG_AUDIT_2026_11_14 BLOB-01. Every process's counter starts at one,
+/// so two peers fetching their first chunk from each other at the same
+/// moment chose the same stream id. A stream id is one bidirectional
+/// conversation per peer pair: each side's request took sequence 0 of
+/// its outbound half, so each side's response data started at sequence
+/// 1, and each requester waited for a sequence 0 that never came until
+/// it timed out, with both peers healthy.
+pub fn transfer_stream_id_between(nonce: u64, local: u64, peer: u64) -> u64 {
+    let side = if local > peer {
+        TRANSFER_INITIATOR_BIT
+    } else {
+        0
+    };
+    transfer_stream_id((nonce & (TRANSFER_INITIATOR_BIT - 1)) | side)
+}
+
+/// Allocate a fresh transfer stream id for `local` fetching from `peer`:
+/// unique in this process, and never one `peer` allocates toward
+/// `local` (see [`transfer_stream_id_between`]).
+pub fn next_transfer_stream_id_to(local: u64, peer: u64) -> u64 {
+    let nonce = TRANSFER_STREAM_NONCE.fetch_add(1, Ordering::Relaxed);
+    transfer_stream_id_between(nonce, local, peer)
 }
 
 /// Per-data-event byte cap. Kept under `MAX_PAYLOAD_SIZE` (8108) minus
@@ -431,12 +466,20 @@ impl BlobTransferEngine {
     /// sequence (header = seq 0, data = seq 1..N). Duplicates (seq already
     /// processed or buffered) and far-future seqs are dropped; the sender
     /// retransmits a dropped far-future packet once the gap closes.
-    pub fn on_data(&self, stream_id: u64, seq: u64, events: Vec<Bytes>) {
+    ///
+    /// `from` is the authenticated peer the packet came from. Only the
+    /// holder the transfer was requested from feeds it (BLOB-01): a
+    /// stream id names a conversation within one peer pair, so data on
+    /// the same id from any other peer is not this transfer's.
+    pub fn on_data(&self, from: u64, stream_id: u64, seq: u64, events: Vec<Bytes>) {
         let outcome = {
             let mut entry = match self.pending.get_mut(&stream_id) {
                 Some(e) => e,
                 None => return, // already completed / cancelled
             };
+            if entry.holder != from {
+                return;
+            }
             // Any packet for a live transfer is progress — duplicates and
             // out-of-order ones included: the holder is still sending.
             entry.last_progress = std::time::Instant::now();
@@ -820,5 +863,63 @@ mod tests {
         assert!(!is_holder_gave_up(&BlobError::Backend(
             "blob transfer: send request failed: x".into()
         )));
+    }
+
+    // BUG_AUDIT_2026_11_14 BLOB-01: two peers fetching from each other
+    // allocate from disjoint halves of the id space, whatever their
+    // counters say.
+    #[test]
+    fn peers_fetching_from_each_other_never_share_a_stream_id() {
+        let (a, b) = (0x1111u64, 0x2222u64);
+        let from_a: std::collections::HashSet<u64> = (1..2048)
+            .map(|n| transfer_stream_id_between(n, a, b))
+            .collect();
+        for n in 1..2048 {
+            let id = transfer_stream_id_between(n, b, a);
+            assert!(is_transfer_stream_id(id));
+            assert!(
+                !from_a.contains(&id),
+                "{id:#x} is allocated by both sides of the pair"
+            );
+        }
+        // Same counter value, the two directions differ.
+        assert_ne!(
+            transfer_stream_id_between(1, a, b),
+            transfer_stream_id_between(1, b, a)
+        );
+    }
+
+    // BLOB-01: only the holder a transfer was requested from feeds it.
+    #[tokio::test]
+    async fn transfer_data_from_another_peer_is_ignored() {
+        use crate::adapter::net::identity::EntityKeypair;
+        use crate::adapter::net::redex::Redex;
+        use crate::adapter::net::MeshNodeConfig;
+
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let node = Arc::new(
+            MeshNode::new(
+                EntityKeypair::generate(),
+                MeshNodeConfig::new(addr, [0x19u8; 32]),
+            )
+            .await
+            .expect("node"),
+        );
+        let adapter = Arc::new(MeshBlobAdapter::new("t", Arc::new(Redex::new())));
+        let engine = BlobTransferEngine::new(&node, adapter);
+        let sid = transfer_stream_id(77);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        engine.register_pending(sid, 7, [0xABu8; 32], tx);
+        let header = postcard_event(&TransferHeader::NotFound);
+
+        engine.on_data(8, sid, 0, vec![header.clone()]);
+        assert!(
+            engine.get_pending(sid).is_some() && rx.try_recv().is_err(),
+            "a peer that is not the holder must not settle the transfer"
+        );
+
+        engine.on_data(7, sid, 0, vec![header]);
+        assert!(engine.get_pending(sid).is_none());
+        assert!(matches!(rx.try_recv(), Ok(Err(BlobError::NotFound(_)))));
     }
 }

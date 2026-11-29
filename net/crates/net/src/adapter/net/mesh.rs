@@ -34960,9 +34960,14 @@ impl MeshNode {
         // the hot path.
         #[cfg(feature = "dataforts")]
         if super::dataforts::blob::is_transfer_stream_id(stream_id) {
+            // The sending peer, so the engine feeds only the transfer
+            // requested from it (BLOB-01). Unresolvable: dropped.
+            let Some(from_node) = Self::rpc_session_peer(session, ctx) else {
+                return;
+            };
             let engine_guard = ctx.blob_transfer_engine.read();
             if let Some(engine) = engine_guard.as_ref() {
-                engine.on_data(stream_id, parsed.header.sequence, events);
+                engine.on_data(from_node, stream_id, parsed.header.sequence, events);
             }
             return;
         }
@@ -51473,13 +51478,15 @@ impl MeshNode {
         holder: u64,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
-        use super::dataforts::blob::transfer::{next_transfer_stream_id, TransferControl};
+        use super::dataforts::blob::transfer::{next_transfer_stream_id_to, TransferControl};
         use super::dataforts::blob::BlobError;
 
         let engine = self.blob_transfer_engine.read().clone().ok_or_else(|| {
             BlobError::Backend("blob transfer: engine not installed (serve_blob_transfer?)".into())
         })?;
-        let stream_id = next_transfer_stream_id();
+        // Our half of the pair's id space (BLOB-01): the holder fetching
+        // from us at the same moment cannot pick this id.
+        let stream_id = next_transfer_stream_id_to(self.node_id(), holder);
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(stream_id, holder, hash, tx);
 
