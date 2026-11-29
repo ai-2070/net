@@ -96,6 +96,27 @@ impl ShardCounters {
 /// metrics tick window.
 const METRICS_SAMPLE_STRIDE: u8 = 64;
 
+/// How many times a push re-selects after landing on a retired shard
+/// before it reports `Unrouted` (BUS-05). One re-selection normally
+/// suffices: a shard is retired only after it stopped being selectable.
+const RETIRED_SHARD_REROUTES: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam for BUS-05: runs once on this thread, in `push_routed`,
+    /// after the routing table is loaded and before the shard lock is
+    /// taken — exactly the window a concurrent removal races.
+    static AFTER_ROUTE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_route_hook() {
+    if let Some(hook) = AFTER_ROUTE_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// A single shard with its own ring buffer and timestamp generator.
 pub struct Shard {
     /// Shard identifier.
@@ -118,6 +139,12 @@ pub struct Shard {
     /// shard mutex throughout `try_push_raw` / `try_push`, which
     /// is where this field is read and written.
     metrics_sample_phase: u8,
+    /// Set by [`ShardManager::remove_shard`] under this shard's lock,
+    /// in the same critical section as its final ring drain.
+    /// BUG_AUDIT_2026_11_14 BUS-05: a producer that resolved the shard
+    /// from a routing table taken before the removal still reaches this
+    /// object, and must not push into a ring nobody drains again.
+    retired: bool,
 }
 
 impl Shard {
@@ -131,6 +158,7 @@ impl Shard {
             metrics_collector: None,
             capacity,
             metrics_sample_phase: 0,
+            retired: false,
         }
     }
 
@@ -144,6 +172,7 @@ impl Shard {
             metrics_collector: Some(metrics),
             capacity,
             metrics_sample_phase: 0,
+            retired: false,
         }
     }
 
@@ -698,27 +727,7 @@ impl ShardManager {
         // Serialize once upfront - avoids clone on retry
         let raw = Bytes::from(serde_json::to_vec(&event)?);
         let hash = xxhash_rust::xxh3::xxh3_64(&raw);
-        let shard_id = self.select_shard_by_hash(hash);
-
-        let table = self.table.load();
-        // Surface "no routable destination" as `Unrouted` (not
-        // `Backpressure`) and bump the manager-level
-        // `events_unrouted` counter so per-event vs. batch-path
-        // accounting agree. The secondary `table.shards.get(idx)`
-        // miss should be impossible by the `shard_index ↔ shards`
-        // invariant — keep returning `Unrouted` defensively rather
-        // than panicking.
-        let Some(idx) = self.resolve_idx(&table, shard_id) else {
-            self.events_unrouted.fetch_add(1, AtomicOrdering::Relaxed);
-            return Err(IngestionError::Unrouted);
-        };
-        let Some(shard_lock) = table.shards.get(idx) else {
-            self.events_unrouted.fetch_add(1, AtomicOrdering::Relaxed);
-            return Err(IngestionError::Unrouted);
-        };
-
-        let mut shard = shard_lock.lock();
-        self.push_with_backpressure(&mut shard, shard_id, raw)
+        self.push_routed(hash, raw)
     }
 
     /// Ingest a raw event (pre-serialized with cached hash).
@@ -728,21 +737,48 @@ impl ShardManager {
     /// - Stores bytes directly (no clone needed, reference-counted)
     #[inline]
     pub fn ingest_raw(&self, event: RawEvent) -> Result<(u16, u64), IngestionError> {
-        let shard_id = self.select_shard_by_hash(event.hash());
+        self.push_routed(event.hash(), event.bytes())
+    }
 
-        let table = self.table.load();
-        // See `ingest` above for the `Unrouted` rationale.
-        let Some(idx) = self.resolve_idx(&table, shard_id) else {
-            self.events_unrouted.fetch_add(1, AtomicOrdering::Relaxed);
-            return Err(IngestionError::Unrouted);
-        };
-        let Some(shard_lock) = table.shards.get(idx) else {
-            self.events_unrouted.fetch_add(1, AtomicOrdering::Relaxed);
-            return Err(IngestionError::Unrouted);
-        };
-
-        let mut shard = shard_lock.lock();
-        self.push_with_backpressure(&mut shard, shard_id, event.bytes())
+    /// Route `raw` by `hash` and push it, re-resolving past a shard that
+    /// a concurrent removal retired.
+    ///
+    /// BUG_AUDIT_2026_11_14 BUS-05: a producer holds the routing table
+    /// it loaded, and that table still holds a shard `remove_shard` has
+    /// since drained for the last time. The retired flag is checked
+    /// under the shard lock, the lock the final drain took, so a push
+    /// either lands before that drain (which takes it) or sees the flag
+    /// and re-selects. Selection no longer picks a retired shard, and
+    /// every table shares the same live shard objects, so a re-selection
+    /// lands on a live shard even through a stale table.
+    #[inline]
+    fn push_routed(&self, hash: u64, raw: Bytes) -> Result<(u16, u64), IngestionError> {
+        for _ in 0..RETIRED_SHARD_REROUTES {
+            let shard_id = self.select_shard_by_hash(hash);
+            let table = self.table.load();
+            #[cfg(test)]
+            run_after_route_hook();
+            // Surface "no routable destination" as `Unrouted` (not
+            // `Backpressure`) and bump the manager-level
+            // `events_unrouted` counter so per-event vs. batch-path
+            // accounting agree. The secondary `table.shards.get(idx)`
+            // miss should be impossible by the `shard_index ↔ shards`
+            // invariant — keep returning `Unrouted` defensively rather
+            // than panicking.
+            let Some(idx) = self.resolve_idx(&table, shard_id) else {
+                break;
+            };
+            let Some(shard_lock) = table.shards.get(idx) else {
+                break;
+            };
+            let mut shard = shard_lock.lock();
+            if shard.retired {
+                continue;
+            }
+            return self.push_with_backpressure(&mut shard, shard_id, raw);
+        }
+        self.events_unrouted.fetch_add(1, AtomicOrdering::Relaxed);
+        Err(IngestionError::Unrouted)
     }
 
     /// Ingest a batch of pre-serialized events, grouped by shard.
@@ -816,6 +852,9 @@ impl ShardManager {
                 .fetch_add(unrouted as u64, AtomicOrdering::Relaxed);
         }
 
+        #[cfg(test)]
+        run_after_route_hook();
+
         let mut success = 0usize;
         for (idx, group) in groups.into_iter().enumerate() {
             if group.is_empty() {
@@ -826,6 +865,23 @@ impl ShardManager {
                 continue;
             };
             let mut shard = shard_lock.lock();
+            if shard.retired {
+                // BUS-05: removed after this table was loaded. Route each
+                // event again; the group kept only the bytes, so the
+                // hash is recomputed (it is xxh3 of the bytes for every
+                // `RawEvent` built without a caller-supplied hash).
+                drop(shard);
+                for bytes in group {
+                    let hash = xxhash_rust::xxh3::xxh3_64(&bytes);
+                    match self.push_routed(hash, bytes) {
+                        Ok(_) => success += 1,
+                        // `push_routed` already counted it unrouted.
+                        Err(IngestionError::Unrouted) => unrouted += 1,
+                        Err(_) => {}
+                    }
+                }
+                continue;
+            }
             for bytes in group {
                 if self
                     .push_with_backpressure(&mut shard, shard_id, bytes)
@@ -1130,6 +1186,9 @@ impl ShardManager {
             .with_shard(shard_id, |shard| {
                 let mut buf = Vec::with_capacity(shard.len().min(cap));
                 shard.pop_batch_into(&mut buf, cap);
+                // BUS-05: retired in the same critical section as the
+                // final drain, so no push can land after it unseen.
+                shard.retired = true;
                 buf
             })
             .unwrap_or_default();
@@ -2111,6 +2170,104 @@ mod tests {
 
         // Sanity: shard 1 is gone from routing.
         assert!(manager.with_shard(1, |s| s.id).is_none());
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-05: a producer that loaded the routing
+    /// table before a removal, and locks the removed shard after its
+    /// final drain, re-routes instead of pushing into a ring nobody
+    /// drains again. Before the fix `ingest_raw` returned `Ok((1, _))`
+    /// for an event stranded in the removed shard.
+    #[test]
+    fn a_push_racing_a_removal_reroutes_past_the_retired_shard() {
+        use crate::config::ScalingPolicy;
+        let policy = ScalingPolicy {
+            min_shards: 1,
+            max_shards: 8,
+            cooldown: std::time::Duration::from_nanos(1),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            ShardManager::with_mapper(2, 1024, BackpressureMode::DropNewest, policy).unwrap(),
+        );
+        let event = (0..10_000)
+            .map(|i| crate::event::RawEvent::from_str(&format!(r#"{{"k":{i}}}"#)))
+            .find(|e| manager.select_shard_by_hash(e.hash()) == 1)
+            .expect("some event routes to shard 1");
+
+        // The whole scale-down (drain, finalize, remove) runs after the
+        // producer picked shard 1 and loaded the table, before it takes
+        // shard 1's lock.
+        let drained = Arc::new(parking_lot::Mutex::new(None));
+        let (m, d) = (Arc::clone(&manager), Arc::clone(&drained));
+        AFTER_ROUTE_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let mapper = m.mapper().expect("dynamic mode");
+                mapper.drain_specific(1).expect("drain shard 1");
+                // Finalizing wants an empty ring for over 100 ms.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                assert_eq!(mapper.finalize_draining(), vec![1]);
+                *d.lock() = Some(m.remove_shard(1).expect("remove shard 1"));
+            }));
+        });
+
+        let (shard, _) = manager.ingest_raw(event).expect("re-routed, not refused");
+        assert_eq!(
+            drained.lock().as_ref().map(Vec::len),
+            Some(0),
+            "the removal ran in the race window, with nothing to drain"
+        );
+        assert_eq!(shard, 0, "the push must not land in the retired shard");
+        assert_eq!(manager.with_shard(0, |s| s.len()), Some(1));
+    }
+
+    /// BUS-05, batch path: events bucketed for a shard that is removed
+    /// before the bucket's lock is taken are re-routed too.
+    #[test]
+    fn a_batch_racing_a_removal_reroutes_past_the_retired_shard() {
+        use crate::config::ScalingPolicy;
+        let policy = ScalingPolicy {
+            min_shards: 1,
+            max_shards: 8,
+            cooldown: std::time::Duration::from_nanos(1),
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            ShardManager::with_mapper(2, 1024, BackpressureMode::DropNewest, policy).unwrap(),
+        );
+        let events: Vec<_> = (0..10_000)
+            .map(|i| crate::event::RawEvent::from_str(&format!(r#"{{"k":{i}}}"#)))
+            .filter(|e| manager.select_shard_by_hash(e.hash()) == 1)
+            .take(3)
+            .collect();
+        assert_eq!(events.len(), 3);
+
+        let (m, removed) = (
+            Arc::clone(&manager),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let r = Arc::clone(&removed);
+        AFTER_ROUTE_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let mapper = m.mapper().expect("dynamic mode");
+                mapper.drain_specific(1).expect("drain shard 1");
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                assert_eq!(mapper.finalize_draining(), vec![1]);
+                assert!(m.remove_shard(1).expect("remove shard 1").is_empty());
+                r.store(true, AtomicOrdering::SeqCst);
+            }));
+        });
+
+        let (success, unrouted) = manager.ingest_raw_batch(events);
+        assert!(
+            removed.load(AtomicOrdering::SeqCst),
+            "the removal ran in the window"
+        );
+        assert_eq!((success, unrouted), (3, 0));
+        assert_eq!(
+            manager.with_shard(0, |s| s.len()),
+            Some(3),
+            "every event re-routed to the live shard"
+        );
     }
 
     /// `ShardManager::activate_shard` is idempotent at
