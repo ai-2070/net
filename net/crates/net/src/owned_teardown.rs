@@ -59,8 +59,14 @@ impl<T: Clone + Send + Sync + 'static> OwnedTeardown<T> {
         if *started {
             return false;
         }
+        // Marked started only once `prepare` has returned: if it
+        // panics, the panic unwinds out of this call with the teardown
+        // still unstarted, so a later call can start it, rather than
+        // leaving every waiter waiting on a supervisor that was never
+        // spawned.
+        let work = prepare();
         *started = true;
-        let work = tokio::spawn(prepare());
+        let work = tokio::spawn(work);
         let result = Arc::clone(&self.result);
         // The supervisor owns the work's handle, so the teardown is never
         // detached from whoever publishes its result.
@@ -186,6 +192,28 @@ mod tests {
             prepared.load(Ordering::SeqCst),
             1,
             "the second prepare never ran"
+        );
+    }
+
+    /// A `prepare` that panics leaves the teardown unstarted, so a
+    /// later start can still run it; before, `started` was already set
+    /// and every waiter hung.
+    #[tokio::test]
+    async fn a_panicking_prepare_leaves_the_teardown_startable() {
+        let teardown = Arc::new(OwnedTeardown::<u32>::new());
+        let t = Arc::clone(&teardown);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.start_with(
+                || -> std::future::Ready<u32> { panic!("prepare bug") },
+                |_| 0,
+            )
+        }));
+        assert!(panicked.is_err());
+        assert!(!teardown.is_started());
+        assert!(teardown.start_with(|| async { 5 }, |_| 0));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), teardown.wait()).await,
+            Ok(5)
         );
     }
 
