@@ -4305,6 +4305,29 @@ jobs:
           pytest -v -s --timeout=30 --timeout-method=thread \
             --junitxml="$RUNNER_TEMP/python-bindings-junit.xml"
 
+      # === the Hermes plugin (BUG_AUDIT_2026_11_14 remediation, F3) =======
+      # integrations/hermes had a test suite that no CI job ran. It needs
+      # the `net` wheel built above; its conftest puts `net_sdk` on the path
+      # from source. 60 tests run without the wheel (the floor); with it, the
+      # wheel-gated ones (`pytest.importorskip("net")`) run too. A failure
+      # fails the step; the floor catches a suite that silently stopped
+      # collecting.
+      - name: Hermes plugin tests (floor 60)
+        working-directory: net/crates/net/integrations/hermes
+        env:
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          set -o pipefail
+          pip install pytest-asyncio
+          out=$(python -m pytest -q -p no:cacheprovider --timeout=60 \
+                  --timeout-method=thread tests 2>&1 | tee /dev/stderr)
+          n=$(printf '%s\n' "$out" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | tail -1)
+          echo "hermes plugin tests passed: ${n:-0} (floor 60)"
+          if [ -z "$n" ] || [ "$n" -lt 60 ]; then
+            echo "::error::the Hermes plugin suite passed ${n:-0} tests, floor is 60"
+            exit 1
+          fi
+
       # === the Python org facade witnesses ==
       # The pytest run above EXECUTED the pinned rows; this step PINS them
       # and COUNTS them (CI-1). Before, the pin asserted "15 items / 12
