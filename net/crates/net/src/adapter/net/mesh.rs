@@ -11979,6 +11979,10 @@ fn move_routing_authority<R>(
 /// guard or a peer shard and then queue on the gate. The registry stays outside
 /// it, because taking the registry lock beneath the gate would invert against
 /// the first future caller that republishes from under the registry.
+/// The PART-01 witness seam's slot: a callback given the failed node id.
+#[cfg(test)]
+type FailureCleanupHook = Arc<parking_lot::Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>;
+
 fn commit_peer_transition<T>(
     session_routing: &NodeSessionRouting,
     registry: &super::behavior::org_routing_registry::NodeOrgRoutingRegistry,
@@ -13147,6 +13151,9 @@ pub struct MeshNode {
     /// the bounded channel can actually fill.
     #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
     rtc_close_consumer_paused: Arc<AtomicBool>,
+    /// PART-01 witness seam: see where the failure callback runs it.
+    #[cfg(test)]
+    failure_cleanup_hook: FailureCleanupHook,
     /// R-B witness seam: a synchronous callback run **between**
     /// the commit-time liveness check and the `peers` insert, so a
     /// witness can land a close in exactly that window. Synchronous
@@ -15547,6 +15554,13 @@ impl MeshNode {
         // a callback registered before its consumer exists cannot notify it.
         let session_routing_failure = session_routing.clone();
         let routing_registry_failure = routing_registry.clone();
+        // PART-01 witness seam: runs inside the failure callback after the
+        // reroute and before the rest of the cleanup, so a test can land a
+        // recovery or replacement in exactly that window.
+        #[cfg(test)]
+        let failure_cleanup_hook: FailureCleanupHook = Arc::default();
+        #[cfg(test)]
+        let failure_cleanup_hook_failure = failure_cleanup_hook.clone();
         let failure_detector = FailureDetector::with_config(FailureDetectorConfig {
             timeout: config.session_timeout,
             miss_threshold: 3,
@@ -15561,6 +15575,25 @@ impl MeshNode {
             // session for the same node may already be installed and
             // its routes are not this failure's to rewrite.
             let node_id = failure_event.node_id;
+            // BUG_AUDIT_2026_11_14 PART-01: the detector releases its
+            // guards before running callbacks, so by the time this runs, or
+            // at any point while it runs, the peer may have recovered
+            // (a later verdict) or been replaced (another session). The
+            // reroute policy refused such a verdict, but the cleanup around
+            // it did not, and tore down the fresh peer's roster, admission,
+            // identity, capability and route state. Every mutation below is
+            // fenced on this, and the bulk runs under the session gate a
+            // replacement install takes.
+            let failure_applies = || {
+                rp_failure.failure_still_applies(
+                    node_id,
+                    failure_event.epoch,
+                    failure_event.verdict_seq,
+                )
+            };
+            if !failure_applies() {
+                return;
+            }
             // SI-5 (§4.8): a Failed peer is a sensing event on BOTH
             // sides — run BEFORE the reroute policy below mutates
             // route state, so "next_hop(P) went through the failed
@@ -15676,49 +15709,100 @@ impl MeshNode {
                 failure_event.epoch,
                 failure_event.verdict_seq,
             );
-            let removed = roster_failure.remove_peer(node_id);
-            if !removed.is_empty() {
-                tracing::debug!(
-                    node_id = format!("{:#x}", node_id),
-                    channels = removed.len(),
-                    "roster: evicted failed peer from channels"
-                );
+            #[cfg(test)]
+            if let Some(hook) = failure_cleanup_hook_failure.lock().clone() {
+                hook(node_id);
             }
-            peer_subnets_failure.remove(&node_id);
-            // Admission state dies with the peer. Note this is the
-            // SUSPICION boundary, not incarnation death — the context
-            // store is the real defence (it validates the stored
-            // session id on every read), so dropping here is defence
-            // in depth plus prompt reclamation, not the invariant.
-            subnet_challenges_failure.forget_peer(node_id);
-            subnet_contexts_failure.forget_peer(node_id);
-            // Same boundary for identity readiness. The pin removal
-            // below is the real invariant; dropping the challenges and
-            // the pin's session record here keeps the three in
-            // lockstep so a reconnecting node starts from "identity
-            // not established" rather than from a half-cleared state.
-            identity_challenges_failure.forget_peer(node_id);
-            peer_identity_sessions_failure.remove(&node_id);
-            // Pull `entity_id` BEFORE removing it so we know which
-            // origin_hash slot to demote / drop. A node disappearing
-            // releases its claim on the wire hash.
-            // OLB-2B.3c step 2, HOLD-2 item 1: this node id no longer resolves
-            // to a provider entity, so every pool annotating that provider
-            // through this session is superseded. The unbinding and the
-            // republication it causes are ONE serialized transition — a verdict
-            // for a node that never had a binding removes nothing and publishes
-            // nothing.
-            let removed_entity_id = commit_peer_transition(
+            // ONE serialized transition (the gate `install_peer_transition`
+            // takes first), so a replacement install cannot land between
+            // the fence and a mutation. A recovery is not gated (it is a
+            // heartbeat), so the fence is re-read before each step: a
+            // cleanup overtaken midway stops there.
+            let cleanup = commit_peer_transition(
                 &session_routing_failure,
                 &routing_registry_failure,
                 &peers_failure,
                 &peer_entity_ids_failure,
                 || {
-                    let removed = peer_entity_ids_failure.remove(&node_id).map(|(_, eid)| eid);
-                    let published = removed.is_some();
-                    (removed, published)
+                    if !failure_applies() {
+                        return (None, false);
+                    }
+                    let removed = roster_failure.remove_peer(node_id);
+                    if !removed.is_empty() {
+                        tracing::debug!(
+                            node_id = format!("{:#x}", node_id),
+                            channels = removed.len(),
+                            "roster: evicted failed peer from channels"
+                        );
+                    }
+                    if !failure_applies() {
+                        return (None, false);
+                    }
+                    peer_subnets_failure.remove(&node_id);
+                    // Admission state dies with the peer. Note this is the
+                    // SUSPICION boundary, not incarnation death — the context
+                    // store is the real defence (it validates the stored
+                    // session id on every read), so dropping here is defence
+                    // in depth plus prompt reclamation, not the invariant.
+                    subnet_challenges_failure.forget_peer(node_id);
+                    subnet_contexts_failure.forget_peer(node_id);
+                    if !failure_applies() {
+                        return (None, false);
+                    }
+                    // Same boundary for identity readiness. The pin removal
+                    // below is the real invariant; dropping the challenges and
+                    // the pin's session record here keeps the three in
+                    // lockstep so a reconnecting node starts from "identity
+                    // not established" rather than from a half-cleared state.
+                    identity_challenges_failure.forget_peer(node_id);
+                    peer_identity_sessions_failure.remove(&node_id);
+                    if !failure_applies() {
+                        return (None, false);
+                    }
+                    // Pull `entity_id` BEFORE removing it so we know which
+                    // origin_hash slot to demote / drop. A node disappearing
+                    // releases its claim on the wire hash.
+                    // OLB-2B.3c step 2, HOLD-2 item 1: this node id no longer
+                    // resolves to a provider entity, so every pool annotating
+                    // that provider through this session is superseded. The
+                    // unbinding and the republication it causes are ONE
+                    // serialized transition — a verdict for a node that never
+                    // had a binding removes nothing and publishes nothing.
+                    let removed_entity =
+                        peer_entity_ids_failure.remove(&node_id).map(|(_, eid)| eid);
+                    let published = removed_entity.is_some();
+                    if !failure_applies() {
+                        return (Some(removed_entity), published);
+                    }
+                    // Drop the dead peer's cached capabilities + reflex.
+                    // Without this, a rendezvous coordinator could still
+                    // hand a PunchRequest initiator the failed peer's
+                    // (stale) reflex, leading to wasted punch attempts
+                    // against a dead address. The three maps above
+                    // (routes, subnets, entity-ids) are all cleared on
+                    // failure; the capability fold is now consistent
+                    // with them.
+                    capability_fold_failure.evict_node(node_id, "failure-detector");
+                    if failure_applies() {
+                        evict_failed_peer_channel_state(
+                            node_id,
+                            &subscriber_chains_failure,
+                            #[cfg(feature = "cortex")]
+                            &rpc_reply_subscriptions_failure,
+                            #[cfg(feature = "cortex")]
+                            &rpc_corrective_announced_failure,
+                            #[cfg(feature = "cortex")]
+                            &rpc_peer_failure_gen_failure,
+                        );
+                    }
+                    (Some(removed_entity), published)
                 },
             );
+            // Overtaken before the entity was unbound: the rest is the
+            // fresh peer's.
+            let Some(removed_entity_id) = cleanup else {
+                return;
+            };
             if let Some(eid) = removed_entity_id {
                 // Same key the inbound announcement handler uses —
                 // the full 64-bit `EntityId::origin_hash()` since the
@@ -15731,25 +15815,6 @@ impl MeshNode {
                 origin_hash_to_node_failure
                     .remove_if(&origin_hash, |_, claimant| *claimant == node_id);
             }
-            // Drop the dead peer's cached capabilities + reflex.
-            // Without this, a rendezvous coordinator could still
-            // hand a PunchRequest initiator the failed peer's
-            // (stale) reflex, leading to wasted punch attempts
-            // against a dead address. The three maps above
-            // (routes, subnets, entity-ids) are all cleared on
-            // failure; the capability fold is now consistent
-            // with them.
-            capability_fold_failure.evict_node(node_id, "failure-detector");
-            evict_failed_peer_channel_state(
-                node_id,
-                &subscriber_chains_failure,
-                #[cfg(feature = "cortex")]
-                &rpc_reply_subscriptions_failure,
-                #[cfg(feature = "cortex")]
-                &rpc_corrective_announced_failure,
-                #[cfg(feature = "cortex")]
-                &rpc_peer_failure_gen_failure,
-            );
             // RT-5: tell the mesh this peer is unreachable via us —
             // receivers drop their `(node_id, via=us)` routes within
             // one flood instead of waiting for the 3× session_timeout
@@ -15775,6 +15840,9 @@ impl MeshNode {
             // surviving local alternate takes over immediately and a
             // destination with none is truthfully unreachable until
             // that re-advertisement.
+            if !failure_applies() {
+                return;
+            }
             if enable_route_withdraw {
                 spawn_route_withdrawal_flood(
                     &route_withdraw_seq_failure,
@@ -15790,6 +15858,9 @@ impl MeshNode {
             // stale `(self → node_id)` edge can't keep masquerading as a
             // live hop in later `path_to` queries; a real fresh pingwave
             // re-inserts it if the peer comes back through some path.
+            if !failure_applies() {
+                return;
+            }
             proximity_graph_failure.remove_edge(
                 node_id_to_graph_id(local_node_id_failure),
                 node_id_to_graph_id(node_id),
@@ -15958,6 +16029,8 @@ impl MeshNode {
             endpoint_unresolvable_refusals: Arc::new(UnresolvableEndpointRefusals::default()),
             #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
             rtc_close_consumer_paused: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            failure_cleanup_hook,
             #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
             rtc_pre_insert_hook: parking_lot::Mutex::new(None),
             #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
@@ -58596,6 +58669,56 @@ mod fold_publisher_helpers_tests {
         assert_eq!(gw.local_subnet(), SubnetId::GLOBAL);
         assert_eq!(gw.forwarded_count(), 0);
         assert_eq!(gw.dropped_count(), 0);
+    }
+
+    // BUG_AUDIT_2026_11_14 PART-01: a failure callback that a recovery
+    // overtakes must leave the recovered peer's state alone. Before, only
+    // the reroute was fenced; the roster, admission, identity, capability
+    // and channel cleanup around it ran regardless.
+    #[tokio::test]
+    async fn a_failure_callback_overtaken_by_recovery_leaves_the_peer_state() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg =
+            MeshNodeConfig::new(addr, [0x17u8; 32]).with_session_timeout(Duration::from_millis(1));
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+
+        let peer: u64 = 0xDEAD;
+        let channel_hash: ChannelHash = 0x1234;
+        let issuer = EntityKeypair::generate();
+        let subject = EntityKeypair::generate();
+        let chain = TokenChain::single(PermissionToken::issue(
+            &issuer,
+            subject.entity_id().clone(),
+            TokenScope::SUBSCRIBE,
+            channel_hash,
+            3600,
+            0,
+        ));
+        node.subscriber_chains.insert(
+            (peer, channel_hash),
+            RetainedChain::new(chain, channel_hash),
+        );
+        node.failure_detector.heartbeat(peer, PeerAddr::Udp(addr));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // The callback pauses after its reroute; meanwhile the peer is
+        // heard from again, so the failure verdict is superseded.
+        let detector = node.failure_detector.clone();
+        *node.failure_cleanup_hook.lock() = Some(Arc::new(move |failed| {
+            detector.heartbeat(failed, PeerAddr::Udp(addr));
+        }));
+        let failed = node.failure_detector.check_all();
+        *node.failure_cleanup_hook.lock() = None;
+        assert!(
+            failed.contains(&peer),
+            "precondition: the peer was declared failed"
+        );
+        assert!(
+            node.subscriber_chains.get(&(peer, channel_hash)).is_some(),
+            "a superseded failure verdict must not evict the recovered peer's state"
+        );
     }
 
     #[tokio::test]
