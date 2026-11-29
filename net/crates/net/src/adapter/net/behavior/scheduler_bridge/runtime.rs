@@ -22,11 +22,11 @@
 //! `WorkflowAdapter`. That keeps this facade pure and testable, and keeps
 //! the bridge from importing the runtime (plan LD 5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::adapter::net::behavior::fold::{IslandId, NodeId};
 use crate::adapter::net::behavior::meshos::{DaemonIntentUpdate, DaemonLifecycleSignal, DaemonRef};
-use crate::adapter::net::cortex::workflow::{ActiveClaim, TaskId, WorkflowState};
+use crate::adapter::net::cortex::workflow::{ActiveClaim, TaskId, TaskStatus, WorkflowState};
 
 use super::claim_registry::ClaimRegistry;
 use super::daemon_ref::daemon_ref;
@@ -77,6 +77,16 @@ where
 #[derive(Debug, Default)]
 pub struct SchedulerBridge {
     claims: ClaimRegistry,
+    /// Crashed tasks whose failure was requested but is not yet folded
+    /// into the workflow state, with whether the failure append succeeded.
+    ///
+    /// BUG_AUDIT_2026_11_14 GANG-03: the driver used to drop a crashed
+    /// task's claim at once. Until the failure folded, the task still
+    /// read Running, so the next tick published an unpinned Run for an
+    /// exclusive-resource task and MeshOS could restart it off its
+    /// island. A failing task now keeps its claim (and its pin) and is
+    /// projected as a pinned Stop, until the failure is applied.
+    failing: HashMap<TaskId, bool>,
 }
 
 impl SchedulerBridge {
@@ -94,7 +104,39 @@ impl SchedulerBridge {
     /// Clear `task`'s claim — call on `release_step`. Returns the
     /// released claim, if any. Idempotent.
     pub fn on_released(&mut self, task: TaskId) -> Option<ActiveClaim> {
+        self.failing.remove(&task);
         self.claims.remove(&daemon_ref(task))
+    }
+
+    /// A crashed task's failure was requested; `appended` says whether
+    /// the append succeeded. The claim is kept until `settle_failures`
+    /// sees the failure applied (GANG-03).
+    pub fn on_fail_requested(&mut self, task: TaskId, appended: bool) {
+        let entry = self.failing.entry(task).or_insert(false);
+        *entry = *entry || appended;
+    }
+
+    /// Release the claims of failing tasks whose failure is now applied
+    /// (the task no longer reads Running), and return those whose
+    /// failure append has not succeeded yet, for the driver to retry.
+    pub fn settle_failures(&mut self, workflow: &WorkflowState) -> Vec<TaskId> {
+        let mut retry = Vec::new();
+        let mut settled = Vec::new();
+        for (&task, &appended) in &self.failing {
+            let running = workflow
+                .get(task)
+                .is_some_and(|s| s.status == TaskStatus::Running);
+            if !running {
+                settled.push(task);
+            } else if !appended {
+                retry.push(task);
+            }
+        }
+        for task in settled {
+            self.on_released(task);
+        }
+        retry.sort_unstable();
+        retry
     }
 
     /// The `DaemonIntentUpdate`s to publish this tick (Projection 1 + 2
@@ -108,7 +150,16 @@ impl SchedulerBridge {
     where
         F: Fn(IslandId) -> Option<NodeId>,
     {
-        desired_daemon_intents(workflow, &self.claims, resolve_host)
+        let failing: HashSet<DaemonRef> = self.failing.keys().map(|&t| daemon_ref(t)).collect();
+        let mut intents = desired_daemon_intents(workflow, &self.claims, resolve_host);
+        // A failing task is not restarted while its failure folds: Stop,
+        // keeping the claim's pin (GANG-03).
+        for intent in &mut intents {
+            if failing.contains(&intent.daemon) {
+                intent.intent = crate::adapter::net::behavior::meshos::DaemonIntent::Stop;
+            }
+        }
+        intents
     }
 
     /// Map a daemon lifecycle signal to the workflow transition to apply
