@@ -465,13 +465,59 @@ pub(crate) fn read_served(state_root: &Path) -> Result<Vec<Served>, String> {
     }
 }
 
+/// Serializes every update of `channels.json` in this process
+/// (BUG_AUDIT_2026_11_14 CLI-01). Control sessions run concurrently and
+/// each `channel serve` runs on its own blocking thread; two of them read
+/// the same original list, each wrote its own extension of it, and the
+/// later write dropped the other's entry. The live gates were both
+/// registered, so the loss surfaced only as a gate missing after restart.
+static SERVED_UPDATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Test-only pause between reading the served list and writing it back.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+static SERVED_AFTER_READ_HOOK: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    parking_lot::Mutex::new(None);
+
+/// Replace `entry`'s channel in the served list and write it back, as one
+/// step against every other update in this process. Returns the guard so
+/// the caller can register the gate before another update starts.
+fn update_served(
+    state_root: &Path,
+    entry: &Served,
+) -> Result<parking_lot::MutexGuard<'static, ()>, String> {
+    let guard = SERVED_UPDATE.lock();
+    let mut served = read_served(state_root)?;
+    #[cfg(test)]
+    {
+        let hook = SERVED_AFTER_READ_HOOK.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    served.retain(|s| s.channel != entry.channel);
+    served.push(entry.clone());
+    write_served(state_root, &served)?;
+    Ok(guard)
+}
+
 fn write_served(state_root: &Path, served: &[Served]) -> Result<(), String> {
     let path = state_root.join(SERVED_FILE);
-    let tmp = path.with_extension("tmp");
+    // A staging file this write owns alone (CLI-01): a fixed name let two
+    // writers, in this process or another, interleave into one file.
+    static STAGING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let bytes = serde_json::to_vec_pretty(served).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, bytes)
         .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {e}", path.display())
+        })
 }
 
 /// Register one served channel on `node`: gated, anchored at its roots.
@@ -521,10 +567,9 @@ pub(crate) fn serve_op(
             channel: channel.as_str().to_string(),
             roots,
         };
-        let mut served = read_served(state_root)?;
-        served.retain(|s| s.channel != entry.channel);
-        served.push(entry.clone());
-        write_served(state_root, &served)?;
+        // Held across the registration too: the file and the live gates
+        // change as one step.
+        let _update = update_served(state_root, &entry)?;
         register_served(node, &entry)?;
         Ok::<_, String>(json!({
             "channel": entry.channel,
@@ -733,5 +778,68 @@ mod tests {
         assert_eq!(visibility_str(Visibility::ParentVisible), "parent-visible");
         assert_eq!(visibility_str(Visibility::Exported), "exported");
         assert_eq!(visibility_str(Visibility::Global), "global");
+    }
+
+    // BUG_AUDIT_2026_11_14 CLI-01: two concurrent `channel serve` updates
+    // must both reach channels.json. Before, each read the original list
+    // and the later write dropped the other's entry.
+    #[test]
+    fn concurrent_serve_updates_both_persist() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Each update, once it has read the list, waits (briefly) for the
+        // other to have read it too: without serialization both then
+        // write lists that lack the other's entry.
+        let barrier = Arc::new(Barrier::new(2));
+        let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let arrived = arrived.clone();
+            *SERVED_AFTER_READ_HOOK.lock() = Some(Arc::new(move || {
+                arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_millis(300);
+                while arrived.load(std::sync::atomic::Ordering::SeqCst) < 2
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }));
+        }
+        let entry = |name: &str| Served {
+            channel: name.to_string(),
+            roots: vec!["00".repeat(32)],
+        };
+        let handles: Vec<_> = ["fleet/a", "fleet/b"]
+            .into_iter()
+            .map(|name| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                let entry = entry(name);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    update_served(&root, &entry).map(drop)
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        *SERVED_AFTER_READ_HOOK.lock() = None;
+        let mut names: Vec<String> = read_served(&root)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.channel)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["fleet/a".to_string(), "fleet/b".to_string()]);
+        // No staging file is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }
