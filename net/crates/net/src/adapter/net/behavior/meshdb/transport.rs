@@ -98,6 +98,32 @@ pub const MESHDB_SERVER_OUTBOX_CAPACITY: usize = 64;
 /// guess — tunable when profiling shows it matters.
 pub const MESHDB_SERVER_BATCH_ROWS: usize = 64;
 
+/// The largest encoded MeshDB frame one subprotocol event can carry.
+///
+/// BUG_AUDIT_2026_11_14 MDB-02: every frame rides one unfragmented
+/// packet ([`MeshNodeMeshDbSender`] → `send_subprotocol_to_node`), so a
+/// batch is bounded by encoded bytes as well as by
+/// [`MESHDB_SERVER_BATCH_ROWS`]. Before, 64 rows of 128-byte payloads
+/// already overflowed the packet, the receive boundary refused the
+/// batch, and a later small final batch could complete the query
+/// "successfully" without those rows.
+pub const MESHDB_MAX_FRAME_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
+
+/// Upper bound on a `Response::Batch` frame's bytes outside its rows:
+/// the two enum tags, the `call_id` and row-count varints (at most 10
+/// bytes each) and the `final` flag. Rows are postcard-encoded back to
+/// back, so a batch's encoded size is at most this plus the sum of its
+/// rows' encoded sizes.
+const BATCH_FRAME_OVERHEAD: usize = 32;
+
+/// A row's postcard-encoded size, measured without allocating.
+fn encoded_row_len(row: &super::query::ResultRow) -> usize {
+    // Measuring cannot fail for a type `encode` accepts; treat a
+    // failure as "too large" so the row is refused, never sent.
+    postcard::serialize_with_flavor(row, postcard::ser_flavors::Size::default())
+        .unwrap_or(usize::MAX)
+}
+
 /// Cap on the server's `pending_cancels` set — `(peer, call_id)`
 /// pairs that arrived as `Cancel` before the matching `Execute`.
 /// The set exists to cover UDP-reorder windows; a single peer
@@ -815,6 +841,40 @@ async fn run_server_call(
     let handle = running.handle.clone();
     let mut stream = running.rows;
     let mut batch: Vec<super::query::ResultRow> = Vec::with_capacity(MESHDB_SERVER_BATCH_ROWS);
+    let mut batch_bytes = BATCH_FRAME_OVERHEAD;
+
+    // MDB-02: a data frame that cannot be sent ends the call with an
+    // `Error` terminal (best effort) instead of returning silently and
+    // leaving the caller waiting for a terminal that never comes.
+    async fn send_batch_or_terminate(
+        sender: &dyn MeshDbWireSender,
+        peer: u64,
+        call_id: u64,
+        batch: ResultBatch,
+    ) -> bool {
+        let sent = sender
+            .send_frame(
+                peer,
+                MeshDbFrame::Response(MeshDbResponse::Batch { call_id, batch }),
+            )
+            .await;
+        if let Err(e) = sent {
+            let _ = sender
+                .send_frame(
+                    peer,
+                    MeshDbFrame::Response(MeshDbResponse::Error {
+                        call_id,
+                        error: MeshError::ExecutorError {
+                            node: 0,
+                            detail: format!("result batch could not be sent: {e}"),
+                        },
+                    }),
+                )
+                .await;
+            return false;
+        }
+        true
+    }
 
     // Race the cancel notify against the next row.
     loop {
@@ -836,19 +896,48 @@ async fn run_server_call(
             item = stream.next() => {
                 match item {
                     Some(Ok(row)) => {
-                        batch.push(row);
-                        if batch.len() >= MESHDB_SERVER_BATCH_ROWS {
-                            let chunk = std::mem::take(&mut batch);
-                            if sender
+                        let row_bytes = encoded_row_len(&row);
+                        // A row no frame can carry is refused, typed,
+                        // rather than sent into a packet the receiver
+                        // must drop.
+                        if row_bytes > MESHDB_MAX_FRAME_BYTES - BATCH_FRAME_OVERHEAD {
+                            handle.cancel();
+                            let _ = sender
                                 .send_frame(
                                     peer,
-                                    MeshDbFrame::Response(MeshDbResponse::Batch {
+                                    MeshDbFrame::Response(MeshDbResponse::Error {
                                         call_id,
-                                        batch: ResultBatch::chunk(chunk),
+                                        error: MeshError::ExecutorError {
+                                            node: 0,
+                                            detail: format!(
+                                                "result row of {row_bytes} encoded bytes \
+                                                 exceeds the {MESHDB_MAX_FRAME_BYTES}-byte \
+                                                 response frame limit"
+                                            ),
+                                        },
                                     }),
                                 )
+                                .await;
+                            return;
+                        }
+                        // Flush first if this row would push the frame
+                        // past the transport's event limit.
+                        if !batch.is_empty() && batch_bytes + row_bytes > MESHDB_MAX_FRAME_BYTES {
+                            let chunk = std::mem::take(&mut batch);
+                            batch_bytes = BATCH_FRAME_OVERHEAD;
+                            if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::chunk(chunk))
                                 .await
-                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        batch.push(row);
+                        batch_bytes += row_bytes;
+                        if batch.len() >= MESHDB_SERVER_BATCH_ROWS {
+                            let chunk = std::mem::take(&mut batch);
+                            batch_bytes = BATCH_FRAME_OVERHEAD;
+                            if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::chunk(chunk))
+                                .await
                             {
                                 return;
                             }
@@ -880,17 +969,7 @@ async fn run_server_call(
     // present at the end of a complete stream, a missing terminal frame
     // unambiguously means truncation (`translate_responses` surfaces it
     // as a protocol error rather than masking the lost rows).
-    if sender
-        .send_frame(
-            peer,
-            MeshDbFrame::Response(MeshDbResponse::Batch {
-                call_id,
-                batch: ResultBatch::last(batch),
-            }),
-        )
-        .await
-        .is_err()
-    {
+    if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::last(batch)).await {
         return;
     }
     // Redundant terminal kept for wire-uniformity with consumers that
@@ -1324,6 +1403,100 @@ mod tests {
         assert!(
             has_final_batch,
             "must emit a final=true terminal batch even for an exact batch-multiple row count"
+        );
+    }
+
+    /// Records every frame the server sends, with its encoded size.
+    #[derive(Default)]
+    struct SizedCapturingSender {
+        frames: parking_lot::Mutex<Vec<(usize, MeshDbFrame)>>,
+    }
+    #[async_trait]
+    impl MeshDbWireSender for SizedCapturingSender {
+        async fn send_frame(&self, _target: u64, frame: MeshDbFrame) -> Result<(), TransportError> {
+            let len = frame.encode().expect("encode").len();
+            self.frames.lock().push((len, frame));
+            Ok(())
+        }
+    }
+
+    async fn serve_rows(payloads: Vec<Vec<u8>>) -> Vec<(usize, MeshDbFrame)> {
+        let origin = 0xCAFEu64;
+        let reader = Arc::new(InMemoryChainReader::default());
+        let n = payloads.len() as u64;
+        for (i, p) in payloads.into_iter().enumerate() {
+            reader.append(origin, SeqNum(i as u64), p);
+        }
+        let executor: Arc<dyn MeshQueryExecutor> = Arc::new(LocalMeshQueryExecutor::new(reader));
+        let plan = atomic_plan(OperatorPlan::BetweenRead {
+            origin,
+            start: SeqNum(0),
+            end: SeqNum(n),
+        });
+        let sender = Arc::new(SizedCapturingSender::default());
+        run_server_call(
+            0xB,
+            42,
+            plan,
+            executor,
+            sender.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+        .await;
+        let frames = std::mem::take(&mut *sender.frames.lock());
+        frames
+    }
+
+    /// BUG_AUDIT_2026_11_14 MDB-02: batches are bounded by encoded bytes,
+    /// so every frame fits one subprotocol event. The audit's trigger: 64
+    /// rows of 128-byte payloads. Before the fix they went out as one
+    /// frame of more than 8 KiB, which no receiver accepts.
+    #[tokio::test]
+    async fn server_batches_fit_the_transport_event_limit() {
+        let frames = serve_rows((0..64u8).map(|i| vec![i; 128]).collect()).await;
+        let mut rows = 0;
+        for (len, frame) in &frames {
+            assert!(
+                *len <= MESHDB_MAX_FRAME_BYTES,
+                "a {len}-byte frame exceeds the {MESHDB_MAX_FRAME_BYTES}-byte event limit"
+            );
+            if let MeshDbFrame::Response(MeshDbResponse::Batch { batch, .. }) = frame {
+                rows += batch.rows.len();
+            }
+        }
+        assert_eq!(rows, 64, "every row is shipped");
+        assert!(frames.iter().any(|(_, f)| matches!(
+            f,
+            MeshDbFrame::Response(MeshDbResponse::Batch {
+                batch: ResultBatch { r#final: true, .. },
+                ..
+            })
+        )));
+    }
+
+    /// MDB-02: a row too large for any frame ends the call with a typed
+    /// error instead of an undeliverable batch.
+    #[tokio::test]
+    async fn a_row_no_frame_can_carry_ends_the_call_with_an_error() {
+        let frames = serve_rows(vec![vec![1; 16], vec![2; MESHDB_MAX_FRAME_BYTES]]).await;
+        assert!(
+            frames.iter().all(|(len, _)| *len <= MESHDB_MAX_FRAME_BYTES),
+            "nothing oversized is sent"
+        );
+        assert!(
+            matches!(
+                frames.last(),
+                Some((
+                    _,
+                    MeshDbFrame::Response(MeshDbResponse::Error {
+                        error: MeshError::ExecutorError { .. },
+                        ..
+                    })
+                ))
+            ),
+            "the call ends with an error, got {:?}",
+            frames.last().map(|(l, _)| l)
         );
     }
 
