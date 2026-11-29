@@ -174,6 +174,18 @@ pub enum ApplyError {
     /// `RedexError` isn't Eq.
     #[error("append failed: {0}")]
     AppendFailed(String),
+    /// The chunk was appended but the durability barrier after it
+    /// failed (BUG_AUDIT_2026_11_14 REPL-08). The file's `next_seq`
+    /// has advanced in memory; only `durable_next` is known to be on
+    /// disk. The caller must not advertise past it until a later sync
+    /// succeeds.
+    #[error("appended, but the durable sync failed (durable through {durable_next}): {detail}")]
+    SyncFailed {
+        /// The tail before this chunk: the highest `next_seq` known durable.
+        durable_next: u64,
+        /// The sync error.
+        detail: String,
+    },
 }
 
 /// Leader-side: given an inbound `SyncRequest`, read the matching
@@ -550,8 +562,10 @@ pub fn apply_sync_response(
     // divergence path above.
     #[cfg(feature = "redex-disk")]
     {
-        file.sync()
-            .map_err(|e| ApplyError::AppendFailed(format!("durable-sync: {e:?}")))?;
+        file.sync().map_err(|e| ApplyError::SyncFailed {
+            durable_next: response.first_seq,
+            detail: format!("{e:?}"),
+        })?;
     }
     // Compute the new tail from the snapshot we already took
     // rather than re-locking via `file.next_seq()`. Pre-fix

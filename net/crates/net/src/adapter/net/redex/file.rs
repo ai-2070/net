@@ -68,6 +68,9 @@ struct RedexFileInner {
     /// releases its DiskSegment reference.
     #[cfg(feature = "redex-disk")]
     fsync_shutdown: Option<Arc<Notify>>,
+    /// Test-only: the next this-many `sync()` calls fail.
+    #[cfg(test)]
+    injected_sync_failures: std::sync::atomic::AtomicU32,
 }
 
 /// Dropping the last `RedexFile` clone without calling `close()`
@@ -120,6 +123,8 @@ impl RedexFile {
                     watchers: Vec::new(),
                 }),
                 closed: AtomicBool::new(false),
+                #[cfg(test)]
+                injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "redex-disk")]
                 disk: None,
                 #[cfg(feature = "redex-disk")]
@@ -333,6 +338,8 @@ impl RedexFile {
                 next_seq: AtomicU64::new(next_seq),
                 state: Mutex::new(state),
                 closed: AtomicBool::new(false),
+                #[cfg(test)]
+                injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
                 disk: Some(disk),
                 fsync_shutdown,
             }),
@@ -1666,10 +1673,26 @@ impl RedexFile {
     /// Fsync the disk segment (no-op for heap-only files).
     #[cfg(feature = "redex-disk")]
     pub fn sync(&self) -> Result<(), RedexError> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering as O;
+            if self.inner.injected_sync_failures.load(O::SeqCst) > 0 {
+                self.inner.injected_sync_failures.fetch_sub(1, O::SeqCst);
+                return Err(RedexError::Io("injected sync failure".into()));
+            }
+        }
         if let Some(disk) = self.disk() {
             disk.sync()?;
         }
         Ok(())
+    }
+
+    /// Test-only: make the next `n` [`Self::sync`] calls fail.
+    #[cfg(test)]
+    pub(super) fn fail_next_syncs_for_test(&self, n: u32) {
+        self.inner
+            .injected_sync_failures
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test-only: cumulative successful `sync()` count on the disk

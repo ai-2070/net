@@ -38,7 +38,7 @@
 //! commit covers the runtime task itself + the trait.
 
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -672,6 +672,41 @@ struct RuntimeState {
     /// Present when a [`RuntimeInputs::replica_resolver`] drives the
     /// replica set; `None` keeps `inputs.replica_set`.
     placement: Option<PlacementState>,
+    /// The highest tail known durable after a failed sync, or
+    /// `NO_DURABLE_FLOOR` when nothing is pending (BUG_AUDIT_2026_11_14
+    /// REPL-08). An apply can append and then fail its sync: the file's
+    /// `next_seq` (what `tail_provider` reads) has moved, but those
+    /// events are not on disk. Until a sync succeeds, the advertised
+    /// tail is clamped here, and every tick retries the sync.
+    durable_floor: Arc<AtomicU64>,
+}
+
+/// [`RuntimeState::durable_floor`]'s "no failed sync pending".
+const NO_DURABLE_FLOOR: u64 = u64::MAX;
+
+/// Retry a failed durability barrier (REPL-08). Returns the floor the
+/// advertised tail must not exceed, or `None` when everything appended
+/// is durable.
+fn durable_floor(file: &RedexFile, floor: &AtomicU64) -> Option<u64> {
+    let pending = floor.load(AtomicOrdering::Acquire);
+    if pending == NO_DURABLE_FLOOR {
+        return None;
+    }
+    #[cfg(feature = "redex-disk")]
+    {
+        if let Err(e) = file.sync() {
+            tracing::warn!(
+                durable_through = pending,
+                error = ?e,
+                "replication: durable sync still failing; advertising the durable tail only"
+            );
+            return Some(pending);
+        }
+    }
+    #[cfg(not(feature = "redex-disk"))]
+    let _ = file;
+    floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
+    None
 }
 
 /// The resolver-driven half of the runtime state.
@@ -743,6 +778,7 @@ pub fn spawn_replication_runtime(
         budget,
         backoff: Arc::new(Mutex::new(CatchupBackoff::new())),
         outstanding: Arc::new(Mutex::new(OutstandingRequests::new())),
+        durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -1107,6 +1143,7 @@ async fn on_tick(
         backoff,
         outstanding,
         placement: _,
+        durable_floor: floor,
     } = state;
     // Source `now` from tokio's clock so the silence-detection
     // pass inside the tracker tick honors tokio::time::pause() in
@@ -1129,6 +1166,10 @@ async fn on_tick(
         .lock()
         .gc_expired(now, CATCHUP_BACKOFF_CAP.saturating_mul(2));
     let tail_seq = (inputs.tail_provider)();
+    // REPL-08: what is on disk bounds what is advertised. The raw tail
+    // still drives catch-up below (the events are in the file), so the
+    // replica never re-requests what it holds.
+    let floor = durable_floor(&inputs.file, floor);
     // Bump the coordinator's cached tail at every tick so the next
     // transition's announce_chain advertises the real tip. The
     // CAS-monotonic guard inside record_tail_seq drops the write if
@@ -1169,6 +1210,7 @@ async fn on_tick(
     } else {
         tail_seq
     };
+    let advertised_tail = floor.map_or(advertised_tail, |f| advertised_tail.min(f));
     coordinator.record_tail_seq(advertised_tail);
     // After the tail refresh, so a retried announce carries the current
     // tip, not the one cached when the original transition failed.
@@ -1213,7 +1255,10 @@ async fn on_tick(
     }
     for msg in outcome.outbound {
         match msg {
-            OutboundMessage::Heartbeat { target, msg } => {
+            OutboundMessage::Heartbeat { target, mut msg } => {
+                if let Some(f) = floor {
+                    msg.tail_seq = msg.tail_seq.min(f);
+                }
                 if let Err(e) = dispatcher.send_heartbeat(target, msg).await {
                     tracing::trace!(target=?target, error=?e, "replication: heartbeat send failed");
                 }
@@ -1365,6 +1410,7 @@ async fn on_inbound(
         backoff,
         outstanding,
         placement: _,
+        durable_floor: floor,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -1680,6 +1726,9 @@ async fn on_inbound(
                     .await;
             match apply_outcome {
                 Ok(new_tail) => {
+                    // The apply's sync covered everything appended
+                    // before it, a failed one included (REPL-08).
+                    floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
                     // Record the post-apply tail on the coordinator
                     // so capability-tag advertisements ride
                     // `tip_seq=new_tail` instead of the dead-default
@@ -1743,6 +1792,26 @@ async fn on_inbound(
                         new_tail = new_tail,
                         "replication: applied chunk"
                     );
+                }
+                Err(super::replication_catchup::ApplyError::SyncFailed {
+                    durable_next,
+                    detail,
+                }) => {
+                    // Appended, not durable (REPL-08): hold the
+                    // advertised tail at what is on disk, and let the
+                    // tick retry the sync. A sync failure is disk
+                    // trouble, so the pressure policy applies too.
+                    floor.fetch_min(durable_next, AtomicOrdering::AcqRel);
+                    let withdrew =
+                        handle_disk_pressure(coordinator, &inputs.file, &detail, from).await;
+                    if withdrew {
+                        if let (Some(p), Some(resolver)) =
+                            (&state.placement, &inputs.replica_resolver)
+                        {
+                            p.withdrawn.store(true, AtomicOrdering::Release);
+                            resolver.withdraw_candidate().await;
+                        }
+                    }
                 }
                 Err(super::replication_catchup::ApplyError::AppendFailed(detail)) => {
                     // Disk-pressure surface — per plan §7, the
@@ -1823,7 +1892,19 @@ async fn on_inbound(
                             )
                             .await;
                             match retry_outcome {
+                                Err(super::replication_catchup::ApplyError::SyncFailed {
+                                    durable_next,
+                                    detail,
+                                }) => {
+                                    floor.fetch_min(durable_next, AtomicOrdering::AcqRel);
+                                    tracing::warn!(
+                                        from = from,
+                                        detail = %detail,
+                                        "replication: apply after skip-ahead appended but did not sync"
+                                    );
+                                }
                                 Ok(new_tail) => {
+                                    floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
                                     coordinator.record_tail_seq(new_tail);
                                     tracing::trace!(
                                         from = from,
@@ -2331,6 +2412,7 @@ mod tests {
             backoff: Arc::new(Mutex::new(CatchupBackoff::new())),
             outstanding: Arc::new(Mutex::new(OutstandingRequests::new())),
             placement: None,
+            durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
         }
     }
 
@@ -3013,6 +3095,7 @@ mod tests {
                 backoff: backoff.clone(),
                 outstanding: outstanding.clone(),
                 placement: None,
+                durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
             },
             event,
         )
@@ -3052,6 +3135,7 @@ mod tests {
                     backoff: backoff.clone(),
                     outstanding: outstanding.clone(),
                     placement: None,
+                    durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                 },
                 event,
             )
@@ -3976,6 +4060,7 @@ mod tests {
                 backoff: build_backoff(),
                 outstanding: outstanding.clone(),
                 placement: None,
+                durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
             },
             event,
         )
@@ -4045,6 +4130,7 @@ mod tests {
                 backoff: build_backoff(),
                 outstanding: outstanding.clone(),
                 placement: None,
+                durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
             },
             event,
         )
@@ -4399,5 +4485,121 @@ mod tests {
             1,
             "Foreground admit must ship a SyncResponse",
         );
+    }
+
+    // BUG_AUDIT_2026_11_14 REPL-08: an apply that appends and then fails
+    // its sync must not advertise the appended tail; the tick retries
+    // the sync and advertises the full tail once it succeeds.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn a_failed_sync_holds_the_advertised_tail_until_a_sync_succeeds() {
+        use crate::adapter::net::redex::config::RedexFileConfig;
+        use crate::adapter::net::redex::manager::Redex;
+        use crate::adapter::net::redex::replication::SyncEvent;
+
+        let dir = std::env::temp_dir().join(format!(
+            "repl08-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = Redex::new()
+            .with_persistent_dir(&dir)
+            .open_file(
+                &ChannelName::new("test/runtime").unwrap(),
+                RedexFileConfig::default().with_persistent(true),
+            )
+            .unwrap();
+        let mut inputs = build_inputs(0x10, vec![0x10, 0x20], 100);
+        inputs.file = file.clone();
+        let tail_file = file.clone();
+        inputs.tail_provider = Arc::new(move || tail_file.next_seq());
+        let cid = inputs.channel_id;
+        // EvictOldest keeps the role after the sync failure (Withdraw would
+        // stop the heartbeats altogether).
+        let (coordinator, _registry) = build_coordinator_with_policy(
+            super::super::replication_config::UnderCapacity::EvictOldest,
+        );
+        coordinator
+            .transition_to(
+                ReplicaRole::Replica,
+                super::super::replication_state::TransitionSignal::CapabilitySelected,
+            )
+            .await
+            .unwrap();
+        let dispatcher = Arc::new(RecorderDispatcher::default());
+        let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
+        // 0x20 is the believed leader, with two events to ship.
+        tracker
+            .lock()
+            .record_heartbeat(0x20, ReplicaRole::Leader, 2, Instant::now());
+        let state = build_state(tracker, build_budget());
+        state.outstanding.lock().record(0x20, 0, Instant::now());
+
+        // The chunk appends, and the sync after it fails.
+        file.fail_next_syncs_for_test(1);
+        on_inbound(
+            &inputs,
+            &coordinator,
+            &(dispatcher.clone() as Arc<dyn ReplicationDispatcher>),
+            &state,
+            Inbound::SyncResponse {
+                from: 0x20,
+                msg: SyncResponse {
+                    channel_id: cid,
+                    first_seq: 0,
+                    leader_first_retained_seq: 0,
+                    events: vec![
+                        SyncEvent {
+                            event_seq: 0,
+                            payload: bytes::Bytes::from_static(b"a"),
+                        },
+                        SyncEvent {
+                            event_seq: 1,
+                            payload: bytes::Bytes::from_static(b"b"),
+                        },
+                    ],
+                    request_id: 0,
+                },
+            },
+        )
+        .await;
+        assert_eq!(file.next_seq(), 2, "precondition: the chunk was appended");
+
+        let last_heartbeat_tail = |d: &RecorderDispatcher| {
+            d.heartbeats
+                .lock()
+                .iter()
+                .rev()
+                .find(|(target, _)| *target == 0x20)
+                .map(|(_, hb)| hb.tail_seq)
+        };
+        // The retry on this tick fails too: only the durable tail goes out.
+        file.fail_next_syncs_for_test(1);
+        on_tick(
+            &inputs,
+            &coordinator,
+            &(dispatcher.clone() as Arc<dyn ReplicationDispatcher>),
+            &state,
+        )
+        .await;
+        assert_eq!(
+            last_heartbeat_tail(&dispatcher),
+            Some(0),
+            "a tail whose sync failed must not be advertised"
+        );
+        // The next tick's sync succeeds: the full tail is durable, and said.
+        on_tick(
+            &inputs,
+            &coordinator,
+            &(dispatcher.clone() as Arc<dyn ReplicationDispatcher>),
+            &state,
+        )
+        .await;
+        assert_eq!(last_heartbeat_tail(&dispatcher), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
