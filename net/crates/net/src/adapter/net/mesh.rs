@@ -49113,6 +49113,20 @@ impl MeshNode {
         subprotocol_id: u16,
         payload: &[u8],
     ) -> Result<(), AdapterError> {
+        // BUG_AUDIT_2026_11_14 E0 (MDB-02 / REPL-01 / SUBP-04): the payload
+        // rides one unfragmented packet, and every receive path refuses an
+        // event above `MAX_EVENT_SIZE`. Refuse it here instead of returning
+        // `Ok` for bytes no receiver can accept (above 64 KiB the header's
+        // `u16` payload length would also wrap). Producers chunk to this
+        // bound; this is the backstop that makes a missed one loud.
+        if payload.len() > protocol::MAX_EVENT_SIZE {
+            return Err(AdapterError::Fatal(format!(
+                "subprotocol {subprotocol_id:#06x}: a {}-byte payload exceeds the \
+                 {}-byte single-packet event limit; the producer must chunk it",
+                payload.len(),
+                protocol::MAX_EVENT_SIZE,
+            )));
+        }
         // Snapshot the address + session and RELEASE the shard guard before
         // the send below awaits. `DashMap::get` hands back a per-shard read
         // guard, and this function is the one `peers` reader that used to
