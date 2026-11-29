@@ -293,7 +293,14 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             return Ok(RunningQuery { handle, rows });
         }
 
-        let call_id = handle.id();
+        // A wire call id per atomic request, not the query handle's id
+        // (BUG_AUDIT_2026_11_14 MDB-01). A composite plan runs several
+        // atomic leaves concurrently under one shared handle (both sides
+        // of a join), and the wire transport demultiplexes responses by
+        // call id and refuses one already in flight: reusing the handle's
+        // id failed the second input. Cancellation stays shared through
+        // the handle, which every leaf's response stream watches.
+        let call_id = self.allocate_id();
         let request = MeshDbRequest::Execute {
             call_id,
             plan: plan.clone(),
@@ -1977,5 +1984,102 @@ mod tests {
         .collect();
         assert_eq!(rows_y.len(), 1);
         assert_eq!(rows_y[0].payload, b"y-1");
+    }
+
+    /// A transport that, like `MeshDbWireTransport`, demultiplexes
+    /// responses by `call_id` and refuses a `call_id` already in flight.
+    /// A call stays in flight until its response stream is dropped.
+    struct DemuxTransport {
+        inner: Arc<LoopbackTransport>,
+        inflight: Arc<Mutex<std::collections::HashSet<u64>>>,
+    }
+
+    struct Release {
+        id: u64,
+        inflight: Arc<Mutex<std::collections::HashSet<u64>>>,
+    }
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.inflight.lock().unwrap().remove(&self.id);
+        }
+    }
+
+    #[async_trait]
+    impl MeshDbTransport for DemuxTransport {
+        async fn send(
+            &self,
+            node: u64,
+            request: MeshDbRequest,
+        ) -> Result<ResponseStream, TransportError> {
+            let MeshDbRequest::Execute { call_id, .. } = &request else {
+                return self.inner.send(node, request).await;
+            };
+            let id = *call_id;
+            if !self.inflight.lock().unwrap().insert(id) {
+                return Err(TransportError::Other(format!(
+                    "call_id {id} is already in flight"
+                )));
+            }
+            let release = Release {
+                id,
+                inflight: self.inflight.clone(),
+            };
+            let stream = self.inner.send(node, request).await?;
+            Ok(Box::pin(stream.map(move |response| {
+                let _held = &release;
+                response
+            })))
+        }
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-01: both inputs of a remote-on-remote join
+    // are in flight at once, and each needs its own wire call id.
+    #[tokio::test]
+    async fn concurrent_join_inputs_use_distinct_wire_call_ids() {
+        use super::super::planner::{CostEstimate, JoinKeyMode};
+        use super::super::query::JoinKind;
+        use std::time::Duration;
+
+        let a = 0x111;
+        let b = 0x222;
+        let loopback = Arc::new(LoopbackTransport::new());
+        loopback.register(0xA, local_executor_with(&[(a, 2, b"a-2")]));
+        loopback.register(0xB, local_executor_with(&[(b, 2, b"b-2")]));
+        let transport = Arc::new(DemuxTransport {
+            inner: loopback,
+            inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        });
+        let fed = FederatedMeshQueryExecutor::new(transport);
+        let read = |origin: u64, node: u64| OperatorNode {
+            operator: OperatorPlan::BetweenRead {
+                origin,
+                start: SeqNum(1),
+                end: SeqNum(10),
+            },
+            target_nodes: vec![node],
+            cost: CostEstimate::default(),
+        };
+        let plan = ExecutionPlan {
+            root: OperatorNode {
+                operator: OperatorPlan::HashJoin {
+                    left: Box::new(read(a, 0xA)),
+                    right: Box::new(read(b, 0xB)),
+                    key_mode: JoinKeyMode::Seq,
+                    kind: JoinKind::Inner,
+                    strategy: super::super::planner::JoinStrategy::HashBroadcast,
+                    watermark: Duration::from_secs(5),
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            },
+            total_cost: CostEstimate::default(),
+        };
+        let running = fed.execute(plan).await.expect("both join inputs dispatch");
+        let rows: Vec<ResultRow> = collect_rows(running.rows)
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
     }
 }
