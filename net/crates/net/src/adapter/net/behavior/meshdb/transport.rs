@@ -265,6 +265,13 @@ pub trait MeshDbWireSender: Send + Sync {
 struct InflightCaller {
     tx: mpsc::Sender<MeshDbResponse>,
     target_node: u64,
+    /// Set when a response was dropped because `tx` was full
+    /// (BUG_AUDIT_2026_11_14 MDB-03). Shared with the call's
+    /// `ResponseStreamGuard`, which ends the stream in an error rather
+    /// than letting a later final batch complete it without the dropped
+    /// rows. A flag, not a frame: the inbox that overflowed has no room
+    /// for one.
+    overflowed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Concrete [`MeshDbInboundRouter`] implementation paired with a
@@ -362,7 +369,20 @@ impl MeshDbInboundRouter for MeshDbWireDispatcher {
                         actual: from_node,
                     });
                 }
-                entry.tx.try_send(resp).map_err(|e| match e {
+                let sent = entry.tx.try_send(resp);
+                if let Err(mpsc::error::TrySendError::Full(_)) = &sent {
+                    // A dropped batch is a failed call, never a shorter
+                    // result: latch it, and unregister the caller so no
+                    // later frame (a final batch included) is admitted.
+                    // Removing the entry drops `tx`, so the stream drains
+                    // what is queued and then reports the overflow.
+                    entry
+                        .overflowed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(entry);
+                    self.inflight.remove(&call_id);
+                }
+                sent.map_err(|e| match e {
                     mpsc::error::TrySendError::Full(_) => MeshDbRouteError::InboxFull(call_id),
                     // Closed inbox = caller stream dropped =
                     // pretend we never saw the call_id so the
@@ -408,6 +428,7 @@ impl MeshDbTransport for MeshDbWireTransport {
     ) -> Result<ResponseStream, TransportError> {
         let call_id = request_call_id(&request);
         let (tx, rx) = mpsc::channel(MESHDB_RESPONSE_INBOX_CAPACITY);
+        let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Register BEFORE sending — otherwise a fast responder
         // could ship msg back before our caller-table entry is
         // visible and the response would be dropped as
@@ -441,6 +462,7 @@ impl MeshDbTransport for MeshDbWireTransport {
                 slot.insert(InflightCaller {
                     tx,
                     target_node: node,
+                    overflowed: overflowed.clone(),
                 });
             }
         }
@@ -459,7 +481,9 @@ impl MeshDbTransport for MeshDbWireTransport {
         let stream = ResponseStreamGuard {
             inner: ReceiverStream::new(rx),
             call_id,
+            node,
             inflight,
+            overflowed,
             terminated: false,
         };
         Ok(Box::pin(stream))
@@ -483,7 +507,11 @@ fn request_call_id(r: &MeshDbRequest) -> u64 {
 struct ResponseStreamGuard {
     inner: ReceiverStream<MeshDbResponse>,
     call_id: u64,
+    /// The peer the request went to, named in an overflow error.
+    node: u64,
     inflight: Arc<DashMap<u64, InflightCaller>>,
+    /// See `InflightCaller::overflowed`.
+    overflowed: Arc<std::sync::atomic::AtomicBool>,
     terminated: bool,
 }
 
@@ -521,7 +549,27 @@ impl Stream for ResponseStreamGuard {
                 }
                 Poll::Ready(Some(resp))
             }
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                // The router unregistered the call after dropping a
+                // response (MDB-03): what was queued has been delivered,
+                // and the call ends failed, not short.
+                if self.overflowed.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.terminated = true;
+                    let (call_id, node) = (self.call_id, self.node);
+                    return Poll::Ready(Some(MeshDbResponse::Error {
+                        call_id,
+                        error: MeshError::ExecutorError {
+                            node,
+                            detail: format!(
+                                "response inbox overflowed (capacity \
+                                 {MESHDB_RESPONSE_INBOX_CAPACITY}); a batch was \
+                                 dropped, so the result is incomplete"
+                            ),
+                        },
+                    }));
+                }
+                Poll::Ready(None)
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -1589,6 +1637,7 @@ mod tests {
             InflightCaller {
                 tx,
                 target_node: node_b,
+                overflowed: Arc::default(),
             },
         );
 
@@ -1738,6 +1787,7 @@ mod tests {
             InflightCaller {
                 tx,
                 target_node: 0xB,
+                overflowed: Arc::default(),
             },
         );
 
@@ -1877,5 +1927,56 @@ mod tests {
             )),
             "spoofed response must not be visible to the caller; got {got:?}",
         );
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-03: a batch dropped because the caller's
+    // inbox was full must fail the call. Before, the drop was only logged
+    // and a later final batch completed the stream as a success, missing
+    // the dropped rows.
+    #[tokio::test]
+    async fn an_inbox_overflow_fails_the_call_instead_of_truncating_it() {
+        use futures::StreamExt;
+
+        let dispatcher = MeshDbWireDispatcher::new(Arc::new(OkSender));
+        let transport = dispatcher.transport();
+        let call_id = 0x5151;
+        let mut stream = transport
+            .send(
+                0xB,
+                MeshDbRequest::Execute {
+                    call_id,
+                    plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xAA }),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("send registers"));
+        let route = |batch: ResultBatch| {
+            let bytes = MeshDbFrame::Response(MeshDbResponse::Batch { call_id, batch })
+                .encode()
+                .unwrap();
+            dispatcher.try_route(0xB, &bytes)
+        };
+        for _ in 0..MESHDB_RESPONSE_INBOX_CAPACITY {
+            route(ResultBatch::chunk(Vec::new())).unwrap();
+        }
+        // The inbox is full: this batch is dropped.
+        assert!(matches!(
+            route(ResultBatch::chunk(Vec::new())),
+            Err(MeshDbRouteError::InboxFull(_))
+        ));
+        // The consumer catches up a little, and the final batch arrives.
+        assert!(stream.next().await.is_some());
+        let _ = route(ResultBatch::last(Vec::new()));
+        let mut rest = Vec::new();
+        while let Some(response) = stream.next().await {
+            rest.push(response);
+        }
+        assert!(
+            matches!(rest.last(), Some(MeshDbResponse::Error { .. })),
+            "a call missing a batch must end in an error, not a final batch"
+        );
+        assert!(!rest
+            .iter()
+            .any(|r| matches!(r, MeshDbResponse::Batch { batch, .. } if batch.r#final)));
     }
 }
