@@ -22,6 +22,7 @@ import {
   type BorderAction,
   type ForwardedAction,
   type GhostFrame,
+  MAX_ACTION_HORIZON_MS,
   ghostTargets,
   onForwardedAction,
   pruneActs,
@@ -234,8 +235,9 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       refresh(body.from);
       return;
     }
+    // A frame naming no destination (an older sender) is still handled,
+    // as before; it is not a drop.
     const to = frame.t as string | undefined;
-    if (to === undefined) drop('no-destination');
     for (const handler of [...handlers]) handler(body, to);
   });
 
@@ -469,6 +471,12 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
   // Validated like handoff timing (WORLD-05): a host that forgot an
   // action id it may still be sent would run it twice.
   const { retryMs, giveUpMs, handledRetentionMs: retentionMs } = handoffTiming(options.actionTiming ?? options.timing);
+  // A receiver keeps an action's record for at most MAX_ACTION_HORIZON_MS
+  // of the sender's horizon; retrying longer could outlive that record and
+  // run the action twice, so the sender may not.
+  if (giveUpMs > MAX_ACTION_HORIZON_MS) {
+    throw new RangeError(`actionTiming.giveUpMs may be at most ${MAX_ACTION_HORIZON_MS} ms (a receiver's horizon cap)`);
+  }
 
   const stop = options.link.onMessage((body, to) => {
     if (closed) return;
@@ -635,6 +643,13 @@ export function storeRegion<S extends object, E>(
   };
 }
 
+/** A persisted timestamp: a finite number, or the ledger is refused. */
+function finiteTime(value: unknown, what: string): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new Error(`${what} is not a finite time`);
+  return n;
+}
+
 /** Validate a handoff ledger read from a store document; `parseEntity` validates the frozen entities. */
 export function parseHandoffLedger<E>(value: unknown, parseEntity: (value: unknown) => E): HandoffLedger<E> {
   const record = (v: unknown, what: string): Record<string, unknown> => {
@@ -656,7 +671,7 @@ export function parseHandoffLedger<E>(value: unknown, parseEntity: (value: unkno
       state: parseEntity(o.state),
       to: o.to,
       since: Number(o.since),
-      ...(o.born === undefined ? {} : { born: Number(o.born) }),
+      ...(o.born === undefined ? {} : { born: finiteTime(o.born, `outgoing ${id} born`) }),
       sentAt: Number(o.sentAt),
       unresolved: o.unresolved === true,
     });

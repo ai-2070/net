@@ -27,7 +27,7 @@ export type {
   RegionState,
 } from './handoff.js';
 export { BorderActionError, handoffLink, parseHandoffLedger, regionHandoffs, storeRegion } from './link.js';
-export { ghostTargets, onForwardedAction, pruneActs } from './border.js';
+export { MAX_ACTION_HORIZON_MS, ghostTargets, onForwardedAction, pruneActs } from './border.js';
 export type { ActRecord, ActionResult, BorderAction, ForwardedAction, GhostFrame } from './border.js';
 export type {
   HandoffLedger,

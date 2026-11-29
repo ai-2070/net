@@ -30,13 +30,17 @@ the README on why it is a sibling package rather than a sub-path.
 - **`reoffer` is bounded.** An unresolved handoff can be re-offered only
   while the destination still remembers its decision (counted from the
   first offer). Past that, `reoffer` rejects and the entity stays frozen
-  for an operator: a re-offer then could make it live twice.
+  for an operator: a re-offer then could make it live twice. One further
+  `giveUpMs` is reserved for delivery, and a handoff stored by an older
+  version (no recorded start) is not re-offered at all.
 - **No answer goes back before it is durable.** After a failed `persist`,
   every later step persists again before sending, so a duplicate offer or
   action is no longer answered from memory alone.
 - **Forwarded actions carry the sender's retry horizon** (`g`), and the
   receiver keeps that action's record at least that long. `actionTiming` is
-  validated like `timing` (`RangeError` unless retention exceeds give-up).
+  validated like `timing` (`RangeError` unless retention exceeds give-up). A
+  `giveUpMs` above `MAX_ACTION_HORIZON_MS` (now exported), the longest horizon
+  a receiver honours, is refused too.
 - **Netcode.** A stream opener that throws synchronously no longer wedges
   the player. A client reloaded under the same identity renumbers its
   inputs above the host's retained boundary

@@ -16,6 +16,7 @@ import {
   type HandoffEvent,
   type HandoffTiming,
   type RegionState,
+  MAX_ACTION_HORIZON_MS,
 } from '../../src/world/index.js';
 
 const A = '00000000000000a0';
@@ -221,7 +222,7 @@ describe('WORLD-03: a re-offer cannot outlive the destination decision retention
     let west = regionState<Ship>('west', { s1: { hp: 7 } });
     west = beginHandoff(west, 's1', 'east', 'h1', 0).state;
     west = retryHandoffs(west, 1_000, T).state;
-    west = reofferHandoff(west, 'h1', 8_000, T).state; // 8 000 + 1 000 < 10 000
+    west = reofferHandoff(west, 'h1', 7_000, T).state; // 7 000 + 2 × 1 000 < 10 000 (send window + transit)
     const stored = parseHandoffLedger<Ship>(JSON.parse(JSON.stringify({ outgoing: west.outgoing, handled: {} })), v => v as Ship);
     expect(stored.outgoing.h1!.born).toBe(0);
     west = retryHandoffs({ ...west, outgoing: stored.outgoing }, 9_000, T).state;
@@ -307,6 +308,43 @@ describe('WORLD-05: a receiver keeps an action record for as long as its sender 
           state = next;
         },
         actionTiming: { giveUpMs: 1_000, handledRetentionMs: 500 },
+      }),
+    ).toThrow(RangeError);
+    link.close();
+  });
+});
+
+describe('review follow-ups: re-offer and action-horizon bounds', () => {
+  const T = { retryMs: 250, giveUpMs: 1_000, handledRetentionMs: 10_000 };
+
+  it('a ledger from before `born` cannot be re-offered: its age is unknown', () => {
+    let west = regionState<Ship>('west', { s1: { hp: 7 } });
+    west = beginHandoff(west, 's1', 'east', 'h1', 0).state;
+    west = retryHandoffs(west, 1_000, T).state;
+    // The stored shape an older version wrote: no `born`, `since` reset.
+    const { born: _born, ...legacy } = west.outgoing.h1!;
+    const old = { ...west, outgoing: { h1: { ...legacy, since: 500 } } };
+    expect(() => reofferHandoff(old, 'h1', 1_500, T)).toThrow(/no recorded start/);
+  });
+
+  it('a stored ledger with a non-finite `born` is refused', () => {
+    const outgoing = { h1: { entity: 's1', state: { hp: 1 }, to: 'east', since: 0, sentAt: 0, unresolved: true, born: 'soon' } };
+    expect(() => parseHandoffLedger<Ship>({ outgoing, handled: {} }, v => v as Ship)).toThrow(/finite/);
+  });
+
+  it('a sender may not retry longer than a receiver keeps the record', () => {
+    const mesh = createLocalMesh();
+    const link = handoffLink<Ship>({ transport: mesh.node(A), label: LABEL, peerOf: () => null });
+    let state = regionState<Ship>('west', {});
+    expect(() =>
+      regionHandoffs<Ship>({
+        link,
+        region: 'west',
+        load: () => state,
+        commit: next => {
+          state = next;
+        },
+        actionTiming: { giveUpMs: MAX_ACTION_HORIZON_MS + 1, handledRetentionMs: MAX_ACTION_HORIZON_MS * 2 },
       }),
     ).toThrow(RangeError);
     link.close();
