@@ -2,7 +2,7 @@
 
 ## Status
 
-In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design is drafted on branch `audit-phase-c` and awaits review. Phases E and F not started. No release target yet; each phase can ship on its own.
+In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500. **Phase E done 2026-11-29** on branch `audit-phase-e`, except REPL-07 (a design note awaits review) and LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), see "Phase E as landed". Phase F not started. No release target yet; each phase can ship on its own.
 
 ## The gap
 
@@ -172,12 +172,47 @@ All nine findings were still present at `1c2e2c663`. Each fix has a regression t
 
 | Slice | Findings | Proof |
 |---|---|---|
-| E0 | **MDB-02, REPL-01, SUBP-04** (each sends more than the transport can carry unfragmented) | One test per producer, sized just over the ceiling: it is chunked, or refused with a typed error. |
-| E1 | **CGRP-01/02/03/04/05/07/08**, after the failover design note | Consecutive promotions across two standbys lose no input and report the real result. |
-| E2 | **GANG-01/02/03, MCP-01** | A claim outlives a running job; crash handling applies the failure before releasing placement; failover respects at-most-once. |
-| E3 | **WORLD-01/03/04/07, NC-01/03/05, SUBP-05/06.** WORLD-05 rides along. | One test per finding, using the existing world and netcode harnesses. |
-| E4 | **REPL-07/08, PART-01, MDB-01/03** | Divergent log prefixes reconcile; a failed sync never advances progress; join call IDs are unique per input; inbox overflow is an error, not a truncated result. |
-| E5 | **BLOB-01/04/05/06, LEAF-01/02, CLI-01, TLS-03** | One test per finding; TLS-03 gets a stalled-I/O test that hits the deadline. |
+| E0 ✅ | **MDB-02, REPL-01, SUBP-04** (each sends more than the transport can carry unfragmented) | One test per producer, sized just over the ceiling: it is chunked, or refused with a typed error. |
+| E1 ✅ | **CGRP-01/02/03/04/05/07/08**, after the failover design note | Consecutive promotions across two standbys lose no input and report the real result. |
+| E2 ✅ | **GANG-01/02/03, MCP-01** | A claim outlives a running job; crash handling applies the failure before releasing placement; failover respects at-most-once. |
+| E3 ✅ | **WORLD-01/03/04/07, NC-01/03/05, SUBP-05/06.** WORLD-05 rides along. | One test per finding, using the existing world and netcode harnesses. |
+| E4 (REPL-07 open) | **REPL-07/08, PART-01, MDB-01/03** | Divergent log prefixes reconcile; a failed sync never advances progress; join call IDs are unique per input; inbox overflow is an error, not a truncated result. |
+| E5 (LEAF-01/02 open) | **BLOB-01/04/05/06, LEAF-01/02, CLI-01, TLS-03** | One test per finding; TLS-03 gets a stalled-I/O test that hits the deadline. |
+
+#### Phase E as landed (2026-11-29)
+
+Every finding below was re-checked at the head of its slice and still present. Each fix has a regression test checked to fail without it, by reverting the fix, or, where the test needs a seam the old code lacks, by disabling the one check that makes the fix (noted).
+
+- **E0.** MDB-02 `977bde772`: result batches are bounded by encoded bytes. The mesh refuses any subprotocol payload above the single-packet limit (`e3d2f7276`). REPL-01 `773db7177`: sync responses fit one event, and an event too large for any response gets a new `EventTooLarge` NACK. SUBP-04 `9968baea5`: cutover's final buffered events are chunked, and an oversized event is refused at acceptance.
+- **E1.** The design note is [`GROUP_FAILOVER_DESIGN.md`](GROUP_FAILOVER_DESIGN.md); it lists the commits.
+- **E2.** MCP-01 `6404a0d04`: an ambiguous outcome of an at-most-once invoke does not fail over. GANG-03 `d4d64fa24` (test follow-up `ac0a369ff`): a crashed exclusive task keeps its pin until its failure is folded. GANG-02 `82fa2cef1`: lifecycle events and intents go through a task-to-daemon binding. GANG-01 `0d4323533`: a reservation lives until its deadline, and running claims can be renewed. *Open:* nothing renews automatically; the worker calls `renew`.
+- **E3.** These are browser-ts fixes, recorded in `browser-ts/CHANGELOG.md` (`c74577e9f`):
+  - NC-01 `faee48757`: a synchronous stream-open throw no longer latches the player.
+  - NC-03 `60dca8f6f`: a recreated client renumbers its inputs above the host's boundary, and holds its first inputs until it knows that boundary.
+  - NC-05 `c67984981`: JSON snapshots carry the host instance.
+  - WORLD-01 `b6d6f0616`: link frames name their destination region.
+  - WORLD-04 `7972b1f62`: no answer goes back past a failed persist.
+  - WORLD-03 `b909db517`: a re-offer is bounded by the destination's retention, counted from the first offer.
+  - WORLD-05 `85a7566ad`: forwarded actions carry the sender's horizon, and `actionTiming` is validated.
+  - WORLD-07 `78350b86e`: `joinWorld` announces the player before connecting.
+
+  The migration fixes are in Rust:
+  - SUBP-05 `017a25830`: `CleanupComplete` and `ActivateTarget` carry the source's final frontier as an optional trailing field, and the target defers activation until it has arrived. *Open:* the source still retires its copy at `CleanupComplete`.
+  - SUBP-06 `673e2c6a1`: the orchestrator forwards a participant's failure to the other participant, and a refused `TakeSnapshot` is answered.
+- **E4.**
+  - MDB-01 `c63cf9720`: one wire call id per atomic request.
+  - MDB-03 `7168f8637`: an inbox overflow ends the call in an error.
+  - PART-01 `fc54630b9`: the failure cleanup is fenced on the verdict and incarnation, step by step, under the session gate replacement takes. The witness is a test-only hook; the RED check disabled the fence.
+  - REPL-08 `fdf668949`: `ApplyError::SyncFailed`, and a durable floor clamps the advertised tail until a sync succeeds. Disabling the floor was the RED check.
+  - **REPL-07 is not fixed.** The maintainer asked for a design first: [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md) (`616230404`). It recommends a rolling chain digest, with quarantine as the default.
+- **E5.**
+  - CLI-01 `0c3c66fd9`: `channels.json` updates are serialized, with owned staging files.
+  - TLS-03 `5b48db8af`: an ACME order is bounded end to end (`ACME_ORDER_TIMEOUT`, ten minutes).
+  - BLOB-01 `78726be06`: the two peers of a pair allocate transfer ids from disjoint halves, and data is accepted only from the holder.
+  - BLOB-04 `fca3d9a91`: the sweep holds the refcount entry and the per-hash store lock through the unlink.
+  - BLOB-05 and BLOB-06 `ea11f9bfa`, one commit because one critical section fixes both: eviction closes only the files greedy created, detaches the evicted buckets before any await, and fences announcements.
+  - **LEAF-01 and LEAF-02 are not fixed.** Both live in the leaf crate's browser-only code (IndexedDB, Web Locks, the wasm node). The test that can witness them runs under `wasm-bindgen-test-runner` with a browser (`leaf/tests/wasm_leader.rs`), and this workstation had neither the wasm target nor the disk to build it. Planned fix for LEAF-01: scope the generation record by the lock scope, seeded from the legacy record.
+- **Also:** `abeb0cd1a` rejoined four Phase E messages whose line continuations had been lost.
 
 ### Phase F: decisions and housekeeping
 
