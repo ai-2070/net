@@ -4,9 +4,15 @@ import { describe, expect, it } from 'vitest';
 
 import { createLocalMesh } from '../../src/local.js';
 import {
+  beginHandoff,
   handoffLink,
+  onHandoffOffer,
+  parseHandoffLedger,
+  pruneHandled,
   regionHandoffs,
   regionState,
+  reofferHandoff,
+  retryHandoffs,
   type HandoffEvent,
   type HandoffTiming,
   type RegionState,
@@ -185,5 +191,40 @@ describe('WORLD-04: a duplicate request does not answer past a failed persist', 
     west.close();
     east.close();
     link.close();
+  });
+});
+
+describe('WORLD-03: a re-offer cannot outlive the destination decision retention', () => {
+  const T = { retryMs: 250, giveUpMs: 1_000, handledRetentionMs: 10_000 };
+
+  it('the destination forgot nothing a re-offer could still reach: past the window, re-offering is refused', () => {
+    let west = regionState<Ship>('west', { s1: { hp: 7 } });
+    let east = regionState<Ship>('east', {});
+    west = beginHandoff(west, 's1', 'east', 'h1', 0).state;
+    // East admits it; the accept never reaches west.
+    east = onHandoffOffer(east, { k: 'offer', id: 'h1', from: 'west', entity: 's1', state: { hp: 7 } }, 10).state;
+    west = retryHandoffs(west, 1_000, T).state;
+    expect(west.outgoing.h1!.unresolved).toBe(true);
+    // Recovery within the window works, and restarts only the give-up clock.
+    west = reofferHandoff(west, 'h1', 2_000, T).state;
+    west = retryHandoffs(west, 3_000, T).state;
+    expect(west.outgoing.h1!.unresolved).toBe(true);
+    // East forgets its decision after its retention…
+    east = pruneHandled(east, 10_011, T);
+    expect(east.handled).toEqual({});
+    // …so a re-offer then would be refused `occupied`, and west would
+    // restore its frozen copy: the ship live twice. West refuses to send it.
+    expect(() => reofferHandoff(west, 'h1', 9_500, T)).toThrow(/may have forgotten its decision/);
+  });
+
+  it('the window is counted from the first offer, which a stored ledger keeps', () => {
+    let west = regionState<Ship>('west', { s1: { hp: 7 } });
+    west = beginHandoff(west, 's1', 'east', 'h1', 0).state;
+    west = retryHandoffs(west, 1_000, T).state;
+    west = reofferHandoff(west, 'h1', 8_000, T).state; // 8 000 + 1 000 < 10 000
+    const stored = parseHandoffLedger<Ship>(JSON.parse(JSON.stringify({ outgoing: west.outgoing, handled: {} })), v => v as Ship);
+    expect(stored.outgoing.h1!.born).toBe(0);
+    west = retryHandoffs({ ...west, outgoing: stored.outgoing }, 9_000, T).state;
+    expect(() => reofferHandoff(west, 'h1', 9_000, T)).toThrow(/may have forgotten its decision/);
   });
 });

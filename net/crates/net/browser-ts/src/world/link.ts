@@ -332,7 +332,12 @@ export interface RegionHandoffs<E = unknown> {
   handoff(entity: string, to: string): Promise<HandoffId>;
   /** Where an entity is from this region's view: `here`, `in-transit`, `unknown`. */
   locate(entity: string): ReturnType<typeof locate>;
-  /** Re-offer an `unresolved` handoff under its own id (the destination is back). */
+  /**
+   * Re-offer an `unresolved` handoff under its own id (the destination is
+   * back). Rejects once the destination may have forgotten its decision
+   * (see {@link reofferHandoff}): the entity then stays frozen for an
+   * operator.
+   */
   reoffer(id: HandoffId): Promise<void>;
   /**
    * Ask region `to` to run action `name` on something it owns; resolves
@@ -543,7 +548,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       return run(state => beginHandoff(state, entity, to, id, now()), () => id);
     },
     locate: entity => locate(options.load(), entity),
-    reoffer: id => run(state => reofferHandoff(state, id, now()), () => undefined),
+    reoffer: id => run(state => reofferHandoff(state, id, now(), options.timing), () => undefined),
     ghosts() {
       const out: Record<string, E> = {};
       for (const frame of received.values()) {
@@ -647,6 +652,7 @@ export function parseHandoffLedger<E>(value: unknown, parseEntity: (value: unkno
       state: parseEntity(o.state),
       to: o.to,
       since: Number(o.since),
+      ...(o.born === undefined ? {} : { born: Number(o.born) }),
       sentAt: Number(o.sentAt),
       unresolved: o.unresolved === true,
     });

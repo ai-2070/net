@@ -26,7 +26,11 @@
  *    {@link retryHandoffs} reports it `unresolved` and stops offering. The
  *    entity stays frozen, still nowhere live twice. Recovery (the destination
  *    returning, an operator) re-offers with the same id through
- *    {@link reofferHandoff}, which B answers from its record.
+ *    {@link reofferHandoff}, which B answers from its record. Recovery is
+ *    bounded by B's memory: B forgets a decision `handledRetentionMs` after
+ *    making it, so a re-offer is refused once its offers could still be
+ *    arriving after that (counted from the FIRST offer, which a re-offer
+ *    does not reset). Past it the entity stays frozen for an operator.
  *
  * **Durability is the caller's, and it is the whole correctness argument.**
  * Every step here is a pure function from one {@link RegionState} to the
@@ -68,8 +72,14 @@ export interface Outgoing<E> {
   readonly entity: string;
   readonly state: E;
   readonly to: string;
-  /** When the handoff began, ms. */
+  /** When the current round of offers began, ms (a re-offer restarts it). */
   readonly since: number;
+  /**
+   * When the handoff first began, ms; never reset. Bounds recovery: see
+   * {@link reofferHandoff}. Absent from ledgers written before it, which
+   * fall back to `since`.
+   */
+  readonly born?: number;
   /** When the offer was last sent, ms. */
   readonly sentAt: number;
   /** Stopped offering after `giveUpMs` (typed `unresolved`); still frozen. */
@@ -170,7 +180,7 @@ export function beginHandoff<E>(
   if (has(state.outgoing, id) || has(state.handled, id)) throw new Error(`handoff id '${id}' is already in use`);
   if (to === state.region) throw new Error('a handoff needs another region');
   const frozen = state.entities[entity]!;
-  const outgoing: Outgoing<E> = { entity, state: frozen, to, since: now, sentAt: now, unresolved: false };
+  const outgoing: Outgoing<E> = { entity, state: frozen, to, since: now, born: now, sentAt: now, unresolved: false };
   return {
     state: { ...state, entities: without(state.entities, entity), outgoing: withEntry(state.outgoing, id, outgoing) },
     send: [{ to, body: { k: 'offer', id, from: state.region, entity, state: frozen } }],
@@ -283,10 +293,34 @@ export function retryHandoffs<E>(state: RegionState<E>, now: number, options?: H
  * destination answers it from its record, so this cannot admit twice), and
  * restart its give-up clock. Use it when the destination is known to be
  * back. A no-op for a handoff that is not unresolved.
+ *
+ * Throws once the destination may have forgotten its decision: when this
+ * round's offers (sent for up to `giveUpMs`) could arrive more than
+ * `handledRetentionMs` after the handoff first began. The destination's
+ * decision is no earlier than that first offer, so it is still held. A
+ * re-offer past that point could be admitted a second time, or refused
+ * `occupied` while the destination owns the entity, so this region would
+ * restore its frozen copy and the entity would be live twice
+ * (BUG_AUDIT_2026_11_14 WORLD-03). Both sides count elapsed time on their
+ * own clock, so skew does not matter; every region of a world must use
+ * the same `timing`.
  */
-export function reofferHandoff<E>(state: RegionState<E>, id: HandoffId, now: number): HandoffStep<E> {
+export function reofferHandoff<E>(
+  state: RegionState<E>,
+  id: HandoffId,
+  now: number,
+  options?: HandoffTiming,
+): HandoffStep<E> {
   if (!has(state.outgoing, id) || !state.outgoing[id]!.unresolved) return { state, send: [], events: [] };
   const pending = state.outgoing[id]!;
+  const { giveUpMs, handledRetentionMs } = timing(options);
+  const born = pending.born ?? pending.since;
+  if (now - born + giveUpMs >= handledRetentionMs) {
+    throw new Error(
+      `handoff '${id}' began ${String(now - born)} ms ago: its destination may have forgotten its decision ` +
+        `(handledRetentionMs ${String(handledRetentionMs)}), so a re-offer could make the entity live twice; resolve it by hand`,
+    );
+  }
   return {
     state: { ...state, outgoing: withEntry(state.outgoing, id, { ...pending, unresolved: false, since: now, sentAt: now }) },
     send: [{ to: pending.to, body: { k: 'offer', id, from: state.region, entity: pending.entity, state: pending.state } }],
