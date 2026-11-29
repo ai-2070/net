@@ -347,8 +347,54 @@ impl BlobRefcountTable {
             .map(|(_, entry)| entry)
     }
 
+    /// Delete `hash`'s content if its entry is still deletable, as ONE
+    /// step against every other operation on the entry
+    /// (BUG_AUDIT_2026_11_14 BLOB-04).
+    ///
+    /// The entry is held across `delete`, the physical deletion, and
+    /// removed only once that succeeds; on failure it stays, so the next
+    /// sweep retries. An `incr` or `pin` racing the sweep therefore
+    /// either lands first (the entry is no longer deletable and nothing
+    /// is deleted) or waits for the deletion and then creates a fresh
+    /// entry. [`Self::take_if_deletable`] removed the entry before the
+    /// caller deleted the file, so a reference taken in between was
+    /// recorded against content about to vanish.
+    ///
+    /// Returns `None` when nothing was deletable (or absent), else the
+    /// deletion's result.
+    pub fn delete_if_deletable<E>(
+        &self,
+        hash: &[u8; 32],
+        now_unix_ms: u64,
+        retention_floor: std::time::Duration,
+        disk_pressure_critical: bool,
+        delete: impl FnOnce() -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        use dashmap::mapref::entry::Entry;
+        match self.inner.entry(*hash) {
+            Entry::Occupied(occupied) => {
+                if !should_sweep(
+                    occupied.get(),
+                    now_unix_ms,
+                    retention_floor,
+                    disk_pressure_critical,
+                ) {
+                    return None;
+                }
+                match delete() {
+                    Ok(()) => {
+                        occupied.remove();
+                        Some(Ok(()))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            Entry::Vacant(_) => None,
+        }
+    }
+
     /// Re-insert a previously-removed refcount entry, but only if
-    /// the slot is still vacant. Used by the sweep driver on a
+    /// the slot is still vacant. Pairs with [`Self::take_if_deletable`] on a
     /// `close_and_unlink_file` failure: the entry was atomically
     /// removed by [`Self::take_if_deletable`]; if a concurrent
     /// `incr` already raced in and re-created the slot with a real

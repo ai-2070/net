@@ -375,6 +375,11 @@ pub struct MeshBlobAdapter {
     /// concurrent stores, not by total distinct hashes ever
     /// seen.
     in_flight_stores: Arc<DashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+    /// Test-only: runs inside the GC sweep's deletion step, with the
+    /// chunk's lifecycle held (BLOB-04 witness seam).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    gc_delete_hook: Arc<parking_lot::Mutex<Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>>>,
     /// Small LRU of open chunk-file `RedexFile` handles keyed by
     /// blob hash.
     ///
@@ -502,6 +507,8 @@ impl MeshBlobAdapter {
             blob_heat: None,
             blob_heat_half_life: DEFAULT_BLOB_HEAT_HALF_LIFE,
             in_flight_stores: Arc::new(DashMap::new()),
+            #[cfg(test)]
+            gc_delete_hook: Arc::default(),
             // PERF_AUDIT §6.7 — 64-entry LRU; covers a typical
             // tree walk's working set (depth × fanout) without
             // pinning much memory.
@@ -1130,6 +1137,15 @@ impl MeshBlobAdapter {
         );
         let mut swept: u64 = 0;
         for hash in candidates {
+            // BUG_AUDIT_2026_11_14 BLOB-04: the chunk's whole lifecycle
+            // is held through its physical deletion. The per-hash store
+            // lock keeps a concurrent store out (it would otherwise
+            // write, or find the old file and record it, then lose it to
+            // the unlink below); the refcount entry, held across the
+            // unlink by `delete_if_deletable`, keeps a reference or pin
+            // out.
+            let lifecycle = self.hash_lifecycle(&hash);
+            let lifecycle_guard = lifecycle.lock().await;
             // v0.3 Phase C6 GC stripe-membership pin. Before
             // even attempting to take the refcount entry, check
             // whether the chunk is a member of any registered RS
@@ -1158,9 +1174,13 @@ impl MeshBlobAdapter {
             // the index lock for both operations serialises with
             // every read-side registrar so the decision-and-act
             // pair is observed as one step.
-            let entry_snapshot = {
+            let channel = Self::chunk_channel(&hash);
+            let deleted = {
                 let idx = self.stripe_index.lock();
                 if idx.should_pin_against_gc(&hash, |h| self.chunk_exists(h).unwrap_or(false)) {
+                    drop(idx);
+                    drop(lifecycle_guard);
+                    self.release_hash_lifecycle(&hash, lifecycle);
                     continue;
                 }
                 // Atomic re-check + remove closes the TOCTOU window
@@ -1186,37 +1206,44 @@ impl MeshBlobAdapter {
                 // expensive I/O step (close_and_unlink_file below)
                 // happens AFTER the lock drops, so concurrent reads
                 // aren't serialised on disk.
-                match self.refcount.take_if_deletable(
+                //
+                // BLOB-04: the deletion runs INSIDE the held entry, and
+                // the entry goes only once it succeeds (it stays on
+                // failure, so the next sweep retries). close_and_unlink_file
+                // also removes any on-disk segment dir, so swept chunks
+                // don't accumulate as orphaned segments on
+                // with_persistent(true) deployments; heap-only channels
+                // skip the unlink branch and behave exactly like close_file.
+                self.refcount.delete_if_deletable(
                     &hash,
                     now_unix_ms,
                     self.retention_floor,
                     disk_pressure_critical,
-                ) {
-                    Some(entry) => entry,
-                    None => continue,
-                }
+                    || {
+                        #[cfg(test)]
+                        if let Some(hook) = self.gc_delete_hook.lock().clone() {
+                            hook(hash);
+                        }
+                        self.redex.close_and_unlink_file(&channel)
+                    },
+                )
             };
-            let channel = Self::chunk_channel(&hash);
-            // close_and_unlink_file also removes any on-disk
-            // segment dir, so swept chunks don't accumulate as
-            // orphaned segments on with_persistent(true) deployments.
-            // Heap-only channels (with_persistent(false)) skip the
-            // unlink branch and behave exactly like close_file.
-            if let Err(e) = self.redex.close_and_unlink_file(&channel) {
-                // Re-insert the refcount entry so a subsequent
-                // sweep tick retries. `restore_if_absent` is a no-
-                // op if a concurrent `incr` raced in and re-created
-                // the slot — their refcount > 0 is authoritative
-                // and the next sweep correctly skips the hash.
-                let restored = self.refcount.restore_if_absent(hash, entry_snapshot);
-                tracing::warn!(
-                    hash = ?hash,
-                    error = %e,
-                    restored,
-                    "mesh blob: sweep close_and_unlink_file failed; \
-                     refcount entry restored for next sweep retry \
-                     (restored=false means a concurrent incr re-created the slot)"
-                );
+            let outcome = match deleted {
+                None => None,
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        hash = ?hash,
+                        error = %e,
+                        "mesh blob: sweep close_and_unlink_file failed; \
+                         the refcount entry is kept for the next sweep"
+                    );
+                    None
+                }
+                Some(Ok(())) => Some(()),
+            };
+            if outcome.is_none() {
+                drop(lifecycle_guard);
+                self.release_hash_lifecycle(&hash, lifecycle);
                 continue;
             }
             // Invalidate the manifest cache entry — same reasoning
@@ -1238,6 +1265,8 @@ impl MeshBlobAdapter {
             // non-empty idempotent fast-path and silently skip the
             // append — losing the newly-stored data.
             self.chunk_file_cache.lock().pop(&hash);
+            drop(lifecycle_guard);
+            self.release_hash_lifecycle(&hash, lifecycle);
             swept = swept.saturating_add(1);
         }
         self.metrics.record_gc_swept(swept);
@@ -1262,11 +1291,23 @@ impl MeshBlobAdapter {
     /// can retry — chunk-file close failures shouldn't strand the
     /// retention clock.
     ///
-    /// The GC sweep does NOT route through this method: it uses
-    /// [`BlobRefcountTable::remove_if_deletable`] + a direct
-    /// `close_and_unlink_file` so an `incr` racing the sweep can
-    /// rescue the entry without losing data.
+    /// The GC sweep does NOT route through this method: it deletes
+    /// through [`BlobRefcountTable::delete_if_deletable`], which holds
+    /// the entry across the unlink, so an `incr` racing the sweep either
+    /// rescues the chunk or waits for its deletion (BLOB-04).
     pub async fn delete_chunk(&self, hash: &[u8; 32]) -> Result<(), BlobError> {
+        // The same per-hash lifecycle the sweep holds (BLOB-04), so a
+        // store cannot land between the unlink and the entry removal.
+        let lifecycle = self.hash_lifecycle(hash);
+        let result = {
+            let _guard = lifecycle.lock().await;
+            self.delete_chunk_locked(hash)
+        };
+        self.release_hash_lifecycle(hash, lifecycle);
+        result
+    }
+
+    fn delete_chunk_locked(&self, hash: &[u8; 32]) -> Result<(), BlobError> {
         let channel = Self::chunk_channel(hash);
         self.redex
             .close_and_unlink_file(&channel)
@@ -2680,23 +2721,32 @@ impl MeshBlobAdapter {
         // Per-hash serialization: one in-flight `store_chunk` per
         // content hash at a time. The lock entry is created lazily
         // and best-effort reclaimed after the store completes.
-        let lock = self
-            .in_flight_stores
-            .entry(*hash)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let lock = self.hash_lifecycle(hash);
         let result = {
             let _guard = lock.lock().await;
             self.store_chunk_locked(hash, bytes).await
         };
-        // Best-effort cleanup: drop the local Arc, then remove the
-        // map entry only when no other caller is currently holding
-        // it. Concurrent waiters keep the Arc alive and the entry
-        // stays until the last one finishes.
+        self.release_hash_lifecycle(hash, lock);
+        result
+    }
+
+    /// The per-hash lifecycle lock: stores, the GC sweep's deletion and
+    /// `delete_chunk` hold it (BLOB-04). Created lazily.
+    fn hash_lifecycle(&self, hash: &[u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
+        self.in_flight_stores
+            .entry(*hash)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Best-effort cleanup after [`Self::hash_lifecycle`]: drop the
+    /// caller's Arc, then remove the map entry only when no other caller
+    /// holds it. Concurrent waiters keep the Arc alive and the entry
+    /// stays until the last one finishes.
+    fn release_hash_lifecycle(&self, hash: &[u8; 32], lock: Arc<tokio::sync::Mutex<()>>) {
         drop(lock);
         self.in_flight_stores
             .remove_if(hash, |_, m| Arc::strong_count(m) == 1);
-        result
     }
 
     /// Body of [`Self::store_chunk`] run under the per-hash lock.
@@ -8056,6 +8106,96 @@ mod tests {
             "depth {} out of range 1..={}",
             depth,
             MAX_TREE_DEPTH,
+        );
+    }
+
+    /// A chunk stored and aged past the retention floor, and the sweep
+    /// time that makes it deletable.
+    async fn deletable_chunk(
+        adapter: &MeshBlobAdapter,
+        payload: &[u8],
+    ) -> (BlobRef, [u8; 32], u64) {
+        use crate::adapter::net::dataforts::blob::adapter::BlobAdapter;
+        let hash: [u8; 32] = blake3::hash(payload).into();
+        let blob = BlobRef::small(
+            format!("mesh://{}", hex32(&hash)),
+            hash,
+            payload.len() as u64,
+        );
+        adapter.store(&blob, payload).await.unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + (DEFAULT_RETENTION_FLOOR.as_millis() as u64 * 2);
+        (blob, hash, now)
+    }
+
+    // BUG_AUDIT_2026_11_14 BLOB-04: a reference taken while the sweep is
+    // deleting a chunk waits for the deletion, instead of being recorded
+    // against content about to vanish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reference_racing_the_sweep_waits_for_the_deletion() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let adapter = Arc::new(make_adapter());
+        let (_blob, hash, now) = deletable_chunk(&adapter, b"referenced mid-sweep").await;
+        let landed_during_delete = Arc::new(AtomicBool::new(false));
+        let racer: Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        {
+            let hook_adapter = adapter.clone();
+            let landed = landed_during_delete.clone();
+            let racer = racer.clone();
+            *adapter.gc_delete_hook.lock() = Some(Arc::new(move |h| {
+                let (adapter, done) = (hook_adapter.clone(), Arc::new(AtomicBool::new(false)));
+                let finished = done.clone();
+                *racer.lock() = Some(std::thread::spawn(move || {
+                    adapter.refcount.incr(h, 1);
+                    finished.store(true, Ordering::SeqCst);
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                landed.store(done.load(Ordering::SeqCst), Ordering::SeqCst);
+            }));
+        }
+        assert_eq!(adapter.sweep_gc(now, false).await.unwrap(), 1);
+        *adapter.gc_delete_hook.lock() = None;
+        racer.lock().take().unwrap().join().unwrap();
+        assert!(
+            !landed_during_delete.load(Ordering::SeqCst),
+            "a reference must not be taken while its chunk is being deleted"
+        );
+        // It landed after the deletion: a fresh entry, nothing deleted under it.
+        assert_eq!(adapter.refcount.get(&hash).unwrap().refcount, 1);
+    }
+
+    // BLOB-04: a store racing the sweep's deletion is not lost to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_racing_the_sweep_survives_it() {
+        use crate::adapter::net::dataforts::blob::adapter::BlobAdapter;
+        let adapter = Arc::new(make_adapter());
+        let payload = b"stored mid-sweep".to_vec();
+        let (blob, _hash, now) = deletable_chunk(&adapter, &payload).await;
+        let store: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+        {
+            let hook_adapter = adapter.clone();
+            let store = store.clone();
+            let (blob, payload) = (blob.clone(), payload.clone());
+            *adapter.gc_delete_hook.lock() = Some(Arc::new(move |_| {
+                let (adapter, blob, payload) =
+                    (hook_adapter.clone(), blob.clone(), payload.clone());
+                *store.lock() = Some(tokio::spawn(async move {
+                    adapter.store(&blob, &payload).await.unwrap();
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }));
+        }
+        assert_eq!(adapter.sweep_gc(now, false).await.unwrap(), 1);
+        *adapter.gc_delete_hook.lock() = None;
+        let pending = store.lock().take().unwrap();
+        pending.await.unwrap();
+        let got = adapter.fetch(&blob).await;
+        assert!(
+            matches!(&got, Ok(bytes) if bytes.as_ref() == payload.as_slice()),
+            "the store that raced the sweep must leave the chunk readable; got {got:?}"
         );
     }
 }
