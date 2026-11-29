@@ -301,8 +301,14 @@ export function hostNetcode<E, I>(options: HostNetcodeOptions<E, I>): HostNetcod
     if (player.stream === null) {
       if (!player.opening) {
         player.opening = true;
-        Promise.resolve(
-          options.transport.openStream({ reliability: 'fireAndForget', peer, label: options.label, lossy: true }),
+        // The opener runs inside the promise executor, so a synchronous
+        // throw (the browser node refuses at once when the session to
+        // `peer` is gone) becomes a rejection and `finally` clears
+        // `opening`. Evaluated outside, the throw skipped both, latching
+        // the player as opening for good and aborting the tick for every
+        // later player (BUG_AUDIT_2026_11_14 NC-01).
+        new Promise<Awaited<ReturnType<NetcodeTransport['openStream']>>>(resolve =>
+          resolve(options.transport.openStream({ reliability: 'fireAndForget', peer, label: options.label, lossy: true })),
         )
           .then(stream => {
             if (closed || !players.has(peer)) {

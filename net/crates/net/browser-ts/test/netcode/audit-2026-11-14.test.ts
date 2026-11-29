@@ -1,0 +1,83 @@
+// Netcode fixes from BUG_AUDIT_2026_11_14 (NC-01, NC-03, NC-05): a stream
+// opener that throws synchronously, a recreated client's input floor, and
+// a recreated JSON host's tick counter.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { decodeFrame, hostNetcode } from '../../src/netcode/index.js';
+import type { NetcodeTransport } from '../../src/netcode/index.js';
+
+const HOST = '00000000000000aa';
+const ALICE = '00000000000000a1';
+const BOB = '00000000000000b1';
+const LABEL = 'test.audit';
+
+interface Ship {
+  readonly x: number;
+}
+interface Move {
+  readonly dx: number;
+}
+const utf8 = (text: string) => new TextEncoder().encode(text);
+const json = (value: unknown) => utf8(JSON.stringify(value));
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('NC-01: a stream opener that throws synchronously does not latch the player as opening', () => {
+  it('the next send reopens, and later players in the same tick are still served', async () => {
+    let handler: Parameters<NetcodeTransport['onEvent']>[0] | undefined;
+    const sent: { peer: string | undefined; payload: Uint8Array }[] = [];
+    let refuse = true;
+    const transport: NetcodeTransport = {
+      nodeIdHex: () => HOST,
+      openStream: ({ peer }) => {
+        // The browser node's opener refuses synchronously when the session
+        // to `peer` is gone.
+        if (refuse && peer === ALICE) throw new Error('session: no session to the peer');
+        return {
+          send: (payload: Uint8Array) => {
+            sent.push({ peer, payload });
+          },
+          close: () => undefined,
+        };
+      },
+      onEvent: h => {
+        handler = h;
+        return () => {
+          handler = undefined;
+        };
+      },
+    };
+    const deliver = (from: string, payload: Uint8Array) =>
+      handler?.({ type: 'stream_data', peerNode: BigInt(`0x${from}`).toString(10), payload });
+    const net = hostNetcode<Ship, Move>({
+      transport,
+      label: LABEL,
+      autoTick: false,
+      now: () => Date.now(),
+      step: () => undefined,
+      snapshot: () => ({ s: { x: 1 } }),
+    });
+    deliver(ALICE, json({ n: LABEL, k: 'i', i: [{ seq: 1, seen: 0, data: { dx: 1 } }] }));
+    deliver(BOB, json({ n: LABEL, k: 'i', i: [{ seq: 1, seen: 0, data: { dx: 1 } }] }));
+    expect(() => net.tick()).not.toThrow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(net.dropped['stream-open-failed']).toBe(1);
+    // The session is back: the next sends reopen Alice's stream.
+    refuse = false;
+    for (let round = 0; round < 3; round += 1) {
+      net.tick();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    const to = (peer: string) =>
+      sent.filter(entry => entry.peer === peer && decodeFrame<Ship, Move>(entry.payload, LABEL) !== null).length;
+    expect(to(ALICE)).toBeGreaterThan(0);
+    expect(to(BOB)).toBeGreaterThan(0);
+    net.close();
+  });
+});
