@@ -119,3 +119,35 @@ describe('NC-03: a recreated client carries on past the host retained input boun
     host.close();
   });
 });
+
+describe('NC-05: a JSON host recreated under the same label is not fenced out by its reset tick counter', () => {
+  it('a chunked JSON snapshot from the new host is drawn at once', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    const node = net.node(HOST);
+    // Enough entities that each JSON snapshot is chunked at 256 bytes.
+    const worldOf = (x: number) => Object.fromEntries(Array.from({ length: 20 }, (_, k) => [`ship-${k}`, { x }]));
+    let world = worldOf(1);
+    const start = () =>
+      hostNetcode<Ship, Move>({
+        transport: node,
+        label: LABEL,
+        maxFrameBytes: 256,
+        now: () => Date.now(),
+        step: () => undefined,
+        snapshot: () => world,
+      });
+    let host = start();
+    const player = joinNetcode<Ship, Move>({ transport: net.node(ALICE), host: HOST, label: LABEL, now: () => Date.now() });
+    // A long-running host: its tick counter is well ahead.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(player.latest()!.entities['ship-0']?.x).toBe(1);
+    expect(player.latest()!.tick).toBeGreaterThan(100);
+    host.close();
+    world = worldOf(2);
+    host = start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(player.latest()!.entities['ship-0']?.x).toBe(2);
+    player.close();
+    host.close();
+  });
+});

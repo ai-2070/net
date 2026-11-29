@@ -241,12 +241,16 @@ export function snapshotFrames<E>(
   maxBytes: number,
   interestVersion = 0,
   epoch?: number,
+  instance?: number,
 ): Frame<E, never>[] {
   // The interest version the view was filtered by, echoed so the player
-  // stops repeating its `w` frame; and the epoch, when the host has one.
+  // stops repeating its `w` frame; the epoch, when the host has one; and
+  // the host's instance, so a player tells a re-created host's reset
+  // ticks from stale ones (NC-05).
   const iv = {
     ...(interestVersion > 0 ? { iv: interestVersion } : {}),
     ...(epoch === undefined ? {} : { ep: epoch }),
+    ...(instance === undefined ? {} : { h: instance }),
   };
   const whole: Frame<E, never> = { n: label, k: 's', tick, t: time, ack, e: entities, ...iv };
   const size = encodeFrame(whole).length;
@@ -633,6 +637,7 @@ export function hostNetcode<E, I>(options: HostNetcodeOptions<E, I>): HostNetcod
         maxFrameBytes,
         player.interestVersion,
         epoch,
+        instance,
       );
       for (const frame of frames) send(peer, player, frame);
     }

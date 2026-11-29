@@ -503,6 +503,13 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
       return;
     }
     if (frame.k !== 's') return;
+    // The same instance fence as a binary frame's (NC-05): a re-created
+    // host's ticks start over, so its frames must not be read against the
+    // old one's newest tick.
+    if (frame.h !== undefined && frame.h !== hostInstance) {
+      if (retiredInstances.has(frame.h)) return;
+      newHostInstance(frame.h);
+    }
     onSnapshot(frame);
   });
 
