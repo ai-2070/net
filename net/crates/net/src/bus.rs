@@ -872,21 +872,30 @@ impl EventBus {
     /// `with_shard → None`.
     ///
     /// The fix:
-    ///   1. Wait for the drain worker we're about to retire to flush
-    ///      the channel, by closing the bus-side sender first.
+    ///   1. Take the bus-side sender out of the map (kept, for step 4).
     ///   2. Call `remove_shard`, which atomically pops the
     ///      ring-buffer remnants and unmaps the shard. The drained
     ///      events come back to us as a `Vec`.
-    ///   3. Hand those events directly to the adapter as a
-    ///      single-shot batch — bypassing the per-shard pipeline
-    ///      that's already being torn down — so they reach durable
-    ///      storage.
+    ///   3. Wait for the drain worker to exit; it sends what it had
+    ///      already popped first.
+    ///   4. Hand the stranded events to the shard's batch worker,
+    ///      behind everything it already holds, then close the
+    ///      channel and wait for the worker.
+    ///
+    /// BUG_AUDIT_2026_11_14 BUS-04: step 4 used to dispatch the
+    /// stranded events itself, at the worker's published sequence,
+    /// after a bounded wait for the worker. A worker that outlived the
+    /// wait (a slow adapter, a long queue) kept forming batches from
+    /// that same sequence, so two batches could share msg-ids (a
+    /// JetStream dedup drop) and the newer events overtook older ones.
+    /// The worker is now the only owner of the shard's sequence space,
+    /// on the timeout path too.
     async fn remove_shard_internal(&self, shard_id: u16) -> Result<(), AdapterError> {
-        // Step 1: drop the bus-side sender. The drain worker still
-        // has its own clone and will keep draining; we want it to
-        // exit when its `with_shard` call returns `None` after
-        // step 2's unmap.
-        self.batch_senders.write().remove(&shard_id);
+        // Step 1: take the bus-side sender out of the map. Not dropped
+        // yet: step 4 sends the stranded events through it. The drain
+        // worker has its own clone and keeps draining until step 2's
+        // unmap makes `with_shard` return `None`.
+        let sender = self.batch_senders.write().remove(&shard_id);
 
         // Step 2: atomically drain whatever's in the ring buffer and
         // unmap. After this, `with_shard(shard_id)` returns `None`
@@ -896,140 +905,194 @@ impl EventBus {
             .remove_shard(shard_id)
             .map_err(|e| AdapterError::Fatal(e.to_string()))?;
 
-        // Step 3: take ownership of the worker handles (move them
-        // OUT of the mutex map so we can `await` them — `await`
-        // consumes a `JoinHandle`). With the bus-side sender already
-        // dropped (step 1) and the shard unmapped (step 2), the
-        // drain worker exits at its next poll and drops its sender
-        // clone, which closes the BatchWorker's `rx`. The
-        // BatchWorker then flushes any pending `current_batch` and
-        // any events still buffered in the channel, dispatches them
-        // via the standard `dispatch_batch` path with their PROPER
-        // `next_sequence` values, and exits.
-        //
-        // Await order: drain first, then batch. The drain worker's
-        // `Some(N>0)` arm `mem::replace`s scratch into a batch and
-        // `sender.send(batch).await`s it; that send must complete
-        // (or fail) before drain breaks. The batch worker's
-        // `Ok(None)` arm runs after the sender drops and flushes
-        // any pending batch. Awaiting in the reverse order would
-        // park here forever: the batch worker's `recv()` only
-        // returns `None` once every sender clone (including the
-        // drain worker's) has dropped.
+        let workers = self.batch_workers.lock().remove(&shard_id);
+        let Some(workers) = workers else {
+            // No worker registered for this shard — shouldn't happen
+            // on the normal scale-down path. Nothing else allocates
+            // its sequences, so dispatch directly from 0.
+            drop(sender);
+            self.dispatch_stranded(shard_id, stranded, 0).await;
+            self.publish_shard_removal(shard_id);
+            return Ok(());
+        };
+
+        // Step 3: await the drain worker. Its `Some(N>0)` arm
+        // `mem::replace`s scratch into a batch and
+        // `sender.send(batch).await`s it; that send completes (or
+        // fails) before it breaks, so its events reach the channel
+        // ahead of the stranded ones.
         //
         // Both awaits are bounded by `2 × adapter_timeout` so a
         // worker parked inside a slow adapter call cannot pin
-        // teardown indefinitely. A timeout leaks the JoinHandle —
-        // acceptable because step 1 already removed the bus-side
-        // sender and step 2 unmapped the shard, so the detached
-        // task can't observe new work and will exit on its next
-        // loop iteration.
-        let workers = self.batch_workers.lock().remove(&shard_id);
-        let final_next_sequence = if let Some(workers) = workers {
-            let bound = self.config.adapter_timeout.saturating_mul(2);
-            match tokio::time::timeout(bound, workers.drain).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        shard_id,
-                        error = %e,
-                        "drain worker JoinHandle errored on await; \
-                         drain worker should have already exited via \
-                         `with_shard -> None`",
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        shard_id,
-                        timeout_ms = bound.as_millis() as u64,
-                        "drain worker did not exit within timeout on remove_shard; detaching",
-                    );
-                }
-            }
-            match tokio::time::timeout(bound, workers.batch).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        shard_id,
-                        error = %e,
-                        "BatchWorker JoinHandle errored on await; \
-                         proceeding with stranded-flush using last \
-                         published next_sequence",
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        shard_id,
-                        timeout_ms = bound.as_millis() as u64,
-                        "BatchWorker did not exit within timeout on remove_shard; detaching",
-                    );
-                }
-            }
-            workers.next_sequence.load(AtomicOrdering::Acquire)
-        } else {
-            // No worker registered for this shard — shouldn't
-            // happen on the normal scale-down path, but defensively
-            // fall back to 0. This branch only activates if a
-            // caller manages to call `remove_shard_internal` for a
-            // shard that was never spawned (or already removed).
-            0
-        };
-
-        // Step 4: flush the stranded ring-buffer events through the
-        // adapter in one shot, using `final_next_sequence` (NOT 0)
-        // as the `sequence_start`. The stranded batch's msg-ids
-        // are `{nonce}:{shard_id}:{final_next_sequence}:{i}` —
-        // strictly past every msg-id the worker emitted. Using 0
-        // would collide with the worker's very first batch
-        // (`{nonce}:{shard_id}:0:{i}`), and JetStream's 2 min dedup
-        // window would silently drop the duplicate.
-        if !stranded.is_empty() {
-            let count = stranded.len();
-            // Use the bus's loaded producer nonce so the stranded
-            // batch's msg-ids share the same producer-identity
-            // segment as everything else this bus has emitted —
-            // critical for cross-process dedup.
-            let batch = crate::event::Batch::with_nonce(
-                shard_id,
-                stranded,
-                final_next_sequence,
-                self.producer_nonce,
-            );
-            let dispatched = dispatch_batch(
-                &*self.adapter,
-                Arc::new(batch),
-                shard_id,
-                self.config.adapter_timeout,
-                self.config.adapter_batch_retries,
-            )
-            .await;
-            if dispatched {
-                self.stats
-                    .batches_dispatched
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                self.stats
-                    .events_dispatched
-                    .fetch_add(count as u64, AtomicOrdering::Relaxed);
-                tracing::info!(
+        // teardown indefinitely. A timed-out worker keeps running:
+        // the shard is unmapped, so it can't observe new work, and
+        // it exits once its channel is drained and closed.
+        let bound = self.config.adapter_timeout.saturating_mul(2);
+        match tokio::time::timeout(bound, workers.drain).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(
                     shard_id,
-                    count,
-                    sequence_start = final_next_sequence,
-                    "Removed shard: flushed stranded ring-buffer events to adapter"
+                    error = %e,
+                    "drain worker JoinHandle errored on await; \
+                     drain worker should have already exited via \
+                     `with_shard -> None`",
                 );
-            } else {
-                self.stats
-                    .events_lost_after_ingest
-                    .fetch_add(count as u64, AtomicOrdering::Relaxed);
-                tracing::error!(
+            }
+            Err(_) => {
+                tracing::warn!(
                     shard_id,
-                    count,
-                    sequence_start = final_next_sequence,
-                    "Removed shard: adapter rejected stranded ring-buffer events; \
-                     events lost"
+                    timeout_ms = bound.as_millis() as u64,
+                    "drain worker did not exit within timeout on remove_shard; detaching",
                 );
             }
         }
 
+        // Step 4: the stranded events join the batch worker's queue,
+        // behind every batch it already holds, so it numbers them
+        // after its own and dispatches them in order. `reserve` first,
+        // so a full channel cannot swallow the events on timeout.
+        let mut undelivered = None;
+        if !stranded.is_empty() {
+            match sender.as_ref() {
+                Some(tx) => match tokio::time::timeout(bound, tx.reserve()).await {
+                    Ok(Ok(permit)) => permit.send(stranded),
+                    // The worker's receiver is gone. Dispatched below,
+                    // once its exit is confirmed.
+                    Ok(Err(_closed)) => undelivered = Some(stranded),
+                    Err(_) => {
+                        // The worker is alive but has not taken a
+                        // batch for the whole bound. Dispatching around
+                        // it would race its sequence allocation (the
+                        // defect), so the events are counted lost.
+                        let count = stranded.len() as u64;
+                        self.stats
+                            .events_lost_after_ingest
+                            .fetch_add(count, AtomicOrdering::Relaxed);
+                        tracing::error!(
+                            shard_id,
+                            count,
+                            timeout_ms = bound.as_millis() as u64,
+                            "Removed shard: batch worker queue stayed full; \
+                             stranded ring-buffer events lost"
+                        );
+                    }
+                },
+                None => undelivered = Some(stranded),
+            }
+        }
+        drop(sender);
+
+        let worker_exited = match tokio::time::timeout(bound, workers.batch).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    shard_id,
+                    error = %e,
+                    "BatchWorker JoinHandle errored on await; \
+                     its last published next_sequence is final",
+                );
+                true
+            }
+            Err(_) => {
+                tracing::warn!(
+                    shard_id,
+                    timeout_ms = bound.as_millis() as u64,
+                    "BatchWorker did not exit within timeout on remove_shard; \
+                     it keeps running and dispatches what it holds",
+                );
+                false
+            }
+        };
+
+        // Events the worker could not take. A direct dispatch is safe
+        // only once the worker has exited: then nothing else allocates
+        // this shard's sequences, and its final published sequence is
+        // strictly past every msg-id it emitted. (Using 0 would collide
+        // with the worker's very first batch, and JetStream's 2 min
+        // dedup window would silently drop the duplicate.)
+        if let Some(events) = undelivered {
+            if worker_exited {
+                let start = workers.next_sequence.load(AtomicOrdering::Acquire);
+                self.dispatch_stranded(shard_id, events, start).await;
+            } else {
+                let count = events.len() as u64;
+                self.stats
+                    .events_lost_after_ingest
+                    .fetch_add(count, AtomicOrdering::Relaxed);
+                tracing::error!(
+                    shard_id,
+                    count,
+                    "Removed shard: batch worker still running and unreachable; \
+                     stranded ring-buffer events lost"
+                );
+            }
+        }
+
+        self.publish_shard_removal(shard_id);
+        Ok(())
+    }
+
+    /// Dispatch stranded ring-buffer events straight to the adapter as
+    /// one batch starting at `sequence_start`. Only for when no batch
+    /// worker can allocate this shard's sequences any more (BUS-04).
+    async fn dispatch_stranded(
+        &self,
+        shard_id: u16,
+        stranded: Vec<crate::event::InternalEvent>,
+        sequence_start: u64,
+    ) {
+        if stranded.is_empty() {
+            return;
+        }
+        let count = stranded.len();
+        // Use the bus's loaded producer nonce so the stranded
+        // batch's msg-ids share the same producer-identity
+        // segment as everything else this bus has emitted —
+        // critical for cross-process dedup.
+        let batch = crate::event::Batch::with_nonce(
+            shard_id,
+            stranded,
+            sequence_start,
+            self.producer_nonce,
+        );
+        let dispatched = dispatch_batch(
+            &*self.adapter,
+            Arc::new(batch),
+            shard_id,
+            self.config.adapter_timeout,
+            self.config.adapter_batch_retries,
+        )
+        .await;
+        if dispatched {
+            self.stats
+                .batches_dispatched
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            self.stats
+                .events_dispatched
+                .fetch_add(count as u64, AtomicOrdering::Relaxed);
+            tracing::info!(
+                shard_id,
+                count,
+                sequence_start,
+                "Removed shard: flushed stranded ring-buffer events to adapter"
+            );
+        } else {
+            self.stats
+                .events_lost_after_ingest
+                .fetch_add(count as u64, AtomicOrdering::Relaxed);
+            tracing::error!(
+                shard_id,
+                count,
+                sequence_start,
+                "Removed shard: adapter rejected stranded ring-buffer events; \
+                 events lost"
+            );
+        }
+    }
+
+    /// The last step of a shard removal: publish the post-remove id set.
+    fn publish_shard_removal(&self, shard_id: u16) {
         // Update poll merger with the post-remove id set.
         // Without this, a default-shards poll (`request.shards == None`)
         // would still iterate `0..num_shards` and skip the live shard
@@ -1047,7 +1110,6 @@ impl EventBus {
         }
 
         tracing::info!(shard_id = shard_id, "Removed shard");
-        Ok(())
     }
 
     /// Try to enter an ingest critical section. Returns `None` if
@@ -4781,6 +4843,134 @@ mod tests {
     ///   3. Calling `remove_shard_internal(0)` — its inner
     ///      `shard_manager.remove_shard` then returns the
     ///      stranded vec, triggering the L832-L859 dispatch.
+    /// BUG_AUDIT_2026_11_14 BUS-04: a batch worker that outlives
+    /// `remove_shard_internal`'s bounded wait keeps sole ownership of
+    /// its shard's sequence space, so the stranded events never share
+    /// msg-ids with a batch the worker forms later.
+    ///
+    /// The adapter takes 800 ms a batch and the wait is 2 s, so the
+    /// wait expires while the worker is dispatching the third of four
+    /// queued batches. Before the fix the stranded batch was dispatched
+    /// from the worker's published sequence (the third batch's end),
+    /// which is exactly where the fourth batch then started: two
+    /// batches covered the same sequence range.
+    #[tokio::test(start_paused = true)]
+    async fn stranded_events_never_reuse_a_detached_workers_sequences() {
+        use crate::config::BatchConfig;
+
+        type Seen = Arc<parking_lot::Mutex<Vec<(u16, u64, u64)>>>;
+        struct SlowRecordingAdapter {
+            seen: Seen,
+        }
+        #[async_trait::async_trait]
+        impl crate::adapter::Adapter for SlowRecordingAdapter {
+            async fn init(&mut self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn on_batch(&self, batch: Arc<Batch>) -> Result<(), AdapterError> {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                self.seen.lock().push((
+                    batch.shard_id,
+                    batch.sequence_start,
+                    batch.events.len() as u64,
+                ));
+                Ok(())
+            }
+            async fn flush(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn poll_shard(
+                &self,
+                _shard_id: u16,
+                _from_id: Option<&str>,
+                _limit: usize,
+            ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
+                Ok(crate::adapter::ShardPollResult::empty())
+            }
+            fn name(&self) -> &'static str {
+                "slow-recording"
+            }
+        }
+
+        let seen: Seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let config = EventBusConfig::builder()
+            .num_shards(2)
+            .ring_buffer_capacity(1024)
+            // Non-adaptive, so a batch closes at `max_size`: every
+            // 5-event Vec the worker receives is one batch.
+            .batch(BatchConfig {
+                min_size: 1,
+                max_size: 5,
+                max_delay: Duration::from_millis(10),
+                adaptive: false,
+                velocity_window: Duration::from_millis(100),
+            })
+            // Each dispatch fits inside it; the remove's wait is 2 s.
+            .adapter_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let adapter = SlowRecordingAdapter { seen: seen.clone() };
+        let bus = EventBus::new_with_adapter(config, Box::new(adapter))
+            .await
+            .unwrap();
+
+        // Four 5-event batches queued at shard 0's worker, as four drain
+        // sweeps would leave them. It works through them at 800 ms each.
+        let tx = bus.batch_senders.read().get(&0).cloned().unwrap();
+        for round in 0..4u64 {
+            let events = (0..5u64)
+                .map(|i| {
+                    crate::event::InternalEvent::new(
+                        bytes::Bytes::from(format!("queued{round}-{i}")),
+                        round * 5 + i,
+                        0,
+                    )
+                })
+                .collect();
+            tx.send(events).await.unwrap();
+        }
+        drop(tx);
+        // Stranded in the ring: `remove_shard` captures these before the
+        // drain worker can run again (no await in between).
+        bus.shard_manager
+            .with_shard(0, |shard| {
+                for i in 0..5 {
+                    shard
+                        .try_push_raw(bytes::Bytes::from(format!("stranded-{i}")))
+                        .unwrap();
+                }
+            })
+            .expect("shard 0 exists");
+        bus.remove_shard_internal(0).await.unwrap();
+
+        // Let the detached worker finish everything it holds.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let mut ranges: Vec<(u64, u64)> = seen
+            .lock()
+            .iter()
+            .filter(|(shard, _, _)| *shard == 0)
+            .map(|&(_, start, len)| (start, start + len))
+            .collect();
+        let delivered: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+        assert_eq!(delivered, 25, "every queued and stranded event delivered");
+        ranges.sort();
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "two shard-0 batches share sequence numbers: {:?} and {:?} \
+                 (all: {ranges:?})",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        bus.shutdown_via_ref().await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn remove_shard_internal_dispatches_stranded_ring_buffer_events() {
         let received = Arc::new(AtomicU64::new(0));
