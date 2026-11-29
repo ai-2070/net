@@ -1622,8 +1622,30 @@ impl MeshOsLoop {
         // accepted, audited ICE `ForceEvictReplica` / `ForceCutover`,
         // which then never reached the dispatcher, even after thaw.
         // They wait now, and run on the first unfrozen pass.
+        //
+        // Reconcile also emits at most one eviction per chain per pass,
+        // so a second force-eviction queued for the same chain is not
+        // emitted on this pass. Those are kept: entries for a chain
+        // this node leads whose `(chain, victim)` was not emitted run
+        // on a later pass. Entries for chains this node does not lead
+        // are dropped as before.
         if !frozen && !self.actual.forced_evictions.is_empty() {
-            self.actual.forced_evictions.clear();
+            let emitted: std::collections::HashSet<(super::event::ChainId, super::event::NodeId)> =
+                actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        super::action::MeshOsAction::RequestEviction { chain, victim } => {
+                            Some((*chain, *victim))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            let this_node = self.config.this_node;
+            let actual = &mut self.actual;
+            let leaders = &actual.replica_leader;
+            actual.forced_evictions.retain(|(chain, victim)| {
+                leaders.get(chain) == Some(&this_node) && !emitted.contains(&(*chain, *victim))
+            });
         }
         // Same pattern for force-cutovers.
         if !frozen && !self.actual.forced_placements.is_empty() {
@@ -1864,6 +1886,43 @@ mod tests {
         );
         assert!(lp.actual.forced_evictions.is_empty());
         assert!(lp.actual.forced_placements.is_empty());
+    }
+
+    /// MOS-03 follow-up: two force-evictions queued for one chain both
+    /// run, one per pass (reconcile emits at most one eviction per
+    /// chain per pass). Before, the second was cleared unexecuted.
+    #[tokio::test]
+    async fn every_queued_force_eviction_for_a_chain_runs() {
+        const CHAIN: ChainId = 0xC0FFEE;
+        let cfg = fast_test_config();
+        let this = cfg.this_node;
+        let MeshOsLoopParts {
+            mesh_loop: mut lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        lp.actual.last_tick = Some(std::time::Instant::now());
+        lp.actual
+            .replicas
+            .insert(CHAIN, std::collections::BTreeSet::from([this, 98, 99]));
+        lp.actual.replica_leader.insert(CHAIN, this);
+        lp.actual.forced_evictions.push((CHAIN, 98));
+        lp.actual.forced_evictions.push((CHAIN, 99));
+
+        let mut evicted = Vec::new();
+        for _ in 0..3 {
+            lp.run_reconcile().await;
+            while let Ok(pending) = actions_rx.try_recv() {
+                if let super::super::action::MeshOsAction::RequestEviction { chain, victim } =
+                    pending.action
+                {
+                    evicted.push((chain, victim));
+                }
+            }
+        }
+        assert_eq!(evicted, vec![(CHAIN, 98), (CHAIN, 99)]);
+        assert!(lp.actual.forced_evictions.is_empty());
     }
 
     #[tokio::test]
