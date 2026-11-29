@@ -33,6 +33,14 @@ struct TargetMigrationState {
     replayed_through: u64,
     /// Events pending replay, keyed by sequence for ordered replay.
     pending_events: BTreeMap<u64, CausalEvent>,
+    /// The highest event sequence received for replay (applied or
+    /// pending), starting at the snapshot's. The final-replay barrier
+    /// compares against it (SUBP-05).
+    received_through: u64,
+    /// An `ActivateTarget` that arrived before the source's final events:
+    /// the frontier it named. Activation runs once `received_through`
+    /// reaches it.
+    deferred_activation: Option<u64>,
     /// Running byte total of `pending_events` payload sizes for
     /// the BufferFull cap below. Tracked alongside the map so the
     /// cap check is O(1) — otherwise a wire-driven OOM would
@@ -68,6 +76,7 @@ impl TargetMigrationState {
                 bytes: self.pending_bytes,
             });
         }
+        self.received_through = self.received_through.max(event.link.sequence);
         if let Some(prev) = self.pending_events.insert(event.link.sequence, event) {
             // Same-seq overwrite — net byte delta is (new - old).
             // Subtract the old size; the new size was already
@@ -268,6 +277,8 @@ impl MigrationTargetHandler {
                 orchestrator_node,
                 phase: MigrationPhase::Restore,
                 replayed_through,
+                received_through: replayed_through,
+                deferred_activation: None,
                 pending_events: BTreeMap::new(),
                 pending_bytes: 0,
                 started_at: Instant::now(),
@@ -415,6 +426,41 @@ impl MigrationTargetHandler {
             return Ok(done.replayed_through);
         }
         Err(MigrationError::DaemonNotFound(daemon_origin))
+    }
+
+    /// Whether events through `through` (the source's final frontier) have
+    /// arrived for `daemon_origin`'s active migration. `true` with no
+    /// active migration: [`Self::activate`] then answers from the
+    /// completed record or reports the origin unknown.
+    pub fn final_replay_arrived(&self, daemon_origin: u64, through: u64) -> bool {
+        self.migrations
+            .get(&daemon_origin)
+            .is_none_or(|entry| entry.lock().received_through >= through)
+    }
+
+    /// Record an `ActivateTarget` that arrived ahead of the source's final
+    /// events (SUBP-05). A later replay that reaches `through` makes
+    /// [`Self::take_ready_activation`] return `true`.
+    pub fn defer_activation(&self, daemon_origin: u64, through: u64) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().deferred_activation = Some(through);
+        }
+    }
+
+    /// `true`, once, when a deferred activation's frontier has been
+    /// reached: the caller then activates and acknowledges.
+    pub fn take_ready_activation(&self, daemon_origin: u64) -> bool {
+        let Some(entry) = self.migrations.get(&daemon_origin) else {
+            return false;
+        };
+        let mut state = entry.lock();
+        match state.deferred_activation {
+            Some(through) if state.received_through >= through => {
+                state.deferred_activation = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Mark migration as complete and move tracking state into the

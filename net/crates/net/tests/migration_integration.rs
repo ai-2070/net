@@ -157,7 +157,7 @@ fn test_orchestrator_full_phase_chain() {
     // Phase 5: Cleanup complete — orchestrator emits ActivateTarget
     let activate = orch.on_cleanup_complete(origin).unwrap();
     match activate {
-        MigrationMessage::ActivateTarget { daemon_origin } => {
+        MigrationMessage::ActivateTarget { daemon_origin, .. } => {
             assert_eq!(daemon_origin, origin);
         }
         _ => panic!("expected ActivateTarget"),
@@ -664,6 +664,7 @@ fn test_subprotocol_handler_cleanup_complete_dispatch() {
     // Send CleanupComplete — should emit ActivateTarget to target.
     let cleanup_msg = MigrationMessage::CleanupComplete {
         daemon_origin: origin,
+        final_through: None,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cleanup_msg).unwrap(), 0x1111)
@@ -671,7 +672,7 @@ fn test_subprotocol_handler_cleanup_complete_dispatch() {
     assert_eq!(outbound.len(), 1);
     assert_eq!(outbound[0].dest_node, 0x2222, "ActivateTarget to target");
     match wire::decode(&outbound[0].payload).unwrap() {
-        MigrationMessage::ActivateTarget { daemon_origin } => {
+        MigrationMessage::ActivateTarget { daemon_origin, .. } => {
             assert_eq!(daemon_origin, origin);
         }
         other => panic!("expected ActivateTarget, got {:?}", other),
@@ -721,6 +722,7 @@ fn test_regression_dispatch_arms_reject_unrelated_from_node() {
     // orchestrator recorded 0x1111 as the source.
     let forged = MigrationMessage::CleanupComplete {
         daemon_origin: origin,
+        final_through: None,
     };
     match handler.handle_message(&wire::encode(&forged).unwrap(), 0x9999) {
         Err(MigrationError::WrongPeer {
@@ -1172,6 +1174,11 @@ fn test_wire_roundtrip_all_message_types() {
         },
         MigrationMessage::CleanupComplete {
             daemon_origin: 0x8888,
+            final_through: None,
+        },
+        MigrationMessage::CleanupComplete {
+            daemon_origin: 0x8889,
+            final_through: Some(42),
         },
         MigrationMessage::MigrationFailed {
             daemon_origin: 0x9999,
@@ -3355,6 +3362,7 @@ fn test_activate_target_without_prior_restore_errors_gracefully() {
 
     let msg = MigrationMessage::ActivateTarget {
         daemon_origin: 0xDEADBEEF,
+        final_through: None,
     };
     let payload = net::adapter::net::compute::orchestrator::wire::encode(&msg).unwrap();
     let result = target.handler.handle_message(&payload, 0x1111);
@@ -3363,4 +3371,181 @@ fn test_activate_target_without_prior_restore_errors_gracefully() {
         "expected DaemonNotFound, got {:?}",
         result
     );
+}
+
+// ============================================================================
+// BUG_AUDIT_2026_11_14 SUBP-05: activation cannot overtake final replay
+// ============================================================================
+
+/// A wire node whose source side accepts `TakeSnapshot` from `orchestrator`.
+fn wire_node_driven_by(node_id: u64, orchestrator: u64) -> WireNode {
+    use net::adapter::net::subprotocol::{MigrationHandlerHooks, MigrationOrchestratorPolicy};
+    let reg = Arc::new(DaemonRegistry::new());
+    let factories = Arc::new(DaemonFactoryRegistry::new());
+    let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
+    let orch = Arc::new(
+        MigrationOrchestrator::new(reg.clone(), node_id).with_source_handler(source.clone()),
+    );
+    let target = Arc::new(MigrationTargetHandler::new_with_factories(
+        reg.clone(),
+        factories.clone(),
+    ));
+    let handler = Arc::new(MigrationSubprotocolHandler::with_hooks(
+        orch.clone(),
+        source,
+        target,
+        node_id,
+        MigrationHandlerHooks {
+            orchestrator_policy: MigrationOrchestratorPolicy::allowlist([orchestrator]),
+            ..Default::default()
+        },
+    ));
+    WireNode {
+        node_id,
+        reg,
+        factories,
+        handler,
+        orch,
+    }
+}
+
+#[test]
+fn activation_waits_for_the_final_replay_it_was_told_about() {
+    use net::adapter::net::compute::orchestrator::wire;
+    use std::collections::VecDeque;
+
+    const O: u64 = 0x1111;
+    const S: u64 = 0x2222;
+    const T: u64 = 0x3333;
+    let orchestrator = WireNode::new(O);
+    let source = wire_node_driven_by(S, O);
+    let target = WireNode::new(T);
+    let (kp, origin) = register_counter_daemon(&source.reg, 0);
+    for seq in 1..=5 {
+        source
+            .reg
+            .deliver(origin, &make_event(0xFFFF, seq))
+            .unwrap();
+    }
+    target
+        .factories
+        .register(kp.clone(), DaemonHostConfig::default(), || {
+            Box::new(CounterDaemon::new())
+        })
+        .unwrap();
+    let nodes: std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>> = [
+        (O, orchestrator.handler.clone()),
+        (S, source.handler.clone()),
+        (T, target.handler.clone()),
+    ]
+    .into_iter()
+    .collect();
+
+    let start = orchestrator.orch.start_migration(origin, S, T).unwrap();
+    let mut queue: VecDeque<(u64, OutboundMigrationMessage)> = start
+        .iter()
+        .map(|m| {
+            (
+                O,
+                OutboundMigrationMessage {
+                    dest_node: S,
+                    payload: wire::encode(m).unwrap(),
+                },
+            )
+        })
+        .collect();
+    // The source's final events to the target ride their own session, and
+    // lose the race against S → O → T activation: held back until the
+    // rest of the protocol has run.
+    let mut late: Vec<(u64, OutboundMigrationMessage)> = Vec::new();
+    let mut buffered = false;
+    let mut steps = 0;
+    loop {
+        let Some((from, msg)) = queue.pop_front().or_else(|| late.pop()) else {
+            break;
+        };
+        steps += 1;
+        assert!(steps < 200, "message pump runaway");
+        let decoded = wire::decode(&msg.payload).unwrap();
+        if from == S
+            && msg.dest_node == T
+            && matches!(decoded, MigrationMessage::BufferedEvents { .. })
+            && !queue.is_empty()
+        {
+            late.push((from, msg));
+            continue;
+        }
+        let out = match nodes[&msg.dest_node].handle_message(&msg.payload, from) {
+            Ok(out) => out,
+            // A late message the target can no longer place.
+            Err(_) => Vec::new(),
+        };
+        // Traffic for the daemon while its snapshot travels: buffered at
+        // the source, sent to the target at cutover.
+        if msg.dest_node == S
+            && !buffered
+            && matches!(decoded, MigrationMessage::TakeSnapshot { .. })
+        {
+            buffered = true;
+            for seq in 6..=8 {
+                assert!(source
+                    .handler
+                    .source_handler()
+                    .buffer_event(origin, make_event(0xFFFF, seq))
+                    .unwrap());
+            }
+        }
+        for o in out {
+            queue.push_back((msg.dest_node, o));
+        }
+    }
+    assert!(buffered);
+    assert!(!source.reg.contains(origin), "the source retired its copy");
+    assert!(target.reg.contains(origin), "the target owns the daemon");
+    // Every event the source accepted reached the target's daemon.
+    assert_eq!(target.reg.stats(origin).unwrap().events_processed, 3);
+    assert!(
+        !orchestrator.orch.is_migrating(origin),
+        "the migration completed"
+    );
+}
+
+#[test]
+fn cleanup_and_activate_carry_the_final_frontier_and_decode_without_it() {
+    use net::adapter::net::compute::orchestrator::wire;
+    for through in [None, Some(0), Some(42)] {
+        let cleanup = wire::decode(
+            &wire::encode(&MigrationMessage::CleanupComplete {
+                daemon_origin: 7,
+                final_through: through,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            cleanup,
+            MigrationMessage::CleanupComplete { daemon_origin: 7, final_through } if final_through == through
+        ));
+        let activate = wire::decode(
+            &wire::encode(&MigrationMessage::ActivateTarget {
+                daemon_origin: 7,
+                final_through: through,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            activate,
+            MigrationMessage::ActivateTarget { daemon_origin: 7, final_through } if final_through == through
+        ));
+    }
+    // A peer from before the field sends the tag and the origin only.
+    let legacy = [&[wire::MSG_CLEANUP_COMPLETE][..], &7u64.to_le_bytes()[..]].concat();
+    assert!(matches!(
+        wire::decode(&legacy).unwrap(),
+        MigrationMessage::CleanupComplete {
+            daemon_origin: 7,
+            final_through: None
+        }
+    ));
 }

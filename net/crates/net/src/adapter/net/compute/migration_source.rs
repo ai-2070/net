@@ -353,6 +353,16 @@ impl MigrationSourceHandler {
         Ok(std::mem::take(&mut state.buffered_events))
     }
 
+    /// The last event sequence this source accepted for `daemon_origin`'s
+    /// migration (0 if none), or `None` with no migration record. Read at
+    /// cutover, before [`Self::cleanup`], and carried to the target as the
+    /// final frontier it must reach before activating (SUBP-05).
+    pub fn final_through(&self, daemon_origin: u64) -> Option<u64> {
+        self.migrations
+            .get(&daemon_origin)
+            .map(|e| e.lock().last_buffered_seq)
+    }
+
     /// Phase 5: Cleanup — unregister daemon from this node.
     ///
     /// Removes the daemon from the local registry and clears migration state.
