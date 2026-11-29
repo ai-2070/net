@@ -138,12 +138,12 @@ Each fix carries a regression test checked to fail with the fix reverted, unless
 
 | Slice | Findings | Proof |
 |---|---|---|
-| C0 | `RELIABLE_SEND_ADMISSION_DESIGN.md`: the admission transition, the owner guard, the receive-side latches, and decision 8 | Reviewed before C1 starts. Includes a baseline benchmark of the send path. |
-| C1 | **RPC-05/06, WIRE-03/04/05/06** (one admission transition) | Interleaving tests with deterministic loss: each audit trigger, followed by delivery of every later reliable packet. |
+| C0 📝 drafted | [`RELIABLE_SEND_ADMISSION_DESIGN.md`](RELIABLE_SEND_ADMISSION_DESIGN.md): the admission transition, the owner guard, the receive-side latches, and decision 8 (decided: sequences continue across a reopen; no wire change, so RPC-04 stays in Phase C, slice C4) | Reviewed before C1 starts. Re-check table at `1c2e2c663`: all findings still present. Baseline benchmark commands are in the doc; the numbers have not been run yet. |
+| C1 | **RPC-05/06, WIRE-05/06** (one admission transition, `admit_tx` + `TxTicket`, for `send_on_stream` and fragment groups). WIRE-14 partly rides along. | Interleaving tests with deterministic loss: each audit trigger, followed by delivery of every later reliable packet; a loom model for RPC-05. The admission benchmark lands first, against the old code. |
 | C2 | **WIRE-07/08** (owner guard: cancellation, failed rollback, partial fragment groups) | Cancel a send at each await point; credit never exceeds the window, and no reserved sequence is left without an owner. |
-| C3 | **WIRE-02, WIRE-01** (batch producers go through admission; acks no longer depend on the byte window) | Lose one datagram from a batch, and it is retransmitted. With `window_bytes = 0` on both ends, data is acked and not retransmitted until retries run out. |
-| C4 | **WIRE-10/11/12** (lifetime carried to delivery; latches for receive-abandoned and send-failed) | Native tests that mirror the leaf's `StreamFailed` and `send_failed` witnesses. |
-| C5 | **RPC-01/02/07** (duplex credit, terminal states waking credit waiters, pump supervision). Medium RPC-08 rides along; RPC-04 is here if decision 8 keeps it off the wire. | The audit's window-of-one triggers for each. |
+| C3 | **WIRE-01/02/03/04** (publish, batch and control producers go through admission; acks no longer depend on the byte window) | Lose one datagram from a batch, and it is retransmitted. With `window_bytes = 0` on both ends, data is acked and not retransmitted until retries run out. The WIRE-03/04 publish triggers each deliver every later reliable packet. |
+| C4 | **WIRE-10/11/12, RPC-04** (lifetime carried to delivery; latches for receive-abandoned and send-failed; sequence continuity across a reopen) | Native tests that mirror the leaf's `StreamFailed` and `send_failed` witnesses; close and reopen on one side, then the peer delivers the next send, whether its receiver kept the stream or is fresh; an eager close that dropped unacked reliable data latches the ID, and reopening it is refused with `StreamError::Failed`; a peer `StreamReset` clears the receive latch. |
+| C5 | **RPC-01/02/07** (duplex credit, terminal states waking credit waiters, pump supervision). Mediums RPC-03 and RPC-08 ride along. Independent of C1–C4. | The audit's window-of-one triggers for each. |
 
 Before/after benchmarks of the send path go in `../performance/`. The Risks section says what happens on a regression.
 
