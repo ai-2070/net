@@ -228,3 +228,87 @@ describe('WORLD-03: a re-offer cannot outlive the destination decision retention
     expect(() => reofferHandoff(west, 'h1', 9_000, T)).toThrow(/may have forgotten its decision/);
   });
 });
+
+describe('WORLD-05: a receiver keeps an action record for as long as its sender may retry', () => {
+  it('a short local actionTiming does not let a long-retrying sender run the action twice', async () => {
+    const mesh = createLocalMesh();
+    const directory: Record<string, string> = { west: A, east: B };
+    let clock = 0;
+    const now = () => clock;
+    // East: a short horizon of its own (give up 500 ms, remember 10 s).
+    let east: RegionState<Ship> = regionState('east', { s1: { hp: 10 } });
+    const eastLink = handoffLink<Ship>({ transport: mesh.node(B), label: LABEL, peerOf: r => directory[r] ?? null });
+    let dropResults = true;
+    const send = eastLink.send.bind(eastLink);
+    (eastLink as { send: typeof eastLink.send }).send = message => {
+      if (dropResults && message.body.k === 'result') return;
+      send(message);
+    };
+    let runs = 0;
+    const eastDriver = regionHandoffs<Ship>({
+      link: eastLink,
+      region: 'east',
+      load: () => east,
+      commit: next => {
+        east = next;
+      },
+      actions: {
+        hit: entities => {
+          runs += 1;
+          return { entities: { ...entities, s1: { hp: entities.s1!.hp - 1 } }, output: 'hit' };
+        },
+      },
+      actionTiming: { retryMs: 50, giveUpMs: 500, handledRetentionMs: 10_000 },
+      tickMs: 10,
+      now,
+    });
+    // West: retries for a minute.
+    let west: RegionState<Ship> = regionState('west', {});
+    const westLink = handoffLink<Ship>({ transport: mesh.node(A), label: LABEL, peerOf: r => directory[r] ?? null });
+    const westDriver = regionHandoffs<Ship>({
+      link: westLink,
+      region: 'west',
+      load: () => west,
+      commit: next => {
+        west = next;
+      },
+      actionTiming: { retryMs: 50, giveUpMs: 60_000, handledRetentionMs: 600_000 },
+      tickMs: 10,
+      now,
+    });
+    const result = westDriver.forward('east', 'hit', null);
+    await until(() => runs === 1);
+    // Every answer is lost for 20 s of east's clock: past its own
+    // retention, well inside west's give-up.
+    for (let k = 0; k < 40; k += 1) {
+      clock += 500;
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    dropResults = false;
+    clock += 100;
+    await expect(result).resolves.toBe('hit');
+    expect(runs).toBe(1);
+    expect(east.entities.s1!.hp).toBe(9);
+    for (const d of [eastDriver, westDriver]) d.close();
+    eastLink.close();
+    westLink.close();
+  });
+
+  it('actionTiming is validated like handoff timing', () => {
+    const mesh = createLocalMesh();
+    const link = handoffLink<Ship>({ transport: mesh.node(A), label: LABEL, peerOf: () => null });
+    let state = regionState<Ship>('west', {});
+    expect(() =>
+      regionHandoffs<Ship>({
+        link,
+        region: 'west',
+        load: () => state,
+        commit: next => {
+          state = next;
+        },
+        actionTiming: { giveUpMs: 1_000, handledRetentionMs: 500 },
+      }),
+    ).toThrow(RangeError);
+    link.close();
+  });
+});

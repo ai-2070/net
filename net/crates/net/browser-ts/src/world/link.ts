@@ -44,6 +44,7 @@ import {
   pruneHandled,
   reofferHandoff,
   retryHandoffs,
+  timing as handoffTiming,
 } from './handoff.js';
 
 /** The structural transport a link uses: `BrowserNode`, a local-mesh node, `meshStoreTransport`. */
@@ -120,7 +121,11 @@ function isBody(value: unknown): value is LinkBody<unknown> {
     case 'refuse':
       return typeof body.reason === 'string';
     case 'act':
-      return typeof body.name === 'string' && 'input' in body;
+      return (
+        typeof body.name === 'string' &&
+        'input' in body &&
+        (body.g === undefined || (typeof body.g === 'number' && Number.isFinite(body.g) && body.g >= 0))
+      );
     case 'result':
       return body.ok === true ? 'output' in body : body.ok === false && typeof body.reason === 'string';
     case 'ghost':
@@ -461,10 +466,9 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       options.link.send({ to, body: frame });
     }
   };
-  const actionTiming = options.actionTiming ?? options.timing;
-  const retryMs = actionTiming?.retryMs ?? 250;
-  const giveUpMs = actionTiming?.giveUpMs ?? 60_000;
-  const retentionMs = actionTiming?.handledRetentionMs ?? 600_000;
+  // Validated like handoff timing (WORLD-05): a host that forgot an
+  // action id it may still be sent would run it twice.
+  const { retryMs, giveUpMs, handledRetentionMs: retentionMs } = handoffTiming(options.actionTiming ?? options.timing);
 
   const stop = options.link.onMessage((body, to) => {
     if (closed) return;
@@ -484,7 +488,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
         let reply: ActionResult | null = null;
         void run(
           state => {
-            const done = onForwardedAction(state, body, now(), options.actions ?? {});
+            const done = onForwardedAction(state, body, now(), options.actions ?? {}, retentionMs);
             reply = done.reply;
             return { state: done.state, send: [{ to: body.from, body: done.reply }], events: [] };
           },
@@ -567,7 +571,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     forward(to, name, input) {
       if (closed) return Promise.reject(new BorderActionError('unresolved', 'the handoff driver is closed'));
       const id = newId();
-      const body: ForwardedAction = { k: 'act', id, from: options.region, name, input };
+      const body: ForwardedAction = { k: 'act', id, from: options.region, name, input, g: giveUpMs };
       return new Promise((resolve, reject) => {
         const at = now();
         forwarded.set(id, { body, to, since: at, sentAt: at, resolve, reject });
@@ -673,6 +677,7 @@ export function parseHandoffLedger<E>(value: unknown, parseEntity: (value: unkno
     if (typeof a.ok !== 'boolean') throw new Error(`act ${id} is malformed`);
     define(acts, id, {
       at: Number(a.at),
+      ...(a.keep === undefined ? {} : { keep: Number(a.keep) }),
       ok: a.ok,
       ...('output' in a ? { output: a.output } : {}),
       ...(typeof a.reason === 'string' ? { reason: a.reason } : {}),

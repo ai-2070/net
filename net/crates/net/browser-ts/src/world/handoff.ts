@@ -139,7 +139,8 @@ export function regionState<E>(region: string, entities: Readonly<Record<string,
   return { region, entities, outgoing: {}, handled: {} };
 }
 
-function timing(options: HandoffTiming = {}): Required<HandoffTiming> {
+/** `options` with its defaults, validated: throws `RangeError` unless `handledRetentionMs > giveUpMs`. */
+export function timing(options: HandoffTiming = {}): Required<HandoffTiming> {
   const retryMs = options.retryMs ?? 250;
   const giveUpMs = options.giveUpMs ?? 60_000;
   const handledRetentionMs = options.handledRetentionMs ?? 600_000;

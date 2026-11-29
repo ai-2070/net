@@ -13,6 +13,13 @@
  *
  * A's pending actions are not persisted: an action A loses in a crash either
  * reached B (and happened once) or did not (and did not happen).
+ *
+ * B must remember an id for as long as A may repeat it. A's horizon rides
+ * with the request (`g`, A's `giveUpMs`), and B keeps that record for at
+ * least `g` plus its own retention. Before, B pruned by its own timing
+ * alone, so a host with a short `actionTiming` forgot an id a
+ * long-retrying neighbour was still sending, and ran it again
+ * (BUG_AUDIT_2026_11_14 WORLD-05).
  */
 
 import type { RegionState } from './handoff.js';
@@ -25,7 +32,15 @@ export interface ForwardedAction {
   readonly from: string;
   readonly name: string;
   readonly input: unknown;
+  /**
+   * How long, ms, the asking region keeps repeating this request (its
+   * `giveUpMs`). Absent from senders before it.
+   */
+  readonly g?: number;
 }
+
+/** The longest sender horizon a target honours, ms: a record is never kept longer than this plus its own retention. */
+export const MAX_ACTION_HORIZON_MS = 3_600_000;
 
 /** B to A: the recorded outcome of one action id, the same every time. */
 export type ActionResult =
@@ -35,6 +50,11 @@ export type ActionResult =
 /** An outcome the target recorded for an action id. */
 export interface ActRecord {
   readonly at: number;
+  /**
+   * Keep the record at least this long after `at`, ms: the sender's horizon
+   * plus the target's retention, when the sender stated one.
+   */
+  readonly keep?: number;
   readonly ok: boolean;
   readonly output?: unknown;
   readonly reason?: string;
@@ -69,6 +89,7 @@ export function onForwardedAction<E>(
   act: ForwardedAction,
   now: number,
   actions: Readonly<Record<string, BorderAction<E>>>,
+  retentionMs?: number,
 ): { readonly state: RegionState<E>; readonly reply: ActionResult } {
   const acts = state.acts ?? {};
   if (has(acts, act.id)) return { state, reply: resultOf(state.region, act.id, acts[act.id]!) };
@@ -91,6 +112,8 @@ export function onForwardedAction<E>(
       record = { at: now, ok: true, output: outcome.output };
     }
   }
+  const horizon = act.g === undefined ? undefined : Math.min(Math.max(0, act.g), MAX_ACTION_HORIZON_MS);
+  if (horizon !== undefined && retentionMs !== undefined) record = { ...record, keep: horizon + retentionMs };
   const nextActs: Record<string, ActRecord> = { ...acts };
   Object.defineProperty(nextActs, act.id, { value: record, enumerable: true, writable: true, configurable: true });
   return { state: { ...state, entities, acts: nextActs }, reply: resultOf(state.region, act.id, record) };
@@ -133,13 +156,16 @@ export function ghostTargets(region: string, x: number, z: number, size: number,
   return out;
 }
 
-/** Forget action records older than `retentionMs` (which must outlast any source's retries). */
+/**
+ * Forget action records older than `retentionMs`, and older than the
+ * record's own `keep` (its sender's horizon plus retention) when it has one.
+ */
 export function pruneActs<E>(state: RegionState<E>, now: number, retentionMs: number): RegionState<E> {
   const acts = state.acts;
   if (acts === undefined) return state;
   let next: Record<string, ActRecord> | null = null;
   for (const [id, record] of Object.entries(acts)) {
-    if (now - record.at > retentionMs) {
+    if (now - record.at > Math.max(retentionMs, record.keep ?? 0)) {
       next ??= { ...acts };
       delete next[id];
     }
