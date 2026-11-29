@@ -174,6 +174,24 @@ pub fn holder_of(fold: &super::Fold<ReservationFold>, resource_id: ResourceId) -
     })
 }
 
+/// [`holder_of`], but only while the holder's entry is unexpired: the
+/// sweeper removes an expired entry up to a sweep interval late, and
+/// [`holder_of`] reports its holder until then. A renewal must not win a
+/// lease that has already lapsed (GANG-01 review follow-up).
+pub fn live_holder_of(
+    fold: &super::Fold<ReservationFold>,
+    resource_id: ResourceId,
+) -> Option<NodeId> {
+    let now = std::time::Instant::now();
+    fold.with_state_query(|state| {
+        state
+            .entries
+            .get(&resource_id)
+            .filter(|entry| entry.expires_at > now)
+            .and_then(|entry| entry.payload.state.holder())
+    })
+}
+
 /// Marker type for the [`FoldKind`] impl. `ReservationFold`
 /// itself carries no state — that lives in the
 /// [`super::Fold`] instance parameterized by this type.

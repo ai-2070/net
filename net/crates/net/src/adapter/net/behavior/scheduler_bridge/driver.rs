@@ -96,8 +96,8 @@ fn event_to_signal(event: DaemonLifecycleEvent) -> (DaemonRef, DaemonLifecycleSi
 /// Applies Projection 3 to the workflow as daemon signals arrive. On each
 /// signal it computes the transition and writes it to the task chain —
 /// `FailStep` calls `WorkflowAdapter::fail`, driving the task `Failed`,
-/// which fires the `AfterTerminal` failure policy, and releases the held
-/// claim from the registry.
+/// which fires the `AfterTerminal` failure policy. The held claim is kept
+/// until `tick` sees the failure applied (GANG-03), and released then.
 struct BridgeLifecycleObserver {
     bridge: Arc<Mutex<SchedulerBridge>>,
     workflow: Arc<WorkflowAdapter>,
@@ -251,8 +251,13 @@ impl SchedulerBridgeDriver {
             bridge.settle_failures(&guard)
         };
         for task in retry {
-            if self.workflow.fail(task).is_ok() {
-                self.bridge.lock().on_fail_requested(task, true);
+            match self.workflow.fail(task) {
+                Ok(_) => self.bridge.lock().on_fail_requested(task, true),
+                Err(e) => tracing::warn!(
+                    task,
+                    error = %e,
+                    "scheduler bridge: failure append failed again; will retry"
+                ),
             }
         }
 
