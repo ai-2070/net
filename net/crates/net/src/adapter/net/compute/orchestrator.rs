@@ -250,8 +250,21 @@ pub mod wire {
     /// its own (SUBP-04). The source refuses to buffer anything larger,
     /// at acceptance, rather than drain it at cutover with no way to
     /// ship it.
-    pub const MAX_BUFFERED_EVENT_PAYLOAD: usize =
-        MAX_MIGRATION_MESSAGE_BYTES - BUFFERED_EVENTS_FIXED_BYTES - BUFFERED_EVENT_OVERHEAD_BYTES;
+    ///
+    /// The smaller of what one packet holds and what the decoder accepts
+    /// for one buffered payload (`MAX_SNAPSHOT_CHUNK_SIZE`): above the
+    /// latter the target refuses the whole message, so an event the packet
+    /// could carry was still lost.
+    pub const MAX_BUFFERED_EVENT_PAYLOAD: usize = {
+        let packet = MAX_MIGRATION_MESSAGE_BYTES
+            - BUFFERED_EVENTS_FIXED_BYTES
+            - BUFFERED_EVENT_OVERHEAD_BYTES;
+        if packet < super::MAX_SNAPSHOT_CHUNK_SIZE {
+            packet
+        } else {
+            super::MAX_SNAPSHOT_CHUNK_SIZE
+        }
+    };
 
     /// Split `events` into `BufferedEvents` messages that each encode
     /// within [`MAX_MIGRATION_MESSAGE_BYTES`], keeping their order.

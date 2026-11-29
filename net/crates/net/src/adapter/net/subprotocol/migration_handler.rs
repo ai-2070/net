@@ -925,14 +925,13 @@ impl MigrationSubprotocolHandler {
                 // live without them drops them: `replay_events` refuses
                 // after cutover and the source has already retired its copy
                 // (BUG_AUDIT_2026_11_14 SUBP-05). Until events through the
-                // source's frontier have arrived, the activation waits; the
+                // source's frontier have been applied, the activation waits; the
                 // `BufferedEvents` arm completes it.
                 if let Some(through) = final_through {
-                    if !self
+                    if self
                         .target_handler
-                        .final_replay_arrived(daemon_origin, through)
+                        .defer_activation_unless_replayed(daemon_origin, through)
                     {
-                        self.target_handler.defer_activation(daemon_origin, through);
                         tracing::debug!(
                             origin = format!("{daemon_origin:#x}"),
                             final_through = through,
