@@ -54,6 +54,50 @@ pub enum GroupHealth {
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 
+/// Unregisters, when dropped, the hosts a group constructor registered,
+/// unless the constructor finished and called [`commit`](Self::commit).
+///
+/// BUG_AUDIT_2026_11_14 CGRP-06: a constructor that failed partway (more
+/// members requested than placement candidates, say) returned through `?`
+/// and left the members it had already registered behind. The caller got
+/// no group object to clean them up through, and a deterministic retry
+/// then collided with them. Only hosts this constructor registered are
+/// tracked: `DaemonRegistry::register` refuses an existing origin, so a
+/// tracked origin is always this call's own.
+pub(crate) struct ConstructionRollback<'a> {
+    registry: &'a crate::adapter::net::compute::registry::DaemonRegistry,
+    registered: Vec<u64>,
+}
+
+impl<'a> ConstructionRollback<'a> {
+    pub(crate) fn new(
+        registry: &'a crate::adapter::net::compute::registry::DaemonRegistry,
+    ) -> Self {
+        Self {
+            registry,
+            registered: Vec::new(),
+        }
+    }
+
+    /// Record a host this constructor registered.
+    pub(crate) fn track(&mut self, origin_hash: u64) {
+        self.registered.push(origin_hash);
+    }
+
+    /// The constructor finished: keep every registered host.
+    pub(crate) fn commit(mut self) {
+        self.registered.clear();
+    }
+}
+
+impl Drop for ConstructionRollback<'_> {
+    fn drop(&mut self) {
+        for origin in self.registered.drain(..) {
+            let _ = self.registry.unregister(origin);
+        }
+    }
+}
+
 /// Errors from group operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupError {

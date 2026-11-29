@@ -169,6 +169,9 @@ impl StandbyGroup {
         let mut used_nodes: HashSet<u64> = HashSet::new();
         let requirements = daemon_factory().requirements();
 
+        // CGRP-06: a constructor that fails partway unregisters the
+        // hosts it registered, and only those.
+        let mut rollback = super::group_coord::ConstructionRollback::new(registry);
         for index in 0..config.member_count {
             let keypair = super::replica_group::derive_replica_keypair(&config.group_seed, index);
             let origin_hash = keypair.origin_hash();
@@ -183,6 +186,7 @@ impl StandbyGroup {
             let daemon = daemon_factory();
             let host = DaemonHost::new(daemon, keypair, config.host_config.clone());
             registry.register(host)?;
+            rollback.track(origin_hash);
 
             coord.add_member(MemberInfo {
                 index,
@@ -209,6 +213,7 @@ impl StandbyGroup {
             });
         }
 
+        rollback.commit();
         Ok(Self {
             group_id,
             config,
@@ -648,6 +653,9 @@ impl StandbyGroup {
         let optional = prototype.optional_capabilities();
         drop(prototype);
 
+        // CGRP-06: a constructor that fails partway unregisters the
+        // hosts it registered, and only those.
+        let mut rollback = super::group_coord::ConstructionRollback::new(registry);
         for index in 0..config.member_count {
             let keypair = super::replica_group::derive_replica_keypair(&config.group_seed, index);
             let origin_hash = keypair.origin_hash();
@@ -674,6 +682,7 @@ impl StandbyGroup {
             let daemon = daemon_factory();
             let host = DaemonHost::new(daemon, keypair, config.host_config.clone());
             registry.register(host)?;
+            rollback.track(origin_hash);
 
             coord.add_member(MemberInfo {
                 index,
@@ -700,6 +709,7 @@ impl StandbyGroup {
             });
         }
 
+        rollback.commit();
         Ok(Self {
             group_id,
             config,
