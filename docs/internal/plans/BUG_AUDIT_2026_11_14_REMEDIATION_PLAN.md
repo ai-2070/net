@@ -2,7 +2,7 @@
 
 ## Status
 
-In progress. **Phases A and B done 2026-11-28** on branch `fixes` (PR #1488). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". Phases C–F not started. No release target yet; each phase can ship on its own.
+In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design is drafted on branch `audit-phase-c` and awaits review. Phases E and F not started. No release target yet; each phase can ship on its own.
 
 ## The gap
 
@@ -151,9 +151,22 @@ Before/after benchmarks of the send path go in `../performance/`. The Risks sect
 
 | Slice | Findings | Proof |
 |---|---|---|
-| D1 | The owned-teardown helper | Unit test: cancel the first waiter, and a second waiter gets the same terminal result. |
-| D2 | **BUS-01/04/05.** BUS-02/03 ride along (shared terminal result, flush errors kept). | Abort `shutdown_via_ref()` at each await, then a second call completes. A late producer sending to a removed shard is refused. |
-| D3 | **MOS-01/03.** AGG-10 and MOS-13 ride along. | Timed shutdown leaves no detached task; ICE force operations accepted before a freeze are applied or explicitly refused. |
+| D1 ✅ `6f15ae30d` | The owned-teardown helper | Unit test: cancel the first waiter, and a second waiter gets the same terminal result. |
+| D2 ✅ `609ead0af` `a473ae9c6` `c553ebbb1` `4400a5dc1` | **BUS-01/04/05.** BUS-02/03 ride along (shared terminal result, flush errors kept). | Abort `shutdown_via_ref()` at each await, then a second call completes. A late producer sending to a removed shard is refused. |
+| D3 ✅ `7d5e2c9d4` `5ef9843c1` `ab2d4ed5c` `a1e969e4d` | **MOS-01/03.** AGG-10 and MOS-13 ride along. | Timed shutdown leaves no detached task; ICE force operations accepted before a freeze are applied or explicitly refused. |
+
+#### Phase D as landed (2026-11-29)
+
+All nine findings were still present at `1c2e2c663`. Each fix has a regression test checked to fail without it.
+
+- **D1.** `OwnedTeardown<T>` (`src/owned_teardown.rs`, crate-private): `start_with(prepare, on_join_error)` runs `prepare` under a start lock and spawns the future it returns. A supervisor task publishes the outcome into a `watch`, and maps a panic or abort to a result, so no waiter hangs.
+- **D2 BUS-01/02.** Not every step could move into the task. The in-flight-ingest gate still runs in the caller: it holds nothing, and a resumed gate keeps the first caller's deadline. One synchronous step then takes the scaling monitor, workers and senders, and spawns the rest. BUS-02 is the same commit, because the shared outcome is the fix. Tests: cancel on first poll, during flush, during adapter shutdown; every caller gets the adapter's shutdown error.
+- **D2 BUS-03.** Decision: a flush failure is the outcome unless shutdown failed too.
+- **D2 BUS-04.** The design differs from the add-shard rollback's earlier fix, which skipped the stranded dispatch and counted the events lost. Here the stranded events go into the worker's own channel behind its queue, so nothing is lost unless the worker stays unreachable for the whole bound. The witness queues four batches at an 800 ms adapter, so the 2 s wait expires mid-queue.
+- **D2 BUS-05.** A `retired` flag, set under the final-drain lock and checked under the same lock by `ingest`, `ingest_raw` (now one `push_routed`) and `ingest_raw_batch`. A `cfg(test)` hook runs the whole scale-down between a producer's table load and its shard lock.
+- **D3 MOS-01/13.** Handles are awaited by reference, so `Drop` aborts on a timeout or a cancellation. The `Shutdown` publish is bounded and turns into `LoopTimeout`. The MOS-13 witness stalls the loop with a probe that uses `block_in_place`; a plain blocking probe stalled the test runtime's timers.
+- **D3 AGG-10.** An abort-on-drop guard around the handle; a timeout aborts and joins.
+- **D3 MOS-03.** Decision: preserve until thaw. Execution through the freeze is the alternative.
 
 ### Phase E: the remaining Highs, by subsystem
 
