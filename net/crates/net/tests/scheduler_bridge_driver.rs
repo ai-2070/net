@@ -61,8 +61,9 @@ async fn driver_tick_publishes_and_a_crash_fails_the_task() {
     );
     assert_eq!(report.down, 0, "an empty snapshot marks no host down");
 
-    // A daemon crash for task 1's daemon fails the step and releases the
-    // claim (the observed-up path, Projection 3).
+    // A daemon crash for task 1's daemon fails the step; the claim is
+    // released once the failure is applied (the observed-up path,
+    // Projection 3).
     let observer = driver.lifecycle_observer();
     let d = daemon_ref(1);
     observer.observe(DaemonLifecycleEvent::Crashed {
@@ -88,9 +89,12 @@ async fn driver_tick_publishes_and_a_crash_fails_the_task() {
         Some(TaskStatus::Failed),
         "the crash drove the task Failed"
     );
+    // BUG_AUDIT_2026_11_14 GANG-03: the crash keeps the claim (and its
+    // pin) until the failure is applied; the next tick then releases it.
+    driver.tick();
     assert!(
         driver.on_released(1).is_none(),
-        "the crash already released the claim",
+        "the tick after the applied failure released the claim",
     );
 }
 
