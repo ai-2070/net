@@ -18,7 +18,40 @@ use crate::config::{AdapterConfig, BatchConfig, EventBusConfig};
 use crate::consumer::{ConsumeRequest, ConsumeResponse, PollMerger};
 use crate::error::{AdapterError, ConsumerError, IngestionError, IngestionResult};
 use crate::event::{Batch, Event, RawEvent};
+use crate::owned_teardown::OwnedTeardown;
 use crate::shard::{BatchWorker, ScalingDecision, ShardManager, ShardMetrics};
+
+/// How a shutdown teardown ended, shared by every caller. The error is
+/// behind an `Arc` because [`AdapterError`] is not `Clone`; each caller
+/// gets its own copy through [`replay_outcome`].
+type ShutdownOutcome = Result<(), Arc<AdapterError>>;
+
+/// Everything the shutdown teardown task owns. Taken from the bus in one
+/// synchronous step, so no await can leave it half taken.
+struct TeardownParts {
+    scaling_monitor: Option<JoinHandle<()>>,
+    workers: std::collections::HashMap<u16, ShardWorkers>,
+    senders: std::collections::HashMap<u16, mpsc::Sender<Vec<crate::event::InternalEvent>>>,
+    adapter: Arc<dyn Adapter>,
+    stats: Arc<EventBusStats>,
+    adapter_timeout: Duration,
+    /// `(stranded, ingested, dispatched)` at the in-flight deadline, if
+    /// the gate hit it. See the post-drain reconciliation.
+    deadline_snapshot: Option<(u64, u64, u64)>,
+}
+
+/// One caller's copy of the shared shutdown outcome.
+fn replay_outcome(outcome: ShutdownOutcome) -> Result<(), AdapterError> {
+    outcome.map_err(|error| match &*error {
+        AdapterError::Transient(m) => AdapterError::Transient(m.clone()),
+        AdapterError::Fatal(m) => AdapterError::Fatal(m.clone()),
+        AdapterError::Backpressure => AdapterError::Backpressure,
+        AdapterError::Connection(m) => AdapterError::Connection(m.clone()),
+        AdapterError::Shutdown => AdapterError::Shutdown,
+        // `serde_json::Error` is not `Clone`; keep its message.
+        AdapterError::Serialization(e) => AdapterError::Fatal(format!("serialization error: {e}")),
+    })
+}
 
 #[cfg(feature = "jetstream")]
 use crate::adapter::JetStreamAdapter;
@@ -120,11 +153,18 @@ pub struct EventBus {
     /// sticky affinity, and the cold reader (`shutdown` wait-for-
     /// zero) sums slots.
     in_flight_ingests: StripedInFlight,
-    /// Set to `true` after `shutdown()` runs to completion. `Drop`
-    /// uses this to detect "dropped without an awaited shutdown" —
-    /// in that case events still in the ring buffers / mpsc channels
-    /// are silently lost (see `Drop` impl).
-    shutdown_completed: AtomicBool,
+    /// The shutdown teardown, run as its own task, and its outcome.
+    /// BUG_AUDIT_2026_11_14 BUS-01/02: a caller's future only waits on
+    /// it, so cancelling one caller neither stops the teardown nor stops
+    /// a later caller from seeing it finish; every caller gets the same
+    /// outcome. `Drop` uses `is_started` to detect "dropped without a
+    /// shutdown": in that case events still in the ring buffers / mpsc
+    /// channels are silently lost (see `Drop` impl).
+    teardown: OwnedTeardown<ShutdownOutcome>,
+    /// The in-flight-ingest gate's deadline, fixed by the first caller
+    /// to reach it. Kept here so a caller resuming a cancelled shutdown
+    /// waits out the same 5 s window, not a fresh one.
+    in_flight_deadline: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// Configuration.
     config: EventBusConfig,
     /// Statistics.
@@ -460,7 +500,8 @@ impl EventBus {
             shutdown,
             drain_finalize_ready,
             in_flight_ingests: StripedInFlight::new(),
-            shutdown_completed: AtomicBool::new(false),
+            teardown: OwnedTeardown::new(),
+            in_flight_deadline: parking_lot::Mutex::new(None),
             config,
             stats,
             producer_nonce,
@@ -1421,79 +1462,89 @@ impl EventBus {
     /// Useful for callers that hold the bus behind `Arc<EventBus>`
     /// (e.g., the SDK, where `subscribe` perpetuates an Arc clone
     /// into every `EventStream`) and therefore cannot satisfy
-    /// `Arc::try_unwrap`. Idempotent: the first caller does the
-    /// work; concurrent or subsequent callers wait for the
-    /// `shutdown_completed` flag and return `Ok(())`.
+    /// `Arc::try_unwrap`.
+    ///
+    /// Idempotent and safe to cancel. The teardown runs as its own task
+    /// (BUG_AUDIT_2026_11_14 BUS-01): dropping this future, on an
+    /// application timeout say, ends only this caller's wait; the
+    /// teardown carries on, and the next call waits for the same one.
+    /// Every caller gets the same outcome, an adapter error included
+    /// (BUS-02).
+    ///
+    /// The caller that sets the shutdown flag waits for the teardown
+    /// however long it takes. A later caller waits at most 10 s and then
+    /// gets `AdapterError::Transient`: the bus is shutting down but has
+    /// not finished (CR-25).
     pub async fn shutdown_via_ref(&self) -> Result<(), AdapterError> {
-        // 1. CAS the shutdown flag false→true. SeqCst pairs with
+        // CAS the shutdown flag false→true. SeqCst pairs with
         // `try_enter_ingest`'s shutdown check — any producer that
         // observed the previous `false` and is mid-push has its
         // `in_flight_ingests` increment ordered before this store
         // (the CAS-success branch is a release of the new `true`),
-        // and so will be visible to the wait below.
-        //
-        // If the CAS loses (someone else — typically a concurrent
-        // call or `Drop` — already flipped the flag), spin until
-        // they finish. We can't run the rest of the body because
-        // workers/senders may already be partially torn down.
-        if self
+        // and so will be visible to the in-flight gate.
+        let first = self
             .shutdown
             .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
-            .is_err()
-        {
-            // Bound the wait so a `Drop`-only path (which sets
-            // `shutdown=true` but never sets `shutdown_completed`)
-            // doesn't spin forever.
-            //
-            // Distinguish the two outcomes for callers. If
-            // `shutdown_completed` flips inside the window, we
-            // return `Ok(())` and the caller can be sure the first
-            // caller finished. If the deadline fires first, we
-            // surface `AdapterError::Transient(_)` — the bus IS
-            // being shut down (the flag is set), but completion is
-            // not yet observable; the caller can treat this as
-            // "another thread is working on it, retry the
-            // is_shutdown_completed() poll if you need a hard
-            // barrier."
-            //
-            // Returning `Ok(())` in both branches would let
-            // shutdown-done assumptions silently drift under a slow
-            // adapter (`adapter_timeout` default 30 s > the 10 s
-            // spin deadline), letting subsequent code observe a
-            // partially-shut-down bus.
-            // 10s in production builds; overridable via the
-            // `_TEST_OVERRIDE_SHUTDOWN_VIA_REF_DEADLINE` thread-local
-            // in test builds so the slow-first-caller test doesn't
-            // need to wall-clock-wait for the full deadline. The
-            // override is `#[cfg(test)]`-only; production cargo
-            // builds compile out the override entirely.
-            let deadline_dur = shutdown_via_ref_spin_deadline();
-            // Use `tokio::time::Instant` so tests using
-            // `tokio::time::pause()` virtualize this clock too.
-            // Pre-fix `std::time::Instant` was wall-clock and
-            // ignored `pause()`, breaking timeout-bounded tests
-            // that wanted to fast-forward the spin deadline.
-            let deadline = tokio::time::Instant::now() + deadline_dur;
-            while !self.shutdown_completed.load(AtomicOrdering::Acquire) {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(AdapterError::Transient(
-                        "shutdown_via_ref: another caller is mid-shutdown; \
-                         deadline elapsed before shutdown_completed \
-                         flipped. The bus IS shutting down; poll \
-                         is_shutdown_completed() if you need a hard \
-                         barrier."
-                            .into(),
-                    ));
-                }
-                // `yield_now` re-queues immediately and keeps the
-                // task hot, starving the workers we're waiting on
-                // under contention. A short `sleep` parks the task
-                // and lets the runtime schedule the workers.
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-            return Ok(());
+            .is_ok();
+        if first {
+            self.start_teardown().await;
+            return replay_outcome(self.teardown.wait().await);
         }
 
+        // A later caller. It may have to start the teardown itself: the
+        // first caller can be cancelled before it got that far (BUS-01).
+        //
+        // Bound the wait and distinguish the two outcomes (CR-25). If
+        // the teardown finishes inside the window, the caller gets its
+        // outcome. If the deadline fires first, it gets
+        // `AdapterError::Transient(_)`: the bus IS being shut down, but
+        // completion is not yet observable. Returning `Ok(())` there
+        // would let shutdown-done assumptions silently drift under a
+        // slow adapter (`adapter_timeout` default 30 s > the 10 s
+        // deadline). 10 s in production builds; `cfg(test)` builds can
+        // override it so the slow-first-caller test doesn't wall-clock
+        // wait.
+        let waited = tokio::time::timeout(shutdown_via_ref_spin_deadline(), async {
+            self.start_teardown().await;
+            self.teardown.wait().await
+        })
+        .await;
+        match waited {
+            Ok(outcome) => replay_outcome(outcome),
+            Err(_) => Err(AdapterError::Transient(
+                "shutdown_via_ref: another caller is mid-shutdown; \
+                 deadline elapsed before the teardown finished. The bus IS \
+                 shutting down; poll is_shutdown_completed() if you need a \
+                 hard barrier."
+                    .into(),
+            )),
+        }
+    }
+
+    /// Start the owned teardown, unless it has started.
+    ///
+    /// First the in-flight-ingest gate, then one synchronous step that
+    /// takes everything the teardown needs and spawns it. Cancel-safe:
+    /// the gate holds nothing, and a later call resumes it against the
+    /// same deadline.
+    async fn start_teardown(&self) {
+        if self.teardown.is_started() {
+            return;
+        }
+        let deadline_snapshot = self.await_in_flight_ingests().await;
+        self.teardown.start_with(
+            || Self::run_teardown(self.take_teardown_parts(deadline_snapshot)),
+            |error| {
+                Err(Arc::new(AdapterError::Fatal(format!(
+                    "shutdown teardown task failed: {error}"
+                ))))
+            },
+        );
+    }
+
+    /// The in-flight-ingest gate. Returns the deadline snapshot if the
+    /// gate gave up waiting.
+    async fn await_in_flight_ingests(&self) -> Option<(u64, u64, u64)> {
         // 1a. Wait for in-flight ingests to drain BEFORE the drain
         // workers do their final ring-buffer sweep. Otherwise a
         // producer that observed `shutdown=false` could push *after*
@@ -1527,7 +1578,10 @@ impl EventBus {
         // `tokio::time::pause()` virtualize this 5-second
         // deadline too — pre-fix the `std::time::Instant`
         // was wall-clock and ignored the test's paused clock.
-        let in_flight_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let in_flight_deadline = *self
+            .in_flight_deadline
+            .lock()
+            .get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_secs(5));
         // Snapshot of `(stranded, ingested, dispatched)` at the
         // deadline — Some(...) iff we hit the deadline path. The
         // post-drain reconciliation reads this to compute the
@@ -1571,7 +1625,12 @@ impl EventBus {
             // re-queuing immediately starves their progress.
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+        deadline_snapshot
+    }
 
+    /// Release the drain-finalize gate and take everything the teardown
+    /// owns. Synchronous, so it cannot be cancelled halfway.
+    fn take_teardown_parts(&self, deadline_snapshot: Option<(u64, u64, u64)>) -> TeardownParts {
         // 1b. Release the drain-finalize gate.
         //
         // Pre-fix used `Ordering::Release` for this store
@@ -1605,15 +1664,38 @@ impl EventBus {
         self.drain_finalize_ready
             .store(true, AtomicOrdering::SeqCst);
 
+        TeardownParts {
+            scaling_monitor: self.scaling_monitor.lock().take(),
+            workers: std::mem::take(&mut *self.batch_workers.lock()),
+            // Moved, not dropped yet: the batch channels must stay open
+            // until every drain worker has finished (step 3 below).
+            senders: std::mem::take(&mut *self.batch_senders.write()),
+            adapter: Arc::clone(&self.adapter),
+            stats: Arc::clone(&self.stats),
+            adapter_timeout: self.config.adapter_timeout,
+            deadline_snapshot,
+        }
+    }
+
+    /// The teardown proper. It runs as its own task (BUS-01) and owns
+    /// everything it touches, so no caller's cancellation can stop it
+    /// partway or detach the workers it awaits.
+    async fn run_teardown(parts: TeardownParts) -> ShutdownOutcome {
+        let TeardownParts {
+            scaling_monitor,
+            workers,
+            senders,
+            adapter,
+            stats,
+            adapter_timeout,
+            deadline_snapshot,
+        } = parts;
+
         // Stop the scaling monitor first — it's independent of the
         // ingestion path and just needs to observe the flag.
-        let scaling_handle = self.scaling_monitor.lock().take();
-        if let Some(handle) = scaling_handle {
+        if let Some(handle) = scaling_monitor {
             let _ = handle.await;
         }
-
-        // Take workers without holding the lock across await.
-        let workers = std::mem::take(&mut *self.batch_workers.lock());
 
         // 2. Await drain workers. Each one pops a final batch (up
         //    to 10k events) from its ring buffer, sends it on the
@@ -1657,7 +1739,7 @@ impl EventBus {
         //    drain-worker sender clones (already dropped above)
         //    are gone too. Without this, batch workers would block
         //    on `recv().await` forever.
-        drop(std::mem::take(&mut *self.batch_senders.write()));
+        drop(senders);
 
         // 4. Await batch workers. They drain their channel until
         //    `recv() = None`, flush, and exit.
@@ -1679,16 +1761,19 @@ impl EventBus {
         }
 
         // Flush and shutdown adapter (with timeout to prevent hanging)
-        let timeout = self.config.adapter_timeout;
-        if tokio::time::timeout(timeout, self.adapter.flush())
+        let timeout = adapter_timeout;
+        if tokio::time::timeout(timeout, adapter.flush())
             .await
             .is_err()
         {
             tracing::error!("Adapter flush timed out during shutdown");
         }
-        let result = tokio::time::timeout(timeout, self.adapter.shutdown())
+        // A timed-out adapter shutdown is this teardown's outcome. It no
+        // longer returns early: the reconciliation below still runs, and
+        // the outcome is still published to every caller.
+        let result = tokio::time::timeout(timeout, adapter.shutdown())
             .await
-            .map_err(|_| AdapterError::Fatal("adapter shutdown timed out".into()))?;
+            .unwrap_or_else(|_| Err(AdapterError::Fatal("adapter shutdown timed out".into())));
 
         // Post-drain reconciliation for the lossy-shutdown path.
         //
@@ -1717,7 +1802,7 @@ impl EventBus {
         // but never reached `shard_manager.ingest()` — those are
         // the genuinely-lost events we should account for.
         if let Some((stranded, ingested_at_deadline, _dispatched_at_deadline)) = deadline_snapshot {
-            let ingested_after = self.stats.events_ingested.load(AtomicOrdering::Acquire);
+            let ingested_after = stats.events_ingested.load(AtomicOrdering::Acquire);
             let post_deadline_ingests = ingested_after.saturating_sub(ingested_at_deadline);
             // Known under-count window: a producer that completed
             // `shard_manager.ingest()` and bumped `events_ingested`
@@ -1746,7 +1831,7 @@ impl EventBus {
                 // `shard_manager.ingest()`, so their events were never
                 // counted in `events_ingested` (and `actual_drops`
                 // counts ingest calls, not events).
-                self.stats
+                stats
                     .events_dropped
                     .fetch_add(actual_drops, AtomicOrdering::Relaxed);
             } else {
@@ -1760,7 +1845,7 @@ impl EventBus {
                 // `true` against `events_dropped == 0` for any
                 // deadline-triggered shutdown whose drain
                 // happened to catch up.
-                self.stats
+                stats
                     .shutdown_was_lossy
                     .store(false, AtomicOrdering::Release);
             }
@@ -1775,9 +1860,7 @@ impl EventBus {
             );
         }
 
-        // Mark shutdown as completed so Drop knows not to warn.
-        self.shutdown_completed.store(true, AtomicOrdering::Release);
-        result
+        result.map_err(Arc::new)
     }
 
     /// True once `shutdown` / `shutdown_via_ref` has signaled — does
@@ -1788,10 +1871,12 @@ impl EventBus {
         self.shutdown.load(AtomicOrdering::Acquire)
     }
 
-    /// True once `shutdown` / `shutdown_via_ref` has fully drained
-    /// workers and the adapter shutdown returned (success path only).
+    /// True once the shutdown teardown has finished: workers drained and
+    /// the adapter's shutdown returned or timed out. This says the
+    /// teardown is over, not that it succeeded; `shutdown_via_ref`
+    /// returns its outcome, the same one to every caller (BUS-02).
     pub fn is_shutdown_completed(&self) -> bool {
-        self.shutdown_completed.load(AtomicOrdering::Acquire)
+        self.teardown.is_finished()
     }
 
     /// Get shard metrics (if dynamic scaling is enabled).
@@ -1950,10 +2035,11 @@ impl Drop for EventBus {
         // adapter's `flush()` and `shutdown()` won't run, so durable
         // backends never see them. We can't fix that from `Drop` (no
         // async), but we *can* surface the data-loss risk loudly so
-        // it doesn't hide. The check is bounded to "shutdown was
-        // never started"; an in-progress shutdown is fine because the
-        // call site is awaiting it.
-        if !self.shutdown_completed.load(AtomicOrdering::Acquire) {
+        // it doesn't hide. The check is bounded to "the teardown was
+        // never started"; a started one is fine whether or not anyone
+        // still awaits it, because it runs as its own task and
+        // finishes the drain and the adapter calls (BUS-01).
+        if !self.teardown.is_started() {
             // Count events still sitting in shard ring buffers. They
             // are stranded — the drain workers will see `shutdown =
             // true` and exit without flushing, the adapter's
@@ -3648,6 +3734,167 @@ mod tests {
         // eventually complete.
         let _ = first_caller.await.unwrap();
         assert!(bus.is_shutdown_completed());
+    }
+
+    /// An adapter whose flush and shutdown take a while, for the
+    /// cancelled-shutdown tests (BUG_AUDIT_2026_11_14 BUS-01/02/03).
+    struct StagedAdapter {
+        received: Arc<AtomicU64>,
+        flush_calls: Arc<AtomicU64>,
+        shutdown_calls: Arc<AtomicU64>,
+        flush_delay: Duration,
+        shutdown_delay: Duration,
+        flush_error: Option<&'static str>,
+        shutdown_error: Option<&'static str>,
+    }
+
+    impl StagedAdapter {
+        fn new(flush_delay: Duration, shutdown_delay: Duration) -> Self {
+            Self {
+                received: Arc::new(AtomicU64::new(0)),
+                flush_calls: Arc::new(AtomicU64::new(0)),
+                shutdown_calls: Arc::new(AtomicU64::new(0)),
+                flush_delay,
+                shutdown_delay,
+                flush_error: None,
+                shutdown_error: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::adapter::Adapter for StagedAdapter {
+        async fn init(&mut self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn on_batch(&self, batch: Arc<Batch>) -> Result<(), AdapterError> {
+            self.received
+                .fetch_add(batch.events.len() as u64, AtomicOrdering::SeqCst);
+            Ok(())
+        }
+        async fn flush(&self) -> Result<(), AdapterError> {
+            self.flush_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            tokio::time::sleep(self.flush_delay).await;
+            match self.flush_error {
+                Some(m) => Err(AdapterError::Fatal(m.into())),
+                None => Ok(()),
+            }
+        }
+        async fn shutdown(&self) -> Result<(), AdapterError> {
+            self.shutdown_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            tokio::time::sleep(self.shutdown_delay).await;
+            match self.shutdown_error {
+                Some(m) => Err(AdapterError::Fatal(m.into())),
+                None => Ok(()),
+            }
+        }
+        async fn poll_shard(
+            &self,
+            _shard_id: u16,
+            _from_id: Option<&str>,
+            _limit: usize,
+        ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
+            Ok(crate::adapter::ShardPollResult::empty())
+        }
+        fn name(&self) -> &'static str {
+            "staged"
+        }
+        async fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    async fn staged_bus(adapter: StagedAdapter) -> EventBus {
+        let config = EventBusConfig::builder()
+            .num_shards(2)
+            .ring_buffer_capacity(1024)
+            .adapter_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        EventBus::new_with_adapter(config, Box::new(adapter))
+            .await
+            .unwrap()
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-01: a shutdown whose caller is cancelled
+    /// at any await still finishes, and a second call returns its
+    /// outcome. Cancelled on its first poll (the in-flight gate), during
+    /// the adapter flush, and during the adapter shutdown.
+    ///
+    /// Before the fix the teardown ran inside the caller's future, so the
+    /// cancellation stopped it where it was. The second call lost the
+    /// flag CAS and waited for a completion that could never come, then
+    /// returned `Transient` at its deadline.
+    #[tokio::test]
+    async fn a_cancelled_shutdown_still_finishes_and_a_second_call_returns_its_outcome() {
+        let _override_guard = super::shutdown_deadline_override_lock().await;
+        // Well past the teardown's ~400 ms, far short of the production 10 s.
+        super::set_shutdown_via_ref_spin_deadline_for_test(3_000);
+
+        for cancel_after in [None, Some(100u64), Some(300)] {
+            let adapter =
+                StagedAdapter::new(Duration::from_millis(200), Duration::from_millis(200));
+            let received = adapter.received.clone();
+            let flushes = adapter.flush_calls.clone();
+            let shutdowns = adapter.shutdown_calls.clone();
+            let bus = staged_bus(adapter).await;
+            for i in 0..64 {
+                bus.ingest(Event::new(json!({ "i": i }))).unwrap();
+            }
+
+            match cancel_after {
+                // Poll once, then drop: cancelled at its first await.
+                None => {
+                    let mut first = Box::pin(bus.shutdown_via_ref());
+                    assert!(futures::poll!(first.as_mut()).is_pending());
+                }
+                Some(ms) => {
+                    let cancelled =
+                        tokio::time::timeout(Duration::from_millis(ms), bus.shutdown_via_ref())
+                            .await;
+                    assert!(cancelled.is_err(), "cancel at {ms} ms: still running");
+                }
+            }
+
+            let second = bus.shutdown_via_ref().await;
+            assert!(
+                second.is_ok(),
+                "cancel at {cancel_after:?}: a second call must see the teardown \
+                 finish, got {second:?}"
+            );
+            assert!(bus.is_shutdown_completed());
+            assert_eq!(
+                received.load(AtomicOrdering::SeqCst),
+                64,
+                "every event delivered"
+            );
+            assert_eq!(flushes.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(shutdowns.load(AtomicOrdering::SeqCst), 1);
+        }
+
+        super::set_shutdown_via_ref_spin_deadline_for_test(0);
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-02: an adapter shutdown error is the
+    /// outcome for every caller, not only the first. Before the fix a
+    /// later caller saw `shutdown_completed` and returned `Ok(())`.
+    #[tokio::test]
+    async fn every_shutdown_caller_gets_the_adapter_shutdown_error() {
+        let mut adapter = StagedAdapter::new(Duration::ZERO, Duration::ZERO);
+        adapter.shutdown_error = Some("backend refused close");
+        let bus = staged_bus(adapter).await;
+
+        let first = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&first, Err(AdapterError::Fatal(m)) if m == "backend refused close"),
+            "{first:?}"
+        );
+        assert!(bus.is_shutdown_completed(), "the teardown is over");
+        let later = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&later, Err(AdapterError::Fatal(m)) if m == "backend refused close"),
+            "a later caller must get the same error, got {later:?}"
+        );
     }
 
     /// Regression: BUG_REPORT.md #6 — `shutdown()` must deliver every
