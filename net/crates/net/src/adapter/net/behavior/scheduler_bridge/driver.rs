@@ -246,7 +246,9 @@ impl SchedulerBridgeDriver {
         let retry = {
             let state = self.workflow.state();
             let guard = state.read();
-            self.bridge.lock().settle_failures(&guard)
+            let mut bridge = self.bridge.lock();
+            bridge.prune_bindings(&guard);
+            bridge.settle_failures(&guard)
         };
         for task in retry {
             if self.workflow.fail(task).is_ok() {
