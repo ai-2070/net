@@ -27,6 +27,7 @@ use ::net::adapter::net::compute::{
 use crate::compute::DaemonRuntime;
 use crate::groups::common::{GroupHealth, MemberInfo, RequestContext};
 use crate::groups::error::GroupError;
+use crate::groups::fence::{fence_after_registration, require_ready};
 
 /// Configuration for a replica group.
 #[derive(Debug, Clone)]
@@ -100,6 +101,7 @@ impl ReplicaGroup {
         let registry = runtime.registry_arc();
         let core =
             CoreReplicaGroup::spawn(config.into(), move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(runtime, core.replicas())?;
         Ok(Self {
             inner: Arc::new(Mutex::new(core)),
             runtime: runtime.clone(),
@@ -128,6 +130,7 @@ impl ReplicaGroup {
     /// The kind is fixed at spawn time and not accepted as a
     /// parameter — see [`ReplicaGroup::kind`] for the rationale.
     pub fn scale_to(&self, n: u8) -> Result<(), GroupError> {
+        require_ready(&self.runtime)?;
         let factory = self
             .runtime
             .factory_for_kind_pub(&self.kind)
@@ -136,6 +139,7 @@ impl ReplicaGroup {
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
         guard.scale_to(n, move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(&self.runtime, guard.replicas())?;
         Ok(())
     }
 
@@ -145,6 +149,7 @@ impl ReplicaGroup {
     /// Returns the list of replica indices that were replaced.
     /// Reuses the group's spawn kind; no external parameter.
     pub fn on_node_failure(&self, failed_node_id: u64) -> Result<Vec<u8>, GroupError> {
+        require_ready(&self.runtime)?;
         let factory = self
             .runtime
             .factory_for_kind_pub(&self.kind)
@@ -154,6 +159,7 @@ impl ReplicaGroup {
         let mut guard = self.inner.lock();
         let replaced =
             guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(&self.runtime, guard.replicas())?;
         Ok(replaced)
     }
 

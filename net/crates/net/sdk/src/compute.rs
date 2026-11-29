@@ -1828,6 +1828,12 @@ impl DaemonRuntime {
     pub(crate) fn is_ready_pub(&self) -> bool {
         self.state() == State::Ready
     }
+
+    /// True once `shutdown` has begun. Used by the group lifecycle fence
+    /// (`groups::fence`, CGRP-07).
+    pub(crate) fn is_shutting_down_pub(&self) -> bool {
+        self.state() == State::ShuttingDown
+    }
 }
 
 /// Handle to a running daemon. Clone-safe; dropping does not stop

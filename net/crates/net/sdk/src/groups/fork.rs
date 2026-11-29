@@ -17,6 +17,7 @@ use ::net::adapter::net::compute::{
 use crate::compute::DaemonRuntime;
 use crate::groups::common::{ForkRecord, GroupHealth, MemberInfo, RequestContext};
 use crate::groups::error::GroupError;
+use crate::groups::fence::{fence_after_registration, require_ready};
 
 /// Configuration for a fork group.
 #[derive(Debug, Clone)]
@@ -80,6 +81,7 @@ impl ForkGroup {
             &scheduler,
             &registry,
         )?;
+        fence_after_registration(runtime, core.members())?;
         Ok(Self {
             inner: Arc::new(Mutex::new(core)),
             runtime: runtime.clone(),
@@ -98,6 +100,7 @@ impl ForkGroup {
     }
 
     pub fn scale_to(&self, n: u8) -> Result<(), GroupError> {
+        require_ready(&self.runtime)?;
         let factory = self
             .runtime
             .factory_for_kind_pub(&self.kind)
@@ -106,10 +109,12 @@ impl ForkGroup {
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
         guard.scale_to(n, move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(&self.runtime, guard.members())?;
         Ok(())
     }
 
     pub fn on_node_failure(&self, failed_node_id: u64) -> Result<Vec<u8>, GroupError> {
+        require_ready(&self.runtime)?;
         let factory = self
             .runtime
             .factory_for_kind_pub(&self.kind)
@@ -117,7 +122,10 @@ impl ForkGroup {
         let scheduler = self.runtime.scheduler_arc();
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
-        Ok(guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry)?)
+        let replaced =
+            guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(&self.runtime, guard.members())?;
+        Ok(replaced)
     }
 
     pub fn on_node_recovery(&self, recovered_node_id: u64) {

@@ -44,6 +44,7 @@ use ::net::adapter::net::state::causal::CausalEvent;
 use crate::compute::{DaemonRuntime, ObserverHandle};
 use crate::groups::common::{GroupHealth, MemberInfo, MemberRole};
 use crate::groups::error::GroupError;
+use crate::groups::fence::{fence_after_registration, require_ready};
 
 /// Configuration for a standby group.
 #[derive(Debug, Clone)]
@@ -123,6 +124,7 @@ impl StandbyGroup {
         let registry = runtime.registry_arc();
         let core =
             CoreStandbyGroup::spawn(config.into(), move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(runtime, core.members())?;
         let inner = Arc::new(Mutex::new(core));
 
         // Install the replay-buffer observer on the active's origin
@@ -218,6 +220,7 @@ impl StandbyGroup {
     /// `origin_hash`. If only standbys were affected, returns
     /// `None` — the caller can re-sync those standbys later.
     pub fn on_node_failure(&self, failed_node_id: u64) -> Result<Option<u64>, GroupError> {
+        require_ready(&self.runtime)?;
         let factory = self
             .runtime
             .factory_for_kind_pub(&self.kind)
@@ -227,6 +230,7 @@ impl StandbyGroup {
         let mut guard = self.inner.lock();
         let result =
             guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(&self.runtime, guard.members())?;
         // If the active was the one that failed, the core returns
         // the promoted member's new origin — rebind the observer so
         // replay buffering follows the new active, under the group lock

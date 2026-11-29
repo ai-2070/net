@@ -343,3 +343,26 @@ async fn standby_group_buffers_events_without_manual_hook() {
         "expected 3 buffered events from automatic observer",
     );
 }
+
+/// BUG_AUDIT_2026_11_14 CGRP-07: a group mutation after its runtime shut
+/// down registers nothing. Before the fix `scale_to` re-populated the
+/// drained registry with hosts `deliver` refuses to use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_mutations_after_runtime_shutdown_register_nothing() {
+    let rt = runtime_with_peers(4).await;
+    let group = ReplicaGroup::spawn(&rt, "noop", replica_config(2, 0x31)).expect("spawn replica");
+    assert_eq!(rt.daemon_count(), 2);
+
+    rt.shutdown().await.expect("shutdown");
+    assert_eq!(rt.daemon_count(), 0, "shutdown drains the registry");
+
+    assert!(
+        group.scale_to(4).is_err(),
+        "scale-up after shutdown is refused"
+    );
+    assert!(
+        group.on_node_failure(0x1000_0000_0000_0001).is_err(),
+        "replacement after shutdown is refused"
+    );
+    assert_eq!(rt.daemon_count(), 0, "nothing was re-registered");
+}
