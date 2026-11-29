@@ -18,7 +18,40 @@ use crate::config::{AdapterConfig, BatchConfig, EventBusConfig};
 use crate::consumer::{ConsumeRequest, ConsumeResponse, PollMerger};
 use crate::error::{AdapterError, ConsumerError, IngestionError, IngestionResult};
 use crate::event::{Batch, Event, RawEvent};
+use crate::owned_teardown::OwnedTeardown;
 use crate::shard::{BatchWorker, ScalingDecision, ShardManager, ShardMetrics};
+
+/// How a shutdown teardown ended, shared by every caller. The error is
+/// behind an `Arc` because [`AdapterError`] is not `Clone`; each caller
+/// gets its own copy through [`replay_outcome`].
+type ShutdownOutcome = Result<(), Arc<AdapterError>>;
+
+/// Everything the shutdown teardown task owns. Taken from the bus in one
+/// synchronous step, so no await can leave it half taken.
+struct TeardownParts {
+    scaling_monitor: Option<JoinHandle<()>>,
+    workers: std::collections::HashMap<u16, ShardWorkers>,
+    senders: std::collections::HashMap<u16, mpsc::Sender<Vec<crate::event::InternalEvent>>>,
+    adapter: Arc<dyn Adapter>,
+    stats: Arc<EventBusStats>,
+    adapter_timeout: Duration,
+    /// `(stranded, ingested, dispatched)` at the in-flight deadline, if
+    /// the gate hit it. See the post-drain reconciliation.
+    deadline_snapshot: Option<(u64, u64, u64)>,
+}
+
+/// One caller's copy of the shared shutdown outcome.
+fn replay_outcome(outcome: ShutdownOutcome) -> Result<(), AdapterError> {
+    outcome.map_err(|error| match &*error {
+        AdapterError::Transient(m) => AdapterError::Transient(m.clone()),
+        AdapterError::Fatal(m) => AdapterError::Fatal(m.clone()),
+        AdapterError::Backpressure => AdapterError::Backpressure,
+        AdapterError::Connection(m) => AdapterError::Connection(m.clone()),
+        AdapterError::Shutdown => AdapterError::Shutdown,
+        // `serde_json::Error` is not `Clone`; keep its message.
+        AdapterError::Serialization(e) => AdapterError::Fatal(format!("serialization error: {e}")),
+    })
+}
 
 #[cfg(feature = "jetstream")]
 use crate::adapter::JetStreamAdapter;
@@ -120,11 +153,18 @@ pub struct EventBus {
     /// sticky affinity, and the cold reader (`shutdown` wait-for-
     /// zero) sums slots.
     in_flight_ingests: StripedInFlight,
-    /// Set to `true` after `shutdown()` runs to completion. `Drop`
-    /// uses this to detect "dropped without an awaited shutdown" —
-    /// in that case events still in the ring buffers / mpsc channels
-    /// are silently lost (see `Drop` impl).
-    shutdown_completed: AtomicBool,
+    /// The shutdown teardown, run as its own task, and its outcome.
+    /// BUG_AUDIT_2026_11_14 BUS-01/02: a caller's future only waits on
+    /// it, so cancelling one caller neither stops the teardown nor stops
+    /// a later caller from seeing it finish; every caller gets the same
+    /// outcome. `Drop` uses `is_started` to detect "dropped without a
+    /// shutdown": in that case events still in the ring buffers / mpsc
+    /// channels are silently lost (see `Drop` impl).
+    teardown: OwnedTeardown<ShutdownOutcome>,
+    /// The in-flight-ingest gate's deadline, fixed by the first caller
+    /// to reach it. Kept here so a caller resuming a cancelled shutdown
+    /// waits out the same 5 s window, not a fresh one.
+    in_flight_deadline: parking_lot::Mutex<Option<tokio::time::Instant>>,
     /// Configuration.
     config: EventBusConfig,
     /// Statistics.
@@ -460,7 +500,8 @@ impl EventBus {
             shutdown,
             drain_finalize_ready,
             in_flight_ingests: StripedInFlight::new(),
-            shutdown_completed: AtomicBool::new(false),
+            teardown: OwnedTeardown::new(),
+            in_flight_deadline: parking_lot::Mutex::new(None),
             config,
             stats,
             producer_nonce,
@@ -831,164 +872,255 @@ impl EventBus {
     /// `with_shard → None`.
     ///
     /// The fix:
-    ///   1. Wait for the drain worker we're about to retire to flush
-    ///      the channel, by closing the bus-side sender first.
+    ///   1. Take the bus-side sender out of the map (kept, for step 4).
     ///   2. Call `remove_shard`, which atomically pops the
     ///      ring-buffer remnants and unmaps the shard. The drained
     ///      events come back to us as a `Vec`.
-    ///   3. Hand those events directly to the adapter as a
-    ///      single-shot batch — bypassing the per-shard pipeline
-    ///      that's already being torn down — so they reach durable
-    ///      storage.
+    ///   3. Wait for the drain worker to exit; it sends what it had
+    ///      already popped first.
+    ///   4. Hand the stranded events to the shard's batch worker,
+    ///      behind everything it already holds, then close the
+    ///      channel and wait for the worker.
+    ///
+    /// BUG_AUDIT_2026_11_14 BUS-04: step 4 used to dispatch the
+    /// stranded events itself, at the worker's published sequence,
+    /// after a bounded wait for the worker. A worker that outlived the
+    /// wait (a slow adapter, a long queue) kept forming batches from
+    /// that same sequence, so two batches could share msg-ids (a
+    /// JetStream dedup drop) and the newer events overtook older ones.
+    /// The worker is now the only owner of the shard's sequence space,
+    /// on the timeout path too.
     async fn remove_shard_internal(&self, shard_id: u16) -> Result<(), AdapterError> {
-        // Step 1: drop the bus-side sender. The drain worker still
-        // has its own clone and will keep draining; we want it to
-        // exit when its `with_shard` call returns `None` after
-        // step 2's unmap.
-        self.batch_senders.write().remove(&shard_id);
+        // Step 0: claim the shard's workers. The shutdown teardown
+        // takes every shard's workers too, so the claim is made under
+        // the workers lock and only while no shutdown has begun.
+        // Shutdown sets its flag before its teardown takes the map, so
+        // either this removal owns the workers from here on, or the
+        // teardown does and the shard is left for it to drain. Without
+        // this a removal racing shutdown found no workers and
+        // dispatched the stranded events from sequence 0 while the
+        // teardown's worker for the shard was still allocating
+        // sequences.
+        let workers = {
+            let mut map = self.batch_workers.lock();
+            if self.shutdown.load(AtomicOrdering::SeqCst) {
+                return Err(AdapterError::Shutdown);
+            }
+            map.remove(&shard_id)
+        };
+
+        // Step 1: take the bus-side sender out of the map. Not dropped
+        // yet: step 4 sends the stranded events through it. The drain
+        // worker has its own clone and keeps draining until step 2's
+        // unmap makes `with_shard` return `None`.
+        let sender = self.batch_senders.write().remove(&shard_id);
 
         // Step 2: atomically drain whatever's in the ring buffer and
         // unmap. After this, `with_shard(shard_id)` returns `None`
         // and the drain worker exits at its next poll.
-        let stranded = self
-            .shard_manager
-            .remove_shard(shard_id)
-            .map_err(|e| AdapterError::Fatal(e.to_string()))?;
+        let stranded = match self.shard_manager.remove_shard(shard_id) {
+            Ok(stranded) => stranded,
+            Err(e) => {
+                // Nothing was removed (no dynamic-scaling mapper): put
+                // the shard's pieces back.
+                if let Some(workers) = workers {
+                    self.batch_workers.lock().insert(shard_id, workers);
+                }
+                if let Some(sender) = sender {
+                    self.batch_senders.write().insert(shard_id, sender);
+                }
+                return Err(AdapterError::Fatal(e.to_string()));
+            }
+        };
 
-        // Step 3: take ownership of the worker handles (move them
-        // OUT of the mutex map so we can `await` them — `await`
-        // consumes a `JoinHandle`). With the bus-side sender already
-        // dropped (step 1) and the shard unmapped (step 2), the
-        // drain worker exits at its next poll and drops its sender
-        // clone, which closes the BatchWorker's `rx`. The
-        // BatchWorker then flushes any pending `current_batch` and
-        // any events still buffered in the channel, dispatches them
-        // via the standard `dispatch_batch` path with their PROPER
-        // `next_sequence` values, and exits.
-        //
-        // Await order: drain first, then batch. The drain worker's
-        // `Some(N>0)` arm `mem::replace`s scratch into a batch and
-        // `sender.send(batch).await`s it; that send must complete
-        // (or fail) before drain breaks. The batch worker's
-        // `Ok(None)` arm runs after the sender drops and flushes
-        // any pending batch. Awaiting in the reverse order would
-        // park here forever: the batch worker's `recv()` only
-        // returns `None` once every sender clone (including the
-        // drain worker's) has dropped.
+        let Some(workers) = workers else {
+            // No worker registered for this shard, and no shutdown
+            // took it (step 0) — shouldn't happen on the normal
+            // scale-down path. Nothing else allocates its sequences,
+            // so dispatch directly from 0.
+            drop(sender);
+            self.dispatch_stranded(shard_id, stranded, 0).await;
+            self.publish_shard_removal(shard_id);
+            return Ok(());
+        };
+
+        // Step 3: await the drain worker. Its `Some(N>0)` arm
+        // `mem::replace`s scratch into a batch and
+        // `sender.send(batch).await`s it; that send completes (or
+        // fails) before it breaks, so its events reach the channel
+        // ahead of the stranded ones.
         //
         // Both awaits are bounded by `2 × adapter_timeout` so a
         // worker parked inside a slow adapter call cannot pin
-        // teardown indefinitely. A timeout leaks the JoinHandle —
-        // acceptable because step 1 already removed the bus-side
-        // sender and step 2 unmapped the shard, so the detached
-        // task can't observe new work and will exit on its next
-        // loop iteration.
-        let workers = self.batch_workers.lock().remove(&shard_id);
-        let final_next_sequence = if let Some(workers) = workers {
-            let bound = self.config.adapter_timeout.saturating_mul(2);
-            match tokio::time::timeout(bound, workers.drain).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        shard_id,
-                        error = %e,
-                        "drain worker JoinHandle errored on await; \
-                         drain worker should have already exited via \
-                         `with_shard -> None`",
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        shard_id,
-                        timeout_ms = bound.as_millis() as u64,
-                        "drain worker did not exit within timeout on remove_shard; detaching",
-                    );
-                }
-            }
-            match tokio::time::timeout(bound, workers.batch).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        shard_id,
-                        error = %e,
-                        "BatchWorker JoinHandle errored on await; \
-                         proceeding with stranded-flush using last \
-                         published next_sequence",
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        shard_id,
-                        timeout_ms = bound.as_millis() as u64,
-                        "BatchWorker did not exit within timeout on remove_shard; detaching",
-                    );
-                }
-            }
-            workers.next_sequence.load(AtomicOrdering::Acquire)
-        } else {
-            // No worker registered for this shard — shouldn't
-            // happen on the normal scale-down path, but defensively
-            // fall back to 0. This branch only activates if a
-            // caller manages to call `remove_shard_internal` for a
-            // shard that was never spawned (or already removed).
-            0
-        };
-
-        // Step 4: flush the stranded ring-buffer events through the
-        // adapter in one shot, using `final_next_sequence` (NOT 0)
-        // as the `sequence_start`. The stranded batch's msg-ids
-        // are `{nonce}:{shard_id}:{final_next_sequence}:{i}` —
-        // strictly past every msg-id the worker emitted. Using 0
-        // would collide with the worker's very first batch
-        // (`{nonce}:{shard_id}:0:{i}`), and JetStream's 2 min dedup
-        // window would silently drop the duplicate.
-        if !stranded.is_empty() {
-            let count = stranded.len();
-            // Use the bus's loaded producer nonce so the stranded
-            // batch's msg-ids share the same producer-identity
-            // segment as everything else this bus has emitted —
-            // critical for cross-process dedup.
-            let batch = crate::event::Batch::with_nonce(
-                shard_id,
-                stranded,
-                final_next_sequence,
-                self.producer_nonce,
-            );
-            let dispatched = dispatch_batch(
-                &*self.adapter,
-                Arc::new(batch),
-                shard_id,
-                self.config.adapter_timeout,
-                self.config.adapter_batch_retries,
-            )
-            .await;
-            if dispatched {
-                self.stats
-                    .batches_dispatched
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                self.stats
-                    .events_dispatched
-                    .fetch_add(count as u64, AtomicOrdering::Relaxed);
-                tracing::info!(
+        // teardown indefinitely. A timed-out worker keeps running:
+        // the shard is unmapped, so it can't observe new work, and
+        // it exits once its channel is drained and closed.
+        let bound = self.config.adapter_timeout.saturating_mul(2);
+        match tokio::time::timeout(bound, workers.drain).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(
                     shard_id,
-                    count,
-                    sequence_start = final_next_sequence,
-                    "Removed shard: flushed stranded ring-buffer events to adapter"
+                    error = %e,
+                    "drain worker JoinHandle errored on await; \
+                     drain worker should have already exited via \
+                     `with_shard -> None`",
                 );
-            } else {
-                self.stats
-                    .events_lost_after_ingest
-                    .fetch_add(count as u64, AtomicOrdering::Relaxed);
-                tracing::error!(
+            }
+            Err(_) => {
+                tracing::warn!(
                     shard_id,
-                    count,
-                    sequence_start = final_next_sequence,
-                    "Removed shard: adapter rejected stranded ring-buffer events; \
-                     events lost"
+                    timeout_ms = bound.as_millis() as u64,
+                    "drain worker did not exit within timeout on remove_shard; detaching",
                 );
             }
         }
 
+        // Step 4: the stranded events join the batch worker's queue,
+        // behind every batch it already holds, so it numbers them
+        // after its own and dispatches them in order. `reserve` first,
+        // so a full channel cannot swallow the events on timeout.
+        let mut undelivered = None;
+        if !stranded.is_empty() {
+            match sender.as_ref() {
+                Some(tx) => match tokio::time::timeout(bound, tx.reserve()).await {
+                    Ok(Ok(permit)) => permit.send(stranded),
+                    // The worker's receiver is gone. Dispatched below,
+                    // once its exit is confirmed.
+                    Ok(Err(_closed)) => undelivered = Some(stranded),
+                    Err(_) => {
+                        // The worker is alive but has not taken a
+                        // batch for the whole bound. Dispatching around
+                        // it would race its sequence allocation (the
+                        // defect), so the events are counted lost.
+                        let count = stranded.len() as u64;
+                        self.stats
+                            .events_lost_after_ingest
+                            .fetch_add(count, AtomicOrdering::Relaxed);
+                        tracing::error!(
+                            shard_id,
+                            count,
+                            timeout_ms = bound.as_millis() as u64,
+                            "Removed shard: batch worker queue stayed full; \
+                             stranded ring-buffer events lost"
+                        );
+                    }
+                },
+                None => undelivered = Some(stranded),
+            }
+        }
+        drop(sender);
+
+        let worker_exited = match tokio::time::timeout(bound, workers.batch).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    shard_id,
+                    error = %e,
+                    "BatchWorker JoinHandle errored on await; \
+                     its last published next_sequence is final",
+                );
+                true
+            }
+            Err(_) => {
+                tracing::warn!(
+                    shard_id,
+                    timeout_ms = bound.as_millis() as u64,
+                    "BatchWorker did not exit within timeout on remove_shard; \
+                     it keeps running and dispatches what it holds",
+                );
+                false
+            }
+        };
+
+        // Events the worker could not take. A direct dispatch is safe
+        // only once the worker has exited: then nothing else allocates
+        // this shard's sequences, and its final published sequence is
+        // strictly past every msg-id it emitted. (Using 0 would collide
+        // with the worker's very first batch, and JetStream's 2 min
+        // dedup window would silently drop the duplicate.)
+        if let Some(events) = undelivered {
+            if worker_exited {
+                let start = workers.next_sequence.load(AtomicOrdering::Acquire);
+                self.dispatch_stranded(shard_id, events, start).await;
+            } else {
+                let count = events.len() as u64;
+                self.stats
+                    .events_lost_after_ingest
+                    .fetch_add(count, AtomicOrdering::Relaxed);
+                tracing::error!(
+                    shard_id,
+                    count,
+                    "Removed shard: batch worker still running and unreachable; \
+                     stranded ring-buffer events lost"
+                );
+            }
+        }
+
+        self.publish_shard_removal(shard_id);
+        Ok(())
+    }
+
+    /// Dispatch stranded ring-buffer events straight to the adapter as
+    /// one batch starting at `sequence_start`. Only for when no batch
+    /// worker can allocate this shard's sequences any more (BUS-04).
+    async fn dispatch_stranded(
+        &self,
+        shard_id: u16,
+        stranded: Vec<crate::event::InternalEvent>,
+        sequence_start: u64,
+    ) {
+        if stranded.is_empty() {
+            return;
+        }
+        let count = stranded.len();
+        // Use the bus's loaded producer nonce so the stranded
+        // batch's msg-ids share the same producer-identity
+        // segment as everything else this bus has emitted —
+        // critical for cross-process dedup.
+        let batch = crate::event::Batch::with_nonce(
+            shard_id,
+            stranded,
+            sequence_start,
+            self.producer_nonce,
+        );
+        let dispatched = dispatch_batch(
+            &*self.adapter,
+            Arc::new(batch),
+            shard_id,
+            self.config.adapter_timeout,
+            self.config.adapter_batch_retries,
+        )
+        .await;
+        if dispatched {
+            self.stats
+                .batches_dispatched
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            self.stats
+                .events_dispatched
+                .fetch_add(count as u64, AtomicOrdering::Relaxed);
+            tracing::info!(
+                shard_id,
+                count,
+                sequence_start,
+                "Removed shard: flushed stranded ring-buffer events to adapter"
+            );
+        } else {
+            self.stats
+                .events_lost_after_ingest
+                .fetch_add(count as u64, AtomicOrdering::Relaxed);
+            tracing::error!(
+                shard_id,
+                count,
+                sequence_start,
+                "Removed shard: adapter rejected stranded ring-buffer events; \
+                 events lost"
+            );
+        }
+    }
+
+    /// The last step of a shard removal: publish the post-remove id set.
+    fn publish_shard_removal(&self, shard_id: u16) {
         // Update poll merger with the post-remove id set.
         // Without this, a default-shards poll (`request.shards == None`)
         // would still iterate `0..num_shards` and skip the live shard
@@ -1006,7 +1138,6 @@ impl EventBus {
         }
 
         tracing::info!(shard_id = shard_id, "Removed shard");
-        Ok(())
     }
 
     /// Try to enter an ingest critical section. Returns `None` if
@@ -1421,79 +1552,89 @@ impl EventBus {
     /// Useful for callers that hold the bus behind `Arc<EventBus>`
     /// (e.g., the SDK, where `subscribe` perpetuates an Arc clone
     /// into every `EventStream`) and therefore cannot satisfy
-    /// `Arc::try_unwrap`. Idempotent: the first caller does the
-    /// work; concurrent or subsequent callers wait for the
-    /// `shutdown_completed` flag and return `Ok(())`.
+    /// `Arc::try_unwrap`.
+    ///
+    /// Idempotent and safe to cancel. The teardown runs as its own task
+    /// (BUG_AUDIT_2026_11_14 BUS-01): dropping this future, on an
+    /// application timeout say, ends only this caller's wait; the
+    /// teardown carries on, and the next call waits for the same one.
+    /// Every caller gets the same outcome, an adapter error included
+    /// (BUS-02).
+    ///
+    /// The caller that sets the shutdown flag waits for the teardown
+    /// however long it takes. A later caller waits at most 10 s and then
+    /// gets `AdapterError::Transient`: the bus is shutting down but has
+    /// not finished (CR-25).
     pub async fn shutdown_via_ref(&self) -> Result<(), AdapterError> {
-        // 1. CAS the shutdown flag false→true. SeqCst pairs with
+        // CAS the shutdown flag false→true. SeqCst pairs with
         // `try_enter_ingest`'s shutdown check — any producer that
         // observed the previous `false` and is mid-push has its
         // `in_flight_ingests` increment ordered before this store
         // (the CAS-success branch is a release of the new `true`),
-        // and so will be visible to the wait below.
-        //
-        // If the CAS loses (someone else — typically a concurrent
-        // call or `Drop` — already flipped the flag), spin until
-        // they finish. We can't run the rest of the body because
-        // workers/senders may already be partially torn down.
-        if self
+        // and so will be visible to the in-flight gate.
+        let first = self
             .shutdown
             .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
-            .is_err()
-        {
-            // Bound the wait so a `Drop`-only path (which sets
-            // `shutdown=true` but never sets `shutdown_completed`)
-            // doesn't spin forever.
-            //
-            // Distinguish the two outcomes for callers. If
-            // `shutdown_completed` flips inside the window, we
-            // return `Ok(())` and the caller can be sure the first
-            // caller finished. If the deadline fires first, we
-            // surface `AdapterError::Transient(_)` — the bus IS
-            // being shut down (the flag is set), but completion is
-            // not yet observable; the caller can treat this as
-            // "another thread is working on it, retry the
-            // is_shutdown_completed() poll if you need a hard
-            // barrier."
-            //
-            // Returning `Ok(())` in both branches would let
-            // shutdown-done assumptions silently drift under a slow
-            // adapter (`adapter_timeout` default 30 s > the 10 s
-            // spin deadline), letting subsequent code observe a
-            // partially-shut-down bus.
-            // 10s in production builds; overridable via the
-            // `_TEST_OVERRIDE_SHUTDOWN_VIA_REF_DEADLINE` thread-local
-            // in test builds so the slow-first-caller test doesn't
-            // need to wall-clock-wait for the full deadline. The
-            // override is `#[cfg(test)]`-only; production cargo
-            // builds compile out the override entirely.
-            let deadline_dur = shutdown_via_ref_spin_deadline();
-            // Use `tokio::time::Instant` so tests using
-            // `tokio::time::pause()` virtualize this clock too.
-            // Pre-fix `std::time::Instant` was wall-clock and
-            // ignored `pause()`, breaking timeout-bounded tests
-            // that wanted to fast-forward the spin deadline.
-            let deadline = tokio::time::Instant::now() + deadline_dur;
-            while !self.shutdown_completed.load(AtomicOrdering::Acquire) {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(AdapterError::Transient(
-                        "shutdown_via_ref: another caller is mid-shutdown; \
-                         deadline elapsed before shutdown_completed \
-                         flipped. The bus IS shutting down; poll \
-                         is_shutdown_completed() if you need a hard \
-                         barrier."
-                            .into(),
-                    ));
-                }
-                // `yield_now` re-queues immediately and keeps the
-                // task hot, starving the workers we're waiting on
-                // under contention. A short `sleep` parks the task
-                // and lets the runtime schedule the workers.
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-            return Ok(());
+            .is_ok();
+        if first {
+            self.start_teardown().await;
+            return replay_outcome(self.teardown.wait().await);
         }
 
+        // A later caller. It may have to start the teardown itself: the
+        // first caller can be cancelled before it got that far (BUS-01).
+        //
+        // Bound the wait and distinguish the two outcomes (CR-25). If
+        // the teardown finishes inside the window, the caller gets its
+        // outcome. If the deadline fires first, it gets
+        // `AdapterError::Transient(_)`: the bus IS being shut down, but
+        // completion is not yet observable. Returning `Ok(())` there
+        // would let shutdown-done assumptions silently drift under a
+        // slow adapter (`adapter_timeout` default 30 s > the 10 s
+        // deadline). 10 s in production builds; `cfg(test)` builds can
+        // override it so the slow-first-caller test doesn't wall-clock
+        // wait.
+        let waited = tokio::time::timeout(shutdown_via_ref_spin_deadline(), async {
+            self.start_teardown().await;
+            self.teardown.wait().await
+        })
+        .await;
+        match waited {
+            Ok(outcome) => replay_outcome(outcome),
+            Err(_) => Err(AdapterError::Transient(
+                "shutdown_via_ref: another caller is mid-shutdown; \
+                 deadline elapsed before the teardown finished. The bus IS \
+                 shutting down; poll is_shutdown_completed() if you need a \
+                 hard barrier."
+                    .into(),
+            )),
+        }
+    }
+
+    /// Start the owned teardown, unless it has started.
+    ///
+    /// First the in-flight-ingest gate, then one synchronous step that
+    /// takes everything the teardown needs and spawns it. Cancel-safe:
+    /// the gate holds nothing, and a later call resumes it against the
+    /// same deadline.
+    async fn start_teardown(&self) {
+        if self.teardown.is_started() {
+            return;
+        }
+        let deadline_snapshot = self.await_in_flight_ingests().await;
+        self.teardown.start_with(
+            || Self::run_teardown(self.take_teardown_parts(deadline_snapshot)),
+            |error| {
+                Err(Arc::new(AdapterError::Fatal(format!(
+                    "shutdown teardown task failed: {error}"
+                ))))
+            },
+        );
+    }
+
+    /// The in-flight-ingest gate. Returns the deadline snapshot if the
+    /// gate gave up waiting.
+    async fn await_in_flight_ingests(&self) -> Option<(u64, u64, u64)> {
         // 1a. Wait for in-flight ingests to drain BEFORE the drain
         // workers do their final ring-buffer sweep. Otherwise a
         // producer that observed `shutdown=false` could push *after*
@@ -1527,7 +1668,10 @@ impl EventBus {
         // `tokio::time::pause()` virtualize this 5-second
         // deadline too — pre-fix the `std::time::Instant`
         // was wall-clock and ignored the test's paused clock.
-        let in_flight_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let in_flight_deadline = *self
+            .in_flight_deadline
+            .lock()
+            .get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_secs(5));
         // Snapshot of `(stranded, ingested, dispatched)` at the
         // deadline — Some(...) iff we hit the deadline path. The
         // post-drain reconciliation reads this to compute the
@@ -1571,7 +1715,12 @@ impl EventBus {
             // re-queuing immediately starves their progress.
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+        deadline_snapshot
+    }
 
+    /// Release the drain-finalize gate and take everything the teardown
+    /// owns. Synchronous, so it cannot be cancelled halfway.
+    fn take_teardown_parts(&self, deadline_snapshot: Option<(u64, u64, u64)>) -> TeardownParts {
         // 1b. Release the drain-finalize gate.
         //
         // Pre-fix used `Ordering::Release` for this store
@@ -1605,15 +1754,38 @@ impl EventBus {
         self.drain_finalize_ready
             .store(true, AtomicOrdering::SeqCst);
 
+        TeardownParts {
+            scaling_monitor: self.scaling_monitor.lock().take(),
+            workers: std::mem::take(&mut *self.batch_workers.lock()),
+            // Moved, not dropped yet: the batch channels must stay open
+            // until every drain worker has finished (step 3 below).
+            senders: std::mem::take(&mut *self.batch_senders.write()),
+            adapter: Arc::clone(&self.adapter),
+            stats: Arc::clone(&self.stats),
+            adapter_timeout: self.config.adapter_timeout,
+            deadline_snapshot,
+        }
+    }
+
+    /// The teardown proper. It runs as its own task (BUS-01) and owns
+    /// everything it touches, so no caller's cancellation can stop it
+    /// partway or detach the workers it awaits.
+    async fn run_teardown(parts: TeardownParts) -> ShutdownOutcome {
+        let TeardownParts {
+            scaling_monitor,
+            workers,
+            senders,
+            adapter,
+            stats,
+            adapter_timeout,
+            deadline_snapshot,
+        } = parts;
+
         // Stop the scaling monitor first — it's independent of the
         // ingestion path and just needs to observe the flag.
-        let scaling_handle = self.scaling_monitor.lock().take();
-        if let Some(handle) = scaling_handle {
+        if let Some(handle) = scaling_monitor {
             let _ = handle.await;
         }
-
-        // Take workers without holding the lock across await.
-        let workers = std::mem::take(&mut *self.batch_workers.lock());
 
         // 2. Await drain workers. Each one pops a final batch (up
         //    to 10k events) from its ring buffer, sends it on the
@@ -1657,7 +1829,7 @@ impl EventBus {
         //    drain-worker sender clones (already dropped above)
         //    are gone too. Without this, batch workers would block
         //    on `recv().await` forever.
-        drop(std::mem::take(&mut *self.batch_senders.write()));
+        drop(senders);
 
         // 4. Await batch workers. They drain their channel until
         //    `recv() = None`, flush, and exit.
@@ -1679,16 +1851,34 @@ impl EventBus {
         }
 
         // Flush and shutdown adapter (with timeout to prevent hanging)
-        let timeout = self.config.adapter_timeout;
-        if tokio::time::timeout(timeout, self.adapter.flush())
+        let timeout = adapter_timeout;
+        // BUG_AUDIT_2026_11_14 BUS-03: both the timeout and the flush's
+        // own error are kept. Before, only the timeout was looked at (and
+        // only logged), so a flush that failed vanished from the API and
+        // the logs alike.
+        let flushed = tokio::time::timeout(timeout, adapter.flush())
             .await
-            .is_err()
-        {
-            tracing::error!("Adapter flush timed out during shutdown");
+            .unwrap_or_else(|_| {
+                Err(AdapterError::Fatal(
+                    "adapter flush timed out during shutdown".into(),
+                ))
+            });
+        if let Err(error) = &flushed {
+            tracing::error!(%error, "adapter flush failed during shutdown");
         }
-        let result = tokio::time::timeout(timeout, self.adapter.shutdown())
+        // A timed-out adapter shutdown is this teardown's outcome. It no
+        // longer returns early: the reconciliation below still runs, and
+        // the outcome is still published to every caller.
+        let shut = tokio::time::timeout(timeout, adapter.shutdown())
             .await
-            .map_err(|_| AdapterError::Fatal("adapter shutdown timed out".into()))?;
+            .unwrap_or_else(|_| Err(AdapterError::Fatal("adapter shutdown timed out".into())));
+        // A successful adapter shutdown does not cancel an earlier flush
+        // failure: the adapter contract asks shutdown to flush too, but
+        // does not promise it repeats persistence that already failed. So
+        // the flush error is the outcome unless shutdown failed as well;
+        // then shutdown's error, the more terminal one, wins and the flush
+        // error stays in the log above.
+        let result = shut.and(flushed);
 
         // Post-drain reconciliation for the lossy-shutdown path.
         //
@@ -1717,7 +1907,7 @@ impl EventBus {
         // but never reached `shard_manager.ingest()` — those are
         // the genuinely-lost events we should account for.
         if let Some((stranded, ingested_at_deadline, _dispatched_at_deadline)) = deadline_snapshot {
-            let ingested_after = self.stats.events_ingested.load(AtomicOrdering::Acquire);
+            let ingested_after = stats.events_ingested.load(AtomicOrdering::Acquire);
             let post_deadline_ingests = ingested_after.saturating_sub(ingested_at_deadline);
             // Known under-count window: a producer that completed
             // `shard_manager.ingest()` and bumped `events_ingested`
@@ -1746,7 +1936,7 @@ impl EventBus {
                 // `shard_manager.ingest()`, so their events were never
                 // counted in `events_ingested` (and `actual_drops`
                 // counts ingest calls, not events).
-                self.stats
+                stats
                     .events_dropped
                     .fetch_add(actual_drops, AtomicOrdering::Relaxed);
             } else {
@@ -1760,7 +1950,7 @@ impl EventBus {
                 // `true` against `events_dropped == 0` for any
                 // deadline-triggered shutdown whose drain
                 // happened to catch up.
-                self.stats
+                stats
                     .shutdown_was_lossy
                     .store(false, AtomicOrdering::Release);
             }
@@ -1775,9 +1965,7 @@ impl EventBus {
             );
         }
 
-        // Mark shutdown as completed so Drop knows not to warn.
-        self.shutdown_completed.store(true, AtomicOrdering::Release);
-        result
+        result.map_err(Arc::new)
     }
 
     /// True once `shutdown` / `shutdown_via_ref` has signaled — does
@@ -1788,10 +1976,12 @@ impl EventBus {
         self.shutdown.load(AtomicOrdering::Acquire)
     }
 
-    /// True once `shutdown` / `shutdown_via_ref` has fully drained
-    /// workers and the adapter shutdown returned (success path only).
+    /// True once the shutdown teardown has finished: workers drained and
+    /// the adapter's shutdown returned or timed out. This says the
+    /// teardown is over, not that it succeeded; `shutdown_via_ref`
+    /// returns its outcome, the same one to every caller (BUS-02).
     pub fn is_shutdown_completed(&self) -> bool {
-        self.shutdown_completed.load(AtomicOrdering::Acquire)
+        self.teardown.is_finished()
     }
 
     /// Get shard metrics (if dynamic scaling is enabled).
@@ -1909,6 +2099,28 @@ impl EventBus {
 
 impl Drop for EventBus {
     fn drop(&mut self) {
+        // A shutdown was requested but its teardown never started:
+        // the consuming `shutdown(self)` future was cancelled inside
+        // the in-flight-ingest gate, and dropping it is dropping the
+        // bus. Finish that shutdown here (BUS-01). Dropping needs
+        // exclusive access, so no ingest can be in flight and the
+        // gate has nothing left to wait for. Needs a runtime to spawn
+        // on; without one this falls through to the drop-without-
+        // shutdown accounting below.
+        if self.shutdown.load(AtomicOrdering::SeqCst)
+            && !self.teardown.is_started()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            self.teardown.start_with(
+                || Self::run_teardown(self.take_teardown_parts(None)),
+                |error| {
+                    Err(Arc::new(AdapterError::Fatal(format!(
+                        "shutdown teardown task failed: {error}"
+                    ))))
+                },
+            );
+        }
+
         // Signal shutdown so background tasks (drain workers, batch
         // workers, scaling monitor) observe the flag and exit. We
         // cannot await futures in Drop, but setting the atomic flag
@@ -1950,10 +2162,11 @@ impl Drop for EventBus {
         // adapter's `flush()` and `shutdown()` won't run, so durable
         // backends never see them. We can't fix that from `Drop` (no
         // async), but we *can* surface the data-loss risk loudly so
-        // it doesn't hide. The check is bounded to "shutdown was
-        // never started"; an in-progress shutdown is fine because the
-        // call site is awaiting it.
-        if !self.shutdown_completed.load(AtomicOrdering::Acquire) {
+        // it doesn't hide. The check is bounded to "the teardown was
+        // never started"; a started one is fine whether or not anyone
+        // still awaits it, because it runs as its own task and
+        // finishes the drain and the adapter calls (BUS-01).
+        if !self.teardown.is_started() {
             // Count events still sitting in shard ring buffers. They
             // are stranded — the drain workers will see `shutdown =
             // true` and exit without flushing, the adapter's
@@ -3650,6 +3863,194 @@ mod tests {
         assert!(bus.is_shutdown_completed());
     }
 
+    /// An adapter whose flush and shutdown take a while, for the
+    /// cancelled-shutdown tests (BUG_AUDIT_2026_11_14 BUS-01/02/03).
+    struct StagedAdapter {
+        received: Arc<AtomicU64>,
+        flush_calls: Arc<AtomicU64>,
+        shutdown_calls: Arc<AtomicU64>,
+        flush_delay: Duration,
+        shutdown_delay: Duration,
+        flush_error: Option<&'static str>,
+        shutdown_error: Option<&'static str>,
+    }
+
+    impl StagedAdapter {
+        fn new(flush_delay: Duration, shutdown_delay: Duration) -> Self {
+            Self {
+                received: Arc::new(AtomicU64::new(0)),
+                flush_calls: Arc::new(AtomicU64::new(0)),
+                shutdown_calls: Arc::new(AtomicU64::new(0)),
+                flush_delay,
+                shutdown_delay,
+                flush_error: None,
+                shutdown_error: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::adapter::Adapter for StagedAdapter {
+        async fn init(&mut self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn on_batch(&self, batch: Arc<Batch>) -> Result<(), AdapterError> {
+            self.received
+                .fetch_add(batch.events.len() as u64, AtomicOrdering::SeqCst);
+            Ok(())
+        }
+        async fn flush(&self) -> Result<(), AdapterError> {
+            self.flush_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            tokio::time::sleep(self.flush_delay).await;
+            match self.flush_error {
+                Some(m) => Err(AdapterError::Fatal(m.into())),
+                None => Ok(()),
+            }
+        }
+        async fn shutdown(&self) -> Result<(), AdapterError> {
+            self.shutdown_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            tokio::time::sleep(self.shutdown_delay).await;
+            match self.shutdown_error {
+                Some(m) => Err(AdapterError::Fatal(m.into())),
+                None => Ok(()),
+            }
+        }
+        async fn poll_shard(
+            &self,
+            _shard_id: u16,
+            _from_id: Option<&str>,
+            _limit: usize,
+        ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
+            Ok(crate::adapter::ShardPollResult::empty())
+        }
+        fn name(&self) -> &'static str {
+            "staged"
+        }
+        async fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    async fn staged_bus(adapter: StagedAdapter) -> EventBus {
+        let config = EventBusConfig::builder()
+            .num_shards(2)
+            .ring_buffer_capacity(1024)
+            .adapter_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        EventBus::new_with_adapter(config, Box::new(adapter))
+            .await
+            .unwrap()
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-01: a shutdown whose caller is cancelled
+    /// at any await still finishes, and a second call returns its
+    /// outcome. Cancelled on its first poll (the in-flight gate), during
+    /// the adapter flush, and during the adapter shutdown.
+    ///
+    /// Before the fix the teardown ran inside the caller's future, so the
+    /// cancellation stopped it where it was. The second call lost the
+    /// flag CAS and waited for a completion that could never come, then
+    /// returned `Transient` at its deadline.
+    #[tokio::test]
+    async fn a_cancelled_shutdown_still_finishes_and_a_second_call_returns_its_outcome() {
+        let _override_guard = super::shutdown_deadline_override_lock().await;
+        // Well past the teardown's ~400 ms, far short of the production 10 s.
+        super::set_shutdown_via_ref_spin_deadline_for_test(3_000);
+
+        for cancel_after in [None, Some(100u64), Some(300)] {
+            let adapter =
+                StagedAdapter::new(Duration::from_millis(200), Duration::from_millis(200));
+            let received = adapter.received.clone();
+            let flushes = adapter.flush_calls.clone();
+            let shutdowns = adapter.shutdown_calls.clone();
+            let bus = staged_bus(adapter).await;
+            for i in 0..64 {
+                bus.ingest(Event::new(json!({ "i": i }))).unwrap();
+            }
+
+            match cancel_after {
+                // Poll once, then drop: cancelled at its first await.
+                None => {
+                    let mut first = Box::pin(bus.shutdown_via_ref());
+                    assert!(futures::poll!(first.as_mut()).is_pending());
+                }
+                Some(ms) => {
+                    let cancelled =
+                        tokio::time::timeout(Duration::from_millis(ms), bus.shutdown_via_ref())
+                            .await;
+                    assert!(cancelled.is_err(), "cancel at {ms} ms: still running");
+                }
+            }
+
+            let second = bus.shutdown_via_ref().await;
+            assert!(
+                second.is_ok(),
+                "cancel at {cancel_after:?}: a second call must see the teardown \
+                 finish, got {second:?}"
+            );
+            assert!(bus.is_shutdown_completed());
+            assert_eq!(
+                received.load(AtomicOrdering::SeqCst),
+                64,
+                "every event delivered"
+            );
+            assert_eq!(flushes.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(shutdowns.load(AtomicOrdering::SeqCst), 1);
+        }
+
+        super::set_shutdown_via_ref_spin_deadline_for_test(0);
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-02: an adapter shutdown error is the
+    /// outcome for every caller, not only the first. Before the fix a
+    /// later caller saw `shutdown_completed` and returned `Ok(())`.
+    #[tokio::test]
+    async fn every_shutdown_caller_gets_the_adapter_shutdown_error() {
+        let mut adapter = StagedAdapter::new(Duration::ZERO, Duration::ZERO);
+        adapter.shutdown_error = Some("backend refused close");
+        let bus = staged_bus(adapter).await;
+
+        let first = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&first, Err(AdapterError::Fatal(m)) if m == "backend refused close"),
+            "{first:?}"
+        );
+        assert!(bus.is_shutdown_completed(), "the teardown is over");
+        let later = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&later, Err(AdapterError::Fatal(m)) if m == "backend refused close"),
+            "a later caller must get the same error, got {later:?}"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-03: a failed adapter flush during
+    /// shutdown is reported even when the adapter's shutdown succeeds;
+    /// when both fail, shutdown's error is the outcome. Before the fix
+    /// only the flush's timeout was checked, so its error disappeared and
+    /// shutdown returned `Ok(())`.
+    #[tokio::test]
+    async fn a_failed_shutdown_flush_is_reported() {
+        let mut adapter = StagedAdapter::new(Duration::ZERO, Duration::ZERO);
+        adapter.flush_error = Some("buffer not persisted");
+        let bus = staged_bus(adapter).await;
+        let outcome = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&outcome, Err(AdapterError::Fatal(m)) if m == "buffer not persisted"),
+            "{outcome:?}"
+        );
+
+        let mut adapter = StagedAdapter::new(Duration::ZERO, Duration::ZERO);
+        adapter.flush_error = Some("buffer not persisted");
+        adapter.shutdown_error = Some("backend refused close");
+        let bus = staged_bus(adapter).await;
+        let outcome = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&outcome, Err(AdapterError::Fatal(m)) if m == "backend refused close"),
+            "{outcome:?}"
+        );
+    }
+
     /// Regression: BUG_REPORT.md #6 — `shutdown()` must deliver every
     /// successfully-ingested event to the adapter before returning.
     /// Pins the broader durability contract that the
@@ -4470,6 +4871,204 @@ mod tests {
             bus.stats.events_dropped.load(AtomicOrdering::Acquire) >= 1,
             "events_dropped must reflect at least one stranded ingest",
         );
+    }
+
+    /// BUS-04 follow-up: a shard removal that races shutdown leaves the
+    /// shard to the teardown. Before, a removal arriving after the
+    /// teardown took every shard's workers found none, and dispatched
+    /// the shard's stranded events from sequence 0 while the teardown's
+    /// worker for that shard was still allocating sequences.
+    #[tokio::test]
+    async fn a_shard_removal_during_shutdown_leaves_the_shard_to_the_teardown() {
+        let adapter = StagedAdapter::new(Duration::from_millis(300), Duration::ZERO);
+        let received = adapter.received.clone();
+        let bus = Arc::new(staged_bus(adapter).await);
+        for i in 0..16 {
+            bus.ingest(Event::new(json!({ "i": i }))).unwrap();
+        }
+        let b = Arc::clone(&bus);
+        let shutdown = tokio::spawn(async move { b.shutdown_via_ref().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bus.teardown.is_started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the teardown starts");
+
+        let removed = bus.remove_shard_internal(0).await;
+        assert!(
+            matches!(removed, Err(AdapterError::Shutdown)),
+            "the removal must defer to the teardown, got {removed:?}"
+        );
+        shutdown.await.unwrap().unwrap();
+        assert_eq!(received.load(AtomicOrdering::SeqCst), 16);
+    }
+
+    /// BUS-01 follow-up, consuming form: `shutdown(self)` cancelled in
+    /// the in-flight-ingest gate drops the bus before the teardown has
+    /// started. Drop now finishes the requested shutdown, adapter flush
+    /// and shutdown included. Before, Drop only counted the loss.
+    #[tokio::test]
+    async fn a_cancelled_consuming_shutdown_is_finished_by_drop() {
+        let adapter = StagedAdapter::new(Duration::ZERO, Duration::ZERO);
+        let (received, flushes, shutdowns) = (
+            adapter.received.clone(),
+            adapter.flush_calls.clone(),
+            adapter.shutdown_calls.clone(),
+        );
+        let bus = staged_bus(adapter).await;
+        for i in 0..16 {
+            bus.ingest(Event::new(json!({ "i": i }))).unwrap();
+        }
+        // A producer that never finishes holds the gate shut.
+        bus.stage_stranded_ingest(1);
+        {
+            let mut shutdown = Box::pin(bus.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            // Dropped here, still in the gate: this drops the bus.
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shutdowns.load(AtomicOrdering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Drop must finish the cancelled shutdown");
+        assert_eq!(flushes.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            received.load(AtomicOrdering::SeqCst),
+            16,
+            "every event delivered"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-04: a batch worker that outlives
+    /// `remove_shard_internal`'s bounded wait keeps sole ownership of
+    /// its shard's sequence space, so the stranded events never share
+    /// msg-ids with a batch the worker forms later.
+    ///
+    /// The adapter takes 800 ms a batch and the wait is 2 s, so the
+    /// wait expires while the worker is dispatching the third of four
+    /// queued batches. Before the fix the stranded batch was dispatched
+    /// from the worker's published sequence (the third batch's end),
+    /// which is exactly where the fourth batch then started: two
+    /// batches covered the same sequence range.
+    #[tokio::test(start_paused = true)]
+    async fn stranded_events_never_reuse_a_detached_workers_sequences() {
+        use crate::config::BatchConfig;
+
+        type Seen = Arc<parking_lot::Mutex<Vec<(u16, u64, u64)>>>;
+        struct SlowRecordingAdapter {
+            seen: Seen,
+        }
+        #[async_trait::async_trait]
+        impl crate::adapter::Adapter for SlowRecordingAdapter {
+            async fn init(&mut self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn on_batch(&self, batch: Arc<Batch>) -> Result<(), AdapterError> {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                self.seen.lock().push((
+                    batch.shard_id,
+                    batch.sequence_start,
+                    batch.events.len() as u64,
+                ));
+                Ok(())
+            }
+            async fn flush(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn poll_shard(
+                &self,
+                _shard_id: u16,
+                _from_id: Option<&str>,
+                _limit: usize,
+            ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
+                Ok(crate::adapter::ShardPollResult::empty())
+            }
+            fn name(&self) -> &'static str {
+                "slow-recording"
+            }
+        }
+
+        let seen: Seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let config = EventBusConfig::builder()
+            .num_shards(2)
+            .ring_buffer_capacity(1024)
+            // Non-adaptive, so a batch closes at `max_size`: every
+            // 5-event Vec the worker receives is one batch.
+            .batch(BatchConfig {
+                min_size: 1,
+                max_size: 5,
+                max_delay: Duration::from_millis(10),
+                adaptive: false,
+                velocity_window: Duration::from_millis(100),
+            })
+            // Each dispatch fits inside it; the remove's wait is 2 s.
+            .adapter_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let adapter = SlowRecordingAdapter { seen: seen.clone() };
+        let bus = EventBus::new_with_adapter(config, Box::new(adapter))
+            .await
+            .unwrap();
+
+        // Four 5-event batches queued at shard 0's worker, as four drain
+        // sweeps would leave them. It works through them at 800 ms each.
+        let tx = bus.batch_senders.read().get(&0).cloned().unwrap();
+        for round in 0..4u64 {
+            let events = (0..5u64)
+                .map(|i| {
+                    crate::event::InternalEvent::new(
+                        bytes::Bytes::from(format!("queued{round}-{i}")),
+                        round * 5 + i,
+                        0,
+                    )
+                })
+                .collect();
+            tx.send(events).await.unwrap();
+        }
+        drop(tx);
+        // Stranded in the ring: `remove_shard` captures these before the
+        // drain worker can run again (no await in between).
+        bus.shard_manager
+            .with_shard(0, |shard| {
+                for i in 0..5 {
+                    shard
+                        .try_push_raw(bytes::Bytes::from(format!("stranded-{i}")))
+                        .unwrap();
+                }
+            })
+            .expect("shard 0 exists");
+        bus.remove_shard_internal(0).await.unwrap();
+
+        // Let the detached worker finish everything it holds.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let mut ranges: Vec<(u64, u64)> = seen
+            .lock()
+            .iter()
+            .filter(|(shard, _, _)| *shard == 0)
+            .map(|&(_, start, len)| (start, start + len))
+            .collect();
+        let delivered: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+        assert_eq!(delivered, 25, "every queued and stranded event delivered");
+        ranges.sort();
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "two shard-0 batches share sequence numbers: {:?} and {:?} \
+                 (all: {ranges:?})",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        bus.shutdown_via_ref().await.unwrap();
     }
 
     /// `remove_shard_internal` at L832-L859 dispatches any

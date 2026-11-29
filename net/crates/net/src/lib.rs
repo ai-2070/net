@@ -62,6 +62,7 @@ pub mod timestamp;
 pub mod adapter;
 pub mod bus;
 pub mod consumer;
+pub(crate) mod owned_teardown;
 pub mod shard;
 
 pub use timestamp::TimestampGenerator;

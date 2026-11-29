@@ -627,6 +627,17 @@ impl AggregatorDaemon {
     }
 }
 
+/// Aborts the task if dropped while still holding it (AGG-10).
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 #[async_trait]
 impl LifecycleDaemon for AggregatorDaemon {
     fn name(&self) -> &str {
@@ -656,7 +667,25 @@ impl LifecycleDaemon for AggregatorDaemon {
                 .config
                 .summary_interval
                 .saturating_add(std::time::Duration::from_secs(1));
-            let _ = tokio::time::timeout(backstop, h).await;
+            // BUG_AUDIT_2026_11_14 AGG-10: ownership is kept through the
+            // wait. Before, the handle was moved into `timeout` and
+            // dropped when it expired, detaching a publish that hung
+            // past the backstop, so it outlived a successful unregister
+            // or scale teardown. Now a timeout aborts and joins the
+            // task, and `on_stop` itself being cancelled aborts it too.
+            let mut owned = AbortOnDrop(Some(h));
+            if let Some(task) = owned.0.as_mut() {
+                if tokio::time::timeout(backstop, &mut *task).await.is_err() {
+                    tracing::warn!(
+                        backstop_ms = backstop.as_millis() as u64,
+                        "aggregator background task outlived its stop backstop; aborting"
+                    );
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+            // Joined: nothing left to abort.
+            owned.0 = None;
         }
     }
 
@@ -777,6 +806,66 @@ mod tests {
         // Built-in kind (CapabilityFold) → ok.
         let cfg = AggregatorConfig::new(SubnetId::GLOBAL).with_fold_kind(CapabilityFold::KIND_ID);
         AggregatorDaemon::new(cfg, mesh).expect("builtin kind validates");
+    }
+
+    /// Sets its flag when dropped: a dropped task future (aborted) drops it.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A daemon whose background slot holds a task that never finishes,
+    /// as a publish hung past the stop backstop would.
+    async fn daemon_with_a_hung_background(
+    ) -> (Arc<AggregatorDaemon>, Arc<std::sync::atomic::AtomicBool>) {
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_millis(50));
+        let daemon = Arc::new(AggregatorDaemon::new(cfg, mesh).expect("valid config"));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        *daemon.background.lock() = Some(tokio::spawn(async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        }));
+        (daemon, dropped)
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-10: a background task that outlives the
+    /// stop backstop is aborted, not detached. Before the fix the handle
+    /// was dropped inside `timeout`, so the task kept running.
+    #[tokio::test]
+    async fn on_stop_aborts_a_background_task_that_outlives_the_backstop() {
+        let (daemon, dropped) = daemon_with_a_hung_background().await;
+        // The backstop is the 50 ms interval plus 1 s.
+        tokio::time::timeout(Duration::from_secs(5), daemon.on_stop())
+            .await
+            .expect("on_stop returns after its backstop");
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the hung task must be aborted and joined"
+        );
+    }
+
+    /// AGG-10, cancellation: dropping `on_stop` mid-wait aborts the task.
+    #[tokio::test]
+    async fn a_cancelled_on_stop_aborts_the_background_task() {
+        let (daemon, dropped) = daemon_with_a_hung_background().await;
+        let cancelled = tokio::time::timeout(Duration::from_millis(100), daemon.on_stop()).await;
+        assert!(cancelled.is_err(), "still inside the backstop");
+        for _ in 0..10 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "no task left running"
+        );
     }
 
     #[tokio::test]
