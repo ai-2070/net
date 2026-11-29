@@ -46,6 +46,7 @@ export {
   regionOf,
   regionTag,
   regionsAround,
+  worldPlayerTag,
 } from './regions.js';
 export type {
   JoinWorldOptions,
