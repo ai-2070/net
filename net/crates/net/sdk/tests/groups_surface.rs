@@ -12,7 +12,7 @@ use net::adapter::net::behavior::capability::{CapabilityAnnouncement, Capability
 use net::adapter::net::behavior::loadbalance::{RequestContext, Strategy};
 use net::adapter::net::compute::DaemonError as CoreDaemonError;
 use net::adapter::net::identity::EntityId;
-use net::adapter::net::state::causal::CausalEvent;
+use net::adapter::net::state::causal::{CausalEvent, CausalLink};
 use net_sdk::capabilities::CapabilityFilter;
 use net_sdk::compute::{DaemonHostConfig, DaemonRuntime, MeshDaemon};
 use net_sdk::groups::{
@@ -365,4 +365,121 @@ async fn group_mutations_after_runtime_shutdown_register_nothing() {
         "replacement after shutdown is refused"
     );
     assert_eq!(rt.daemon_count(), 0, "nothing was re-registered");
+}
+
+/// Order-sensitive state: each input folds in non-commutatively, so two
+/// members agree only if they applied the same inputs in the same order.
+struct OrderDaemon {
+    value: u64,
+}
+
+impl MeshDaemon for OrderDaemon {
+    fn name(&self) -> &str {
+        "order"
+    }
+    fn requirements(&self) -> CapabilityFilter {
+        CapabilityFilter::default()
+    }
+    fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
+        let id = u64::from_le_bytes(event.payload[..8].try_into().unwrap());
+        self.value = self.value.wrapping_mul(1_000_003).wrapping_add(id);
+        Ok(vec![])
+    }
+    fn snapshot(&self) -> Option<Bytes> {
+        Some(Bytes::copy_from_slice(&self.value.to_le_bytes()))
+    }
+    fn restore(&mut self, state: Bytes) -> Result<(), CoreDaemonError> {
+        self.value = u64::from_le_bytes(state[..8].try_into().unwrap());
+        Ok(())
+    }
+}
+
+fn order_event(id: u64) -> CausalEvent {
+    CausalEvent {
+        link: CausalLink {
+            origin_hash: 0xFEED,
+            horizon_encoded: 0,
+            sequence: id,
+            parent_hash: 0,
+        },
+        payload: Bytes::copy_from_slice(&id.to_le_bytes()),
+        received_at: 0,
+    }
+}
+
+async fn order_value(rt: &DaemonRuntime, origin: u64) -> u64 {
+    let snap = rt.snapshot(origin).await.unwrap().expect("stateful");
+    u64::from_le_bytes(snap.state[..8].try_into().unwrap())
+}
+
+async fn order_group(seed: u8) -> (DaemonRuntime, StandbyGroup) {
+    let rt = runtime_with_peers(3).await;
+    rt.register_factory("order", || Box::new(OrderDaemon { value: 0 }))
+        .expect("register order factory");
+    let group = StandbyGroup::spawn(
+        &rt,
+        "order",
+        StandbyGroupConfig {
+            member_count: 2,
+            group_seed: [seed; 32],
+            host_config: DaemonHostConfig::default(),
+        },
+    )
+    .expect("spawn standby");
+    (rt, group)
+}
+
+/// BUG_AUDIT_2026_11_14 CGRP-08: a delivery to a member that is no longer
+/// the active is refused, never processed unrecorded. Before the fix the
+/// demoted host processed it and the replay log never saw it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_to_a_demoted_member_is_refused() {
+    let (rt, group) = order_group(0x51).await;
+    let old_active = group.active_origin();
+    rt.deliver(old_active, &order_event(1))
+        .expect("deliver to active");
+    let new_active = group.promote().expect("promote");
+    assert_ne!(new_active, old_active);
+    let logged = group.buffered_event_count();
+
+    let late = rt.deliver(old_active, &order_event(2));
+    assert!(
+        matches!(late, Err(net_sdk::compute::DaemonError::NotActive(o)) if o == old_active),
+        "a demoted member must refuse inputs, got {late:?}"
+    );
+    assert_eq!(
+        group.buffered_event_count(),
+        logged,
+        "nothing unrecorded was accepted"
+    );
+}
+
+/// CGRP-08: inputs are recorded in the order they were applied, so a
+/// promoted standby's replay reproduces the active's state exactly, even
+/// under concurrent producers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_inputs_replay_in_the_order_they_were_applied() {
+    let (rt, group) = order_group(0x52).await;
+    let active = group.active_origin();
+    let rt = Arc::new(rt);
+    let mut producers = Vec::new();
+    for p in 0..4u64 {
+        let rt = rt.clone();
+        producers.push(std::thread::spawn(move || {
+            for i in 0..200u64 {
+                rt.deliver(active, &order_event(p * 1_000 + i + 1))
+                    .expect("deliver");
+            }
+        }));
+    }
+    for t in producers {
+        t.join().unwrap();
+    }
+    let applied = order_value(&rt, active).await;
+    let promoted = group.promote().expect("promote");
+    assert_eq!(
+        order_value(&rt, promoted).await,
+        applied,
+        "replay must reproduce the active's applied order"
+    );
 }

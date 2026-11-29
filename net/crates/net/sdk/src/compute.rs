@@ -117,6 +117,12 @@ pub enum DaemonError {
     /// the caller should back off and retry rather than propagating.
     #[error("migration failed: {0}")]
     MigrationFailed(MigrationFailureReason),
+    /// The origin belongs to a standby group and is not its active member,
+    /// so it does not accept inputs. BUG_AUDIT_2026_11_14 CGRP-08: before,
+    /// such a delivery was processed by the demoted (or standby) host and
+    /// never recorded for replay. Re-read the group's `active_origin()`.
+    #[error("daemon {0:#x} is not its standby group's active member")]
+    NotActive(u64),
 }
 
 // Runtime state machine. Encoded as `u8` so it rides in an
@@ -228,28 +234,16 @@ struct Inner {
     /// the migration handler and the Registering→Ready CAS.
     /// Measured in milliseconds; `0` = no stall.
     start_stall_ms: std::sync::atomic::AtomicU32,
-    /// Per-origin post-delivery observers. Fired on every successful
-    /// `deliver(origin_hash, event)`, inside the registry call and
-    /// after the daemon's `process` returns Ok.
-    ///
-    /// **Why this exists.** `StandbyGroup` needs every event routed
-    /// to its active member captured in a replay buffer so a
-    /// promoted standby can reapply the window between the last
-    /// `sync_standbys` and the failure. A manual `on_event_delivered`
-    /// hook relied on the caller pairing every `deliver` with the
-    /// buffering call, which silently lost events on omission.
-    /// Observers close that gap: a group installs a weak-ref
-    /// closure that pushes the event into its buffer automatically,
-    /// with no contract on the caller.
-    ///
-    /// `pub(crate)` so `sdk/src/groups/*` can register; not a
-    /// stable public API. The observer list is a `Vec` so unrelated
-    /// subsystems (future audit / metrics hooks) could coexist on
-    /// the same origin without one overwriting another.
-    observers: Mutex<HashMap<u64, Vec<(u64, DeliverObserver)>>>,
-    /// Monotonic id minted by `register_deliver_observer`, used by
-    /// the returned `ObserverHandle` to identify its entry on
-    /// `Drop`/`unregister`.
+    /// Per-origin delivery interceptors, consulted BEFORE the registry.
+    /// An interceptor performs the delivery itself. BUG_AUDIT_2026_11_14
+    /// CGRP-08: a standby group installs one per member so that
+    /// processing an input and recording it for replay happen in one
+    /// critical section of the group lock, and a demoted member refuses
+    /// inputs. One interceptor per origin; the id identifies it on drop.
+    #[cfg_attr(not(feature = "groups"), allow(dead_code))]
+    interceptors: Mutex<HashMap<u64, (u64, DeliverInterceptor)>>,
+    /// Monotonic id minted by `register_deliver_interceptor`, used by
+    /// the returned `InterceptorHandle` to identify its entry on drop.
     #[cfg_attr(not(feature = "groups"), allow(dead_code))]
     observer_id_counter: std::sync::atomic::AtomicU64,
     /// Source-side migration authority, baked into the subprotocol
@@ -259,38 +253,28 @@ struct Inner {
     orchestrator_policy: Mutex<MigrationOrchestratorPolicy>,
 }
 
-/// A post-delivery observer closure registered against an
-/// `origin_hash`. Fires on every successful `DaemonRuntime::deliver`
-/// for that origin.
-///
-/// Observers MUST be cheap — they run on the delivery thread, after
-/// the daemon's `process` but before `deliver` returns. A slow or
-/// panicking observer stalls delivery. The in-tree use (standby
-/// replay buffer) is a single `VecDeque::push_back` under a
-/// short-lived lock; new observers should aim for similar.
-pub(crate) type DeliverObserver = Arc<dyn Fn(&CausalEvent) + Send + Sync>;
-
-/// Handle returned by
-/// [`DaemonRuntime::register_deliver_observer`]. Dropping the
-/// handle removes the observer from the runtime's per-origin
-/// observer list. Safe to drop after the runtime itself has been
-/// dropped: the `Weak` upgrade in `Drop` silently no-ops.
+/// A delivery interceptor registered against an `origin_hash`. It
+/// replaces the registry delivery for that origin and returns its
+/// outputs. See the `interceptors` field on [`Inner`].
 #[cfg_attr(not(feature = "groups"), allow(dead_code))]
-pub(crate) struct ObserverHandle {
+pub(crate) type DeliverInterceptor =
+    Arc<dyn Fn(&CausalEvent) -> Result<Vec<CausalEvent>, DaemonError> + Send + Sync>;
+
+/// Handle returned by [`DaemonRuntime::register_deliver_interceptor`];
+/// dropping it removes the interceptor (if it is still the one installed).
+#[cfg_attr(not(feature = "groups"), allow(dead_code))]
+pub(crate) struct InterceptorHandle {
     runtime: std::sync::Weak<Inner>,
     origin: u64,
     id: u64,
 }
 
-impl Drop for ObserverHandle {
+impl Drop for InterceptorHandle {
     fn drop(&mut self) {
         if let Some(inner) = self.runtime.upgrade() {
-            let mut map = inner.observers.lock();
-            if let Some(v) = map.get_mut(&self.origin) {
-                v.retain(|(id, _)| *id != self.id);
-                if v.is_empty() {
-                    map.remove(&self.origin);
-                }
+            let mut map = inner.interceptors.lock();
+            if map.get(&self.origin).is_some_and(|(id, _)| *id == self.id) {
+                map.remove(&self.origin);
             }
         }
     }
@@ -349,7 +333,7 @@ impl DaemonRuntime {
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
                 start_stall_ms: std::sync::atomic::AtomicU32::new(0),
-                observers: Mutex::new(HashMap::new()),
+                interceptors: Mutex::new(HashMap::new()),
                 observer_id_counter: std::sync::atomic::AtomicU64::new(1),
                 orchestrator_policy: Mutex::new(MigrationOrchestratorPolicy::default()),
             }),
@@ -398,28 +382,22 @@ impl DaemonRuntime {
         }
     }
 
-    /// Register a post-delivery observer for `origin_hash`. Every
-    /// successful `deliver(origin_hash, event)` fires the closure
-    /// after the daemon's `process` returns Ok. Returns an
-    /// [`ObserverHandle`] whose `Drop` unregisters the observer.
-    ///
-    /// `pub(crate)` — only the SDK's own group wrappers use this.
-    /// See the `observers` field on [`Inner`] for the design rationale.
+    /// Install a delivery interceptor for `origin`, replacing any earlier
+    /// one. Every `deliver(origin, event)` calls it instead of the
+    /// registry. `pub(crate)`: only the SDK's standby group uses it
+    /// (CGRP-08).
     #[cfg_attr(not(feature = "groups"), allow(dead_code))]
-    pub(crate) fn register_deliver_observer(
+    pub(crate) fn register_deliver_interceptor(
         &self,
         origin: u64,
-        cb: DeliverObserver,
-    ) -> ObserverHandle {
+        cb: DeliverInterceptor,
+    ) -> InterceptorHandle {
         let id = self
             .inner
             .observer_id_counter
             .fetch_add(1, Ordering::Relaxed);
-        {
-            let mut map = self.inner.observers.lock();
-            map.entry(origin).or_default().push((id, cb));
-        }
-        ObserverHandle {
+        self.inner.interceptors.lock().insert(origin, (id, cb));
+        InterceptorHandle {
             runtime: Arc::downgrade(&self.inner),
             origin,
             id,
@@ -1125,29 +1103,24 @@ impl DaemonRuntime {
         event: &CausalEvent,
     ) -> Result<Vec<CausalEvent>, DaemonError> {
         self.require_ready()?;
-        let outputs = self
+        // CGRP-08: an interceptor (a standby group's) performs the
+        // delivery itself, under its own lock. Cloned out first so the
+        // map's lock is not held across it.
+        let interceptor = self
             .inner
-            .registry
-            .deliver(origin_hash, event)
-            .map_err(DaemonError::Core)?;
-
-        // Fire post-delivery observers (e.g. `StandbyGroup`'s replay
-        // buffer). Observers run AFTER a successful `process` so
-        // replay on promotion doesn't re-apply events the active
-        // rejected. Snapshot the observer list into a local `Vec`
-        // so each callback runs without the map's mutex held —
-        // prevents a misbehaving observer from blocking unrelated
-        // deliveries and rules out re-entrant-lock deadlocks if an
-        // observer ever calls back into `deliver`.
-        let to_fire: Vec<DeliverObserver> = {
-            let map = self.inner.observers.lock();
-            map.get(&origin_hash)
-                .map(|v| v.iter().map(|(_, cb)| cb.clone()).collect())
-                .unwrap_or_default()
+            .interceptors
+            .lock()
+            .get(&origin_hash)
+            .map(|(_, cb)| cb.clone());
+        let outputs = match interceptor {
+            Some(cb) => cb(event)?,
+            None => self
+                .inner
+                .registry
+                .deliver(origin_hash, event)
+                .map_err(DaemonError::Core)?,
         };
-        for cb in to_fire {
-            cb(event);
-        }
+
         Ok(outputs)
     }
 
