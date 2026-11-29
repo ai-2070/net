@@ -766,9 +766,10 @@ impl MeshOsRuntime {
     /// drain. Returns the final stats.
     ///
     /// `timeout` bounds each join — past it, the future
-    /// returns `Err(RuntimeShutdownError::Timeout)` and the
-    /// caller decides what to do with the tasks. Default is
-    /// 2 s — generous for the test surface, tight enough for
+    /// returns `LoopTimeout` / `ExecutorTimeout` and every task
+    /// that has not finished is aborted, as it is when the
+    /// shutdown future itself is dropped. Default is 2 s —
+    /// generous for the test surface, tight enough for
     /// production.
     pub async fn shutdown(self) -> Result<RuntimeStats, RuntimeShutdownError> {
         self.shutdown_with_timeout(Duration::from_secs(2)).await
@@ -788,26 +789,36 @@ impl MeshOsRuntime {
         // an error — we ignore it; the join below will surface
         // the loop's actual status.
         let _ = self.handle.publish(MeshOsEvent::Shutdown).await;
+        // BUG_AUDIT_2026_11_14 MOS-01: each join awaits the handle by
+        // reference, so it stays in `self` until the task has finished.
+        // A join that times out, or a shutdown future that is dropped
+        // mid-join, drops `self` with the handle still in it, and `Drop`
+        // aborts the task. Before, the handle was moved into `timeout`,
+        // so either case detached the task: a dispatcher could keep
+        // applying effects after `ExecutorTimeout`, and a loop could
+        // keep its observers' event senders alive.
         let loop_task = self
             .loop_task
-            .take()
+            .as_mut()
             .expect("loop_task taken twice — shutdown is consume-self");
-        let reconcile_passes = tokio::time::timeout(timeout, loop_task)
+        let loop_joined = tokio::time::timeout(timeout, loop_task)
             .await
-            .map_err(|_| RuntimeShutdownError::LoopTimeout)?
-            .map_err(RuntimeShutdownError::LoopJoinError)?;
+            .map_err(|_| RuntimeShutdownError::LoopTimeout)?;
+        self.loop_task = None;
+        let reconcile_passes = loop_joined.map_err(RuntimeShutdownError::LoopJoinError)?;
         // The loop just published `MeshOsEvent::Shutdown`, exited
         // its run body, and dropped its `actions_tx`. The executor's
         // `actions_rx.recv()` therefore returns `None` next pop,
         // and `ActionExecutor::run` returns its accumulated stats.
         let exec_task = self
             .exec_task
-            .take()
+            .as_mut()
             .expect("exec_task taken twice — shutdown is consume-self");
-        let stats_arc = tokio::time::timeout(timeout, exec_task)
+        let exec_joined = tokio::time::timeout(timeout, exec_task)
             .await
-            .map_err(|_| RuntimeShutdownError::ExecutorTimeout)?
-            .map_err(RuntimeShutdownError::ExecutorJoinError)?;
+            .map_err(|_| RuntimeShutdownError::ExecutorTimeout)?;
+        self.exec_task = None;
+        let stats_arc = exec_joined.map_err(RuntimeShutdownError::ExecutorJoinError)?;
         let _ = stats_arc;
         Ok(RuntimeStats {
             reconcile_passes,
@@ -979,6 +990,91 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let stats = rt.shutdown().await.expect("clean shutdown");
         assert!(stats.reconcile_passes >= 1);
+    }
+
+    /// A dispatcher whose dispatch never completes.
+    struct HangingDispatcher;
+    impl crate::adapter::net::behavior::meshos::executor::ActionDispatcher for HangingDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            _action: MeshOsAction,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<(), crate::adapter::net::behavior::meshos::executor::DispatchError>,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-01: an executor join that times out
+    /// aborts the executor instead of detaching it. The dispatcher hangs
+    /// inside an action, so the executor cannot finish within the
+    /// timeout. Before the fix the handle was moved into `timeout` and
+    /// dropped there: the executor kept running (and kept its
+    /// dispatcher) after `ExecutorTimeout`.
+    #[tokio::test]
+    async fn a_timed_out_shutdown_aborts_the_task_it_gave_up_on() {
+        let dispatcher = Arc::new(HangingDispatcher);
+        let rt = MeshOsRuntime::start(fast_cfg(), Arc::clone(&dispatcher));
+        rt.handle()
+            .publish(MeshOsEvent::AdminEvent(AdminEvent::EnterMaintenance {
+                node: 1,
+                drain_for: None,
+            }))
+            .await
+            .unwrap();
+        // Let the executor reach the hanging dispatch.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let held = Arc::strong_count(&dispatcher);
+        assert!(held > 1, "the executor holds the dispatcher");
+
+        let outcome = rt.shutdown_with_timeout(Duration::from_millis(100)).await;
+        assert!(
+            matches!(outcome, Err(RuntimeShutdownError::ExecutorTimeout)),
+            "{outcome:?}"
+        );
+        for _ in 0..10 {
+            if Arc::strong_count(&dispatcher) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            Arc::strong_count(&dispatcher),
+            1,
+            "the executor must be aborted, releasing its dispatcher, not left running"
+        );
+    }
+
+    /// MOS-01, cancellation: dropping the shutdown future mid-join
+    /// aborts the tasks too.
+    #[tokio::test]
+    async fn a_cancelled_shutdown_aborts_the_tasks() {
+        let dispatcher = Arc::new(HangingDispatcher);
+        let rt = MeshOsRuntime::start(fast_cfg(), Arc::clone(&dispatcher));
+        rt.handle()
+            .publish(MeshOsEvent::AdminEvent(AdminEvent::EnterMaintenance {
+                node: 1,
+                drain_for: None,
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The caller gives up long before the 10 s join timeout.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            rt.shutdown_with_timeout(Duration::from_secs(10)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the shutdown was still waiting");
+        for _ in 0..10 {
+            if Arc::strong_count(&dispatcher) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&dispatcher), 1, "no task left running");
     }
 
     #[tokio::test]
