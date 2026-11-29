@@ -61,19 +61,15 @@ It covers the seven High CGRP findings (01, 02, 03, 04, 05, 07, 08) and the Medi
    - If no candidate succeeds, `promote` returns a new `GroupError::ReplayFailed { ordinal, reason }`. The group then has no healthy active, and `health()` says so. It is never reported as successfully restored. This is CGRP-04.
 5. **The old active's state** is changed only once a candidate has been published. That keeps the existing rule that a failed search leaves the group as it was (CORE #103).
 
-### 4. Each member keeps its own chain (CGRP-05)
+### 4. The group is one logical identity (CGRP-05)
 
-**Decision:** a standby restored from another member's snapshot takes that member's **daemon state** but keeps **its own causal chain**:
+**Decision (maintainer, 2026-11-29): one logical identity.**
 
-- its chain origin stays its own;
-- its head and sequence continue from where its own chain was;
-- the snapshot's `chain_link` and `head_payload` are not adopted.
-
-The group's members are separate identities in the registry, in routing and in placement. A per-member chain is the only model in which what routing names and what the chain claims agree. A promoted member therefore emits under its own origin. That is already what routing announces, and a consumer that follows the group follows `active_origin()`, not a fixed chain.
-
-The alternative is one logical identity shared by every member: the same keypair, and a chain handed over at promotion. That would let a group present one continuous chain. It is a larger change (registry keys, routing, entity ids, cross-node fencing via `term`) and is out of this slice.
-
-`DaemonHost` gains `restore_state_from(&StateSnapshot)` for this. It restores the daemon's state and bindings and leaves the chain alone. The standby group uses it instead of `restore_from_snapshot`, which keeps its current meaning for migration, where the same identity moves.
+- **The chain.** A standby restored from the active's snapshot keeps extending that chain, so the group presents one continuous chain across failover. That is the contract `tests/migration_integration.rs` already pins: post-promotion outputs carry the original active's origin.
+- **The defect.** A member's *snapshot* named its own keypair's entity (B) beside the adopted chain origin (A). `StateSnapshot::from_bytes` requires the two to agree, so it rejected every snapshot of a restored member.
+- **The fix.** `DaemonHost` records the logical identity of the chain it continues (`chain_entity`), set by `restore_from_snapshot` when the snapshot's entity is not its own. `take_snapshot` names that entity. Routing still keys on each member's own origin; only what the chain and its snapshots claim is shared.
+- **Alternative not taken.** Per-member chains: each member emits under its own origin after promotion. That drops the continuity contract.
+- **Left open.** Migrating a restored member through `from_snapshot` with its own keypair. The snapshot now names the logical entity, and `from_snapshot`'s identity check would refuse it. A standby group member is not a migration source today.
 
 ### 5. Group mutations go through the runtime's admission (CGRP-07, CGRP-06)
 
@@ -106,13 +102,13 @@ All of these land in Phase E's PR. Each commit carries a test that fails without
 |---|---|---|
 | E1a | CGRP-01 | 20 000 `route_event` calls on a healthy two-member group all succeed (today they fail after 10 000 per member). |
 | E1b | CGRP-02, CGRP-03, CGRP-04 (§1–§3) | **CGRP-02:** snapshot the active at output sequence 10, accept producer input sequence 1, promote; the input is applied once. **CGRP-03:** A/B/C synced, A accepts E, promote B, then promote C; C has E. **CGRP-04:** the promoted daemon fails E's replay; `promote` does not return `Ok`, and the next candidate is tried. |
-| E1c | CGRP-05 (§4) | Sync A into B, promote B, deliver; B's outputs carry B's origin, and B's snapshot round-trips through `StateSnapshot::from_bytes`. |
+| E1c | CGRP-05 (§4) | Sync A into B, promote B, deliver; B's outputs continue A's chain, and B's snapshot names A's entity and round-trips through `StateSnapshot::from_bytes`. |
 | E1d | CGRP-07, CGRP-06 (§5) | **CGRP-07:** shut down the runtime, then scale up or replace; refused, and the registry stays empty. **CGRP-06:** request more members than there are placement candidates; no host from the failed attempt stays registered. |
 | E1e | CGRP-08 (§6) | **Lost input:** a delivery racing a promotion is either recorded or refused, never processed unrecorded. **Ordering:** two concurrent deliveries are logged in the order they were applied. |
 
 ## Decisions for the maintainer
 
-1. **Identity model (§4).** Per-member chains, recommended, or one shared logical identity, which is out of this slice.
+1. **Identity model (§4).** Decided 2026-11-29: one logical identity (chain continuity kept, snapshots made consistent).
 2. **Promotion with no successful replay (§3).** Return `ReplayFailed`, leaving the group without an active, as recommended. The alternative is to publish a partial active, which is what happens today and is the defect.
 3. **Log cap (§2).** 65 536 entries and 64 MiB, matching the migration buffer's byte cap. These are constants for now; making them per-group config would change `StandbyGroupConfig`, which callers build with struct literals.
 
@@ -126,4 +122,3 @@ All of these land in Phase E's PR. Each commit carries a test that fails without
 
 - CGRP-09 (placement spread) and CGRP-10 (scale-down subscription teardown). Both are Mediums that share no function with this slice.
 - Cross-node fencing via `term` (X-1).
-- Shared logical identity across members.

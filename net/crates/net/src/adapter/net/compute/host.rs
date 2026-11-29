@@ -47,6 +47,16 @@ pub struct DaemonHost {
     /// ordering) but the ledger is updated from the SDK's
     /// subscribe / unsubscribe path which runs outside that lock.
     subscriptions: Arc<DashMap<(u64, ChannelName), SubscriptionBinding>>,
+    /// The logical identity whose chain this host continues, when that is
+    /// not its own keypair's: a standby restored from another member's
+    /// snapshot keeps extending that member's chain, so the group presents
+    /// one identity across failover. Snapshots name this entity, so their
+    /// entity and chain origin agree.
+    ///
+    /// BUG_AUDIT_2026_11_14 CGRP-05: snapshots named the host's own
+    /// keypair (B) beside the adopted chain (origin A), and
+    /// `StateSnapshot::from_bytes` rejected every one of them.
+    chain_entity: Option<crate::adapter::net::identity::EntityId>,
 }
 
 impl DaemonHost {
@@ -65,6 +75,7 @@ impl DaemonHost {
             config,
             stats: DaemonStats::default(),
             subscriptions: Arc::new(DashMap::new()),
+            chain_entity: None,
         }
     }
 
@@ -102,6 +113,7 @@ impl DaemonHost {
             config,
             stats: DaemonStats::default(),
             subscriptions: Arc::new(DashMap::new()),
+            chain_entity: None,
         })
     }
 
@@ -202,6 +214,7 @@ impl DaemonHost {
             config,
             stats: DaemonStats::default(),
             subscriptions,
+            chain_entity: None,
         })
     }
 
@@ -270,13 +283,14 @@ impl DaemonHost {
         // observers holding the real head rejected it as a fork.
         // (`head_payload` is runtime-only: a snapshot that crosses the wire
         // still loses it, so a cross-node migration must re-attach it.)
-        let mut snapshot = StateSnapshot::new(
-            self.keypair.entity_id().clone(),
-            *self.chain.head(),
-            state,
-            self.horizon.clone(),
-        )
-        .with_head_payload(self.chain.head_payload().clone());
+        // The logical identity of the chain being continued (CGRP-05).
+        let entity = self
+            .chain_entity
+            .clone()
+            .unwrap_or_else(|| self.keypair.entity_id().clone());
+        let mut snapshot =
+            StateSnapshot::new(entity, *self.chain.head(), state, self.horizon.clone())
+                .with_head_payload(self.chain.head_payload().clone());
         let bindings = self.bindings_snapshot();
         if !bindings.is_empty() {
             snapshot.bindings_bytes = bindings.to_bytes();
@@ -328,6 +342,9 @@ impl DaemonHost {
         };
         self.chain = CausalChainBuilder::from_head(snapshot.chain_link, head_payload);
         self.horizon = snapshot.horizon.clone();
+        // The chain now continues the snapshot's identity (CGRP-05).
+        self.chain_entity =
+            (snapshot.entity_id != *self.keypair.entity_id()).then(|| snapshot.entity_id.clone());
         Ok(())
     }
 

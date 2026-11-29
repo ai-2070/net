@@ -2567,4 +2567,43 @@ mod tests {
         );
         assert_eq!(group.active_index(), before, "nothing was published");
     }
+
+    /// CGRP-05: a promoted standby continues the group's one logical
+    /// identity (the original active's chain), and its snapshot says so
+    /// consistently. Before the fix the snapshot named the standby's own
+    /// entity beside the adopted chain origin, and
+    /// `StateSnapshot::from_bytes` rejected it.
+    #[test]
+    fn a_promoted_standbys_snapshot_names_the_identity_its_chain_continues() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler();
+        let mut group = StandbyGroup::spawn(
+            test_config(2),
+            || Box::new(StatefulDaemon::new()),
+            &sched,
+            &reg,
+        )
+        .unwrap();
+        let original = group.active_origin();
+        for seq in 1..=3 {
+            deliver_to_active(&mut group, &reg, make_event(seq));
+        }
+        group.sync_standbys(&reg).unwrap();
+        let promoted = group
+            .promote(|| Box::new(StatefulDaemon::new()), &reg, &sched)
+            .unwrap();
+        assert_ne!(promoted, original);
+
+        let outputs = reg.deliver(promoted, &make_event(4)).unwrap();
+        assert_eq!(
+            outputs[0].link.origin_hash, original,
+            "one chain across failover"
+        );
+
+        let snap = reg.snapshot(promoted).unwrap().expect("stateful");
+        assert_eq!(snap.entity_id.origin_hash(), snap.chain_link.origin_hash);
+        assert_eq!(snap.entity_id.origin_hash(), original);
+        crate::adapter::net::state::snapshot::StateSnapshot::from_bytes(&snap.to_bytes())
+            .expect("the promoted member's snapshot round-trips");
+    }
 }
