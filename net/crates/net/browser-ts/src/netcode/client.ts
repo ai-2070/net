@@ -211,6 +211,12 @@ export interface NetcodeStats {
   readonly pendingInputs: number;
   /** Times reconciliation moved the local entity away from its prediction. */
   readonly corrections: number;
+  /**
+   * Times a snapshot acknowledged more inputs than this client's sequencer
+   * ever issued (the host kept an earlier incarnation's boundary for this
+   * player), and the unacknowledged inputs were renumbered above it.
+   */
+  readonly inputFloorRaises: number;
   /** Chunked snapshots finished with chunks missing (their entities carried over). */
   readonly partialSnapshots: number;
   /** Snapshot frames that arrived binary (a codec negotiated). */
@@ -301,6 +307,18 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
   // the same list and must neither send it to their hosts nor trim it on
   // acks for inputs those hosts never received.
   const speaks = options.sequencer === undefined || options.local !== undefined;
+  // Whether this client knows the host's input floor (BUG_AUDIT_2026_11_14
+  // NC-03). A host keeps a player's boundary across a timeout, and a page
+  // reloaded under the same identity starts a fresh sequencer at 0: every
+  // input it sent would be at or below that boundary and discarded until
+  // the user out-typed the old session. A sequencer that has issued
+  // nothing yet therefore holds its inputs (buffered and predicted, not
+  // sent) until the host's first snapshot says where it is; one already
+  // in use (a shard move) is past any floor its new host adopted.
+  let floorKnown = inputs.seq > 0;
+  // How many times a snapshot showed host progress above anything this
+  // sequencer issued, and the inputs were renumbered above it.
+  let inputFloorRaises = 0;
   let predicted: E | null = null;
   // A correction being blended in: the stale prediction (still advanced
   // by every input, so it keeps pace with the controls) and when it began.
@@ -686,7 +704,22 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
     // Acknowledged inputs are done with, predicting or not: a client that
     // never trimmed would send its whole backlog in every input frame. An
     // ack only grows, so an older snapshot's trims nothing.
-    if (speaks) inputs.pending = inputs.pending.filter(input => input.seq > ack);
+    if (speaks) {
+      // An ack above every seq this sequencer has issued is host progress
+      // from an earlier incarnation of this player (NC-03): none of the
+      // pending inputs was applied (the host applies only seqs above its
+      // boundary), so they are renumbered above it and resent.
+      if (ack > inputs.seq) {
+        inputs.pending = inputs.pending.map((input, k) => ({ ...input, seq: ack + 1 + k }));
+        inputs.seq = ack + inputs.pending.length;
+        inputFloorRaises += 1;
+      }
+      inputs.pending = inputs.pending.filter(input => input.seq > ack);
+      if (!floorKnown) {
+        floorKnown = true;
+        if (inputs.pending.length > 0) sendInputs();
+      }
+    }
     // Reconcile only on a snapshot newer than any seen: an older one
     // (reordered by the carrier) must not roll the local entity back.
     if (options.local && (newest === null || tick > newest.tick)) {
@@ -725,7 +758,7 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
     // a lost input frame is repaired without waiting for the next input.
     // With a shared sequencer, only the client predicting the local entity
     // speaks for the inputs (`speaks`, above).
-    if (speaks && inputs.pending.length > 0) {
+    if (speaks && floorKnown && inputs.pending.length > 0) {
       sendInputs();
     }
   }, pingEvery);
@@ -750,7 +783,7 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
         if (correcting !== null) correcting = { ...correcting, from: options.local.predict(correcting.from, data) };
       }
       // A silent host gets the backlog from the ping timer, not per input.
-      if (!hostSilent()) sendInputs();
+      if (floorKnown && !hostSilent()) sendInputs();
     },
     view() {
       const at = hostNow();
@@ -789,6 +822,7 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
       lateSnapshots: snapshots.late,
       pendingInputs: inputs.pending.length,
       corrections,
+      inputFloorRaises,
       partialSnapshots,
       binaryFrames,
       unnamedEntities,

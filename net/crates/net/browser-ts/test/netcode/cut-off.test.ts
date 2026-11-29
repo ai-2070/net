@@ -114,6 +114,9 @@ describe('a player whose host is silent', () => {
     const { transport, sent, deliver } = handDriven(ALICE);
     const player = joinNetcode<None, Pad>({ transport, host: HOST, label: LABEL, now: () => Date.now() });
     await vi.advanceTimersByTimeAsync(0); // the stream opens
+    // The host's first snapshot: its input floor for this player
+    // (BUG_AUDIT_2026_11_14 NC-03; inputs are held until it is known).
+    deliver(HOST, json({ n: LABEL, k: 's', tick: 1, t: 0, ack: 0, e: {} }));
     const pad = 'x'.repeat(400);
 
     // The host may still answer: one frame per input, each under one event

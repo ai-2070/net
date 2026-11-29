@@ -4,8 +4,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { decodeFrame, hostNetcode } from '../../src/netcode/index.js';
+import { decodeFrame, hostNetcode, joinNetcode } from '../../src/netcode/index.js';
 import type { NetcodeTransport } from '../../src/netcode/index.js';
+import { simNetwork } from './sim.js';
 
 const HOST = '00000000000000aa';
 const ALICE = '00000000000000a1';
@@ -79,5 +80,42 @@ describe('NC-01: a stream opener that throws synchronously does not latch the pl
     expect(to(ALICE)).toBeGreaterThan(0);
     expect(to(BOB)).toBeGreaterThan(0);
     net.close();
+  });
+});
+
+describe('NC-03: a recreated client carries on past the host retained input boundary', () => {
+  it('inputs from a client recreated under the same identity are applied at once', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    const applied: number[] = [];
+    const host = hostNetcode<Ship, Move>({
+      transport: net.node(HOST),
+      label: LABEL,
+      now: () => Date.now(),
+      step: ({ inputs }) => {
+        for (const list of inputs.values()) for (const input of list) applied.push(input.data.dx);
+      },
+      snapshot: () => ({ s: { x: 1 } }),
+    });
+    const join = () => joinNetcode<Ship, Move>({ transport: net.node(ALICE), host: HOST, label: LABEL, now: () => Date.now() });
+    const first = join();
+    await vi.advanceTimersByTimeAsync(500);
+    for (let k = 0; k < 50; k += 1) {
+      first.input({ dx: 1 });
+      await vi.advanceTimersByTimeAsync(20);
+    }
+    await vi.advanceTimersByTimeAsync(500);
+    expect(applied.length).toBe(50);
+    first.close();
+    // A page reload: the same node identity, a fresh client.
+    const second = join();
+    second.input({ dx: 2 });
+    second.input({ dx: 3 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    second.input({ dx: 4 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(applied.slice(50)).toEqual([2, 3, 4]);
+    expect(second.stats().inputFloorRaises).toBe(1);
+    second.close();
+    host.close();
   });
 });
