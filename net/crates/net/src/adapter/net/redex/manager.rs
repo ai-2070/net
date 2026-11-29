@@ -647,6 +647,20 @@ impl Redex {
         name: &ChannelName,
         config: RedexFileConfig,
     ) -> Result<RedexFile, RedexError> {
+        self.open_file_created(name, config).map(|(file, _)| file)
+    }
+
+    /// [`Self::open_file`], also saying whether THIS call created the
+    /// file (a first open) rather than returning one already open.
+    ///
+    /// A consumer that shares the manager with others (the greedy cache
+    /// shares the application's) owns only the files it created, and may
+    /// close only those (BUG_AUDIT_2026_11_14 BLOB-05).
+    pub fn open_file_created(
+        &self,
+        name: &ChannelName,
+        config: RedexFileConfig,
+    ) -> Result<(RedexFile, bool), RedexError> {
         if let Some(auth) = &self.auth {
             // Use the canonical-name ACL for the storage decision —
             // `is_authorized` (16-bit hash) is reserved for the
@@ -691,7 +705,7 @@ impl Redex {
         // a shard write entry when the file is already present.
         if let Some(existing) = self.files.get(name) {
             ensure_reopen_replication_matches(self, name, config.replication.as_ref())?;
-            return Ok(existing.clone());
+            return Ok((existing.clone(), false));
         }
 
         // First-open path. Take the shard's write entry BEFORE running
@@ -711,7 +725,7 @@ impl Redex {
         let file = match self.files.entry(name.clone()) {
             Entry::Occupied(e) => {
                 ensure_reopen_replication_matches(self, name, replication_cfg.as_ref())?;
-                return Ok(e.get().clone());
+                return Ok((e.get().clone(), false));
             }
             Entry::Vacant(e) => {
                 let file = self.build_file(name, config)?;
@@ -744,7 +758,7 @@ impl Redex {
             self.spawn_replication_for(name, &file, rep_cfg, wiring);
         }
 
-        Ok(file)
+        Ok((file, true))
     }
 
     /// Spawn the per-channel replication runtime and register it on
@@ -961,6 +975,31 @@ impl Redex {
             result?;
         }
         Ok(())
+    }
+
+    /// Close `name` only if the file open under it is `file`, the same
+    /// instance (BLOB-05). Returns whether it closed. A consumer closing
+    /// a file it created must not close one that someone else reopened
+    /// under the same name since.
+    pub fn close_file_if(&self, name: &ChannelName, file: &RedexFile) -> Result<bool, RedexError> {
+        if let dashmap::mapref::entry::Entry::Occupied(occ) = self.files.entry(name.clone()) {
+            if !occ.get().same_instance(file) {
+                return Ok(false);
+            }
+            // Replication teardown does not touch `files`, so it is safe
+            // under the entry guard.
+            if let Some(wiring) = self.replication.read().as_ref().cloned() {
+                let channel_id = ChannelId::from_name(name);
+                if let Some(handle) = wiring.router.unregister(&channel_id) {
+                    shut_down_runtimes(vec![handle]);
+                }
+            }
+            let result = occ.get().close();
+            occ.remove();
+            result?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Close the file (as [`Self::close_file`]) AND unlink any

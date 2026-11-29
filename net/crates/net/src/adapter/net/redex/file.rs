@@ -1720,6 +1720,12 @@ impl RedexFile {
     /// Test-only: whether two handles are the same file instance.
     #[cfg(test)]
     pub(super) fn same_instance_for_test(&self, other: &RedexFile) -> bool {
+        self.same_instance(other)
+    }
+
+    /// Whether two handles are the same file instance (not merely the
+    /// same name: a closed-and-reopened channel is another instance).
+    pub(crate) fn same_instance(&self, other: &RedexFile) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
