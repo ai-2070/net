@@ -8,17 +8,19 @@ In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review fol
 
 [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) is a read-only source audit. The rounds on `LZL0/bugs` (2026-11-15 and 2026-11-16, now merged) fixed the security findings, the availability batch and the seventeenth pass. Everything else is still open.
 
-**Count.** The audit has 483 `### <ID> — ` headings, although its header says 495. About 53 of them are named as fixed in the three fix-round sections at the end of the document. That leaves about 430 open:
+**Count.** The audit has 495 numbered finding headings, matching its header. About 53 of them are named as fixed in the three fix-round sections at the end of the document. That leaves about 442 open:
+
+*Corrected 2026-11-30 (F5):* this paragraph first read "483 `### <ID> — ` headings, although its header says 495". The header was right. The count matched only headings written `### <ID> — `, and twelve were written without the dash: PFACE-01, GRPC-01..06 and NRTC-01..05. They now have one. All twelve are open Mediums, so the Medium row below rises by 12, from ~225 to ~237.
 
 | Severity (as the audit labels it) | Open |
 |---|---|
 | High, including HERMES-01 (High/P1) | 86 |
 | Conditional or potential high (DELEGATION-01, WORLD-05, GANG-09) | 3 |
-| Medium | ~225 |
+| Medium | ~237 |
 | Low | 16 |
 | Qualified / conditional / known limitation | ~100 |
 
-How these numbers were produced: a script split the document at `## Security fix round` and treated every finding ID named after that point as fixed. Then it read the `**Severity` line of each remaining entry. That over-counts "fixed" slightly, because the fix-round sections also name findings explicitly left unfixed (NHS-02, ORG-04, CONSENT-04, MCP-11, HERMES-01/03/05/06/07); those are listed again under Phase F. Each entry is counted once, by the first word of its severity line, so one that reads "Qualified medium" is in the Qualified row, not Medium; the rows are exclusive on that basis. The Medium row first read ~228; a recount on the same basis gives about 225, the figure used under "Not in scope".
+How these numbers were produced: a script split the document at `## Security fix round` and treated every finding ID named after that point as fixed. Then it read the `**Severity` line of each remaining entry. That over-counts "fixed" slightly, because the fix-round sections also name findings explicitly left unfixed (NHS-02, ORG-04, CONSENT-04, MCP-11, HERMES-01/03/05/06/07); those are listed again under Phase F. Each entry is counted once, by the first word of its severity line, so one that reads "Qualified medium" is in the Qualified row, not Medium; the rows are exclusive on that basis. The Medium row first read ~228; a recount on the same basis gives about 225; with the twelve headings F5 found, about 237, the figure used under "Not in scope".
 
 *Corrected 2026-11-28:* the first count also under-counted "fixed". The fix rounds write grouped IDs such as `SUBNET-01/03/04/05/07`, and the script read only the first ID of each group. With groups expanded, two more were already fixed: SUBNET-03 (High) and SUBNET-07 (Low/Medium). The High row above is corrected from 87 to 86. `git log --all --since=2026-11-17` found no commit naming any finding ID, so, as of this count (taken before Phase A), nothing had been fixed since the 2026-11-16 round.
 
@@ -233,7 +235,7 @@ Every finding below was re-checked at the head of its slice and still present. E
 
 ## Not in scope
 
-- About 225 Mediums, the 16 Lows and the ~100 qualified entries, except those that ride along under rule 4. A successor plan takes them after Phase E.
+- About 237 Mediums, the 16 Lows and the ~100 qualified entries, except those that ride along under rule 4. A successor plan takes them after Phase E.
 - NHS-02, the root cause of ANCHOR-01 and the CHAN-04 leftover: each needs its own protocol design (decision 7).
 - A new audit pass. This plan fixes the existing inventory.
 - Moving the bindings onto `net_sdk::Mesh` (`RUST_SDK_GAPS_PLAN.md` R2).
