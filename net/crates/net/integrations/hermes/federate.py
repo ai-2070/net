@@ -218,6 +218,12 @@ class FederationPromoter:
         del self._owners[name]
         logger.info("net plugin: retired federated capability %s (tool %s)", cap_id, name)
 
+    def retire_all(self) -> None:
+        """Retire every tool this promoter registered (HERMES-06), once the
+        service's loop has stopped."""
+        for cap_id in list(self._registered):
+            self._retire(cap_id)
+
     def _make_handler(self, cap_id: str) -> Callable:
         """An async tool handler bound to one capability id. Invokes it through
         the consent-gated gateway — so an un-approved capability still answers
@@ -250,6 +256,10 @@ class FederationService:
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._task: Optional[asyncio.Task] = None
+        # Orders the worker's publication of loop/task against stop()
+        # (HERMES-07).
+        self._lifecycle = threading.Lock()
+        self._stop_requested = False
 
     async def _poll_once(self) -> None:
         """One search → reconcile round. A search that yields ``None`` (errored
@@ -279,13 +289,25 @@ class FederationService:
     def start(self) -> None:
         if self._thread is not None:
             return
+        # A fresh generation: a stop requested for the previous thread does
+        # not apply to this one.
+        self._stop_requested = False
 
         def _main() -> None:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-            self._loop = loop
-            task = loop.create_task(self._run())
-            self._task = task
+            # Publish the loop and task, or honour a stop that came first, as
+            # ONE step against stop() (BUG_AUDIT_2026_11_14 HERMES-07). Before,
+            # a stop() that ran before this thread published them saw None,
+            # sent no cancellation, and the loop then ran forever under a
+            # discarded handle.
+            with self._lifecycle:
+                if self._stop_requested:
+                    loop.close()
+                    return
+                self._loop = loop
+                task = loop.create_task(self._run())
+                self._task = task
             try:
                 loop.run_until_complete(task)
             except asyncio.CancelledError:
@@ -299,7 +321,9 @@ class FederationService:
         self._thread.start()
 
     def stop(self) -> None:
-        loop, task = self._loop, self._task
+        with self._lifecycle:
+            self._stop_requested = True
+            loop, task = self._loop, self._task
         # Guard on is_closed(): after a prior stop the loop is closed, and
         # call_soon_threadsafe on a closed loop raises (this teardown is
         # documented idempotent).
@@ -316,6 +340,8 @@ class FederationService:
             self._thread = None
         self._loop = None
         self._task = None
+        # The federated tools go with the service that owns them (HERMES-06).
+        self._promoter.retire_all()
 
 
 def parse_search_result(raw_json: str) -> Optional[List[Dict[str, Any]]]:
