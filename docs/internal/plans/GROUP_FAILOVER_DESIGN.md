@@ -2,13 +2,22 @@
 
 ## Status
 
-Drafted 2026-11-29 for slice E1 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md). The plan asks for this note to state the invariants before any code:
+**Implemented 2026-11-29** on branch `audit-phase-e`, one commit per slice, each with a test that fails without its fix:
+
+| Slice | Commit |
+|---|---|
+| E1a, CGRP-01 | `e33590ce1` |
+| E1b, CGRP-02/03/04 | `31add4638` |
+| E1c, CGRP-05 | `a11938855` (decision 1 taken as one logical identity) |
+| E1d, CGRP-06 | `50f1f12d1` |
+| E1d, CGRP-07 | `dcb156ca7` |
+| E1e, CGRP-08 | `495f7bd53` |
+
+This note was written first, for slice E1 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md). The plan asks for it to state the invariants before any code:
 
 - which sequence space replay uses;
 - who owns retained history;
 - when a promotion counts as successful.
-
-It covers the seven High CGRP findings (01, 02, 03, 04, 05, 07, 08) and the Medium CGRP-06, which rides along because it is in the same constructors.
 
 ## The gap
 
