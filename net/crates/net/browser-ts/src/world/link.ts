@@ -87,8 +87,15 @@ export interface HandoffLinkOptions {
 export interface HandoffLink<E> {
   /** Send one step's message to the host of `message.to`. Best effort: the protocol retries. */
   send(message: HandoffMessage<E>): void;
-  /** Receive authenticated offers, replies, forwarded actions and their results. */
-  onMessage(handler: (body: LinkBody<E>) => void): () => void;
+  /**
+   * Receive authenticated offers, replies, forwarded actions and their
+   * results. `to` is the region the sender addressed, or `undefined` for
+   * a frame from a sender that did not name one (before
+   * BUG_AUDIT_2026_11_14 WORLD-01): a driver handles only frames for its
+   * own region, so two regions hosted on one node never both act on one
+   * message.
+   */
+  onMessage(handler: (body: LinkBody<E>, to: string | undefined) => void): () => void;
   /** Messages refused, by reason. */
   readonly dropped: Readonly<Record<string, number>>;
   close(): void;
@@ -133,7 +140,7 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
   const { label } = options;
   const streams = new Map<string, { send(payload: Uint8Array): unknown; close(): unknown }>();
   const opening = new Map<string, Promise<void>>();
-  const handlers = new Set<(body: LinkBody<E>) => void>();
+  const handlers = new Set<(body: LinkBody<E>, to: string | undefined) => void>();
   const dropped: Record<string, number> = {};
   const drop = (reason: string) => {
     dropped[reason] = (dropped[reason] ?? 0) + 1;
@@ -200,14 +207,14 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
 
   const stop = options.transport.onEvent(event => {
     if (closed || event.type !== 'stream_data' || event.payload === undefined) return;
-    let frame: { n?: unknown; b?: unknown };
+    let frame: { n?: unknown; b?: unknown; t?: unknown };
     try {
-      frame = JSON.parse(decoder.decode(event.payload)) as { n?: unknown; b?: unknown };
+      frame = JSON.parse(decoder.decode(event.payload)) as { n?: unknown; b?: unknown; t?: unknown };
     } catch {
       return; // not ours
     }
     if (typeof frame !== 'object' || frame === null || frame.n !== label) return;
-    if (!isBody(frame.b)) {
+    if (!isBody(frame.b) || (frame.t !== undefined && typeof frame.t !== 'string')) {
       drop('malformed');
       return;
     }
@@ -222,7 +229,9 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       refresh(body.from);
       return;
     }
-    for (const handler of [...handlers]) handler(body);
+    const to = frame.t as string | undefined;
+    if (to === undefined) drop('no-destination');
+    for (const handler of [...handlers]) handler(body, to);
   });
 
   return {
@@ -235,7 +244,11 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
         refresh(message.to);
         return;
       }
-      deliver(hex, encoder.encode(JSON.stringify({ n: label, b: message.body })));
+      // The destination region rides with the body: the node may host
+      // several regions on this label, and the peer is only the node
+      // (WORLD-01). Without it every driver on that node received the
+      // message, and two of them could both admit one entity.
+      deliver(hex, encoder.encode(JSON.stringify({ n: label, t: message.to, b: message.body })));
     },
     onMessage(handler) {
       handlers.add(handler);
@@ -437,8 +450,12 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
   const giveUpMs = actionTiming?.giveUpMs ?? 60_000;
   const retentionMs = actionTiming?.handledRetentionMs ?? 600_000;
 
-  const stop = options.link.onMessage(body => {
+  const stop = options.link.onMessage((body, to) => {
     if (closed) return;
+    // Another region's message on a shared node (WORLD-01). A frame that
+    // names no destination comes from an older sender and is handled as
+    // before.
+    if (to !== undefined && to !== options.region) return;
     switch (body.k) {
       case 'offer':
         void run(state => onHandoffOffer(state, body as HandoffOffer<E>, now(), options.admit), () => undefined);
