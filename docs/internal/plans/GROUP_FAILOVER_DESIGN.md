@@ -45,7 +45,7 @@ It covers the seven High CGRP findings (01, 02, 03, 04, 05, 07, 08) and the Medi
   - the log covers it, i.e. `applied_through >= log_floor`, where `log_floor` is the highest ordinal dropped.
 
   A standby that falls below the floor needs a fresh sync before it can be promoted. Promotion never picks it and replays a partial history over it.
-- **Bounding the log.** A standby that is down cannot hold the log forever. The log is capped by entries and bytes (new `StandbyGroupConfig` fields, with defaults). When the cap is hit, the floor rises past the lagging standbys, which become ineligible until they are re-synced. They are counted and logged.
+- **Bounding the log.** A standby that is down cannot hold the log forever. The log is capped by entries and bytes (`MAX_REPLAY_LOG_ENTRIES`, `MAX_REPLAY_LOG_BYTES`; constants, so `StandbyGroupConfig` keeps its shape). When the cap is hit, the floor rises past the lagging standbys, which become ineligible until they are re-synced. They are counted and logged.
 
 ### 3. A promotion succeeds only if its replay succeeds
 
@@ -114,7 +114,7 @@ All of these land in Phase E's PR. Each commit carries a test that fails without
 
 1. **Identity model (§4).** Per-member chains, recommended, or one shared logical identity, which is out of this slice.
 2. **Promotion with no successful replay (§3).** Return `ReplayFailed`, leaving the group without an active, as recommended. The alternative is to publish a partial active, which is what happens today and is the defect.
-3. **Log cap defaults (§2).** Proposed defaults are 65 536 entries and 64 MiB, matching the migration buffer's byte cap.
+3. **Log cap (§2).** 65 536 entries and 64 MiB, matching the migration buffer's byte cap. These are constants for now; making them per-group config would change `StandbyGroupConfig`, which callers build with struct literals.
 
 ## Risks
 

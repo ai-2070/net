@@ -65,6 +65,15 @@ pub enum GroupError {
     RegistryFailed(String),
     /// Invalid configuration.
     InvalidConfig(String),
+    /// Promotion found no candidate whose replay of the accepted inputs
+    /// succeeded (BUG_AUDIT_2026_11_14 CGRP-04). The group has no
+    /// healthy active; nothing was published as restored.
+    ReplayFailed {
+        /// Group input ordinal whose replay failed on the last candidate.
+        ordinal: u64,
+        /// The delivery error.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for GroupError {
@@ -74,6 +83,9 @@ impl std::fmt::Display for GroupError {
             Self::PlacementFailed(msg) => write!(f, "placement failed: {}", msg),
             Self::RegistryFailed(msg) => write!(f, "registry operation failed: {}", msg),
             Self::InvalidConfig(msg) => write!(f, "invalid config: {}", msg),
+            Self::ReplayFailed { ordinal, reason } => {
+                write!(f, "promotion replay failed at input {ordinal}: {reason}")
+            }
         }
     }
 }

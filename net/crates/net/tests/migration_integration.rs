@@ -2185,7 +2185,10 @@ fn test_standby_sync_promote_state_continuity() {
         .promote(|| Box::new(CounterDaemon::new()), &reg, &sched)
         .unwrap();
     assert_ne!(new_active, active);
-    assert_eq!(group.buffered_event_count(), 0);
+    // The log keeps the 3 post-sync inputs: the other standby, synced
+    // at the same point, still needs them if it is promoted next
+    // (BUG_AUDIT_2026_11_14 CGRP-03).
+    assert_eq!(group.buffered_event_count(), 3);
 
     // Phase 5: Deliver a new event to the promoted active
     // After `sync_standbys` restored the active's state (count=10) onto the

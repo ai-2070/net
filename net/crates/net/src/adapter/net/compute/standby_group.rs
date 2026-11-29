@@ -18,7 +18,7 @@
 //! concern — an external layer can grab `snapshot()` bytes and write
 //! them wherever it wants.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 use crate::adapter::net::behavior::metadata::NodeId;
@@ -48,6 +48,15 @@ pub struct StandbyGroupConfig {
     pub host_config: DaemonHostConfig,
 }
 
+/// Most entries the replay log keeps (GROUP_FAILOVER_DESIGN.md §2). Past
+/// it the oldest entries are dropped, and standbys whose state predates
+/// them need a fresh sync before they can be promoted.
+pub const MAX_REPLAY_LOG_ENTRIES: usize = 65_536;
+
+/// Most payload bytes the replay log keeps; same rule as
+/// [`MAX_REPLAY_LOG_ENTRIES`].
+pub const MAX_REPLAY_LOG_BYTES: usize = 64 * 1024 * 1024;
+
 // ── Standby state ────────────────────────────────────────────────────────────
 
 /// Per-member role in the standby group.
@@ -66,9 +75,19 @@ struct StandbyInfo {
     index: u8,
     /// Current role.
     role: MemberRole,
-    /// Sequence number the standby's snapshot covers through.
-    /// For the active, this is the current chain head sequence.
+    /// Output-chain sequence of the snapshot this member was last
+    /// restored from (for the active, its own last snapshot).
+    /// Informational only: replay never compares it with anything
+    /// (BUG_AUDIT_2026_11_14 CGRP-02).
     synced_through: u64,
+    /// The last group input ordinal this member's state includes. A
+    /// fresh daemon is at 0, the state before any input. Replay brings a
+    /// member from here to the log head.
+    applied_through: u64,
+    /// Set when a replay onto this member failed partway: its state no
+    /// longer matches any ordinal, so it cannot be promoted until it is
+    /// synced again (CGRP-04).
+    needs_sync: bool,
     /// When the last snapshot sync completed.
     last_sync: Option<Instant>,
     /// Stored keypair secret for recovery.
@@ -91,9 +110,19 @@ pub struct StandbyGroup {
     active_index: u8,
     /// Per-member state.
     members: Vec<StandbyInfo>,
-    /// Events buffered since the last snapshot sync.
-    /// On promotion, these replay on the new active.
-    buffered_since_sync: Vec<CausalEvent>,
+    /// Every input the active accepted, with its group ordinal, back to
+    /// the oldest ordinal some eligible standby still needs
+    /// (GROUP_FAILOVER_DESIGN.md §1–§2). Promotion replays a member from
+    /// its `applied_through` and never truncates the log: a second
+    /// standby may still need the same history (CGRP-03).
+    replay_log: VecDeque<(u64, CausalEvent)>,
+    /// Payload bytes held in `replay_log`.
+    replay_log_bytes: usize,
+    /// The ordinal the next accepted input gets. Starts at 1.
+    next_input_seq: u64,
+    /// The highest ordinal dropped from `replay_log`. A member with
+    /// `applied_through < log_floor` cannot be caught up from the log.
+    log_floor: u64,
     /// Shared coordination (member tracking, placement).
     coord: GroupCoordinator,
     /// X-1 epoch — bumped on every `promote` /
@@ -173,6 +202,8 @@ impl StandbyGroup {
                 index,
                 role,
                 synced_through: 0,
+                applied_through: 0,
+                needs_sync: false,
                 last_sync: None,
                 keypair_secret,
             });
@@ -183,7 +214,10 @@ impl StandbyGroup {
             config,
             active_index: 0,
             members,
-            buffered_since_sync: Vec::new(),
+            replay_log: VecDeque::new(),
+            replay_log_bytes: 0,
+            next_input_seq: 1,
+            log_floor: 0,
             coord,
             // Spawn-time active is term 1; every subsequent
             // `promote` increments.
@@ -212,8 +246,122 @@ impl StandbyGroup {
     ///
     /// The caller should pass the outputs from `DaemonRegistry::deliver()`
     /// back. The event is buffered for standby promotion replay.
+    ///
+    /// The event gets the next group input ordinal, and the active's
+    /// `applied_through` moves to it (CGRP-02).
     pub fn on_event_delivered(&mut self, event: CausalEvent) {
-        self.buffered_since_sync.push(event);
+        let ordinal = self.next_input_seq;
+        self.next_input_seq = self.next_input_seq.saturating_add(1);
+        self.replay_log_bytes = self.replay_log_bytes.saturating_add(event.payload.len());
+        self.replay_log.push_back((ordinal, event));
+        let active = self.active_index as usize;
+        self.members[active].applied_through = ordinal;
+        // Bound the log. Standbys whose state predates what is dropped
+        // become ineligible until their next sync.
+        while self.replay_log.len() > MAX_REPLAY_LOG_ENTRIES
+            || self.replay_log_bytes > MAX_REPLAY_LOG_BYTES
+        {
+            let Some((dropped, event)) = self.replay_log.pop_front() else {
+                break;
+            };
+            self.replay_log_bytes = self.replay_log_bytes.saturating_sub(event.payload.len());
+            self.log_floor = dropped;
+        }
+    }
+
+    /// True when `m` can be promoted: a healthy standby whose state the
+    /// log can bring to the head (GROUP_FAILOVER_DESIGN.md §2).
+    fn is_promotable(&self, m: &StandbyInfo) -> bool {
+        m.role == MemberRole::Standby
+            && m.index != self.active_index
+            && self.coord.members()[m.index as usize].healthy
+            && !m.needs_sync
+            && m.applied_through >= self.log_floor
+    }
+
+    /// Drop log entries every promotable standby already includes
+    /// (CGRP-03: never entries some standby still needs).
+    fn truncate_replay_log(&mut self) {
+        let Some(floor) = self
+            .members
+            .iter()
+            .filter(|m| self.is_promotable(m))
+            .map(|m| m.applied_through)
+            .min()
+        else {
+            return;
+        };
+        while let Some((ordinal, _)) = self.replay_log.front() {
+            if *ordinal > floor {
+                break;
+            }
+            if let Some((_, event)) = self.replay_log.pop_front() {
+                self.replay_log_bytes = self.replay_log_bytes.saturating_sub(event.payload.len());
+            }
+        }
+        self.log_floor = self.log_floor.max(floor);
+    }
+
+    /// Try candidates in order: replay each one's missing ordinals, and
+    /// publish the first whose replay fully succeeds (CGRP-04). A failed
+    /// candidate is marked `needs_sync` and the next is tried. The old
+    /// active is touched only once a candidate is published.
+    fn promote_first_replayable(
+        &mut self,
+        old_active: u8,
+        candidates: Vec<u8>,
+        registry: &DaemonRegistry,
+    ) -> Result<u64, GroupError> {
+        let mut last_failure = None;
+        for idx in candidates {
+            let i = idx as usize;
+            let origin = self.coord.members()[i].origin_hash;
+            let from = self.members[i].applied_through;
+            let mut failed = None;
+            for (ordinal, event) in self.replay_log.iter().filter(|(o, _)| *o > from) {
+                match registry.deliver(origin, event) {
+                    // Outputs were already emitted once, by the old active.
+                    Ok(_) => self.members[i].applied_through = *ordinal,
+                    Err(e) => {
+                        failed = Some((*ordinal, e.to_string()));
+                        break;
+                    }
+                }
+            }
+            if let Some((ordinal, reason)) = failed {
+                tracing::warn!(
+                    candidate = idx,
+                    ordinal,
+                    reason = %reason,
+                    "StandbyGroup: replay onto promotion candidate failed; \
+                     trying the next one"
+                );
+                self.members[i].needs_sync = true;
+                last_failure = Some(GroupError::ReplayFailed { ordinal, reason });
+                continue;
+            }
+
+            // Publish.
+            self.coord.mark_unhealthy(old_active);
+            self.members[old_active as usize].role = MemberRole::Standby;
+            self.active_index = idx;
+            self.members[i].role = MemberRole::Active;
+            // X-1 epoch bump. Every promotion advances the term; a
+            // future wire-fencing layer compares an incoming event's
+            // term against the receiver's recorded term.
+            self.term = self.term.saturating_add(1);
+            match registry.snapshot(origin) {
+                Ok(Some(snapshot)) => self.members[i].synced_through = snapshot.through_seq,
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "StandbyGroup: snapshot of the promoted active failed; \
+                     the next sync retries"
+                ),
+            }
+            return Ok(origin);
+        }
+        Err(last_failure.unwrap_or(GroupError::NoHealthyMember))
     }
 
     /// Sync state from the active to all standbys.
@@ -259,6 +407,11 @@ impl StandbyGroup {
             .ok_or_else(|| GroupError::RegistryFailed("active daemon is stateless".into()))?;
 
         let through_seq = snapshot.through_seq;
+        // The snapshot and its input boundary are read under one `&mut
+        // self`, so the snapshot covers exactly the inputs through
+        // `boundary` (CGRP-02). Callers that deliver to the active
+        // outside this group must serialize with it (CGRP-08).
+        let boundary = self.next_input_seq.saturating_sub(1);
         let now = Instant::now();
 
         // Push snapshot state onto every standby and record per-
@@ -273,7 +426,6 @@ impl StandbyGroup {
             .filter(|(_, m)| m.role == MemberRole::Standby)
             .map(|(i, m)| (i, self.coord.members()[m.index as usize].origin_hash))
             .collect();
-        let total_standbys = standbys.len();
         let mut succeeded: Vec<usize> = Vec::with_capacity(standbys.len());
         let mut first_err: Option<GroupError> = None;
         for (member_idx, standby_origin) in standbys {
@@ -292,6 +444,8 @@ impl StandbyGroup {
         for &i in &succeeded {
             let member = &mut self.members[i];
             member.synced_through = through_seq;
+            member.applied_through = boundary;
+            member.needs_sync = false;
             member.last_sync = Some(now);
         }
         // The active member's `synced_through` advances to the new
@@ -304,16 +458,13 @@ impl StandbyGroup {
             }
         }
 
-        if let Some(err) = first_err {
-            // Partial failure. Don't clear `buffered_since_sync`:
-            // the failed standby still owes the buffer's events
-            // and the next sync cycle will retry from this point.
-            return Err(err);
-        }
+        // Drop only what every promotable standby already includes. A
+        // standby that failed this sync keeps its older ordinal, and the
+        // log keeps what it needs.
+        self.truncate_replay_log();
 
-        // All standbys synced — safe to drop the event buffer.
-        if succeeded.len() == total_standbys {
-            self.buffered_since_sync.clear();
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         Ok(through_seq)
@@ -357,80 +508,19 @@ impl StandbyGroup {
         // sync window): the buffer in that case contains every
         // event since spawn, so a fresh standby can correctly
         // catch up via `buffered_since_sync` replay.
-        let candidates: Vec<&StandbyInfo> = self
+        // Candidates: promotable standbys, most caught-up first. A
+        // standby the log cannot bring to the head (never synced since
+        // the log was truncated past it, or tainted by a failed replay)
+        // is never promoted over a partial history.
+        let mut candidates: Vec<(u64, u8)> = self
             .members
             .iter()
-            .filter(|m| m.role == MemberRole::Standby && m.index != old_active)
-            .filter(|m| self.coord.members()[m.index as usize].healthy)
+            .filter(|m| m.index != old_active && self.is_promotable(m))
+            .map(|m| (m.applied_through, m.index))
             .collect();
-        let synced_pick = candidates
-            .iter()
-            .filter(|m| m.last_sync.is_some())
-            .max_by_key(|m| m.synced_through)
-            .map(|m| m.index);
-        let best_standby = match synced_pick {
-            Some(idx) => idx,
-            None => candidates
-                .iter()
-                .max_by_key(|m| m.synced_through)
-                .map(|m| m.index)
-                .ok_or(GroupError::NoHealthyMember)?,
-        };
-
-        // Now safe to mutate — search succeeded, promotion will
-        // complete.
-        self.coord.mark_unhealthy(old_active);
-        self.members[old_active as usize].role = MemberRole::Standby;
-
-        // Promote
-        self.active_index = best_standby;
-        self.members[best_standby as usize].role = MemberRole::Active;
-        // X-1 epoch bump. Every promotion advances the term; a
-        // future wire-fencing layer compares an incoming event's
-        // term against the receiver's recorded term and rejects
-        // strictly-lower-term events (stale active still
-        // emitting after partition heal) or self-demotes on a
-        // strictly-higher-term observation. `saturating_add`
-        // pins the post-u64::MAX case at the cap rather than
-        // wrapping — an astronomical precondition, but cheap to
-        // bound.
-        self.term = self.term.saturating_add(1);
-
-        let new_active_origin = self.coord.members()[best_standby as usize].origin_hash;
-
-        // Replay buffered events on the new active — but only the
-        // ones strictly above the new active's last `synced_through`.
-        //
-        // `buffered_since_sync` is preserved verbatim across partial
-        // sync rounds so a failed standby can catch up next cycle
-        // (line ~286); succeeded standbys have their
-        // `synced_through` advanced to the snapshot's through_seq
-        // but the buffer keeps its older entries. Without the
-        // filter, a succeeded-then-promoted standby has already
-        // applied events in `[old_synced_through, new_synced_through]`
-        // via the snapshot — replaying the full buffer here re-
-        // invokes the daemon's `on_event` for each, doubling
-        // counters, re-issuing idempotency keys, and re-firing
-        // side effects. The new sequence-aware filter restricts
-        // the replay to `event.link.sequence > synced_through` so
-        // every event lands on the promoted daemon exactly once
-        // (covered by the snapshot's pre-state, then extended by
-        // the post-snapshot tail). Per-event check is cheap; the
-        // buffer is bounded by the sync cadence.
-        let synced_through = self.members[best_standby as usize].synced_through;
-        for event in &self.buffered_since_sync {
-            if event.link.sequence > synced_through {
-                let _ = registry.deliver(new_active_origin, event);
-            }
-        }
-        self.buffered_since_sync.clear();
-
-        // Update synced_through for the new active
-        if let Ok(Some(snapshot)) = registry.snapshot(new_active_origin) {
-            self.members[best_standby as usize].synced_through = snapshot.through_seq;
-        }
-
-        Ok(new_active_origin)
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let ordered: Vec<u8> = candidates.into_iter().map(|(_, idx)| idx).collect();
+        self.promote_first_replayable(old_active, ordered, registry)
     }
 
     /// Handle failure of a node.
@@ -509,6 +599,8 @@ impl StandbyGroup {
             self.coord
                 .update_member_placement(index, placement.node_id, entity_id_bytes);
             self.members[index as usize].synced_through = 0;
+            self.members[index as usize].applied_through = 0;
+            self.members[index as usize].needs_sync = false;
             self.members[index as usize].last_sync = None;
             exclude.insert(placement.node_id);
         }
@@ -601,6 +693,8 @@ impl StandbyGroup {
                 index,
                 role,
                 synced_through: 0,
+                applied_through: 0,
+                needs_sync: false,
                 last_sync: None,
                 keypair_secret,
             });
@@ -611,7 +705,10 @@ impl StandbyGroup {
             config,
             active_index: 0,
             members,
-            buffered_since_sync: Vec::new(),
+            replay_log: VecDeque::new(),
+            replay_log_bytes: 0,
+            next_input_seq: 1,
+            log_floor: 0,
             coord,
             term: 1,
         })
@@ -649,103 +746,62 @@ impl StandbyGroup {
     {
         let old_active = self.active_index;
 
-        // Search runs FIRST; only on success do we mutate state —
-        // same half-mutation safety as v1 `promote`.
-        let healthy_standbys: Vec<u8> = self
+        // Candidates: promotable standbys, grouped by how caught up they
+        // are (most first). Within a group the placement filter (with
+        // the LOCKED §7 tie-breaker) orders them; it never overrides data
+        // freshness. A candidate whose replay fails is skipped for the
+        // next (CGRP-04).
+        let mut tiers: std::collections::BTreeMap<std::cmp::Reverse<u64>, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for m in self
             .members
             .iter()
-            .filter(|m| m.role == MemberRole::Standby && m.index != old_active)
-            .filter(|m| self.coord.members()[m.index as usize].healthy)
-            .map(|m| m.index)
-            .collect();
-
-        if healthy_standbys.is_empty() {
+            .filter(|m| m.index != old_active && self.is_promotable(m))
+        {
+            tiers
+                .entry(std::cmp::Reverse(m.applied_through))
+                .or_default()
+                .push(m.index);
+        }
+        if tiers.is_empty() {
             return Err(GroupError::NoHealthyMember);
         }
 
-        // Synced_through pre-filter: among synced standbys, keep
-        // those at the maximum `synced_through`. Fall back to all
-        // healthy standbys when no candidate has ever synced.
-        let max_synced = healthy_standbys
-            .iter()
-            .filter(|&&idx| self.members[idx as usize].last_sync.is_some())
-            .map(|&idx| self.members[idx as usize].synced_through)
-            .max();
-
-        let roster: Vec<u8> = match max_synced {
-            Some(max) => healthy_standbys
-                .iter()
-                .copied()
-                .filter(|&idx| {
-                    self.members[idx as usize].last_sync.is_some()
-                        && self.members[idx as usize].synced_through == max
-                })
-                .collect(),
-            None => healthy_standbys.clone(),
-        };
-
-        // Score the roster via placement filter; LOCKED §7 breaks
-        // ties (RTT → free-resource → lex-NodeId).
         let prototype = daemon_factory();
         let required = prototype.required_capabilities();
         let optional = prototype.optional_capabilities();
         drop(prototype);
-
         let artifact = Artifact::Daemon {
             daemon_id: [0u8; 32],
             required: &required,
             optional: &optional,
         };
 
-        let candidate_node_ids: Vec<u64> = roster
-            .iter()
-            .map(|&idx| self.coord.members()[idx as usize].node_id)
-            .collect();
-
-        let chosen_node = scheduler
-            .select_promotion_target(candidate_node_ids, &artifact, placement, tie_break)
-            .ok_or(GroupError::NoHealthyMember)?;
-
-        // Map node_id back to member index — spread invariant
-        // guarantees uniqueness, but use `find` defensively.
-        let best_standby = roster
-            .iter()
-            .copied()
-            .find(|&idx| self.coord.members()[idx as usize].node_id == chosen_node)
-            .ok_or(GroupError::NoHealthyMember)?;
-
-        // Mutation flow mirrors v1.
-        self.coord.mark_unhealthy(old_active);
-        self.members[old_active as usize].role = MemberRole::Standby;
-
-        self.active_index = best_standby;
-        self.members[best_standby as usize].role = MemberRole::Active;
-        // X-1 epoch bump — see promote() above for rationale.
-        self.term = self.term.saturating_add(1);
-
-        let new_active_origin = self.coord.members()[best_standby as usize].origin_hash;
-
-        // Filter the replay to events strictly past the new
-        // active's `synced_through`. See the equivalent block in
-        // `promote` for the partial-sync corruption it prevents:
-        // a succeeded-then-promoted standby has already applied
-        // events up to `synced_through` via the snapshot, and
-        // replaying the full buffer here would double every
-        // counter / idempotency key / side effect inside that
-        // already-applied range.
-        let synced_through = self.members[best_standby as usize].synced_through;
-        for event in &self.buffered_since_sync {
-            if event.link.sequence > synced_through {
-                let _ = registry.deliver(new_active_origin, event);
+        let mut ordered = Vec::new();
+        for (_, mut remaining) in tiers {
+            while !remaining.is_empty() {
+                let nodes: Vec<u64> = remaining
+                    .iter()
+                    .map(|&idx| self.coord.members()[idx as usize].node_id)
+                    .collect();
+                let Some(chosen) =
+                    scheduler.select_promotion_target(nodes, &artifact, placement, tie_break)
+                else {
+                    break; // the rest of this tier is vetoed
+                };
+                let Some(pos) = remaining
+                    .iter()
+                    .position(|&idx| self.coord.members()[idx as usize].node_id == chosen)
+                else {
+                    break;
+                };
+                ordered.push(remaining.remove(pos));
             }
         }
-        self.buffered_since_sync.clear();
-
-        if let Ok(Some(snapshot)) = registry.snapshot(new_active_origin) {
-            self.members[best_standby as usize].synced_through = snapshot.through_seq;
+        if ordered.is_empty() {
+            return Err(GroupError::NoHealthyMember);
         }
-
-        Ok(new_active_origin)
+        self.promote_first_replayable(old_active, ordered, registry)
     }
 
     /// Phase G slice 7 — `on_node_failure` with score-based
@@ -833,6 +889,8 @@ impl StandbyGroup {
             self.coord
                 .update_member_placement(index, decision.node_id, entity_id_bytes);
             self.members[index as usize].synced_through = 0;
+            self.members[index as usize].applied_through = 0;
+            self.members[index as usize].needs_sync = false;
             self.members[index as usize].last_sync = None;
             exclude.insert(decision.node_id);
         }
@@ -919,6 +977,8 @@ impl StandbyGroup {
             self.coord
                 .update_member_placement(index, placement.node_id, entity_id_bytes);
             self.members[index as usize].synced_through = 0;
+            self.members[index as usize].applied_through = 0;
+            self.members[index as usize].needs_sync = false;
             self.members[index as usize].last_sync = None;
             exclude.insert(placement.node_id);
             recovered.push(index);
@@ -962,9 +1022,14 @@ impl StandbyGroup {
         self.members.get(index as usize).map(|m| m.synced_through)
     }
 
-    /// Number of buffered events since last sync.
+    /// Number of inputs held in the replay log.
     pub fn buffered_event_count(&self) -> usize {
-        self.buffered_since_sync.len()
+        self.replay_log.len()
+    }
+
+    /// The last group input ordinal a member's state includes.
+    pub fn applied_through(&self, index: u8) -> Option<u64> {
+        self.members.get(index as usize).map(|m| m.applied_through)
     }
 
     /// Get the group ID.
@@ -1019,7 +1084,7 @@ impl std::fmt::Debug for StandbyGroup {
             .field("group_id", &format!("{:#x}", self.group_id))
             .field("active_index", &self.active_index)
             .field("members", &self.coord.member_count())
-            .field("buffered_events", &self.buffered_since_sync.len())
+            .field("buffered_events", &self.replay_log.len())
             .finish()
     }
 }
@@ -1251,6 +1316,7 @@ mod tests {
         let idx_replaced = standby_indices[0];
         let idx_synced = standby_indices[1];
         group.members[idx_replaced as usize].synced_through = 0;
+        group.members[idx_replaced as usize].applied_through = 0;
         group.members[idx_replaced as usize].last_sync = None;
 
         // Now drive new events and buffer them — the synced
@@ -1596,8 +1662,11 @@ mod tests {
         assert_eq!(group.active_origin(), new_active);
         assert_ne!(group.active_index(), 0);
 
-        // Buffered events should have been replayed (buffer cleared)
-        assert_eq!(group.buffered_event_count(), 0);
+        // The new active replayed the three post-sync inputs. The log
+        // keeps them: the other standby, synced at ordinal 5, still
+        // needs them if it is promoted next (CGRP-03).
+        assert_eq!(group.applied_through(group.active_index()), Some(8));
+        assert_eq!(group.buffered_event_count(), 3);
 
         // New active should be healthy
         assert!(group.active_healthy());
@@ -1937,6 +2006,14 @@ mod tests {
         )
         .unwrap();
 
+        // Some inputs first, so a synced standby is ahead of a fresh one
+        // (all members start at ordinal 0).
+        let active = group.active_origin();
+        for seq in 1..=3 {
+            let event = make_event(seq);
+            reg.deliver(active, &event).unwrap();
+            group.on_event_delivered(event);
+        }
         // Sync standbys so synced_through > 0 for all.
         group
             .sync_standbys(&reg)
@@ -1947,6 +2024,7 @@ mod tests {
         // promote roster is just standby 1.
         group.members[2].last_sync = None;
         group.members[2].synced_through = 0;
+        group.members[2].applied_through = 0;
 
         let standby_1_node = group.coord.members()[1].node_id;
         let standby_2_node = group.coord.members()[2].node_id;
@@ -2324,5 +2402,169 @@ mod tests {
         assert_eq!(group.member_count(), 3);
         assert_eq!(group.active_index(), 0);
         assert_eq!(group.health(), GroupHealth::Healthy);
+    }
+
+    // ── BUG_AUDIT_2026_11_14 E1b: CGRP-02/03/04 ────────────────────────
+
+    fn value_of(reg: &DaemonRegistry, origin: u64) -> u64 {
+        let snap = reg.snapshot(origin).unwrap().expect("stateful daemon");
+        u64::from_le_bytes(snap.state[..8].try_into().unwrap())
+    }
+
+    fn event_from(producer: u64, seq: u64) -> CausalEvent {
+        let mut e = make_event(seq);
+        e.link.origin_hash = producer;
+        e
+    }
+
+    fn deliver_to_active(group: &mut StandbyGroup, reg: &DaemonRegistry, event: CausalEvent) {
+        reg.deliver(group.active_origin(), &event).unwrap();
+        group.on_event_delivered(event);
+    }
+
+    /// CGRP-02: replay is decided in the group's input-ordinal space, not
+    /// by comparing a producer's sequence with the active's output chain.
+    /// Before the fix the snapshot's output sequence (10) made a second
+    /// producer's input 1 look already applied, and promotion skipped it.
+    #[test]
+    fn promotion_replays_an_input_whose_producer_sequence_is_below_the_output_watermark() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler();
+        let mut group = StandbyGroup::spawn(
+            test_config(2),
+            || Box::new(StatefulDaemon::new()),
+            &sched,
+            &reg,
+        )
+        .unwrap();
+        for seq in 1..=10 {
+            deliver_to_active(&mut group, &reg, event_from(0xAAAA, seq));
+        }
+        group.sync_standbys(&reg).unwrap();
+        // A different producer's first input.
+        deliver_to_active(&mut group, &reg, event_from(0xBBBB, 1));
+
+        let new_active = group
+            .promote(|| Box::new(StatefulDaemon::new()), &reg, &sched)
+            .unwrap();
+        assert_eq!(
+            value_of(&reg, new_active),
+            11,
+            "every accepted input applied once"
+        );
+    }
+
+    /// CGRP-03: a first promotion does not discard history a second
+    /// standby still needs. Before the fix the first promotion cleared the
+    /// shared buffer, and the next promotion lost the input.
+    #[test]
+    fn consecutive_promotions_lose_no_accepted_input() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler();
+        let mut group = StandbyGroup::spawn(
+            test_config(3),
+            || Box::new(StatefulDaemon::new()),
+            &sched,
+            &reg,
+        )
+        .unwrap();
+        for seq in 1..=4 {
+            deliver_to_active(&mut group, &reg, make_event(seq));
+        }
+        group.sync_standbys(&reg).unwrap();
+        deliver_to_active(&mut group, &reg, make_event(5));
+
+        let first = group
+            .promote(|| Box::new(StatefulDaemon::new()), &reg, &sched)
+            .unwrap();
+        assert_eq!(value_of(&reg, first), 5);
+        // The new active fails before any further sync.
+        group.coord.mark_unhealthy(group.active_index());
+        let second = group
+            .promote(|| Box::new(StatefulDaemon::new()), &reg, &sched)
+            .unwrap();
+        assert_ne!(second, first);
+        assert_eq!(
+            value_of(&reg, second),
+            5,
+            "the second promotion has input 5 too"
+        );
+    }
+
+    /// A daemon whose next `fail_next` `process` calls fail.
+    struct FlakyDaemon {
+        value: u64,
+        fail_next: Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl MeshDaemon for FlakyDaemon {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn requirements(&self) -> CapabilityFilter {
+            CapabilityFilter::default()
+        }
+        fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+            use std::sync::atomic::Ordering;
+            if self
+                .fail_next
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(DaemonError::ProcessFailed("injected".into()));
+            }
+            self.value += 1;
+            Ok(vec![])
+        }
+        fn snapshot(&self) -> Option<Bytes> {
+            Some(Bytes::from(self.value.to_le_bytes().to_vec()))
+        }
+        fn restore(&mut self, state: Bytes) -> Result<(), DaemonError> {
+            self.value = u64::from_le_bytes(state[..8].try_into().unwrap());
+            Ok(())
+        }
+    }
+
+    /// CGRP-04: a promotion whose replay fails is not published. Before
+    /// the fix the replay error was discarded and `promote` returned the
+    /// candidate as the healthy new active, missing the input.
+    #[test]
+    fn a_failed_replay_is_not_published_and_the_next_candidate_is_tried() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler();
+        let fail_next = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let f = fail_next.clone();
+        let factory = move || -> Box<dyn MeshDaemon> {
+            Box::new(FlakyDaemon {
+                value: 0,
+                fail_next: f.clone(),
+            })
+        };
+        let mut group = StandbyGroup::spawn(test_config(3), &factory, &sched, &reg).unwrap();
+        deliver_to_active(&mut group, &reg, make_event(1));
+        let old_active = group.active_index();
+
+        // The first candidate's replay fails; the second's succeeds.
+        fail_next.store(1, std::sync::atomic::Ordering::SeqCst);
+        let promoted = group.promote(&factory, &reg, &sched).unwrap();
+        assert_eq!(
+            value_of(&reg, promoted),
+            1,
+            "the published active has the input"
+        );
+        assert_ne!(group.active_index(), old_active);
+
+        // A sync makes the earlier-failed candidate promotable again.
+        // Then every replay fails: nothing is published.
+        group.sync_standbys(&reg).unwrap();
+        deliver_to_active(&mut group, &reg, make_event(2));
+        group.coord.mark_unhealthy(group.active_index());
+        let before = group.active_index();
+        fail_next.store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+        let outcome = group.promote(&factory, &reg, &sched);
+        assert!(
+            matches!(outcome, Err(GroupError::ReplayFailed { ordinal: 2, .. })),
+            "a promotion with no successful replay must fail typed, got {outcome:?}"
+        );
+        assert_eq!(group.active_index(), before, "nothing was published");
     }
 }
