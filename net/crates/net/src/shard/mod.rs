@@ -207,6 +207,12 @@ impl Shard {
     /// the sampled cost is ~10× smaller than the pre-fix path.
     #[inline]
     pub fn try_push_raw(&mut self, raw: Bytes) -> Result<u64, IngestionError> {
+        // BUS-05: a retired shard takes no more events, whoever holds
+        // it (a stale routing table, a `ShardRef`). Its ring was drained
+        // for the last time when it was retired.
+        if self.retired {
+            return Err(IngestionError::Unrouted);
+        }
         // Snapshot the sampling decision and start-tick BEFORE
         // the ring push so a slow push doesn't bias the
         // measurement. The phase increment under the shard
@@ -263,6 +269,12 @@ impl Shard {
     /// §1.3 commentary for the rationale.
     #[inline]
     pub fn try_push(&mut self, raw: JsonValue) -> Result<u64, IngestionError> {
+        // BUS-05: a retired shard takes no more events, whoever holds
+        // it (a stale routing table, a `ShardRef`). Its ring was drained
+        // for the last time when it was retired.
+        if self.retired {
+            return Err(IngestionError::Unrouted);
+        }
         let push_start_raw = if self.metrics_collector.is_some() {
             self.metrics_sample_phase = self.metrics_sample_phase.wrapping_add(1);
             if self
@@ -2218,6 +2230,29 @@ mod tests {
         );
         assert_eq!(shard, 0, "the push must not land in the retired shard");
         assert_eq!(manager.with_shard(0, |s| s.len()), Some(1));
+    }
+
+    /// BUS-05 follow-up: a `ShardRef` taken before the removal cannot
+    /// write into the retired shard either.
+    #[test]
+    fn a_stale_shard_ref_cannot_write_into_a_retired_shard() {
+        use crate::config::ScalingPolicy;
+        let policy = ScalingPolicy {
+            min_shards: 1,
+            max_shards: 8,
+            cooldown: std::time::Duration::from_nanos(1),
+            ..Default::default()
+        };
+        let manager =
+            ShardManager::with_mapper(2, 1024, BackpressureMode::DropNewest, policy).unwrap();
+        let stale = manager.shard(1).expect("shard 1 exists");
+        manager.remove_shard(1).expect("remove shard 1");
+        let pushed = stale.lock().try_push_raw(Bytes::from_static(b"{}"));
+        assert!(
+            matches!(pushed, Err(IngestionError::Unrouted)),
+            "a write into a retired shard must be refused, got {pushed:?}"
+        );
+        assert!(stale.lock().is_empty());
     }
 
     /// BUS-05, batch path: events bucketed for a shard that is removed
