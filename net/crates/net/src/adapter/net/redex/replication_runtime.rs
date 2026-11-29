@@ -1970,6 +1970,17 @@ async fn on_inbound(
                         "replication: NACK Backpressure — deferring next request"
                     );
                 }
+                SyncNackError::EventTooLarge => {
+                    // REPL-01: the event cannot cross this transport.
+                    // Skipping it would lose it, so hold position (the
+                    // next request asks again) and say why, loudly.
+                    tracing::warn!(
+                        from = from,
+                        since_seq = msg.since_seq,
+                        detail = %msg.detail,
+                        "replication: NACK EventTooLarge — the event at since_seq                          exceeds the sync transport's event limit; holding position"
+                    );
+                }
                 SyncNackError::ChannelClosed => {
                     tracing::warn!(
                         from = from,
