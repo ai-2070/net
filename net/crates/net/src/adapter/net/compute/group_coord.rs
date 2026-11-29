@@ -151,10 +151,13 @@ impl GroupCoordinator {
     /// Route an event to the best available member.
     ///
     /// Returns the `origin_hash` for delivery via `DaemonRegistry::deliver()`.
+    ///
+    /// The lookup reserves nothing (CGRP-01): the caller delivers on its
+    /// own and there is no completion to release a reservation with.
     pub fn route_event(&self, ctx: &RequestContext) -> Result<u64, GroupError> {
         let selection = self
             .lb
-            .select(ctx)
+            .select_unreserved(ctx)
             .map_err(|_| GroupError::NoHealthyMember)?;
 
         self.origin_hash_for_entity_id(&selection.node_id)
@@ -422,6 +425,31 @@ mod tests {
             } else {
                 Some(self.score)
             }
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 CGRP-01: route lookups reserve nothing, so a
+    /// healthy group stays routable however many events it routes. Before
+    /// the fix each lookup reserved a load-balancer connection nothing
+    /// released, and a member stopped being selectable after the default
+    /// 10 000 (`max_connections_per_endpoint`).
+    #[test]
+    fn route_event_does_not_exhaust_member_connections() {
+        let mut coord = GroupCoordinator::new(Strategy::RoundRobin);
+        for index in 0..2u8 {
+            coord.add_member(MemberInfo {
+                index,
+                origin_hash: 0x100 + index as u64,
+                node_id: 0x10 + index as u64,
+                entity_id_bytes: [index + 1; 32],
+                healthy: true,
+            });
+        }
+        let ctx = RequestContext::default();
+        for i in 0..25_000 {
+            coord
+                .route_event(&ctx)
+                .unwrap_or_else(|e| panic!("route {i} failed: {e:?}"));
         }
     }
 

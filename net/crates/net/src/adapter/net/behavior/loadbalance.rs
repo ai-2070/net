@@ -929,27 +929,11 @@ impl LoadBalancer {
             // pre-computed offset; non-RR strategies are
             // unaffected by retries (their selection is content-
             // or metric-based).
-            let selection = match self.config.strategy {
-                Strategy::RoundRobin => self.select_round_robin_at(
-                    &available,
-                    rr_offset_for_this_select.wrapping_add(attempt),
-                ),
-                Strategy::WeightedRoundRobin => self.select_weighted_round_robin_at(
-                    &available,
-                    rr_offset_for_this_select.wrapping_add(attempt) as u64,
-                ),
-                Strategy::LeastConnections => self.select_least_connections(&available),
-                Strategy::WeightedLeastConnections => {
-                    self.select_weighted_least_connections(&available)
-                }
-                Strategy::Random => self.select_random(&available),
-                Strategy::WeightedRandom => self.select_weighted_random(&available),
-                Strategy::ConsistentHash => self.select_consistent_hash(&available, ctx),
-                Strategy::LeastLatency => self.select_least_latency(&available),
-                Strategy::LeastLoad => self.select_least_load(&available),
-                Strategy::PowerOfTwo => self.select_power_of_two(&available),
-                Strategy::Adaptive => self.select_adaptive(&available, ctx),
-            };
+            let selection = self.apply_strategy(
+                &available,
+                ctx,
+                rr_offset_for_this_select.wrapping_add(attempt),
+            );
 
             // Atomically reserve the connection slot. If a concurrent
             // selector filled the cap, re-run selection against fresh state.
@@ -1035,6 +1019,57 @@ impl LoadBalancer {
 
         self.failed_selections.fetch_add(1, Ordering::Relaxed);
         Err(LoadBalancerError::NoEndpointsAvailable)
+    }
+
+    /// Run the configured strategy over `available`. `rr_offset` is the
+    /// round-robin position for this selection.
+    fn apply_strategy(
+        &self,
+        available: &[Arc<EndpointState>],
+        ctx: &RequestContext,
+        rr_offset: usize,
+    ) -> Selection {
+        match self.config.strategy {
+            Strategy::RoundRobin => self.select_round_robin_at(available, rr_offset),
+            Strategy::WeightedRoundRobin => {
+                self.select_weighted_round_robin_at(available, rr_offset as u64)
+            }
+            Strategy::LeastConnections => self.select_least_connections(available),
+            Strategy::WeightedLeastConnections => self.select_weighted_least_connections(available),
+            Strategy::Random => self.select_random(available),
+            Strategy::WeightedRandom => self.select_weighted_random(available),
+            Strategy::ConsistentHash => self.select_consistent_hash(available, ctx),
+            Strategy::LeastLatency => self.select_least_latency(available),
+            Strategy::LeastLoad => self.select_least_load(available),
+            Strategy::PowerOfTwo => self.select_power_of_two(available),
+            Strategy::Adaptive => self.select_adaptive(available, ctx),
+        }
+    }
+
+    /// Select an endpoint without reserving anything: no connection slot
+    /// and no half-open probe claim.
+    ///
+    /// For lookups that have no completion signal, such as
+    /// `GroupCoordinator::route_event`, which returns an origin and never
+    /// learns how the delivery went. BUG_AUDIT_2026_11_14 CGRP-01: those
+    /// used [`select`](Self::select), whose reservation nothing released,
+    /// so every member hit `max_connections_per_endpoint` after that many
+    /// lookups and routing failed with `NoHealthyMember`. An endpoint
+    /// whose circuit is open is skipped outright: this lookup cannot act
+    /// as the half-open probe, because no completion will ever report it.
+    pub fn select_unreserved(&self, ctx: &RequestContext) -> Result<Selection, LoadBalancerError> {
+        self.total_selections.fetch_add(1, Ordering::Relaxed);
+        let rr_offset = self.rr_counter.fetch_add(1, Ordering::Relaxed) as usize;
+        let available: Vec<Arc<EndpointState>> = self
+            .get_available_endpoints(ctx)?
+            .into_iter()
+            .filter(|state| !state.circuit_open.load(Ordering::Acquire))
+            .collect();
+        if available.is_empty() {
+            self.failed_selections.fetch_add(1, Ordering::Relaxed);
+            return Err(LoadBalancerError::NoEndpointsAvailable);
+        }
+        Ok(self.apply_strategy(&available, ctx, rr_offset))
     }
 
     /// Record request completion
