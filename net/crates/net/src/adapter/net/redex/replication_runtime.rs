@@ -1978,7 +1978,7 @@ async fn on_inbound(
                         from = from,
                         since_seq = msg.since_seq,
                         detail = %msg.detail,
-                        "replication: NACK EventTooLarge — the event at since_seq                          exceeds the sync transport's event limit; holding position"
+                        "replication: NACK EventTooLarge — the event at since_seq exceeds the sync transport's event limit; holding position"
                     );
                 }
                 SyncNackError::ChannelClosed => {

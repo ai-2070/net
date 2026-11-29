@@ -257,7 +257,7 @@ impl MigrationSourceHandler {
                 let max_payload = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
                 if event_bytes > max_payload {
                     return Err(MigrationError::StateFailed(format!(
-                        "daemon {daemon_origin:#x}: a {event_bytes}-byte event cannot be                          buffered for migration; one BufferedEvents message carries at                          most {max_payload} payload bytes"
+                        "daemon {daemon_origin:#x}: a {event_bytes}-byte event cannot be buffered for migration; one BufferedEvents message carries at most {max_payload} payload bytes"
                     )));
                 }
                 let would_be_bytes = state.buffered_bytes.saturating_add(event_bytes);

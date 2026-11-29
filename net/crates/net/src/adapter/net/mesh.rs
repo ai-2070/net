@@ -33501,7 +33501,7 @@ impl MeshNode {
                                             dest_node = msg.dest_node,
                                             len = msg.payload.len(),
                                             limit = protocol::MAX_EVENT_SIZE,
-                                            "migration message exceeds the single-packet                                              event limit; not sent",
+                                            "migration message exceeds the single-packet event limit; not sent",
                                         );
                                         continue;
                                     }

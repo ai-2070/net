@@ -675,7 +675,7 @@ impl CapabilityGateway for MeshGateway {
         // since fingerprints ignored pricing, possibly free) provider.
         let ambiguous_stop = |node: u64, reason: &str| {
             GatewayError::Transport(format!(
-                "invoke of `{}` on node {node} has an unknown outcome ({reason});                  not retried on another provider because the call is at-most-once",
+                "invoke of `{}` on node {node} has an unknown outcome ({reason}); not retried on another provider because the call is at-most-once",
                 id.display()
             ))
         };
