@@ -547,6 +547,98 @@ fn test_subprotocol_handler_cutover_notify_dispatch() {
     assert!(has_cleanup, "expected CleanupComplete in outbound");
 }
 
+fn make_sized_event(origin: u64, seq: u64, len: usize) -> CausalEvent {
+    CausalEvent {
+        payload: Bytes::from(vec![seq as u8; len]),
+        ..make_event(origin, seq)
+    }
+}
+
+/// BUG_AUDIT_2026_11_14 SUBP-04: the final buffered events at cutover go
+/// out in messages that each fit one packet. The audit's trigger: two
+/// buffered 4 KiB events. Before the fix both rode one `BufferedEvents`
+/// message above the packet ceiling, which the target could never
+/// receive, while the source unregistered itself.
+#[test]
+fn cutover_final_events_are_chunked_to_fit_one_packet() {
+    use net::adapter::net::compute::orchestrator::wire;
+    use net::adapter::net::subprotocol::MigrationSubprotocolHandler;
+
+    let reg = Arc::new(DaemonRegistry::new());
+    let (_, origin) = register_counter_daemon(&reg, 5);
+    let orch = Arc::new(MigrationOrchestrator::new(reg.clone(), 0x1111));
+    let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
+    let target = Arc::new(MigrationTargetHandler::new(reg.clone()));
+    let handler = MigrationSubprotocolHandler::new(orch.clone(), source.clone(), target, 0x1111);
+
+    source.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+    source
+        .buffer_event(origin, make_sized_event(0xFFFF, 1, 4096))
+        .unwrap();
+    source
+        .buffer_event(origin, make_sized_event(0xFFFF, 2, 4096))
+        .unwrap();
+    source.buffer_event(origin, make_event(0xFFFF, 3)).unwrap();
+    orch.start_migration(origin, 0x1111, 0x2222).unwrap();
+    orch.on_restore_complete(origin, 5).unwrap();
+    orch.on_replay_complete(origin, 5, make_link(origin, 5))
+        .unwrap();
+
+    let cutover = MigrationMessage::CutoverNotify {
+        daemon_origin: origin,
+        target_node: 0x2222,
+    };
+    let outbound = handler
+        .handle_message(&wire::encode(&cutover).unwrap(), 0x3333)
+        .unwrap();
+
+    let mut seqs = Vec::new();
+    for o in &outbound {
+        assert!(
+            o.payload.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES,
+            "a {}-byte migration message exceeds the single-packet event limit",
+            o.payload.len()
+        );
+        if let Ok(MigrationMessage::BufferedEvents { events, .. }) = wire::decode(&o.payload) {
+            assert_eq!(o.dest_node, 0x2222);
+            seqs.extend(events.iter().map(|e| e.link.sequence));
+        }
+    }
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3],
+        "every final event is shipped, in order"
+    );
+}
+
+/// SUBP-04: an event no single `BufferedEvents` message can carry is
+/// refused when it is buffered, not drained at cutover with no way to
+/// reach the target.
+#[test]
+fn buffer_event_refuses_an_event_no_migration_message_can_carry() {
+    use net::adapter::net::compute::orchestrator::wire;
+
+    let reg = Arc::new(DaemonRegistry::new());
+    let (_, origin) = register_counter_daemon(&reg, 5);
+    let source = MigrationSourceHandler::new(reg);
+    source.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+
+    let max = wire::MAX_BUFFERED_EVENT_PAYLOAD;
+    assert_eq!(
+        source
+            .buffer_event(origin, make_sized_event(0xFFFF, 1, max))
+            .ok(),
+        Some(true),
+        "an event at the limit is buffered"
+    );
+    assert!(
+        source
+            .buffer_event(origin, make_sized_event(0xFFFF, 2, max + 1))
+            .is_err(),
+        "an event above the limit is refused"
+    );
+}
+
 #[test]
 fn test_subprotocol_handler_cleanup_complete_dispatch() {
     use net::adapter::net::compute::orchestrator::wire;

@@ -33492,6 +33492,19 @@ impl MeshNode {
                                     if ctx.partition_filter.contains(&dest_addr) {
                                         continue;
                                     }
+                                    // E0 backstop (SUBP-04): a message no
+                                    // packet can carry is dropped loudly,
+                                    // never built into an over-cap packet.
+                                    // The handler chunks to this bound.
+                                    if msg.payload.len() > protocol::MAX_EVENT_SIZE {
+                                        tracing::error!(
+                                            dest_node = msg.dest_node,
+                                            len = msg.payload.len(),
+                                            limit = protocol::MAX_EVENT_SIZE,
+                                            "migration message exceeds the single-packet                                              event limit; not sent",
+                                        );
+                                        continue;
+                                    }
                                     let sink = ctx.sink.clone();
                                     let payload = Bytes::from(msg.payload);
                                     tokio::spawn(async move {

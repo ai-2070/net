@@ -222,6 +222,65 @@ pub mod wire {
     /// Wire type: target acknowledges activation.
     pub const MSG_ACTIVATE_ACK: u8 = 9;
 
+    /// The largest encoded migration message one subprotocol event can
+    /// carry. Every migration message rides one unfragmented packet.
+    pub const MAX_MIGRATION_MESSAGE_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
+
+    /// A `BufferedEvents` message's fixed bytes: type, `daemon_origin`
+    /// and the event count.
+    pub const BUFFERED_EVENTS_FIXED_BYTES: usize = 1 + 8 + 4;
+
+    /// One buffered event's encoded bytes besides its payload: the
+    /// causal link, the payload length and `received_at`.
+    pub const BUFFERED_EVENT_OVERHEAD_BYTES: usize =
+        crate::adapter::net::state::causal::CAUSAL_LINK_SIZE + 4 + 8;
+
+    /// The largest event payload a `BufferedEvents` message can carry on
+    /// its own (SUBP-04). The source refuses to buffer anything larger,
+    /// at acceptance, rather than drain it at cutover with no way to
+    /// ship it.
+    pub const MAX_BUFFERED_EVENT_PAYLOAD: usize =
+        MAX_MIGRATION_MESSAGE_BYTES - BUFFERED_EVENTS_FIXED_BYTES - BUFFERED_EVENT_OVERHEAD_BYTES;
+
+    /// Split `events` into `BufferedEvents` messages that each encode
+    /// within [`MAX_MIGRATION_MESSAGE_BYTES`], keeping their order.
+    ///
+    /// BUG_AUDIT_2026_11_14 SUBP-04: cutover used to send every final
+    /// buffered event in one message, so two 4 KiB events already
+    /// exceeded the packet ceiling and the target could never receive
+    /// them, while the source unregistered itself. The target orders
+    /// pending events by sequence, so the chunks may arrive in any
+    /// order. An event above [`MAX_BUFFERED_EVENT_PAYLOAD`] still gets
+    /// a message of its own; `buffer_event` refuses such events, so one
+    /// arriving here is a bug, and the send backstop drops it loudly.
+    pub fn chunk_buffered_events(
+        daemon_origin: u64,
+        events: Vec<CausalEvent>,
+    ) -> Vec<MigrationMessage> {
+        let mut out = Vec::new();
+        let mut chunk = Vec::new();
+        let mut bytes = BUFFERED_EVENTS_FIXED_BYTES;
+        for event in events {
+            let cost = BUFFERED_EVENT_OVERHEAD_BYTES + event.payload.len();
+            if !chunk.is_empty() && bytes + cost > MAX_MIGRATION_MESSAGE_BYTES {
+                out.push(MigrationMessage::BufferedEvents {
+                    daemon_origin,
+                    events: std::mem::take(&mut chunk),
+                });
+                bytes = BUFFERED_EVENTS_FIXED_BYTES;
+            }
+            bytes += cost;
+            chunk.push(event);
+        }
+        if !chunk.is_empty() {
+            out.push(MigrationMessage::BufferedEvents {
+                daemon_origin,
+                events: chunk,
+            });
+        }
+        out
+    }
+
     /// Encode a migration message to bytes.
     ///
     /// Returns `MigrationError::StateFailed` when a length-prefixed field

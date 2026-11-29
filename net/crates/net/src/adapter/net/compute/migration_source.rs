@@ -250,6 +250,16 @@ impl MigrationSourceHandler {
                 // matching the attack shape the byte cap exists to
                 // bound against.
                 let event_bytes = event.payload.len();
+                // BUG_AUDIT_2026_11_14 SUBP-04: an event no single
+                // `BufferedEvents` message can carry would be drained at
+                // cutover with no way to reach the target. Refuse it
+                // here, at acceptance, where the producer still sees it.
+                let max_payload = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
+                if event_bytes > max_payload {
+                    return Err(MigrationError::StateFailed(format!(
+                        "daemon {daemon_origin:#x}: a {event_bytes}-byte event cannot be                          buffered for migration; one BufferedEvents message carries at                          most {max_payload} payload bytes"
+                    )));
+                }
                 let would_be_bytes = state.buffered_bytes.saturating_add(event_bytes);
                 if state.buffered_events.len() >= MAX_SOURCE_BUFFERED_EVENTS
                     || would_be_bytes > MAX_SOURCE_BUFFERED_BYTES

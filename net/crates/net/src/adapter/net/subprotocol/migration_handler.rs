@@ -754,12 +754,11 @@ impl MigrationSubprotocolHandler {
                     Err(e) => return Err(e),
                 };
 
-                // If there are last-moment events, send them to target
-                if !final_events.is_empty() {
-                    let events_msg = MigrationMessage::BufferedEvents {
-                        daemon_origin,
-                        events: final_events,
-                    };
+                // If there are last-moment events, send them to target,
+                // chunked so each message fits one packet (SUBP-04).
+                // Before, they all went in one message, and two 4 KiB
+                // events already made it undeliverable.
+                for events_msg in wire::chunk_buffered_events(daemon_origin, final_events) {
                     outbound.push(OutboundMigrationMessage {
                         dest_node: target_node,
                         payload: wire::encode(&events_msg)?,
