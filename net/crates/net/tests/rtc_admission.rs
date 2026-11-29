@@ -2147,3 +2147,127 @@ async fn identity_proof_is_denied_before_effects_for_a_provisional_session() {
         "the pin is exactly what the gate keeps a provisional session from installing"
     );
 }
+
+/// Answers Admitted, but only once `arrived` callers are all in the
+/// handler: every visitor is answered after every visitor's preflight.
+#[cfg(feature = "cortex")]
+struct AdmitTogether(Arc<tokio::sync::Barrier>);
+
+#[cfg(feature = "cortex")]
+#[async_trait::async_trait]
+impl net::adapter::net::cortex::RpcHandler for AdmitTogether {
+    async fn call(
+        &self,
+        _ctx: net::adapter::net::cortex::RpcContext,
+    ) -> Result<
+        net::adapter::net::cortex::RpcResponsePayload,
+        net::adapter::net::cortex::RpcHandlerError,
+    > {
+        self.0.wait().await;
+        Ok(net::adapter::net::cortex::RpcResponsePayload {
+            status: net::adapter::net::cortex::RpcStatus::Ok,
+            headers: vec![],
+            body: outcome_bytes(true),
+        })
+    }
+}
+
+/// ANCHOR-04 over the wire (remediation plan F4): two visitors race for
+/// a game's last slot. Both enrollment calls reach the handler before
+/// either is answered, so both are answered Admitted; the cap, taken at
+/// promotion, must still admit exactly one, and the other visitor must
+/// read a refusal and stay provisional.
+///
+/// The earlier witnesses cover a cap of 0 and concurrent promotion
+/// calls made in-process; this is the race through two real RTC
+/// sessions and the reply path.
+#[cfg(feature = "cortex")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn two_visitors_racing_for_the_last_slot_admit_exactly_one() {
+    use net::adapter::net::mesh_rpc::CallOptions;
+    use net::adapter::net::rtc::TenantId;
+
+    const GAME: TenantId = TenantId(0xA04);
+    let anchor = node(Some(anchor_config())).await;
+    let first = node(Some(rtc_config())).await;
+    let second = node(Some(rtc_config())).await;
+    anchor.start();
+    first.start();
+    second.start();
+    connect_rtc_loopback(&anchor, &first)
+        .await
+        .expect("first DataChannel + Noise");
+    connect_rtc_loopback(&anchor, &second)
+        .await
+        .expect("second DataChannel + Noise");
+    assert!(anchor.peer_is_provisional(first.node_id()));
+    assert!(anchor.peer_is_provisional(second.node_id()));
+
+    // One slot left in GAME.
+    anchor.set_enrollment_tenant_resolver(Some(Arc::new(|_chain: &[u8]| Some(GAME))));
+    anchor.set_enrollment_tenant_cap(Some(Arc::new(|tenant| (tenant == GAME).then_some(1))));
+    let _serve = anchor
+        .serve_rpc(
+            ENROLL_SERVICE,
+            Arc::new(AdmitTogether(Arc::new(tokio::sync::Barrier::new(2)))),
+        )
+        .expect("serve the enrollment service");
+
+    let join = |client: Arc<MeshNode>, anchor_id: u64| async move {
+        client
+            .call(
+                anchor_id,
+                ENROLL_SERVICE,
+                Bytes::from_static(b"join request"),
+                CallOptions::default(),
+            )
+            .await
+            .expect("the allow-list permits exactly this call")
+            .body
+    };
+    let (a, b) = tokio::join!(
+        join(first.clone(), anchor.node_id()),
+        join(second.clone(), anchor.node_id())
+    );
+    let admitted = outcome_bytes(true);
+    let answers = [
+        a.as_ref() == admitted.as_ref(),
+        b.as_ref() == admitted.as_ref(),
+    ];
+    assert_eq!(
+        answers.iter().filter(|admitted| **admitted).count(),
+        1,
+        "exactly one visitor is told it joined"
+    );
+    let refused = if answers[0] { &b } else { &a };
+    assert_eq!(
+        &refused[..5],
+        b"NMO1\x01",
+        "the other reads a Rejected outcome"
+    );
+    assert_eq!(
+        u16::from_le_bytes([refused[5], refused[6]]),
+        7,
+        "coded DENIED"
+    );
+
+    let (winner, loser) = if answers[0] {
+        (first.node_id(), second.node_id())
+    } else {
+        (second.node_id(), first.node_id())
+    };
+    assert!(
+        wait_for(
+            || !anchor.peer_is_provisional(winner),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the admitted visitor is promoted"
+    );
+    assert!(
+        anchor.peer_is_provisional(loser),
+        "the refused visitor stays provisional"
+    );
+    assert_eq!(anchor.rtc_stats().admission_promoted(), 1);
+    assert_eq!(anchor.rtc_stats().admission_rejected_outcome(), 1);
+}
