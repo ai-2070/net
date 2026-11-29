@@ -470,9 +470,54 @@ impl MigrationSubprotocolHandler {
                 // CleanupComplete) must reach it. The source-side handler
                 // stores this so subsequent replies don't drift if a
                 // future forwarding layer rewrites `from_node`.
-                let mut snapshot =
-                    self.source_handler
-                        .start_snapshot(daemon_origin, target_node, from_node)?;
+                // A refusal is answered, not dropped (BUG_AUDIT_2026_11_14
+                // SUBP-06): an orchestrator on another node otherwise waits
+                // on a reply that never comes. The orchestrator passed the
+                // policy gate above, so naming the cause discloses nothing
+                // to an unauthorized peer.
+                let started =
+                    match self
+                        .source_handler
+                        .start_snapshot(daemon_origin, target_node, from_node)
+                    {
+                        // A stale attempt from this same orchestrator: it
+                        // admits one migration per origin, so a new TakeSnapshot
+                        // from it means it has given that attempt up (its abort
+                        // did not reach this node). Supersede it.
+                        Err(MigrationError::AlreadyMigrating(_))
+                            if self.source_handler.orchestrator_node(daemon_origin)
+                                == Some(from_node) =>
+                        {
+                            let _ = self.source_handler.abort(daemon_origin);
+                            self.source_handler.start_snapshot(
+                                daemon_origin,
+                                target_node,
+                                from_node,
+                            )
+                        }
+                        other => other,
+                    };
+                let mut snapshot = match started {
+                    Ok(snapshot) => snapshot,
+                    Err(e) => {
+                        let reason = match e {
+                            MigrationError::AlreadyMigrating(_) => {
+                                crate::adapter::net::compute::MigrationFailureReason::AlreadyMigrating
+                            }
+                            other => crate::adapter::net::compute::MigrationFailureReason::StateFailed(
+                                format!("source refused the snapshot: {other}"),
+                            ),
+                        };
+                        outbound.push(OutboundMigrationMessage {
+                            dest_node: from_node,
+                            payload: wire::encode(&MigrationMessage::MigrationFailed {
+                                daemon_origin,
+                                reason,
+                            })?,
+                        });
+                        return Ok(outbound);
+                    }
+                };
 
                 // Identity envelope: if we have a transport context
                 // and can find the target's X25519 pubkey, seal the
@@ -936,6 +981,27 @@ impl MigrationSubprotocolHandler {
                         expected: recorded.iter().find_map(|p| *p).unwrap_or(0),
                     });
                 }
+                // The orchestrator's own participants, read before the
+                // abort below clears its record. A failure one remote
+                // participant reports is forwarded to the other, which
+                // otherwise keeps its migration state: a source left
+                // migrating answers the retry's TakeSnapshot with
+                // AlreadyMigrating (BUG_AUDIT_2026_11_14 SUBP-06). Only
+                // the node holding the orchestrator record forwards, and
+                // never to itself or back to the reporter, so a forwarded
+                // failure is not forwarded again.
+                let forward_to: Vec<u64> = {
+                    let mut peers: Vec<u64> = [
+                        self.orchestrator.source_node(daemon_origin),
+                        self.orchestrator.target_node(daemon_origin),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|peer| *peer != self.local_node_id && *peer != from_node)
+                    .collect();
+                    peers.dedup();
+                    peers
+                };
                 // Fire the SDK's observer BEFORE abort, so the
                 // observer sees the structured reason while the
                 // migration record is still alive — the SDK uses
@@ -949,6 +1015,15 @@ impl MigrationSubprotocolHandler {
                 // elect to retry, which will re-`start_migration`
                 // from scratch (re-snapshotting on local source,
                 // re-sending TakeSnapshot on remote source).
+                for peer in forward_to {
+                    outbound.push(OutboundMigrationMessage {
+                        dest_node: peer,
+                        payload: wire::encode(&MigrationMessage::MigrationFailed {
+                            daemon_origin,
+                            reason: reason.clone(),
+                        })?,
+                    });
+                }
                 let _ = self.source_handler.abort(daemon_origin);
                 let _ = self.target_handler.abort(daemon_origin);
                 let _ = self

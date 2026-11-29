@@ -3549,3 +3549,153 @@ fn cleanup_and_activate_carry_the_final_frontier_and_decode_without_it() {
         }
     ));
 }
+
+// ============================================================================
+// BUG_AUDIT_2026_11_14 SUBP-06: a remote failure unwinds every participant
+// ============================================================================
+
+/// FIFO pump that tolerates handler errors (a refused message is dropped,
+/// as the receive loop does).
+fn pump_fifo(
+    nodes: &std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>>,
+    initial: Vec<(u64, OutboundMigrationMessage)>,
+) -> Vec<(u64, u64, MigrationMessage)> {
+    use net::adapter::net::compute::orchestrator::wire;
+    let mut queue: std::collections::VecDeque<_> = initial.into();
+    let mut seen = Vec::new();
+    let mut steps = 0;
+    while let Some((from, msg)) = queue.pop_front() {
+        steps += 1;
+        assert!(steps < 200, "message pump runaway");
+        seen.push((from, msg.dest_node, wire::decode(&msg.payload).unwrap()));
+        let Some(dest) = nodes.get(&msg.dest_node) else {
+            continue;
+        };
+        if let Ok(out) = dest.handle_message(&msg.payload, from) {
+            for o in out {
+                queue.push_back((msg.dest_node, o));
+            }
+        }
+    }
+    seen
+}
+
+fn start_remote(
+    orch: &WireNode,
+    origin: u64,
+    source: u64,
+    target: u64,
+) -> Vec<(u64, OutboundMigrationMessage)> {
+    use net::adapter::net::compute::orchestrator::wire;
+    orch.orch
+        .start_migration(origin, source, target)
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                orch.node_id,
+                OutboundMigrationMessage {
+                    dest_node: source,
+                    payload: wire::encode(m).unwrap(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_target_refusal_unwinds_the_remote_source_and_a_retry_runs() {
+    const O: u64 = 0x1111;
+    const S: u64 = 0x2222;
+    const T: u64 = 0x3333;
+    let orchestrator = WireNode::new(O);
+    let source = wire_node_driven_by(S, O);
+    let target = WireNode::new(T);
+    let (kp, origin) = register_counter_daemon(&source.reg, 0);
+    let nodes: std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>> = [
+        (O, orchestrator.handler.clone()),
+        (S, source.handler.clone()),
+        (T, target.handler.clone()),
+    ]
+    .into_iter()
+    .collect();
+
+    // T has no factory: it refuses the restore and tells O.
+    let seen = pump_fifo(&nodes, start_remote(&orchestrator, origin, S, T));
+    assert!(seen.iter().any(|(from, to, m)| *from == T
+        && *to == O
+        && matches!(m, MigrationMessage::MigrationFailed { .. })));
+    assert!(!orchestrator.orch.is_migrating(origin));
+    // The source heard about it too, and is no longer migrating.
+    assert!(
+        !source.handler.source_handler().is_migrating(origin),
+        "the remote source still believes the migration is running"
+    );
+    assert!(source.reg.contains(origin));
+
+    // A retry, now that T can restore, runs to completion.
+    target
+        .factories
+        .register(kp.clone(), DaemonHostConfig::default(), || {
+            Box::new(CounterDaemon::new())
+        })
+        .unwrap();
+    pump_fifo(&nodes, start_remote(&orchestrator, origin, S, T));
+    assert!(target.reg.contains(origin));
+    assert!(!source.reg.contains(origin));
+    assert!(!orchestrator.orch.is_migrating(origin));
+}
+
+#[test]
+fn a_refused_take_snapshot_is_answered_not_dropped() {
+    const O: u64 = 0x1111;
+    const O2: u64 = 0x4444;
+    const S: u64 = 0x2222;
+    const T: u64 = 0x3333;
+    let orchestrator = WireNode::new(O);
+    let source = wire_node_driven_by(S, O);
+    let other = WireNode::new(O2);
+    let (_kp, origin) = register_counter_daemon(&source.reg, 0);
+    // Another migration of the daemon is in flight from S's own side.
+    source
+        .handler
+        .source_handler()
+        .start_snapshot(origin, 0x9999, O2)
+        .unwrap();
+    let nodes: std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>> = [
+        (O, orchestrator.handler.clone()),
+        (S, source.handler.clone()),
+        (O2, other.handler.clone()),
+    ]
+    .into_iter()
+    .collect();
+    let seen = pump_fifo(&nodes, start_remote(&orchestrator, origin, S, T));
+    assert!(seen.iter().any(|(from, to, m)| *from == S
+        && *to == O
+        && matches!(
+            m,
+            MigrationMessage::MigrationFailed {
+                reason: net::adapter::net::compute::MigrationFailureReason::AlreadyMigrating,
+                ..
+            }
+        )));
+    assert!(
+        !orchestrator.orch.is_migrating(origin),
+        "the orchestrator's attempt ended"
+    );
+    // The migration already in flight is untouched.
+    assert!(source.handler.source_handler().is_migrating(origin));
+
+    // A daemon the source does not host is answered too.
+    let seen = pump_fifo(&nodes, start_remote(&orchestrator, 0xABCD, S, T));
+    assert!(seen.iter().any(|(from, to, m)| *from == S
+        && *to == O
+        && matches!(
+            m,
+            MigrationMessage::MigrationFailed {
+                daemon_origin: 0xABCD,
+                ..
+            }
+        )));
+    assert!(!orchestrator.orch.is_migrating(0xABCD));
+}
