@@ -32,7 +32,9 @@ use tokio::task::JoinHandle;
 
 use super::config::MeshOsConfig;
 use super::event::MeshOsEvent;
-use super::event_loop::{MeshOsHandle, MeshOsLoop, MeshOsSnapshotReader, ProbeRegistry};
+use super::event_loop::{
+    MeshOsHandle, MeshOsHandleError, MeshOsLoop, MeshOsSnapshotReader, ProbeRegistry,
+};
 use super::executor::{ActionDispatcher, ActionExecutor, ExecutorStats, ExecutorStatsSnapshot};
 use super::probes::{HealthProbe, LocalityProbe};
 use super::scheduler::{PlacementScorer, SchedulerRegistry};
@@ -788,7 +790,22 @@ impl MeshOsRuntime {
         // exited (no handles left, or panic), `publish` returns
         // an error — we ignore it; the join below will surface
         // the loop's actual status.
-        let _ = self.handle.publish(MeshOsEvent::Shutdown).await;
+        //
+        // BUG_AUDIT_2026_11_14 MOS-13: the publish is bounded by the
+        // same `timeout`. An unbounded `publish` on a full queue in
+        // front of a stalled loop blocked before either join's timeout
+        // had started, so shutdown never returned. A loop that cannot
+        // take the event within `timeout` will not see `Shutdown` at
+        // all, so waiting on its join would only add another
+        // `timeout`: it counts as a loop timeout now, and `Drop`
+        // aborts both tasks.
+        if let Err(MeshOsHandleError::QueueFull) = self
+            .handle
+            .publish_timeout(MeshOsEvent::Shutdown, timeout)
+            .await
+        {
+            return Err(RuntimeShutdownError::LoopTimeout);
+        }
         // BUG_AUDIT_2026_11_14 MOS-01: each join awaits the handle by
         // reference, so it stays in `self` until the task has finished.
         // A join that times out, or a shutdown future that is dropped
@@ -1075,6 +1092,74 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(Arc::strong_count(&dispatcher), 1, "no task left running");
+    }
+
+    /// A health probe that blocks the loop inside its first tick until
+    /// the test releases it.
+    struct StallingProbe {
+        entered: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl HealthProbe for StallingProbe {
+        fn health_samples(
+            &self,
+        ) -> Vec<(super::super::event::NodeId, super::super::event::NodeHealth)> {
+            if let Some(entered) = self.entered.lock().take() {
+                let _ = entered.send(());
+                // Returns once the test drops the sender. `block_in_place`
+                // hands this worker's core (and the timer driver, if it
+                // holds it) to another thread first, so the rest of the
+                // runtime, the test's timers included, keeps running.
+                let _ = tokio::task::block_in_place(|| self.release.lock().recv());
+            }
+            Vec::new()
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-13: shutdown is bounded even when the
+    /// loop is stalled behind a full event queue. Before the fix the
+    /// `Shutdown` publish waited for queue space with no bound, before
+    /// either join's timeout had started, so this never returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_is_bounded_when_the_loop_is_stalled_behind_a_full_queue() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let probes = ProbeRegistry::new();
+        probes.add_health_probe(Arc::new(StallingProbe {
+            entered: parking_lot::Mutex::new(Some(entered_tx)),
+            release: parking_lot::Mutex::new(release_rx),
+        }));
+        let rt = MeshOsRuntimeBuilder::new(fast_cfg(), Arc::new(LoggingDispatcher::new()))
+            .with_probe_registry(probes)
+            .with_scheduler_registry(SchedulerRegistry::new())
+            .build_and_start();
+
+        // Wait for the loop to stall in its first tick, then fill the
+        // event queue behind it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entered_rx.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the loop never ticked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let handle = rt.handle();
+        while handle
+            .try_publish(MeshOsEvent::AdminEvent(AdminEvent::EnterMaintenance {
+                node: 1,
+                drain_for: None,
+            }))
+            .is_ok()
+        {}
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            rt.shutdown_with_timeout(Duration::from_millis(100)),
+        )
+        .await;
+        drop(release_tx);
+        assert!(
+            matches!(outcome, Ok(Err(RuntimeShutdownError::LoopTimeout))),
+            "shutdown must return LoopTimeout within its bound, got {outcome:?}"
+        );
     }
 
     #[tokio::test]
