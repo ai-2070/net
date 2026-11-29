@@ -1559,6 +1559,13 @@ impl MeshOsLoop {
             );
             super::scheduler::SnapshotScorer::new(snapshot, live)
         });
+        // Whether this pass is frozen, judged at the same instant
+        // reconcile uses for its own freeze check.
+        let frozen = self.actual.is_frozen(
+            self.actual
+                .last_tick
+                .unwrap_or_else(std::time::Instant::now),
+        );
         let actions = reconcile(
             &self.actual,
             &self.desired,
@@ -1604,17 +1611,22 @@ impl MeshOsLoop {
                 _ => {}
             }
         }
-        // Drain queued force-evictions: reconcile consumed them
-        // (whether or not this node is the leader for each
-        // chain). Clearing here unconditionally keeps non-leader
-        // observers from accumulating stale entries.
-        if !self.actual.forced_evictions.is_empty() {
+        // Drain queued force-evictions once reconcile has consumed
+        // them (whether or not this node is the leader for each
+        // chain), so non-leader observers don't accumulate stale
+        // entries.
+        //
+        // BUG_AUDIT_2026_11_14 MOS-03: but not during a freeze. A
+        // frozen reconcile returns before its force arms run, so it
+        // consumed nothing; clearing anyway silently dropped an
+        // accepted, audited ICE `ForceEvictReplica` / `ForceCutover`,
+        // which then never reached the dispatcher, even after thaw.
+        // They wait now, and run on the first unfrozen pass.
+        if !frozen && !self.actual.forced_evictions.is_empty() {
             self.actual.forced_evictions.clear();
         }
-        // Same pattern for force-cutovers — every node drains
-        // unconditionally so non-leader observers don't
-        // accumulate stale entries.
-        if !self.actual.forced_placements.is_empty() {
+        // Same pattern for force-cutovers.
+        if !frozen && !self.actual.forced_placements.is_empty() {
             self.actual.forced_placements.clear();
         }
         self.reconcile_count += 1;
@@ -1789,6 +1801,70 @@ mod tests {
         ChainId, LocalReplicaIntent, LocalReplicaIntentUpdate, MeshOsEvent, ReplicaUpdate,
     };
     use super::*;
+
+    /// BUG_AUDIT_2026_11_14 MOS-03: an ICE force-eviction and
+    /// force-cutover accepted during a freeze are kept until the thaw,
+    /// then emitted. Before the fix the frozen pass emitted nothing but
+    /// the loop cleared both lists anyway, so neither ever reached the
+    /// dispatcher.
+    #[tokio::test]
+    async fn ice_force_operations_accepted_during_a_freeze_run_after_the_thaw() {
+        const CHAIN: ChainId = 0xC0FFEE;
+        const CUTOVER_CHAIN: ChainId = 0xFACE;
+        let cfg = fast_test_config();
+        let this = cfg.this_node;
+        let MeshOsLoopParts {
+            mesh_loop: mut lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        let now = std::time::Instant::now();
+        lp.actual.last_tick = Some(now);
+        lp.actual
+            .replicas
+            .insert(CHAIN, std::collections::BTreeSet::from([this, 99]));
+        lp.actual.replica_leader.insert(CHAIN, this);
+        lp.actual.replica_leader.insert(CUTOVER_CHAIN, this);
+        lp.actual.forced_evictions.push((CHAIN, 99));
+        lp.actual.forced_placements.push((CUTOVER_CHAIN, 42));
+        lp.actual.freeze_until = Some(now + StdDuration::from_secs(30));
+
+        lp.run_reconcile().await;
+        assert!(
+            actions_rx.try_recv().is_err(),
+            "a frozen pass emits nothing"
+        );
+        assert_eq!(lp.actual.forced_evictions, vec![(CHAIN, 99)]);
+        assert_eq!(lp.actual.forced_placements, vec![(CUTOVER_CHAIN, 42)]);
+
+        lp.actual.freeze_until = None;
+        lp.run_reconcile().await;
+        let mut emitted = Vec::new();
+        while let Ok(pending) = actions_rx.try_recv() {
+            emitted.push(pending.action);
+        }
+        assert!(
+            emitted.contains(&super::super::action::MeshOsAction::RequestEviction {
+                chain: CHAIN,
+                victim: 99,
+            }),
+            "the force-eviction runs after the thaw: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                super::super::action::MeshOsAction::RequestPlacement {
+                    chain: CUTOVER_CHAIN,
+                    target: Some(42),
+                    ..
+                }
+            )),
+            "the force-cutover runs after the thaw: {emitted:?}"
+        );
+        assert!(lp.actual.forced_evictions.is_empty());
+        assert!(lp.actual.forced_placements.is_empty());
+    }
 
     #[tokio::test]
     async fn loop_exits_cleanly_when_all_handles_drop() {
