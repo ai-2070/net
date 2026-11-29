@@ -1762,18 +1762,33 @@ impl EventBus {
 
         // Flush and shutdown adapter (with timeout to prevent hanging)
         let timeout = adapter_timeout;
-        if tokio::time::timeout(timeout, adapter.flush())
+        // BUG_AUDIT_2026_11_14 BUS-03: both the timeout and the flush's
+        // own error are kept. Before, only the timeout was looked at (and
+        // only logged), so a flush that failed vanished from the API and
+        // the logs alike.
+        let flushed = tokio::time::timeout(timeout, adapter.flush())
             .await
-            .is_err()
-        {
-            tracing::error!("Adapter flush timed out during shutdown");
+            .unwrap_or_else(|_| {
+                Err(AdapterError::Fatal(
+                    "adapter flush timed out during shutdown".into(),
+                ))
+            });
+        if let Err(error) = &flushed {
+            tracing::error!(%error, "adapter flush failed during shutdown");
         }
         // A timed-out adapter shutdown is this teardown's outcome. It no
         // longer returns early: the reconciliation below still runs, and
         // the outcome is still published to every caller.
-        let result = tokio::time::timeout(timeout, adapter.shutdown())
+        let shut = tokio::time::timeout(timeout, adapter.shutdown())
             .await
             .unwrap_or_else(|_| Err(AdapterError::Fatal("adapter shutdown timed out".into())));
+        // A successful adapter shutdown does not cancel an earlier flush
+        // failure: the adapter contract asks shutdown to flush too, but
+        // does not promise it repeats persistence that already failed. So
+        // the flush error is the outcome unless shutdown failed as well;
+        // then shutdown's error, the more terminal one, wins and the flush
+        // error stays in the log above.
+        let result = shut.and(flushed);
 
         // Post-drain reconciliation for the lossy-shutdown path.
         //
@@ -3894,6 +3909,33 @@ mod tests {
         assert!(
             matches!(&later, Err(AdapterError::Fatal(m)) if m == "backend refused close"),
             "a later caller must get the same error, got {later:?}"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 BUS-03: a failed adapter flush during
+    /// shutdown is reported even when the adapter's shutdown succeeds;
+    /// when both fail, shutdown's error is the outcome. Before the fix
+    /// only the flush's timeout was checked, so its error disappeared and
+    /// shutdown returned `Ok(())`.
+    #[tokio::test]
+    async fn a_failed_shutdown_flush_is_reported() {
+        let mut adapter = StagedAdapter::new(Duration::ZERO, Duration::ZERO);
+        adapter.flush_error = Some("buffer not persisted");
+        let bus = staged_bus(adapter).await;
+        let outcome = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&outcome, Err(AdapterError::Fatal(m)) if m == "buffer not persisted"),
+            "{outcome:?}"
+        );
+
+        let mut adapter = StagedAdapter::new(Duration::ZERO, Duration::ZERO);
+        adapter.flush_error = Some("buffer not persisted");
+        adapter.shutdown_error = Some("backend refused close");
+        let bus = staged_bus(adapter).await;
+        let outcome = bus.shutdown_via_ref().await;
+        assert!(
+            matches!(&outcome, Err(AdapterError::Fatal(m)) if m == "backend refused close"),
+            "{outcome:?}"
         );
     }
 
