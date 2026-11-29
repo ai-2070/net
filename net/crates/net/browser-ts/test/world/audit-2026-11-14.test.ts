@@ -123,3 +123,67 @@ describe('WORLD-01: a handoff reaches its destination region, not every region o
     closeNorth();
   });
 });
+
+describe('WORLD-04: a duplicate request does not answer past a failed persist', () => {
+  it('no accept goes back until the admission is durable', async () => {
+    const mesh = createLocalMesh();
+    const directory = { west: A, east: B };
+    const timing = { retryMs: 30, giveUpMs: 10_000, handledRetentionMs: 60_000 };
+    let durable = false;
+    let durableEntities: readonly string[] = [];
+    const west = memoryRegion(mesh.node(A), 'west', directory, { s1: { hp: 7 } }, { timing });
+    const east = memoryRegion(mesh.node(B), 'east', directory, {}, {
+      timing,
+      persist: () => {
+        if (!durable) throw new Error('append: disk full');
+        durableEntities = Object.keys(east.state().entities);
+      },
+    });
+    await west.handoffs.handoff('s1', 'east');
+    // The offer is admitted in memory and its persist fails; the source's
+    // retries are duplicates of a decision that is not durable.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(west.events.filter(e => e.type === 'moved')).toEqual([]);
+    durable = true;
+    await until(() => west.events.some(e => e.type === 'moved'));
+    expect(durableEntities).toEqual(['s1']);
+    west.close();
+    east.close();
+  });
+
+  it('a duplicate forwarded action is not answered past a failed persist', async () => {
+    const mesh = createLocalMesh();
+    const directory: Record<string, string> = { west: A, east: B };
+    let durable = false;
+    let state: RegionState<Ship> = regionState('east', { s1: { hp: 7 } });
+    const link = handoffLink<Ship>({ transport: mesh.node(B), label: LABEL, peerOf: r => directory[r] ?? null });
+    const east = regionHandoffs<Ship>({
+      link,
+      region: 'east',
+      load: () => state,
+      commit: next => {
+        state = next;
+      },
+      persist: () => {
+        if (!durable) throw new Error('append: disk full');
+      },
+      actions: { hit: entities => ({ entities: { ...entities, s1: { hp: entities.s1!.hp - 1 } }, output: 'hit' }) },
+      actionTiming: { retryMs: 30, giveUpMs: 10_000, handledRetentionMs: 60_000 },
+      tickMs: 20,
+    });
+    const west = memoryRegion(mesh.node(A), 'west', directory, {}, { timing: { retryMs: 30, giveUpMs: 10_000, handledRetentionMs: 60_000 } });
+    let answered = false;
+    const result = west.handoffs.forward('east', 'hit', null).then(output => {
+      answered = true;
+      return output;
+    });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(answered).toBe(false);
+    durable = true;
+    await expect(result).resolves.toBe('hit');
+    expect(state.entities.s1!.hp).toBe(6); // applied once
+    west.close();
+    east.close();
+    link.close();
+  });
+});

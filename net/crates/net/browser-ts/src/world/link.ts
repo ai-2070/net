@@ -378,14 +378,25 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
   // committed, and a slow `persist` cannot let a later step's messages
   // overtake an earlier step's durability.
   let queue: Promise<unknown> = Promise.resolve();
+  // A committed state whose persist has not yet succeeded. A step that
+  // changes nothing (a duplicate offer or action, answered from its
+  // record) would otherwise skip persistence and answer from a decision
+  // that exists only in memory: the source then discards its frozen copy,
+  // and a crash here loses the entity (BUG_AUDIT_2026_11_14 WORLD-04).
+  // Every step persists again while this is set, before it sends.
+  let dirty = false;
 
   const run = <T>(step: (state: RegionState<E>) => HandoffStep<E>, result: () => T): Promise<T> => {
     const next = queue.then(async () => {
       const before = options.load();
       const done = step(before);
-      if (done.state !== before) {
-        options.commit(done.state);
-        if (options.persist) await options.persist();
+      if (done.state !== before || dirty) {
+        if (done.state !== before) options.commit(done.state);
+        if (options.persist) {
+          dirty = true;
+          await options.persist();
+          dirty = false;
+        }
       }
       for (const message of done.send) options.link.send(message);
       for (const event of done.events) options.onEvent?.(event);
