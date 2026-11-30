@@ -84,9 +84,10 @@ struct StandbyInfo {
     /// fresh daemon is at 0, the state before any input. Replay brings a
     /// member from here to the log head.
     applied_through: u64,
-    /// Set when a replay onto this member failed partway: its state no
-    /// longer matches any ordinal, so it cannot be promoted until it is
-    /// synced again (CGRP-04).
+    /// Set when this member's state matches no ordinal of the group's
+    /// input: a replay onto it failed partway (CGRP-04), or it was placed
+    /// as a replacement with a fresh daemon. It cannot be promoted until
+    /// it is synced again.
     needs_sync: bool,
     /// When the last snapshot sync completed.
     last_sync: Option<Instant>,
@@ -280,6 +281,10 @@ impl StandbyGroup {
         m.role == MemberRole::Standby
             && m.index != self.active_index
             && self.coord.members()[m.index as usize].healthy
+            // Also covers "synced at least once since placement": a
+            // replacement is placed with `needs_sync` set, as a fresh daemon
+            // plus the log reproduces the active only if the active also
+            // started empty. Spawn-time members did: they start empty with it.
             && !m.needs_sync
             && m.applied_through >= self.log_floor
     }
@@ -466,8 +471,11 @@ impl StandbyGroup {
     /// each one's missing inputs from the log in order. The first whose
     /// replay succeeds is published; a candidate whose replay fails is
     /// marked unpromotable until re-synced and the next is tried
-    /// (CGRP-04). Returns the new active's origin_hash, or
-    /// `GroupError::ReplayFailed` when no candidate's replay succeeds.
+    /// (CGRP-04). Returns the new active's origin_hash.
+    ///
+    /// Errors: `GroupError::NoHealthyMember` when no standby is
+    /// promotable at all, and `GroupError::ReplayFailed` only when there
+    /// were candidates and every attempted replay failed.
     pub fn promote(
         &mut self,
         _daemon_factory: impl Fn() -> Box<dyn MeshDaemon>,
@@ -577,7 +585,9 @@ impl StandbyGroup {
                 .update_member_placement(index, placement.node_id, entity_id_bytes);
             self.members[index as usize].synced_through = 0;
             self.members[index as usize].applied_through = 0;
-            self.members[index as usize].needs_sync = false;
+            // A fresh daemon: promotable only once a sync brings it to the
+            // group's state (the failover design's eligibility rule).
+            self.members[index as usize].needs_sync = true;
             self.members[index as usize].last_sync = None;
             exclude.insert(placement.node_id);
         }
@@ -872,7 +882,9 @@ impl StandbyGroup {
                 .update_member_placement(index, decision.node_id, entity_id_bytes);
             self.members[index as usize].synced_through = 0;
             self.members[index as usize].applied_through = 0;
-            self.members[index as usize].needs_sync = false;
+            // A fresh daemon: promotable only once a sync brings it to the
+            // group's state (the failover design's eligibility rule).
+            self.members[index as usize].needs_sync = true;
             self.members[index as usize].last_sync = None;
             exclude.insert(decision.node_id);
         }
@@ -960,7 +972,9 @@ impl StandbyGroup {
                 .update_member_placement(index, placement.node_id, entity_id_bytes);
             self.members[index as usize].synced_through = 0;
             self.members[index as usize].applied_through = 0;
-            self.members[index as usize].needs_sync = false;
+            // A fresh daemon: promotable only once a sync brings it to the
+            // group's state (the failover design's eligibility rule).
+            self.members[index as usize].needs_sync = true;
             self.members[index as usize].last_sync = None;
             exclude.insert(placement.node_id);
             recovered.push(index);
@@ -2504,6 +2518,30 @@ mod tests {
             self.value = u64::from_le_bytes(state[..8].try_into().unwrap());
             Ok(())
         }
+    }
+
+    /// CGRP-04 review follow-up: a standby placed as a replacement is not
+    /// promotable until a sync. Its fresh daemon plus the log reproduces
+    /// the active only if the active also started empty.
+    #[test]
+    fn a_replaced_standby_is_not_promoted_before_a_sync() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler();
+        let factory = || -> Box<dyn MeshDaemon> { Box::new(StatefulDaemon::new()) };
+        let mut group = StandbyGroup::spawn(test_config(2), factory, &sched, &reg).unwrap();
+        deliver_to_active(&mut group, &reg, make_event(1));
+        let standby = (0..2u8).find(|&i| i != group.active_index()).unwrap();
+        let standby_node = group.coord.members()[standby as usize].node_id;
+        group
+            .on_node_failure(standby_node, factory, &sched, &reg)
+            .unwrap();
+
+        group.coord.mark_unhealthy(group.active_index());
+        let outcome = group.promote(factory, &reg, &sched);
+        assert!(
+            matches!(outcome, Err(GroupError::NoHealthyMember)),
+            "an unsynced replacement must not be promoted, got {outcome:?}"
+        );
     }
 
     /// CGRP-04: a promotion whose replay fails is not published. Before

@@ -141,9 +141,28 @@ function isBody(value: unknown): value is LinkBody<unknown> {
   }
 }
 
+/**
+ * Open links per transport and label: how many regions this node serves on
+ * one label, each through its own link. A frame naming no destination can
+ * be attributed only while there is one.
+ */
+const openLinks = new WeakMap<object, Map<string, number>>();
+
+function countLink(transport: object, label: string, delta: 1 | -1): void {
+  let byLabel = openLinks.get(transport);
+  if (byLabel === undefined) {
+    byLabel = new Map();
+    openLinks.set(transport, byLabel);
+  }
+  const next = (byLabel.get(label) ?? 0) + delta;
+  if (next > 0) byLabel.set(label, next);
+  else byLabel.delete(label);
+}
+
 /** Carry handoff messages between region hosts over `transport`. */
 export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
   const { label } = options;
+  countLink(options.transport, label, 1);
   const streams = new Map<string, { send(payload: Uint8Array): unknown; close(): unknown }>();
   const opening = new Map<string, Promise<void>>();
   const handlers = new Set<(body: LinkBody<E>, to: string | undefined) => void>();
@@ -235,9 +254,17 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       refresh(body.from);
       return;
     }
-    // A frame naming no destination (an older sender) is still handled,
-    // as before; it is not a drop.
+    // A frame naming no destination comes from an older sender. With one
+    // region on this node (one link on this label, one handler) it can
+    // only mean that region, so it is handled as before. With several,
+    // every one of them would act on it (the WORLD-01 double admit), so it
+    // is refused.
     const to = frame.t as string | undefined;
+    const regionsHere = (openLinks.get(options.transport)?.get(label) ?? 1) - 1 + handlers.size;
+    if (to === undefined && regionsHere > 1) {
+      drop('no-destination');
+      return;
+    }
     for (const handler of [...handlers]) handler(body, to);
   });
 
@@ -269,6 +296,7 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
     close() {
       if (closed) return;
       closed = true;
+      countLink(options.transport, label, -1);
       stop();
       for (const [peer, stream] of [...streams]) retire(peer, stream);
     },

@@ -91,6 +91,47 @@ describe('WORLD-01: a handoff reaches its destination region, not every region o
     for (const r of [west, east, north]) r.close();
   });
 
+  it('a frame naming no destination is refused where two regions share the node, handled where one is alone', async () => {
+    // An older sender: the same frames, without the destination field.
+    const older = (transport: ReturnType<ReturnType<typeof createLocalMesh>['node']>) =>
+      new Proxy(transport, {
+        get(target, key, receiver) {
+          if (key !== 'openStream') return Reflect.get(target, key, receiver) as unknown;
+          return async (opts: Parameters<typeof target.openStream>[0]) => {
+            const stream = await target.openStream(opts);
+            return {
+              send: (payload: Uint8Array) => {
+                const frame = JSON.parse(new TextDecoder().decode(payload)) as Record<string, unknown>;
+                delete frame.t;
+                return stream.send(new TextEncoder().encode(JSON.stringify(frame)));
+              },
+              close: () => stream.close(),
+            };
+          };
+        },
+      });
+    const shared = createLocalMesh();
+    const dirShared = { west: A, east: B, north: B };
+    const west = memoryRegion(older(shared.node(A)), 'west', dirShared, { s1: { hp: 7 } });
+    const nodeB = shared.node(B);
+    const east = memoryRegion(nodeB, 'east', dirShared);
+    const north = memoryRegion(nodeB, 'north', dirShared);
+    await west.handoffs.handoff('s1', 'east');
+    await until(() => (east.link.dropped['no-destination'] ?? 0) > 0);
+    expect(Object.keys(east.state().entities)).toEqual([]);
+    expect(Object.keys(north.state().entities)).toEqual([]);
+    for (const r of [west, east, north]) r.close();
+
+    const alone = createLocalMesh();
+    const dirAlone = { west: A, east: B };
+    const west2 = memoryRegion(older(alone.node(A)), 'west', dirAlone, { s1: { hp: 7 } });
+    const east2 = memoryRegion(alone.node(B), 'east', dirAlone);
+    await west2.handoffs.handoff('s1', 'east');
+    await until(() => west2.events.some(e => e.type === 'moved'));
+    expect(Object.keys(east2.state().entities)).toEqual(['s1']);
+    for (const r of [west2, east2]) r.close();
+  });
+
   it('a forwarded action runs in the addressed region only', async () => {
     const mesh = createLocalMesh();
     const directory = { west: A, east: B, north: B };

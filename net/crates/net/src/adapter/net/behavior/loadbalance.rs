@@ -1069,13 +1069,20 @@ impl LoadBalancer {
             self.failed_selections.fetch_add(1, Ordering::Relaxed);
             return Err(LoadBalancerError::NoEndpointsAvailable);
         }
-        // No reservation is taken here, so connection counts do not move
-        // and a least-connections strategy would pick the same first
-        // endpoint every time. Rotating the candidates resolves its ties
-        // round-robin instead.
+        // No reservation is taken here, so connection counts do not move,
+        // and a group's balancer is fed no latency or load metrics: every
+        // member ties, and a minimum-picking strategy would return the same
+        // first endpoint every time. Rotating the candidates resolves those
+        // ties round-robin; a strict minimum still wins, because these
+        // strategies take the first of equal minima. Order-dependent
+        // strategies (ConsistentHash, the weighted round-robin) are left
+        // alone.
         if matches!(
             self.config.strategy,
-            Strategy::LeastConnections | Strategy::WeightedLeastConnections
+            Strategy::LeastConnections
+                | Strategy::WeightedLeastConnections
+                | Strategy::LeastLatency
+                | Strategy::LeastLoad
         ) {
             let len = available.len();
             available.rotate_left(rr_offset % len);
@@ -1802,6 +1809,8 @@ mod tests {
         for strategy in [
             Strategy::LeastConnections,
             Strategy::WeightedLeastConnections,
+            Strategy::LeastLatency,
+            Strategy::LeastLoad,
         ] {
             let lb = LoadBalancer::with_strategy(strategy);
             for n in 1..=3 {

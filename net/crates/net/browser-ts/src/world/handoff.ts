@@ -76,8 +76,9 @@ export interface Outgoing<E> {
   readonly since: number;
   /**
    * When the handoff first began, ms; never reset. Bounds recovery: see
-   * {@link reofferHandoff}. Absent from ledgers written before it, which
-   * fall back to `since`.
+   * {@link reofferHandoff}. Absent from ledgers written before it: such a
+   * handoff cannot say how old it is, so it cannot be re-offered and stays
+   * frozen for an operator.
    */
   readonly born?: number;
   /** When the offer was last sent, ms. */

@@ -212,9 +212,11 @@ export interface NetcodeStats {
   /** Times reconciliation moved the local entity away from its prediction. */
   readonly corrections: number;
   /**
-   * Times a snapshot acknowledged more inputs than this client's sequencer
-   * ever issued (the host kept an earlier incarnation's boundary for this
-   * player), and the unacknowledged inputs were renumbered above it.
+   * Times the unacknowledged inputs were renumbered above the host's
+   * boundary because the host kept an earlier incarnation's boundary for
+   * this player: a snapshot acknowledged more inputs than this client's
+   * sequencer ever issued, or the first snapshot arrived with a boundary at
+   * or above inputs this client held but had not yet sent.
    */
   readonly inputFloorRaises: number;
   /** Chunked snapshots finished with chunks missing (their entities carried over). */
