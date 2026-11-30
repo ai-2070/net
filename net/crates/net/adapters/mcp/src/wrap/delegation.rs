@@ -35,10 +35,18 @@ pub const HDR_DELEGATION: &str = "net-delegation";
 /// Request header carrying the per-invoke signed envelope (ts + nonce + sig).
 pub const HDR_DELEGATION_SIG: &str = "net-delegation-sig";
 
-/// Domain separator for the per-invoke challenge — versioned so a future
-/// change to the signed layout is a distinct namespace, not a silent
-/// cross-version collision.
-const CHALLENGE_DOMAIN: &[u8] = b"net-mcp-invoke-v1";
+/// Domain separator for the per-invoke challenge — versioned so a change to
+/// the signed layout is a distinct namespace, not a silent cross-version
+/// collision.
+///
+/// v2 binds the intended provider (BUG_AUDIT_2026_11_14 DELEGATION-01). The
+/// v1 challenge signed the tool, arguments, timestamp and nonce but no
+/// destination, so a provider that received a delegated invoke could forward
+/// it unchanged to another provider exposing the same service under the same
+/// root: that provider's replay cache had never seen the nonce, and it ran the
+/// call as the leaf. v1 is not accepted (no compatibility window): its
+/// signatures do not verify against the v2 challenge.
+const CHALLENGE_DOMAIN: &[u8] = b"net-mcp-invoke-v2";
 
 /// Signed-envelope length: `u64` timestamp + `u64` nonce + 64-byte signature.
 const ENVELOPE_LEN: usize = 8 + 8 + 64;
@@ -158,12 +166,16 @@ pub struct DelegationGate {
     /// first-run contract of [`RevocationStore::load`]; only an unreadable or
     /// corrupt file leaves this unset.
     revocations_loaded: AtomicBool,
+    /// This provider's node id: the audience every admitted signature must
+    /// name (DELEGATION-01).
+    provider: u64,
 }
 
 impl std::fmt::Debug for DelegationGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DelegationGate")
             .field("owner_root", &self.owner_root)
+            .field("provider", &format_args!("{:#x}", self.provider))
             .field("skew_secs", &self.skew_secs)
             .field("window_secs", &self.window_secs)
             .field("audit", &self.audit.is_some())
@@ -173,10 +185,13 @@ impl std::fmt::Debug for DelegationGate {
 }
 
 impl DelegationGate {
-    /// A gate anchoring at `owner_root`, honoring `revocation`. Defaults: 60s
-    /// signature window, 5s chain skew, no audit sink.
-    pub fn new(owner_root: EntityId, revocation: Arc<RevocationRegistry>) -> Self {
+    /// A gate anchoring at `owner_root`, honoring `revocation`, for the
+    /// provider whose node id is `provider`: only invokes signed for that
+    /// provider are admitted (DELEGATION-01). Defaults: 60s signature window,
+    /// 5s chain skew, no audit sink.
+    pub fn new(owner_root: EntityId, revocation: Arc<RevocationRegistry>, provider: u64) -> Self {
         Self {
+            provider,
             owner_root,
             revocation,
             skew_secs: 5,
@@ -284,7 +299,7 @@ impl DelegationGate {
         //     signature over a request-binding challenge. This is the binding
         //     the spoofable origin can't provide.
         let leaf = chain.leaf();
-        let challenge = build_challenge(tool, args_body, ts, nonce);
+        let challenge = build_challenge(self.provider, tool, args_body, ts, nonce);
         leaf.verify_bytes(&challenge, &sig)
             .map_err(|_| DelegationReject::BadSignature)?;
 
@@ -386,10 +401,21 @@ impl DelegationGate {
 /// Build the canonical, domain-separated, length-prefixed challenge the leaf
 /// signs and the gate reconstructs. Length prefixes make the framing
 /// unambiguous — no field-boundary confusion between `tool` and `args`.
-pub fn build_challenge(tool: &str, args_body: &[u8], ts: u64, nonce: u64) -> Vec<u8> {
+///
+/// `provider` is the node id of the provider the invoke is for: the gate
+/// reconstructs it from its own node id, so a signature made for one provider
+/// verifies nowhere else (DELEGATION-01).
+pub fn build_challenge(
+    provider: u64,
+    tool: &str,
+    args_body: &[u8],
+    ts: u64,
+    nonce: u64,
+) -> Vec<u8> {
     let mut msg =
-        Vec::with_capacity(CHALLENGE_DOMAIN.len() + 4 + tool.len() + 4 + args_body.len() + 16);
+        Vec::with_capacity(CHALLENGE_DOMAIN.len() + 8 + 4 + tool.len() + 4 + args_body.len() + 16);
     msg.extend_from_slice(CHALLENGE_DOMAIN);
+    msg.extend_from_slice(&provider.to_le_bytes());
     msg.extend_from_slice(&(tool.len() as u32).to_le_bytes());
     msg.extend_from_slice(tool.as_bytes());
     msg.extend_from_slice(&(args_body.len() as u32).to_le_bytes());
@@ -449,12 +475,15 @@ impl DelegationSigner {
     }
 
     /// The `(net-delegation, net-delegation-sig)` headers for invoking `service`
-    /// with request `body`. Signs [`build_challenge`] with the leaf key over a
-    /// fresh timestamp + nonce.
-    pub fn headers(&self, service: &str, body: &[u8]) -> Vec<(String, Vec<u8>)> {
+    /// on the provider node `provider` with request `body`. Signs
+    /// [`build_challenge`] with the leaf key over a fresh timestamp + nonce; the
+    /// signature verifies only at that provider.
+    pub fn headers(&self, provider: u64, service: &str, body: &[u8]) -> Vec<(String, Vec<u8>)> {
         let ts = now_secs();
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
-        let sig = self.leaf.sign(&build_challenge(service, body, ts, nonce));
+        let sig = self
+            .leaf
+            .sign(&build_challenge(provider, service, body, ts, nonce));
         vec![
             (HDR_DELEGATION.to_string(), self.chain_bytes.clone()),
             (
@@ -478,6 +507,9 @@ impl std::fmt::Debug for DelegationSigner {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The provider node id the test gates run as.
+    const PROVIDER: u64 = 0x0A0A_0A0A;
 
     use net_sdk::delegation::{derive_child_seed, DEFAULT_DELEGATION_DEPTH};
     use net_sdk::Identity;
@@ -507,12 +539,12 @@ mod tests {
 
     /// Sign a fresh envelope for (tool, args) with the leaf key at `ts`/`nonce`.
     fn envelope(leaf: &Identity, tool: &str, args: &[u8], ts: u64, nonce: u64) -> Vec<u8> {
-        let sig = leaf.sign(&build_challenge(tool, args, ts, nonce));
+        let sig = leaf.sign(&build_challenge(PROVIDER, tool, args, ts, nonce));
         build_envelope(ts, nonce, &sig)
     }
 
     fn gate(owner_root: &Identity, reg: Arc<RevocationRegistry>) -> DelegationGate {
-        DelegationGate::new(owner_root.entity_id().clone(), reg)
+        DelegationGate::new(owner_root.entity_id().clone(), reg, PROVIDER)
     }
 
     #[test]
@@ -735,6 +767,7 @@ mod tests {
         let g = DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            PROVIDER,
         )
         .with_revocation_store(&path);
 
@@ -782,6 +815,7 @@ mod tests {
         let g = DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            PROVIDER,
         )
         .with_revocation_store(&path);
         let env = envelope(&helper, TOOL, ARGS, now_secs(), 1);
@@ -805,6 +839,7 @@ mod tests {
         let g = DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            PROVIDER,
         )
         .with_revocation_store(&path);
         let env = envelope(&gateway, TOOL, ARGS, now_secs(), 1);
@@ -844,6 +879,7 @@ mod tests {
         let unseeded = DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            PROVIDER,
         )
         .with_revocation_store(&path);
         let env = envelope(&gateway, TOOL, ARGS, now_secs(), 1);
@@ -855,6 +891,7 @@ mod tests {
         let seeded = DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            PROVIDER,
         )
         .with_revocation_store(&path)
         .with_initial_revocations(&preflight);
@@ -893,6 +930,7 @@ mod tests {
         let g = DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            PROVIDER,
         )
         .with_revocation_store(&path);
 
@@ -940,6 +978,7 @@ mod tests {
         let g = DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            PROVIDER,
         )
         .with_revocation_store(&path);
 
@@ -973,7 +1012,7 @@ mod tests {
         let signer = DelegationSigner::new(gateway.clone(), chain.to_bytes());
         let g = gate(&root, Arc::new(RevocationRegistry::new()));
 
-        let headers = signer.headers(TOOL, ARGS);
+        let headers = signer.headers(PROVIDER, TOOL, ARGS);
         let find = |name: &str| {
             headers
                 .iter()
@@ -988,7 +1027,7 @@ mod tests {
 
         // A second mint for the same (tool, args) is a fresh nonce → also
         // admitted (not a self-replay).
-        let headers2 = signer.headers(TOOL, ARGS);
+        let headers2 = signer.headers(PROVIDER, TOOL, ARGS);
         let find2 = |name: &str| {
             headers2
                 .iter()
@@ -1020,5 +1059,53 @@ mod tests {
         assert_eq!(&recorded[0].leaf, gateway.entity_id());
         assert_eq!(&recorded[0].root, root.entity_id());
         assert_eq!(recorded[0].tool, TOOL);
+    }
+
+    // BUG_AUDIT_2026_11_14 DELEGATION-01: an invoke signed for one provider
+    // is refused by every other, so a provider that received it cannot
+    // forward it to a sibling exposing the same service under the same root.
+    #[test]
+    fn an_invoke_signed_for_another_provider_is_refused() {
+        let (root, machine, gateway) = identities();
+        let chain = chain_for(&root, &machine, &gateway).to_bytes();
+        let ts = now_secs();
+        let other_provider = PROVIDER + 1;
+        let sig = gateway.sign(&build_challenge(other_provider, TOOL, ARGS, ts, 7));
+        let env = build_envelope(ts, 7, &sig);
+        // The provider it was signed for admits it...
+        let theirs = DelegationGate::new(
+            root.entity_id().clone(),
+            Arc::new(RevocationRegistry::new()),
+            other_provider,
+        );
+        assert!(theirs.verify(TOOL, ARGS, &chain, &env).is_ok());
+        // ...and this one, which has never seen the nonce, does not.
+        let ours = gate(&root, Arc::new(RevocationRegistry::new()));
+        assert!(matches!(
+            ours.verify(TOOL, ARGS, &chain, &env),
+            Err(DelegationReject::BadSignature)
+        ));
+    }
+
+    // DELEGATION-01: the v1 challenge (no provider) is not accepted.
+    #[test]
+    fn a_v1_envelope_is_refused() {
+        let (root, machine, gateway) = identities();
+        let chain = chain_for(&root, &machine, &gateway).to_bytes();
+        let ts = now_secs();
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"net-mcp-invoke-v1");
+        v1.extend_from_slice(&(TOOL.len() as u32).to_le_bytes());
+        v1.extend_from_slice(TOOL.as_bytes());
+        v1.extend_from_slice(&(ARGS.len() as u32).to_le_bytes());
+        v1.extend_from_slice(ARGS);
+        v1.extend_from_slice(&ts.to_le_bytes());
+        v1.extend_from_slice(&9u64.to_le_bytes());
+        let env = build_envelope(ts, 9, &gateway.sign(&v1));
+        let g = gate(&root, Arc::new(RevocationRegistry::new()));
+        assert!(matches!(
+            g.verify(TOOL, ARGS, &chain, &env),
+            Err(DelegationReject::BadSignature)
+        ));
     }
 }

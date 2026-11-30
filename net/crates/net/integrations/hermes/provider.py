@@ -20,6 +20,7 @@ validated under a real Hermes).
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -237,6 +238,36 @@ def start_local_tool_provider(mesh: Any) -> Optional[LocalToolProvider]:
     return provider
 
 
+def _registry_entries(registry: Any) -> List[Tuple[str, Any]]:
+    """Every `(name, entry)` in Hermes's tool registry, through its public API.
+
+    `get_all_entries()` is the current API; `get_all_tool_names()` plus
+    `get_entry()` the older one; a `tools` mapping is kept as a last resort
+    for test doubles and hosts that expose one (HERMES-03).
+    """
+    get_all = getattr(registry, "get_all_entries", None)
+    if callable(get_all):
+        return [(getattr(entry, "name", None), entry) for entry in get_all() if getattr(entry, "name", None)]
+    names = getattr(registry, "get_all_tool_names", None)
+    get_entry = getattr(registry, "get_entry", None)
+    if callable(names) and callable(get_entry):
+        out = []
+        for name in names():
+            entry = get_entry(name)
+            if entry is not None:
+                out.append((name, entry))
+        return out
+    return list(dict(getattr(registry, "tools", {}) or {}).items())
+
+
+def _registry_entry(registry: Any, name: str) -> Any:
+    """One registry entry by name, through the public API (HERMES-03)."""
+    get_entry = getattr(registry, "get_entry", None)
+    if callable(get_entry):
+        return get_entry(name)
+    return dict(getattr(registry, "tools", {}) or {}).get(name)
+
+
 def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
     """Build the (list_tools, dispatch, approve, is_dangerous) seams from
     Hermes's own APIs. **Real-Hermes integration point** — the exact registry /
@@ -250,8 +281,11 @@ def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
         specs: List[ToolSpec] = []
         # Enumerate the registry's own tool entries, skipping this plugin's mesh
         # toolsets (loop prevention) and anything without an object-shaped
-        # schema. `registry.tools` is a name→entry mapping on Hermes's registry.
-        for name, entry in dict(getattr(registry, "tools", {})).items():
+        # schema. Through Hermes's public registry API (BUG_AUDIT_2026_11_14
+        # HERMES-03): the registry keeps its entries in a private `_tools`,
+        # so the `registry.tools` mapping this used to read does not exist,
+        # and enabled publication silently published nothing.
+        for name, entry in _registry_entries(registry):
             toolset = getattr(entry, "toolset", None)
             if toolset in _OWN_TOOLSETS:
                 continue
@@ -268,7 +302,13 @@ def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
     async def dispatch(name: str, args: Dict[str, Any]) -> Any:
         # Run the tool through Hermes's own dispatch so provider-local semantics
         # (working dir, credentials, event loop) match a local call exactly.
-        return await registry.dispatch(name, args)
+        # Hermes's `dispatch` is synchronous (it bridges async handlers
+        # itself and returns the normalized result); an older or wrapped
+        # registry may return an awaitable, which is awaited.
+        result = registry.dispatch(name, args)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
 
     async def approve(name: str, args: Dict[str, Any]) -> Optional[bool]:
         # Route to the operator's approval surface. Returns True/False, or None
@@ -284,7 +324,7 @@ def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
         return await request(name, args)
 
     def is_dangerous(name: str) -> bool:
-        entry = dict(getattr(registry, "tools", {})).get(name)
+        entry = _registry_entry(registry, name)
         flag = getattr(entry, "requires_approval", None) if entry is not None else None
         if isinstance(flag, bool):
             return flag
