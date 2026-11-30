@@ -1660,7 +1660,7 @@ int                     net_compute_migration_handle_cancel(
  * `group: <kind>[: <detail>]`, where `<kind>` is one of:
  *   `not-ready` | `factory-not-found` | `no-healthy-member` |
  *   `placement-failed` | `registry-failed` | `invalid-config` |
- *   `daemon`
+ *   `replay-failed` | `daemon`
  * ========================================================================= */
 
 typedef struct net_compute_replica_group_s  net_compute_replica_group_t;

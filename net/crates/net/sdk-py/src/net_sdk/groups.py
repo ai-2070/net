@@ -56,6 +56,7 @@ GroupErrorKind = Literal[
     "placement-failed",
     "registry-failed",
     "invalid-config",
+    "replay-failed",
 ]
 """What :func:`group_error_kind` returns. Taken from the wheel's
 ``group_err_str`` / ``core_group_err_str``."""

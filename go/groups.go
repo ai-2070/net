@@ -43,8 +43,11 @@ const (
 	GroupErrPlacementFailed GroupErrorKind = "placement-failed"
 	GroupErrRegistryFailed  GroupErrorKind = "registry-failed"
 	GroupErrInvalidConfig   GroupErrorKind = "invalid-config"
-	GroupErrDaemon          GroupErrorKind = "daemon"
-	GroupErrUnknown         GroupErrorKind = "unknown"
+	// GroupErrReplayFailed: promotion found no standby whose replay of
+	// the accepted inputs succeeded. Detail is "input <n>: <reason>".
+	GroupErrReplayFailed GroupErrorKind = "replay-failed"
+	GroupErrDaemon       GroupErrorKind = "daemon"
+	GroupErrUnknown      GroupErrorKind = "unknown"
 )
 
 // GroupError is the typed failure returned by group methods.
@@ -92,7 +95,7 @@ func parseGroupError(d *DaemonError) *GroupError {
 	switch k {
 	case GroupErrNotReady, GroupErrFactoryNotFound, GroupErrNoHealthyMember,
 		GroupErrPlacementFailed, GroupErrRegistryFailed, GroupErrInvalidConfig,
-		GroupErrDaemon:
+		GroupErrReplayFailed, GroupErrDaemon:
 		// Known tag.
 	default:
 		k = GroupErrUnknown

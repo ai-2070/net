@@ -86,6 +86,9 @@ fn format_core_group_error(e: &net::adapter::net::compute::GroupError) -> String
         C::PlacementFailed(msg) => format!("placement-failed: {msg}"),
         C::RegistryFailed(msg) => format!("registry-failed: {msg}"),
         C::InvalidConfig(msg) => format!("invalid-config: {msg}"),
+        C::ReplayFailed { ordinal, reason } => {
+            format!("replay-failed: input {ordinal}: {reason}")
+        }
     }
 }
 
