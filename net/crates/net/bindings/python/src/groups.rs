@@ -64,7 +64,7 @@ pyo3::create_exception!(
      `daemon: group: <kind>[: <detail>]`, where `<kind>` is one \
      of `not-ready` | `factory-not-found` | `no-healthy-member` | \
      `placement-failed` | `registry-failed` | `invalid-config` | \
-     `daemon`. Use the `net.group_error_kind` helper to extract \
+     `replay-failed` | `daemon`. Use the `net.group_error_kind` helper to extract \
      the kind programmatically."
 );
 
@@ -84,6 +84,9 @@ fn core_group_err_str(e: &net::adapter::net::compute::GroupError) -> String {
         C::PlacementFailed(msg) => format!("placement-failed: {msg}"),
         C::RegistryFailed(msg) => format!("registry-failed: {msg}"),
         C::InvalidConfig(msg) => format!("invalid-config: {msg}"),
+        C::ReplayFailed { ordinal, reason } => {
+            format!("replay-failed: input {ordinal}: {reason}")
+        }
     }
 }
 

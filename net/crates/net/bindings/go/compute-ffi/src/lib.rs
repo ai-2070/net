@@ -2429,6 +2429,9 @@ fn format_core_group_error(e: &net::adapter::net::compute::GroupError) -> String
         C::PlacementFailed(msg) => format!("group: placement-failed: {msg}"),
         C::RegistryFailed(msg) => format!("group: registry-failed: {msg}"),
         C::InvalidConfig(msg) => format!("group: invalid-config: {msg}"),
+        C::ReplayFailed { ordinal, reason } => {
+            format!("group: replay-failed: input {ordinal}: {reason}")
+        }
     }
 }
 
@@ -3891,15 +3894,16 @@ mod tests {
         NET_COMPUTE_ERR_CALL_FAILED
     }
 
-    unsafe extern "C" fn libc_callback_free(ptr: *mut std::ffi::c_void) {
-        unsafe { libc::free(ptr) }
-    }
+    /// The re-entrant callbacks never hand back a buffer (the snapshot
+    /// returns null), so there is nothing to release. Not `libc::free`:
+    /// a Go FFI crate must never call it (check-callback-buffer-ownership).
+    unsafe extern "C" fn noop_callback_free(_ptr: *mut std::ffi::c_void) {}
 
     /// The dispatcher is process-global and first-registration-wins; every
     /// test that needs it installs the same functions, so order is moot.
     fn install_reentrant_dispatcher() {
         assert_eq!(
-            net_compute_set_callback_free(Some(libc_callback_free)),
+            net_compute_set_callback_free(Some(noop_callback_free)),
             NET_COMPUTE_OK
         );
         assert_eq!(

@@ -70,6 +70,7 @@ export type GroupErrorKind =
   | 'placement-failed'
   | 'registry-failed'
   | 'invalid-config'
+  | 'replay-failed'
   | 'daemon'
   | 'unknown';
 
@@ -80,7 +81,8 @@ export type GroupErrorKind =
 export class GroupError extends DaemonError {
   readonly kind: GroupErrorKind;
   /** Optional detail string carried by `placement-failed` /
-   *  `registry-failed` / `invalid-config` / `daemon` variants. */
+   *  `registry-failed` / `invalid-config` / `replay-failed` /
+   *  `daemon` variants. */
   readonly detail?: string;
   /** `factory-not-found` carries the requested kind name. */
   readonly requestedKind?: string;
@@ -138,6 +140,7 @@ function parseGroupError(body: string, fullMessage: string): GroupError {
     case 'placement-failed':
     case 'registry-failed':
     case 'invalid-config':
+    case 'replay-failed':
     case 'daemon':
       return new GroupError(kind, fullMessage, { detail: rest });
     default:

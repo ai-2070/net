@@ -354,6 +354,9 @@ mod reentrancy_tests {
             Err(DaemonError::ReentrantDelivery(2))
         ));
         drop(outer);
-        assert!(GroupDeliveryGuard::enter(3).is_ok(), "the flag clears on exit");
+        assert!(
+            GroupDeliveryGuard::enter(3).is_ok(),
+            "the flag clears on exit"
+        );
     }
 }

@@ -3460,10 +3460,7 @@ fn activation_waits_for_the_final_replay_it_was_told_about() {
     let mut late: Vec<(u64, OutboundMigrationMessage)> = Vec::new();
     let mut buffered = false;
     let mut steps = 0;
-    loop {
-        let Some((from, msg)) = queue.pop_front().or_else(|| late.pop()) else {
-            break;
-        };
+    while let Some((from, msg)) = queue.pop_front().or_else(|| late.pop()) {
         steps += 1;
         assert!(steps < 200, "message pump runaway");
         let decoded = wire::decode(&msg.payload).unwrap();
@@ -3475,11 +3472,10 @@ fn activation_waits_for_the_final_replay_it_was_told_about() {
             late.push((from, msg));
             continue;
         }
-        let out = match nodes[&msg.dest_node].handle_message(&msg.payload, from) {
-            Ok(out) => out,
-            // A late message the target can no longer place.
-            Err(_) => Vec::new(),
-        };
+        // A late message the target can no longer place yields nothing.
+        let out = nodes[&msg.dest_node]
+            .handle_message(&msg.payload, from)
+            .unwrap_or_default();
         // Traffic for the daemon while its snapshot travels: buffered at
         // the source, sent to the target at cutover.
         if msg.dest_node == S
