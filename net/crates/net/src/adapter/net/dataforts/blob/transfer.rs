@@ -108,9 +108,13 @@ fn next_transfer_nonce() -> u64 {
 /// Allocate a fresh transfer stream ID (unique within this process for
 /// the next 2^48 allocations).
 ///
-/// Not unique across a peer pair: every process starts its counter at
-/// the same value. A fetch toward a peer uses
-/// [`next_transfer_stream_id_to`].
+/// Not guaranteed unique across a peer pair. Each process starts its
+/// counter at a random base, so two peers picking the same id is
+/// improbable but possible, and a colliding pair of transfers stalls
+/// until timeout (BLOB-01). Prefer [`next_transfer_stream_id_to`] when
+/// the peer is known: it splits each pair's id space exactly, and it is
+/// what this crate's own fetch path uses. This helper stays for callers
+/// that allocate before they know the peer.
 pub fn next_transfer_stream_id() -> u64 {
     let nonce = next_transfer_nonce();
     transfer_stream_id(nonce)
