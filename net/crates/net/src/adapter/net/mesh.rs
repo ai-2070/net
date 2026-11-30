@@ -11934,6 +11934,10 @@ fn move_routing_authority<R>(
     result
 }
 
+/// The PART-01 witness seam's slot: a callback given the failed node id.
+#[cfg(test)]
+type FailureCleanupHook = Arc<parking_lot::Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>;
+
 /// Run a peer-state mutation and the session republication it causes as ONE
 /// serialized transition (OLB-2B.3c step 2; HOLD-2 item 1).
 ///
@@ -11979,10 +11983,6 @@ fn move_routing_authority<R>(
 /// guard or a peer shard and then queue on the gate. The registry stays outside
 /// it, because taking the registry lock beneath the gate would invert against
 /// the first future caller that republishes from under the registry.
-/// The PART-01 witness seam's slot: a callback given the failed node id.
-#[cfg(test)]
-type FailureCleanupHook = Arc<parking_lot::Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>>;
-
 fn commit_peer_transition<T>(
     session_routing: &NodeSessionRouting,
     registry: &super::behavior::org_routing_registry::NodeOrgRoutingRegistry,
@@ -15709,9 +15709,15 @@ impl MeshNode {
                 failure_event.epoch,
                 failure_event.verdict_seq,
             );
+            // Cloned out first: the guard of a lock in an `if let` scrutinee
+            // would live through the call, so a hook touching the seam would
+            // deadlock.
             #[cfg(test)]
-            if let Some(hook) = failure_cleanup_hook_failure.lock().clone() {
-                hook(node_id);
+            {
+                let hook = failure_cleanup_hook_failure.lock().clone();
+                if let Some(hook) = hook {
+                    hook(node_id);
+                }
             }
             // ONE serialized transition (the gate `install_peer_transition`
             // takes first), so a replacement install cannot land between
@@ -33851,8 +33857,12 @@ impl MeshNode {
                 };
                 #[cfg(feature = "dataforts")]
                 if super::dataforts::blob::is_transfer_stream_id(reset.stream_id) {
-                    if let Some(engine) = ctx.blob_transfer_engine.read().as_ref() {
-                        engine.on_reset(reset.stream_id);
+                    // Only the holder can end its transfer (BLOB-01).
+                    if let (Some(engine), Some(from_node)) = (
+                        ctx.blob_transfer_engine.read().as_ref(),
+                        Self::rpc_session_peer(session, ctx),
+                    ) {
+                        engine.on_reset(from_node, reset.stream_id);
                     }
                 }
                 // **R4-7:** the epoch of the lifetime the reset
