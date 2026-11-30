@@ -2225,10 +2225,16 @@ async fn two_visitors_racing_for_the_last_slot_admit_exactly_one() {
             .expect("the allow-list permits exactly this call")
             .body
     };
-    let (a, b) = tokio::join!(
-        join(first.clone(), anchor.node_id()),
-        join(second.clone(), anchor.node_id())
-    );
+    // Bounded: a visitor that never reaches the handler leaves the other
+    // waiting at the barrier, and neither call carries a deadline.
+    let (a, b) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            join(first.clone(), anchor.node_id()),
+            join(second.clone(), anchor.node_id())
+        )
+    })
+    .await
+    .expect("both enrollment calls are answered");
     let admitted = outcome_bytes(true);
     let answers = [
         a.as_ref() == admitted.as_ref(),

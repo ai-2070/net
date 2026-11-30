@@ -4308,11 +4308,11 @@ jobs:
       # === the Hermes plugin (BUG_AUDIT_2026_11_14 remediation, F3) =======
       # integrations/hermes had a test suite that no CI job ran. It needs
       # the `net` wheel built above; its conftest puts `net_sdk` on the path
-      # from source. 65 tests run without the wheel (the floor); with it, the
-      # wheel-gated ones (`pytest.importorskip("net")`) run too. A failure
-      # fails the step; the floor catches a suite that silently stopped
-      # collecting.
-      - name: Hermes plugin tests (floor 65)
+      # from source. The floor is the with-wheel count: 72 tests run without
+      # the wheel, so a lower floor would pass with every wheel-gated module
+      # (`pytest.importorskip("net")`) skipped by a broken `net` import. It
+      # leaves no room for a skip. A failure fails the step on its own.
+      - name: Hermes plugin tests (floor 149)
         working-directory: net/crates/net/integrations/hermes
         env:
           PYTHONFAULTHANDLER: "1"
@@ -4322,9 +4322,9 @@ jobs:
           out=$(python -m pytest -q -p no:cacheprovider --timeout=60 \
                   --timeout-method=thread tests 2>&1 | tee /dev/stderr)
           n=$(printf '%s\n' "$out" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | tail -1)
-          echo "hermes plugin tests passed: ${n:-0} (floor 65)"
-          if [ -z "$n" ] || [ "$n" -lt 65 ]; then
-            echo "::error::the Hermes plugin suite passed ${n:-0} tests, floor is 65"
+          echo "hermes plugin tests passed: ${n:-0} (floor 149)"
+          if [ -z "$n" ] || [ "$n" -lt 149 ]; then
+            echo "::error::the Hermes plugin suite passed ${n:-0} tests, floor is 149"
             exit 1
           fi
 

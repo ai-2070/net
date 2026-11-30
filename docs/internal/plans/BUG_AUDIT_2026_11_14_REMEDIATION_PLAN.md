@@ -220,7 +220,7 @@ Every finding below was re-checked at the head of its slice and still present. E
 
 - F1 ✅ `69b5cfd00` **DELEGATION-01**, once decision 1 is made.
 - F2 ✅ Record decisions 1, 3–6 and 9 in the audit document. ORG-04 (decision 3) was decided as documentation only: verification still accepts a future-dated window, and no verification change shipped.
-- F3 ✅ `39e290580` `e348a57e8` `9d0808d34` **HERMES-03/05/06/07** (Mediums never started), and a CI job for the Hermes tests, which have never run in CI.
+- F3 ✅ `39e290580` `e348a57e8` `9d0808d34` **HERMES-03/05/06/07** (Mediums never started), and a CI job for the Hermes tests, which had never run in CI. Green in CI run 46489965490 at `4f379f82b`: 142 passed, none skipped.
 - F4 ✅ `69985fa35` The ANCHOR-04 race over the wire: two visitors competing for the last tenant slot.
 - F5 ✅ `c652a6770` Fix the audit header's count (495 vs 483 headings) or explain the difference.
 
@@ -239,7 +239,7 @@ Branch `audit-phase-f`, stacked on Phase E.
 - **F3.**
   - HERMES-03: the real registry API; the test needs no wheel and fails with the old adapter.
   - HERMES-05/06/07: one commit, since all three change the same service classes. Five lifecycle tests, all failing with the old `pins.py` and `federate.py`.
-  - The Hermes suite runs in `python-tests`, with a floor of 60.
+  - The Hermes suite runs in `python-tests`. The floor is 149, the count with the wheel (72 without it).
 - **F4.** The race test passes; it fails with the cap enforcement at promotion disabled. The `rtc_admission` floor is 30.
 - **F5.** The header was right; twelve headings lacked the dash. The open-Medium figure is now ~237.
 
