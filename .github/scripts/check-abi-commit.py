@@ -22,7 +22,10 @@ block. Continuation lines are attributed to their signature through the
 file text at the commit (`_extern_c_spans`), not the diff's context
 lines, so an opener further than the context radius from the edit still
 triggers. Mentions in comments and prose do not trigger, and neither do
-`extern "C"` changes outside the FFI surface.
+`extern "C"` changes outside the FFI surface, nor those inside a top-level
+`#[cfg(test)] mod … { … }` (a test's own callbacks are in no shipped
+library). Only that exact attribute is exempt, and a module whose end is not
+found exempts nothing.
 
 WHAT IT REQUIRES. The same commit must touch all four groups:
 
@@ -114,6 +117,8 @@ _CONST_PATTERNS = (
 )
 _EXTERN_C = re.compile(r'\bextern\s+"C"')
 _EXTERN_C_BLOCK = re.compile(r'\bextern\s+"C"\s*\{\s*$')
+_CFG_TEST = re.compile(r"^#\[cfg\(test\)\]\s*$")
+_TOP_LEVEL_MOD = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$")
 _COMMENT_LINE = re.compile(r"^\s*(?://|/\*|\*)")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -182,6 +187,36 @@ def _extern_c_spans(text: str) -> set[int]:
     return spans
 
 
+def _test_mod_lines(text: str) -> set[int]:
+    """1-based line numbers inside a top-level `#[cfg(test)] mod … { … }`.
+
+    The FFI crates are rustfmt-checked, so a top-level module ends at the
+    first line that is exactly `}`. No brace counting: a brace in a string
+    would stretch the exemption over production code, whereas a `}` line
+    inside a raw string only ends it early, which checks more. A module
+    with no such end is not exempt.
+    """
+    out: set[int] = set()
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if not _CFG_TEST.match(lines[i]):
+            i += 1
+            continue
+        mod = i + 1
+        while mod < len(lines) and lines[mod].startswith("#["):
+            mod += 1
+        if mod >= len(lines) or not _TOP_LEVEL_MOD.match(lines[mod]):
+            i += 1
+            continue
+        end = next((n for n in range(mod + 1, len(lines)) if lines[n] == "}"), None)
+        if end is None:
+            break
+        out.update(range(i + 1, end + 2))
+        i = end + 1
+    return out
+
+
 def diff_changes(
     patch: str,
     sources: dict[str, tuple[str | None, str | None]] | None = None,
@@ -208,6 +243,13 @@ def diff_changes(
         for side, text in (("old", old), ("new", new))
         if text is not None
     }
+    test_lines = {
+        (path, side): _test_mod_lines(text)
+        for path, (old, new) in (sources or {}).items()
+        for side, text in (("old", old), ("new", new))
+        if text is not None
+    }
+    # The line number the NEXT line of each side has.
     old_ln = new_ln = 0
     for line in patch.splitlines():
         if line.startswith("--- "):
@@ -233,7 +275,7 @@ def diff_changes(
             old_ln += 1
             new_ln += 1
             continue
-        lineno = (new_ln + 1) if added else (old_ln + 1)
+        lineno = new_ln if added else old_ln
         if added:
             new_ln += 1
         else:
@@ -252,10 +294,12 @@ def diff_changes(
                 consts.add(m.group(1))
         if not current.startswith(RUST_FFI_PREFIXES):
             continue
+        side = "new" if added else "old"
+        if lineno in test_lines.get((current, side), ()):
+            continue
         if _EXTERN_C.search(body):
             extern_c = True
             continue
-        side = "new" if added else "old"
         if lineno in spans.get((current, side), ()):
             extern_c = True
     return files, consts, extern_c
@@ -324,7 +368,13 @@ def violations(
 
 def _git(*args: str) -> str:
     return subprocess.run(
-        ["git", *args], capture_output=True, text=True, cwd=ROOT, check=True
+        ["git", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=ROOT,
+        check=True,
     ).stdout
 
 
@@ -712,6 +762,79 @@ def self_test() -> int:
     expect(
         'a declaration edit inside an `extern "C" { … }` block triggers',
         extern_c and not consts,
+    )
+
+    last_new = fn_old.replace(") -> c_int {", ") -> i64 {")
+    last_line = (
+        "--- a/net/crates/net/src/ffi/mesh.rs\n"
+        "+++ b/net/crates/net/src/ffi/mesh.rs\n"
+        "@@ -7 +7 @@\n"
+        "-) -> c_int {\n"
+        "+) -> i64 {\n"
+    )
+    _, _, extern_c = diff_changes(
+        last_line, {"net/crates/net/src/ffi/mesh.rs": (fn_old, last_new)}
+    )
+    expect("a return type on a signature's LAST line triggers", extern_c)
+
+    above = (
+        "--- a/net/crates/net/src/ffi/mesh.rs\n"
+        "+++ b/net/crates/net/src/ffi/mesh.rs\n"
+        "@@ -1 +1 @@\n"
+        "-#[no_mangle]\n"
+        "+#[inline]\n"
+    )
+    _, _, extern_c = diff_changes(
+        above,
+        {
+            "net/crates/net/src/ffi/mesh.rs": (
+                fn_old,
+                fn_old.replace("#[no_mangle]", "#[inline]"),
+            )
+        },
+    )
+    expect("the line above a signature is not part of it", not extern_c)
+
+    # Line 2 of each text is a module opener, line 3 the callback.
+    def renamed(
+        head: str, tail: str, line: int = 3, indent: str = "    "
+    ) -> bool:
+        ffi = "net/crates/net/bindings/go/compute-ffi/src/lib.rs"
+        fns = [indent + f'unsafe extern "C" fn {n}() {{}}\n' for n in ("a", "b")]
+        patch = (
+            f"--- a/{ffi}\n+++ b/{ffi}\n@@ -{line} +{line} @@\n-{fns[0]}+{fns[1]}"
+        )
+        srcs = {ffi: (head + fns[0] + tail, head + fns[1] + tail)}
+        return diff_changes(patch, srcs)[2]
+
+    expect(
+        "a renamed callback inside a #[cfg(test)] module does not trigger",
+        not renamed("#[cfg(test)]\nmod tests {\n", "}\n"),
+    )
+    expect(
+        "an attribute between #[cfg(test)] and its module is allowed",
+        not renamed("#[cfg(test)]\n#[allow(x)]\nmod tests {\n", "}\n", 4),
+    )
+    expect(
+        "production code AFTER a test module still triggers",
+        renamed("#[cfg(test)]\nmod tests {\n}\n", "", 4, ""),
+    )
+    expect(
+        "code in a module that is not #[cfg(test)] triggers",
+        renamed("// a module\nmod real {\n", "}\n"),
+    )
+    expect(
+        "any other cfg triggers, even one naming test",
+        renamed('#[cfg(any(test, feature = "x"))]\nmod m {\n', "}\n")
+        and renamed("#[cfg(not(test))]\nmod m {\n", "}\n"),
+    )
+    expect(
+        "an out-of-line #[cfg(test)] mod exempts nothing after it",
+        renamed("#[cfg(test)]\nmod tests;\n", "mod m {\n}\n", 3, ""),
+    )
+    expect(
+        "a test module with no closing line exempts nothing",
+        renamed("#[cfg(test)]\nmod tests {\n", ""),
     )
 
     if bad:
