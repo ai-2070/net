@@ -535,7 +535,19 @@ impl Stream for ResponseStreamGuard {
             return Poll::Ready(None);
         }
         match self.inner.poll_next_unpin(cx) {
-            Poll::Ready(Some(resp)) => {
+            Poll::Ready(Some(mut resp)) => {
+                // The server does not know its own node id, so its
+                // executor errors name node 0; this stream knows which
+                // peer it called, and names it instead.
+                if let MeshDbResponse::Error {
+                    error: MeshError::ExecutorError { node, .. },
+                    ..
+                } = &mut resp
+                {
+                    if *node == 0 {
+                        *node = self.node;
+                    }
+                }
                 if matches!(
                     &resp,
                     MeshDbResponse::End { .. }
@@ -912,6 +924,7 @@ async fn run_server_call(
                     peer,
                     MeshDbFrame::Response(MeshDbResponse::Error {
                         call_id,
+                        // node 0: the caller names the responding peer.
                         error: MeshError::ExecutorError {
                             node: 0,
                             detail: format!("result batch could not be sent: {e}"),
@@ -1978,5 +1991,42 @@ mod tests {
         assert!(!rest
             .iter()
             .any(|r| matches!(r, MeshDbResponse::Batch { batch, .. } if batch.r#final)));
+    }
+
+    // MDB-02 review follow-up: a server-side executor error names node 0
+    // (the server does not know its id); the caller names the peer.
+    #[tokio::test]
+    async fn an_executor_error_names_the_peer_that_answered() {
+        use futures::StreamExt;
+        let dispatcher = MeshDbWireDispatcher::new(Arc::new(OkSender));
+        let transport = dispatcher.transport();
+        let call_id = 0x5252;
+        let mut stream = transport
+            .send(
+                0xB,
+                MeshDbRequest::Execute {
+                    call_id,
+                    plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xAA }),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("send registers"));
+        let bytes = MeshDbFrame::Response(MeshDbResponse::Error {
+            call_id,
+            error: MeshError::ExecutorError {
+                node: 0,
+                detail: "row too large".into(),
+            },
+        })
+        .encode()
+        .unwrap();
+        dispatcher.try_route(0xB, &bytes).unwrap();
+        match stream.next().await {
+            Some(MeshDbResponse::Error {
+                error: MeshError::ExecutorError { node, .. },
+                ..
+            }) => assert_eq!(node, 0xB),
+            other => panic!("expected an executor error, got {other:?}"),
+        }
     }
 }

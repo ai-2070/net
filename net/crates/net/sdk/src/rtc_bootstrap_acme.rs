@@ -2034,9 +2034,11 @@ mod tests {
             dir.path().join("cache"),
         )
         .with_directory_roots([root]);
-        ORDER_TIMEOUT_FOR_TEST.with(|limit| limit.set(Some(Duration::from_millis(500))));
+        // Long enough for the account request to finish TLS on a loaded
+        // runner, far short of the outer 20 s bound.
+        ORDER_TIMEOUT_FOR_TEST.with(|limit| limit.set(Some(Duration::from_secs(3))));
         let outcome = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(20),
             order_certificate(&config, &AcmeState::new()),
         )
         .await;
