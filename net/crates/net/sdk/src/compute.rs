@@ -93,6 +93,12 @@ pub enum DaemonError {
     /// non-functional.
     #[error("daemon runtime has been shut down")]
     ShuttingDown,
+    /// A delivery into a standby group was made from inside a
+    /// standby-group member's own processing. The group holds its lock
+    /// while a member processes, so the nested delivery could re-enter it
+    /// or deadlock against another group; it is refused instead.
+    #[error("delivery to {0:#x} refused: nested inside a standby group's delivery")]
+    ReentrantDelivery(u64),
     /// Two `register_factory` calls used the same `kind` string.
     #[error("factory for kind '{0}' is already registered")]
     FactoryAlreadyRegistered(String),

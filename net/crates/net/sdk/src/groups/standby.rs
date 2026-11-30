@@ -101,8 +101,10 @@ pub struct StandbyGroup {
 /// take the same lock, so the replay log is exactly the applied order.
 ///
 /// Lock order is group lock → registry (host mutex) on every path. A
-/// daemon whose `process` calls `DaemonRuntime::deliver` into its own
-/// group would re-enter the group lock; that is not supported.
+/// delivery into a standby group made from inside a standby-group
+/// member's processing (its own group, which would re-enter the lock, or
+/// another, which can deadlock against a delivery in the other direction)
+/// is refused with [`DaemonError::ReentrantDelivery`].
 fn make_member_interceptor(
     inner: &Arc<Mutex<CoreStandbyGroup>>,
     runtime: &DaemonRuntime,
@@ -112,9 +114,13 @@ fn make_member_interceptor(
     let registry = runtime.registry_arc();
     Arc::new(move |event: &CausalEvent| {
         let Some(core) = weak.upgrade() else {
-            // The group is gone; the interceptor is about to be removed.
-            return registry.deliver(origin, event).map_err(DaemonError::Core);
+            // The group is gone and this interceptor is about to be
+            // removed. Delivering directly would bypass whatever now owns
+            // the origin (a group recreated with the same deterministic
+            // keypairs registers its own interceptor), so refuse.
+            return Err(DaemonError::NotActive(origin));
         };
+        let _entered = GroupDeliveryGuard::enter(origin)?;
         let mut guard = core.lock();
         if guard.active_origin() != origin {
             return Err(DaemonError::NotActive(origin));
@@ -123,6 +129,30 @@ fn make_member_interceptor(
         guard.on_event_delivered(event.clone());
         Ok(outputs)
     })
+}
+
+thread_local! {
+    /// Set while this thread is inside a standby group's delivery.
+    static IN_GROUP_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as inside a standby group's delivery for the guard's
+/// life; refuses a nested one.
+struct GroupDeliveryGuard;
+
+impl GroupDeliveryGuard {
+    fn enter(origin: u64) -> Result<Self, DaemonError> {
+        if IN_GROUP_DELIVERY.with(|flag| flag.replace(true)) {
+            return Err(DaemonError::ReentrantDelivery(origin));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for GroupDeliveryGuard {
+    fn drop(&mut self) {
+        IN_GROUP_DELIVERY.with(|flag| flag.set(false));
+    }
 }
 
 impl StandbyGroup {
@@ -239,9 +269,12 @@ impl StandbyGroup {
         let scheduler = self.runtime.scheduler_arc();
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
-        let result =
-            guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry)?;
+        // Fenced whatever the core operation returned: one that fails partway
+        // may already have registered hosts a concurrent shutdown missed.
+        let outcome =
+            guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry);
         fence_after_registration(&self.runtime, guard.members())?;
+        let result = outcome?;
         drop(guard);
         Ok(result)
     }
@@ -302,5 +335,25 @@ impl std::fmt::Debug for StandbyGroup {
             .field("member_count", &guard.member_count())
             .field("buffered_events", &guard.buffered_event_count())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod reentrancy_tests {
+    use super::*;
+
+    /// CGRP-08 review follow-up: a delivery nested inside a standby
+    /// group's delivery on the same thread is refused, not left to
+    /// re-enter (or deadlock on) a group lock; the flag clears with the
+    /// outer delivery.
+    #[test]
+    fn a_nested_group_delivery_is_refused_and_the_flag_clears() {
+        let outer = GroupDeliveryGuard::enter(1).expect("the outer delivery enters");
+        assert!(matches!(
+            GroupDeliveryGuard::enter(2),
+            Err(DaemonError::ReentrantDelivery(2))
+        ));
+        drop(outer);
+        assert!(GroupDeliveryGuard::enter(3).is_ok(), "the flag clears on exit");
     }
 }

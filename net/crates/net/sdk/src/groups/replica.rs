@@ -138,8 +138,11 @@ impl ReplicaGroup {
         let scheduler = self.runtime.scheduler_arc();
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
-        guard.scale_to(n, move || (factory)(), &scheduler, &registry)?;
+        // Fenced whatever the core operation returned: one that fails partway
+        // may already have registered hosts a concurrent shutdown missed.
+        let outcome = guard.scale_to(n, move || (factory)(), &scheduler, &registry);
         fence_after_registration(&self.runtime, guard.replicas())?;
+        outcome?;
         Ok(())
     }
 
@@ -157,9 +160,12 @@ impl ReplicaGroup {
         let scheduler = self.runtime.scheduler_arc();
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
-        let replaced =
-            guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry)?;
+        // Fenced whatever the core operation returned: one that fails partway
+        // may already have registered hosts a concurrent shutdown missed.
+        let outcome =
+            guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry);
         fence_after_registration(&self.runtime, guard.replicas())?;
+        let replaced = outcome?;
         Ok(replaced)
     }
 
