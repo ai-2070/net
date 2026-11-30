@@ -84,10 +84,12 @@ struct StandbyInfo {
     /// fresh daemon is at 0, the state before any input. Replay brings a
     /// member from here to the log head.
     applied_through: u64,
-    /// Set when this member's state matches no ordinal of the group's
-    /// input: a replay onto it failed partway (CGRP-04), or it was placed
-    /// as a replacement with a fresh daemon. It cannot be promoted until
-    /// it is synced again.
+    /// Set when this member cannot be promoted until a sync: a replay
+    /// onto it failed partway, so its state matches no ordinal (CGRP-04);
+    /// or it was placed as a replacement and has not been synced since.
+    /// A replacement's fresh daemon is at ordinal 0, but the group's state
+    /// at ordinal 0 is empty only if the active also started empty, which
+    /// a restored or migrated active did not.
     needs_sync: bool,
     /// When the last snapshot sync completed.
     last_sync: Option<Instant>,

@@ -62,6 +62,20 @@ pub struct StripeRecord {
     pub k: u8,
 }
 
+/// A GC reservation of one chunk ([`StripeMembershipIndex::reserve_guarded`]),
+/// released on drop. Dropping it takes the index lock, so it must not be
+/// dropped while that lock is held.
+pub struct GcReservation<'a> {
+    index: &'a parking_lot::Mutex<StripeMembershipIndex>,
+    hash: [u8; 32],
+}
+
+impl Drop for GcReservation<'_> {
+    fn drop(&mut self) {
+        self.index.lock().release_gc_reservation(&self.hash);
+    }
+}
+
 /// In-memory stripe-membership index. Operators wrap in a
 /// `parking_lot::Mutex` for shared access; per-call critical
 /// sections are short (one HashSet probe on register, one
@@ -114,8 +128,9 @@ impl StripeMembershipIndex {
     /// ([`Self::reserve_for_gc`]) is deferred, not registered: the
     /// sweep decided against a pin it could not see, and registering
     /// now would put a chunk about to vanish into a pinned set. It is
-    /// registered once the reservation is released, so the deleted
-    /// member then counts as missing and pins the rest of the stripe.
+    /// registered once the reservation is released, and the deleted
+    /// member then counts as missing: if that leaves fewer than `k`
+    /// members present, the stripe pins the rest.
     pub fn register_stripe(&mut self, members: Vec<[u8; 32]>, k: u8) {
         if members.is_empty() || k == 0 {
             return; // degenerate; nothing to pin.
@@ -202,6 +217,25 @@ impl StripeMembershipIndex {
         }
         self.gc_reserved.insert(*hash);
         true
+    }
+
+    /// [`Self::reserve_for_gc`] as a guard that releases the
+    /// reservation when dropped, on every path out of the deletion
+    /// (including a panic), so a stripe deferred on it is never
+    /// stranded. `None` when the chunk is pinned.
+    pub fn reserve_guarded<'a, F>(
+        index: &'a parking_lot::Mutex<Self>,
+        hash: &[u8; 32],
+        is_present: F,
+    ) -> Option<GcReservation<'a>>
+    where
+        F: FnMut(&[u8; 32]) -> bool,
+    {
+        // The lock is released before a guard exists: a guard dropped while
+        // the lock is held would deadlock in its `Drop`. (`then_some` would
+        // build, and on a pin drop, one eagerly.)
+        let reserved = index.lock().reserve_for_gc(hash, is_present);
+        reserved.then(|| GcReservation { index, hash: *hash })
     }
 
     /// End the sweep's reservation of `hash` (deleted or not), and
@@ -386,5 +420,29 @@ mod tests {
             2,
             "an unreserved member does not defer"
         );
+    }
+
+    // BLOB-04 review follow-up: the reservation guard releases on every
+    // path out, a panic included, so no stripe stays deferred; and a pinned
+    // chunk yields no guard (and does not deadlock building one).
+    #[test]
+    fn a_reservation_guard_releases_on_unwind_and_none_when_pinned() {
+        let idx = parking_lot::Mutex::new(StripeMembershipIndex::new());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = StripeMembershipIndex::reserve_guarded(&idx, &h(1), |_| true)
+                .expect("unregistered: deletable");
+            panic!("the deletion panicked");
+        }));
+        assert!(unwound.is_err());
+        idx.lock().register_stripe(vec![h(1), h(2)], 1);
+        assert_eq!(
+            idx.lock().registered_count(),
+            1,
+            "not deferred after the unwind"
+        );
+
+        idx.lock().register_stripe(vec![h(3), h(4)], 2);
+        let pinned = StripeMembershipIndex::reserve_guarded(&idx, &h(3), |x| *x == h(3));
+        assert!(pinned.is_none(), "a degraded stripe's member is pinned");
     }
 }

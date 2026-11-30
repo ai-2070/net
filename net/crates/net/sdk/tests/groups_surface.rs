@@ -484,8 +484,10 @@ async fn concurrent_inputs_replay_in_the_order_they_were_applied() {
     );
 }
 
-/// Where `ReenteringDaemon` delivers, and what that delivery returned.
-static REENTRY_TARGET: std::sync::OnceLock<(Arc<DaemonRuntime>, u64)> = std::sync::OnceLock::new();
+/// Where `ReenteringDaemon` delivers, and what that delivery returned. The
+/// runtime is held weakly, so the test still owns (and shuts down) it.
+static REENTRY_TARGET: std::sync::OnceLock<(std::sync::Weak<DaemonRuntime>, u64)> =
+    std::sync::OnceLock::new();
 static REENTRY_OUTCOME: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 /// A member that, while processing, delivers into another standby group.
@@ -499,8 +501,11 @@ impl MeshDaemon for ReenteringDaemon {
         CapabilityFilter::default()
     }
     fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
-        if let Some((rt, target)) = REENTRY_TARGET.get() {
-            let outcome = rt.deliver(*target, event);
+        if let Some((rt, target)) = REENTRY_TARGET
+            .get()
+            .and_then(|(rt, target)| Some((rt.upgrade()?, *target)))
+        {
+            let outcome = rt.deliver(target, event);
             *REENTRY_OUTCOME.lock() = Some(format!("{outcome:?}"));
         }
         Ok(vec![])
@@ -526,7 +531,7 @@ async fn a_delivery_nested_in_a_standby_members_processing_is_refused() {
     let target = StandbyGroup::spawn(&rt, "order", config(0x61)).expect("spawn target");
     let outer = StandbyGroup::spawn(&rt, "reenter", config(0x62)).expect("spawn outer");
     REENTRY_TARGET
-        .set((rt.clone(), target.active_origin()))
+        .set((Arc::downgrade(&rt), target.active_origin()))
         .unwrap_or_else(|_| panic!("set once"));
 
     rt.deliver(outer.active_origin(), &order_event(1))
@@ -544,4 +549,6 @@ async fn a_delivery_nested_in_a_standby_members_processing_is_refused() {
         0,
         "the target applied nothing"
     );
+    drop((outer, target));
+    rt.shutdown().await.expect("shutdown");
 }
