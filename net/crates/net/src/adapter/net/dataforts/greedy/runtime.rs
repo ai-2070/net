@@ -1068,6 +1068,15 @@ impl GreedyRuntime {
         }
         #[cfg(feature = "dataforts")]
         {
+            // The table is read BEFORE `chain_blob_refs` is taken, never under
+            // it: `set_blob_refcount_table` / `clear_blob_refcount_table` take
+            // the table lock and then `chain_blob_refs`, so reading it under
+            // `chain_blob_refs` could deadlock against a swap. Reading it first
+            // is still exact. The evicted channels are out of the cache, and
+            // the caller holds the cache lock, so their buckets gain no entry
+            // after this read. A swap between the read and the drain empties
+            // them against the old table, leaving nothing to release here.
+            let table = self.inner.blob_refcount.read().clone();
             let mut seen = self.inner.chain_blob_refs.lock();
             let mut released = Vec::new();
             for e in evicted {
@@ -1076,7 +1085,7 @@ impl GreedyRuntime {
                 }
             }
             DetachedRefs {
-                table: self.inner.blob_refcount.read().clone(),
+                table,
                 hashes: released,
             }
         }

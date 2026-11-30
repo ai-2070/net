@@ -572,7 +572,10 @@ impl CatchupBackoff {
     }
 
     /// Record an empty `SyncResponse` from `leader` (events vec was
-    /// empty or apply returned the same tail). Increments the
+    /// empty or apply returned the same tail), or an `EventTooLarge`
+    /// NACK, which makes no progress either: a leader that keeps
+    /// refusing the same oversized event backs off like one that keeps
+    /// answering empty. Increments the
     /// consecutive counter; once past `CATCHUP_BACKOFF_THRESHOLD`,
     /// stamps `backoff_until = now + min(initial << k, cap)` where
     /// `k = consecutive_empty - threshold - 1`.

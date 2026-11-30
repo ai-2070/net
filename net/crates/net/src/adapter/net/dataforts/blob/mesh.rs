@@ -1175,16 +1175,18 @@ impl MeshBlobAdapter {
             // every read-side registrar so the decision-and-act
             // pair is observed as one step.
             let channel = Self::chunk_channel(&hash);
-            // The pin decision is made under the stripe-index lock, so a
-            // concurrent `register_stripe` is serialized with it. The
-            // deletion runs after the lock drops, as it always did: holding
-            // the index across the unlink would block every read-side
-            // registrar on disk I/O.
-            let pinned = self
+            // The pin decision is made under the stripe-index lock and
+            // reserves the chunk: until the reservation is released below,
+            // a `register_stripe` naming it is deferred, so no stripe
+            // registered after the decision gains a member the sweep then
+            // unlinks. The deletion itself runs outside the lock, as
+            // holding the index across the unlink would block every
+            // read-side registrar on disk I/O.
+            let reserved = self
                 .stripe_index
                 .lock()
-                .should_pin_against_gc(&hash, |h| self.chunk_exists(h).unwrap_or(false));
-            if pinned {
+                .reserve_for_gc(&hash, |h| self.chunk_exists(h).unwrap_or(false));
+            if !reserved {
                 drop(lifecycle_guard);
                 self.release_hash_lifecycle(&hash, lifecycle);
                 continue;
@@ -1210,6 +1212,8 @@ impl MeshBlobAdapter {
                     self.redex.close_and_unlink_file(&channel)
                 },
             );
+            // Deleted or not, the decision is over: register what waited.
+            self.stripe_index.lock().release_gc_reservation(&hash);
             let outcome = match deleted {
                 None => None,
                 Some(Err(e)) => {
@@ -8178,6 +8182,37 @@ mod tests {
         assert!(
             matches!(&got, Ok(bytes) if bytes.as_ref() == payload.as_slice()),
             "the store that raced the sweep must leave the chunk readable; got {got:?}"
+        );
+    }
+
+    // BLOB-04 review follow-up: a read-side stripe registration landing
+    // while the sweep deletes one of its members is deferred until the
+    // deletion is over, then registered (so the remaining members pin).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stripe_registered_mid_deletion_waits_for_it() {
+        let adapter = Arc::new(make_adapter());
+        let (_blob, _hash, now) = deletable_chunk(&adapter, b"striped mid-sweep").await;
+        let seen_mid_delete = Arc::new(parking_lot::Mutex::new(None));
+        {
+            let hook_adapter = adapter.clone();
+            let seen = seen_mid_delete.clone();
+            *adapter.gc_delete_hook.lock() = Some(Arc::new(move |h| {
+                let mut idx = hook_adapter.stripe_index.lock();
+                idx.register_stripe(vec![h, [0xEE; 32], [0xEF; 32]], 2);
+                *seen.lock() = Some(idx.registered_count());
+            }));
+        }
+        assert_eq!(adapter.sweep_gc(now, false).await.unwrap(), 1);
+        *adapter.gc_delete_hook.lock() = None;
+        assert_eq!(
+            *seen_mid_delete.lock(),
+            Some(0),
+            "a stripe naming a chunk being deleted must not be registered mid-deletion"
+        );
+        assert_eq!(
+            adapter.stripe_index.lock().registered_count(),
+            1,
+            "the deferred stripe is registered once the deletion is over"
         );
     }
 }

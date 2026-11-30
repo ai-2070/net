@@ -25,8 +25,10 @@ the README on why it is a sibling package rather than a sub-path.
   manages its own announcement.
 - **Two regions on one node no longer both act on one message.** Link
   frames name their destination region (`t`), and a driver ignores frames
-  for another region. Frames from older hosts, which name none, are handled
-  as before.
+  for another region. A frame from an older host, which names none, is
+  handled as before on a node with one region, and dropped as
+  `no-destination` on a node with several, where every region would act on
+  it.
 - **`reoffer` is bounded.** An unresolved handoff can be re-offered only
   while the destination still remembers its decision (counted from the
   first offer). Past that, `reoffer` rejects and the entity stays frozen

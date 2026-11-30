@@ -85,6 +85,15 @@ pub struct StripeMembershipIndex {
     /// test assertion handle. Counts unique registrations
     /// (deduplicated calls don't bump the counter).
     registered_count: u64,
+    /// Chunks the GC sweep has decided to delete and is deleting
+    /// (BUG_AUDIT_2026_11_14 BLOB-04 review follow-up). The pin
+    /// decision and the unlink are one step against registration:
+    /// the deletion runs outside this index's lock, so a stripe naming
+    /// a reserved chunk is deferred until the reservation is released.
+    gc_reserved: std::collections::HashSet<[u8; 32]>,
+    /// Stripes registered while one of their members was reserved,
+    /// replayed by [`Self::release_gc_reservation`].
+    deferred: Vec<(Vec<[u8; 32]>, u8)>,
 }
 
 impl StripeMembershipIndex {
@@ -100,9 +109,20 @@ impl StripeMembershipIndex {
     /// stripe with the same canonical fingerprint (BLAKE3 of
     /// concatenated member hashes) is registered exactly once
     /// regardless of how many times this method is called.
+    ///
+    /// A stripe naming a chunk the GC sweep is deleting
+    /// ([`Self::reserve_for_gc`]) is deferred, not registered: the
+    /// sweep decided against a pin it could not see, and registering
+    /// now would put a chunk about to vanish into a pinned set. It is
+    /// registered once the reservation is released, so the deleted
+    /// member then counts as missing and pins the rest of the stripe.
     pub fn register_stripe(&mut self, members: Vec<[u8; 32]>, k: u8) {
         if members.is_empty() || k == 0 {
             return; // degenerate; nothing to pin.
+        }
+        if members.iter().any(|h| self.gc_reserved.contains(h)) {
+            self.deferred.push((members, k));
+            return;
         }
         // Canonical fingerprint: BLAKE3 of concatenated member
         // hashes. Order matters — two stripes with the same
@@ -163,6 +183,37 @@ impl StripeMembershipIndex {
             }
         }
         false
+    }
+
+    /// The GC sweep's pin decision for `hash`, and its reservation.
+    /// Returns `false` (pinned: keep the chunk) exactly when
+    /// [`Self::should_pin_against_gc`] would. Otherwise reserves
+    /// `hash` and returns `true`: until
+    /// [`Self::release_gc_reservation`], a stripe naming it is
+    /// deferred rather than registered, so the decision holds through
+    /// the unlink without the sweep holding this index's lock across
+    /// disk I/O.
+    pub fn reserve_for_gc<F>(&mut self, hash: &[u8; 32], is_present: F) -> bool
+    where
+        F: FnMut(&[u8; 32]) -> bool,
+    {
+        if self.should_pin_against_gc(hash, is_present) {
+            return false;
+        }
+        self.gc_reserved.insert(*hash);
+        true
+    }
+
+    /// End the sweep's reservation of `hash` (deleted or not), and
+    /// register the stripes deferred on it.
+    pub fn release_gc_reservation(&mut self, hash: &[u8; 32]) {
+        if !self.gc_reserved.remove(hash) {
+            return;
+        }
+        for (members, k) in std::mem::take(&mut self.deferred) {
+            // Re-deferred if another member is still reserved.
+            self.register_stripe(members, k);
+        }
     }
 
     /// Count of stripes registered over the lifetime of this
@@ -310,5 +361,30 @@ mod tests {
         idx.register_stripe(members.clone(), 2);
         idx.register_stripe(members.clone(), 3);
         assert_eq!(idx.registered_count(), 2);
+    }
+
+    // BLOB-04 review follow-up: a stripe registered while one of its
+    // members is reserved for deletion is deferred, then registered when
+    // the reservation is released; a pinned chunk is not reserved.
+    #[test]
+    fn a_stripe_naming_a_reserved_chunk_waits_for_its_release() {
+        let mut idx = StripeMembershipIndex::new();
+        assert!(
+            idx.reserve_for_gc(&h(1), |_| true),
+            "unregistered: deletable"
+        );
+        idx.register_stripe(vec![h(1), h(2), h(3)], 2);
+        assert_eq!(idx.registered_count(), 0, "deferred while reserved");
+        idx.release_gc_reservation(&h(1));
+        assert_eq!(idx.registered_count(), 1, "registered on release");
+        // h(1) is gone and h(2) present: below k, so h(2) is pinned and
+        // not reserved.
+        assert!(!idx.reserve_for_gc(&h(2), |x| *x == h(2)));
+        idx.register_stripe(vec![h(2), h(9)], 1);
+        assert_eq!(
+            idx.registered_count(),
+            2,
+            "an unreserved member does not defer"
+        );
     }
 }

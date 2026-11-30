@@ -483,3 +483,65 @@ async fn concurrent_inputs_replay_in_the_order_they_were_applied() {
         "replay must reproduce the active's applied order"
     );
 }
+
+/// Where `ReenteringDaemon` delivers, and what that delivery returned.
+static REENTRY_TARGET: std::sync::OnceLock<(Arc<DaemonRuntime>, u64)> = std::sync::OnceLock::new();
+static REENTRY_OUTCOME: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// A member that, while processing, delivers into another standby group.
+struct ReenteringDaemon;
+
+impl MeshDaemon for ReenteringDaemon {
+    fn name(&self) -> &str {
+        "reenter"
+    }
+    fn requirements(&self) -> CapabilityFilter {
+        CapabilityFilter::default()
+    }
+    fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, CoreDaemonError> {
+        if let Some((rt, target)) = REENTRY_TARGET.get() {
+            let outcome = rt.deliver(*target, event);
+            *REENTRY_OUTCOME.lock() = Some(format!("{outcome:?}"));
+        }
+        Ok(vec![])
+    }
+}
+
+/// CGRP-08 review follow-up: the member interceptor refuses a delivery
+/// made from inside a standby-group member's processing. Group locks are
+/// held while a member processes, so a nested delivery could re-enter one
+/// or deadlock against a delivery running the other way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivery_nested_in_a_standby_members_processing_is_refused() {
+    let rt = Arc::new(runtime_with_peers(3).await);
+    rt.register_factory("order", || Box::new(OrderDaemon { value: 0 }))
+        .expect("register order factory");
+    rt.register_factory("reenter", || Box::new(ReenteringDaemon))
+        .expect("register reenter factory");
+    let config = |seed: u8| StandbyGroupConfig {
+        member_count: 2,
+        group_seed: [seed; 32],
+        host_config: DaemonHostConfig::default(),
+    };
+    let target = StandbyGroup::spawn(&rt, "order", config(0x61)).expect("spawn target");
+    let outer = StandbyGroup::spawn(&rt, "reenter", config(0x62)).expect("spawn outer");
+    REENTRY_TARGET
+        .set((rt.clone(), target.active_origin()))
+        .unwrap_or_else(|_| panic!("set once"));
+
+    rt.deliver(outer.active_origin(), &order_event(1))
+        .expect("the outer delivery itself succeeds");
+    let outcome = REENTRY_OUTCOME
+        .lock()
+        .clone()
+        .expect("the member delivered");
+    assert!(
+        outcome.contains("ReentrantDelivery"),
+        "a nested delivery must be refused, got {outcome}"
+    );
+    assert_eq!(
+        target.buffered_event_count(),
+        0,
+        "the target applied nothing"
+    );
+}
