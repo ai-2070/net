@@ -363,20 +363,27 @@ class PinPromotionService:
         # Orders the worker's publication of loop/task against stop()
         # (HERMES-07).
         self._lifecycle = threading.Lock()
+        # Held by stop() through its whole teardown, and taken first by
+        # start(): a restart waits until the previous stop has cleared its
+        # handles and retired its tools, so that teardown never touches the
+        # next generation. Order: _teardown, then _lifecycle; the worker
+        # takes only _lifecycle, so stop() can join it while holding this.
+        self._teardown = threading.Lock()
         self._stop_requested = False
 
     def start(self) -> None:
-        # The check, the reset and the thread's publication are one step
-        # against stop(): a stop() between the reset and the publication would
-        # otherwise see no thread, return, and have its request erased.
-        with self._lifecycle:
-            if self._thread is not None:
-                return
-            # A fresh generation: a stop requested for the previous thread
-            # does not apply to this one.
-            self._stop_requested = False
-            self._thread = threading.Thread(target=self._main, name="net-pin-promoter", daemon=True)
-            self._thread.start()
+        with self._teardown:
+            # The check, the reset and the thread's publication are one step
+            # against stop(): a stop() between the reset and the publication would
+            # otherwise see no thread, return, and have its request erased.
+            with self._lifecycle:
+                if self._thread is not None:
+                    return
+                # A fresh generation: a stop requested for the previous thread
+                # does not apply to this one.
+                self._stop_requested = False
+                self._thread = threading.Thread(target=self._main, name="net-pin-promoter", daemon=True)
+                self._thread.start()
 
     def _main(self) -> None:
         loop = asyncio.new_event_loop()
@@ -403,41 +410,42 @@ class PinPromotionService:
             loop.close()
 
     def stop(self) -> None:
-        with self._lifecycle:
-            self._stop_requested = True
-            loop, task = self._loop, self._task
-            thread = self._thread
-        # Guard on `is_closed()`: after a prior successful stop the loop is closed,
-        # and `call_soon_threadsafe` on a closed loop raises RuntimeError — so an
-        # unguarded second stop() would blow up a teardown path documented as
-        # idempotent (the plugin's `_shutdown`).
-        if loop is not None and task is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(task.cancel)
-        if thread is not None:
-            thread.join(timeout=2.0)
-            # Only clear the handle if the thread actually stopped — otherwise a
-            # later start() would see `_thread is None` and spawn a SECOND
-            # promotion loop alongside the still-running one.
-            if thread.is_alive():
-                logger.warning(
-                    "net plugin: pin promotion thread did not stop within 2s; "
-                    "keeping the handle so start() won't spawn a second loop"
-                )
-                # Leave _loop/_task intact so a later stop() retries the cancel.
-                return
+        with self._teardown:
             with self._lifecycle:
-                if self._thread is thread:
-                    self._thread = None
-        # The thread has stopped (or never started): drop the loop/task handles
-        # too, so a repeat stop() is a clean no-op rather than touching a closed
-        # loop, and a later start() begins from a clean slate.
-        self._loop = None
-        self._task = None
-        # The promoted tools go with the service that owns them
-        # (BUG_AUDIT_2026_11_14 HERMES-06). Left registered, they had no owner:
-        # a later service starts with an empty ownership map and cannot retire
-        # one whose approval was removed meanwhile.
-        self._promoter.retire_all()
+                self._stop_requested = True
+                loop, task = self._loop, self._task
+                thread = self._thread
+            # Guard on `is_closed()`: after a prior successful stop the loop is closed,
+            # and `call_soon_threadsafe` on a closed loop raises RuntimeError — so an
+            # unguarded second stop() would blow up a teardown path documented as
+            # idempotent (the plugin's `_shutdown`).
+            if loop is not None and task is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
+            if thread is not None:
+                thread.join(timeout=2.0)
+                # Only clear the handle if the thread actually stopped — otherwise a
+                # later start() would see `_thread is None` and spawn a SECOND
+                # promotion loop alongside the still-running one.
+                if thread.is_alive():
+                    logger.warning(
+                        "net plugin: pin promotion thread did not stop within 2s; "
+                        "keeping the handle so start() won't spawn a second loop"
+                    )
+                    # Leave _loop/_task intact so a later stop() retries the cancel.
+                    return
+                with self._lifecycle:
+                    if self._thread is thread:
+                        self._thread = None
+            # The thread has stopped (or never started): drop the loop/task handles
+            # too, so a repeat stop() is a clean no-op rather than touching a closed
+            # loop, and a later start() begins from a clean slate.
+            self._loop = None
+            self._task = None
+            # The promoted tools go with the service that owns them
+            # (BUG_AUDIT_2026_11_14 HERMES-06). Left registered, they had no owner:
+            # a later service starts with an empty ownership map and cannot retire
+            # one whose approval was removed meanwhile.
+            self._promoter.retire_all()
 
 
 def start_pin_promotion() -> PinPromotionService:

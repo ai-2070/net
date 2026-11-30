@@ -239,6 +239,7 @@ def test_stopping_the_pin_service_retries_a_refused_removal(plugin):
     promoter = _pin_promoter(plugin, registrar, _ok("prov/tool"))
     promoter.RETIRE_RETRY_SECONDS = 0
     asyncio.run(promoter._promote("prov/tool"))
+    assert registrar.live, "precondition: the pin was promoted"
     plugin.pins.PinPromotionService(promoter).stop()
     assert registrar.live == {}
 
@@ -254,9 +255,56 @@ def test_stopping_the_federation_service_retries_a_refused_removal(plugin):
     )
     promoter.RETIRE_RETRY_SECONDS = 0
     asyncio.run(promoter._promote("prov/tool", {"cap_id": "prov/tool", "providers": []}))
+    assert registrar.live, "precondition: the capability was federated"
 
     async def search():
         return []
 
     plugin.federate.FederationService(promoter, search).stop()
     assert registrar.live == {}
+
+
+@pytest.mark.parametrize("which", ["pins", "federate"])
+def test_a_restart_waits_for_the_previous_stops_teardown(plugin, which):
+    """HERMES-07 review follow-up: a start() racing a stop() waits until that
+    stop has cleared its handles and retired its tools. Before, it could
+    publish the next generation mid-teardown, whose handles the old stop
+    then erased (leaving a loop no later stop could cancel)."""
+    import threading
+
+    published_mid_teardown = []
+    holder = {}
+
+    class Promoter:
+        async def run(self):
+            await asyncio.Event().wait()
+
+        def retire_all(self):
+            if holder.get("raced"):
+                return
+            holder["raced"] = True
+            starter = threading.Thread(target=holder["service"].start)
+            starter.start()
+            starter.join(timeout=0.3)
+            published_mid_teardown.append(holder["service"]._thread is not None)
+            holder["starter"] = starter
+
+    if which == "pins":
+        service = plugin.pins.PinPromotionService(Promoter())
+    else:
+
+        async def search():
+            return []
+
+        service = plugin.federate.FederationService(Promoter(), search)
+    holder["service"] = service
+    service.start()
+    service.stop()
+    holder["starter"].join(timeout=3.0)
+    assert published_mid_teardown == [False], "a restart ran inside the old stop's teardown"
+    # The next generation started after the teardown, and its own stop ends it.
+    thread = service._thread
+    assert thread is not None
+    service.stop()
+    thread.join(timeout=3.0)
+    assert not thread.is_alive()
