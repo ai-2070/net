@@ -999,7 +999,26 @@ func TestDeliver_ProcessMayReenterSnapshotOfAnotherDaemon(t *testing.T) {
 	if len(out) != 1 {
 		t.Fatalf("Deliver(peeker): len(outputs) = %d, want 1", len(out))
 	}
-	if got := readU32LE(out[0]); got != 2 {
-		t.Errorf("the peeker read the counter's snapshot as %d, want 2", got)
+
+	// Snapshot returns the wire envelope, not the daemon's own state, so the
+	// value is read back by restoring it: a counter snapshotted at 2 steps to 3.
+	if err := rt.Stop(counter.OriginHash()); err != nil {
+		t.Fatalf("Stop(counter): %v", err)
+	}
+	counter.Close()
+	restored, err := rt.SpawnFromSnapshot("counter", counterID, out[0], &counterDaemon{}, nil)
+	if err != nil {
+		t.Fatalf("SpawnFromSnapshot of the peeked snapshot: %v", err)
+	}
+	defer restored.Close()
+	stepped, err := rt.Deliver(restored.OriginHash(), CausalEvent{OriginHash: counterID.OriginHash(), Sequence: 3})
+	if err != nil {
+		t.Fatalf("Deliver(restored): %v", err)
+	}
+	if len(stepped) != 1 {
+		t.Fatalf("Deliver(restored): len(outputs) = %d, want 1", len(stepped))
+	}
+	if got := readU32LE(stepped[0]); got != 3 {
+		t.Errorf("the restored counter stepped to %d, want 3", got)
 	}
 }
