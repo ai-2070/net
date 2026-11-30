@@ -20,6 +20,7 @@ validated under a real Hermes).
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -303,9 +304,14 @@ def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
         # Run the tool through Hermes's own dispatch so provider-local semantics
         # (working dir, credentials, event loop) match a local call exactly.
         # Hermes's `dispatch` is synchronous (it bridges async handlers
-        # itself and returns the normalized result); an older or wrapped
-        # registry may return an awaitable, which is awaited.
-        result = registry.dispatch(name, args)
+        # itself and returns the normalized result). This runs on the
+        # binding's one dispatcher loop, shared by every inbound handler, so
+        # it goes to a worker thread: a long tool would stall them all. An
+        # older or wrapped registry may return an awaitable; it is awaited
+        # here, and a coroutine-function `dispatch` is called here too.
+        if inspect.iscoroutinefunction(registry.dispatch):
+            return await registry.dispatch(name, args)
+        result = await asyncio.to_thread(registry.dispatch, name, args)
         if inspect.isawaitable(result):
             result = await result
         return result
