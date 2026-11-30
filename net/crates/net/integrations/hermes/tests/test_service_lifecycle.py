@@ -337,3 +337,106 @@ def test_a_restart_waits_for_the_previous_stops_teardown(plugin, which):
     service.stop()
     thread.join(timeout=3.0)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("failure", ["status", "raises"])
+def test_a_pin_removed_mid_promotion_is_not_queued_for_retry(plugin, failure):
+    """HERMES-05 review follow-up: when the describe of a pin removed
+    meanwhile fails, it must not become a retry candidate. The removal
+    cleared `_failed` before the failure re-added it, and the retry then
+    registered a revoked pin."""
+
+    async def drive(reapprove):
+        release = asyncio.Event()
+
+        async def describe(_cap):
+            await release.wait()
+            if failure == "raises":
+                raise RuntimeError("provider went away")
+            return {"status": "unavailable"}
+
+        promoter = _pin_promoter(plugin, RecordingRegistrar(), describe)
+        inflight = asyncio.ensure_future(promoter._promote("prov/tool"))
+        await asyncio.sleep(0)
+        promoter._retire("prov/tool")
+        if reapprove:
+            await promoter._promote("prov/tool")
+        release.set()
+        await inflight
+        return promoter._failed
+
+    assert asyncio.run(drive(reapprove=False)) == set(), "a revoked pin was queued for retry"
+    assert asyncio.run(drive(reapprove=True)) == {"prov/tool"}, "an approved pin must be retried"
+
+
+def test_a_retry_pass_skips_a_pin_removed_during_it(plugin):
+    """HERMES-05 review follow-up: a retry pass over several failed pins
+    awaits each in turn, so one still waiting its turn can be removed
+    meanwhile. It is not in flight, so nothing marks it withdrawn; the pass
+    itself must notice."""
+
+    async def drive():
+        release = asyncio.Event()
+        described = []
+
+        async def describe(cap_id):
+            described.append(cap_id)
+            await release.wait()
+            return {"status": "ok", "name": cap_id, "input_schema": {"type": "object"}}
+
+        registrar = RecordingRegistrar()
+        promoter = _pin_promoter(plugin, registrar, describe)
+        promoter.RETRY_MIN_SECONDS = 0
+        promoter._failed = {"prov/a", "prov/b"}
+        retry = asyncio.ensure_future(promoter._retry_failed_forever())
+        while not described:
+            await asyncio.sleep(0)
+        waiting = ({"prov/a", "prov/b"} - set(described)).pop()
+        promoter._retire(waiting)
+        release.set()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        retry.cancel()
+        return waiting, described, promoter._registered
+
+    waiting, described, registered = asyncio.run(drive())
+    assert waiting not in registered, "a revoked pin was registered by the retry pass"
+    assert described and described[0] in registered, "the still-approved pin is promoted"
+
+
+@pytest.mark.parametrize("which", ["pins", "federate"])
+def test_stop_tolerates_the_loop_closing_before_its_cancel(plugin, which):
+    """HERMES-07 review follow-up: the worker's loop can end on its own and
+    close between stop()'s check and its cancellation, which then raises.
+    stop() must still clear its handles and retire its tools."""
+    retired = []
+
+    class Promoter:
+        def retire_all(self):
+            retired.append(True)
+
+    class ClosedUnderfoot:
+        """A loop that closes just after it is asked whether it is closed."""
+
+        def is_closed(self):
+            return False
+
+        def call_soon_threadsafe(self, _callback):
+            raise RuntimeError("Event loop is closed")
+
+    class Task:
+        def cancel(self):
+            pass
+
+    if which == "pins":
+        service = plugin.pins.PinPromotionService(Promoter())
+    else:
+
+        async def search():
+            return []
+
+        service = plugin.federate.FederationService(Promoter(), search)
+    service._loop, service._task = ClosedUnderfoot(), Task()
+    service.stop()
+    assert retired == [True]
+    assert service._loop is None and service._task is None

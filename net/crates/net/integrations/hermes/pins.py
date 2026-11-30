@@ -165,7 +165,7 @@ class PinPromoter:
                 logger.warning(
                     "net plugin: cannot promote %s yet (describe: %s)", cap_id, status
                 )
-                self._failed.add(cap_id)
+                self._note_failed(cap_id)
                 return
             if cap_id in self._withdrawn:
                 # The pin was removed while describe was in flight.
@@ -196,7 +196,7 @@ class PinPromoter:
             )
         except Exception as e:  # noqa: BLE001 — one bad capability must not sink the loop
             logger.warning("net plugin: could not promote %s: %s", cap_id, e)
-            self._failed.add(cap_id)
+            self._note_failed(cap_id)
             return
         self._registered[cap_id] = name
         self._owners[name] = cap_id
@@ -206,6 +206,13 @@ class PinPromoter:
         # (replaced) registration again: that stale retire must not remove it.
         self._retiring.pop(name, None)
         logger.info("net plugin: promoted pinned capability %s -> tool %s", cap_id, name)
+
+    def _note_failed(self, cap_id: str) -> None:
+        """Queue a failed promotion for retry, unless its pin was removed
+        while it was in flight: that removal already cleared `_failed`, and
+        re-adding it would retry a revoked pin."""
+        if cap_id not in self._withdrawn:
+            self._failed.add(cap_id)
 
     def _retire(self, cap_id: str) -> None:
         self._blocked.discard(cap_id)
@@ -280,7 +287,9 @@ class PinPromoter:
                 delay = self.RETRY_MIN_SECONDS
                 continue
             for cap_id in list(self._failed):
-                await self._promote(cap_id)
+                # Removed while an earlier entry of this pass was awaited.
+                if cap_id in self._failed:
+                    await self._promote(cap_id)
             delay = self.RETRY_MIN_SECONDS if not self._failed else min(delay * 2, self.RETRY_MAX_SECONDS)
 
     #: Backoff bounds for retrying a failed promotion (HERMES-05).
@@ -418,9 +427,13 @@ class PinPromotionService:
             # Guard on `is_closed()`: after a prior successful stop the loop is closed,
             # and `call_soon_threadsafe` on a closed loop raises RuntimeError — so an
             # unguarded second stop() would blow up a teardown path documented as
-            # idempotent (the plugin's `_shutdown`).
+            # idempotent (the plugin's `_shutdown`). The worker's loop may also end
+            # on its own and close after this check; nothing is left to cancel then.
             if loop is not None and task is not None and not loop.is_closed():
-                loop.call_soon_threadsafe(task.cancel)
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    logger.debug("net plugin: the pin promotion loop had already closed")
             if thread is not None:
                 thread.join(timeout=2.0)
                 # Only clear the handle if the thread actually stopped — otherwise a

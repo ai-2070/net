@@ -354,9 +354,13 @@ class FederationService:
                 thread = self._thread
             # Guard on is_closed(): after a prior stop the loop is closed, and
             # call_soon_threadsafe on a closed loop raises (this teardown is
-            # documented idempotent).
+            # documented idempotent). The worker's loop may also end on its own and
+            # close after this check; nothing is left to cancel then.
             if loop is not None and task is not None and not loop.is_closed():
-                loop.call_soon_threadsafe(task.cancel)
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    logger.debug("net plugin: the federation loop had already closed")
             if thread is not None:
                 thread.join(timeout=2.0)
                 if thread.is_alive():
