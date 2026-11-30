@@ -8,7 +8,7 @@ In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review fol
 
 [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) is a read-only source audit. The rounds on `LZL0/bugs` (2026-11-15 and 2026-11-16, now merged) fixed the security findings, the availability batch and the seventeenth pass. Everything else is still open.
 
-**Count.** The audit has 495 numbered finding headings, matching its header. About 53 of them are named as fixed in the three fix-round sections at the end of the document. That leaves about 442 open:
+**Count.** The audit has 495 numbered finding headings, matching its header. About 53 of them are named as fixed in the three fix-round sections at the end of the document. That leaves about 442 open. This is the baseline taken before Phase A, and the table below is not updated as phases land; each phase's fixes are listed in its "as landed" section. The F5 correction below fixes the baseline itself (headings the first count missed), not what has been fixed since:
 
 *Corrected 2026-11-30 (F5):* this paragraph first read "483 `### <ID> — ` headings, although its header says 495". The header was right. The count matched only headings written `### <ID> — `, and twelve were written without the dash: PFACE-01, GRPC-01..06 and NRTC-01..05. They now have one. All twelve are open Mediums, so the Medium row below rises by 12, from ~225 to ~237.
 
@@ -219,7 +219,7 @@ Every finding below was re-checked at the head of its slice and still present. E
 ### Phase F: decisions and housekeeping
 
 - F1 ✅ `69b5cfd00` **DELEGATION-01**, once decision 1 is made.
-- F2 ✅ Record decisions 3–6 and 9 in the audit document. ORG-04 is implemented if decision 3 is accepted.
+- F2 ✅ Record decisions 1, 3–6 and 9 in the audit document. ORG-04 (decision 3) was decided as documentation only: verification still accepts a future-dated window, and no verification change shipped.
 - F3 ✅ `39e290580` `e348a57e8` `9d0808d34` **HERMES-03/05/06/07** (Mediums never started), and a CI job for the Hermes tests, which have never run in CI.
 - F4 ✅ `69985fa35` The ANCHOR-04 race over the wire: two visitors competing for the last tenant slot.
 - F5 ✅ `c652a6770` Fix the audit header's count (495 vs 483 headings) or explain the difference.

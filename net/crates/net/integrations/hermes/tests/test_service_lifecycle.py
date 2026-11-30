@@ -179,3 +179,84 @@ def test_a_failed_initial_describe_is_retried_while_approved(plugin, monkeypatch
     asyncio.run(drive())
     assert registrar.live, f"the pin was never promoted after recovery ({len(attempts)} describes)"
     assert len(attempts) >= 3
+
+
+class RefusesFirstRemoval(RecordingRegistrar):
+    """A registry whose first deregistration fails, as a transient error."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusals = 1
+
+    def _maybe_refuse(self) -> None:
+        if self.refusals:
+            self.refusals -= 1
+            raise RuntimeError("registry busy")
+
+    def deregister_pinned(self, name: str) -> None:
+        self._maybe_refuse()
+        super().deregister_pinned(name)
+
+    def deregister_federated(self, name: str) -> None:
+        self._maybe_refuse()
+        super().deregister_federated(name)
+
+
+def test_a_pin_removed_mid_promotion_is_not_registered(plugin):
+    """HERMES-05 review follow-up: a pin removed while its promotion awaits
+    describe stays unregistered. The removal event is one-shot, so a
+    promotion that registered on resuming kept a revoked tool live."""
+    release = None
+
+    async def slow_describe(cap_id):
+        await release.wait()
+        return {"status": "ok", "name": cap_id, "input_schema": {"type": "object"}}
+
+    async def drive(reapprove):
+        nonlocal release
+        release = asyncio.Event()
+        registrar = RecordingRegistrar()
+        promoter = _pin_promoter(plugin, registrar, slow_describe)
+        inflight = asyncio.ensure_future(promoter._promote("prov/tool"))
+        await asyncio.sleep(0)
+        promoter._retire("prov/tool")
+        if reapprove:
+            await promoter._promote("prov/tool")
+        release.set()
+        await inflight
+        return registrar.live
+
+    assert asyncio.run(drive(reapprove=False)) == {}, "a revoked pin was registered"
+    assert asyncio.run(drive(reapprove=True)), "a pin re-approved mid-flight must register"
+
+
+def test_stopping_the_pin_service_retries_a_refused_removal(plugin):
+    """HERMES-06 review follow-up: no later pass retries a removal refused
+    during stop(), so stop() retries it. Two refusals: the old teardown
+    already made one second attempt."""
+    registrar = RefusesFirstRemoval()
+    registrar.refusals = 2
+    promoter = _pin_promoter(plugin, registrar, _ok("prov/tool"))
+    promoter.RETIRE_RETRY_SECONDS = 0
+    asyncio.run(promoter._promote("prov/tool"))
+    plugin.pins.PinPromotionService(promoter).stop()
+    assert registrar.live == {}
+
+
+def test_stopping_the_federation_service_retries_a_refused_removal(plugin):
+    """HERMES-06 review follow-up, federation half."""
+    registrar = RefusesFirstRemoval()
+    promoter = plugin.federate.FederationPromoter(
+        registrar=registrar,
+        describe=_ok("prov/tool"),
+        invoke=None,
+        check_fn=lambda: True,
+    )
+    promoter.RETIRE_RETRY_SECONDS = 0
+    asyncio.run(promoter._promote("prov/tool", {"cap_id": "prov/tool", "providers": []}))
+
+    async def search():
+        return []
+
+    plugin.federate.FederationService(promoter, search).stop()
+    assert registrar.live == {}
