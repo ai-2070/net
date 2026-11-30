@@ -34,9 +34,11 @@ describe('NC-01: a stream opener that throws synchronously does not latch the pl
     let handler: Parameters<NetcodeTransport['onEvent']>[0] | undefined;
     const sent: { peer: string | undefined; payload: Uint8Array }[] = [];
     let refuse = true;
+    const opened: (string | undefined)[] = [];
     const transport: NetcodeTransport = {
       nodeIdHex: () => HOST,
       openStream: ({ peer }) => {
+        opened.push(peer);
         // The browser node's opener refuses synchronously when the session
         // to `peer` is gone.
         if (refuse && peer === ALICE) throw new Error('session: no session to the peer');
@@ -67,6 +69,8 @@ describe('NC-01: a stream opener that throws synchronously does not latch the pl
     deliver(ALICE, json({ n: LABEL, k: 'i', i: [{ seq: 1, seen: 0, data: { dx: 1 } }] }));
     deliver(BOB, json({ n: LABEL, k: 'i', i: [{ seq: 1, seen: 0, data: { dx: 1 } }] }));
     expect(() => net.tick()).not.toThrow();
+    // The same tick still reached Bob after Alice's opener threw.
+    expect(opened).toContain(BOB);
     await vi.advanceTimersByTimeAsync(0);
     expect(net.dropped['stream-open-failed']).toBe(1);
     // The session is back: the next sends reopen Alice's stream.
@@ -149,5 +153,47 @@ describe('NC-05: a JSON host recreated under the same label is not fenced out by
     expect(player.latest()!.entities['ship-0']?.x).toBe(2);
     player.close();
     host.close();
+  });
+});
+
+describe('NC-03 review follow-up: a retained boundary equal to the first fresh seq', () => {
+  it('a recreated client whose first input is numbered at the old boundary still has it applied', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    const applied: number[] = [];
+    const host = hostNetcode<Ship, Move>({
+      transport: net.node(HOST),
+      label: LABEL,
+      now: () => Date.now(),
+      step: ({ inputs }) => {
+        for (const list of inputs.values()) for (const input of list) applied.push(input.data.dx);
+      },
+      snapshot: () => ({ s: { x: 1 } }),
+    });
+    const join = () => joinNetcode<Ship, Move>({ transport: net.node(ALICE), host: HOST, label: LABEL, now: () => Date.now() });
+    // The old session applied exactly one input: the host keeps boundary 1.
+    const first = join();
+    await vi.advanceTimersByTimeAsync(500);
+    first.input({ dx: 1 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(applied).toEqual([1]);
+    first.close();
+    // A reload: the fresh client's first input is numbered 1, the boundary.
+    const second = join();
+    second.input({ dx: 2 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(applied).toEqual([1, 2]);
+    second.close();
+    host.close();
+  });
+});
+
+describe('NC-05 review follow-up: the snapshot instance field is range-checked', () => {
+  const frame = (h: unknown) => json({ n: LABEL, k: 's', tick: 1, t: 0, ack: 0, e: {}, h });
+  it('accepts a 32-bit unsigned instance and refuses anything else', () => {
+    expect(decodeFrame<Ship, Move>(frame(0), LABEL)).not.toBeNull();
+    expect(decodeFrame<Ship, Move>(frame(0xffffffff), LABEL)).not.toBeNull();
+    for (const bad of [-1, 2 ** 32, 1.5, 'x']) {
+      expect(decodeFrame<Ship, Move>(frame(bad), LABEL), String(bad)).toBeNull();
+    }
   });
 });

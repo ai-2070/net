@@ -716,7 +716,13 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
       // from an earlier incarnation of this player (NC-03): none of the
       // pending inputs was applied (the host applies only seqs above its
       // boundary), so they are renumbered above it and resent.
-      if (ack > inputs.seq) {
+      // Also when this is the first snapshot of a fresh sequencer and its
+      // held inputs reach no higher than the host's boundary: those inputs
+      // were never sent, so the host cannot have applied any, whatever
+      // their numbers (a boundary of 1 met a fresh input 1).
+      const heldBelowFloor =
+        !floorKnown && ack > 0 && inputs.pending.length > 0 && inputs.pending[0]!.seq <= ack;
+      if (ack > inputs.seq || heldBelowFloor) {
         inputs.pending = inputs.pending.map((input, k) => ({ ...input, seq: ack + 1 + k }));
         inputs.seq = ack + inputs.pending.length;
         inputFloorRaises += 1;

@@ -768,4 +768,45 @@ mod tests {
             "minority reserve released (Free), never left Reserved or leaked Active: {state:?}",
         );
     }
+
+    /// GANG-01 review follow-up: the gang pipeline's `renew` keeps a held
+    /// island, and reports a released one as lost.
+    #[tokio::test]
+    async fn gang_pipeline_renew_keeps_a_held_claim_and_loses_a_released_one() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+
+        let leader = EntityKeypair::generate();
+        let ln = leader.entity_id().node_id();
+        let mut pipeline = GangClaimPipeline::new(
+            GangClaimContext {
+                capability: &caps,
+                topology: &topo,
+                reservations: &res,
+                keypair: &leader,
+                node_id: ln,
+            },
+            ReplicaSet::new([1, 2, 3]),
+            vec![1, 2, 3],
+            42,
+        );
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E1).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let claim = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap() {
+            StepGate::Running(c) => c,
+            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        };
+        assert!(pipeline.renew(&claim).unwrap(), "a held claim renews");
+        release_step(&mut pipeline, &claim).unwrap();
+        assert!(
+            !pipeline.renew(&claim).unwrap(),
+            "a released claim cannot be renewed"
+        );
+    }
 }

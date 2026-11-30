@@ -48,6 +48,16 @@ use crate::adapter::net::dataforts::blob::{
     classify_payload, should_pull_blob, EventPayload, PullBlobVerdict,
 };
 
+/// An evicted generation's blob references, with the refcount table they
+/// were recorded against (BLOB-06).
+#[derive(Default)]
+struct DetachedRefs {
+    #[cfg(feature = "dataforts")]
+    table: Option<super::super::blob::BlobRefcountTable>,
+    #[cfg(feature = "dataforts")]
+    hashes: Vec<[u8; 32]>,
+}
+
 /// Trait the mesh dispatch loop uses to fan inbound events into
 /// the greedy runtime. Stays sync — the mesh's `process_local_packet`
 /// is itself a synchronous fn, so the trait method spawns whatever
@@ -1032,23 +1042,15 @@ impl GreedyRuntime {
         DispatchOutcome::Cached
     }
 
-    /// Record one BlobRef-shaped event payload against the
-    /// per-channel shadow set + bump the refcount on the
-    /// underlying hash(es). No-op when no refcount table is
-    /// wired or when the channel has already recorded this
-    /// exact hash (set semantics — duplicate observations of the
-    /// same blob from the same channel don't double-count).
-    /// For `BlobRef::Manifest`, every constituent chunk hash is
-    /// recorded — the manifest body itself doesn't have its own
-    /// hash on the wire, so the per-chunk projection is the only
-    /// surface the refcount table can hold.
     /// Detach the evicted generation, with the cache lock held by the
     /// caller: close the backing files this runtime created (BLOB-05)
     /// and take the evicted channels' blob-reference buckets (BLOB-06).
-    /// Returns the references to release.
-    fn detach_evicted_locked(&self, evicted: &[super::cache::EvictedEntry]) -> Vec<[u8; 32]> {
+    /// Returns the references to release, with the refcount table they were
+    /// recorded against: a table swapped in afterwards must not receive
+    /// another generation's decrements.
+    fn detach_evicted_locked(&self, evicted: &[super::cache::EvictedEntry]) -> DetachedRefs {
         if evicted.is_empty() {
-            return Vec::new();
+            return DetachedRefs::default();
         }
         {
             let mut owned = self.inner.owned_files.lock();
@@ -1073,19 +1075,26 @@ impl GreedyRuntime {
                     released.extend(bucket.drain_all());
                 }
             }
-            released
+            DetachedRefs {
+                table: self.inner.blob_refcount.read().clone(),
+                hashes: released,
+            }
         }
         #[cfg(not(feature = "dataforts"))]
-        Vec::new()
+        DetachedRefs::default()
     }
 
     /// Decrement the references a detached generation held.
     #[cfg(feature = "dataforts")]
-    fn release_blob_refs(&self, released: Vec<[u8; 32]>) {
+    fn release_blob_refs(&self, released: DetachedRefs) {
+        let DetachedRefs {
+            table,
+            hashes: released,
+        } = released;
         if released.is_empty() {
             return;
         }
-        let Some(table) = self.inner.blob_refcount.read().clone() else {
+        let Some(table) = table else {
             return;
         };
         let now_ms = std::time::SystemTime::now()
@@ -1097,6 +1106,16 @@ impl GreedyRuntime {
         }
     }
 
+    /// Record one BlobRef-shaped event payload against the
+    /// per-channel shadow set + bump the refcount on the
+    /// underlying hash(es). No-op when no refcount table is
+    /// wired or when the channel has already recorded this
+    /// exact hash (set semantics — duplicate observations of the
+    /// same blob from the same channel don't double-count).
+    /// For `BlobRef::Manifest`, every constituent chunk hash is
+    /// recorded — the manifest body itself doesn't have its own
+    /// hash on the wire, so the per-chunk projection is the only
+    /// surface the refcount table can hold.
     #[cfg(feature = "dataforts")]
     fn record_blob_ref(&self, channel: &ChannelName, blob_ref: &super::super::blob::BlobRef) {
         let table = match self.inner.blob_refcount.read().clone() {

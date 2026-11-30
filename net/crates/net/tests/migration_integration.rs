@@ -3699,3 +3699,22 @@ fn a_refused_take_snapshot_is_answered_not_dropped() {
         )));
     assert!(!orchestrator.orch.is_migrating(0xABCD));
 }
+
+/// Review follow-up (SUBP-04): the largest payload `buffer_event` accepts
+/// must survive the target's decoder, which caps one buffered payload at
+/// `MAX_SNAPSHOT_CHUNK_SIZE`. Before, the packet-derived bound (8047)
+/// let the source accept an event the target then refused as a whole
+/// message, after cutover.
+#[test]
+fn the_largest_bufferable_event_decodes_at_the_target() {
+    use net::adapter::net::compute::orchestrator::wire;
+    let event = make_sized_event(0xAA, 1, wire::MAX_BUFFERED_EVENT_PAYLOAD);
+    for msg in wire::chunk_buffered_events(0xAA, vec![event]) {
+        let bytes = wire::encode(&msg).unwrap();
+        assert!(bytes.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
+        assert!(
+            wire::decode(&bytes).is_ok(),
+            "the target must decode what the source was allowed to buffer"
+        );
+    }
+}

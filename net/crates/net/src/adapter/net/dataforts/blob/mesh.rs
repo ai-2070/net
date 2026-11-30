@@ -1175,59 +1175,41 @@ impl MeshBlobAdapter {
             // every read-side registrar so the decision-and-act
             // pair is observed as one step.
             let channel = Self::chunk_channel(&hash);
-            let deleted = {
-                let idx = self.stripe_index.lock();
-                if idx.should_pin_against_gc(&hash, |h| self.chunk_exists(h).unwrap_or(false)) {
-                    drop(idx);
-                    drop(lifecycle_guard);
-                    self.release_hash_lifecycle(&hash, lifecycle);
-                    continue;
-                }
-                // Atomic re-check + remove closes the TOCTOU window
-                // between the deletable_hashes snapshot and the actual
-                // delete — a concurrent `incr` (e.g. a freshly-folded
-                // chain event taking a new reference on `hash`) would
-                // otherwise lose its refcount entry to the unconditional
-                // `remove` that delete_chunk used to issue. If the
-                // re-check fails the chunk stays around for the next
-                // sweep to retry.
-                //
-                // `take_if_deletable` returns the removed entry so we
-                // can re-insert it on close-failure — without that
-                // restore path, a transient `close_and_unlink_file`
-                // error would leave the file on disk while the refcount
-                // entry is gone, orphaning the chunk: future sweeps
-                // can't find it (they enumerate refcounts) and the
-                // only recovery is the out-of-band scanner. Restore-
-                // on-failure means the very next sweep tick retries.
-                //
-                // `take_if_deletable` is sync + non-blocking; holding
-                // the parking_lot lock across it is cheap. The
-                // expensive I/O step (close_and_unlink_file below)
-                // happens AFTER the lock drops, so concurrent reads
-                // aren't serialised on disk.
-                //
-                // BLOB-04: the deletion runs INSIDE the held entry, and
-                // the entry goes only once it succeeds (it stays on
-                // failure, so the next sweep retries). close_and_unlink_file
-                // also removes any on-disk segment dir, so swept chunks
-                // don't accumulate as orphaned segments on
-                // with_persistent(true) deployments; heap-only channels
-                // skip the unlink branch and behave exactly like close_file.
-                self.refcount.delete_if_deletable(
-                    &hash,
-                    now_unix_ms,
-                    self.retention_floor,
-                    disk_pressure_critical,
-                    || {
-                        #[cfg(test)]
-                        if let Some(hook) = self.gc_delete_hook.lock().clone() {
-                            hook(hash);
-                        }
-                        self.redex.close_and_unlink_file(&channel)
-                    },
-                )
-            };
+            // The pin decision is made under the stripe-index lock, so a
+            // concurrent `register_stripe` is serialized with it. The
+            // deletion runs after the lock drops, as it always did: holding
+            // the index across the unlink would block every read-side
+            // registrar on disk I/O.
+            let pinned = self
+                .stripe_index
+                .lock()
+                .should_pin_against_gc(&hash, |h| self.chunk_exists(h).unwrap_or(false));
+            if pinned {
+                drop(lifecycle_guard);
+                self.release_hash_lifecycle(&hash, lifecycle);
+                continue;
+            }
+            // BLOB-04: the deletion runs INSIDE the held refcount entry,
+            // and the entry goes only once it succeeds (it stays on
+            // failure, so the next sweep retries). A concurrent `incr` or
+            // `pin` either lands first (the re-check refuses) or waits for
+            // the deletion. close_and_unlink_file also removes any on-disk
+            // segment dir; heap-only channels behave like close_file.
+            #[cfg(test)]
+            let hook = self.gc_delete_hook.lock().clone();
+            let deleted = self.refcount.delete_if_deletable(
+                &hash,
+                now_unix_ms,
+                self.retention_floor,
+                disk_pressure_critical,
+                || {
+                    #[cfg(test)]
+                    if let Some(hook) = &hook {
+                        hook(hash);
+                    }
+                    self.redex.close_and_unlink_file(&channel)
+                },
+            );
             let outcome = match deleted {
                 None => None,
                 Some(Err(e)) => {

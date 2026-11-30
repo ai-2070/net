@@ -238,7 +238,11 @@ pub fn renew_active_island(
     island: IslandId,
     job_id: JobId,
 ) -> Result<ClaimOutcome, ClaimError> {
-    if holder_of(reservations, island) != Some(node_id) {
+    // Live holder: an Active entry past its expiry is gone, whether or
+    // not the sweeper has removed it yet.
+    if crate::adapter::net::behavior::fold::reservation::live_holder_of(reservations, island)
+        != Some(node_id)
+    {
         return Ok(ClaimOutcome::Lost);
     }
     activate_island(reservations, keypair, node_id, generation, island, job_id)

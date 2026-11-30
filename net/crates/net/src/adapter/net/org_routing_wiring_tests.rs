@@ -7993,7 +7993,7 @@ async fn an_oversized_subprotocol_payload_is_refused_before_sending() {
         .await;
     assert!(
         reached.load(Ordering::Acquire),
-        "a payload at the limit is sent"
+        "a payload at the limit passes the size gate and reaches the send"
     );
 }
 

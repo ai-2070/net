@@ -17,6 +17,10 @@ use crate::groups::error::GroupError;
 pub(crate) fn require_ready(runtime: &DaemonRuntime) -> Result<(), GroupError> {
     if runtime.is_ready_pub() {
         Ok(())
+    } else if runtime.is_shutting_down_pub() {
+        // Not "not started yet": the same error the post-registration
+        // fence reports for this state.
+        Err(GroupError::Daemon(DaemonError::ShuttingDown))
     } else {
         Err(GroupError::NotReady)
     }
@@ -26,9 +30,10 @@ pub(crate) fn require_ready(runtime: &DaemonRuntime) -> Result<(), GroupError> {
 /// down meanwhile, unregister the group's members and fail.
 ///
 /// A shutdown drains the whole registry, so nothing a group holds may
-/// outlive it. Every group member still registered at this point was
-/// put there by the group, or is about to be drained by the shutdown
-/// anyway, so removing them all undoes exactly what the operation added.
+/// outlive it. This unregisters every member passed, the group's members
+/// from before the operation included, not only what the operation
+/// added: those are being drained by the shutdown anyway, so removing
+/// them here changes nothing the shutdown would keep.
 /// Same ordering argument as `spawn`'s fence: the shutdown marks its
 /// state before listing the registry, so an insert it missed is caught
 /// here.

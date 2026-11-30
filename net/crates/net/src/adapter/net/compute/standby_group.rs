@@ -373,35 +373,19 @@ impl StandbyGroup {
     ///
     /// Takes a snapshot of the active daemon and pushes it onto each
     /// standby via `registry.restore_from_snapshot`, so each standby's
-    /// state matches the active's at snapshot time. Clears the event
-    /// buffer — standbys are now caught up to this point.
+    /// state matches the active's at snapshot time. The snapshot and the
+    /// group's input boundary are read together, so each standby that
+    /// restores records `applied_through = boundary` (CGRP-02); the replay
+    /// log is then truncated to what every eligible standby has applied
+    /// (CGRP-03), never on promotion.
     ///
-    /// Previously this method only updated `synced_through` /
-    /// `last_sync` bookkeeping but never copied the snapshot bytes
-    /// onto the standby daemons. On `promote()`, the picked standby
-    /// was still in its initial default-constructed state, and
-    /// `promote()` only replays `buffered_since_sync` (just cleared
-    /// at the previous sync). Everything before the most recent sync
-    /// was silently lost — a critical correctness bug for any
-    /// stateful daemon that needs failover.
+    /// Returns the snapshot's `through_seq`.
     ///
-    /// Returns the snapshot's `through_seq` so the caller knows what's synced.
-    ///
-    /// Partial-failure semantics: if `restore_from_snapshot` fails
-    /// for one standby mid-loop, the bookkeeping for the standbys
-    /// that DID succeed is recorded before propagating the error.
-    /// Pre-fix, an early `?` skipped the entire bookkeeping pass —
-    /// previously-restored standbys retained the OLD `synced_through`
-    /// value, but their daemon state had already been rewritten to
-    /// the new snapshot. A subsequent `promote()` running through
-    /// `max_by_key(synced_through)` picked the (stale-by-tracking)
-    /// standby and replayed `buffered_since_sync` on top, double-
-    /// executing every event between the previous sync and the
-    /// just-failed sync's `through_seq`.
-    ///
-    /// Buffer-clearing also moves: only clear `buffered_since_sync`
-    /// if EVERY standby succeeded. A partial sync must keep the
-    /// buffer so the failed standby can catch up next cycle.
+    /// Partial failure: a standby whose restore fails keeps its previous
+    /// `applied_through` and stays covered by the log, so the next sync
+    /// (or a promotion that replays its missing inputs) catches it up.
+    /// The bookkeeping of the standbys that did restore is recorded before
+    /// the error is returned.
     pub fn sync_standbys(&mut self, registry: &DaemonRegistry) -> Result<u64, GroupError> {
         let active_origin = self.active_origin();
 
@@ -477,9 +461,13 @@ impl StandbyGroup {
 
     /// Promote a standby to active after the current active fails.
     ///
-    /// Picks the standby with the highest `synced_through` (most recent
-    /// snapshot). Replays buffered events on the new active. Returns the
-    /// new active's origin_hash.
+    /// Tries the promotable standbys (healthy, synced since placement,
+    /// still covered by the replay log), most caught-up first, replaying
+    /// each one's missing inputs from the log in order. The first whose
+    /// replay succeeds is published; a candidate whose replay fails is
+    /// marked unpromotable until re-synced and the next is tried
+    /// (CGRP-04). Returns the new active's origin_hash, or
+    /// `GroupError::ReplayFailed` when no candidate's replay succeeds.
     pub fn promote(
         &mut self,
         _daemon_factory: impl Fn() -> Box<dyn MeshDaemon>,
@@ -497,22 +485,6 @@ impl StandbyGroup {
         // `on_node_recovery` for that member only marks it healthy —
         // it doesn't restore the `Active` role — so the group would
         // be silently demoted forever.
-        // Prefer standbys that have completed at least one
-        // `sync_standbys` cycle. A replaced-then-re-placed standby
-        // has `synced_through = 0` and `last_sync = None` until the
-        // next sync — and `max_by_key(synced_through)` could
-        // otherwise pick that fresh-zero standby over a previously-
-        // synced sibling whose `synced_through` was also reset to 0
-        // by some prior path. Promoting the never-synced standby
-        // means the new active has zero pre-buffer state; replaying
-        // `buffered_since_sync` only covers events SINCE the last
-        // sync, so anything before that sync is permanently lost.
-        //
-        // Fall back to any healthy standby when NO candidate has
-        // ever synced (legitimate during the first promote-before-
-        // sync window): the buffer in that case contains every
-        // event since spawn, so a fresh standby can correctly
-        // catch up via `buffered_since_sync` replay.
         // Candidates: promotable standbys, most caught-up first. A
         // standby the log cannot bring to the head (never synced since
         // the log was truncated past it, or tainted by a failed replay)

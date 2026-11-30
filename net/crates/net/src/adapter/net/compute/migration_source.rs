@@ -354,7 +354,10 @@ impl MigrationSourceHandler {
     }
 
     /// The last event sequence this source accepted for `daemon_origin`'s
-    /// migration (0 if none), or `None` with no migration record. Read at
+    /// migration, or `None` with no migration record. With nothing
+    /// buffered it is the snapshot's `through_seq`, which the
+    /// last-buffered sequence starts from, so the target has reached it at
+    /// restore. Read at
     /// cutover, before [`Self::cleanup`], and carried to the target as the
     /// final frontier it must reach before activating (SUBP-05).
     pub fn final_through(&self, daemon_origin: u64) -> Option<u64> {

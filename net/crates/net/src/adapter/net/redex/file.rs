@@ -1676,8 +1676,14 @@ impl RedexFile {
         #[cfg(test)]
         {
             use std::sync::atomic::Ordering as O;
-            if self.inner.injected_sync_failures.load(O::SeqCst) > 0 {
-                self.inner.injected_sync_failures.fetch_sub(1, O::SeqCst);
+            // One atomic take, so two concurrent syncs cannot both
+            // consume one armed failure (and wrap the counter).
+            if self
+                .inner
+                .injected_sync_failures
+                .try_update(O::SeqCst, O::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
                 return Err(RedexError::Io("injected sync failure".into()));
             }
         }

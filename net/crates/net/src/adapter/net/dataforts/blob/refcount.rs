@@ -362,6 +362,11 @@ impl BlobRefcountTable {
     ///
     /// Returns `None` when nothing was deletable (or absent), else the
     /// deletion's result.
+    ///
+    /// `delete` runs with the entry's map shard write-locked, so other
+    /// operations on hashes in that shard wait for it: keep it to the
+    /// physical deletion (a file unlink). It must not touch this table,
+    /// which would deadlock on the shard it holds.
     pub fn delete_if_deletable<E>(
         &self,
         hash: &[u8; 32],

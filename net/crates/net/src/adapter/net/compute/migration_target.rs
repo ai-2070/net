@@ -33,13 +33,9 @@ struct TargetMigrationState {
     replayed_through: u64,
     /// Events pending replay, keyed by sequence for ordered replay.
     pending_events: BTreeMap<u64, CausalEvent>,
-    /// The highest event sequence received for replay (applied or
-    /// pending), starting at the snapshot's. The final-replay barrier
-    /// compares against it (SUBP-05).
-    received_through: u64,
     /// An `ActivateTarget` that arrived before the source's final events:
-    /// the frontier it named. Activation runs once `received_through`
-    /// reaches it.
+    /// the frontier it named. Activation runs once `replayed_through` (the
+    /// contiguous frontier actually applied) reaches it.
     deferred_activation: Option<u64>,
     /// Running byte total of `pending_events` payload sizes for
     /// the BufferFull cap below. Tracked alongside the map so the
@@ -76,7 +72,6 @@ impl TargetMigrationState {
                 bytes: self.pending_bytes,
             });
         }
-        self.received_through = self.received_through.max(event.link.sequence);
         if let Some(prev) = self.pending_events.insert(event.link.sequence, event) {
             // Same-seq overwrite — net byte delta is (new - old).
             // Subtract the old size; the new size was already
@@ -277,7 +272,6 @@ impl MigrationTargetHandler {
                 orchestrator_node,
                 phase: MigrationPhase::Restore,
                 replayed_through,
-                received_through: replayed_through,
                 deferred_activation: None,
                 pending_events: BTreeMap::new(),
                 pending_bytes: 0,
@@ -428,23 +422,29 @@ impl MigrationTargetHandler {
         Err(MigrationError::DaemonNotFound(daemon_origin))
     }
 
-    /// Whether events through `through` (the source's final frontier) have
-    /// arrived for `daemon_origin`'s active migration. `true` with no
-    /// active migration: [`Self::activate`] then answers from the
-    /// completed record or reports the origin unknown.
-    pub fn final_replay_arrived(&self, daemon_origin: u64, through: u64) -> bool {
-        self.migrations
-            .get(&daemon_origin)
-            .is_none_or(|entry| entry.lock().received_through >= through)
-    }
-
-    /// Record an `ActivateTarget` that arrived ahead of the source's final
-    /// events (SUBP-05). A later replay that reaches `through` makes
-    /// [`Self::take_ready_activation`] return `true`.
-    pub fn defer_activation(&self, daemon_origin: u64, through: u64) {
-        if let Some(entry) = self.migrations.get(&daemon_origin) {
-            entry.lock().deferred_activation = Some(through);
+    /// Defer an `ActivateTarget` until events through `through` (the
+    /// source's final frontier) have been applied, unless they already
+    /// have (SUBP-05). Returns `true` when deferred: a later replay that
+    /// reaches `through` makes [`Self::take_ready_activation`] return
+    /// `true`. `false` with no active migration: [`Self::activate`] then
+    /// answers from the completed record or reports the origin unknown.
+    ///
+    /// The check and the deferral are one step under the migration's lock,
+    /// so a replay landing in between cannot leave a deferral recorded
+    /// after its last chance to fire. The frontier is the contiguous one
+    /// applied, not the highest received: events past a gap are not yet
+    /// part of the daemon's state, so activating on them would lose the
+    /// gap and strand what follows it.
+    pub fn defer_activation_unless_replayed(&self, daemon_origin: u64, through: u64) -> bool {
+        let Some(entry) = self.migrations.get(&daemon_origin) else {
+            return false;
+        };
+        let mut state = entry.lock();
+        if state.replayed_through >= through {
+            return false;
         }
+        state.deferred_activation = Some(through);
+        true
     }
 
     /// `true`, once, when a deferred activation's frontier has been
@@ -455,7 +455,7 @@ impl MigrationTargetHandler {
         };
         let mut state = entry.lock();
         match state.deferred_activation {
-            Some(through) if state.received_through >= through => {
+            Some(through) if state.replayed_through >= through => {
                 state.deferred_activation = None;
                 true
             }
@@ -1819,5 +1819,45 @@ mod tests {
              pre-fix this would be 3, with seq 4 silently lost",
         );
         assert_eq!(handler.replayed_through(origin), Some(4));
+    }
+
+    /// SUBP-05 review follow-up: the activation barrier is the contiguous
+    /// frontier applied, not the highest sequence received. Events past a
+    /// gap are not the daemon's state yet.
+    #[test]
+    fn a_deferred_activation_waits_for_a_gap_to_fill() {
+        let reg = Arc::new(DaemonRegistry::new());
+        let handler = MigrationTargetHandler::new(reg.clone());
+        let kp = EntityKeypair::generate();
+        let origin = kp.origin_hash();
+        handler
+            .restore_snapshot(
+                RestoreContext {
+                    daemon_origin: origin,
+                    snapshot: &make_snapshot(&kp, 10, 42),
+                    source_node: 0x1111,
+                    orchestrator_node: 0x2222,
+                },
+                kp.clone(),
+                || Box::new(AccumDaemon { total: 0 }),
+                DaemonHostConfig::default(),
+            )
+            .unwrap();
+        // The source's final frontier is 13.
+        assert!(handler.defer_activation_unless_replayed(origin, 13));
+        // 12 and 13 arrive while 11 is still in flight.
+        handler
+            .replay_events(origin, vec![make_event(0xBBBB, 12), make_event(0xBBBB, 13)])
+            .unwrap();
+        assert!(
+            !handler.take_ready_activation(origin),
+            "activation must not run across a gap"
+        );
+        handler
+            .replay_events(origin, vec![make_event(0xBBBB, 11)])
+            .unwrap();
+        assert!(handler.take_ready_activation(origin));
+        // Already applied: nothing to defer.
+        assert!(!handler.defer_activation_unless_replayed(origin, 13));
     }
 }

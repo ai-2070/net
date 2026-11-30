@@ -312,6 +312,17 @@ impl DaemonHost {
     ///
     /// [`from_snapshot`]: Self::from_snapshot
     pub fn restore_from_snapshot(&mut self, snapshot: &StateSnapshot) -> Result<(), DaemonError> {
+        // The identity this host will claim for the chain (CGRP-05) must
+        // be the chain's own: refuse a snapshot whose entity and chain
+        // origin disagree, before anything is restored, rather than adopt
+        // an identity the chain does not carry.
+        if snapshot.entity_id.origin_hash() != snapshot.chain_link.origin_hash {
+            return Err(DaemonError::RestoreFailed(format!(
+                "snapshot entity origin {:#x} does not match its chain origin {:#x}",
+                snapshot.entity_id.origin_hash(),
+                snapshot.chain_link.origin_hash
+            )));
+        }
         // Push the daemon's state across.
         self.daemon.restore(snapshot.state.clone())?;
 

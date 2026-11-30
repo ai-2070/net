@@ -286,6 +286,7 @@ describe('joinWorld announces the player before it connects', () => {
       tags: ['my-game:player'],
       retryMs: 50,
     });
+    views.push(view);
     await until(() => view.regions().filter(r => r.phase === 'ready').length === 4, 'four regions ready');
     expect(announced[0]).toContain('my-game:player');
     expect(announced[0]!.some(tag => tag.startsWith(`net-world:${WORLD}:`))).toBe(true);

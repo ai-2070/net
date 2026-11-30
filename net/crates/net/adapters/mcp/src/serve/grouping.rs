@@ -10,8 +10,9 @@
 //! - `substitutability == provider_equivalent` — the `net wrap --substitutable`
 //!   opt-in. A provider-local tool (filesystem-class) never collapses.
 //! - identical **descriptor fingerprint** (tool id + compat tier + input/output
-//!   schema) — a different contract is a different capability, even under the
-//!   same name.
+//!   schema + pricing terms) — a different contract is a different capability,
+//!   even under the same name, and a paid tool is not interchangeable with a
+//!   free or differently priced one.
 //! - **credential-compatible**: v0 collapses only `credential_status == none`
 //!   (stateless — no account that could differ between providers), so
 //!   *cross-account collapse is impossible by construction*. Collapsing
@@ -84,7 +85,8 @@ pub fn is_collapsible(info: &BridgedToolInfo) -> bool {
 /// tools collapse only when these fingerprints match. Excludes the provider and
 /// the server version — two providers on slightly different builds with the
 /// same contract are still interchangeable — and includes what a caller
-/// observably depends on (id, tier, schemas). Schemas are folded in via the
+/// observably depends on (id, tier, schemas, and the pricing terms, so a paid
+/// tool never fails over to a free or differently priced one: MCP-01). Schemas are folded in via the
 /// order-invariant [`crate::wrap::schema_hash`], so the fingerprint is stable
 /// across providers announcing the same tool with cosmetic ordering
 /// differences (object key order, `required` order).

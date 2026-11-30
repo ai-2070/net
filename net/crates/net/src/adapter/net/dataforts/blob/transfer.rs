@@ -79,7 +79,31 @@ pub fn is_transfer_stream_id(stream_id: u64) -> bool {
 /// is enough: collisions only at 2^48 concurrent-lifetime transfers,
 /// far beyond any real workload, and a wrapped nonce only risks
 /// aliasing a *still-open* transfer stream (closed ones are cleaned up).
-static TRANSFER_STREAM_NONCE: AtomicU64 = AtomicU64::new(1);
+static TRANSFER_STREAM_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// A per-process random start for [`TRANSFER_STREAM_NONCE`], so two
+/// processes that both allocate through [`next_transfer_stream_id`] (the
+/// public allocator the SDK and bindings expose) do not walk the same
+/// ids (BLOB-01 review follow-up). The in-crate fetch path additionally
+/// splits each peer pair's id space exactly
+/// ([`transfer_stream_id_between`]).
+fn transfer_nonce_base() -> u64 {
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        let mut seed = [0u8; 8];
+        match getrandom::fill(&mut seed) {
+            Ok(()) => u64::from_le_bytes(seed),
+            Err(_) => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1),
+        }
+    })
+}
+
+fn next_transfer_nonce() -> u64 {
+    transfer_nonce_base().wrapping_add(TRANSFER_STREAM_NONCE.fetch_add(1, Ordering::Relaxed))
+}
 
 /// Allocate a fresh transfer stream ID (unique within this process for
 /// the next 2^48 allocations).
@@ -88,7 +112,7 @@ static TRANSFER_STREAM_NONCE: AtomicU64 = AtomicU64::new(1);
 /// the same value. A fetch toward a peer uses
 /// [`next_transfer_stream_id_to`].
 pub fn next_transfer_stream_id() -> u64 {
-    let nonce = TRANSFER_STREAM_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = next_transfer_nonce();
     transfer_stream_id(nonce)
 }
 
@@ -119,8 +143,7 @@ pub fn transfer_stream_id_between(nonce: u64, local: u64, peer: u64) -> u64 {
 /// unique in this process, and never one `peer` allocates toward
 /// `local` (see [`transfer_stream_id_between`]).
 pub fn next_transfer_stream_id_to(local: u64, peer: u64) -> u64 {
-    let nonce = TRANSFER_STREAM_NONCE.fetch_add(1, Ordering::Relaxed);
-    transfer_stream_id_between(nonce, local, peer)
+    transfer_stream_id_between(next_transfer_nonce(), local, peer)
 }
 
 /// Per-data-event byte cap. Kept under `MAX_PAYLOAD_SIZE` (8108) minus
@@ -405,7 +428,18 @@ impl BlobTransferEngine {
     /// pending read now with a distinct error so the caller can retry or
     /// fail over at once instead of waiting out the idle limit. No-op if
     /// the transfer already settled.
-    pub fn on_reset(&self, stream_id: u64) {
+    ///
+    /// `from` is the peer that sent the reset: only the holder the
+    /// transfer was requested from can end it (BLOB-01 review follow-up),
+    /// as for [`Self::on_data`].
+    pub fn on_reset(&self, from: u64, stream_id: u64) {
+        if self
+            .pending
+            .get(&stream_id)
+            .is_none_or(|p| p.holder != from)
+        {
+            return;
+        }
         self.finish(stream_id, Err(BlobError::Backend(HOLDER_GAVE_UP.into())));
     }
 
@@ -843,7 +877,7 @@ mod tests {
         let sid = transfer_stream_id(7);
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(sid, 7, [0xCDu8; 32], tx);
-        engine.on_reset(sid);
+        engine.on_reset(7, sid);
         let err = rx
             .await
             .expect("settled")
@@ -916,6 +950,13 @@ mod tests {
         assert!(
             engine.get_pending(sid).is_some() && rx.try_recv().is_err(),
             "a peer that is not the holder must not settle the transfer"
+        );
+
+        // A reset from another peer does not end it either.
+        engine.on_reset(8, sid);
+        assert!(
+            engine.get_pending(sid).is_some() && rx.try_recv().is_err(),
+            "a peer that is not the holder must not reset the transfer"
         );
 
         engine.on_data(7, sid, 0, vec![header]);

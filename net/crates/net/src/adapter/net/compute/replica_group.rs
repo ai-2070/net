@@ -778,7 +778,11 @@ mod tests {
         let sched = make_scheduler();
         let err = ReplicaGroup::spawn(test_config(6), || Box::new(NoopDaemon), &sched, &reg);
         assert!(err.is_err(), "more replicas than nodes must fail");
-        assert_eq!(reg.count(), 0, "no host from the failed attempt stays registered");
+        assert_eq!(
+            reg.count(),
+            0,
+            "no host from the failed attempt stays registered"
+        );
         // And a retry within the placement budget now succeeds.
         ReplicaGroup::spawn(test_config(4), || Box::new(NoopDaemon), &sched, &reg)
             .expect("a retry is not blocked by leftovers");
@@ -1188,6 +1192,33 @@ mod tests {
 
         assert!(matches!(err, GroupError::PlacementFailed(_)));
         assert_eq!(reg.count(), 0, "no host registered when placement fails");
+    }
+
+    /// CGRP-06 review follow-up: `spawn_with_placement` rolls back too. Six
+    /// replicas over four permissive nodes fail after four registrations;
+    /// none of them may stay registered.
+    #[test]
+    fn a_failed_spawn_with_placement_leaves_no_member_registered() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler_and_index(&[0x1111, 0x2222, 0x3333, 0x4444]);
+        let tb = TieBreakContext {
+            rtt_lookup: None,
+            resource_axis: ResourceAxis::Compute,
+        };
+        let err = ReplicaGroup::spawn_with_placement(
+            test_config(6),
+            || Box::new(NoopDaemon),
+            &sched,
+            &reg,
+            &AllowAll,
+            &tb,
+        );
+        assert!(err.is_err(), "more replicas than nodes must fail");
+        assert_eq!(
+            reg.count(),
+            0,
+            "no host from the failed attempt stays registered"
+        );
     }
 
     /// `scale_to_with_placement` adds replicas under v2 placement

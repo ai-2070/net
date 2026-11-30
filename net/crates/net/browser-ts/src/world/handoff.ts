@@ -296,8 +296,10 @@ export function retryHandoffs<E>(state: RegionState<E>, now: number, options?: H
  * back. A no-op for a handoff that is not unresolved.
  *
  * Throws once the destination may have forgotten its decision: when this
- * round's offers (sent for up to `giveUpMs`) could arrive more than
- * `handledRetentionMs` after the handoff first began. The destination's
+ * round's offers (sent for up to `giveUpMs`, with one more `giveUpMs`
+ * allowed for delivery) could arrive more than `handledRetentionMs` after
+ * the handoff first began, or when the ledger does not record when it
+ * began. The destination's
  * decision is no earlier than that first offer, so it is still held. A
  * re-offer past that point could be admitted a second time, or refused
  * `occupied` while the destination owns the entity, so this region would
@@ -315,10 +317,19 @@ export function reofferHandoff<E>(
   if (!has(state.outgoing, id) || !state.outgoing[id]!.unresolved) return { state, send: [], events: [] };
   const pending = state.outgoing[id]!;
   const { giveUpMs, handledRetentionMs } = timing(options);
-  const born = pending.born ?? pending.since;
-  if (now - born + giveUpMs >= handledRetentionMs) {
+  // A ledger written before `born` existed cannot say how old the handoff
+  // is: `since` may have been reset by an earlier re-offer, so trusting it
+  // could re-offer past the destination's memory. Refuse; the entity stays
+  // frozen for an operator. One further `giveUpMs` is reserved for transit:
+  // the bound is on when the last offer is SENT, and it must also have
+  // arrived before the destination forgets.
+  const born = pending.born;
+  if (born === undefined || now - born + 2 * giveUpMs >= handledRetentionMs) {
     throw new Error(
-      `handoff '${id}' began ${String(now - born)} ms ago: its destination may have forgotten its decision ` +
+      (born === undefined
+        ? `handoff '${id}' has no recorded start (its ledger predates the born field): `
+        : `handoff '${id}' began ${String(now - born)} ms ago: `) +
+        `its destination may have forgotten its decision ` +
         `(handledRetentionMs ${String(handledRetentionMs)}), so a re-offer could make the entity live twice; resolve it by hand`,
     );
   }

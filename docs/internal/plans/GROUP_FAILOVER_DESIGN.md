@@ -82,10 +82,10 @@ This note was written first, for slice E1 of [`BUG_AUDIT_2026_11_14_REMEDIATION_
 
 ### 5. Group mutations go through the runtime's admission (CGRP-07, CGRP-06)
 
-- **The admission sequence.** Every SDK group operation that registers hosts goes through one runtime helper, `admit_group_registration`:
-  - It checks readiness before the core mutation.
-  - It records the origins the mutation inserts: it diffs the group's member origins before and after, so only this call's own insertions are counted.
-  - After the mutation, it re-checks for shutdown. On a concurrent shutdown it unregisters exactly those origins and returns `ShuttingDown`. This is the same fence `spawn` uses.
+- **The admission sequence, as implemented.** Every SDK group operation that registers hosts goes through two helpers in `sdk/src/groups/fence.rs`:
+  - `require_ready` checks readiness before the core mutation. After a shutdown it reports `ShuttingDown`, otherwise `NotReady`.
+  - `fence_after_registration` runs after the mutation, whether or not the mutation succeeded. If the runtime began shutting down meanwhile, it unregisters every member of the group and returns `ShuttingDown`. This is the same fence `spawn` uses.
+- **What the fence removes.** It removes the group's whole roster, not only this call's insertions. An earlier draft of this note proposed diffing the roster before and after the mutation, through a helper called `admit_group_registration`. That was not needed: a shutdown drains the whole registry anyway, so removing members it would drain changes nothing.
 - **Failed constructors (CGRP-06).** The core constructors track the hosts they registered. On an error partway through, they unregister those hosts and only those, then return the error.
 
 ### 6. Accepted inputs are recorded in the same step as processing (CGRP-08)
@@ -97,7 +97,7 @@ This note was written first, for slice E1 of [`BUG_AUDIT_2026_11_14_REMEDIATION_
   - a sync's boundary is exact;
   - a promotion cannot fall between processing and recording.
 - **Lock order** is group lock → registry (host mutex), on every path. The interceptor runs before the registry is touched, and nothing takes the group lock while holding registry locks.
-- **One unsupported case.** A daemon whose `process` delivers to an active member of its own group would re-enter the group lock and deadlock. That is documented as unsupported, and a debug assertion catches it.
+- **One unsupported case.** A daemon whose `process` delivers into a standby group would either re-enter that group's lock, if it is its own group, or deadlock against a delivery running the other way, if it is another group. A thread-local guard in every build refuses any delivery nested inside a standby-group delivery with `DaemonError::ReentrantDelivery`. That replaces the debug assertion this note first planned.
 
 ### 7. Route lookup does not reserve (CGRP-01)
 

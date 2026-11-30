@@ -414,10 +414,22 @@ impl MeshGateway {
     }
 }
 
-/// Classify an invoke's non-answer: `NoRoute` proves the tool never ran;
-/// anything else may have executed it (see `retriable_send_safe`).
+/// Classify an invoke's non-answer. A failure that proves the handler never
+/// ran is a non-delivery: `NoRoute`, a capability-gate refusal (raised before
+/// the request leaves, or by the callee before dispatch) and a request that
+/// failed to encode. Anything else (a timeout, a transport error after
+/// sending, an undecodable reply) may have executed the tool.
 fn classify_transport_failure(e: &RpcError) -> InvokeAttempt {
-    if retriable_send_safe(e) {
+    let never_ran = retriable_send_safe(e)
+        || matches!(
+            e,
+            RpcError::CapabilityDenied { .. }
+                | RpcError::Codec {
+                    direction: net_sdk::mesh_rpc::CodecDirection::Encode,
+                    ..
+                }
+        );
+    if never_ran {
         InvokeAttempt::NotDelivered(e.to_string())
     } else {
         InvokeAttempt::Ambiguous(e.to_string())
@@ -852,6 +864,24 @@ mod tests {
         });
         assert!(matches!(no_route, InvokeAttempt::NotDelivered(_)));
         assert!(may_fail_over(&no_route, InvokeSafety::AtMostOnce));
+
+        // Refused before any handler ran: also safe to try another provider.
+        let denied = classify_transport_failure(&RpcError::CapabilityDenied {
+            target: 1,
+            capability: "tool".into(),
+        });
+        assert!(matches!(denied, InvokeAttempt::NotDelivered(_)));
+        let unencodable = classify_transport_failure(&RpcError::Codec {
+            direction: net_sdk::mesh_rpc::CodecDirection::Encode,
+            message: "x".into(),
+        });
+        assert!(matches!(unencodable, InvokeAttempt::NotDelivered(_)));
+        // A reply that arrived but would not decode: the tool ran.
+        let undecodable = classify_transport_failure(&RpcError::Codec {
+            direction: net_sdk::mesh_rpc::CodecDirection::Decode,
+            message: "x".into(),
+        });
+        assert!(matches!(undecodable, InvokeAttempt::Ambiguous(_)));
 
         let answered = InvokeAttempt::Answer(Err(GatewayError::denied("no")));
         assert!(!may_fail_over(&answered, InvokeSafety::DuplicateSafe));

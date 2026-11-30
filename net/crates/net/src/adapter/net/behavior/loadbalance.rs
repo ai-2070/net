@@ -1060,7 +1060,7 @@ impl LoadBalancer {
     pub fn select_unreserved(&self, ctx: &RequestContext) -> Result<Selection, LoadBalancerError> {
         self.total_selections.fetch_add(1, Ordering::Relaxed);
         let rr_offset = self.rr_counter.fetch_add(1, Ordering::Relaxed) as usize;
-        let available: Vec<Arc<EndpointState>> = self
+        let mut available: Vec<Arc<EndpointState>> = self
             .get_available_endpoints(ctx)?
             .into_iter()
             .filter(|state| !state.circuit_open.load(Ordering::Acquire))
@@ -1068,6 +1068,17 @@ impl LoadBalancer {
         if available.is_empty() {
             self.failed_selections.fetch_add(1, Ordering::Relaxed);
             return Err(LoadBalancerError::NoEndpointsAvailable);
+        }
+        // No reservation is taken here, so connection counts do not move
+        // and a least-connections strategy would pick the same first
+        // endpoint every time. Rotating the candidates resolves its ties
+        // round-robin instead.
+        if matches!(
+            self.config.strategy,
+            Strategy::LeastConnections | Strategy::WeightedLeastConnections
+        ) {
+            let len = available.len();
+            available.rotate_left(rr_offset % len);
         }
         Ok(self.apply_strategy(&available, ctx, rr_offset))
     }
@@ -1781,6 +1792,27 @@ mod tests {
         assert_eq!(selected.iter().filter(|&&x| x == 1).count(), 2);
         assert_eq!(selected.iter().filter(|&&x| x == 2).count(), 2);
         assert_eq!(selected.iter().filter(|&&x| x == 3).count(), 2);
+    }
+
+    /// CGRP-01 review follow-up: an unreserved lookup moves no connection
+    /// count, so least-connections must still spread across tied members
+    /// rather than always pick the first.
+    #[test]
+    fn unreserved_least_connections_spreads_across_ties() {
+        for strategy in [
+            Strategy::LeastConnections,
+            Strategy::WeightedLeastConnections,
+        ] {
+            let lb = LoadBalancer::with_strategy(strategy);
+            for n in 1..=3 {
+                lb.add_endpoint(Endpoint::new(make_node_id(n)));
+            }
+            let ctx = RequestContext::new();
+            let picked: std::collections::HashSet<_> = (0..9)
+                .map(|_| lb.select_unreserved(&ctx).unwrap().node_id)
+                .collect();
+            assert_eq!(picked.len(), 3, "{strategy:?} used {picked:?}");
+        }
     }
 
     #[test]

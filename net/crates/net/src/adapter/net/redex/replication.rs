@@ -369,9 +369,9 @@ pub enum WireError {
     /// range the four-state model pins.
     #[error("redex wire role byte {0} is not a valid ReplicaRole (0..=3)")]
     BadRole(u8),
-    /// `error_code` byte in a [`SyncNack`] is outside the `1..=4`
+    /// `error_code` byte in a [`SyncNack`] is outside the `1..=5`
     /// range the typed-error variants pin.
-    #[error("redex wire error_code {0} is not a valid SyncNackError (1..=4)")]
+    #[error("redex wire error_code {0} is not a valid SyncNackError (1..=5)")]
     BadErrorCode(u8),
     /// `detail` bytes in a [`SyncNack`] are not valid UTF-8.
     #[error("redex wire NACK detail is not valid UTF-8")]
@@ -694,7 +694,7 @@ impl SyncNack {
     }
 
     /// Deserialize from bytes. Errors on truncation, header
-    /// mismatch, `error_code` outside `1..=4`, or non-UTF-8 detail.
+    /// mismatch, `error_code` outside `1..=5`, or non-UTF-8 detail.
     pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
         let payload = check_header(data, DISPATCH_SYNC_NACK)?;
         let prefix_needed = 32 + 8 + 1 + 8 + 8 + 2;
