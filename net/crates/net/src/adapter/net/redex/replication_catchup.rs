@@ -79,6 +79,10 @@ const SYNC_EVENT_WIRE_OVERHEAD_BYTES: u64 = 8 + 4;
 pub const SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET: u64 =
     (net_wire::protocol::MAX_EVENT_SIZE - super::replication::SYNC_RESPONSE_FIXED_BYTES) as u64;
 
+// R-19's 64 MiB hard ceiling is subsumed by the transport budget: an
+// event over the ceiling is refused as EventTooLarge first.
+const _: () = assert!(SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET < CHUNK_MAX_HARD_CEILING_BYTES as u64);
+
 /// Outcome of running [`handle_sync_request`] against a leader's
 /// `RedexFile`. Either a serializable [`SyncResponse`] or a typed
 /// [`SyncNackError`] the coordinator wraps in a `SyncNack` wire
@@ -313,15 +317,11 @@ pub fn handle_sync_request(
     let mut out: Vec<SyncEvent> = Vec::new();
     for ev in events {
         let cost = SYNC_EVENT_WIRE_OVERHEAD_BYTES + ev.payload.len() as u64;
-        // R-19: bound oversize-first-event admission by the
-        // hard ceiling. An event whose payload alone exceeds
-        // the 64 MiB hard cap must NACK BadRange — shipping it
-        // costs leader bandwidth + replica memory for a chunk
-        // the receiver may reject anyway, and the path is
-        // already unrecoverable for the requested range.
         // REPL-01: a first event the transport cannot carry even on
         // its own is refused, typed, instead of being shipped into a
         // packet the replica must drop (and rebuilt on every retry).
+        // This also covers R-19's 64 MiB hard ceiling, which is far
+        // above the transport budget (asserted below).
         if out.is_empty() && cost > SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET {
             return SyncRequestOutcome::Nack {
                 error_code: SyncNackError::EventTooLarge,
@@ -329,16 +329,6 @@ pub fn handle_sync_request(
                 detail: format!(
                     "event at seq {} needs {} bytes; a sync response carries at most {}",
                     ev.entry.seq, cost, SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET,
-                ),
-            };
-        }
-        if out.is_empty() && cost > CHUNK_MAX_HARD_CEILING_BYTES as u64 {
-            return SyncRequestOutcome::Nack {
-                error_code: SyncNackError::BadRange,
-                leader_first_retained_seq,
-                detail: format!(
-                    "event at seq {} exceeds hard ceiling ({} bytes > {})",
-                    ev.entry.seq, cost, CHUNK_MAX_HARD_CEILING_BYTES,
                 ),
             };
         }

@@ -686,15 +686,20 @@ const NO_DURABLE_FLOOR: u64 = u64::MAX;
 
 /// Retry a failed durability barrier (REPL-08). Returns the floor the
 /// advertised tail must not exceed, or `None` when everything appended
-/// is durable.
-fn durable_floor(file: &RedexFile, floor: &AtomicU64) -> Option<u64> {
+/// is durable. The fsync runs on the blocking pool, as the apply path's
+/// does, so a slow or failing disk does not stall this channel's loop.
+async fn durable_floor(file: &RedexFile, floor: &AtomicU64) -> Option<u64> {
     let pending = floor.load(AtomicOrdering::Acquire);
     if pending == NO_DURABLE_FLOOR {
         return None;
     }
     #[cfg(feature = "redex-disk")]
     {
-        if let Err(e) = file.sync() {
+        let file = file.clone();
+        let synced = tokio::task::spawn_blocking(move || file.sync())
+            .await
+            .unwrap_or_else(|e| Err(super::RedexError::Io(format!("sync task: {e}"))));
+        if let Err(e) = synced {
             tracing::warn!(
                 durable_through = pending,
                 error = ?e,
@@ -1169,7 +1174,7 @@ async fn on_tick(
     // REPL-08: what is on disk bounds what is advertised. The raw tail
     // still drives catch-up below (the events are in the file), so the
     // replica never re-requests what it holds.
-    let floor = durable_floor(&inputs.file, floor);
+    let floor = durable_floor(&inputs.file, floor).await;
     // Bump the coordinator's cached tail at every tick so the next
     // transition's announce_chain advertises the real tip. The
     // CAS-monotonic guard inside record_tail_seq drops the write if
@@ -1727,8 +1732,12 @@ async fn on_inbound(
             match apply_outcome {
                 Ok(new_tail) => {
                     // The apply's sync covered everything appended
-                    // before it, a failed one included (REPL-08).
-                    floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
+                    // before it, a failed one included (REPL-08). Only a
+                    // chunk with events syncs: an empty one returns
+                    // without touching the disk, so it clears nothing.
+                    if !msg.events.is_empty() {
+                        floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
+                    }
                     // Record the post-apply tail on the coordinator
                     // so capability-tag advertisements ride
                     // `tip_seq=new_tail` instead of the dead-default
@@ -2061,6 +2070,13 @@ async fn on_inbound(
                         detail = %msg.detail,
                         "replication: NACK EventTooLarge — the event at since_seq exceeds the sync transport's event limit; holding position"
                     );
+                    // The event will not get smaller: count it as a
+                    // strike so the catch-up backoff paces the retries
+                    // (exponential, capped) instead of re-asking every
+                    // tick.
+                    backoff
+                        .lock()
+                        .record_empty(from, tokio::time::Instant::now().into_std());
                 }
                 SyncNackError::ChannelClosed => {
                     tracing::warn!(
@@ -4591,6 +4607,39 @@ mod tests {
             Some(0),
             "a tail whose sync failed must not be advertised"
         );
+        // An empty response (the replica is caught up) syncs nothing, so it
+        // must not clear the floor either.
+        state.outstanding.lock().record(0x20, 0, Instant::now());
+        on_inbound(
+            &inputs,
+            &coordinator,
+            &(dispatcher.clone() as Arc<dyn ReplicationDispatcher>),
+            &state,
+            Inbound::SyncResponse {
+                from: 0x20,
+                msg: SyncResponse {
+                    channel_id: cid,
+                    first_seq: 2,
+                    leader_first_retained_seq: 0,
+                    events: Vec::new(),
+                    request_id: 0,
+                },
+            },
+        )
+        .await;
+        file.fail_next_syncs_for_test(1);
+        on_tick(
+            &inputs,
+            &coordinator,
+            &(dispatcher.clone() as Arc<dyn ReplicationDispatcher>),
+            &state,
+        )
+        .await;
+        assert_eq!(
+            last_heartbeat_tail(&dispatcher),
+            Some(0),
+            "an empty response syncs nothing and clears no floor"
+        );
         // The next tick's sync succeeds: the full tail is durable, and said.
         on_tick(
             &inputs,
@@ -4601,5 +4650,53 @@ mod tests {
         .await;
         assert_eq!(last_heartbeat_tail(&dispatcher), Some(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// REPL-01 review follow-up: an event too large to sync is NACKed the
+    /// same way every time, so the NACKs count as catch-up strikes and the
+    /// backoff paces the retries instead of one per tick.
+    #[tokio::test]
+    async fn repeated_event_too_large_nacks_back_the_leader_off() {
+        let inputs = build_inputs(0x10, vec![0x10, 0x20], 100);
+        let cid = inputs.channel_id;
+        let (coordinator, _registry) = build_coordinator(0x10, vec![0x10, 0x20]);
+        coordinator
+            .transition_to(
+                ReplicaRole::Replica,
+                super::super::replication_state::TransitionSignal::CapabilitySelected,
+            )
+            .await
+            .unwrap();
+        let dispatcher = Arc::new(RecorderDispatcher::default());
+        let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
+        tracker
+            .lock()
+            .record_heartbeat(0x20, ReplicaRole::Leader, 5, Instant::now());
+        let state = build_state(tracker, build_budget());
+        for _ in 0..CATCHUP_BACKOFF_THRESHOLD + 1 {
+            state.outstanding.lock().record(0x20, 0, Instant::now());
+            on_inbound(
+                &inputs,
+                &coordinator,
+                &(dispatcher.clone() as Arc<dyn ReplicationDispatcher>),
+                &state,
+                Inbound::SyncNack {
+                    from: 0x20,
+                    msg: SyncNack {
+                        channel_id: cid,
+                        since_seq: 0,
+                        error_code: super::super::replication::SyncNackError::EventTooLarge,
+                        leader_first_retained_seq: 0,
+                        request_id: 0,
+                        detail: String::new(),
+                    },
+                },
+            )
+            .await;
+        }
+        assert!(
+            state.backoff.lock().is_in_backoff(0x20, Instant::now()),
+            "repeated EventTooLarge NACKs must back the leader off"
+        );
     }
 }
