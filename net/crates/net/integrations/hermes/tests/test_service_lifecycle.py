@@ -285,7 +285,13 @@ def test_a_restart_waits_for_the_previous_stops_teardown(plugin, which):
             holder["raced"] = True
             starter = threading.Thread(target=holder["service"].start)
             starter.start()
-            starter.join(timeout=0.3)
+            # No timing guess: wait until start() is either blocked on the
+            # teardown lock (the fix) or has finished (a start() that does
+            # not wait for the teardown).
+            deadline = time.monotonic() + 3.0
+            while not (reached_teardown.is_set() or not starter.is_alive()):
+                assert time.monotonic() < deadline, "start() neither blocked nor finished"
+                time.sleep(0.005)
             published_mid_teardown.append(holder["service"]._thread is not None)
             holder["starter"] = starter
 
@@ -299,6 +305,29 @@ def test_a_restart_waits_for_the_previous_stops_teardown(plugin, which):
         service = plugin.federate.FederationService(Promoter(), search)
     holder["service"] = service
     service.start()
+
+    class SignallingLock:
+        """The teardown lock, reporting a blocked acquire from another thread."""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            if threading.current_thread() is not stopper and not self._inner.acquire(blocking=False):
+                reached_teardown.set()
+                self._inner.acquire()
+            elif threading.current_thread() is stopper:
+                self._inner.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self._inner.release()
+            return False
+
+    reached_teardown = threading.Event()
+    stopper = threading.current_thread()
+    if hasattr(service, "_teardown"):
+        service._teardown = SignallingLock(service._teardown)
     service.stop()
     holder["starter"].join(timeout=3.0)
     assert published_mid_teardown == [False], "a restart ran inside the old stop's teardown"
