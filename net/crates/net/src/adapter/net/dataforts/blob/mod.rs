@@ -136,8 +136,8 @@ pub use publish_with_blob::{publish_with_blob, BlobDurability, PublishWithBlobRe
 pub use refcount::{should_sweep, BlobRefcountTable, RefcountEntry, DEFAULT_RETENTION_FLOOR};
 pub use registry::{global_blob_adapter_registry, BlobAdapterRegistry, BlobAdapterRegistryError};
 pub use transfer::{
-    is_transfer_stream_id, next_transfer_stream_id, transfer_stream_id, TransferStatus,
-    SUBPROTOCOL_BLOB_TRANSFER,
+    is_transfer_stream_id, next_transfer_stream_id, next_transfer_stream_id_to, transfer_stream_id,
+    transfer_stream_id_between, TransferStatus, SUBPROTOCOL_BLOB_TRANSFER,
 };
 #[cfg(feature = "cortex")]
 pub use transfer_rpc::{

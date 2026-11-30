@@ -119,6 +119,9 @@ impl ForkGroup {
         let mut used_nodes: HashSet<u64> = HashSet::new();
         let requirements = daemon_factory().requirements();
 
+        // CGRP-06: a constructor that fails partway unregisters the
+        // hosts it registered, and only those.
+        let mut rollback = super::group_coord::ConstructionRollback::new(registry);
         for index in 0..config.fork_count {
             let (keypair, record, chain_builder) = fork_entity(parent_origin, fork_seq, None);
 
@@ -136,6 +139,7 @@ impl ForkGroup {
             let host =
                 DaemonHost::from_fork(daemon, keypair, chain_builder, config.host_config.clone())?;
             registry.register(host)?;
+            rollback.track(origin_hash);
 
             coord.add_member(MemberInfo {
                 index,
@@ -152,6 +156,7 @@ impl ForkGroup {
             });
         }
 
+        rollback.commit();
         Ok(Self {
             parent_origin,
             fork_seq,
@@ -407,6 +412,9 @@ impl ForkGroup {
         let optional = prototype.optional_capabilities();
         drop(prototype);
 
+        // CGRP-06: a constructor that fails partway unregisters the
+        // hosts it registered, and only those.
+        let mut rollback = super::group_coord::ConstructionRollback::new(registry);
         for index in 0..config.fork_count {
             let (keypair, record, chain_builder) = fork_entity(parent_origin, fork_seq, None);
 
@@ -435,6 +443,7 @@ impl ForkGroup {
             let host =
                 DaemonHost::from_fork(daemon, keypair, chain_builder, config.host_config.clone())?;
             registry.register(host)?;
+            rollback.track(origin_hash);
 
             coord.add_member(MemberInfo {
                 index,
@@ -451,6 +460,7 @@ impl ForkGroup {
             });
         }
 
+        rollback.commit();
         Ok(Self {
             parent_origin,
             fork_seq,

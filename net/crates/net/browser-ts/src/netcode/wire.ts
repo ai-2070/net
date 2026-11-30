@@ -93,6 +93,14 @@ export type Frame<E, I> =
       readonly iv?: number;
       /** The assignment epoch the host sent it under (sharded matches). */
       readonly ep?: number;
+      /**
+       * The sending host's instance, the same 32-bit number its binary
+       * frames carry. A host re-created under the label starts its ticks
+       * over; without this a JSON player rejected the new host's chunked
+       * snapshots until its tick caught up with the old one's
+       * (BUG_AUDIT_2026_11_14 NC-05). Absent from hosts before it.
+       */
+      readonly h?: number;
     };
 
 /** Interest keys a player may name, and the longest key, in UTF-16 units. */
@@ -196,9 +204,11 @@ export function decodeFrame<E, I>(payload: Uint8Array | undefined, label: string
         of?: unknown;
         iv?: unknown;
         ep?: unknown;
+        h?: unknown;
       };
       if (
         (s.iv !== undefined && !Number.isSafeInteger(s.iv)) ||
+        (s.h !== undefined && !(Number.isInteger(s.h) && (s.h as number) >= 0 && (s.h as number) <= 0xffffffff)) ||
         !epochField(s.ep) ||
         typeof s.tick !== 'number' ||
         typeof s.t !== 'number' ||

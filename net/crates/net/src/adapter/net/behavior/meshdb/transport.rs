@@ -98,6 +98,32 @@ pub const MESHDB_SERVER_OUTBOX_CAPACITY: usize = 64;
 /// guess — tunable when profiling shows it matters.
 pub const MESHDB_SERVER_BATCH_ROWS: usize = 64;
 
+/// The largest encoded MeshDB frame one subprotocol event can carry.
+///
+/// BUG_AUDIT_2026_11_14 MDB-02: every frame rides one unfragmented
+/// packet ([`MeshNodeMeshDbSender`] → `send_subprotocol_to_node`), so a
+/// batch is bounded by encoded bytes as well as by
+/// [`MESHDB_SERVER_BATCH_ROWS`]. Before, 64 rows of 128-byte payloads
+/// already overflowed the packet, the receive boundary refused the
+/// batch, and a later small final batch could complete the query
+/// "successfully" without those rows.
+pub const MESHDB_MAX_FRAME_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
+
+/// Upper bound on a `Response::Batch` frame's bytes outside its rows:
+/// the two enum tags, the `call_id` and row-count varints (at most 10
+/// bytes each) and the `final` flag. Rows are postcard-encoded back to
+/// back, so a batch's encoded size is at most this plus the sum of its
+/// rows' encoded sizes.
+const BATCH_FRAME_OVERHEAD: usize = 32;
+
+/// A row's postcard-encoded size, measured without allocating.
+fn encoded_row_len(row: &super::query::ResultRow) -> usize {
+    // Measuring cannot fail for a type `encode` accepts; treat a
+    // failure as "too large" so the row is refused, never sent.
+    postcard::serialize_with_flavor(row, postcard::ser_flavors::Size::default())
+        .unwrap_or(usize::MAX)
+}
+
 /// Cap on the server's `pending_cancels` set — `(peer, call_id)`
 /// pairs that arrived as `Cancel` before the matching `Execute`.
 /// The set exists to cover UDP-reorder windows; a single peer
@@ -239,6 +265,13 @@ pub trait MeshDbWireSender: Send + Sync {
 struct InflightCaller {
     tx: mpsc::Sender<MeshDbResponse>,
     target_node: u64,
+    /// Set when a response was dropped because `tx` was full
+    /// (BUG_AUDIT_2026_11_14 MDB-03). Shared with the call's
+    /// `ResponseStreamGuard`, which ends the stream in an error rather
+    /// than letting a later final batch complete it without the dropped
+    /// rows. A flag, not a frame: the inbox that overflowed has no room
+    /// for one.
+    overflowed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Concrete [`MeshDbInboundRouter`] implementation paired with a
@@ -336,7 +369,20 @@ impl MeshDbInboundRouter for MeshDbWireDispatcher {
                         actual: from_node,
                     });
                 }
-                entry.tx.try_send(resp).map_err(|e| match e {
+                let sent = entry.tx.try_send(resp);
+                if let Err(mpsc::error::TrySendError::Full(_)) = &sent {
+                    // A dropped batch is a failed call, never a shorter
+                    // result: latch it, and unregister the caller so no
+                    // later frame (a final batch included) is admitted.
+                    // Removing the entry drops `tx`, so the stream drains
+                    // what is queued and then reports the overflow.
+                    entry
+                        .overflowed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(entry);
+                    self.inflight.remove(&call_id);
+                }
+                sent.map_err(|e| match e {
                     mpsc::error::TrySendError::Full(_) => MeshDbRouteError::InboxFull(call_id),
                     // Closed inbox = caller stream dropped =
                     // pretend we never saw the call_id so the
@@ -382,6 +428,7 @@ impl MeshDbTransport for MeshDbWireTransport {
     ) -> Result<ResponseStream, TransportError> {
         let call_id = request_call_id(&request);
         let (tx, rx) = mpsc::channel(MESHDB_RESPONSE_INBOX_CAPACITY);
+        let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Register BEFORE sending — otherwise a fast responder
         // could ship msg back before our caller-table entry is
         // visible and the response would be dropped as
@@ -415,6 +462,7 @@ impl MeshDbTransport for MeshDbWireTransport {
                 slot.insert(InflightCaller {
                     tx,
                     target_node: node,
+                    overflowed: overflowed.clone(),
                 });
             }
         }
@@ -433,7 +481,9 @@ impl MeshDbTransport for MeshDbWireTransport {
         let stream = ResponseStreamGuard {
             inner: ReceiverStream::new(rx),
             call_id,
+            node,
             inflight,
+            overflowed,
             terminated: false,
         };
         Ok(Box::pin(stream))
@@ -457,7 +507,11 @@ fn request_call_id(r: &MeshDbRequest) -> u64 {
 struct ResponseStreamGuard {
     inner: ReceiverStream<MeshDbResponse>,
     call_id: u64,
+    /// The peer the request went to, named in an overflow error.
+    node: u64,
     inflight: Arc<DashMap<u64, InflightCaller>>,
+    /// See `InflightCaller::overflowed`.
+    overflowed: Arc<std::sync::atomic::AtomicBool>,
     terminated: bool,
 }
 
@@ -481,7 +535,19 @@ impl Stream for ResponseStreamGuard {
             return Poll::Ready(None);
         }
         match self.inner.poll_next_unpin(cx) {
-            Poll::Ready(Some(resp)) => {
+            Poll::Ready(Some(mut resp)) => {
+                // The server does not know its own node id, so its
+                // executor errors name node 0; this stream knows which
+                // peer it called, and names it instead.
+                if let MeshDbResponse::Error {
+                    error: MeshError::ExecutorError { node, .. },
+                    ..
+                } = &mut resp
+                {
+                    if *node == 0 {
+                        *node = self.node;
+                    }
+                }
                 if matches!(
                     &resp,
                     MeshDbResponse::End { .. }
@@ -495,7 +561,27 @@ impl Stream for ResponseStreamGuard {
                 }
                 Poll::Ready(Some(resp))
             }
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                // The router unregistered the call after dropping a
+                // response (MDB-03): what was queued has been delivered,
+                // and the call ends failed, not short.
+                if self.overflowed.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.terminated = true;
+                    let (call_id, node) = (self.call_id, self.node);
+                    return Poll::Ready(Some(MeshDbResponse::Error {
+                        call_id,
+                        error: MeshError::ExecutorError {
+                            node,
+                            detail: format!(
+                                "response inbox overflowed (capacity \
+                                 {MESHDB_RESPONSE_INBOX_CAPACITY}); a batch was \
+                                 dropped, so the result is incomplete"
+                            ),
+                        },
+                    }));
+                }
+                Poll::Ready(None)
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -815,6 +901,41 @@ async fn run_server_call(
     let handle = running.handle.clone();
     let mut stream = running.rows;
     let mut batch: Vec<super::query::ResultRow> = Vec::with_capacity(MESHDB_SERVER_BATCH_ROWS);
+    let mut batch_bytes = BATCH_FRAME_OVERHEAD;
+
+    // MDB-02: a data frame that cannot be sent ends the call with an
+    // `Error` terminal (best effort) instead of returning silently and
+    // leaving the caller waiting for a terminal that never comes.
+    async fn send_batch_or_terminate(
+        sender: &dyn MeshDbWireSender,
+        peer: u64,
+        call_id: u64,
+        batch: ResultBatch,
+    ) -> bool {
+        let sent = sender
+            .send_frame(
+                peer,
+                MeshDbFrame::Response(MeshDbResponse::Batch { call_id, batch }),
+            )
+            .await;
+        if let Err(e) = sent {
+            let _ = sender
+                .send_frame(
+                    peer,
+                    MeshDbFrame::Response(MeshDbResponse::Error {
+                        call_id,
+                        // node 0: the caller names the responding peer.
+                        error: MeshError::ExecutorError {
+                            node: 0,
+                            detail: format!("result batch could not be sent: {e}"),
+                        },
+                    }),
+                )
+                .await;
+            return false;
+        }
+        true
+    }
 
     // Race the cancel notify against the next row.
     loop {
@@ -836,19 +957,48 @@ async fn run_server_call(
             item = stream.next() => {
                 match item {
                     Some(Ok(row)) => {
-                        batch.push(row);
-                        if batch.len() >= MESHDB_SERVER_BATCH_ROWS {
-                            let chunk = std::mem::take(&mut batch);
-                            if sender
+                        let row_bytes = encoded_row_len(&row);
+                        // A row no frame can carry is refused, typed,
+                        // rather than sent into a packet the receiver
+                        // must drop.
+                        if row_bytes > MESHDB_MAX_FRAME_BYTES - BATCH_FRAME_OVERHEAD {
+                            handle.cancel();
+                            let _ = sender
                                 .send_frame(
                                     peer,
-                                    MeshDbFrame::Response(MeshDbResponse::Batch {
+                                    MeshDbFrame::Response(MeshDbResponse::Error {
                                         call_id,
-                                        batch: ResultBatch::chunk(chunk),
+                                        error: MeshError::ExecutorError {
+                                            node: 0,
+                                            detail: format!(
+                                                "result row of {row_bytes} encoded bytes \
+                                                 exceeds the {MESHDB_MAX_FRAME_BYTES}-byte \
+                                                 response frame limit"
+                                            ),
+                                        },
                                     }),
                                 )
+                                .await;
+                            return;
+                        }
+                        // Flush first if this row would push the frame
+                        // past the transport's event limit.
+                        if !batch.is_empty() && batch_bytes + row_bytes > MESHDB_MAX_FRAME_BYTES {
+                            let chunk = std::mem::take(&mut batch);
+                            batch_bytes = BATCH_FRAME_OVERHEAD;
+                            if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::chunk(chunk))
                                 .await
-                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        batch.push(row);
+                        batch_bytes += row_bytes;
+                        if batch.len() >= MESHDB_SERVER_BATCH_ROWS {
+                            let chunk = std::mem::take(&mut batch);
+                            batch_bytes = BATCH_FRAME_OVERHEAD;
+                            if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::chunk(chunk))
+                                .await
                             {
                                 return;
                             }
@@ -880,17 +1030,7 @@ async fn run_server_call(
     // present at the end of a complete stream, a missing terminal frame
     // unambiguously means truncation (`translate_responses` surfaces it
     // as a protocol error rather than masking the lost rows).
-    if sender
-        .send_frame(
-            peer,
-            MeshDbFrame::Response(MeshDbResponse::Batch {
-                call_id,
-                batch: ResultBatch::last(batch),
-            }),
-        )
-        .await
-        .is_err()
-    {
+    if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::last(batch)).await {
         return;
     }
     // Redundant terminal kept for wire-uniformity with consumers that
@@ -1327,6 +1467,100 @@ mod tests {
         );
     }
 
+    /// Records every frame the server sends, with its encoded size.
+    #[derive(Default)]
+    struct SizedCapturingSender {
+        frames: parking_lot::Mutex<Vec<(usize, MeshDbFrame)>>,
+    }
+    #[async_trait]
+    impl MeshDbWireSender for SizedCapturingSender {
+        async fn send_frame(&self, _target: u64, frame: MeshDbFrame) -> Result<(), TransportError> {
+            let len = frame.encode().expect("encode").len();
+            self.frames.lock().push((len, frame));
+            Ok(())
+        }
+    }
+
+    async fn serve_rows(payloads: Vec<Vec<u8>>) -> Vec<(usize, MeshDbFrame)> {
+        let origin = 0xCAFEu64;
+        let reader = Arc::new(InMemoryChainReader::default());
+        let n = payloads.len() as u64;
+        for (i, p) in payloads.into_iter().enumerate() {
+            reader.append(origin, SeqNum(i as u64), p);
+        }
+        let executor: Arc<dyn MeshQueryExecutor> = Arc::new(LocalMeshQueryExecutor::new(reader));
+        let plan = atomic_plan(OperatorPlan::BetweenRead {
+            origin,
+            start: SeqNum(0),
+            end: SeqNum(n),
+        });
+        let sender = Arc::new(SizedCapturingSender::default());
+        run_server_call(
+            0xB,
+            42,
+            plan,
+            executor,
+            sender.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+        .await;
+        let frames = std::mem::take(&mut *sender.frames.lock());
+        frames
+    }
+
+    /// BUG_AUDIT_2026_11_14 MDB-02: batches are bounded by encoded bytes,
+    /// so every frame fits one subprotocol event. The audit's trigger: 64
+    /// rows of 128-byte payloads. Before the fix they went out as one
+    /// frame of more than 8 KiB, which no receiver accepts.
+    #[tokio::test]
+    async fn server_batches_fit_the_transport_event_limit() {
+        let frames = serve_rows((0..64u8).map(|i| vec![i; 128]).collect()).await;
+        let mut rows = 0;
+        for (len, frame) in &frames {
+            assert!(
+                *len <= MESHDB_MAX_FRAME_BYTES,
+                "a {len}-byte frame exceeds the {MESHDB_MAX_FRAME_BYTES}-byte event limit"
+            );
+            if let MeshDbFrame::Response(MeshDbResponse::Batch { batch, .. }) = frame {
+                rows += batch.rows.len();
+            }
+        }
+        assert_eq!(rows, 64, "every row is shipped");
+        assert!(frames.iter().any(|(_, f)| matches!(
+            f,
+            MeshDbFrame::Response(MeshDbResponse::Batch {
+                batch: ResultBatch { r#final: true, .. },
+                ..
+            })
+        )));
+    }
+
+    /// MDB-02: a row too large for any frame ends the call with a typed
+    /// error instead of an undeliverable batch.
+    #[tokio::test]
+    async fn a_row_no_frame_can_carry_ends_the_call_with_an_error() {
+        let frames = serve_rows(vec![vec![1; 16], vec![2; MESHDB_MAX_FRAME_BYTES]]).await;
+        assert!(
+            frames.iter().all(|(len, _)| *len <= MESHDB_MAX_FRAME_BYTES),
+            "nothing oversized is sent"
+        );
+        assert!(
+            matches!(
+                frames.last(),
+                Some((
+                    _,
+                    MeshDbFrame::Response(MeshDbResponse::Error {
+                        error: MeshError::ExecutorError { .. },
+                        ..
+                    })
+                ))
+            ),
+            "the call ends with an error, got {:?}",
+            frames.last().map(|(l, _)| l)
+        );
+    }
+
     #[tokio::test]
     async fn wire_dispatcher_no_server_returns_route_error() {
         // Caller-only dispatcher (no server installed). An
@@ -1416,6 +1650,7 @@ mod tests {
             InflightCaller {
                 tx,
                 target_node: node_b,
+                overflowed: Arc::default(),
             },
         );
 
@@ -1565,6 +1800,7 @@ mod tests {
             InflightCaller {
                 tx,
                 target_node: 0xB,
+                overflowed: Arc::default(),
             },
         );
 
@@ -1704,5 +1940,93 @@ mod tests {
             )),
             "spoofed response must not be visible to the caller; got {got:?}",
         );
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-03: a batch dropped because the caller's
+    // inbox was full must fail the call. Before, the drop was only logged
+    // and a later final batch completed the stream as a success, missing
+    // the dropped rows.
+    #[tokio::test]
+    async fn an_inbox_overflow_fails_the_call_instead_of_truncating_it() {
+        use futures::StreamExt;
+
+        let dispatcher = MeshDbWireDispatcher::new(Arc::new(OkSender));
+        let transport = dispatcher.transport();
+        let call_id = 0x5151;
+        let mut stream = transport
+            .send(
+                0xB,
+                MeshDbRequest::Execute {
+                    call_id,
+                    plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xAA }),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("send registers"));
+        let route = |batch: ResultBatch| {
+            let bytes = MeshDbFrame::Response(MeshDbResponse::Batch { call_id, batch })
+                .encode()
+                .unwrap();
+            dispatcher.try_route(0xB, &bytes)
+        };
+        for _ in 0..MESHDB_RESPONSE_INBOX_CAPACITY {
+            route(ResultBatch::chunk(Vec::new())).unwrap();
+        }
+        // The inbox is full: this batch is dropped.
+        assert!(matches!(
+            route(ResultBatch::chunk(Vec::new())),
+            Err(MeshDbRouteError::InboxFull(_))
+        ));
+        // The consumer catches up a little, and the final batch arrives.
+        assert!(stream.next().await.is_some());
+        let _ = route(ResultBatch::last(Vec::new()));
+        let mut rest = Vec::new();
+        while let Some(response) = stream.next().await {
+            rest.push(response);
+        }
+        assert!(
+            matches!(rest.last(), Some(MeshDbResponse::Error { .. })),
+            "a call missing a batch must end in an error, not a final batch"
+        );
+        assert!(!rest
+            .iter()
+            .any(|r| matches!(r, MeshDbResponse::Batch { batch, .. } if batch.r#final)));
+    }
+
+    // MDB-02 review follow-up: a server-side executor error names node 0
+    // (the server does not know its id); the caller names the peer.
+    #[tokio::test]
+    async fn an_executor_error_names_the_peer_that_answered() {
+        use futures::StreamExt;
+        let dispatcher = MeshDbWireDispatcher::new(Arc::new(OkSender));
+        let transport = dispatcher.transport();
+        let call_id = 0x5252;
+        let mut stream = transport
+            .send(
+                0xB,
+                MeshDbRequest::Execute {
+                    call_id,
+                    plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xAA }),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("send registers"));
+        let bytes = MeshDbFrame::Response(MeshDbResponse::Error {
+            call_id,
+            error: MeshError::ExecutorError {
+                node: 0,
+                detail: "row too large".into(),
+            },
+        })
+        .encode()
+        .unwrap();
+        dispatcher.try_route(0xB, &bytes).unwrap();
+        match stream.next().await {
+            Some(MeshDbResponse::Error {
+                error: MeshError::ExecutorError { node, .. },
+                ..
+            }) => assert_eq!(node, 0xB),
+            other => panic!("expected an executor error, got {other:?}"),
+        }
     }
 }

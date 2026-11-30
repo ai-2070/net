@@ -7955,6 +7955,48 @@ async fn a_send_in_flight_retains_no_peer_shard() {
     );
 }
 
+/// BUG_AUDIT_2026_11_14 E0: a subprotocol payload above the single-packet
+/// event limit is refused before anything is sent. Before, it was built
+/// into an over-cap packet every receiver refuses, and the send returned
+/// `Ok`. A payload of exactly the limit still reaches the socket.
+#[tokio::test]
+async fn an_oversized_subprotocol_payload_is_refused_before_sending() {
+    let node = node().await;
+    const N: u64 = 0xb002;
+    let _s0 = seed_peer(&node, N, true);
+
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r = reached.clone();
+    node.observe_send_guard_release_for_test(Arc::new(move || {
+        r.store(true, Ordering::Release);
+    }));
+    let oversized = vec![0u8; crate::adapter::net::protocol::MAX_EVENT_SIZE + 1];
+    let sent = node
+        .send_subprotocol_to_node(N, SUBPROTOCOL_CAPABILITY_ANN, &oversized)
+        .await;
+    assert!(
+        matches!(&sent, Err(AdapterError::Fatal(m)) if m.contains("single-packet event limit")),
+        "{sent:?}"
+    );
+    assert!(
+        !reached.load(Ordering::Acquire),
+        "an oversized payload must be refused before it reaches the send"
+    );
+
+    let r = reached.clone();
+    node.observe_send_guard_release_for_test(Arc::new(move || {
+        r.store(true, Ordering::Release);
+    }));
+    let at_limit = vec![0u8; crate::adapter::net::protocol::MAX_EVENT_SIZE];
+    let _ = node
+        .send_subprotocol_to_node(N, SUBPROTOCOL_CAPABILITY_ANN, &at_limit)
+        .await;
+    assert!(
+        reached.load(Ordering::Acquire),
+        "a payload at the limit passes the size gate and reaches the send"
+    );
+}
+
 /// Re-insert `node_id`'s peer with the OPPOSITE transport, keeping the very
 /// same `NetSession`.
 ///

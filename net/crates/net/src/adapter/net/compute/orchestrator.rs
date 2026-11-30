@@ -155,6 +155,14 @@ pub enum MigrationMessage {
     CleanupComplete {
         /// Origin hash of daemon whose migration is complete.
         daemon_origin: u64,
+        /// The last event sequence the source accepted for this daemon
+        /// (BUG_AUDIT_2026_11_14 SUBP-05). The source's final events reach
+        /// the target on their own session, and the orchestrator's
+        /// `ActivateTarget` can overtake them; the target does not activate
+        /// until events through this sequence have arrived. `None` from a
+        /// source before this field (an optional trailing `u64` on the
+        /// wire, ignored by older decoders): no barrier.
+        final_through: Option<u64>,
     },
 
     /// Any phase: Abort migration.
@@ -183,6 +191,9 @@ pub enum MigrationMessage {
     ActivateTarget {
         /// Origin hash of daemon whose target should activate.
         daemon_origin: u64,
+        /// The source's final frontier, from `CleanupComplete`: the target
+        /// defers activation until it has received events through it.
+        final_through: Option<u64>,
     },
 
     /// Phase 6: Target has activated and is now authoritative.
@@ -221,6 +232,78 @@ pub mod wire {
     pub const MSG_ACTIVATE_TARGET: u8 = 8;
     /// Wire type: target acknowledges activation.
     pub const MSG_ACTIVATE_ACK: u8 = 9;
+
+    /// The largest encoded migration message one subprotocol event can
+    /// carry. Every migration message rides one unfragmented packet.
+    pub const MAX_MIGRATION_MESSAGE_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
+
+    /// A `BufferedEvents` message's fixed bytes: type, `daemon_origin`
+    /// and the event count.
+    pub const BUFFERED_EVENTS_FIXED_BYTES: usize = 1 + 8 + 4;
+
+    /// One buffered event's encoded bytes besides its payload: the
+    /// causal link, the payload length and `received_at`.
+    pub const BUFFERED_EVENT_OVERHEAD_BYTES: usize =
+        crate::adapter::net::state::causal::CAUSAL_LINK_SIZE + 4 + 8;
+
+    /// The largest event payload a `BufferedEvents` message can carry on
+    /// its own (SUBP-04). The source refuses to buffer anything larger,
+    /// at acceptance, rather than drain it at cutover with no way to
+    /// ship it.
+    ///
+    /// The smaller of what one packet holds and what the decoder accepts
+    /// for one buffered payload (`MAX_SNAPSHOT_CHUNK_SIZE`): above the
+    /// latter the target refuses the whole message, so an event the packet
+    /// could carry was still lost.
+    pub const MAX_BUFFERED_EVENT_PAYLOAD: usize = {
+        let packet = MAX_MIGRATION_MESSAGE_BYTES
+            - BUFFERED_EVENTS_FIXED_BYTES
+            - BUFFERED_EVENT_OVERHEAD_BYTES;
+        if packet < super::MAX_SNAPSHOT_CHUNK_SIZE {
+            packet
+        } else {
+            super::MAX_SNAPSHOT_CHUNK_SIZE
+        }
+    };
+
+    /// Split `events` into `BufferedEvents` messages that each encode
+    /// within [`MAX_MIGRATION_MESSAGE_BYTES`], keeping their order.
+    ///
+    /// BUG_AUDIT_2026_11_14 SUBP-04: cutover used to send every final
+    /// buffered event in one message, so two 4 KiB events already
+    /// exceeded the packet ceiling and the target could never receive
+    /// them, while the source unregistered itself. The target orders
+    /// pending events by sequence, so the chunks may arrive in any
+    /// order. An event above [`MAX_BUFFERED_EVENT_PAYLOAD`] still gets
+    /// a message of its own; `buffer_event` refuses such events, so one
+    /// arriving here is a bug, and the send backstop drops it loudly.
+    pub fn chunk_buffered_events(
+        daemon_origin: u64,
+        events: Vec<CausalEvent>,
+    ) -> Vec<MigrationMessage> {
+        let mut out = Vec::new();
+        let mut chunk = Vec::new();
+        let mut bytes = BUFFERED_EVENTS_FIXED_BYTES;
+        for event in events {
+            let cost = BUFFERED_EVENT_OVERHEAD_BYTES + event.payload.len();
+            if !chunk.is_empty() && bytes + cost > MAX_MIGRATION_MESSAGE_BYTES {
+                out.push(MigrationMessage::BufferedEvents {
+                    daemon_origin,
+                    events: std::mem::take(&mut chunk),
+                });
+                bytes = BUFFERED_EVENTS_FIXED_BYTES;
+            }
+            bytes += cost;
+            chunk.push(event);
+        }
+        if !chunk.is_empty() {
+            out.push(MigrationMessage::BufferedEvents {
+                daemon_origin,
+                events: chunk,
+            });
+        }
+        out
+    }
 
     /// Encode a migration message to bytes.
     ///
@@ -289,9 +372,15 @@ pub mod wire {
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*target_node);
             }
-            MigrationMessage::CleanupComplete { daemon_origin } => {
+            MigrationMessage::CleanupComplete {
+                daemon_origin,
+                final_through,
+            } => {
                 buf.put_u8(MSG_CLEANUP_COMPLETE);
                 buf.put_u64_le(*daemon_origin);
+                if let Some(through) = final_through {
+                    buf.put_u64_le(*through);
+                }
             }
             MigrationMessage::MigrationFailed {
                 daemon_origin,
@@ -343,9 +432,15 @@ pub mod wire {
                     buf.put_u64_le(event.received_at);
                 }
             }
-            MigrationMessage::ActivateTarget { daemon_origin } => {
+            MigrationMessage::ActivateTarget {
+                daemon_origin,
+                final_through,
+            } => {
                 buf.put_u8(MSG_ACTIVATE_TARGET);
                 buf.put_u64_le(*daemon_origin);
+                if let Some(through) = final_through {
+                    buf.put_u64_le(*through);
+                }
             }
             MigrationMessage::ActivateAck {
                 daemon_origin,
@@ -483,8 +578,11 @@ pub mod wire {
                         "truncated CleanupComplete".into(),
                     ));
                 }
+                let daemon_origin = cur.get_u64_le();
+                let final_through = (cur.remaining() >= 8).then(|| cur.get_u64_le());
                 Ok(MigrationMessage::CleanupComplete {
-                    daemon_origin: cur.get_u64_le(),
+                    daemon_origin,
+                    final_through,
                 })
             }
             MSG_FAILED => {
@@ -595,8 +693,11 @@ pub mod wire {
                         "truncated ActivateTarget".into(),
                     ));
                 }
+                let daemon_origin = cur.get_u64_le();
+                let final_through = (cur.remaining() >= 8).then(|| cur.get_u64_le());
                 Ok(MigrationMessage::ActivateTarget {
-                    daemon_origin: cur.get_u64_le(),
+                    daemon_origin,
+                    final_through,
                 })
             }
             MSG_ACTIVATE_ACK => {
@@ -1608,6 +1709,18 @@ impl MigrationOrchestrator {
         &self,
         daemon_origin: u64,
     ) -> Result<MigrationMessage, MigrationError> {
+        self.on_cleanup_complete_through(daemon_origin, None)
+    }
+
+    /// [`Self::on_cleanup_complete`], carrying the source's final frontier
+    /// (`CleanupComplete::final_through`) into the `ActivateTarget` it
+    /// returns, so the target cannot activate ahead of the source's final
+    /// events (BUG_AUDIT_2026_11_14 SUBP-05).
+    pub fn on_cleanup_complete_through(
+        &self,
+        daemon_origin: u64,
+        final_through: Option<u64>,
+    ) -> Result<MigrationMessage, MigrationError> {
         let entry = self
             .migrations
             .get(&daemon_origin)
@@ -1630,7 +1743,10 @@ impl MigrationOrchestrator {
         // too if both signals arrive on the same node.
         record.superposition.advance(MigrationPhase::Complete);
         record.superposition.resolve();
-        Ok(MigrationMessage::ActivateTarget { daemon_origin })
+        Ok(MigrationMessage::ActivateTarget {
+            daemon_origin,
+            final_through,
+        })
     }
 
     /// Handle activation acknowledgement from target (phase 6 terminus).

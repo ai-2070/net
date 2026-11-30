@@ -929,27 +929,11 @@ impl LoadBalancer {
             // pre-computed offset; non-RR strategies are
             // unaffected by retries (their selection is content-
             // or metric-based).
-            let selection = match self.config.strategy {
-                Strategy::RoundRobin => self.select_round_robin_at(
-                    &available,
-                    rr_offset_for_this_select.wrapping_add(attempt),
-                ),
-                Strategy::WeightedRoundRobin => self.select_weighted_round_robin_at(
-                    &available,
-                    rr_offset_for_this_select.wrapping_add(attempt) as u64,
-                ),
-                Strategy::LeastConnections => self.select_least_connections(&available),
-                Strategy::WeightedLeastConnections => {
-                    self.select_weighted_least_connections(&available)
-                }
-                Strategy::Random => self.select_random(&available),
-                Strategy::WeightedRandom => self.select_weighted_random(&available),
-                Strategy::ConsistentHash => self.select_consistent_hash(&available, ctx),
-                Strategy::LeastLatency => self.select_least_latency(&available),
-                Strategy::LeastLoad => self.select_least_load(&available),
-                Strategy::PowerOfTwo => self.select_power_of_two(&available),
-                Strategy::Adaptive => self.select_adaptive(&available, ctx),
-            };
+            let selection = self.apply_strategy(
+                &available,
+                ctx,
+                rr_offset_for_this_select.wrapping_add(attempt),
+            );
 
             // Atomically reserve the connection slot. If a concurrent
             // selector filled the cap, re-run selection against fresh state.
@@ -1035,6 +1019,75 @@ impl LoadBalancer {
 
         self.failed_selections.fetch_add(1, Ordering::Relaxed);
         Err(LoadBalancerError::NoEndpointsAvailable)
+    }
+
+    /// Run the configured strategy over `available`. `rr_offset` is the
+    /// round-robin position for this selection.
+    fn apply_strategy(
+        &self,
+        available: &[Arc<EndpointState>],
+        ctx: &RequestContext,
+        rr_offset: usize,
+    ) -> Selection {
+        match self.config.strategy {
+            Strategy::RoundRobin => self.select_round_robin_at(available, rr_offset),
+            Strategy::WeightedRoundRobin => {
+                self.select_weighted_round_robin_at(available, rr_offset as u64)
+            }
+            Strategy::LeastConnections => self.select_least_connections(available),
+            Strategy::WeightedLeastConnections => self.select_weighted_least_connections(available),
+            Strategy::Random => self.select_random(available),
+            Strategy::WeightedRandom => self.select_weighted_random(available),
+            Strategy::ConsistentHash => self.select_consistent_hash(available, ctx),
+            Strategy::LeastLatency => self.select_least_latency(available),
+            Strategy::LeastLoad => self.select_least_load(available),
+            Strategy::PowerOfTwo => self.select_power_of_two(available),
+            Strategy::Adaptive => self.select_adaptive(available, ctx),
+        }
+    }
+
+    /// Select an endpoint without reserving anything: no connection slot
+    /// and no half-open probe claim.
+    ///
+    /// For lookups that have no completion signal, such as
+    /// `GroupCoordinator::route_event`, which returns an origin and never
+    /// learns how the delivery went. BUG_AUDIT_2026_11_14 CGRP-01: those
+    /// used [`select`](Self::select), whose reservation nothing released,
+    /// so every member hit `max_connections_per_endpoint` after that many
+    /// lookups and routing failed with `NoHealthyMember`. An endpoint
+    /// whose circuit is open is skipped outright: this lookup cannot act
+    /// as the half-open probe, because no completion will ever report it.
+    pub fn select_unreserved(&self, ctx: &RequestContext) -> Result<Selection, LoadBalancerError> {
+        self.total_selections.fetch_add(1, Ordering::Relaxed);
+        let rr_offset = self.rr_counter.fetch_add(1, Ordering::Relaxed) as usize;
+        let mut available: Vec<Arc<EndpointState>> = self
+            .get_available_endpoints(ctx)?
+            .into_iter()
+            .filter(|state| !state.circuit_open.load(Ordering::Acquire))
+            .collect();
+        if available.is_empty() {
+            self.failed_selections.fetch_add(1, Ordering::Relaxed);
+            return Err(LoadBalancerError::NoEndpointsAvailable);
+        }
+        // No reservation is taken here, so connection counts do not move,
+        // and a group's balancer is fed no latency or load metrics: every
+        // member ties, and a minimum-picking strategy would return the same
+        // first endpoint every time. Rotating the candidates resolves those
+        // ties round-robin; a strict minimum still wins, because these
+        // strategies take the first of equal minima. Order-dependent
+        // strategies (ConsistentHash, the weighted round-robin) are left
+        // alone.
+        if matches!(
+            self.config.strategy,
+            Strategy::LeastConnections
+                | Strategy::WeightedLeastConnections
+                | Strategy::LeastLatency
+                | Strategy::LeastLoad
+        ) {
+            let len = available.len();
+            available.rotate_left(rr_offset % len);
+        }
+        Ok(self.apply_strategy(&available, ctx, rr_offset))
     }
 
     /// Record request completion
@@ -1746,6 +1799,29 @@ mod tests {
         assert_eq!(selected.iter().filter(|&&x| x == 1).count(), 2);
         assert_eq!(selected.iter().filter(|&&x| x == 2).count(), 2);
         assert_eq!(selected.iter().filter(|&&x| x == 3).count(), 2);
+    }
+
+    /// CGRP-01 review follow-up: an unreserved lookup moves no connection
+    /// count, so least-connections must still spread across tied members
+    /// rather than always pick the first.
+    #[test]
+    fn unreserved_least_connections_spreads_across_ties() {
+        for strategy in [
+            Strategy::LeastConnections,
+            Strategy::WeightedLeastConnections,
+            Strategy::LeastLatency,
+            Strategy::LeastLoad,
+        ] {
+            let lb = LoadBalancer::with_strategy(strategy);
+            for n in 1..=3 {
+                lb.add_endpoint(Endpoint::new(make_node_id(n)));
+            }
+            let ctx = RequestContext::new();
+            let picked: std::collections::HashSet<_> = (0..9)
+                .map(|_| lb.select_unreserved(&ctx).unwrap().node_id)
+                .collect();
+            assert_eq!(picked.len(), 3, "{strategy:?} used {picked:?}");
+        }
     }
 
     #[test]

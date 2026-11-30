@@ -128,6 +128,9 @@ impl ReplicaGroup {
         let mut used_nodes: HashSet<u64> = HashSet::new();
         let requirements = daemon_factory().requirements();
 
+        // CGRP-06: a constructor that fails partway unregisters the
+        // hosts it registered, and only those.
+        let mut rollback = super::group_coord::ConstructionRollback::new(registry);
         for index in 0..config.replica_count {
             let keypair = derive_replica_keypair(&config.group_seed, index);
             let origin_hash = keypair.origin_hash();
@@ -141,6 +144,7 @@ impl ReplicaGroup {
             let daemon = daemon_factory();
             let host = DaemonHost::new(daemon, keypair, config.host_config.clone());
             registry.register(host)?;
+            rollback.track(origin_hash);
 
             coord.add_member(MemberInfo {
                 index,
@@ -151,6 +155,7 @@ impl ReplicaGroup {
             });
         }
 
+        rollback.commit();
         Ok(Self {
             group_id,
             config,
@@ -365,6 +370,9 @@ impl ReplicaGroup {
         let optional = prototype.optional_capabilities();
         drop(prototype);
 
+        // CGRP-06: a constructor that fails partway unregisters the
+        // hosts it registered, and only those.
+        let mut rollback = super::group_coord::ConstructionRollback::new(registry);
         for index in 0..config.replica_count {
             let keypair = derive_replica_keypair(&config.group_seed, index);
             let origin_hash = keypair.origin_hash();
@@ -390,6 +398,7 @@ impl ReplicaGroup {
             let daemon = daemon_factory();
             let host = DaemonHost::new(daemon, keypair, config.host_config.clone());
             registry.register(host)?;
+            rollback.track(origin_hash);
 
             coord.add_member(MemberInfo {
                 index,
@@ -400,6 +409,7 @@ impl ReplicaGroup {
             });
         }
 
+        rollback.commit();
         Ok(Self {
             group_id,
             config,
@@ -755,6 +765,27 @@ mod tests {
             lb_strategy: Strategy::RoundRobin,
             host_config: DaemonHostConfig::default(),
         }
+    }
+
+    /// BUG_AUDIT_2026_11_14 CGRP-06: a constructor that fails partway
+    /// leaves none of its members registered. Four placement candidates,
+    /// six replicas requested: before the fix the first four stayed
+    /// registered with no group object to remove them, and the same
+    /// (deterministic) retry collided with them.
+    #[test]
+    fn a_failed_spawn_leaves_no_member_registered() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler();
+        let err = ReplicaGroup::spawn(test_config(6), || Box::new(NoopDaemon), &sched, &reg);
+        assert!(err.is_err(), "more replicas than nodes must fail");
+        assert_eq!(
+            reg.count(),
+            0,
+            "no host from the failed attempt stays registered"
+        );
+        // And a retry within the placement budget now succeeds.
+        ReplicaGroup::spawn(test_config(4), || Box::new(NoopDaemon), &sched, &reg)
+            .expect("a retry is not blocked by leftovers");
     }
 
     #[test]
@@ -1161,6 +1192,33 @@ mod tests {
 
         assert!(matches!(err, GroupError::PlacementFailed(_)));
         assert_eq!(reg.count(), 0, "no host registered when placement fails");
+    }
+
+    /// CGRP-06 review follow-up: `spawn_with_placement` rolls back too. Six
+    /// replicas over four permissive nodes fail after four registrations;
+    /// none of them may stay registered.
+    #[test]
+    fn a_failed_spawn_with_placement_leaves_no_member_registered() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler_and_index(&[0x1111, 0x2222, 0x3333, 0x4444]);
+        let tb = TieBreakContext {
+            rtt_lookup: None,
+            resource_axis: ResourceAxis::Compute,
+        };
+        let err = ReplicaGroup::spawn_with_placement(
+            test_config(6),
+            || Box::new(NoopDaemon),
+            &sched,
+            &reg,
+            &AllowAll,
+            &tb,
+        );
+        assert!(err.is_err(), "more replicas than nodes must fail");
+        assert_eq!(
+            reg.count(),
+            0,
+            "no host from the failed attempt stays registered"
+        );
     }
 
     /// `scale_to_with_placement` adds replicas under v2 placement

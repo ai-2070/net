@@ -157,7 +157,7 @@ fn test_orchestrator_full_phase_chain() {
     // Phase 5: Cleanup complete — orchestrator emits ActivateTarget
     let activate = orch.on_cleanup_complete(origin).unwrap();
     match activate {
-        MigrationMessage::ActivateTarget { daemon_origin } => {
+        MigrationMessage::ActivateTarget { daemon_origin, .. } => {
             assert_eq!(daemon_origin, origin);
         }
         _ => panic!("expected ActivateTarget"),
@@ -547,6 +547,98 @@ fn test_subprotocol_handler_cutover_notify_dispatch() {
     assert!(has_cleanup, "expected CleanupComplete in outbound");
 }
 
+fn make_sized_event(origin: u64, seq: u64, len: usize) -> CausalEvent {
+    CausalEvent {
+        payload: Bytes::from(vec![seq as u8; len]),
+        ..make_event(origin, seq)
+    }
+}
+
+/// BUG_AUDIT_2026_11_14 SUBP-04: the final buffered events at cutover go
+/// out in messages that each fit one packet. The audit's trigger: two
+/// buffered 4 KiB events. Before the fix both rode one `BufferedEvents`
+/// message above the packet ceiling, which the target could never
+/// receive, while the source unregistered itself.
+#[test]
+fn cutover_final_events_are_chunked_to_fit_one_packet() {
+    use net::adapter::net::compute::orchestrator::wire;
+    use net::adapter::net::subprotocol::MigrationSubprotocolHandler;
+
+    let reg = Arc::new(DaemonRegistry::new());
+    let (_, origin) = register_counter_daemon(&reg, 5);
+    let orch = Arc::new(MigrationOrchestrator::new(reg.clone(), 0x1111));
+    let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
+    let target = Arc::new(MigrationTargetHandler::new(reg.clone()));
+    let handler = MigrationSubprotocolHandler::new(orch.clone(), source.clone(), target, 0x1111);
+
+    source.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+    source
+        .buffer_event(origin, make_sized_event(0xFFFF, 1, 4096))
+        .unwrap();
+    source
+        .buffer_event(origin, make_sized_event(0xFFFF, 2, 4096))
+        .unwrap();
+    source.buffer_event(origin, make_event(0xFFFF, 3)).unwrap();
+    orch.start_migration(origin, 0x1111, 0x2222).unwrap();
+    orch.on_restore_complete(origin, 5).unwrap();
+    orch.on_replay_complete(origin, 5, make_link(origin, 5))
+        .unwrap();
+
+    let cutover = MigrationMessage::CutoverNotify {
+        daemon_origin: origin,
+        target_node: 0x2222,
+    };
+    let outbound = handler
+        .handle_message(&wire::encode(&cutover).unwrap(), 0x3333)
+        .unwrap();
+
+    let mut seqs = Vec::new();
+    for o in &outbound {
+        assert!(
+            o.payload.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES,
+            "a {}-byte migration message exceeds the single-packet event limit",
+            o.payload.len()
+        );
+        if let Ok(MigrationMessage::BufferedEvents { events, .. }) = wire::decode(&o.payload) {
+            assert_eq!(o.dest_node, 0x2222);
+            seqs.extend(events.iter().map(|e| e.link.sequence));
+        }
+    }
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3],
+        "every final event is shipped, in order"
+    );
+}
+
+/// SUBP-04: an event no single `BufferedEvents` message can carry is
+/// refused when it is buffered, not drained at cutover with no way to
+/// reach the target.
+#[test]
+fn buffer_event_refuses_an_event_no_migration_message_can_carry() {
+    use net::adapter::net::compute::orchestrator::wire;
+
+    let reg = Arc::new(DaemonRegistry::new());
+    let (_, origin) = register_counter_daemon(&reg, 5);
+    let source = MigrationSourceHandler::new(reg);
+    source.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+
+    let max = wire::MAX_BUFFERED_EVENT_PAYLOAD;
+    assert_eq!(
+        source
+            .buffer_event(origin, make_sized_event(0xFFFF, 1, max))
+            .ok(),
+        Some(true),
+        "an event at the limit is buffered"
+    );
+    assert!(
+        source
+            .buffer_event(origin, make_sized_event(0xFFFF, 2, max + 1))
+            .is_err(),
+        "an event above the limit is refused"
+    );
+}
+
 #[test]
 fn test_subprotocol_handler_cleanup_complete_dispatch() {
     use net::adapter::net::compute::orchestrator::wire;
@@ -572,6 +664,7 @@ fn test_subprotocol_handler_cleanup_complete_dispatch() {
     // Send CleanupComplete — should emit ActivateTarget to target.
     let cleanup_msg = MigrationMessage::CleanupComplete {
         daemon_origin: origin,
+        final_through: None,
     };
     let outbound = handler
         .handle_message(&wire::encode(&cleanup_msg).unwrap(), 0x1111)
@@ -579,7 +672,7 @@ fn test_subprotocol_handler_cleanup_complete_dispatch() {
     assert_eq!(outbound.len(), 1);
     assert_eq!(outbound[0].dest_node, 0x2222, "ActivateTarget to target");
     match wire::decode(&outbound[0].payload).unwrap() {
-        MigrationMessage::ActivateTarget { daemon_origin } => {
+        MigrationMessage::ActivateTarget { daemon_origin, .. } => {
             assert_eq!(daemon_origin, origin);
         }
         other => panic!("expected ActivateTarget, got {:?}", other),
@@ -629,6 +722,7 @@ fn test_regression_dispatch_arms_reject_unrelated_from_node() {
     // orchestrator recorded 0x1111 as the source.
     let forged = MigrationMessage::CleanupComplete {
         daemon_origin: origin,
+        final_through: None,
     };
     match handler.handle_message(&wire::encode(&forged).unwrap(), 0x9999) {
         Err(MigrationError::WrongPeer {
@@ -1080,6 +1174,11 @@ fn test_wire_roundtrip_all_message_types() {
         },
         MigrationMessage::CleanupComplete {
             daemon_origin: 0x8888,
+            final_through: None,
+        },
+        MigrationMessage::CleanupComplete {
+            daemon_origin: 0x8889,
+            final_through: Some(42),
         },
         MigrationMessage::MigrationFailed {
             daemon_origin: 0x9999,
@@ -2093,7 +2192,10 @@ fn test_standby_sync_promote_state_continuity() {
         .promote(|| Box::new(CounterDaemon::new()), &reg, &sched)
         .unwrap();
     assert_ne!(new_active, active);
-    assert_eq!(group.buffered_event_count(), 0);
+    // The log keeps the 3 post-sync inputs: the other standby, synced
+    // at the same point, still needs them if it is promoted next
+    // (BUG_AUDIT_2026_11_14 CGRP-03).
+    assert_eq!(group.buffered_event_count(), 3);
 
     // Phase 5: Deliver a new event to the promoted active
     // After `sync_standbys` restored the active's state (count=10) onto the
@@ -3260,6 +3362,7 @@ fn test_activate_target_without_prior_restore_errors_gracefully() {
 
     let msg = MigrationMessage::ActivateTarget {
         daemon_origin: 0xDEADBEEF,
+        final_through: None,
     };
     let payload = net::adapter::net::compute::orchestrator::wire::encode(&msg).unwrap();
     let result = target.handler.handle_message(&payload, 0x1111);
@@ -3268,4 +3371,350 @@ fn test_activate_target_without_prior_restore_errors_gracefully() {
         "expected DaemonNotFound, got {:?}",
         result
     );
+}
+
+// ============================================================================
+// BUG_AUDIT_2026_11_14 SUBP-05: activation cannot overtake final replay
+// ============================================================================
+
+/// A wire node whose source side accepts `TakeSnapshot` from `orchestrator`.
+fn wire_node_driven_by(node_id: u64, orchestrator: u64) -> WireNode {
+    use net::adapter::net::subprotocol::{MigrationHandlerHooks, MigrationOrchestratorPolicy};
+    let reg = Arc::new(DaemonRegistry::new());
+    let factories = Arc::new(DaemonFactoryRegistry::new());
+    let source = Arc::new(MigrationSourceHandler::new(reg.clone()));
+    let orch = Arc::new(
+        MigrationOrchestrator::new(reg.clone(), node_id).with_source_handler(source.clone()),
+    );
+    let target = Arc::new(MigrationTargetHandler::new_with_factories(
+        reg.clone(),
+        factories.clone(),
+    ));
+    let handler = Arc::new(MigrationSubprotocolHandler::with_hooks(
+        orch.clone(),
+        source,
+        target,
+        node_id,
+        MigrationHandlerHooks {
+            orchestrator_policy: MigrationOrchestratorPolicy::allowlist([orchestrator]),
+            ..Default::default()
+        },
+    ));
+    WireNode {
+        node_id,
+        reg,
+        factories,
+        handler,
+        orch,
+    }
+}
+
+#[test]
+fn activation_waits_for_the_final_replay_it_was_told_about() {
+    use net::adapter::net::compute::orchestrator::wire;
+    use std::collections::VecDeque;
+
+    const O: u64 = 0x1111;
+    const S: u64 = 0x2222;
+    const T: u64 = 0x3333;
+    let orchestrator = WireNode::new(O);
+    let source = wire_node_driven_by(S, O);
+    let target = WireNode::new(T);
+    let (kp, origin) = register_counter_daemon(&source.reg, 0);
+    for seq in 1..=5 {
+        source
+            .reg
+            .deliver(origin, &make_event(0xFFFF, seq))
+            .unwrap();
+    }
+    target
+        .factories
+        .register(kp.clone(), DaemonHostConfig::default(), || {
+            Box::new(CounterDaemon::new())
+        })
+        .unwrap();
+    let nodes: std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>> = [
+        (O, orchestrator.handler.clone()),
+        (S, source.handler.clone()),
+        (T, target.handler.clone()),
+    ]
+    .into_iter()
+    .collect();
+
+    let start = orchestrator.orch.start_migration(origin, S, T).unwrap();
+    let mut queue: VecDeque<(u64, OutboundMigrationMessage)> = start
+        .iter()
+        .map(|m| {
+            (
+                O,
+                OutboundMigrationMessage {
+                    dest_node: S,
+                    payload: wire::encode(m).unwrap(),
+                },
+            )
+        })
+        .collect();
+    // The source's final events to the target ride their own session, and
+    // lose the race against S → O → T activation: held back until the
+    // rest of the protocol has run.
+    let mut late: Vec<(u64, OutboundMigrationMessage)> = Vec::new();
+    let mut buffered = false;
+    let mut steps = 0;
+    loop {
+        let Some((from, msg)) = queue.pop_front().or_else(|| late.pop()) else {
+            break;
+        };
+        steps += 1;
+        assert!(steps < 200, "message pump runaway");
+        let decoded = wire::decode(&msg.payload).unwrap();
+        if from == S
+            && msg.dest_node == T
+            && matches!(decoded, MigrationMessage::BufferedEvents { .. })
+            && !queue.is_empty()
+        {
+            late.push((from, msg));
+            continue;
+        }
+        let out = match nodes[&msg.dest_node].handle_message(&msg.payload, from) {
+            Ok(out) => out,
+            // A late message the target can no longer place.
+            Err(_) => Vec::new(),
+        };
+        // Traffic for the daemon while its snapshot travels: buffered at
+        // the source, sent to the target at cutover.
+        if msg.dest_node == S
+            && !buffered
+            && matches!(decoded, MigrationMessage::TakeSnapshot { .. })
+        {
+            buffered = true;
+            for seq in 6..=8 {
+                assert!(source
+                    .handler
+                    .source_handler()
+                    .buffer_event(origin, make_event(0xFFFF, seq))
+                    .unwrap());
+            }
+        }
+        for o in out {
+            queue.push_back((msg.dest_node, o));
+        }
+    }
+    assert!(buffered);
+    assert!(!source.reg.contains(origin), "the source retired its copy");
+    assert!(target.reg.contains(origin), "the target owns the daemon");
+    // Every event the source accepted reached the target's daemon.
+    assert_eq!(target.reg.stats(origin).unwrap().events_processed, 3);
+    assert!(
+        !orchestrator.orch.is_migrating(origin),
+        "the migration completed"
+    );
+}
+
+#[test]
+fn cleanup_and_activate_carry_the_final_frontier_and_decode_without_it() {
+    use net::adapter::net::compute::orchestrator::wire;
+    for through in [None, Some(0), Some(42)] {
+        let cleanup = wire::decode(
+            &wire::encode(&MigrationMessage::CleanupComplete {
+                daemon_origin: 7,
+                final_through: through,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            cleanup,
+            MigrationMessage::CleanupComplete { daemon_origin: 7, final_through } if final_through == through
+        ));
+        let activate = wire::decode(
+            &wire::encode(&MigrationMessage::ActivateTarget {
+                daemon_origin: 7,
+                final_through: through,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            activate,
+            MigrationMessage::ActivateTarget { daemon_origin: 7, final_through } if final_through == through
+        ));
+    }
+    // A peer from before the field sends the tag and the origin only.
+    let legacy = [&[wire::MSG_CLEANUP_COMPLETE][..], &7u64.to_le_bytes()[..]].concat();
+    assert!(matches!(
+        wire::decode(&legacy).unwrap(),
+        MigrationMessage::CleanupComplete {
+            daemon_origin: 7,
+            final_through: None
+        }
+    ));
+}
+
+// ============================================================================
+// BUG_AUDIT_2026_11_14 SUBP-06: a remote failure unwinds every participant
+// ============================================================================
+
+/// FIFO pump that tolerates handler errors (a refused message is dropped,
+/// as the receive loop does).
+fn pump_fifo(
+    nodes: &std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>>,
+    initial: Vec<(u64, OutboundMigrationMessage)>,
+) -> Vec<(u64, u64, MigrationMessage)> {
+    use net::adapter::net::compute::orchestrator::wire;
+    let mut queue: std::collections::VecDeque<_> = initial.into();
+    let mut seen = Vec::new();
+    let mut steps = 0;
+    while let Some((from, msg)) = queue.pop_front() {
+        steps += 1;
+        assert!(steps < 200, "message pump runaway");
+        seen.push((from, msg.dest_node, wire::decode(&msg.payload).unwrap()));
+        let Some(dest) = nodes.get(&msg.dest_node) else {
+            continue;
+        };
+        if let Ok(out) = dest.handle_message(&msg.payload, from) {
+            for o in out {
+                queue.push_back((msg.dest_node, o));
+            }
+        }
+    }
+    seen
+}
+
+fn start_remote(
+    orch: &WireNode,
+    origin: u64,
+    source: u64,
+    target: u64,
+) -> Vec<(u64, OutboundMigrationMessage)> {
+    use net::adapter::net::compute::orchestrator::wire;
+    orch.orch
+        .start_migration(origin, source, target)
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                orch.node_id,
+                OutboundMigrationMessage {
+                    dest_node: source,
+                    payload: wire::encode(m).unwrap(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_target_refusal_unwinds_the_remote_source_and_a_retry_runs() {
+    const O: u64 = 0x1111;
+    const S: u64 = 0x2222;
+    const T: u64 = 0x3333;
+    let orchestrator = WireNode::new(O);
+    let source = wire_node_driven_by(S, O);
+    let target = WireNode::new(T);
+    let (kp, origin) = register_counter_daemon(&source.reg, 0);
+    let nodes: std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>> = [
+        (O, orchestrator.handler.clone()),
+        (S, source.handler.clone()),
+        (T, target.handler.clone()),
+    ]
+    .into_iter()
+    .collect();
+
+    // T has no factory: it refuses the restore and tells O.
+    let seen = pump_fifo(&nodes, start_remote(&orchestrator, origin, S, T));
+    assert!(seen.iter().any(|(from, to, m)| *from == T
+        && *to == O
+        && matches!(m, MigrationMessage::MigrationFailed { .. })));
+    assert!(!orchestrator.orch.is_migrating(origin));
+    // The source heard about it too, and is no longer migrating.
+    assert!(
+        !source.handler.source_handler().is_migrating(origin),
+        "the remote source still believes the migration is running"
+    );
+    assert!(source.reg.contains(origin));
+
+    // A retry, now that T can restore, runs to completion.
+    target
+        .factories
+        .register(kp.clone(), DaemonHostConfig::default(), || {
+            Box::new(CounterDaemon::new())
+        })
+        .unwrap();
+    pump_fifo(&nodes, start_remote(&orchestrator, origin, S, T));
+    assert!(target.reg.contains(origin));
+    assert!(!source.reg.contains(origin));
+    assert!(!orchestrator.orch.is_migrating(origin));
+}
+
+#[test]
+fn a_refused_take_snapshot_is_answered_not_dropped() {
+    const O: u64 = 0x1111;
+    const O2: u64 = 0x4444;
+    const S: u64 = 0x2222;
+    const T: u64 = 0x3333;
+    let orchestrator = WireNode::new(O);
+    let source = wire_node_driven_by(S, O);
+    let other = WireNode::new(O2);
+    let (_kp, origin) = register_counter_daemon(&source.reg, 0);
+    // Another migration of the daemon is in flight from S's own side.
+    source
+        .handler
+        .source_handler()
+        .start_snapshot(origin, 0x9999, O2)
+        .unwrap();
+    let nodes: std::collections::HashMap<u64, Arc<MigrationSubprotocolHandler>> = [
+        (O, orchestrator.handler.clone()),
+        (S, source.handler.clone()),
+        (O2, other.handler.clone()),
+    ]
+    .into_iter()
+    .collect();
+    let seen = pump_fifo(&nodes, start_remote(&orchestrator, origin, S, T));
+    assert!(seen.iter().any(|(from, to, m)| *from == S
+        && *to == O
+        && matches!(
+            m,
+            MigrationMessage::MigrationFailed {
+                reason: net::adapter::net::compute::MigrationFailureReason::AlreadyMigrating,
+                ..
+            }
+        )));
+    assert!(
+        !orchestrator.orch.is_migrating(origin),
+        "the orchestrator's attempt ended"
+    );
+    // The migration already in flight is untouched.
+    assert!(source.handler.source_handler().is_migrating(origin));
+
+    // A daemon the source does not host is answered too.
+    let seen = pump_fifo(&nodes, start_remote(&orchestrator, 0xABCD, S, T));
+    assert!(seen.iter().any(|(from, to, m)| *from == S
+        && *to == O
+        && matches!(
+            m,
+            MigrationMessage::MigrationFailed {
+                daemon_origin: 0xABCD,
+                ..
+            }
+        )));
+    assert!(!orchestrator.orch.is_migrating(0xABCD));
+}
+
+/// Review follow-up (SUBP-04): the largest payload `buffer_event` accepts
+/// must survive the target's decoder, which caps one buffered payload at
+/// `MAX_SNAPSHOT_CHUNK_SIZE`. Before, the packet-derived bound (8047)
+/// let the source accept an event the target then refused as a whole
+/// message, after cutover.
+#[test]
+fn the_largest_bufferable_event_decodes_at_the_target() {
+    use net::adapter::net::compute::orchestrator::wire;
+    let event = make_sized_event(0xAA, 1, wire::MAX_BUFFERED_EVENT_PAYLOAD);
+    for msg in wire::chunk_buffered_events(0xAA, vec![event]) {
+        let bytes = wire::encode(&msg).unwrap();
+        assert!(bytes.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
+        assert!(
+            wire::decode(&bytes).is_ok(),
+            "the target must decode what the source was allowed to buffer"
+        );
+    }
 }

@@ -250,6 +250,16 @@ impl MigrationSourceHandler {
                 // matching the attack shape the byte cap exists to
                 // bound against.
                 let event_bytes = event.payload.len();
+                // BUG_AUDIT_2026_11_14 SUBP-04: an event no single
+                // `BufferedEvents` message can carry would be drained at
+                // cutover with no way to reach the target. Refuse it
+                // here, at acceptance, where the producer still sees it.
+                let max_payload = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
+                if event_bytes > max_payload {
+                    return Err(MigrationError::StateFailed(format!(
+                        "daemon {daemon_origin:#x}: a {event_bytes}-byte event cannot be buffered for migration; one BufferedEvents message carries at most {max_payload} payload bytes"
+                    )));
+                }
                 let would_be_bytes = state.buffered_bytes.saturating_add(event_bytes);
                 if state.buffered_events.len() >= MAX_SOURCE_BUFFERED_EVENTS
                     || would_be_bytes > MAX_SOURCE_BUFFERED_BYTES
@@ -341,6 +351,19 @@ impl MigrationSourceHandler {
         // Return any remaining buffered events for final sync.
         state.buffered_bytes = 0;
         Ok(std::mem::take(&mut state.buffered_events))
+    }
+
+    /// The last event sequence this source accepted for `daemon_origin`'s
+    /// migration, or `None` with no migration record. With nothing
+    /// buffered it is the snapshot's `through_seq`, which the
+    /// last-buffered sequence starts from, so the target has reached it at
+    /// restore. Read at
+    /// cutover, before [`Self::cleanup`], and carried to the target as the
+    /// final frontier it must reach before activating (SUBP-05).
+    pub fn final_through(&self, daemon_origin: u64) -> Option<u64> {
+        self.migrations
+            .get(&daemon_origin)
+            .map(|e| e.lock().last_buffered_seq)
     }
 
     /// Phase 5: Cleanup — unregister daemon from this node.

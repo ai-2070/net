@@ -174,6 +174,13 @@ pub enum SyncNackError {
     /// Channel was closed. Replica withdraws its role and emits a
     /// metric.
     ChannelClosed = 4,
+    /// BUG_AUDIT_2026_11_14 REPL-01: the event at `since_seq` is too
+    /// large for a [`SyncResponse`] to carry in one subprotocol event,
+    /// the only transport replication has. The replica must not skip it
+    /// (that would lose it): it holds position and reports, as for
+    /// `Backpressure`. A replica that predates this code fails to
+    /// decode the NACK and drops it, which is the old outcome.
+    EventTooLarge = 5,
 }
 
 impl SyncNackError {
@@ -183,6 +190,7 @@ impl SyncNackError {
             2 => Some(Self::BadRange),
             3 => Some(Self::Backpressure),
             4 => Some(Self::ChannelClosed),
+            5 => Some(Self::EventTooLarge),
             _ => None,
         }
     }
@@ -361,9 +369,9 @@ pub enum WireError {
     /// range the four-state model pins.
     #[error("redex wire role byte {0} is not a valid ReplicaRole (0..=3)")]
     BadRole(u8),
-    /// `error_code` byte in a [`SyncNack`] is outside the `1..=4`
+    /// `error_code` byte in a [`SyncNack`] is outside the `1..=5`
     /// range the typed-error variants pin.
-    #[error("redex wire error_code {0} is not a valid SyncNackError (1..=4)")]
+    #[error("redex wire error_code {0} is not a valid SyncNackError (1..=5)")]
     BadErrorCode(u8),
     /// `detail` bytes in a [`SyncNack`] are not valid UTF-8.
     #[error("redex wire NACK detail is not valid UTF-8")]
@@ -472,6 +480,12 @@ impl SyncRequest {
 // SyncResponse — 0x21, leader → replica
 // ============================================================================
 
+/// A [`SyncResponse`]'s fixed bytes: the 3-byte subprotocol header,
+/// `channel_id` (32), `first_seq`, `leader_first_retained_seq` and
+/// `request_id` (8 each) and the event count (4). Each event adds
+/// 8 + 4 + its payload.
+pub const SYNC_RESPONSE_FIXED_BYTES: usize = 3 + 32 + 8 + 8 + 8 + 4;
+
 impl SyncResponse {
     /// Serialize to bytes. Variable size: header + 32 + 8 + 8 + 8 +
     /// 4 + Σ(8 + 4 + payload.len()) over events.
@@ -482,7 +496,7 @@ impl SyncResponse {
         // more than `u32::MAX` events anyway, and on 32-bit hosts
         // the multiplication below would overflow `usize` otherwise.
         let events_size: usize = self.events.iter().map(|e| 8 + 4 + e.payload.len()).sum();
-        let mut buf = Vec::with_capacity(3 + 32 + 8 + 8 + 8 + 4 + events_size);
+        let mut buf = Vec::with_capacity(SYNC_RESPONSE_FIXED_BYTES + events_size);
         put_header(&mut buf, DISPATCH_SYNC_RESPONSE);
         buf.put_slice(self.channel_id.as_bytes());
         buf.put_u64_le(self.first_seq);
@@ -680,7 +694,7 @@ impl SyncNack {
     }
 
     /// Deserialize from bytes. Errors on truncation, header
-    /// mismatch, `error_code` outside `1..=4`, or non-UTF-8 detail.
+    /// mismatch, `error_code` outside `1..=5`, or non-UTF-8 detail.
     pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
         let payload = check_header(data, DISPATCH_SYNC_NACK)?;
         let prefix_needed = 32 + 8 + 1 + 8 + 8 + 2;
@@ -1071,6 +1085,7 @@ mod tests {
             SyncNackError::BadRange,
             SyncNackError::Backpressure,
             SyncNackError::ChannelClosed,
+            SyncNackError::EventTooLarge,
         ] {
             let original = SyncNack {
                 channel_id: sample_channel_id(),

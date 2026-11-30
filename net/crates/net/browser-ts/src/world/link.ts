@@ -22,6 +22,7 @@ import {
   type BorderAction,
   type ForwardedAction,
   type GhostFrame,
+  MAX_ACTION_HORIZON_MS,
   ghostTargets,
   onForwardedAction,
   pruneActs,
@@ -44,6 +45,7 @@ import {
   pruneHandled,
   reofferHandoff,
   retryHandoffs,
+  timing as handoffTiming,
 } from './handoff.js';
 
 /** The structural transport a link uses: `BrowserNode`, a local-mesh node, `meshStoreTransport`. */
@@ -87,8 +89,15 @@ export interface HandoffLinkOptions {
 export interface HandoffLink<E> {
   /** Send one step's message to the host of `message.to`. Best effort: the protocol retries. */
   send(message: HandoffMessage<E>): void;
-  /** Receive authenticated offers, replies, forwarded actions and their results. */
-  onMessage(handler: (body: LinkBody<E>) => void): () => void;
+  /**
+   * Receive authenticated offers, replies, forwarded actions and their
+   * results. `to` is the region the sender addressed, or `undefined` for
+   * a frame from a sender that did not name one (before
+   * BUG_AUDIT_2026_11_14 WORLD-01): a driver handles only frames for its
+   * own region, so two regions hosted on one node never both act on one
+   * message.
+   */
+  onMessage(handler: (body: LinkBody<E>, to: string | undefined) => void): () => void;
   /** Messages refused, by reason. */
   readonly dropped: Readonly<Record<string, number>>;
   close(): void;
@@ -113,7 +122,11 @@ function isBody(value: unknown): value is LinkBody<unknown> {
     case 'refuse':
       return typeof body.reason === 'string';
     case 'act':
-      return typeof body.name === 'string' && 'input' in body;
+      return (
+        typeof body.name === 'string' &&
+        'input' in body &&
+        (body.g === undefined || (typeof body.g === 'number' && Number.isFinite(body.g) && body.g >= 0))
+      );
     case 'result':
       return body.ok === true ? 'output' in body : body.ok === false && typeof body.reason === 'string';
     case 'ghost':
@@ -128,12 +141,31 @@ function isBody(value: unknown): value is LinkBody<unknown> {
   }
 }
 
+/**
+ * Open links per transport and label: how many regions this node serves on
+ * one label, each through its own link. A frame naming no destination can
+ * be attributed only while there is one.
+ */
+const openLinks = new WeakMap<object, Map<string, number>>();
+
+function countLink(transport: object, label: string, delta: 1 | -1): void {
+  let byLabel = openLinks.get(transport);
+  if (byLabel === undefined) {
+    byLabel = new Map();
+    openLinks.set(transport, byLabel);
+  }
+  const next = (byLabel.get(label) ?? 0) + delta;
+  if (next > 0) byLabel.set(label, next);
+  else byLabel.delete(label);
+}
+
 /** Carry handoff messages between region hosts over `transport`. */
 export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
   const { label } = options;
+  countLink(options.transport, label, 1);
   const streams = new Map<string, { send(payload: Uint8Array): unknown; close(): unknown }>();
   const opening = new Map<string, Promise<void>>();
-  const handlers = new Set<(body: LinkBody<E>) => void>();
+  const handlers = new Set<(body: LinkBody<E>, to: string | undefined) => void>();
   const dropped: Record<string, number> = {};
   const drop = (reason: string) => {
     dropped[reason] = (dropped[reason] ?? 0) + 1;
@@ -200,14 +232,14 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
 
   const stop = options.transport.onEvent(event => {
     if (closed || event.type !== 'stream_data' || event.payload === undefined) return;
-    let frame: { n?: unknown; b?: unknown };
+    let frame: { n?: unknown; b?: unknown; t?: unknown };
     try {
-      frame = JSON.parse(decoder.decode(event.payload)) as { n?: unknown; b?: unknown };
+      frame = JSON.parse(decoder.decode(event.payload)) as { n?: unknown; b?: unknown; t?: unknown };
     } catch {
       return; // not ours
     }
     if (typeof frame !== 'object' || frame === null || frame.n !== label) return;
-    if (!isBody(frame.b)) {
+    if (!isBody(frame.b) || (frame.t !== undefined && typeof frame.t !== 'string')) {
       drop('malformed');
       return;
     }
@@ -222,7 +254,18 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       refresh(body.from);
       return;
     }
-    for (const handler of [...handlers]) handler(body);
+    // A frame naming no destination comes from an older sender. With one
+    // region on this node (one link on this label, one handler) it can
+    // only mean that region, so it is handled as before. With several,
+    // every one of them would act on it (the WORLD-01 double admit), so it
+    // is refused.
+    const to = frame.t as string | undefined;
+    const regionsHere = (openLinks.get(options.transport)?.get(label) ?? 1) - 1 + handlers.size;
+    if (to === undefined && regionsHere > 1) {
+      drop('no-destination');
+      return;
+    }
+    for (const handler of [...handlers]) handler(body, to);
   });
 
   return {
@@ -235,7 +278,11 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
         refresh(message.to);
         return;
       }
-      deliver(hex, encoder.encode(JSON.stringify({ n: label, b: message.body })));
+      // The destination region rides with the body: the node may host
+      // several regions on this label, and the peer is only the node
+      // (WORLD-01). Without it every driver on that node received the
+      // message, and two of them could both admit one entity.
+      deliver(hex, encoder.encode(JSON.stringify({ n: label, t: message.to, b: message.body })));
     },
     onMessage(handler) {
       handlers.add(handler);
@@ -249,6 +296,7 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
     close() {
       if (closed) return;
       closed = true;
+      countLink(options.transport, label, -1);
       stop();
       for (const [peer, stream] of [...streams]) retire(peer, stream);
     },
@@ -319,7 +367,12 @@ export interface RegionHandoffs<E = unknown> {
   handoff(entity: string, to: string): Promise<HandoffId>;
   /** Where an entity is from this region's view: `here`, `in-transit`, `unknown`. */
   locate(entity: string): ReturnType<typeof locate>;
-  /** Re-offer an `unresolved` handoff under its own id (the destination is back). */
+  /**
+   * Re-offer an `unresolved` handoff under its own id (the destination is
+   * back). Rejects once the destination may have forgotten its decision
+   * (see {@link reofferHandoff}): the entity then stays frozen for an
+   * operator.
+   */
   reoffer(id: HandoffId): Promise<void>;
   /**
    * Ask region `to` to run action `name` on something it owns; resolves
@@ -365,14 +418,25 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
   // committed, and a slow `persist` cannot let a later step's messages
   // overtake an earlier step's durability.
   let queue: Promise<unknown> = Promise.resolve();
+  // A committed state whose persist has not yet succeeded. A step that
+  // changes nothing (a duplicate offer or action, answered from its
+  // record) would otherwise skip persistence and answer from a decision
+  // that exists only in memory: the source then discards its frozen copy,
+  // and a crash here loses the entity (BUG_AUDIT_2026_11_14 WORLD-04).
+  // Every step persists again while this is set, before it sends.
+  let dirty = false;
 
   const run = <T>(step: (state: RegionState<E>) => HandoffStep<E>, result: () => T): Promise<T> => {
     const next = queue.then(async () => {
       const before = options.load();
       const done = step(before);
-      if (done.state !== before) {
-        options.commit(done.state);
-        if (options.persist) await options.persist();
+      if (done.state !== before || dirty) {
+        if (done.state !== before) options.commit(done.state);
+        if (options.persist) {
+          dirty = true;
+          await options.persist();
+          dirty = false;
+        }
       }
       for (const message of done.send) options.link.send(message);
       for (const event of done.events) options.onEvent?.(event);
@@ -432,13 +496,22 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       options.link.send({ to, body: frame });
     }
   };
-  const actionTiming = options.actionTiming ?? options.timing;
-  const retryMs = actionTiming?.retryMs ?? 250;
-  const giveUpMs = actionTiming?.giveUpMs ?? 60_000;
-  const retentionMs = actionTiming?.handledRetentionMs ?? 600_000;
+  // Validated like handoff timing (WORLD-05): a host that forgot an
+  // action id it may still be sent would run it twice.
+  const { retryMs, giveUpMs, handledRetentionMs: retentionMs } = handoffTiming(options.actionTiming ?? options.timing);
+  // A receiver keeps an action's record for at most MAX_ACTION_HORIZON_MS
+  // of the sender's horizon; retrying longer could outlive that record and
+  // run the action twice, so the sender may not.
+  if (giveUpMs > MAX_ACTION_HORIZON_MS) {
+    throw new RangeError(`actionTiming.giveUpMs may be at most ${MAX_ACTION_HORIZON_MS} ms (a receiver's horizon cap)`);
+  }
 
-  const stop = options.link.onMessage(body => {
+  const stop = options.link.onMessage((body, to) => {
     if (closed) return;
+    // Another region's message on a shared node (WORLD-01). A frame that
+    // names no destination comes from an older sender and is handled as
+    // before.
+    if (to !== undefined && to !== options.region) return;
     switch (body.k) {
       case 'offer':
         void run(state => onHandoffOffer(state, body as HandoffOffer<E>, now(), options.admit), () => undefined);
@@ -451,7 +524,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
         let reply: ActionResult | null = null;
         void run(
           state => {
-            const done = onForwardedAction(state, body, now(), options.actions ?? {});
+            const done = onForwardedAction(state, body, now(), options.actions ?? {}, retentionMs);
             reply = done.reply;
             return { state: done.state, send: [{ to: body.from, body: done.reply }], events: [] };
           },
@@ -515,7 +588,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       return run(state => beginHandoff(state, entity, to, id, now()), () => id);
     },
     locate: entity => locate(options.load(), entity),
-    reoffer: id => run(state => reofferHandoff(state, id, now()), () => undefined),
+    reoffer: id => run(state => reofferHandoff(state, id, now(), options.timing), () => undefined),
     ghosts() {
       const out: Record<string, E> = {};
       for (const frame of received.values()) {
@@ -534,7 +607,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     forward(to, name, input) {
       if (closed) return Promise.reject(new BorderActionError('unresolved', 'the handoff driver is closed'));
       const id = newId();
-      const body: ForwardedAction = { k: 'act', id, from: options.region, name, input };
+      const body: ForwardedAction = { k: 'act', id, from: options.region, name, input, g: giveUpMs };
       return new Promise((resolve, reject) => {
         const at = now();
         forwarded.set(id, { body, to, since: at, sentAt: at, resolve, reject });
@@ -598,6 +671,13 @@ export function storeRegion<S extends object, E>(
   };
 }
 
+/** A persisted timestamp: a finite number, or the ledger is refused. */
+function finiteTime(value: unknown, what: string): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new Error(`${what} is not a finite time`);
+  return n;
+}
+
 /** Validate a handoff ledger read from a store document; `parseEntity` validates the frozen entities. */
 export function parseHandoffLedger<E>(value: unknown, parseEntity: (value: unknown) => E): HandoffLedger<E> {
   const record = (v: unknown, what: string): Record<string, unknown> => {
@@ -619,6 +699,7 @@ export function parseHandoffLedger<E>(value: unknown, parseEntity: (value: unkno
       state: parseEntity(o.state),
       to: o.to,
       since: Number(o.since),
+      ...(o.born === undefined ? {} : { born: finiteTime(o.born, `outgoing ${id} born`) }),
       sentAt: Number(o.sentAt),
       unresolved: o.unresolved === true,
     });
@@ -639,6 +720,7 @@ export function parseHandoffLedger<E>(value: unknown, parseEntity: (value: unkno
     if (typeof a.ok !== 'boolean') throw new Error(`act ${id} is malformed`);
     define(acts, id, {
       at: Number(a.at),
+      ...(a.keep === undefined ? {} : { keep: Number(a.keep) }),
       ok: a.ok,
       ...('output' in a ? { output: a.output } : {}),
       ...(typeof a.reason === 'string' ? { reason: a.reason } : {}),

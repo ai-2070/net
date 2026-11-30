@@ -48,6 +48,16 @@ use crate::adapter::net::dataforts::blob::{
     classify_payload, should_pull_blob, EventPayload, PullBlobVerdict,
 };
 
+/// An evicted generation's blob references, with the refcount table they
+/// were recorded against (BLOB-06).
+#[derive(Default)]
+struct DetachedRefs {
+    #[cfg(feature = "dataforts")]
+    table: Option<super::super::blob::BlobRefcountTable>,
+    #[cfg(feature = "dataforts")]
+    hashes: Vec<[u8; 32]>,
+}
+
 /// Trait the mesh dispatch loop uses to fan inbound events into
 /// the greedy runtime. Stays sync — the mesh's `process_local_packet`
 /// is itself a synchronous fn, so the trait method spawns whatever
@@ -213,6 +223,17 @@ struct GreedyRuntimeInner {
     /// doesn't help here since every dispatch is a write.
     #[cfg(feature = "dataforts")]
     chain_blob_refs: Mutex<std::collections::HashMap<ChannelName, BoundedShadowSet>>,
+    /// The cache files this runtime created (not ones it adopted from
+    /// the shared manager). Eviction closes these, and only these
+    /// (BUG_AUDIT_2026_11_14 BLOB-05): the manager kept its own clone of
+    /// every evicted file, so evicted payloads stayed resident while the
+    /// reported usage dropped, and a re-admission reopened the retained
+    /// file under fresh zero-based accounting.
+    owned_files: Mutex<std::collections::HashMap<ChannelName, RedexFile>>,
+    /// Orders chain announcements against withdrawals (BLOB-06). Each
+    /// re-checks the cache under it, so a withdrawal for an eviction
+    /// cannot land after a later re-admission's announcement.
+    sink_order: tokio::sync::Mutex<()>,
     /// Bounds the number of in-flight `observe_event` spawn tasks.
     /// `observe_event` is the mesh hot-path entry; without a bound
     /// a flooding peer creates one outstanding task per event
@@ -372,6 +393,8 @@ impl GreedyRuntime {
                 blob_adapter: parking_lot::RwLock::new(None),
                 #[cfg(feature = "dataforts")]
                 chain_blob_refs: Mutex::new(std::collections::HashMap::new()),
+                owned_files: Mutex::new(std::collections::HashMap::new()),
+                sink_order: tokio::sync::Mutex::new(()),
                 observer_inflight,
             }),
         }
@@ -821,7 +844,7 @@ impl GreedyRuntime {
                 drop(cache);
                 let cfg = RedexFileConfig::default()
                     .with_retention_max_bytes(self.inner.config.per_channel_cap_bytes);
-                let opened = match self.inner.redex.open_file(channel, cfg) {
+                let (opened, created) = match self.inner.redex.open_file_created(channel, cfg) {
                     Ok(f) => f,
                     Err(e) => {
                         tracing::trace!(
@@ -833,6 +856,16 @@ impl GreedyRuntime {
                     }
                 };
                 let mut cache = self.inner.cache.lock();
+                // Recorded under the cache lock, where eviction reads it
+                // (BLOB-05): the channel is cached from here on, either
+                // by this call or by the winner of the race below, which
+                // holds this same instance.
+                if created {
+                    self.inner
+                        .owned_files
+                        .lock()
+                        .insert(channel.clone(), opened.clone());
+                }
                 if let Some(entry) = cache.get(channel) {
                     // Lost the race; use the winner's handle.
                     (entry.file.clone(), false)
@@ -857,11 +890,19 @@ impl GreedyRuntime {
         // acquisition covers both note_appended and the per-channel
         // bytes_resident gauge read; the metrics set runs after
         // dropping the lock so the contention window stays tight.
-        let (sweep, resident_bytes) = {
+        let (sweep, resident_bytes, released) = {
             let mut cache = self.inner.cache.lock();
             let sweep = cache.note_appended(channel, payload_bytes, now);
             let resident = cache.get(channel).map(|e| e.bytes).unwrap_or(0);
-            (sweep, resident)
+            // The evicted generation is detached in this same critical
+            // section, before any await: its backing file closed
+            // (BLOB-05), and its blob-reference bucket taken (BLOB-06).
+            // Done later, a re-admission in between (which takes this
+            // lock to find the channel gone) could have reopened the old
+            // file or recorded fresh references into the bucket that
+            // the old eviction then drained.
+            let released = self.detach_evicted_locked(&sweep.evicted);
+            (sweep, resident, released)
         };
         self.inner
             .metrics
@@ -902,16 +943,22 @@ impl GreedyRuntime {
 
         let sink = self.inner.sink.clone();
 
-        // 5. First-cache chain announcement.
+        // 5. First-cache chain announcement. Under the sink order, and
+        // only while the channel is still cached: an eviction since then
+        // has (or will have) withdrawn it (BLOB-06).
         if is_new_channel {
+            let _order = self.inner.sink_order.lock().await;
+            let still_cached = self.inner.cache.lock().get(channel).is_some();
             // Best-effort — log on failure but don't propagate.
             // Heartbeat / re-announcement upstream will retry.
-            if let Err(e) = sink.announce_chain(origin_hash, 0).await {
-                tracing::trace!(
-                    channel = channel.as_str(),
-                    error = ?e,
-                    "greedy: chain announce failed"
-                );
+            if still_cached {
+                if let Err(e) = sink.announce_chain(origin_hash, 0).await {
+                    tracing::trace!(
+                        channel = channel.as_str(),
+                        error = ?e,
+                        "greedy: chain announce failed"
+                    );
+                }
             }
         }
 
@@ -960,8 +1007,11 @@ impl GreedyRuntime {
             // dispatch on the same channel (post-eviction) starts
             // from a clean slate.
             #[cfg(feature = "dataforts")]
-            self.release_blob_refs_for_evicted(&sweep.evicted);
+            self.release_blob_refs(released);
+            #[cfg(not(feature = "dataforts"))]
+            let _ = released;
 
+            let _order = self.inner.sink_order.lock().await;
             for evicted in &sweep.evicted {
                 self.inner
                     .metrics
@@ -971,7 +1021,12 @@ impl GreedyRuntime {
                     .metrics
                     .for_channel(evicted.channel.as_str())
                     .set_bytes_resident(0);
-                if evicted.origin_hash != 0 {
+                // BLOB-06: not if the chain is cached again (re-admitted
+                // since, or held by another channel): that generation's
+                // announcement stands.
+                let recached = evicted.origin_hash != 0
+                    && self.inner.cache.lock().contains_origin(evicted.origin_hash);
+                if evicted.origin_hash != 0 && !recached {
                     if let Err(e) = sink.withdraw_chain(evicted.origin_hash).await {
                         tracing::trace!(
                             channel = evicted.channel.as_str(),
@@ -985,6 +1040,79 @@ impl GreedyRuntime {
         }
 
         DispatchOutcome::Cached
+    }
+
+    /// Detach the evicted generation, with the cache lock held by the
+    /// caller: close the backing files this runtime created (BLOB-05)
+    /// and take the evicted channels' blob-reference buckets (BLOB-06).
+    /// Returns the references to release, with the refcount table they were
+    /// recorded against: a table swapped in afterwards must not receive
+    /// another generation's decrements.
+    fn detach_evicted_locked(&self, evicted: &[super::cache::EvictedEntry]) -> DetachedRefs {
+        if evicted.is_empty() {
+            return DetachedRefs::default();
+        }
+        {
+            let mut owned = self.inner.owned_files.lock();
+            for e in evicted {
+                if let Some(file) = owned.remove(&e.channel) {
+                    if let Err(err) = self.inner.redex.close_file_if(&e.channel, &file) {
+                        tracing::trace!(
+                            channel = e.channel.as_str(),
+                            error = ?err,
+                            "greedy: closing an evicted cache file failed"
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "dataforts")]
+        {
+            // The table is read BEFORE `chain_blob_refs` is taken, never under
+            // it: `set_blob_refcount_table` / `clear_blob_refcount_table` take
+            // the table lock and then `chain_blob_refs`, so reading it under
+            // `chain_blob_refs` could deadlock against a swap. Reading it first
+            // is still exact. The evicted channels are out of the cache, and
+            // the caller holds the cache lock, so their buckets gain no entry
+            // after this read. A swap between the read and the drain empties
+            // them against the old table, leaving nothing to release here.
+            let table = self.inner.blob_refcount.read().clone();
+            let mut seen = self.inner.chain_blob_refs.lock();
+            let mut released = Vec::new();
+            for e in evicted {
+                if let Some(mut bucket) = seen.remove(&e.channel) {
+                    released.extend(bucket.drain_all());
+                }
+            }
+            DetachedRefs {
+                table,
+                hashes: released,
+            }
+        }
+        #[cfg(not(feature = "dataforts"))]
+        DetachedRefs::default()
+    }
+
+    /// Decrement the references a detached generation held.
+    #[cfg(feature = "dataforts")]
+    fn release_blob_refs(&self, released: DetachedRefs) {
+        let DetachedRefs {
+            table,
+            hashes: released,
+        } = released;
+        if released.is_empty() {
+            return;
+        }
+        let Some(table) = table else {
+            return;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        for hash in released {
+            table.decr(hash, now_ms);
+        }
     }
 
     /// Record one BlobRef-shaped event payload against the
@@ -1023,7 +1151,15 @@ impl GreedyRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // Recorded only against a channel still cached, under the cache
+        // lock eviction holds while it detaches buckets (BLOB-06): a
+        // bucket for an evicted channel would never be released.
+        let cache = self.inner.cache.lock();
+        if cache.get(channel).is_none() {
+            return;
+        }
         let mut seen = self.inner.chain_blob_refs.lock();
+        drop(cache);
         let bucket = seen.entry(channel.clone()).or_default();
         for hash in hashes {
             // Deduplicate per-channel: a chain re-publishing the
@@ -1072,40 +1208,6 @@ impl GreedyRuntime {
                 }
             }
         });
-    }
-
-    /// On channel eviction, drain the shadow set and decrement
-    /// each recorded BlobRef hash. Pairs with
-    /// [`Self::record_blob_ref`] to keep the refcount table
-    /// balanced — every admit that incremented is followed by
-    /// exactly one decrement when the holding channel is evicted.
-    #[cfg(feature = "dataforts")]
-    fn release_blob_refs_for_evicted(&self, evicted: &[super::cache::EvictedEntry]) {
-        let table = match self.inner.blob_refcount.read().clone() {
-            Some(t) => t,
-            None => {
-                // Drain without decrementing if the table is
-                // disabled, so a future re-install doesn't see
-                // stale shadow entries.
-                let mut seen = self.inner.chain_blob_refs.lock();
-                for e in evicted {
-                    seen.remove(&e.channel);
-                }
-                return;
-            }
-        };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let mut seen = self.inner.chain_blob_refs.lock();
-        for e in evicted {
-            if let Some(mut bucket) = seen.remove(&e.channel) {
-                for hash in bucket.drain_all() {
-                    table.decr(hash, now_ms);
-                }
-            }
-        }
     }
 }
 
@@ -2474,5 +2576,159 @@ mod tests {
         // No prefetch counters move when no adapter is wired.
         assert_eq!(snap.cluster.blob_prefetches_ok_total, 0);
         assert_eq!(snap.cluster.blob_prefetches_err_total, 0);
+    }
+
+    fn cap_config() -> GreedyConfig {
+        GreedyConfig::default()
+            .with_intent_match(super::super::IntentMatchPolicy::Disabled)
+            .with_per_channel_cap_bytes(super::super::config::MIN_PER_CHANNEL_CAP_BYTES)
+            .with_total_cap_bytes(super::super::config::MIN_PER_CHANNEL_CAP_BYTES + 512 * 1024)
+    }
+
+    // BUG_AUDIT_2026_11_14 BLOB-05: eviction releases the backing file
+    // greedy created, and leaves one the application opened itself.
+    #[tokio::test]
+    async fn eviction_closes_the_cache_file_greedy_created_and_no_other() {
+        let redex = Arc::new(Redex::new());
+        let rt = GreedyRuntime::new(
+            cap_config(),
+            redex.clone(),
+            Arc::new(RecorderSink::default()) as Arc<dyn ChainTagSink>,
+            Arc::new(CapabilitySet::default()),
+            IntentRegistry::new(),
+        );
+        let chain = chain_caps_with_scope("any");
+        let big = vec![0u8; 1024 * 1024];
+        let open = |name: &str| redex.open_files().iter().any(|f| f.name().as_str() == name);
+
+        // The application's own channel, which greedy then caches.
+        let app = cn("test/app-owned");
+        let _app_file = redex.open_file(&app, RedexFileConfig::default()).unwrap();
+        rt.dispatch_event(&app, 0xA0, &chain, &big).await;
+        // A channel greedy opens itself; admitting it evicts `app`.
+        let mine = cn("test/greedy-owned");
+        rt.dispatch_event(&mine, 0xB0, &chain, &big).await;
+        assert!(
+            !rt.contains(&app),
+            "precondition: the app channel was evicted"
+        );
+        assert!(
+            open("test/app-owned"),
+            "an application's file is not greedy's to close"
+        );
+
+        // Admitting a third evicts greedy's own channel: its file goes.
+        rt.dispatch_event(&cn("test/third"), 0xC0, &chain, &big)
+            .await;
+        assert!(
+            !rt.contains(&mine),
+            "precondition: greedy's channel was evicted"
+        );
+        assert!(
+            !open("test/greedy-owned"),
+            "an evicted cache file greedy created must be released from the manager"
+        );
+    }
+
+    /// A sink whose announcement for one origin parks until released.
+    struct GatedSink {
+        gate: u64,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        ops: Mutex<Vec<(&'static str, u64)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainTagSink for GatedSink {
+        async fn announce_chain(&self, origin_hash: u64, _tip: u64) -> Result<(), AdapterError> {
+            if origin_hash == self.gate {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.ops.lock().push(("announce", origin_hash));
+            Ok(())
+        }
+        async fn withdraw_chain(&self, origin_hash: u64) -> Result<(), AdapterError> {
+            self.ops.lock().push(("withdraw", origin_hash));
+            Ok(())
+        }
+    }
+
+    // BLOB-06: an eviction that is still in flight when its channel is
+    // re-admitted neither releases the new generation's blob references
+    // nor withdraws its announcement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_eviction_leaves_the_readmitted_generation_alone() {
+        use crate::adapter::net::dataforts::blob::BlobRefcountTable;
+        const B: u64 = 0xBB;
+        const X: u64 = 0xEE;
+        let sink = Arc::new(GatedSink {
+            gate: X,
+            entered: Arc::default(),
+            release: Arc::default(),
+            ops: Mutex::default(),
+        });
+        let rt = Arc::new(GreedyRuntime::new(
+            cap_config(),
+            Arc::new(Redex::new()),
+            sink.clone() as Arc<dyn ChainTagSink>,
+            Arc::new(participating_blob_caps()),
+            IntentRegistry::new(),
+        ));
+        let table = BlobRefcountTable::new();
+        rt.set_blob_refcount_table(table.clone());
+        let chain = publisher_mesh_scope_caps();
+        let big = vec![0u8; 1024 * 1024];
+        let channel_b = cn("test/readmitted");
+
+        // B cached, holding one reference and a full share of the cap.
+        let (first_ref, first_hash) = encode_blob_payload_with_hash(b"first generation");
+        rt.dispatch_event(&channel_b, B, &chain, &first_ref).await;
+        rt.dispatch_event(&channel_b, B, &chain, &big).await;
+
+        // A new channel evicts B, then parks announcing itself.
+        let evicting = {
+            let (rt, chain, big) = (rt.clone(), chain.clone(), big.clone());
+            tokio::spawn(async move {
+                rt.dispatch_event(&cn("test/newcomer"), X, &chain, &big)
+                    .await
+            })
+        };
+        sink.entered.notified().await;
+        assert!(!rt.contains(&channel_b), "precondition: B was evicted");
+
+        // Meanwhile B is re-admitted and records a fresh reference.
+        let (second_ref, second_hash) = encode_blob_payload_with_hash(b"second generation");
+        let readmit = {
+            let (rt, chain, channel_b) = (rt.clone(), chain.clone(), channel_b.clone());
+            tokio::spawn(async move { rt.dispatch_event(&channel_b, B, &chain, &second_ref).await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while table.get(&second_hash).map(|e| e.refcount) != Some(1) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the re-admission never recorded"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // The old eviction finishes.
+        sink.release.notify_one();
+        evicting.await.unwrap();
+        readmit.await.unwrap();
+
+        assert_eq!(
+            table.get(&second_hash).map(|e| e.refcount),
+            Some(1),
+            "the re-admitted generation keeps its reference"
+        );
+        assert_eq!(table.get(&first_hash).map(|e| e.refcount), Some(0));
+        let ops = sink.ops.lock().clone();
+        let last_for_b = ops.iter().rev().find(|(_, o)| *o == B);
+        assert_eq!(
+            last_for_b,
+            Some(&("announce", B)),
+            "B is cached again, so it must stay announced; ops: {ops:?}"
+        );
     }
 }

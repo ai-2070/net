@@ -21,10 +21,11 @@
 //! group.on_node_failure(failed_node)?;  // may auto-promote
 //! ```
 //!
-//! **Replay buffering is automatic.** The group installs a
-//! post-delivery observer on its active member's origin at spawn and
-//! re-points it on promote / failover, so every
-//! `DaemonRuntime::deliver` to the active feeds the replay buffer.
+//! **Replay buffering is automatic.** The group installs a delivery
+//! interceptor on every member's origin at spawn, so every
+//! `DaemonRuntime::deliver` to the active is processed and recorded in
+//! the replay log in one step, under the group lock, and a delivery to
+//! a member that is not the active fails with `DaemonError::NotActive`.
 //! Do NOT also call `on_event_delivered`: the buffer does not dedup,
 //! so a paired manual call buffers each event twice and promotion
 //! replays it twice — silently diverging stateful daemons. That
@@ -41,9 +42,10 @@ use ::net::adapter::net::compute::{
 };
 use ::net::adapter::net::state::causal::CausalEvent;
 
-use crate::compute::{DaemonRuntime, ObserverHandle};
+use crate::compute::{DaemonError, DaemonRuntime, InterceptorHandle};
 use crate::groups::common::{GroupHealth, MemberInfo, MemberRole};
 use crate::groups::error::GroupError;
+use crate::groups::fence::{fence_after_registration, require_ready};
 
 /// Configuration for a standby group.
 #[derive(Debug, Clone)]
@@ -69,17 +71,15 @@ impl From<StandbyGroupConfig> for CoreStandbyGroupConfig {
 
 /// A standby group. See module docs for the usage pattern.
 pub struct StandbyGroup {
-    /// Observer registered against the current active's origin
-    /// hash. Populated on `spawn`; replaced on `promote` /
-    /// `on_node_failure` when the active changes; cleared on drop.
+    /// One delivery interceptor per member origin (BUG_AUDIT_2026_11_14
+    /// CGRP-08). `DaemonRuntime::deliver` to a member goes through it:
+    /// under the group lock, a delivery to the active is processed AND
+    /// appended to the replay log in one step, and a delivery to any
+    /// other member is refused with `DaemonError::NotActive`.
     ///
-    /// Declared first so it drops first on `StandbyGroup::drop`,
-    /// unregistering from the runtime's observer map BEFORE `inner`
-    /// drops. This eliminates any chance of a concurrent
-    /// `deliver` seeing the observer and attempting to upgrade a
-    /// `Weak` to an already-dead `Arc` (it'd no-op anyway, but
-    /// cleaner).
-    observer_handle: Mutex<Option<ObserverHandle>>,
+    /// Declared first so the handles drop (unregistering) before
+    /// `inner` does.
+    _interceptors: Vec<InterceptorHandle>,
     inner: Arc<Mutex<CoreStandbyGroup>>,
     runtime: DaemonRuntime,
     /// Kind the group was spawned under. Pinned at spawn so
@@ -90,18 +90,69 @@ pub struct StandbyGroup {
     kind: String,
 }
 
-/// Build a post-delivery observer closure that pushes the delivered
-/// event into the standby group's replay buffer. Captures a `Weak`
-/// to the core group so the observer outliving the group is a
-/// no-op rather than a leak.
-fn make_buffer_observer(inner: &Arc<Mutex<CoreStandbyGroup>>) -> crate::compute::DeliverObserver {
+/// Build the delivery interceptor for one member origin.
+///
+/// Replaces the old post-delivery observer, which ran after the active
+/// had processed an input and took the group lock separately: a
+/// promotion between the two steps unbound the observer, so a processed
+/// input went unrecorded, and two inputs could be recorded in the
+/// opposite order to the one they were applied in (CGRP-08). Here the
+/// group lock covers processing and recording, and sync and promotion
+/// take the same lock, so the replay log is exactly the applied order.
+///
+/// Lock order is group lock → registry (host mutex) on every path. A
+/// delivery into a standby group made from inside a standby-group
+/// member's processing (its own group, which would re-enter the lock, or
+/// another, which can deadlock against a delivery in the other direction)
+/// is refused with [`DaemonError::ReentrantDelivery`].
+fn make_member_interceptor(
+    inner: &Arc<Mutex<CoreStandbyGroup>>,
+    runtime: &DaemonRuntime,
+    origin: u64,
+) -> crate::compute::DeliverInterceptor {
     let weak = Arc::downgrade(inner);
+    let registry = runtime.registry_arc();
     Arc::new(move |event: &CausalEvent| {
-        if let Some(core) = weak.upgrade() {
-            let mut guard = core.lock();
-            guard.on_event_delivered(event.clone());
+        let Some(core) = weak.upgrade() else {
+            // The group is gone and this interceptor is about to be
+            // removed. Delivering directly would bypass whatever now owns
+            // the origin (a group recreated with the same deterministic
+            // keypairs registers its own interceptor), so refuse.
+            return Err(DaemonError::NotActive(origin));
+        };
+        let _entered = GroupDeliveryGuard::enter(origin)?;
+        let mut guard = core.lock();
+        if guard.active_origin() != origin {
+            return Err(DaemonError::NotActive(origin));
         }
+        let outputs = registry.deliver(origin, event).map_err(DaemonError::Core)?;
+        guard.on_event_delivered(event.clone());
+        Ok(outputs)
     })
+}
+
+thread_local! {
+    /// Set while this thread is inside a standby group's delivery.
+    static IN_GROUP_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as inside a standby group's delivery for the guard's
+/// life; refuses a nested one.
+struct GroupDeliveryGuard;
+
+impl GroupDeliveryGuard {
+    fn enter(origin: u64) -> Result<Self, DaemonError> {
+        if IN_GROUP_DELIVERY.with(|flag| flag.replace(true)) {
+            return Err(DaemonError::ReentrantDelivery(origin));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for GroupDeliveryGuard {
+    fn drop(&mut self) {
+        IN_GROUP_DELIVERY.with(|flag| flag.set(false));
+    }
 }
 
 impl StandbyGroup {
@@ -123,33 +174,34 @@ impl StandbyGroup {
         let registry = runtime.registry_arc();
         let core =
             CoreStandbyGroup::spawn(config.into(), move || (factory)(), &scheduler, &registry)?;
+        fence_after_registration(runtime, core.members())?;
         let inner = Arc::new(Mutex::new(core));
 
-        // Install the replay-buffer observer on the active's origin
-        // so every `DaemonRuntime::deliver` to the active
-        // automatically feeds the buffer — no caller-side pairing
-        // required.
-        let active_origin = inner.lock().active_origin();
-        let observer = make_buffer_observer(&inner);
-        let handle = runtime.register_deliver_observer(active_origin, observer);
+        // One interceptor per member origin. Member origins are fixed
+        // for the group's life (keypairs are derived per index), so
+        // promotion and re-placement need no rebinding.
+        let origins: Vec<u64> = inner
+            .lock()
+            .members()
+            .iter()
+            .map(|m| m.origin_hash)
+            .collect();
+        let interceptors = origins
+            .into_iter()
+            .map(|origin| {
+                runtime.register_deliver_interceptor(
+                    origin,
+                    make_member_interceptor(&inner, runtime, origin),
+                )
+            })
+            .collect();
 
         Ok(Self {
-            observer_handle: Mutex::new(Some(handle)),
+            _interceptors: interceptors,
             inner,
             runtime: runtime.clone(),
             kind: kind.to_string(),
         })
-    }
-
-    /// Replace the observer so it now fires for `new_origin`. Used
-    /// on promote / on_node_failure when the active member changes.
-    fn rebind_observer(&self, new_origin: u64) {
-        let observer = make_buffer_observer(&self.inner);
-        let new_handle = self.runtime.register_deliver_observer(new_origin, observer);
-        // Swap in the new handle; the old one's `Drop` unregisters
-        // its entry from the runtime's observer map.
-        let mut slot = self.observer_handle.lock();
-        *slot = Some(new_handle);
     }
 
     /// The kind this group was spawned with.
@@ -164,9 +216,8 @@ impl StandbyGroup {
     }
 
     /// **Test-only.** Manually push an event into the replay
-    /// buffer. Production code does NOT need to call this — a
-    /// post-delivery observer installed at `spawn` / `promote`
-    /// automatically feeds the buffer on every
+    /// buffer. Production code does NOT need to call this — the
+    /// member interceptors installed at `spawn` feed the buffer on every
     /// `DaemonRuntime::deliver(active_origin, event)`. The method
     /// stays public (and `#[doc(hidden)]`) so tests can simulate
     /// a gap between the last sync and a failure without a live
@@ -197,18 +248,10 @@ impl StandbyGroup {
             .map_err(|_| GroupError::FactoryNotFound(self.kind.clone()))?;
         let scheduler = self.runtime.scheduler_arc();
         let registry = self.runtime.registry_arc();
-        // Re-point the post-delivery observer at the new active BEFORE the
-        // group lock is released, so future `DaemonRuntime::deliver(
-        // new_origin, ...)` calls populate the replay buffer without caller
-        // cooperation. After the release (`active_origin()` waits on this
-        // lock) a delivery could reach the new active before its observer
-        // existed and escape the buffer (cubic review of PR #1228).
-        // Safe under the lock: `deliver` snapshots observers and fires them
-        // outside the observer map's lock, and registering one does not
-        // take the group lock.
+        // The member interceptors read the active under this same lock,
+        // so no delivery can fall between the promotion and recording.
         let mut guard = self.inner.lock();
         let new_origin = guard.promote(move || (factory)(), &registry, &scheduler)?;
-        self.rebind_observer(new_origin);
         drop(guard);
         Ok(new_origin)
     }
@@ -218,6 +261,7 @@ impl StandbyGroup {
     /// `origin_hash`. If only standbys were affected, returns
     /// `None` — the caller can re-sync those standbys later.
     pub fn on_node_failure(&self, failed_node_id: u64) -> Result<Option<u64>, GroupError> {
+        require_ready(&self.runtime)?;
         let factory = self
             .runtime
             .factory_for_kind_pub(&self.kind)
@@ -225,15 +269,12 @@ impl StandbyGroup {
         let scheduler = self.runtime.scheduler_arc();
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
-        let result =
-            guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry)?;
-        // If the active was the one that failed, the core returns
-        // the promoted member's new origin — rebind the observer so
-        // replay buffering follows the new active, under the group lock
-        // for the same reason as `promote`.
-        if let Some(new_origin) = result {
-            self.rebind_observer(new_origin);
-        }
+        // Fenced whatever the core operation returned: one that fails partway
+        // may already have registered hosts a concurrent shutdown missed.
+        let outcome =
+            guard.on_node_failure(failed_node_id, move || (factory)(), &scheduler, &registry);
+        fence_after_registration(&self.runtime, guard.members())?;
+        let result = outcome?;
         drop(guard);
         Ok(result)
     }
@@ -294,5 +335,25 @@ impl std::fmt::Debug for StandbyGroup {
             .field("member_count", &guard.member_count())
             .field("buffered_events", &guard.buffered_event_count())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod reentrancy_tests {
+    use super::*;
+
+    /// CGRP-08 review follow-up: a delivery nested inside a standby
+    /// group's delivery on the same thread is refused, not left to
+    /// re-enter (or deadlock on) a group lock; the flag clears with the
+    /// outer delivery.
+    #[test]
+    fn a_nested_group_delivery_is_refused_and_the_flag_clears() {
+        let outer = GroupDeliveryGuard::enter(1).expect("the outer delivery enters");
+        assert!(matches!(
+            GroupDeliveryGuard::enter(2),
+            Err(DaemonError::ReentrantDelivery(2))
+        ));
+        drop(outer);
+        assert!(GroupDeliveryGuard::enter(3).is_ok(), "the flag clears on exit");
     }
 }

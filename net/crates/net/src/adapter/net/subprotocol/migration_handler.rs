@@ -470,9 +470,54 @@ impl MigrationSubprotocolHandler {
                 // CleanupComplete) must reach it. The source-side handler
                 // stores this so subsequent replies don't drift if a
                 // future forwarding layer rewrites `from_node`.
-                let mut snapshot =
-                    self.source_handler
-                        .start_snapshot(daemon_origin, target_node, from_node)?;
+                // A refusal is answered, not dropped (BUG_AUDIT_2026_11_14
+                // SUBP-06): an orchestrator on another node otherwise waits
+                // on a reply that never comes. The orchestrator passed the
+                // policy gate above, so naming the cause discloses nothing
+                // to an unauthorized peer.
+                let started =
+                    match self
+                        .source_handler
+                        .start_snapshot(daemon_origin, target_node, from_node)
+                    {
+                        // A stale attempt from this same orchestrator: it
+                        // admits one migration per origin, so a new TakeSnapshot
+                        // from it means it has given that attempt up (its abort
+                        // did not reach this node). Supersede it.
+                        Err(MigrationError::AlreadyMigrating(_))
+                            if self.source_handler.orchestrator_node(daemon_origin)
+                                == Some(from_node) =>
+                        {
+                            let _ = self.source_handler.abort(daemon_origin);
+                            self.source_handler.start_snapshot(
+                                daemon_origin,
+                                target_node,
+                                from_node,
+                            )
+                        }
+                        other => other,
+                    };
+                let mut snapshot = match started {
+                    Ok(snapshot) => snapshot,
+                    Err(e) => {
+                        let reason = match e {
+                            MigrationError::AlreadyMigrating(_) => {
+                                crate::adapter::net::compute::MigrationFailureReason::AlreadyMigrating
+                            }
+                            other => crate::adapter::net::compute::MigrationFailureReason::StateFailed(
+                                format!("source refused the snapshot: {other}"),
+                            ),
+                        };
+                        outbound.push(OutboundMigrationMessage {
+                            dest_node: from_node,
+                            payload: wire::encode(&MigrationMessage::MigrationFailed {
+                                daemon_origin,
+                                reason,
+                            })?,
+                        });
+                        return Ok(outbound);
+                    }
+                };
 
                 // Identity envelope: if we have a transport context
                 // and can find the target's X25519 pubkey, seal the
@@ -754,12 +799,11 @@ impl MigrationSubprotocolHandler {
                     Err(e) => return Err(e),
                 };
 
-                // If there are last-moment events, send them to target
-                if !final_events.is_empty() {
-                    let events_msg = MigrationMessage::BufferedEvents {
-                        daemon_origin,
-                        events: final_events,
-                    };
+                // If there are last-moment events, send them to target,
+                // chunked so each message fits one packet (SUBP-04).
+                // Before, they all went in one message, and two 4 KiB
+                // events already made it undeliverable.
+                for events_msg in wire::chunk_buffered_events(daemon_origin, final_events) {
                     outbound.push(OutboundMigrationMessage {
                         dest_node: target_node,
                         payload: wire::encode(&events_msg)?,
@@ -786,6 +830,10 @@ impl MigrationSubprotocolHandler {
                     .source_handler
                     .orchestrator_node(daemon_origin)
                     .unwrap_or(from_node);
+                // The final frontier, read before cleanup clears the
+                // record: the target activates only once it has received
+                // events through it (SUBP-05).
+                let final_through = self.source_handler.final_through(daemon_origin);
 
                 // Fire the pre-cleanup callback BEFORE unregistering
                 // the daemon — the host still holds the subscription
@@ -808,14 +856,20 @@ impl MigrationSubprotocolHandler {
                 // we never migrated leaves the local daemon untouched.
                 let _ = self.source_handler.cleanup(daemon_origin);
 
-                let cleanup_msg = MigrationMessage::CleanupComplete { daemon_origin };
+                let cleanup_msg = MigrationMessage::CleanupComplete {
+                    daemon_origin,
+                    final_through,
+                };
                 outbound.push(OutboundMigrationMessage {
                     dest_node: dest,
                     payload: wire::encode(&cleanup_msg)?,
                 });
             }
 
-            MigrationMessage::CleanupComplete { daemon_origin } => {
+            MigrationMessage::CleanupComplete {
+                daemon_origin,
+                final_through,
+            } => {
                 // Peer-auth gate. CleanupComplete is source→
                 // orchestrator. Without binding, a forged
                 // CleanupComplete from any peer makes the
@@ -832,7 +886,9 @@ impl MigrationSubprotocolHandler {
                 }
                 // Source reports its cleanup done. The orchestrator now
                 // tells the target to activate.
-                let activate = self.orchestrator.on_cleanup_complete(daemon_origin)?;
+                let activate = self
+                    .orchestrator
+                    .on_cleanup_complete_through(daemon_origin, final_through)?;
                 // Route the ActivateTarget to whichever node is the target.
                 let target = self
                     .orchestrator
@@ -844,7 +900,10 @@ impl MigrationSubprotocolHandler {
                 });
             }
 
-            MigrationMessage::ActivateTarget { daemon_origin } => {
+            MigrationMessage::ActivateTarget {
+                daemon_origin,
+                final_through,
+            } => {
                 // Peer-auth gate. ActivateTarget is orchestrator→
                 // target. Without binding, any peer with subprotocol
                 // reach forces the target to flip live while the
@@ -861,32 +920,27 @@ impl MigrationSubprotocolHandler {
                         });
                     }
                 }
-                // We are the target — drain remaining events and go live.
-                // Retry-safe: `activate()` is idempotent once the migration
-                // has been completed, and we route the ack to the recorded
-                // orchestrator BEFORE `complete()` transitions state to the
-                // idempotency index. If the ack packet is lost, a retried
-                // ActivateTarget will find the completed record, return the
-                // same replayed_seq, and re-send the ack. The orchestrator
-                // therefore can't get wedged waiting for a completion that
-                // already happened.
-                let replayed_seq = self.target_handler.activate(daemon_origin)?;
-                let ack_dest = self
-                    .target_handler
-                    .orchestrator_node(daemon_origin)
-                    .unwrap_or(from_node);
-                let ack = MigrationMessage::ActivateAck {
-                    daemon_origin,
-                    replayed_seq,
-                };
-                outbound.push(OutboundMigrationMessage {
-                    dest_node: ack_dest,
-                    payload: wire::encode(&ack)?,
-                });
-                // `complete()` is idempotent: a retried ActivateTarget
-                // after a lost ack re-runs `activate()` (idempotent) and
-                // `complete()` (no-op once Complete).
-                let _ = self.target_handler.complete(daemon_origin);
+                // The source's final events travel S → T on their own
+                // session and can lose the race against S → O → T. Going
+                // live without them drops them: `replay_events` refuses
+                // after cutover and the source has already retired its copy
+                // (BUG_AUDIT_2026_11_14 SUBP-05). Until events through the
+                // source's frontier have been applied, the activation waits; the
+                // `BufferedEvents` arm completes it.
+                if let Some(through) = final_through {
+                    if self
+                        .target_handler
+                        .defer_activation_unless_replayed(daemon_origin, through)
+                    {
+                        tracing::debug!(
+                            origin = format!("{daemon_origin:#x}"),
+                            final_through = through,
+                            "ActivateTarget ahead of the source's final events; deferred",
+                        );
+                        return Ok(outbound);
+                    }
+                }
+                self.activate_and_ack(daemon_origin, from_node, &mut outbound)?;
             }
 
             MigrationMessage::ActivateAck {
@@ -926,6 +980,27 @@ impl MigrationSubprotocolHandler {
                         expected: recorded.iter().find_map(|p| *p).unwrap_or(0),
                     });
                 }
+                // The orchestrator's own participants, read before the
+                // abort below clears its record. A failure one remote
+                // participant reports is forwarded to the other, which
+                // otherwise keeps its migration state: a source left
+                // migrating answers the retry's TakeSnapshot with
+                // AlreadyMigrating (BUG_AUDIT_2026_11_14 SUBP-06). Only
+                // the node holding the orchestrator record forwards, and
+                // never to itself or back to the reporter, so a forwarded
+                // failure is not forwarded again.
+                let forward_to: Vec<u64> = {
+                    let mut peers: Vec<u64> = [
+                        self.orchestrator.source_node(daemon_origin),
+                        self.orchestrator.target_node(daemon_origin),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|peer| *peer != self.local_node_id && *peer != from_node)
+                    .collect();
+                    peers.dedup();
+                    peers
+                };
                 // Fire the SDK's observer BEFORE abort, so the
                 // observer sees the structured reason while the
                 // migration record is still alive — the SDK uses
@@ -939,6 +1014,15 @@ impl MigrationSubprotocolHandler {
                 // elect to retry, which will re-`start_migration`
                 // from scratch (re-snapshotting on local source,
                 // re-sending TakeSnapshot on remote source).
+                for peer in forward_to {
+                    outbound.push(OutboundMigrationMessage {
+                        dest_node: peer,
+                        payload: wire::encode(&MigrationMessage::MigrationFailed {
+                            daemon_origin,
+                            reason: reason.clone(),
+                        })?,
+                    });
+                }
                 let _ = self.source_handler.abort(daemon_origin);
                 let _ = self.target_handler.abort(daemon_origin);
                 let _ = self
@@ -1008,10 +1092,51 @@ impl MigrationSubprotocolHandler {
                     dest_node: dest,
                     payload: wire::encode(&reply)?,
                 });
+                // These were the final events an earlier ActivateTarget
+                // waited for (SUBP-05): go live now.
+                if self.target_handler.take_ready_activation(daemon_origin) {
+                    self.activate_and_ack(daemon_origin, dest, &mut outbound)?;
+                }
             }
         }
 
         Ok(outbound)
+    }
+
+    /// Target side: drain the remaining events, go live, and acknowledge
+    /// to the recorded orchestrator (`fallback` if none is recorded).
+    ///
+    /// Retry-safe: `activate()` is idempotent once the migration has been
+    /// completed, and the ack is routed to the recorded orchestrator BEFORE
+    /// `complete()` moves the state to the idempotency index. If the ack
+    /// packet is lost, a retried ActivateTarget finds the completed record,
+    /// returns the same replayed_seq, and re-sends the ack, so the
+    /// orchestrator can't get wedged waiting for a completion that already
+    /// happened.
+    fn activate_and_ack(
+        &self,
+        daemon_origin: u64,
+        fallback: u64,
+        outbound: &mut Vec<OutboundMigrationMessage>,
+    ) -> Result<(), MigrationError> {
+        let replayed_seq = self.target_handler.activate(daemon_origin)?;
+        let ack_dest = self
+            .target_handler
+            .orchestrator_node(daemon_origin)
+            .unwrap_or(fallback);
+        let ack = MigrationMessage::ActivateAck {
+            daemon_origin,
+            replayed_seq,
+        };
+        outbound.push(OutboundMigrationMessage {
+            dest_node: ack_dest,
+            payload: wire::encode(&ack)?,
+        });
+        // `complete()` is idempotent: a retried ActivateTarget after a lost
+        // ack re-runs `activate()` (idempotent) and `complete()` (no-op once
+        // Complete).
+        let _ = self.target_handler.complete(daemon_origin);
+        Ok(())
     }
 
     /// Feed a snapshot chunk into the target-side reassembler. When the

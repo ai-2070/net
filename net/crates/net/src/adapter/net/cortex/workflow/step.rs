@@ -87,6 +87,19 @@ pub trait ClaimPipeline {
     /// be idempotent at the resource layer (releasing an island the
     /// caller no longer holds is a no-op).
     fn release(&mut self, claim: &ActiveClaim) -> Result<(), Self::Error>;
+
+    /// Renew a held [`ActiveClaim`] while its step runs, returning
+    /// whether it is still held. The worker calls this at least every
+    /// [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL);
+    /// on `Ok(false)` the exclusion is gone and the worker must stop the
+    /// step before anything else runs on the resource (GANG-01).
+    ///
+    /// The default holds forever, for pipelines whose claims do not
+    /// expire.
+    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, Self::Error> {
+        let _ = claim;
+        Ok(true)
+    }
 }
 
 /// What [`drive_capability_step`] did with the task.
@@ -319,6 +332,20 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             claim.island,
         )?;
         Ok(())
+    }
+
+    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, ClaimError> {
+        // Heartbeat the Active entry at the next generation (GANG-01).
+        let gen = self.next_gen();
+        let outcome = crate::adapter::net::behavior::gang::claim::renew_active_island(
+            self.ctx.reservations,
+            self.ctx.keypair,
+            self.ctx.node_id,
+            gen,
+            claim.island,
+            self.job,
+        )?;
+        Ok(outcome == ClaimOutcome::Won)
     }
 }
 
@@ -739,6 +766,47 @@ mod tests {
         assert!(
             state.is_empty() || matches!(state[0].1, ReservationState::Free),
             "minority reserve released (Free), never left Reserved or leaked Active: {state:?}",
+        );
+    }
+
+    /// GANG-01 review follow-up: the gang pipeline's `renew` keeps a held
+    /// island, and reports a released one as lost.
+    #[tokio::test]
+    async fn gang_pipeline_renew_keeps_a_held_claim_and_loses_a_released_one() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+
+        let leader = EntityKeypair::generate();
+        let ln = leader.entity_id().node_id();
+        let mut pipeline = GangClaimPipeline::new(
+            GangClaimContext {
+                capability: &caps,
+                topology: &topo,
+                reservations: &res,
+                keypair: &leader,
+                node_id: ln,
+            },
+            ReplicaSet::new([1, 2, 3]),
+            vec![1, 2, 3],
+            42,
+        );
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E1).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let claim = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap() {
+            StepGate::Running(c) => c,
+            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        };
+        assert!(pipeline.renew(&claim).unwrap(), "a held claim renews");
+        release_step(&mut pipeline, &claim).unwrap();
+        assert!(
+            !pipeline.renew(&claim).unwrap(),
+            "a released claim cannot be renewed"
         );
     }
 }

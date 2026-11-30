@@ -96,8 +96,8 @@ fn event_to_signal(event: DaemonLifecycleEvent) -> (DaemonRef, DaemonLifecycleSi
 /// Applies Projection 3 to the workflow as daemon signals arrive. On each
 /// signal it computes the transition and writes it to the task chain —
 /// `FailStep` calls `WorkflowAdapter::fail`, driving the task `Failed`,
-/// which fires the `AfterTerminal` failure policy, and releases the held
-/// claim from the registry.
+/// which fires the `AfterTerminal` failure policy. The held claim is kept
+/// until `tick` sees the failure applied (GANG-03), and released then.
 struct BridgeLifecycleObserver {
     bridge: Arc<Mutex<SchedulerBridge>>,
     workflow: Arc<WorkflowAdapter>,
@@ -118,8 +118,17 @@ impl DaemonLifecycleObserver for BridgeLifecycleObserver {
                 let _ = self.workflow.start(task);
             }
             Some(LifecycleTransition::FailStep(task)) => {
-                let _ = self.workflow.fail(task);
-                self.bridge.lock().on_released(task);
+                // GANG-03: keep the claim (and the pin) until the failure is
+                // applied; `tick` releases it then, and retries an append
+                // that failed instead of discarding its error.
+                let appended = match self.workflow.fail(task) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!(task, error = %e, "scheduler bridge: failure append failed; will retry");
+                        false
+                    }
+                };
+                self.bridge.lock().on_fail_requested(task, appended);
             }
             None => {}
         }
@@ -232,6 +241,26 @@ impl SchedulerBridgeDriver {
             .set_liveness_down(delta.down.into_iter().collect());
 
         // Projection 1 + 2: publish the merged desired daemon intents.
+        // GANG-03: release the claims of crashed tasks whose failure is now
+        // applied; retry failure appends that errored.
+        let retry = {
+            let state = self.workflow.state();
+            let guard = state.read();
+            let mut bridge = self.bridge.lock();
+            bridge.prune_bindings(&guard);
+            bridge.settle_failures(&guard)
+        };
+        for task in retry {
+            match self.workflow.fail(task) {
+                Ok(_) => self.bridge.lock().on_fail_requested(task, true),
+                Err(e) => tracing::warn!(
+                    task,
+                    error = %e,
+                    "scheduler bridge: failure append failed again; will retry"
+                ),
+            }
+        }
+
         let intents: Vec<DaemonIntentUpdate> = {
             let state = self.workflow.state();
             let guard = state.read();
@@ -408,5 +437,58 @@ mod tests {
         });
         assert_eq!(a.load(Ordering::Relaxed), 1);
         assert_eq!(b.load(Ordering::Relaxed), 1);
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-03: a crashed exclusive-resource task
+    /// keeps its claim, and so its pin, until its failure is applied, and
+    /// is not restarted meanwhile. Before the fix the claim was dropped at
+    /// once, and while the task still read Running the next tick published
+    /// an unpinned Run.
+    #[tokio::test]
+    async fn a_crashed_exclusive_task_keeps_its_pin_until_the_failure_is_applied() {
+        use crate::adapter::net::behavior::meshos::DaemonIntent;
+        use crate::adapter::net::cortex::workflow::TaskStatus;
+        use crate::adapter::net::redex::Redex;
+
+        let redex = Redex::new();
+        let wf = Arc::new(WorkflowAdapter::open(&redex, 0x5C4E_DB20).await.unwrap());
+        wf.submit(1).unwrap();
+        let seq = wf.start(1).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+
+        let bridge = Arc::new(Mutex::new(SchedulerBridge::new()));
+        bridge.lock().on_running(1, ActiveClaim { island: 0xA0 });
+        let observer = BridgeLifecycleObserver {
+            bridge: bridge.clone(),
+            workflow: wf.clone(),
+        };
+        let daemon = super::super::daemon_ref::daemon_ref(1);
+        observer.observe(DaemonLifecycleEvent::Crashed {
+            id: daemon.id,
+            name: daemon.name.clone(),
+            at: Instant::now(),
+            reason: "oom".into(),
+        });
+
+        let resolve = |island| (island == 0xA0).then_some(7);
+        let intents = bridge.lock().desired_intents(&wf.state().read(), resolve);
+        let t1 = intents
+            .iter()
+            .find(|u| u.daemon == daemon)
+            .expect("task/1 projected");
+        assert_eq!(t1.node, Some(7), "the exclusive pin survives the crash");
+        assert_eq!(t1.intent, DaemonIntent::Stop, "not restarted while failing");
+
+        // Once the failure is applied, the claim is released.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wf.get(1).map(|s| s.status) != Some(TaskStatus::Failed) {
+            assert!(Instant::now() < deadline, "the failure never folded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(bridge.lock().settle_failures(&wf.state().read()).is_empty());
+        assert!(
+            bridge.lock().claims().get(&daemon).is_none(),
+            "claim released"
+        );
     }
 }

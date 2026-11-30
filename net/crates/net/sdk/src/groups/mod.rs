@@ -33,6 +33,7 @@
 
 pub mod common;
 pub mod error;
+mod fence;
 pub mod fork;
 pub mod replica;
 pub mod standby;

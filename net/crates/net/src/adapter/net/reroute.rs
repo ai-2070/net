@@ -158,6 +158,26 @@ impl ReroutePolicy {
         }
     }
 
+    /// Whether a failure verdict about `node_id`'s incarnation
+    /// `failed_epoch` (0 = unknown) still applies: the peer has not
+    /// moved to another session, and no later verdict (a recovery, a
+    /// newer failure) has superseded `verdict_seq` (0 = unordered).
+    ///
+    /// The same two guards [`Self::on_failure_for_verdict`] applies to
+    /// routes, exposed so the rest of a failure callback can fence its
+    /// own cleanup against a recovery or replacement that landed while
+    /// the callback ran (BUG_AUDIT_2026_11_14 PART-01).
+    pub fn failure_still_applies(&self, node_id: u64, failed_epoch: u64, verdict_seq: u64) -> bool {
+        if failed_epoch != 0 {
+            if let Some(current) = self.incarnation_of(node_id) {
+                if current != failed_epoch {
+                    return false;
+                }
+            }
+        }
+        self.verdict_still_current(node_id, verdict_seq)
+    }
+
     /// Called when the failure detector marks a peer as failed.
     ///
     /// Removes every route candidate the failure invalidates.

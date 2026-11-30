@@ -10,8 +10,9 @@
 //! - `substitutability == provider_equivalent` — the `net wrap --substitutable`
 //!   opt-in. A provider-local tool (filesystem-class) never collapses.
 //! - identical **descriptor fingerprint** (tool id + compat tier + input/output
-//!   schema) — a different contract is a different capability, even under the
-//!   same name.
+//!   schema + pricing terms) — a different contract is a different capability,
+//!   even under the same name, and a paid tool is not interchangeable with a
+//!   free or differently priced one.
 //! - **credential-compatible**: v0 collapses only `credential_status == none`
 //!   (stateless — no account that could differ between providers), so
 //!   *cross-account collapse is impossible by construction*. Collapsing
@@ -84,7 +85,8 @@ pub fn is_collapsible(info: &BridgedToolInfo) -> bool {
 /// tools collapse only when these fingerprints match. Excludes the provider and
 /// the server version — two providers on slightly different builds with the
 /// same contract are still interchangeable — and includes what a caller
-/// observably depends on (id, tier, schemas). Schemas are folded in via the
+/// observably depends on (id, tier, schemas, and the pricing terms, so a paid
+/// tool never fails over to a free or differently priced one: MCP-01). Schemas are folded in via the
 /// order-invariant [`crate::wrap::schema_hash`], so the fingerprint is stable
 /// across providers announcing the same tool with cosmetic ordering
 /// differences (object key order, `required` order).
@@ -118,6 +120,12 @@ pub fn descriptor_fingerprint(info: &BridgedToolInfo) -> u64 {
         .hash(&mut hasher);
     info.substitutability.hash(&mut hasher);
     info.credential_status.hash(&mut hasher);
+    // BUG_AUDIT_2026_11_14 MCP-01: pricing is part of the contract. A
+    // paid tool and a free one with the same schemas are not
+    // interchangeable: failing a paid call over to a free provider runs
+    // it again without the payment the caller's at-most-once safety
+    // was guarding.
+    info.pricing_terms.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -462,5 +470,19 @@ mod tests {
             search_terms: Vec::new(),
         };
         let _ = group.primary();
+    }
+
+    /// BUG_AUDIT_2026_11_14 MCP-01: a paid tool and a free tool with the
+    /// same schemas do not collapse, so a paid call can never fail over
+    /// to the free provider. Before the fix the fingerprint ignored pricing.
+    #[test]
+    fn paid_and_free_tools_do_not_collapse() {
+        let schema = json!({ "type": "object" });
+        let free = info("echo", true, "none", schema.clone());
+        let mut paid = info("echo", true, "none", schema);
+        paid.pricing_terms = Some("{\"object\":\"net.pricing.terms@1\"}".to_string());
+        assert_ne!(descriptor_fingerprint(&free), descriptor_fingerprint(&paid));
+        let groups = group_capabilities(vec![(1, free), (2, paid)], true);
+        assert_eq!(groups.len(), 2, "paid and free stay separate capabilities");
     }
 }

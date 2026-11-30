@@ -248,3 +248,49 @@ describe('announceRegions after a failed announcement', () => {
     }
   });
 });
+
+// BUG_AUDIT_2026_11_14 WORLD-07: a browser host refuses a relayed
+// handshake from a peer whose signed announcement it does not hold, and
+// joinWorld never announced the player, so a fresh one could not join.
+describe('joinWorld announces the player before it connects', () => {
+  it('a player that has announced nothing still joins, keeps its other tags, and withdraws on close', async () => {
+    const mesh = createLocalMesh();
+    world(mesh);
+    const inner = nodeOf(mesh, PLAYER);
+    const announced: (readonly string[])[] = [];
+    // The host's gate, modelled at the player: no stream to a host until
+    // this node has announced.
+    const gated = {
+      ...inner,
+      nodeIdHex: () => inner.nodeIdHex(),
+      onEvent: (handler: Parameters<typeof inner.onEvent>[0]) => inner.onEvent(handler),
+      query: (tag: string) => inner.query(tag),
+      announce: async (tags: readonly string[]) => {
+        await inner.announce(tags);
+        announced.push([...tags]);
+      },
+      openStream: (options: Parameters<typeof inner.openStream>[0]) => {
+        if (announced.length === 0) throw new Error('session: the peer holds no announcement for this node');
+        return inner.openStream(options);
+      },
+    } as typeof inner;
+    const view = joinWorld<Region, Actions, Record<string, never>, Ship>({
+      node: gated,
+      world: WORLD,
+      definition,
+      collection: 'ships',
+      position: { x: 50, z: 50 },
+      size: SIZE,
+      key: 'player',
+      maxEventBytes: 8104,
+      tags: ['my-game:player'],
+      retryMs: 50,
+    });
+    views.push(view);
+    await until(() => view.regions().filter(r => r.phase === 'ready').length === 4, 'four regions ready');
+    expect(announced[0]).toContain('my-game:player');
+    expect(announced[0]!.some(tag => tag.startsWith(`net-world:${WORLD}:`))).toBe(true);
+    await view.close();
+    expect(announced.at(-1)).toEqual(['my-game:player']);
+  });
+});

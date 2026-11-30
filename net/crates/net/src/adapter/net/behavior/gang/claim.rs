@@ -93,7 +93,28 @@ pub fn reserve_announcement(
             holder: node_id,
             until_unix_us,
         },
+        reservation_ttl_secs(until_unix_us),
     )
+}
+
+/// How often a running job's holder should renew its `Active`
+/// reservation ([`renew_active_island`]): well inside the fold's
+/// [`ReservationFold::DEFAULT_TTL`], so a renewal lost to a slow tick
+/// does not let the entry lapse.
+pub const ACTIVE_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The fold retention a `Reserved` entry needs to outlive its own
+/// deadline (GANG-01). The fold's default TTL is 30 s, independent of
+/// `until_unix_us`, so a 60 s reservation used to vanish at 30 s and a
+/// second claimant could take an island still reserved.
+fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    let remaining_secs = until_unix_us.saturating_sub(now_us).div_ceil(1_000_000) + 1;
+    (remaining_secs > ReservationFold::DEFAULT_TTL.as_secs())
+        .then(|| u32::try_from(remaining_secs).unwrap_or(u32::MAX))
 }
 
 /// Build a signed `Active` transition for one island — the holder
@@ -115,6 +136,7 @@ pub fn activate_announcement(
             holder: node_id,
             job_id,
         },
+        None,
     )
 }
 
@@ -126,7 +148,14 @@ pub fn release_announcement(
     generation: u64,
     island: IslandId,
 ) -> Result<SignedAnnouncement<ReservationAnnouncement>, WireError> {
-    sign_state(keypair, node_id, generation, island, ReservationState::Free)
+    sign_state(
+        keypair,
+        node_id,
+        generation,
+        island,
+        ReservationState::Free,
+        None,
+    )
 }
 
 fn sign_state(
@@ -135,6 +164,7 @@ fn sign_state(
     generation: u64,
     island: IslandId,
     state: ReservationState,
+    ttl_secs: Option<u32>,
 ) -> Result<SignedAnnouncement<ReservationAnnouncement>, WireError> {
     SignedAnnouncement::sign(
         keypair,
@@ -142,7 +172,10 @@ fn sign_state(
         0, // class (pool) — reserved
         node_id,
         generation,
-        EnvelopeMeta::default(),
+        EnvelopeMeta {
+            ttl_secs,
+            ..EnvelopeMeta::default()
+        },
         ReservationAnnouncement {
             resource_id: island,
             state,
@@ -180,6 +213,39 @@ pub fn activate_island(
 ) -> Result<ClaimOutcome, ClaimError> {
     let ann = activate_announcement(keypair, node_id, generation, island, job_id)?;
     Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
+}
+
+/// Renew a running job's `Active{self}` reservation (a heartbeat at
+/// `generation`), restarting its fold retention.
+///
+/// BUG_AUDIT_2026_11_14 GANG-01: an `Active` entry lives
+/// [`ReservationFold::DEFAULT_TTL`] (30 s) whatever the job's length,
+/// and nothing in the supplied pipeline renewed it, so a running job
+/// lost its exclusion after 30 s while its handle stayed live. The holder
+/// renews every [`ACTIVE_RENEW_INTERVAL`].
+///
+/// [`ClaimOutcome::Lost`] when we no longer hold it, including when the
+/// entry has already lapsed: the fold installs an announcement for an
+/// absent key unconditionally, so renewing without the holder check
+/// would silently re-take a lease that expired. On `Lost` the caller
+/// must stop the job: exclusion is gone and a successor may hold the
+/// island.
+pub fn renew_active_island(
+    reservations: &Fold<ReservationFold>,
+    keypair: &EntityKeypair,
+    node_id: NodeId,
+    generation: u64,
+    island: IslandId,
+    job_id: JobId,
+) -> Result<ClaimOutcome, ClaimError> {
+    // Live holder: an Active entry past its expiry is gone, whether or
+    // not the sweeper has removed it yet.
+    if crate::adapter::net::behavior::fold::reservation::live_holder_of(reservations, island)
+        != Some(node_id)
+    {
+        return Ok(ClaimOutcome::Lost);
+    }
+    activate_island(reservations, keypair, node_id, generation, island, job_id)
 }
 
 /// Release a held island back to `Free`. [`ClaimOutcome::Lost`] if we
@@ -453,5 +519,65 @@ mod tests {
         let mut c = Claimant::with_generation(&fold, &kp, node, 100);
         assert_eq!(c.next_gen(), 100);
         assert_eq!(c.next_gen(), 101);
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-01: a reservation's fold retention covers
+    /// its own deadline. Before the fix every announcement used the
+    /// fold's 30 s default, so a 60 s reservation lapsed at 30 s.
+    #[test]
+    fn a_reservation_is_retained_until_its_deadline() {
+        let kp = EntityKeypair::generate();
+        let node = kp.entity_id().node_id();
+        let long = reserve_announcement(&kp, node, 1, 0x10, fresh_deadline()).unwrap();
+        assert!(
+            long.ttl_secs.is_some_and(|t| t >= 60),
+            "a 60 s reservation must outlive the 30 s default: {:?}",
+            long.ttl_secs
+        );
+        let short =
+            reserve_announcement(&kp, node, 2, 0x11, current_timestamp_micros() + 5_000_000)
+                .unwrap();
+        assert_eq!(short.ttl_secs, None, "a short one keeps the default");
+    }
+
+    /// GANG-01: a running job's holder can renew its Active entry, and a
+    /// renewal never re-takes an island it no longer holds.
+    #[test]
+    fn renewal_keeps_a_held_island_and_refuses_one_it_lost() {
+        let fold = new_reservations();
+        let kp = EntityKeypair::generate();
+        let node = kp.entity_id().node_id();
+        assert_eq!(
+            single_island_claim(&fold, &kp, node, 1, 0x10, fresh_deadline()).unwrap(),
+            ClaimOutcome::Won
+        );
+        assert_eq!(
+            activate_island(&fold, &kp, node, 2, 0x10, 7).unwrap(),
+            ClaimOutcome::Won
+        );
+        assert_eq!(
+            renew_active_island(&fold, &kp, node, 3, 0x10, 7).unwrap(),
+            ClaimOutcome::Won,
+            "the holder renews"
+        );
+
+        // An island nobody holds (lapsed or never claimed) is not re-taken.
+        assert_eq!(
+            renew_active_island(&fold, &kp, node, 4, 0x99, 7).unwrap(),
+            ClaimOutcome::Lost
+        );
+        assert!(fold.query(ReservationQuery::State(0x99)).is_empty());
+
+        // Nor is one another node holds.
+        let other = EntityKeypair::generate();
+        let other_node = other.entity_id().node_id();
+        assert_eq!(
+            single_island_claim(&fold, &other, other_node, 1, 0x20, fresh_deadline()).unwrap(),
+            ClaimOutcome::Won
+        );
+        assert_eq!(
+            renew_active_island(&fold, &kp, node, 5, 0x20, 7).unwrap(),
+            ClaimOutcome::Lost
+        );
     }
 }

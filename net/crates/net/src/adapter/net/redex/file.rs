@@ -68,6 +68,9 @@ struct RedexFileInner {
     /// releases its DiskSegment reference.
     #[cfg(feature = "redex-disk")]
     fsync_shutdown: Option<Arc<Notify>>,
+    /// Test-only: the next this-many `sync()` calls fail.
+    #[cfg(test)]
+    injected_sync_failures: std::sync::atomic::AtomicU32,
 }
 
 /// Dropping the last `RedexFile` clone without calling `close()`
@@ -120,6 +123,8 @@ impl RedexFile {
                     watchers: Vec::new(),
                 }),
                 closed: AtomicBool::new(false),
+                #[cfg(test)]
+                injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "redex-disk")]
                 disk: None,
                 #[cfg(feature = "redex-disk")]
@@ -333,6 +338,8 @@ impl RedexFile {
                 next_seq: AtomicU64::new(next_seq),
                 state: Mutex::new(state),
                 closed: AtomicBool::new(false),
+                #[cfg(test)]
+                injected_sync_failures: std::sync::atomic::AtomicU32::new(0),
                 disk: Some(disk),
                 fsync_shutdown,
             }),
@@ -1666,10 +1673,32 @@ impl RedexFile {
     /// Fsync the disk segment (no-op for heap-only files).
     #[cfg(feature = "redex-disk")]
     pub fn sync(&self) -> Result<(), RedexError> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering as O;
+            // One atomic take, so two concurrent syncs cannot both
+            // consume one armed failure (and wrap the counter).
+            if self
+                .inner
+                .injected_sync_failures
+                .try_update(O::SeqCst, O::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(RedexError::Io("injected sync failure".into()));
+            }
+        }
         if let Some(disk) = self.disk() {
             disk.sync()?;
         }
         Ok(())
+    }
+
+    /// Test-only: make the next `n` [`Self::sync`] calls fail.
+    #[cfg(test)]
+    pub(super) fn fail_next_syncs_for_test(&self, n: u32) {
+        self.inner
+            .injected_sync_failures
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test-only: cumulative successful `sync()` count on the disk
@@ -1697,6 +1726,12 @@ impl RedexFile {
     /// Test-only: whether two handles are the same file instance.
     #[cfg(test)]
     pub(super) fn same_instance_for_test(&self, other: &RedexFile) -> bool {
+        self.same_instance(other)
+    }
+
+    /// Whether two handles are the same file instance (not merely the
+    /// same name: a closed-and-reopened channel is another instance).
+    pub(crate) fn same_instance(&self, other: &RedexFile) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 

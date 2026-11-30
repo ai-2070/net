@@ -66,6 +66,23 @@ pub const CHUNK_MAX_BACKGROUND_SOFT_CAP_BYTES: u32 = 4 * 1024 * 1024;
 /// payloads can't defeat the byte bound (each still costs 12).
 const SYNC_EVENT_WIRE_OVERHEAD_BYTES: u64 = 8 + 4;
 
+/// The event bytes one [`SyncResponse`] can carry over the replication
+/// transport.
+///
+/// BUG_AUDIT_2026_11_14 REPL-01: a response rides one subprotocol
+/// event in one unfragmented packet, so it is bounded by
+/// [`MAX_EVENT_SIZE`](net_wire::protocol::MAX_EVENT_SIZE) whatever
+/// `chunk_max` the replica asked for. Before, the budget was only the
+/// request's (256 KiB by default): two retained 4 KiB payloads already
+/// made a response no receiver could accept, and every retry rebuilt
+/// the same one.
+pub const SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET: u64 =
+    (net_wire::protocol::MAX_EVENT_SIZE - super::replication::SYNC_RESPONSE_FIXED_BYTES) as u64;
+
+// R-19's 64 MiB hard ceiling is subsumed by the transport budget: an
+// event over the ceiling is refused as EventTooLarge first.
+const _: () = assert!(SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET < CHUNK_MAX_HARD_CEILING_BYTES as u64);
+
 /// Outcome of running [`handle_sync_request`] against a leader's
 /// `RedexFile`. Either a serializable [`SyncResponse`] or a typed
 /// [`SyncNackError`] the coordinator wraps in a `SyncNack` wire
@@ -161,6 +178,18 @@ pub enum ApplyError {
     /// `RedexError` isn't Eq.
     #[error("append failed: {0}")]
     AppendFailed(String),
+    /// The chunk was appended but the durability barrier after it
+    /// failed (BUG_AUDIT_2026_11_14 REPL-08). The file's `next_seq`
+    /// has advanced in memory; only `durable_next` is known to be on
+    /// disk. The caller must not advertise past it until a later sync
+    /// succeeds.
+    #[error("appended, but the durable sync failed (durable through {durable_next}): {detail}")]
+    SyncFailed {
+        /// The tail before this chunk: the highest `next_seq` known durable.
+        durable_next: u64,
+        /// The sync error.
+        detail: String,
+    },
 }
 
 /// Leader-side: given an inbound `SyncRequest`, read the matching
@@ -240,6 +269,8 @@ pub fn handle_sync_request(
     if matches!(request.class, super::bandwidth::BandwidthClass::Background) {
         effective_budget = effective_budget.min(CHUNK_MAX_BACKGROUND_SOFT_CAP_BYTES);
     }
+    // REPL-01: and never more than the transport carries in one event.
+    effective_budget = effective_budget.min(SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET as u32);
 
     // Read a budget-bounded window. Pre-fix this called
     // `file.read_range(since_seq, local_next)` with no cap and culled
@@ -286,19 +317,18 @@ pub fn handle_sync_request(
     let mut out: Vec<SyncEvent> = Vec::new();
     for ev in events {
         let cost = SYNC_EVENT_WIRE_OVERHEAD_BYTES + ev.payload.len() as u64;
-        // R-19: bound oversize-first-event admission by the
-        // hard ceiling. An event whose payload alone exceeds
-        // the 64 MiB hard cap must NACK BadRange — shipping it
-        // costs leader bandwidth + replica memory for a chunk
-        // the receiver may reject anyway, and the path is
-        // already unrecoverable for the requested range.
-        if out.is_empty() && cost > CHUNK_MAX_HARD_CEILING_BYTES as u64 {
+        // REPL-01: a first event the transport cannot carry even on
+        // its own is refused, typed, instead of being shipped into a
+        // packet the replica must drop (and rebuilt on every retry).
+        // This also covers R-19's 64 MiB hard ceiling, which is far
+        // above the transport budget (asserted below).
+        if out.is_empty() && cost > SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET {
             return SyncRequestOutcome::Nack {
-                error_code: SyncNackError::BadRange,
+                error_code: SyncNackError::EventTooLarge,
                 leader_first_retained_seq,
                 detail: format!(
-                    "event at seq {} exceeds hard ceiling ({} bytes > {})",
-                    ev.entry.seq, cost, CHUNK_MAX_HARD_CEILING_BYTES,
+                    "event at seq {} needs {} bytes; a sync response carries at most {}",
+                    ev.entry.seq, cost, SYNC_RESPONSE_TRANSPORT_EVENT_BUDGET,
                 ),
             };
         }
@@ -522,8 +552,10 @@ pub fn apply_sync_response(
     // divergence path above.
     #[cfg(feature = "redex-disk")]
     {
-        file.sync()
-            .map_err(|e| ApplyError::AppendFailed(format!("durable-sync: {e:?}")))?;
+        file.sync().map_err(|e| ApplyError::SyncFailed {
+            durable_next: response.first_seq,
+            detail: format!("{e:?}"),
+        })?;
     }
     // Compute the new tail from the snapshot we already took
     // rather than re-locking via `file.next_seq()`. Pre-fix
@@ -1392,6 +1424,72 @@ mod tests {
     /// empty chunk the replica would retry forever (livelock). The
     /// follow-up request from `first_seq + events.len()` must then
     /// resume cleanly at the next event.
+    /// BUG_AUDIT_2026_11_14 REPL-01: a response always fits one
+    /// subprotocol event, whatever `chunk_max` asked for. The audit's
+    /// trigger: two retained 4 KiB payloads under the default 256 KiB
+    /// budget. Before the fix both went into one response larger than
+    /// the transport's event limit, which no replica could receive.
+    #[test]
+    fn sync_responses_fit_the_transport_event_limit() {
+        let f = build_file("redex/repl01_fit");
+        f.append(&vec![b'a'; 4096]).unwrap();
+        f.append(&vec![b'b'; 4096]).unwrap();
+        let cid = channel_id_for("redex/repl01_fit");
+        let mut since = 0;
+        let mut shipped = 0;
+        while since < 2 {
+            let req = SyncRequest {
+                channel_id: cid,
+                since_seq: since,
+                chunk_max: 256 * 1024,
+                request_id: since,
+                class: Default::default(),
+            };
+            let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
+                panic!("expected a response");
+            };
+            let len = resp.to_bytes().len();
+            assert!(
+                len <= net_wire::protocol::MAX_EVENT_SIZE,
+                "a {len}-byte response exceeds the {}-byte event limit",
+                net_wire::protocol::MAX_EVENT_SIZE
+            );
+            assert!(!resp.events.is_empty(), "each round makes progress");
+            since = resp.first_seq + resp.events.len() as u64;
+            shipped += resp.events.len();
+        }
+        assert_eq!(shipped, 2, "both events replicate, one round each");
+    }
+
+    /// REPL-01: an event the transport cannot carry even alone is refused
+    /// with `EventTooLarge`, not shipped (and not `BadRange`, which would
+    /// make the replica skip it).
+    #[test]
+    fn an_event_too_large_for_the_transport_nacks_event_too_large() {
+        let f = build_file("redex/repl01_too_large");
+        f.append(&vec![b'x'; net_wire::protocol::MAX_EVENT_SIZE])
+            .unwrap();
+        let cid = channel_id_for("redex/repl01_too_large");
+        let req = SyncRequest {
+            channel_id: cid,
+            since_seq: 0,
+            chunk_max: 256 * 1024,
+            request_id: 1,
+            class: Default::default(),
+        };
+        match handle_sync_request(&f, &req, cid) {
+            SyncRequestOutcome::Nack { error_code, .. } => {
+                assert_eq!(error_code, SyncNackError::EventTooLarge)
+            }
+            SyncRequestOutcome::Response(r) => {
+                panic!(
+                    "shipped an undeliverable {}-byte response",
+                    r.to_bytes().len()
+                )
+            }
+        }
+    }
+
     #[test]
     fn oversized_first_event_under_hard_ceiling_still_ships_alone() {
         let f = build_file("redex/oversize_progress");

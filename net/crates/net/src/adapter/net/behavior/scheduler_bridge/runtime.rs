@@ -22,11 +22,11 @@
 //! `WorkflowAdapter`. That keeps this facade pure and testable, and keeps
 //! the bridge from importing the runtime (plan LD 5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::adapter::net::behavior::fold::{IslandId, NodeId};
 use crate::adapter::net::behavior::meshos::{DaemonIntentUpdate, DaemonLifecycleSignal, DaemonRef};
-use crate::adapter::net::cortex::workflow::{ActiveClaim, TaskId, WorkflowState};
+use crate::adapter::net::cortex::workflow::{ActiveClaim, TaskId, TaskStatus, WorkflowState};
 
 use super::claim_registry::ClaimRegistry;
 use super::daemon_ref::daemon_ref;
@@ -72,11 +72,37 @@ where
     out
 }
 
+/// The task a `task/<id>` daemon name refers to.
+fn task_named(name: &str) -> Option<TaskId> {
+    name.strip_prefix("task/")?.parse().ok()
+}
+
 /// The scheduler-bridge runtime facade — owns the [`ClaimRegistry`] and
 /// composes the five projections. The driver loop holds one of these.
+
 #[derive(Debug, Default)]
 pub struct SchedulerBridge {
     claims: ClaimRegistry,
+    /// Crashed tasks whose failure was requested but is not yet folded
+    /// into the workflow state, with whether the failure append succeeded.
+    ///
+    /// BUG_AUDIT_2026_11_14 GANG-03: the driver used to drop a crashed
+    /// task's claim at once. Until the failure folded, the task still
+    /// read Running, so the next tick published an unpinned Run for an
+    /// exclusive-resource task and MeshOS could restart it off its
+    /// island. A failing task now keeps its claim (and its pin) and is
+    /// projected as a pinned Stop, until the failure is applied.
+    failing: HashMap<TaskId, bool>,
+    /// Task → the registered daemon that executes it, and the reverse.
+    ///
+    /// BUG_AUDIT_2026_11_14 GANG-02: the bridge named every task by a
+    /// synthesized `daemon_ref(task)` (a task-domain hash), but a real
+    /// registered daemon's lifecycle events carry its signing key's origin
+    /// hash. A lookup on the full ref never matched, so a real worker's
+    /// start and crash never reached the task. Lifecycle events and
+    /// desired intents are now normalized through this binding.
+    bindings: HashMap<TaskId, DaemonRef>,
+    bound: HashMap<DaemonRef, TaskId>,
 }
 
 impl SchedulerBridge {
@@ -93,8 +119,45 @@ impl SchedulerBridge {
 
     /// Clear `task`'s claim — call on `release_step`. Returns the
     /// released claim, if any. Idempotent.
+    ///
+    /// A pending crash failure is NOT cleared here: only
+    /// [`Self::settle_failures`] does, once the failure is folded. A
+    /// release arriving first would otherwise drop the failure while the
+    /// task still read `Running`, losing its retry (GANG-03).
     pub fn on_released(&mut self, task: TaskId) -> Option<ActiveClaim> {
         self.claims.remove(&daemon_ref(task))
+    }
+
+    /// A crashed task's failure was requested; `appended` says whether
+    /// the append succeeded. The claim is kept until `settle_failures`
+    /// sees the failure applied (GANG-03).
+    pub fn on_fail_requested(&mut self, task: TaskId, appended: bool) {
+        let entry = self.failing.entry(task).or_insert(false);
+        *entry = *entry || appended;
+    }
+
+    /// Release the claims of failing tasks whose failure is now applied
+    /// (the task no longer reads Running), and return those whose
+    /// failure append has not succeeded yet, for the driver to retry.
+    pub fn settle_failures(&mut self, workflow: &WorkflowState) -> Vec<TaskId> {
+        let mut retry = Vec::new();
+        let mut settled = Vec::new();
+        for (&task, &appended) in &self.failing {
+            let running = workflow
+                .get(task)
+                .is_some_and(|s| s.status == TaskStatus::Running);
+            if !running {
+                settled.push(task);
+            } else if !appended {
+                retry.push(task);
+            }
+        }
+        for task in settled {
+            self.failing.remove(&task);
+            self.on_released(task);
+        }
+        retry.sort_unstable();
+        retry
     }
 
     /// The `DaemonIntentUpdate`s to publish this tick (Projection 1 + 2
@@ -108,7 +171,63 @@ impl SchedulerBridge {
     where
         F: Fn(IslandId) -> Option<NodeId>,
     {
-        desired_daemon_intents(workflow, &self.claims, resolve_host)
+        let failing: HashSet<DaemonRef> = self.failing.keys().map(|&t| daemon_ref(t)).collect();
+        let bound: HashMap<DaemonRef, &DaemonRef> = self
+            .bindings
+            .iter()
+            .map(|(&t, d)| (daemon_ref(t), d))
+            .collect();
+        let mut intents = desired_daemon_intents(workflow, &self.claims, resolve_host);
+        for intent in &mut intents {
+            // A failing task is not restarted while its failure folds: Stop,
+            // keeping the claim's pin (GANG-03).
+            if failing.contains(&intent.daemon) {
+                intent.intent = crate::adapter::net::behavior::meshos::DaemonIntent::Stop;
+            }
+            // Name the registered daemon, so MeshOS reconciles the identity
+            // its lifecycle events describe (GANG-02).
+            if let Some(real) = bound.get(&intent.daemon) {
+                intent.daemon = (*real).clone();
+            }
+        }
+        intents
+    }
+
+    /// Bind `task` to the registered daemon that executes it (GANG-02).
+    /// A `Started` event for a daemon named `task/<id>` binds itself; call
+    /// this for a worker registered under any other name.
+    pub fn bind_task_daemon(&mut self, task: TaskId, daemon: DaemonRef) {
+        if let Some(old) = self.bindings.insert(task, daemon.clone()) {
+            self.bound.remove(&old);
+        }
+        // A daemon executes one task: rebinding it moves it, rather than
+        // leaving its old task bound to it too (which emitted two intents
+        // for one daemon).
+        if let Some(previous) = self.bound.insert(daemon, task) {
+            if previous != task {
+                self.bindings.remove(&previous);
+            }
+        }
+    }
+
+    /// The registered daemon bound to `task`, if any.
+    pub fn bound_daemon(&self, task: TaskId) -> Option<&DaemonRef> {
+        self.bindings.get(&task)
+    }
+
+    /// Drop bindings whose task left the workflow.
+    pub fn prune_bindings(&mut self, workflow: &WorkflowState) {
+        let gone: Vec<TaskId> = self
+            .bindings
+            .keys()
+            .copied()
+            .filter(|&t| !workflow.contains(t))
+            .collect();
+        for task in gone {
+            if let Some(daemon) = self.bindings.remove(&task) {
+                self.bound.remove(&daemon);
+            }
+        }
     }
 
     /// Map a daemon lifecycle signal to the workflow transition to apply
@@ -119,14 +238,36 @@ impl SchedulerBridge {
     /// signal the map is rebuilt from `workflow`; a driver processing a
     /// burst can instead call [`build_daemon_task_map`] once and use
     /// [`apply_lifecycle`] directly.
+    ///
+    /// A registered daemon bound to a task (GANG-02) resolves through the
+    /// binding first; a `Started` signal for an unbound daemon named
+    /// `task/<id>` binds it.
     pub fn lifecycle_transition(
-        &self,
+        &mut self,
         signal: &DaemonLifecycleSignal,
         daemon: &DaemonRef,
         workflow: &WorkflowState,
     ) -> Option<LifecycleTransition> {
+        // A registered worker named after its task binds on start, but only
+        // a task not bound yet: any daemon can be named `task/<id>`, and one
+        // that started later must not displace the live worker.
+        if matches!(signal, DaemonLifecycleSignal::Started { .. })
+            && !self.bound.contains_key(daemon)
+        {
+            if let Some(task) = task_named(&daemon.name)
+                .filter(|&t| workflow.contains(t) && !self.bindings.contains_key(&t))
+            {
+                if *daemon != daemon_ref(task) {
+                    self.bind_task_daemon(task, daemon.clone());
+                }
+            }
+        }
         if !signal_implies_transition(signal) {
             return None;
+        }
+        if let Some(&task) = self.bound.get(daemon) {
+            let map = HashMap::from([(daemon.clone(), task)]);
+            return apply_lifecycle(signal, daemon, &map);
         }
         apply_lifecycle(signal, daemon, &build_daemon_task_map(workflow))
     }
@@ -199,7 +340,7 @@ mod tests {
         let seq = wf.submit(1).unwrap();
         wf.wait_for_seq(seq).await.unwrap();
 
-        let bridge = SchedulerBridge::new();
+        let mut bridge = SchedulerBridge::new();
         let crash = DaemonLifecycleSignal::Crashed {
             at: Instant::now(),
             reason: "oom".into(),
@@ -208,5 +349,116 @@ mod tests {
             bridge.lifecycle_transition(&crash, &daemon_ref(1), &wf.state().read()),
             Some(LifecycleTransition::FailStep(1)),
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-02: a real registered worker (its id is
+    /// its signing key's origin hash, not the bridge's synthesized task
+    /// hash) drives its task's lifecycle, and desired intents name it.
+    /// Before the fix its start and crash resolved to no task at all.
+    #[tokio::test]
+    async fn a_registered_workers_lifecycle_reaches_its_task() {
+        use std::time::Instant;
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x5C4E_DB21).await.unwrap();
+        wf.submit(1).unwrap();
+        let seq = wf.start(1).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+
+        let mut bridge = SchedulerBridge::new();
+        let worker = DaemonRef {
+            id: 0xABCD_0001, // an origin hash, not daemon_ref(1).id
+            name: "task/1".into(),
+        };
+        assert_ne!(worker, daemon_ref(1));
+        let at = Instant::now();
+        assert_eq!(
+            bridge.lifecycle_transition(
+                &DaemonLifecycleSignal::Started { at },
+                &worker,
+                &wf.state().read()
+            ),
+            Some(LifecycleTransition::ConfirmRunning(1)),
+        );
+        assert_eq!(
+            bridge.lifecycle_transition(
+                &DaemonLifecycleSignal::Crashed {
+                    at,
+                    reason: "oom".into()
+                },
+                &worker,
+                &wf.state().read()
+            ),
+            Some(LifecycleTransition::FailStep(1)),
+        );
+        let intents = bridge.desired_intents(&wf.state().read(), |_| None);
+        assert!(
+            intents.iter().any(|u| u.daemon == worker),
+            "the desired intent names the registered worker: {intents:?}"
+        );
+    }
+
+    /// GANG-03 review follow-up: a release that lands before the failure
+    /// folds does not drop the pending failure, so its append is retried.
+    #[tokio::test]
+    async fn a_release_before_the_failure_folds_keeps_the_retry() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x5C4E_DB31).await.unwrap();
+        wf.submit(1).unwrap();
+        let seq = wf.start(1).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+
+        let mut bridge = SchedulerBridge::new();
+        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_fail_requested(1, false); // the append failed
+        bridge.on_released(1);
+        assert_eq!(
+            bridge.settle_failures(&wf.state().read()),
+            vec![1],
+            "the task still reads Running, so its failure is retried"
+        );
+    }
+
+    /// GANG-02 review follow-ups: a later daemon named `task/<id>` does not
+    /// displace the bound worker, and rebinding a daemon moves it.
+    #[tokio::test]
+    async fn bindings_are_not_displaced_and_a_rebind_moves() {
+        use std::time::Instant;
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x5C4E_DB32).await.unwrap();
+        wf.submit(1).unwrap();
+        wf.submit(2).unwrap();
+        let seq = wf.start(1).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+
+        let mut bridge = SchedulerBridge::new();
+        let worker = DaemonRef {
+            id: 0xA1,
+            name: "task/1".into(),
+        };
+        let imposter = DaemonRef {
+            id: 0xB2,
+            name: "task/1".into(),
+        };
+        let at = Instant::now();
+        let state = wf.state();
+        bridge.lifecycle_transition(
+            &DaemonLifecycleSignal::Started { at },
+            &worker,
+            &state.read(),
+        );
+        bridge.lifecycle_transition(
+            &DaemonLifecycleSignal::Started { at },
+            &imposter,
+            &state.read(),
+        );
+        assert_eq!(
+            bridge.bound_daemon(1),
+            Some(&worker),
+            "the live worker stays bound"
+        );
+
+        bridge.bind_task_daemon(2, worker.clone());
+        assert_eq!(bridge.bound_daemon(2), Some(&worker));
+        assert_eq!(bridge.bound_daemon(1), None, "the daemon moved to task 2");
     }
 }

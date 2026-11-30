@@ -54,6 +54,50 @@ pub enum GroupHealth {
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 
+/// Unregisters, when dropped, the hosts a group constructor registered,
+/// unless the constructor finished and called [`commit`](Self::commit).
+///
+/// BUG_AUDIT_2026_11_14 CGRP-06: a constructor that failed partway (more
+/// members requested than placement candidates, say) returned through `?`
+/// and left the members it had already registered behind. The caller got
+/// no group object to clean them up through, and a deterministic retry
+/// then collided with them. Only hosts this constructor registered are
+/// tracked: `DaemonRegistry::register` refuses an existing origin, so a
+/// tracked origin is always this call's own.
+pub(crate) struct ConstructionRollback<'a> {
+    registry: &'a crate::adapter::net::compute::registry::DaemonRegistry,
+    registered: Vec<u64>,
+}
+
+impl<'a> ConstructionRollback<'a> {
+    pub(crate) fn new(
+        registry: &'a crate::adapter::net::compute::registry::DaemonRegistry,
+    ) -> Self {
+        Self {
+            registry,
+            registered: Vec::new(),
+        }
+    }
+
+    /// Record a host this constructor registered.
+    pub(crate) fn track(&mut self, origin_hash: u64) {
+        self.registered.push(origin_hash);
+    }
+
+    /// The constructor finished: keep every registered host.
+    pub(crate) fn commit(mut self) {
+        self.registered.clear();
+    }
+}
+
+impl Drop for ConstructionRollback<'_> {
+    fn drop(&mut self) {
+        for origin in self.registered.drain(..) {
+            let _ = self.registry.unregister(origin);
+        }
+    }
+}
+
 /// Errors from group operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupError {
@@ -65,6 +109,15 @@ pub enum GroupError {
     RegistryFailed(String),
     /// Invalid configuration.
     InvalidConfig(String),
+    /// Promotion found no candidate whose replay of the accepted inputs
+    /// succeeded (BUG_AUDIT_2026_11_14 CGRP-04). The group has no
+    /// healthy active; nothing was published as restored.
+    ReplayFailed {
+        /// Group input ordinal whose replay failed on the last candidate.
+        ordinal: u64,
+        /// The delivery error.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for GroupError {
@@ -74,6 +127,9 @@ impl std::fmt::Display for GroupError {
             Self::PlacementFailed(msg) => write!(f, "placement failed: {}", msg),
             Self::RegistryFailed(msg) => write!(f, "registry operation failed: {}", msg),
             Self::InvalidConfig(msg) => write!(f, "invalid config: {}", msg),
+            Self::ReplayFailed { ordinal, reason } => {
+                write!(f, "promotion replay failed at input {ordinal}: {reason}")
+            }
         }
     }
 }
@@ -151,10 +207,13 @@ impl GroupCoordinator {
     /// Route an event to the best available member.
     ///
     /// Returns the `origin_hash` for delivery via `DaemonRegistry::deliver()`.
+    ///
+    /// The lookup reserves nothing (CGRP-01): the caller delivers on its
+    /// own and there is no completion to release a reservation with.
     pub fn route_event(&self, ctx: &RequestContext) -> Result<u64, GroupError> {
         let selection = self
             .lb
-            .select(ctx)
+            .select_unreserved(ctx)
             .map_err(|_| GroupError::NoHealthyMember)?;
 
         self.origin_hash_for_entity_id(&selection.node_id)
@@ -422,6 +481,31 @@ mod tests {
             } else {
                 Some(self.score)
             }
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 CGRP-01: route lookups reserve nothing, so a
+    /// healthy group stays routable however many events it routes. Before
+    /// the fix each lookup reserved a load-balancer connection nothing
+    /// released, and a member stopped being selectable after the default
+    /// 10 000 (`max_connections_per_endpoint`).
+    #[test]
+    fn route_event_does_not_exhaust_member_connections() {
+        let mut coord = GroupCoordinator::new(Strategy::RoundRobin);
+        for index in 0..2u8 {
+            coord.add_member(MemberInfo {
+                index,
+                origin_hash: 0x100 + index as u64,
+                node_id: 0x10 + index as u64,
+                entity_id_bytes: [index + 1; 32],
+                healthy: true,
+            });
+        }
+        let ctx = RequestContext::default();
+        for i in 0..25_000 {
+            coord
+                .route_event(&ctx)
+                .unwrap_or_else(|e| panic!("route {i} failed: {e:?}"));
         }
     }
 

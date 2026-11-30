@@ -65,6 +65,15 @@ export function regionTag(world: string, region: string): string {
 }
 
 /**
+ * The tag a player announces while in a world (see {@link joinWorld}'s
+ * `announce`). Nothing looks it up: like a lobby's seek tag, it says why
+ * the player announces at all.
+ */
+export function worldPlayerTag(world: string): string {
+  return `net-world:${world}:player`;
+}
+
+/**
  * How often region hosts re-announce: an announcement is a lease, held
  * for the leaf's 300 s TTL. 30 s, not 2 s, for the reason
  * `LOBBY_ANNOUNCE_MS` gives: re-announcements flood through the anchor to
@@ -86,7 +95,24 @@ export function announceRegions(
   options: { readonly tags?: readonly string[]; readonly everyMs?: number } = {},
 ): Cancel {
   const tags = [...(options.tags ?? []), ...regions.map(region => regionTag(world, region))];
+  return announceTags(node, tags, options.everyMs ?? REGION_ANNOUNCE_MS).stop;
+}
+
+/**
+ * Announce `tags` now and every `everyMs` (an announcement is a lease); a
+ * failed one is retried on a short doubling backoff. `settled` is called
+ * once, when the first attempt succeeds or fails. `stop` ends it; `idle`
+ * resolves once no announcement is in flight, so a withdrawal that follows
+ * cannot be overtaken by one landing late.
+ */
+function announceTags(
+  node: Pick<WorldNode, 'announce'>,
+  tags: readonly string[],
+  everyMs: number,
+  settled?: () => void,
+): { readonly stop: Cancel; idle(): Promise<void> } {
   let stopped = false;
+  const inFlight = new Set<Promise<void>>();
   // A failed announcement is retried on a short backoff of its own: a
   // region nobody can find for a whole lease refresh is a hole in the map.
   let retry: ReturnType<typeof setTimeout> | null = null;
@@ -97,11 +123,13 @@ export function announceRegions(
       clearTimeout(retry);
       retry = null;
     }
-    void node.announce(tags).then(
+    const sent = node.announce(tags).then(
       () => {
+        settled?.();
         retryMs = ANNOUNCE_RETRY_MS;
       },
       () => {
+        settled?.();
         if (stopped || retry !== null) return;
         retry = setTimeout(() => {
           retry = null;
@@ -111,14 +139,21 @@ export function announceRegions(
         retryMs = Math.min(retryMs * 2, ANNOUNCE_RETRY_MAX_MS);
       },
     );
+    inFlight.add(sent);
+    void sent.finally(() => inFlight.delete(sent));
   };
   once();
-  const timer = setInterval(once, options.everyMs ?? REGION_ANNOUNCE_MS);
+  const timer = setInterval(once, everyMs);
   (timer as { unref?: () => void }).unref?.();
-  return () => {
-    stopped = true;
-    clearInterval(timer);
-    if (retry !== null) clearTimeout(retry);
+  return {
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+      if (retry !== null) clearTimeout(retry);
+    },
+    idle: async () => {
+      await Promise.allSettled([...inFlight]);
+    },
   };
 }
 
@@ -223,6 +258,19 @@ export interface JoinWorldOptions<S extends object, A extends ActionSpec, I exte
   /** Retry an unhosted or failed region this often, ms. Default 2000. */
   readonly retryMs?: number;
   /**
+   * Announce this player, and keep the announcement up while the view is
+   * open (default `true`). A browser host accepts a relayed handshake
+   * only from a peer whose signed announcement it holds, so a player that
+   * has announced nothing cannot join any region (BUG_AUDIT_2026_11_14
+   * WORLD-07). Each region join waits for the first announcement to
+   * settle. `announce` replaces a node's tags: pass the others it should
+   * keep in `tags`, which are announced again on `close()`. `false`
+   * for a node that manages its own announcement.
+   */
+  readonly announce?: boolean;
+  /** Tags announced beside the player's (see `announce`). */
+  readonly tags?: readonly string[];
+  /**
    * How long an entity that vanishes from a region the view still holds
    * stays in the view at its last state, ms. Default 500. A handoff freezes
    * an entity at its source before the destination's replica shows it, and
@@ -274,6 +322,18 @@ export function joinWorld<S extends object, A extends ActionSpec, I extends Inpu
   let position = { x: options.position.x, z: options.position.z };
   let merged: Readonly<Record<string, E>> = {};
   let closed = false;
+  // The player's announcement (WORLD-07), and the first attempt's
+  // settling, which every region join waits for: discovery before connect.
+  const keep = [...(options.tags ?? [])];
+  let announcing: ReturnType<typeof announceTags> | null = null;
+  let firstAnnounce: Promise<void> = Promise.resolve();
+  if (options.announce ?? true) {
+    let settle!: () => void;
+    firstAnnounce = new Promise<void>(resolve => {
+      settle = resolve;
+    });
+    announcing = announceTags(options.node, [...keep, worldPlayerTag(options.world)], REGION_ANNOUNCE_MS, settle);
+  }
   const lingerMs = Math.max(0, options.lingerMs ?? 500);
   // Where each entity in `merged` came from, and entities lingering after
   // vanishing from a held region: their last state and when they vanished.
@@ -362,6 +422,8 @@ export function joinWorld<S extends object, A extends ActionSpec, I extends Inpu
       (entry.retry as { unref?: () => void }).unref?.();
     };
     const attempt = async () => {
+      await firstAnnounce;
+      if (held.get(region) !== entry || closed) return;
       const found = await directory.lookup(region);
       if (held.get(region) !== entry || closed) return;
       if (found.status !== 'hosted') {
@@ -444,6 +506,12 @@ export function joinWorld<S extends object, A extends ActionSpec, I extends Inpu
       if (lingerTimer !== null) clearTimeout(lingerTimer);
       for (const region of [...held.keys()]) release(region);
       listeners.clear();
+      if (announcing !== null) {
+        announcing.stop();
+        await announcing.idle();
+        // Withdraw the player tag, keeping the node's others.
+        await options.node.announce(keep).catch(() => undefined);
+      }
     },
   };
 }

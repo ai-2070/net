@@ -14,6 +14,42 @@ missing method at the call site rather than at install time. Unlike
 `@net-mesh/sdk`, this package never depends on `@net-mesh/core` — see
 the README on why it is a sibling package rather than a sub-path.
 
+## Unreleased — world and netcode fixes from the 2026-11-14 audit
+
+- **`joinWorld` announces the player.** A browser host refuses a relayed
+  handshake from a peer it holds no announcement for, so a fresh player
+  could find every region host and join none. The view now announces
+  `worldPlayerTag(world)` while open, waits for the first announcement
+  before connecting, and withdraws it on `close()`. `announce` replaces a
+  node's tags: pass the others in `tags`, or `announce: false` if the page
+  manages its own announcement.
+- **Two regions on one node no longer both act on one message.** Link
+  frames name their destination region (`t`), and a driver ignores frames
+  for another region. A frame from an older host, which names none, is
+  handled as before on a node with one region, and dropped as
+  `no-destination` on a node with several, where every region would act on
+  it.
+- **`reoffer` is bounded.** An unresolved handoff can be re-offered only
+  while the destination still remembers its decision (counted from the
+  first offer). Past that, `reoffer` rejects and the entity stays frozen
+  for an operator: a re-offer then could make it live twice. One further
+  `giveUpMs` is reserved for delivery, and a handoff stored by an older
+  version (no recorded start) is not re-offered at all.
+- **No answer goes back before it is durable.** After a failed `persist`,
+  every later step persists again before sending, so a duplicate offer or
+  action is no longer answered from memory alone.
+- **Forwarded actions carry the sender's retry horizon** (`g`), and the
+  receiver keeps that action's record at least that long. `actionTiming` is
+  validated like `timing` (`RangeError` unless retention exceeds give-up). A
+  `giveUpMs` above `MAX_ACTION_HORIZON_MS` (now exported), the longest horizon
+  a receiver honours, is refused too.
+- **Netcode.** A stream opener that throws synchronously no longer wedges
+  the player. A client reloaded under the same identity renumbers its
+  inputs above the host's retained boundary
+  (`stats().inputFloorRaises`), and holds its first inputs until the
+  host's first snapshot. JSON snapshots carry the host instance (`h`), so
+  a re-created JSON host is not frozen out by its reset tick counter.
+
 ## 0.45.1 — a closed stream keeps hearing its peer
 
 - **Closing a stream no longer silences its peer.** After `close()`, frames
