@@ -1182,15 +1182,16 @@ impl MeshBlobAdapter {
             // unlinks. The deletion itself runs outside the lock, as
             // holding the index across the unlink would block every
             // read-side registrar on disk I/O.
-            let reserved = self
-                .stripe_index
-                .lock()
-                .reserve_for_gc(&hash, |h| self.chunk_exists(h).unwrap_or(false));
-            if !reserved {
+            let reservation = super::stripe_index::StripeMembershipIndex::reserve_guarded(
+                &self.stripe_index,
+                &hash,
+                |h| self.chunk_exists(h).unwrap_or(false),
+            );
+            let Some(reservation) = reservation else {
                 drop(lifecycle_guard);
                 self.release_hash_lifecycle(&hash, lifecycle);
                 continue;
-            }
+            };
             // BLOB-04: the deletion runs INSIDE the held refcount entry,
             // and the entry goes only once it succeeds (it stays on
             // failure, so the next sweep retries). A concurrent `incr` or
@@ -1213,7 +1214,7 @@ impl MeshBlobAdapter {
                 },
             );
             // Deleted or not, the decision is over: register what waited.
-            self.stripe_index.lock().release_gc_reservation(&hash);
+            drop(reservation);
             let outcome = match deleted {
                 None => None,
                 Some(Err(e)) => {
