@@ -39176,7 +39176,7 @@ impl MeshNode {
     /// full peer scan on a stale addr) and publishes the result for
     /// subsequent packets. `None` when neither resolves: callers drop
     /// rather than bind to a sentinel.
-    #[cfg(feature = "cortex")]
+    #[cfg(any(feature = "cortex", feature = "dataforts"))]
     fn rpc_session_peer(session: &NetSession, ctx: &DispatchCtx) -> Option<u64> {
         let session_id = session.session_id();
         session.cached_node_id().or_else(|| {
