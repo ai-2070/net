@@ -389,7 +389,9 @@ def test_a_retry_pass_skips_a_pin_removed_during_it(plugin):
         promoter.RETRY_MIN_SECONDS = 0
         promoter._failed = {"prov/a", "prov/b"}
         retry = asyncio.ensure_future(promoter._retry_failed_forever())
+        deadline = time.monotonic() + 3.0
         while not described:
+            assert time.monotonic() < deadline, "the retry pass described nothing"
             await asyncio.sleep(0)
         waiting = ({"prov/a", "prov/b"} - set(described)).pop()
         promoter._retire(waiting)

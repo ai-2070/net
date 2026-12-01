@@ -114,3 +114,111 @@ def test_an_async_dispatch_runs_on_the_dispatcher_loop(plugin, monkeypatch):
         _install_registry(monkeypatch, reg)
         dispatch = plugin.provider._hermes_adapters()[1]
         assert asyncio.run(drive(dispatch)), type(reg).__name__
+
+
+def test_a_hung_tool_does_not_hold_up_interpreter_exit(plugin, monkeypatch):
+    """HERMES-03 review follow-up: a tool runs on a daemon thread. The
+    default executor's threads are joined at interpreter exit, so a hung
+    tool there stalls the host's shutdown."""
+    import asyncio
+    import threading
+
+    class Reports(_HermesShapedRegistry):
+        def dispatch(self, name, args, *, scope=None, **kwargs):
+            thread = threading.current_thread()
+            return {"daemon": thread.daemon, "main": thread is threading.main_thread()}
+
+    _install_registry(monkeypatch, Reports([]))
+    dispatch = plugin.provider._hermes_adapters()[1]
+    assert asyncio.run(dispatch("t", {})) == {"daemon": True, "main": False}
+
+
+def test_a_dispatched_tool_sees_the_callers_context(plugin, monkeypatch):
+    """The worker thread runs in a copy of the caller's context."""
+    import asyncio
+    import contextvars
+
+    var = contextvars.ContextVar("v", default="lost")
+
+    class Reads(_HermesShapedRegistry):
+        def dispatch(self, name, args, *, scope=None, **kwargs):
+            return var.get()
+
+    _install_registry(monkeypatch, Reads([]))
+    dispatch = plugin.provider._hermes_adapters()[1]
+
+    async def drive():
+        var.set("kept")
+        return await dispatch("t", {})
+
+    assert asyncio.run(drive()) == "kept"
+
+
+def test_a_tool_error_reaches_the_caller_and_never_the_loop(plugin, monkeypatch):
+    """An ordinary exception propagates as is. SystemExit and
+    KeyboardInterrupt would end the dispatcher loop for every handler, and
+    StopIteration cannot be set on a future (the call would hang)."""
+    import asyncio
+
+    import pytest
+
+    class Raises(_HermesShapedRegistry):
+        def dispatch(self, name, args, *, scope=None, **kwargs):
+            raise args["error"]
+
+    _install_registry(monkeypatch, Raises([]))
+    dispatch = plugin.provider._hermes_adapters()[1]
+
+    async def drive(error):
+        return await asyncio.wait_for(dispatch("t", {"error": error}), timeout=3.0)
+
+    with pytest.raises(ValueError, match="bad"):
+        asyncio.run(drive(ValueError("bad")))
+    for error in (SystemExit(3), KeyboardInterrupt(), StopIteration()):
+        with pytest.raises(RuntimeError, match=type(error).__name__):
+            asyncio.run(drive(error))
+
+
+def test_concurrent_dispatches_are_bounded(plugin, monkeypatch):
+    """Remote callers choose how many invokes are in flight, so the threads
+    are bounded; a cancelled call's slot is released when its tool ends."""
+    import asyncio
+    import threading
+
+    monkeypatch.setattr(plugin.provider, "MAX_CONCURRENT_DISPATCHES", 2)
+    release = threading.Event()
+    lock = threading.Lock()
+    running = peak = 0
+
+    class Counts(_HermesShapedRegistry):
+        def dispatch(self, name, args, *, scope=None, **kwargs):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            release.wait(timeout=3.0)
+            with lock:
+                running -= 1
+            return name
+
+    _install_registry(monkeypatch, Counts([]))
+    dispatch = plugin.provider._hermes_adapters()[1]
+
+    loop_errors = []
+
+    async def drive():
+        asyncio.get_running_loop().set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+        calls = [asyncio.ensure_future(dispatch(str(i), {})) for i in range(5)]
+        while running < 2:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.1)  # a third, unbounded, would have begun
+        assert peak == 2, "more tools ran at once than the bound"
+        calls[0].cancel()
+        await asyncio.sleep(0.1)  # its tool still runs, so its slot is taken
+        assert peak == 2, "a cancelled call released its slot while its tool ran"
+        release.set()
+        return await asyncio.gather(*calls[1:])
+
+    assert asyncio.run(asyncio.wait_for(drive(), timeout=10.0)) == ["1", "2", "3", "4"]
+    assert peak == 2
+    assert loop_errors == [], "a cancelled call's tool must end quietly"

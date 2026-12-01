@@ -239,7 +239,7 @@ Branch `audit-phase-f`, stacked on Phase E.
 - **F3.**
   - HERMES-03: the real registry API; the test needs no wheel and fails with the old adapter.
   - HERMES-05/06/07: one commit, since all three change the same service classes. Five lifecycle tests, all failing with the old `pins.py` and `federate.py`.
-  - The Hermes suite runs in `python-tests`. The floor is 149, the count with the wheel (72 without it).
+  - The Hermes suite runs in `python-tests`. The floor is 153, the count with the wheel (76 without it).
 - **F4.** The race test passes; it fails with the cap enforcement at promotion disabled. The `rtc_admission` floor is 30.
 - **F5.** The header was right; twelve headings lacked the dash. The open-Medium figure is now ~237.
 
