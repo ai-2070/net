@@ -563,6 +563,11 @@ harness = false
 required-features = ["net"]
 
 [[bench]]
+name = "stream_admission"
+harness = false
+required-features = ["net"]
+
+[[bench]]
 name = "cortex"
 harness = false
 required-features = ["cortex", "netdb"]
