@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from typing import Any, Callable, Dict, Optional
 
 from . import naming, node
@@ -124,10 +125,35 @@ class PinPromoter:
         # `added` event arrives for them, so they are retried whenever a name
         # is released.
         self._blocked: set = set()
+        # Approved capabilities whose promotion failed (provider unavailable,
+        # a describe error). The watcher reports approval changes, never
+        # provider recovery, so these are retried on a backoff while still
+        # approved (BUG_AUDIT_2026_11_14 HERMES-05).
+        self._failed: set = set()
+        # Promotions in flight, so the retry task and the watch loop never
+        # promote one capability twice.
+        self._promoting: set = set()
+        # In-flight promotions whose pin was removed while they awaited the
+        # provider. The removal event is one-shot, so the promotion itself
+        # must not register when it resumes.
+        self._withdrawn: set = set()
 
     async def _promote(self, cap_id: str) -> None:
+        if cap_id in self._promoting:
+            # Approved again while its promotion is in flight: that promotion
+            # registers after all.
+            self._withdrawn.discard(cap_id)
+            return
         if cap_id in self._registered:
             return
+        self._promoting.add(cap_id)
+        try:
+            await self._promote_once(cap_id)
+        finally:
+            self._promoting.discard(cap_id)
+            self._withdrawn.discard(cap_id)
+
+    async def _promote_once(self, cap_id: str) -> None:
         # The WHOLE promote is guarded — not just describe. A bad describe
         # response, an invalid schema, or a registry rejection (e.g. a name
         # collision) must not propagate out of the watcher loop and silently
@@ -139,6 +165,11 @@ class PinPromoter:
                 logger.warning(
                     "net plugin: cannot promote %s yet (describe: %s)", cap_id, status
                 )
+                self._note_failed(cap_id)
+                return
+            if cap_id in self._withdrawn:
+                # The pin was removed while describe was in flight.
+                logger.info("net plugin: not promoting %s: its pin was removed", cap_id)
                 return
             schema = build_pinned_schema(cap_id, detail)
             name = schema["name"]
@@ -165,17 +196,29 @@ class PinPromoter:
             )
         except Exception as e:  # noqa: BLE001 — one bad capability must not sink the loop
             logger.warning("net plugin: could not promote %s: %s", cap_id, e)
+            self._note_failed(cap_id)
             return
         self._registered[cap_id] = name
         self._owners[name] = cap_id
         self._blocked.discard(cap_id)
+        self._failed.discard(cap_id)
         # A re-promotion of a capability whose earlier retire failed owns the
         # (replaced) registration again: that stale retire must not remove it.
         self._retiring.pop(name, None)
         logger.info("net plugin: promoted pinned capability %s -> tool %s", cap_id, name)
 
+    def _note_failed(self, cap_id: str) -> None:
+        """Queue a failed promotion for retry, unless its pin was removed
+        while it was in flight: that removal already cleared `_failed`, and
+        re-adding it would retry a revoked pin."""
+        if cap_id not in self._withdrawn:
+            self._failed.add(cap_id)
+
     def _retire(self, cap_id: str) -> None:
         self._blocked.discard(cap_id)
+        self._failed.discard(cap_id)
+        if cap_id in self._promoting:
+            self._withdrawn.add(cap_id)
         name = self._registered.pop(cap_id, None)
         if name is None:
             return
@@ -206,22 +249,74 @@ class PinPromoter:
         for cap_id in list(self._blocked):
             await self._promote(cap_id)
 
+    #: Attempts `retire_all` makes at a deregistration the registry refuses.
+    RETIRE_ATTEMPTS = 3
+    RETIRE_RETRY_SECONDS = 0.05
+
+    def retire_all(self) -> None:
+        """Retire every tool this promoter registered (HERMES-06). Called once
+        the service's loop has stopped, so nothing promotes concurrently, and
+        no later pass retries a refused removal: it is retried here, a bounded
+        number of times."""
+        for cap_id in list(self._registered):
+            self._retire(cap_id)
+        for attempt in range(self.RETIRE_ATTEMPTS):
+            for name, cap_id in list(self._retiring.items()):
+                self._deregister(name, cap_id)
+            if not self._retiring:
+                break
+            if attempt + 1 < self.RETIRE_ATTEMPTS:
+                time.sleep(self.RETIRE_RETRY_SECONDS)
+        else:
+            logger.warning(
+                "net plugin: %d pinned tool(s) still registered after stop: %s",
+                len(self._retiring),
+                sorted(self._retiring),
+            )
+        self._failed.clear()
+        self._blocked.clear()
+
+    async def _retry_failed_forever(self) -> None:
+        """Retry failed promotions of still-approved capabilities, on a
+        doubling backoff between `RETRY_MIN_SECONDS` and `RETRY_MAX_SECONDS`
+        that resets whenever nothing is pending (HERMES-05)."""
+        delay = self.RETRY_MIN_SECONDS
+        while True:
+            await asyncio.sleep(delay)
+            if not self._failed:
+                delay = self.RETRY_MIN_SECONDS
+                continue
+            for cap_id in list(self._failed):
+                # Removed while an earlier entry of this pass was awaited.
+                if cap_id in self._failed:
+                    await self._promote(cap_id)
+            delay = self.RETRY_MIN_SECONDS if not self._failed else min(delay * 2, self.RETRY_MAX_SECONDS)
+
+    #: Backoff bounds for retrying a failed promotion (HERMES-05).
+    RETRY_MIN_SECONDS = 5.0
+    RETRY_MAX_SECONDS = 300.0
+
     async def run(self) -> None:
         """Promote the current snapshot, then apply each subscription delta until
         cancelled. The snapshot + watch is atomic, so nothing is missed between
-        the initial read and the first event."""
+        the initial read and the first event. Promotions that fail are retried
+        beside the watch, as its events only report approval changes."""
         from net_sdk import AsyncPinStore
 
         store = AsyncPinStore(self._path)
         snapshot, watcher = await store.snapshot_and_watch()
-        for cap_id in snapshot:
-            await self._promote(cap_id)
-        async for change in watcher:
-            for cap_id in change.removed:
-                self._retire(cap_id)
-            for cap_id in change.added:
+        retry = asyncio.ensure_future(self._retry_failed_forever())
+        try:
+            for cap_id in snapshot:
                 await self._promote(cap_id)
-            await self._retry_pending()
+            async for change in watcher:
+                for cap_id in change.removed:
+                    self._retire(cap_id)
+                for cap_id in change.added:
+                    await self._promote(cap_id)
+                await self._retry_pending()
+        finally:
+            retry.cancel()
 
 
 class Registrar:
@@ -274,55 +369,96 @@ class PinPromotionService:
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._task: Optional[asyncio.Task] = None
+        # Orders the worker's publication of loop/task against stop()
+        # (HERMES-07).
+        self._lifecycle = threading.Lock()
+        # Held by stop() through its whole teardown, and taken first by
+        # start(): a restart waits until the previous stop has cleared its
+        # handles and retired its tools, so that teardown never touches the
+        # next generation. Order: _teardown, then _lifecycle; the worker
+        # takes only _lifecycle, so stop() can join it while holding this.
+        self._teardown = threading.Lock()
+        self._stop_requested = False
 
     def start(self) -> None:
-        if self._thread is not None:
-            return
+        with self._teardown:
+            # The check, the reset and the thread's publication are one step
+            # against stop(): a stop() between the reset and the publication would
+            # otherwise see no thread, return, and have its request erased.
+            with self._lifecycle:
+                if self._thread is not None:
+                    return
+                # A fresh generation: a stop requested for the previous thread
+                # does not apply to this one.
+                self._stop_requested = False
+                self._thread = threading.Thread(target=self._main, name="net-pin-promoter", daemon=True)
+                self._thread.start()
 
-        def _main() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+    def _main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        # Publish the loop and task, or honour a stop that came first, as
+        # ONE step against stop() (BUG_AUDIT_2026_11_14 HERMES-07). Before,
+        # a stop() that ran before this thread published them saw None,
+        # sent no cancellation, and the loop then ran forever under a
+        # discarded handle.
+        with self._lifecycle:
+            if self._stop_requested:
+                loop.close()
+                return
             self._loop = loop
             task = loop.create_task(self._promoter.run())
             self._task = task
-            try:
-                loop.run_until_complete(task)
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:  # noqa: BLE001 — never crash the host process
-                logger.debug("net plugin: pin promotion loop exited: %s", e)
-            finally:
-                loop.close()
-
-        self._thread = threading.Thread(target=_main, name="net-pin-promoter", daemon=True)
-        self._thread.start()
+        try:
+            loop.run_until_complete(task)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:  # noqa: BLE001 — never crash the host process
+            logger.debug("net plugin: pin promotion loop exited: %s", e)
+        finally:
+            loop.close()
 
     def stop(self) -> None:
-        loop, task = self._loop, self._task
-        # Guard on `is_closed()`: after a prior successful stop the loop is closed,
-        # and `call_soon_threadsafe` on a closed loop raises RuntimeError — so an
-        # unguarded second stop() would blow up a teardown path documented as
-        # idempotent (the plugin's `_shutdown`).
-        if loop is not None and task is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(task.cancel)
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            # Only clear the handle if the thread actually stopped — otherwise a
-            # later start() would see `_thread is None` and spawn a SECOND
-            # promotion loop alongside the still-running one.
-            if self._thread.is_alive():
-                logger.warning(
-                    "net plugin: pin promotion thread did not stop within 2s; "
-                    "keeping the handle so start() won't spawn a second loop"
-                )
-                # Leave _loop/_task intact so a later stop() retries the cancel.
-                return
-            self._thread = None
-        # The thread has stopped (or never started): drop the loop/task handles
-        # too, so a repeat stop() is a clean no-op rather than touching a closed
-        # loop, and a later start() begins from a clean slate.
-        self._loop = None
-        self._task = None
+        with self._teardown:
+            with self._lifecycle:
+                self._stop_requested = True
+                loop, task = self._loop, self._task
+                thread = self._thread
+            # Guard on `is_closed()`: after a prior successful stop the loop is closed,
+            # and `call_soon_threadsafe` on a closed loop raises RuntimeError — so an
+            # unguarded second stop() would blow up a teardown path documented as
+            # idempotent (the plugin's `_shutdown`). The worker's loop may also end
+            # on its own and close after this check; nothing is left to cancel then.
+            if loop is not None and task is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    logger.debug("net plugin: the pin promotion loop had already closed")
+            if thread is not None:
+                thread.join(timeout=2.0)
+                # Only clear the handle if the thread actually stopped — otherwise a
+                # later start() would see `_thread is None` and spawn a SECOND
+                # promotion loop alongside the still-running one.
+                if thread.is_alive():
+                    logger.warning(
+                        "net plugin: pin promotion thread did not stop within 2s; "
+                        "keeping the handle so start() won't spawn a second loop"
+                    )
+                    # Leave _loop/_task intact so a later stop() retries the cancel.
+                    return
+                with self._lifecycle:
+                    if self._thread is thread:
+                        self._thread = None
+            # The thread has stopped (or never started): drop the loop/task handles
+            # too, so a repeat stop() is a clean no-op rather than touching a closed
+            # loop, and a later start() begins from a clean slate.
+            self._loop = None
+            self._task = None
+            # The promoted tools go with the service that owns them
+            # (BUG_AUDIT_2026_11_14 HERMES-06). Left registered, they had no owner:
+            # a later service starts with an empty ownership map and cannot retire
+            # one whose approval was removed meanwhile.
+            self._promoter.retire_all()
 
 
 def start_pin_promotion() -> PinPromotionService:

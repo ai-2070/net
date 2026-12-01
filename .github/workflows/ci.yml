@@ -4305,6 +4305,29 @@ jobs:
           pytest -v -s --timeout=30 --timeout-method=thread \
             --junitxml="$RUNNER_TEMP/python-bindings-junit.xml"
 
+      # === the Hermes plugin (BUG_AUDIT_2026_11_14 remediation, F3) =======
+      # integrations/hermes had a test suite that no CI job ran. It needs
+      # the `net` wheel built above; its conftest puts `net_sdk` on the path
+      # from source. The floor is the with-wheel count: 72 tests run without
+      # the wheel, so a lower floor would pass with every wheel-gated module
+      # (`pytest.importorskip("net")`) skipped by a broken `net` import. It
+      # leaves no room for a skip. A failure fails the step on its own.
+      - name: Hermes plugin tests (floor 149)
+        working-directory: net/crates/net/integrations/hermes
+        env:
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          set -o pipefail
+          pip install pytest-asyncio
+          out=$(python -m pytest -q -p no:cacheprovider --timeout=60 \
+                  --timeout-method=thread tests 2>&1 | tee /dev/stderr)
+          n=$(printf '%s\n' "$out" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | tail -1)
+          echo "hermes plugin tests passed: ${n:-0} (floor 149)"
+          if [ -z "$n" ] || [ "$n" -lt 149 ]; then
+            echo "::error::the Hermes plugin suite passed ${n:-0} tests, floor is 149"
+            exit 1
+          fi
+
       # === the Python org facade witnesses ==
       # The pytest run above EXECUTED the pinned rows; this step PINS them
       # and COUNTS them (CI-1). Before, the pin asserted "15 items / 12
@@ -7128,7 +7151,7 @@ jobs:
             --floor rtc_classifier=2 \
             --floor rtc_admission_probes=11 \
             --floor rtc_signalling=14 \
-            --floor rtc_admission=29 \
+            --floor rtc_admission=30 \
             --floor rtc_anchor_registry=2 \
             --floor rtc_proxy_boundary=2 \
             --floor natsim_browser=49 \
@@ -7155,6 +7178,7 @@ jobs:
           rtc_admission:a_claimant_is_not_promoted_by_another_peers_enrollment
           rtc_admission:an_admitted_outcome_refused_at_the_tenant_cap_reaches_the_client_as_a_refusal
           rtc_admission:a_peer_introduced_through_a_tenanted_session_inherits_its_tenant
+          rtc_admission:two_visitors_racing_for_the_last_slot_admit_exactly_one
           rtc_repairs:scheduled_fire_and_forget_packets_reach_rtc_admission_and_the_peer
           rtc_repairs:the_scheduler_drain_counts_what_it_drops_under_pressure
           rtc_repairs:rtc_admission_pressure_is_retryable_backpressure_not_a_transport_error

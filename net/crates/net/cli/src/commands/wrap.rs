@@ -376,17 +376,22 @@ pub async fn run(
     // it via `RevocationRegistry`).
     if let Some(owner_root_hex) = &args.owner_root {
         let owner_root = parse_owner_root(owner_root_hex)?;
-        let mut gate =
-            DelegationGate::new(owner_root, std::sync::Arc::new(RevocationRegistry::new()))
-                .with_audit(std::sync::Arc::new(|a: &DelegationAudit| {
-                    // Diagnostics on stderr, off the structured stdout stream.
-                    eprintln!(
-                        "net-mesh wrap: delegated invoke admitted — tool={} leaf={} root={}",
-                        a.tool,
-                        hex::encode(a.leaf.as_bytes()),
-                        hex::encode(a.root.as_bytes()),
-                    );
-                }));
+        let mut gate = DelegationGate::new(
+            owner_root,
+            std::sync::Arc::new(RevocationRegistry::new()),
+            // The audience a delegated invoke must be signed for
+            // (DELEGATION-01).
+            mesh.node_id(),
+        )
+        .with_audit(std::sync::Arc::new(|a: &DelegationAudit| {
+            // Diagnostics on stderr, off the structured stdout stream.
+            eprintln!(
+                "net-mesh wrap: delegated invoke admitted — tool={} leaf={} root={}",
+                a.tool,
+                hex::encode(a.leaf.as_bytes()),
+                hex::encode(a.root.as_bytes()),
+            );
+        }));
         // Honor a machine-shared revocation store so an operator can revoke a
         // gateway's access without restarting this provider. Falls back to the
         // per-user default path when the flag is omitted.

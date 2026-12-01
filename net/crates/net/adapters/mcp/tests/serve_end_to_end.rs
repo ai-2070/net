@@ -275,6 +275,7 @@ async fn a_delegated_invoke_admits_via_the_chain_and_audits_the_leaf() {
         DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            host_id,
         )
         .with_audit(Arc::new(move |a: &DelegationAudit| {
             sink_seen.lock().push(a.clone());
@@ -303,7 +304,7 @@ async fn a_delegated_invoke_admits_via_the_chain_and_audits_the_leaf() {
             .expect("clock")
             .as_secs();
         let nonce = attempt + 1;
-        let sig = gateway.sign(&build_challenge("echo", &body, ts, nonce));
+        let sig = gateway.sign(&build_challenge(host_id, "echo", &body, ts, nonce));
         let env = build_envelope(ts, nonce, &sig);
         let opts = CallOptions {
             request_headers: vec![
@@ -380,6 +381,7 @@ async fn the_gateway_auto_attaches_delegation_and_invokes() {
         DelegationGate::new(
             root.entity_id().clone(),
             Arc::new(RevocationRegistry::new()),
+            host_id,
         )
         .with_audit(Arc::new(move |a: &DelegationAudit| {
             sink_seen.lock().push(a.clone());
