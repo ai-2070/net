@@ -623,11 +623,10 @@ async fn rpc02_remote_terminal_wakes_a_parked_client_stream_send() {
         .await
         .expect("call_client_stream");
     call.send(Bytes::from_static(b"a")).await.expect("send a");
-    let refused =
-        tokio::time::timeout(Duration::from_secs(5), call.send(Bytes::from_static(b"b")))
-            .await
-            .expect("a send must not outlive the call's terminal")
-            .expect_err("the call is over");
+    let refused = tokio::time::timeout(Duration::from_secs(5), call.send(Bytes::from_static(b"b")))
+        .await
+        .expect("a send must not outlive the call's terminal")
+        .expect_err("the call is over");
     assert!(
         matches!(&refused, RpcError::ServerError { message, .. } if message == "no thanks"),
         "the send reports the call's own terminal, got {refused:?}",
@@ -677,7 +676,10 @@ async fn rpc03_a_failed_first_client_stream_send_keeps_its_credit() {
     handshake_pair(&caller, &server).await;
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let _serve = server
-        .serve_rpc_client_stream("collect", Arc::new(CollectingHandler { seen: seen.clone() }))
+        .serve_rpc_client_stream(
+            "collect",
+            Arc::new(CollectingHandler { seen: seen.clone() }),
+        )
         .expect("serve_rpc_client_stream");
     let mut call = caller
         .call_client_stream(

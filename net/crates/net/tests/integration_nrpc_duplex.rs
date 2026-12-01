@@ -840,13 +840,11 @@ async fn rpc02_remote_terminal_wakes_a_parked_duplex_send() {
             // Not flow-controlled: nothing parks, so wait for the terminal.
             assert!(stream.next().await.expect("terminal").is_err());
         }
-        let refused = tokio::time::timeout(
-            Duration::from_secs(5),
-            sink.send(Bytes::from_static(b"b")),
-        )
-        .await
-        .expect("a send must not outlive the call's terminal")
-        .expect_err("the call is over");
+        let refused =
+            tokio::time::timeout(Duration::from_secs(5), sink.send(Bytes::from_static(b"b")))
+                .await
+                .expect("a send must not outlive the call's terminal")
+                .expect_err("the call is over");
         assert!(
             matches!(&refused, RpcError::ServerError { message, .. } if message == "no thanks"),
             "the send reports the call's own terminal, got {refused:?}",

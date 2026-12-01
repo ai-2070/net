@@ -9595,8 +9595,7 @@ impl RpcClientPending {
         let kind = classify_streaming_chunk(&resp);
         // Latched before the receive half can observe the terminal, so a
         // caller that saw the stream end never has a later `send` accepted.
-        if let (Some(latch), false) =
-            (send_terminal, matches!(kind, StreamingChunkKind::Continue))
+        if let (Some(latch), false) = (send_terminal, matches!(kind, StreamingChunkKind::Continue))
         {
             latch.latch(&resp);
         }
@@ -12358,8 +12357,10 @@ mod tests {
         for call_id in [72, 73] {
             assert!(
                 wait_until(
-                    || captured.lock().iter().any(|(_, id, resp)| *id == call_id
-                        && resp.status == RpcStatus::Cancelled),
+                    || captured
+                        .lock()
+                        .iter()
+                        .any(|(_, id, resp)| *id == call_id && resp.status == RpcStatus::Cancelled),
                     Duration::from_secs(5),
                 )
                 .await,
