@@ -21,10 +21,12 @@ validated under a real Hermes).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
 import os
+import threading
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .federate import FEDERATED_TOOLSET
@@ -269,6 +271,55 @@ def _registry_entry(registry: Any, name: str) -> Any:
     return dict(getattr(registry, "tools", {}) or {}).get(name)
 
 
+#: Local tools running at once for remote callers, who choose how many
+#: invokes are in flight. Further ones wait their turn.
+MAX_CONCURRENT_DISPATCHES = 32
+
+
+async def _run_on_daemon_thread(slots: asyncio.Semaphore, fn: Any, *args: Any) -> Any:
+    """`fn(*args)` on a daemon thread, in a copy of this context.
+
+    Not `asyncio.to_thread`: the default executor's threads are joined at
+    interpreter exit, so a hung tool would stall the host's shutdown. The slot
+    is held until `fn` ends, even when this call is cancelled first.
+    """
+    await slots.acquire()
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    context = contextvars.copy_context()
+
+    def finish(result: Any, error: Optional[BaseException]) -> None:
+        slots.release()
+        if future.done():  # cancelled meanwhile
+            return
+        if error is None:
+            future.set_result(result)
+        elif isinstance(error, Exception) and not isinstance(error, StopIteration):
+            future.set_exception(error)
+        else:
+            # SystemExit / KeyboardInterrupt would end the shared loop, and a
+            # future refuses StopIteration.
+            future.set_exception(RuntimeError(f"tool raised {error!r}"))
+
+    def work() -> None:
+        result, error = None, None
+        try:
+            result = context.run(fn, *args)
+        except BaseException as e:  # noqa: BLE001 — reported to the caller
+            error = e
+        try:
+            loop.call_soon_threadsafe(finish, result, error)
+        except RuntimeError:
+            logger.debug("net plugin: a tool finished after its loop had closed")
+
+    try:
+        threading.Thread(target=work, name="net-local-tool", daemon=True).start()
+    except BaseException:
+        slots.release()
+        raise
+    return await future
+
+
 def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
     """Build the (list_tools, dispatch, approve, is_dangerous) seams from
     Hermes's own APIs. **Real-Hermes integration point** — the exact registry /
@@ -300,6 +351,8 @@ def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
             specs.append((name, description, params))
         return specs
 
+    slots = asyncio.Semaphore(MAX_CONCURRENT_DISPATCHES)
+
     async def dispatch(name: str, args: Dict[str, Any]) -> Any:
         # Run the tool through Hermes's own dispatch so provider-local semantics
         # (working dir, credentials, event loop) match a local call exactly.
@@ -307,11 +360,13 @@ def _hermes_adapters() -> Tuple[ListTools, Dispatch, Approve, IsDangerous]:
         # itself and returns the normalized result). This runs on the
         # binding's one dispatcher loop, shared by every inbound handler, so
         # it goes to a worker thread: a long tool would stall them all. An
-        # older or wrapped registry may return an awaitable; it is awaited
-        # here, and a coroutine-function `dispatch` is called here too.
+        # older or wrapped registry may be asynchronous: a coroutine-function
+        # `dispatch` is called here, and a coroutine returned by a plain one is
+        # awaited here. A plain one that creates a Task or Future itself is
+        # not supported: the worker thread has no event loop.
         if inspect.iscoroutinefunction(registry.dispatch):
             return await registry.dispatch(name, args)
-        result = await asyncio.to_thread(registry.dispatch, name, args)
+        result = await _run_on_daemon_thread(slots, registry.dispatch, name, args)
         if inspect.isawaitable(result):
             result = await result
         return result
