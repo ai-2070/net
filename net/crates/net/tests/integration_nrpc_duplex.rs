@@ -715,3 +715,188 @@ async fn a_completed_streaming_call_does_not_disturb_a_later_duplex() {
 
     assert_eq!(collected, vec!["echo:one", "total:1"]);
 }
+
+/// Emits `n` responses as soon as it is called, through the waiting send, so
+/// nothing is lost to the bounded sink while the window is dry.
+struct EmitManyHandler {
+    n: usize,
+}
+
+#[async_trait::async_trait]
+impl RpcDuplexHandler for EmitManyHandler {
+    async fn call(
+        &self,
+        _ctx: RpcStreamingContext,
+        mut requests: RequestStream,
+        responses: RpcResponseSink,
+    ) -> Result<(), RpcHandlerError> {
+        for i in 0..self.n {
+            responses.send(format!("r-{i}").into_bytes());
+        }
+        while requests.next().await.is_some() {}
+        Ok(())
+    }
+}
+
+/// RPC-01 — consuming duplex responses replenishes a finite response window,
+/// whole or split. Pre-fix the receive half never granted: with a window of
+/// one, the second chunk never arrived.
+#[tokio::test]
+async fn rpc01_consuming_responses_replenishes_the_window() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_duplex("many", Arc::new(EmitManyHandler { n: 5 }))
+        .expect("serve_rpc_duplex");
+
+    for (window, split) in [(1u32, false), (1, true), (3, false)] {
+        let mut call = caller
+            .call_duplex(
+                server.node_id(),
+                "many",
+                CallOptions {
+                    stream_window_initial: Some(window),
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .expect("call_duplex");
+        call.send(Bytes::from_static(b"go")).await.expect("send");
+
+        let collect = async {
+            let mut got = Vec::new();
+            if split {
+                let (sink, mut stream) = call.into_split();
+                while got.len() < 5 {
+                    got.push(stream.next().await.expect("chunk").expect("ok"));
+                }
+                sink.finish_sending().await.expect("finish_sending");
+                assert!(stream.next().await.is_none(), "clean end");
+            } else {
+                while got.len() < 5 {
+                    got.push(call.next().await.expect("chunk").expect("ok"));
+                }
+                call.finish_sending().await.expect("finish_sending");
+                assert!(call.next().await.is_none(), "clean end");
+            }
+            got
+        };
+        let got = tokio::time::timeout(Duration::from_secs(10), collect)
+            .await
+            .unwrap_or_else(|_| panic!("window {window} (split: {split}) ran dry and stayed dry"));
+        let got: Vec<_> = got.iter().map(|b| b.to_vec()).collect();
+        let want: Vec<_> = (0..5).map(|i| format!("r-{i}").into_bytes()).collect();
+        assert_eq!(got, want);
+    }
+}
+
+/// Waits, then fails the call without reading a single request chunk — so it
+/// never grants an upload credit.
+struct RejectLaterHandler;
+
+#[async_trait::async_trait]
+impl RpcDuplexHandler for RejectLaterHandler {
+    async fn call(
+        &self,
+        _ctx: RpcStreamingContext,
+        _requests: RequestStream,
+        _responses: RpcResponseSink,
+    ) -> Result<(), RpcHandlerError> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Err(RpcHandlerError::Application {
+            code: 0x8001,
+            message: "no thanks".into(),
+        })
+    }
+}
+
+/// RPC-02 — a remote terminal wakes an upload parked on credit, and the call
+/// refuses every later send with that terminal. Pre-fix the send hung.
+#[tokio::test]
+async fn rpc02_remote_terminal_wakes_a_parked_duplex_send() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_duplex("reject", Arc::new(RejectLaterHandler))
+        .expect("serve_rpc_duplex");
+
+    for window in [Some(1), None] {
+        let call = caller
+            .call_duplex(
+                server.node_id(),
+                "reject",
+                CallOptions {
+                    request_window_initial: window,
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .expect("call_duplex");
+        let (mut sink, mut stream) = call.into_split();
+        sink.send(Bytes::from_static(b"a")).await.expect("send a");
+        if window.is_none() {
+            // Not flow-controlled: nothing parks, so wait for the terminal.
+            assert!(stream.next().await.expect("terminal").is_err());
+        }
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            sink.send(Bytes::from_static(b"b")),
+        )
+        .await
+        .expect("a send must not outlive the call's terminal")
+        .expect_err("the call is over");
+        assert!(
+            matches!(&refused, RpcError::ServerError { message, .. } if message == "no thanks"),
+            "the send reports the call's own terminal, got {refused:?}",
+        );
+        // Latched: again, and at once.
+        assert!(sink.send(Bytes::from_static(b"c")).await.is_err());
+        if window.is_some() {
+            // The receive half still gets its terminal.
+            assert!(stream.next().await.expect("terminal").is_err());
+        }
+    }
+}
+
+/// RPC-03 — a send whose publication fails gives its credit back. Pre-fix the
+/// only credit of a window-one call was spent by the failure, the server never
+/// saw the call, and the retry waited forever.
+#[tokio::test]
+async fn rpc03_a_failed_first_duplex_send_keeps_its_credit() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_duplex("echo", Arc::new(EchoDuplexHandler))
+        .expect("serve_rpc_duplex");
+    let mut call = caller
+        .call_duplex(
+            server.node_id(),
+            "echo",
+            CallOptions {
+                request_window_initial: Some(1),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_duplex");
+
+    // Larger than any single packet: refused before anything is published.
+    call.send(Bytes::from(vec![0u8; 1 << 20]))
+        .await
+        .expect_err("an oversized publish is refused");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        call.send(Bytes::from_static(b"small")),
+    )
+    .await
+    .expect("the failed send must not have spent the only credit")
+    .expect("retry");
+    call.finish_sending().await.expect("finish_sending");
+    assert_eq!(
+        call.next().await.expect("echo").expect("ok"),
+        Bytes::from_static(b"echo:small"),
+    );
+}

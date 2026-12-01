@@ -9004,9 +9004,12 @@ enum PendingEntry {
     /// calls use the [`PendingEntry::Duplex`] variant instead,
     /// since they receive many response chunks rather than one
     /// terminal payload.
+    ///
+    /// `send_terminal` latches the terminal for the upload half (RPC-02).
     ClientStreaming {
         terminal_tx: tokio::sync::oneshot::Sender<RpcResponsePayload>,
         grant_tx: tokio::sync::mpsc::UnboundedSender<u32>,
+        send_terminal: Arc<StreamSendTerminal>,
     },
     /// Duplex call — many request chunks out, many response
     /// chunks in. Two senders, same shape as `ClientStreaming`
@@ -9023,10 +9026,35 @@ enum PendingEntry {
     ///   `deliver_grant` when REQUEST_GRANT events arrive.
     ///
     /// Bidi streaming plan (Phase D).
+    ///
+    /// `send_terminal` latches the terminal for the upload half (RPC-02).
     Duplex {
         chunks_tx: tokio::sync::mpsc::UnboundedSender<StreamItem>,
         grant_tx: tokio::sync::mpsc::UnboundedSender<u32>,
+        send_terminal: Arc<StreamSendTerminal>,
     },
+}
+
+/// The terminal a client-streaming / duplex call ended with, as the UPLOAD
+/// half sees it (RPC-02). The terminal itself is delivered to the receive
+/// half; without this latch a `send` parked on credit had nothing to wake
+/// with, and a later `send` had nothing to refuse with. Set once, before the
+/// entry's `grant_tx` drops — so a sender woken by the closed credit
+/// semaphore always finds it.
+#[derive(Debug, Default)]
+pub(crate) struct StreamSendTerminal(std::sync::OnceLock<RpcResponsePayload>);
+
+impl StreamSendTerminal {
+    fn latch(&self, resp: &RpcResponsePayload) {
+        if self.0.get().is_none() {
+            let _ = self.0.set(resp.clone());
+        }
+    }
+
+    /// The terminal, once the call has one.
+    pub(crate) fn get(&self) -> Option<&RpcResponsePayload> {
+        self.0.get()
+    }
 }
 
 /// The terminal one local cancellation delivers (SDK-2): the frozen
@@ -9082,11 +9110,23 @@ impl PendingEntry {
             PendingEntry::Streaming(tx) => {
                 let _ = tx.send(StreamItem::Error(local_cancellation_payload()));
             }
-            PendingEntry::Duplex { chunks_tx, .. } => {
-                let _ = chunks_tx.send(StreamItem::Error(local_cancellation_payload()));
+            PendingEntry::Duplex {
+                chunks_tx,
+                send_terminal,
+                ..
+            } => {
+                let resp = local_cancellation_payload();
+                send_terminal.latch(&resp);
+                let _ = chunks_tx.send(StreamItem::Error(resp));
             }
-            PendingEntry::ClientStreaming { terminal_tx, .. } => {
-                let _ = terminal_tx.send(local_cancellation_payload());
+            PendingEntry::ClientStreaming {
+                terminal_tx,
+                send_terminal,
+                ..
+            } => {
+                let resp = local_cancellation_payload();
+                send_terminal.latch(&resp);
+                let _ = terminal_tx.send(resp);
             }
         }
     }
@@ -9279,8 +9319,25 @@ impl RpcClientPending {
         tokio::sync::oneshot::Receiver<RpcResponsePayload>,
         tokio::sync::mpsc::UnboundedReceiver<u32>,
     ) {
+        let (terminal_rx, grant_rx, _) =
+            self.register_client_streaming_latched(call_id, target_node);
+        (terminal_rx, grant_rx)
+    }
+
+    /// [`Self::register_client_streaming`] plus the upload half's terminal
+    /// latch.
+    pub(crate) fn register_client_streaming_latched(
+        &self,
+        call_id: u64,
+        target_node: super::super::behavior::placement::NodeId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<RpcResponsePayload>,
+        tokio::sync::mpsc::UnboundedReceiver<u32>,
+        Arc<StreamSendTerminal>,
+    ) {
         let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
         let (grant_tx, grant_rx) = tokio::sync::mpsc::unbounded_channel();
+        let send_terminal = Arc::new(StreamSendTerminal::default());
         self.senders.insert(
             call_id,
             (
@@ -9288,10 +9345,11 @@ impl RpcClientPending {
                 PendingEntry::ClientStreaming {
                     terminal_tx,
                     grant_tx,
+                    send_terminal: Arc::clone(&send_terminal),
                 },
             ),
         );
-        (terminal_rx, grant_rx)
+        (terminal_rx, grant_rx, send_terminal)
     }
 
     /// Register a duplex entry for `call_id`. Returns BOTH a
@@ -9314,8 +9372,23 @@ impl RpcClientPending {
         tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
         tokio::sync::mpsc::UnboundedReceiver<u32>,
     ) {
+        let (chunks_rx, grant_rx, _) = self.register_duplex_latched(call_id, target_node);
+        (chunks_rx, grant_rx)
+    }
+
+    /// [`Self::register_duplex`] plus the upload half's terminal latch.
+    pub(crate) fn register_duplex_latched(
+        &self,
+        call_id: u64,
+        target_node: super::super::behavior::placement::NodeId,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
+        tokio::sync::mpsc::UnboundedReceiver<u32>,
+        Arc<StreamSendTerminal>,
+    ) {
         let (chunks_tx, chunks_rx) = tokio::sync::mpsc::unbounded_channel();
         let (grant_tx, grant_rx) = tokio::sync::mpsc::unbounded_channel();
+        let send_terminal = Arc::new(StreamSendTerminal::default());
         self.senders.insert(
             call_id,
             (
@@ -9323,10 +9396,11 @@ impl RpcClientPending {
                 PendingEntry::Duplex {
                     chunks_tx,
                     grant_tx,
+                    send_terminal: Arc::clone(&send_terminal),
                 },
             ),
         );
-        (chunks_rx, grant_rx)
+        (chunks_rx, grant_rx, send_terminal)
     }
 
     /// Drop the pending entry for `call_id`, delivering the typed
@@ -9460,9 +9534,9 @@ impl RpcClientPending {
                 // Terminal RESPONSE for a client-streaming /
                 // duplex call. Same delivery shape as Unary —
                 // complete the oneshot, remove the entry. The
-                // grant_tx half drops with the entry, which is
-                // fine (no more grants will arrive after the
-                // terminal frame).
+                // grant_tx half drops with the entry — no more
+                // grants will arrive after the terminal frame — and
+                // that is what wakes a credit-parked `send` (RPC-02).
                 drop(entry);
                 if let Some((
                     _,
@@ -9470,25 +9544,37 @@ impl RpcClientPending {
                         _,
                         PendingEntry::ClientStreaming {
                             terminal_tx,
-                            grant_tx: _,
+                            grant_tx,
+                            send_terminal,
                         },
                     ),
                 )) = self.senders.remove(&call_id)
                 {
+                    send_terminal.latch(&resp);
                     let _ = terminal_tx.send(resp);
+                    // Last: dropping it wakes a `send` parked on credit.
+                    drop(grant_tx);
                 }
             }
             (_, PendingEntry::Streaming(tx)) => {
                 let tx = tx.clone();
                 drop(entry);
-                self.dispatch_streaming_chunk(&tx, resp, call_id);
+                self.dispatch_streaming_chunk(&tx, None, resp, call_id);
             }
-            (_, PendingEntry::Duplex { chunks_tx, .. }) => {
+            (
+                _,
+                PendingEntry::Duplex {
+                    chunks_tx,
+                    send_terminal,
+                    ..
+                },
+            ) => {
                 // Same dispatch logic as Streaming — duplex
                 // response side IS a multi-chunk stream.
                 let tx = chunks_tx.clone();
+                let send_terminal = Arc::clone(send_terminal);
                 drop(entry);
-                self.dispatch_streaming_chunk(&tx, resp, call_id);
+                self.dispatch_streaming_chunk(&tx, Some(&send_terminal), resp, call_id);
             }
         }
     }
@@ -9502,10 +9588,18 @@ impl RpcClientPending {
     fn dispatch_streaming_chunk(
         &self,
         tx: &tokio::sync::mpsc::UnboundedSender<StreamItem>,
+        send_terminal: Option<&StreamSendTerminal>,
         resp: RpcResponsePayload,
         call_id: u64,
     ) {
         let kind = classify_streaming_chunk(&resp);
+        // Latched before the receive half can observe the terminal, so a
+        // caller that saw the stream end never has a later `send` accepted.
+        if let (Some(latch), false) =
+            (send_terminal, matches!(kind, StreamingChunkKind::Continue))
+        {
+            latch.latch(&resp);
+        }
         match kind {
             StreamingChunkKind::Continue => {
                 let _ = tx.send(StreamItem::Chunk(resp.body));
