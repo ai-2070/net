@@ -3688,10 +3688,29 @@ struct StreamCallRegistration {
 
 impl StreamCallRegistration {
     fn complete(&self) {
-        self.in_flight.lock().remove(&self.key);
         if let Some(flow_control) = self.flow_control.as_ref() {
             flow_control.lock().remove(&self.key);
         }
+        self.complete_call();
+    }
+
+    /// [`Self::complete`] for a running call, which knows the response
+    /// window it installed (`flow_sem`) and removes only that exact entry:
+    /// a public CANCEL frees the key while the supervisor is still tearing
+    /// down, so a re-REQUEST may already have installed its own window.
+    fn complete_owning(&self, flow_sem: Option<&Arc<tokio::sync::Semaphore>>) {
+        if let (Some(flow_control), Some(own)) = (self.flow_control.as_ref(), flow_sem) {
+            let mut map = flow_control.lock();
+            if map.get(&self.key).is_some_and(|sem| Arc::ptr_eq(sem, own)) {
+                map.remove(&self.key);
+            }
+        }
+        self.complete_call();
+    }
+
+    /// Everything but the response window.
+    fn complete_call(&self) {
+        self.in_flight.lock().remove(&self.key);
         self.protected.remove(&self.key);
         if let Some(senders) = self.senders.as_ref() {
             senders.lock().remove(&self.key);
@@ -3795,6 +3814,27 @@ fn stream_terminal_payload(reason: &StreamTerminalReason) -> RpcResponsePayload 
             headers: vec![],
             body: Bytes::from_static(b"response pump failed"),
         },
+    }
+}
+
+/// [`stream_terminal_payload`] for a PUBLIC duplex call: the same statuses,
+/// with the diagnostics that path has always put on the wire (the
+/// cross-language streaming vectors pin the CANCEL one).
+fn public_duplex_terminal_payload(reason: &StreamTerminalReason) -> RpcResponsePayload {
+    let (status, body): (RpcStatus, &'static [u8]) = match reason {
+        StreamTerminalReason::Cancelled => (
+            RpcStatus::Cancelled,
+            b"server observed CANCEL during duplex handler execution",
+        ),
+        StreamTerminalReason::Timeout => {
+            (RpcStatus::Timeout, b"duplex handler deadline_ns exceeded")
+        }
+        other => return stream_terminal_payload(other),
+    };
+    RpcResponsePayload {
+        status,
+        headers: vec![],
+        body: Bytes::from_static(body),
     }
 }
 
@@ -6149,6 +6189,11 @@ async fn run_stream_call_supervisor(
     }
     let handler_started = std::time::Instant::now();
     let cancel_token = handler.cancellation();
+    // A PUBLIC duplex handler may close its response half (drop the sink)
+    // and go on reading its uploads: the pump's clean exit is half-close
+    // there, not the end of the call. It also keeps its own wire
+    // diagnostics (`public_duplex_terminal_payload`).
+    let public_duplex = cancel_wins && matches!(handler, SupervisedHandler::Duplex(..));
 
     // The sink + pump pair (§2.2). Bounded at
     // STREAMING_PUMP_CAPACITY. The pump pays one flow-control credit
@@ -6183,12 +6228,16 @@ async fn run_stream_call_supervisor(
             };
             let Some(chunk) = next else { break };
             if let Some(sem) = pump_flow.as_ref() {
-                let permit = match sem.clone().acquire_owned().await {
-                    Ok(p) => p,
+                match sem.clone().acquire_owned().await {
+                    Ok(permit) => permit.forget(),
+                    // A public CANCEL closed the window: nobody reads these
+                    // chunks any more. Discard rather than stop — the
+                    // handler is cancelled cooperatively, and a closed queue
+                    // would read as the pump failing under it.
+                    Err(_) if cancel_wins => continue,
                     // Semaphore closed by retirement: stop publishing.
                     Err(_) => break,
-                };
-                permit.forget();
+                }
             }
             // CORE-2 publish barrier: a retirement terminal commits
             // under `record`'s lock (`StreamCallRecord::retire`), and this
@@ -6257,6 +6306,10 @@ async fn run_stream_call_supervisor(
     // chunks were lost either way.
     let mut pump_failed = false;
 
+    let mut expired_at_spawn = deadline
+        .as_ref()
+        .filter(|(at, _)| cancel_wins && *at <= tokio::time::Instant::now())
+        .map(|(_, reason)| reason.clone());
     let sleep = async {
         match deadline {
             Some((at, reason)) => {
@@ -6273,7 +6326,13 @@ async fn run_stream_call_supervisor(
     // The persistent select! (§2.2): handler / pump / sleep_until /
     // retire — and it STAYS in the loop after the handler returns.
     let forced: Option<StreamTerminalReason> = loop {
-        if pump_done {
+        // A PUBLIC deadline already past when the call was spawned never
+        // runs the handler: a fresh timer is not ready on its first poll.
+        // (A protected opening is refused before it gets here.)
+        if let Some(reason) = expired_at_spawn.take() {
+            break Some(reason);
+        }
+        if pump_done && (handler_done || pump_failed || !public_duplex) {
             break None;
         }
         tokio::select! {
@@ -6417,7 +6476,7 @@ async fn run_stream_call_supervisor(
     // Single removal point (§2.4's `complete`): the in-flight token,
     // the flow semaphore and the protected record leave together, so a
     // stale GRANT/CANCEL after this point misses every map.
-    registration.complete();
+    registration.complete_owning(flow_sem.as_ref());
 
     // §2.8 — exactly one terminal, AFTER pump stop, handed to the
     // response-emitter seam. The handoff is non-blocking — the model's
@@ -6429,7 +6488,11 @@ async fn run_stream_call_supervisor(
     // `Refused` / `Unreachable` dispositions become distinguishable at
     // the bounded `RpcResponseJob` drainer / route layer (slice 1.5's
     // seam). Pump stop already ordered this behind every chunk emit.
-    let terminal = stream_terminal_payload(&reason);
+    let terminal = if public_duplex {
+        public_duplex_terminal_payload(&reason)
+    } else {
+        stream_terminal_payload(&reason)
+    };
     tokio::spawn(emit(from_node, caller_origin, call_id, terminal));
     record
         .lock()
@@ -7119,13 +7182,13 @@ impl RpcServerStreamingFold {
                 if let Some(token) = self.in_flight.lock().remove(&key) {
                     token.cancel();
                 }
-                // Also drop the flow-control entry — the supervisor's
-                // terminal cleanup will run too, but doing
-                // it here makes the CANCEL path immediately stop
-                // refilling the pump (the pending `acquire().await`
-                // will resolve once the semaphore is dropped or
-                // when the task exits).
-                self.flow_control.lock().remove(&key);
+                // Also drop the flow-control entry and CLOSE its
+                // semaphore. Dropping the map's clone alone wakes nothing:
+                // the pump holds its own, so a pump parked on credit stayed
+                // parked for good after the caller left (RPC-07).
+                if let Some(sem) = self.flow_control.lock().remove(&key) {
+                    sem.close();
+                }
             }
             DISPATCH_RPC_STREAM_GRANT => {
                 // Add credit to the per-call semaphore. Silently
@@ -8483,18 +8546,6 @@ impl RpcDuplexFold {
                     meta.seq_or_ts,
                 );
 
-                // Build the per-call response-side mpsc (existing
-                // server-streaming-response pattern). The handler
-                // writes chunks to the sink; the pump task drains
-                // the receiver and publishes RESPONSE events.
-                let (resp_tx, mut resp_rx) =
-                    tokio::sync::mpsc::channel::<ChargedChunk>(STREAMING_PUMP_CAPACITY);
-                let response_sink = RpcResponseSink {
-                    inner: resp_tx,
-                    metrics: self.metrics.clone(),
-                    byte_charge: None,
-                    gate: None,
-                };
                 // C8 (Stage 2 slice 2.3, Q3's approved public change): the
                 // caller's opted-in response window
                 // (`nrpc-stream-window-initial`) is HONORED on the public
@@ -8524,210 +8575,46 @@ impl RpcDuplexFold {
                     cancellation.clone(),
                     trace_context,
                 );
-                let handler = self.handler.clone();
-                let emit = self.emit.clone();
-                let in_flight = self.in_flight.clone();
-                let senders = self.senders.clone();
-                let caller_origin = meta.origin_hash;
-                let call_id = meta.seq_or_ts;
-                let cancel_probe = cancellation.clone();
-                let cancel_for_deadline = cancellation.clone();
-                let metrics = self.metrics.clone();
-
-                // Pump: drains resp_rx, emits per-chunk RESPONSE
-                // events with `nrpc-streaming: continue`. C8 (Stage 2
-                // slice 2.3): one flow-control credit per chunk when the
-                // caller opted in (the SS pump's acquire clause).
-                let pump_emit = emit.clone();
-                let pump_metrics = metrics.clone();
-                let pump_flow = flow_sem.clone();
-                // Resolves `true` when a chunk could not be sent (AIB-3):
-                // the pump stops there, tells the handler to stop, and the
-                // call ends `PumpFailed` instead of publishing over a gap.
-                let pump_cancel = cancellation.clone();
-                let pump = tokio::spawn(async move {
-                    while let Some(chunk) = resp_rx.recv().await {
-                        if let Some(sem) = pump_flow.as_ref() {
-                            match sem.clone().acquire_owned().await {
-                                Ok(permit) => permit.forget(),
-                                // Semaphore closed by retirement: stop
-                                // publishing (the SS pump's `Err(_) =>
-                                // break` clause).
-                                Err(_) => break,
-                            }
-                        }
-                        if let Some(m) = pump_metrics.as_ref() {
-                            m.streaming_chunks_emitted_total
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let resp = RpcResponsePayload {
-                            status: RpcStatus::Ok,
-                            headers: vec![(
-                                HEADER_NRPC_STREAMING.to_string(),
-                                HEADER_NRPC_STREAMING_CONTINUE.to_vec(),
-                            )],
-                            body: chunk.body,
-                        };
-                        let chunk_permit = chunk.permit;
-                        let sent = pump_emit(from_node, caller_origin, call_id, resp).await;
-                        // §2.7: publishing releases the item's byte
-                        // reservation (none today — the duplex response
-                        // sink is public — but the discipline is shared).
-                        if let Some(shared) = chunk_permit {
-                            if let Some(permit) = shared.take() {
-                                permit.release();
-                            }
-                        }
-                        if !sent {
-                            pump_cancel.cancel();
-                            return true;
-                        }
-                    }
-                    false
+                // One deadline and one cancellation lifetime cover the
+                // handler AND the pump (RPC-07): the pre-fix public path
+                // bounded the handler only, then awaited a pump that can be
+                // parked on credit the caller never sends. Public policy is
+                // the SS fold's: a nonzero `deadline_ns` is enforced (C6)
+                // with a `Timeout` terminal (C7), `0` means no deadline, a
+                // caller CANCEL wins, and there is no retire signal or
+                // producer gate. The supervisor's completion removes every
+                // per-call map entry, the response window included (RPC-08).
+                let deadline = (deadline_ns != 0).then(|| {
+                    let now_ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    let remaining = deadline_ns.saturating_sub(now_ns);
+                    (
+                        tokio::time::Instant::now() + std::time::Duration::from_nanos(remaining),
+                        StreamTerminalReason::Timeout,
+                    )
                 });
-
-                tokio::spawn(async move {
-                    if let Some(m) = metrics.as_ref() {
-                        m.handler_invocations_total
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        m.handler_in_flight
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    let handler_started = std::time::Instant::now();
-                    // Same deadline guard as the client-streaming
-                    // fold: force-drop the handler future at
-                    // deadline_ns so an orphaned request stream
-                    // can't hang the call. `0` means no deadline.
-                    let call_fut = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                        handler.call(ctx, request_stream, response_sink),
-                    ));
-                    // C7 (Q3): a deadline expiry's terminal is typed
-                    // `Timeout` — recorded so the terminal selection can
-                    // distinguish the deadline's own cancel signal from a
-                    // caller CANCEL (CANCEL-wins preserved).
-                    let mut deadline_expired: Option<String> = None;
-                    let outcome = if deadline_ns > 0 {
-                        let now_ns = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos() as u64)
-                            .unwrap_or(0);
-                        let remaining = deadline_ns.saturating_sub(now_ns);
-                        if remaining == 0 {
-                            if !cancel_for_deadline.is_cancelled() {
-                                deadline_expired = Some(
-                                    "duplex handler deadline_ns already expired at spawn"
-                                        .to_string(),
-                                );
-                            }
-                            cancel_for_deadline.cancel();
-                            Ok(Err(RpcHandlerError::Internal(
-                                "duplex handler deadline_ns already expired at spawn".to_string(),
-                            )))
-                        } else {
-                            match tokio::time::timeout(
-                                std::time::Duration::from_nanos(remaining),
-                                call_fut,
-                            )
-                            .await
-                            {
-                                Ok(o) => o,
-                                Err(_) => {
-                                    if !cancel_for_deadline.is_cancelled() {
-                                        deadline_expired =
-                                            Some("duplex handler deadline_ns exceeded".to_string());
-                                    }
-                                    cancel_for_deadline.cancel();
-                                    Ok(Err(RpcHandlerError::Internal(
-                                        "duplex handler deadline_ns exceeded".to_string(),
-                                    )))
-                                }
-                            }
-                        }
-                    } else {
-                        call_fut.await
-                    };
-                    // Handler dropped the sink — let the pump
-                    // drain any final in-flight chunks before we
-                    // emit the terminal frame. A pump that lost a chunk
-                    // (or panicked) means the call did not complete.
-                    let pump_lost = pump.await.unwrap_or(true);
-                    if let Some(m) = metrics.as_ref() {
-                        m.handler_in_flight
-                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                        m.record_handler_duration(handler_started.elapsed());
-                        if outcome.is_err() {
-                            m.handler_panics_total
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                    // CANCEL-wins ordering: if the cancellation
-                    // token fired during execution, override the
-                    // handler's terminal with Cancelled. C7 (Q3): a
-                    // deadline expiry that no caller CANCEL preceded is
-                    // typed `Timeout`. A lost chunk outranks both: the
-                    // pump's own cancel is what stopped the handler.
-                    let terminal = if pump_lost {
-                        stream_terminal_payload(&StreamTerminalReason::PumpFailed)
-                    } else if let Some(message) = deadline_expired {
-                        RpcResponsePayload {
-                            status: RpcStatus::Timeout,
-                            headers: vec![],
-                            body: Bytes::from(message),
-                        }
-                    } else if cancel_probe.is_cancelled() {
-                        RpcResponsePayload {
-                            status: RpcStatus::Cancelled,
-                            headers: vec![],
-                            body: Bytes::from_static(
-                                b"server observed CANCEL during duplex handler execution",
-                            ),
-                        }
-                    } else {
-                        match outcome {
-                            Ok(Ok(())) => RpcResponsePayload {
-                                status: RpcStatus::Ok,
-                                headers: vec![(
-                                    HEADER_NRPC_STREAMING.to_string(),
-                                    HEADER_NRPC_STREAMING_END.to_vec(),
-                                )],
-                                body: Bytes::new(),
-                            },
-                            Ok(Err(RpcHandlerError::Application { code, message })) => {
-                                RpcResponsePayload {
-                                    status: handler_application_status(code),
-                                    headers: vec![],
-                                    body: Bytes::from(message),
-                                }
-                            }
-                            Ok(Err(RpcHandlerError::Internal(message))) => RpcResponsePayload {
-                                status: RpcStatus::Internal,
-                                headers: vec![],
-                                body: Bytes::from(message),
-                            },
-                            Err(panic) => {
-                                let panic_msg = panic
-                                    .downcast_ref::<&'static str>()
-                                    .map(|s| s.to_string())
-                                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                                    .unwrap_or_else(|| "<non-string panic>".into());
-                                tracing::error!(
-                                    caller_origin = format!("{:#x}", caller_origin),
-                                    call_id,
-                                    panic = %panic_msg,
-                                    "rpc duplex server handler panicked",
-                                );
-                                RpcResponsePayload {
-                                    status: RpcStatus::Internal,
-                                    headers: vec![],
-                                    body: Bytes::from(format!("handler panicked: {panic_msg}")),
-                                }
-                            }
-                        }
-                    };
-                    in_flight.lock().remove(&key);
-                    senders.lock().remove(&key);
-                    emit(from_node, caller_origin, call_id, terminal).await;
-                });
+                tokio::spawn(run_stream_call_supervisor(
+                    Arc::new(Mutex::new(StreamCallRecord::new_duplex())),
+                    SupervisedHandler::Duplex(self.handler.clone(), ctx, request_stream),
+                    self.metrics.clone(),
+                    flow_sem,
+                    None,
+                    None,
+                    deadline,
+                    true,
+                    self.emit.clone(),
+                    (from_node, meta.origin_hash, meta.seq_or_ts),
+                    StreamCallRegistration {
+                        key,
+                        in_flight: self.in_flight.clone(),
+                        flow_control: Some(self.flow_control.clone()),
+                        protected: self.protected_calls.clone(),
+                        registry: None,
+                        senders: Some(self.senders.clone()),
+                    },
+                ));
             }
             DISPATCH_RPC_REQUEST_CHUNK => {
                 apply_request_chunk_to_senders(
@@ -8796,8 +8683,11 @@ impl RpcDuplexFold {
                 }
                 self.senders.lock().remove(&key);
                 // C8 (Stage 2 slice 2.3): drop the response-window entry
-                // too (the SS fold's CANCEL clause).
-                self.flow_control.lock().remove(&key);
+                // too, and close it so a pump parked on credit wakes (the
+                // SS fold's CANCEL clause, RPC-07).
+                if let Some(sem) = self.flow_control.lock().remove(&key) {
+                    sem.close();
+                }
             }
             _ => {}
         }
@@ -12229,6 +12119,271 @@ mod tests {
             !observed_cancel.load(Ordering::SeqCst),
             "the attacker's forged CANCEL must not cancel the victim's stream",
         );
+    }
+
+    /// Sends `chunks` responses and returns.
+    struct DuplexEmit {
+        chunks: usize,
+    }
+    #[async_trait::async_trait]
+    impl RpcDuplexHandler for DuplexEmit {
+        async fn call(
+            &self,
+            _ctx: RpcStreamingContext,
+            _requests: RequestStream,
+            responses: RpcResponseSink,
+        ) -> Result<(), RpcHandlerError> {
+            for i in 0..self.chunks {
+                responses.send(Bytes::from(format!("chunk-{i}")));
+            }
+            Ok(())
+        }
+    }
+
+    fn duplex_request(deadline_ns: u64, window: &str) -> RpcRequestPayload {
+        RpcRequestPayload {
+            service: "dx".to_string(),
+            deadline_ns,
+            flags: FLAG_RPC_CLIENT_STREAMING_REQUEST
+                | FLAG_RPC_STREAMING_RESPONSE
+                | FLAG_RPC_REQUEST_END,
+            headers: vec![(
+                HEADER_NRPC_STREAM_WINDOW_INITIAL.to_string(),
+                window.as_bytes().to_vec(),
+            )],
+            body: Bytes::from_static(b"open"),
+        }
+    }
+
+    fn unix_ns_in(delay: Duration) -> u64 {
+        (std::time::SystemTime::now() + delay)
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    /// RPC-07 — a public duplex call whose pump is parked on response credit
+    /// ends by its DEADLINE, even though the handler has long returned: one
+    /// `Timeout` terminal, every per-call map empty, and the pump task gone
+    /// (its emitter clone released). Pre-fix the supervising task awaited the
+    /// pump with no bound.
+    #[tokio::test]
+    async fn rpc07_public_duplex_deadline_ends_a_credit_starved_drain() {
+        let (emit, captured) = capturing_async_emitter();
+        let mut fold = RpcDuplexFold::new(Arc::new(DuplexEmit { chunks: 2 }), emit.clone());
+        let baseline = Arc::strong_count(&emit);
+        fold.apply_inbound(&inbound(
+            0xA,
+            rpc_request_event(
+                0xD0,
+                71,
+                duplex_request(unix_ns_in(Duration::from_millis(300)), "1"),
+            )
+            .payload,
+        ))
+        .unwrap();
+        assert!(
+            wait_until(
+                || captured
+                    .lock()
+                    .iter()
+                    .any(|(_, _, resp)| resp.status == RpcStatus::Timeout),
+                Duration::from_secs(5),
+            )
+            .await,
+            "the deadline must bound the drain, got {:?}",
+            captured
+                .lock()
+                .iter()
+                .map(|(_, _, r)| r.status)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            captured.lock().len(),
+            2,
+            "one credited chunk, then exactly one terminal",
+        );
+        assert!(fold.in_flight_keys().is_empty());
+        assert!(fold.sender_keys().is_empty());
+        assert_eq!(fold.flow_control_permits((0xA, 0, 0xD0, 71)), None);
+        assert!(
+            wait_until(
+                || Arc::strong_count(&emit) == baseline,
+                Duration::from_secs(2)
+            )
+            .await,
+            "the pump and its supervisor must be gone",
+        );
+    }
+
+    /// RPC-07 — with NO deadline, a caller CANCEL wakes a pump parked on
+    /// credit, on both public shapes that have one. Pre-fix CANCEL dropped
+    /// the map's semaphore clone and the pump slept on its own.
+    #[tokio::test]
+    async fn rpc07_public_cancel_wakes_a_credit_starved_pump() {
+        struct SsEmitTwo;
+        #[async_trait::async_trait]
+        impl RpcStreamingHandler for SsEmitTwo {
+            async fn call(
+                &self,
+                _ctx: RpcContext,
+                sink: RpcResponseSink,
+            ) -> Result<(), RpcHandlerError> {
+                sink.send(Bytes::from_static(b"1"));
+                sink.send(Bytes::from_static(b"2"));
+                Ok(())
+            }
+        }
+
+        let (emit, captured) = capturing_async_emitter();
+        let mut dx = RpcDuplexFold::new(Arc::new(DuplexEmit { chunks: 2 }), emit.clone());
+        let mut ss = RpcServerStreamingFold::new(Arc::new(SsEmitTwo), emit.clone());
+        let baseline = Arc::strong_count(&emit);
+
+        dx.apply_inbound(&inbound(
+            0xA,
+            rpc_request_event(0xD1, 72, duplex_request(0, "1")).payload,
+        ))
+        .unwrap();
+        let mut ss_req = duplex_request(0, "1");
+        ss_req.flags = FLAG_RPC_STREAMING_RESPONSE;
+        ss.apply_inbound(&inbound(0xA, rpc_request_event(0xD1, 73, ss_req).payload))
+            .unwrap();
+        assert!(
+            wait_until(|| captured.lock().len() == 2, Duration::from_secs(2)).await,
+            "each call publishes its one credited chunk",
+        );
+        // Nothing more without credit.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(captured.lock().len(), 2);
+
+        dx.apply_inbound(&inbound(0xA, rpc_cancel_event(0xD1, 72).payload))
+            .unwrap();
+        ss.apply_inbound(&inbound(0xA, rpc_cancel_event(0xD1, 73).payload))
+            .unwrap();
+        for call_id in [72, 73] {
+            assert!(
+                wait_until(
+                    || captured.lock().iter().any(|(_, id, resp)| *id == call_id
+                        && resp.status == RpcStatus::Cancelled),
+                    Duration::from_secs(5),
+                )
+                .await,
+                "call {call_id} must end once its caller cancelled",
+            );
+        }
+        assert_eq!(
+            captured.lock().len(),
+            4,
+            "the uncredited chunks are discarded, never published",
+        );
+        assert!(
+            wait_until(
+                || Arc::strong_count(&emit) == baseline,
+                Duration::from_secs(2)
+            )
+            .await,
+            "both pumps and supervisors must be gone",
+        );
+    }
+
+    /// RPC-08 — a public duplex call that completes normally removes its
+    /// response-window entry. Pre-fix only CANCEL did, so every completed
+    /// finite-window call leaked its key and semaphore.
+    #[tokio::test]
+    async fn rpc08_completed_public_duplex_calls_release_their_window() {
+        let (emit, captured) = capturing_async_emitter();
+        let mut fold = RpcDuplexFold::new(Arc::new(DuplexEmit { chunks: 1 }), emit);
+        for call_id in 0..8u64 {
+            fold.apply_inbound(&inbound(
+                0xA,
+                rpc_request_event(0xD2, call_id, duplex_request(0, "4")).payload,
+            ))
+            .unwrap();
+        }
+        assert!(
+            wait_until(|| captured.lock().len() == 16, Duration::from_secs(5)).await,
+            "each call publishes one chunk and one terminal",
+        );
+        for call_id in 0..8u64 {
+            assert_eq!(
+                fold.flow_control_permits((0xA, 0, 0xD2, call_id)),
+                None,
+                "call {call_id} completed; its window must be gone",
+            );
+        }
+        assert!(fold.in_flight_keys().is_empty());
+    }
+
+    /// A cancelled call's completion must not remove the window a re-REQUEST
+    /// under the same key has installed since.
+    #[tokio::test]
+    async fn rpc08_completion_removes_only_its_own_window() {
+        let key = (0xA, 0, 0xD3, 74);
+        let flow_control: FlowControlMap = Arc::new(Mutex::new(HashMap::new()));
+        let own = Arc::new(tokio::sync::Semaphore::new(1));
+        let successor = Arc::new(tokio::sync::Semaphore::new(9));
+        flow_control.lock().insert(key, Arc::clone(&successor));
+        let registration = StreamCallRegistration {
+            key,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            flow_control: Some(flow_control.clone()),
+            protected: ProtectedStreamOwners::new(),
+            registry: None,
+            senders: None,
+        };
+        registration.complete_owning(Some(&own));
+        assert!(flow_control.lock().contains_key(&key));
+        registration.complete_owning(Some(&successor));
+        assert!(!flow_control.lock().contains_key(&key));
+    }
+
+    /// A public duplex handler may half-close — drop its sink — and go on
+    /// reading uploads for longer than the supervisor's handler grace. That
+    /// is a completed call, not `PumpFailed`.
+    #[tokio::test(start_paused = true)]
+    async fn rpc07_public_duplex_half_close_outlives_the_handler_grace() {
+        struct HalfClose;
+        #[async_trait::async_trait]
+        impl RpcDuplexHandler for HalfClose {
+            async fn call(
+                &self,
+                _ctx: RpcStreamingContext,
+                _requests: RequestStream,
+                responses: RpcResponseSink,
+            ) -> Result<(), RpcHandlerError> {
+                responses.send(Bytes::from_static(b"early"));
+                drop(responses);
+                tokio::time::sleep(HANDLER_DEPOSIT_GRACE * 5).await;
+                Ok(())
+            }
+        }
+        let (emit, captured) = capturing_async_emitter();
+        let mut fold = RpcDuplexFold::new(Arc::new(HalfClose), emit);
+        fold.apply_inbound(&inbound(
+            0xA,
+            rpc_request_event(0xD4, 75, duplex_request(0, "4")).payload,
+        ))
+        .unwrap();
+        tokio::time::sleep(HANDLER_DEPOSIT_GRACE * 10).await;
+        let statuses: Vec<RpcStatus> = captured.lock().iter().map(|(_, _, r)| r.status).collect();
+        assert_eq!(statuses, vec![RpcStatus::Ok, RpcStatus::Ok]);
+    }
+
+    /// A public duplex deadline already past at spawn runs no handler effect.
+    #[tokio::test]
+    async fn rpc07_public_duplex_expired_deadline_runs_no_handler() {
+        let (emit, captured) = capturing_async_emitter();
+        let mut fold = RpcDuplexFold::new(Arc::new(DuplexEmit { chunks: 2 }), emit);
+        fold.apply_inbound(&inbound(
+            0xA,
+            rpc_request_event(0xD5, 76, duplex_request(1, "4")).payload,
+        ))
+        .unwrap();
+        assert!(wait_until(|| !captured.lock().is_empty(), Duration::from_secs(2)).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let statuses: Vec<RpcStatus> = captured.lock().iter().map(|(_, _, r)| r.status).collect();
+        assert_eq!(statuses, vec![RpcStatus::Timeout]);
     }
 
     /// REQUEST_CHUNK + CANCEL hijack (duplex). Same contract as the
