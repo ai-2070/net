@@ -118,6 +118,9 @@ _CONST_PATTERNS = (
 _EXTERN_C = re.compile(r'\bextern\s+"C"')
 _EXTERN_C_BLOCK = re.compile(r'\bextern\s+"C"\s*\{\s*$')
 _CFG_TEST = re.compile(r"^#\[cfg\(test\)\]\s*$")
+# What may stand between the attribute and the module it applies to: another
+# one-line attribute, a line comment, or nothing.
+_BEFORE_MOD = re.compile(r"^(?:#\[|//|\s*$)")
 _TOP_LEVEL_MOD = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{\s*$")
 _COMMENT_LINE = re.compile(r"^\s*(?://|/\*|\*)")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -204,7 +207,7 @@ def _test_mod_lines(text: str) -> set[int]:
             i += 1
             continue
         mod = i + 1
-        while mod < len(lines) and lines[mod].startswith("#["):
+        while mod < len(lines) and _BEFORE_MOD.match(lines[mod]):
             mod += 1
         if mod >= len(lines) or not _TOP_LEVEL_MOD.match(lines[mod]):
             i += 1
@@ -236,7 +239,10 @@ def diff_changes(
     files: set[str] = set()
     consts: set[str] = set()
     extern_c = False
-    current = ""
+    # A removed line belongs to the old path, an added one to the new: they
+    # differ when the commit renames the file, and one is empty when it
+    # creates or deletes it.
+    old_path = new_path = ""
     spans = {
         (path, side): _extern_c_spans(text or "")
         for path, (old, new) in (sources or {}).items()
@@ -253,16 +259,14 @@ def diff_changes(
     old_ln = new_ln = 0
     for line in patch.splitlines():
         if line.startswith("--- "):
-            old = _diff_path(line[4:])
-            if old:
-                files.add(old)
-                current = old
+            old_path = _diff_path(line[4:]) or ""
+            if old_path:
+                files.add(old_path)
             continue
         if line.startswith("+++ "):
-            new = _diff_path(line[4:])
-            if new:
-                files.add(new)
-                current = new
+            new_path = _diff_path(line[4:]) or ""
+            if new_path:
+                files.add(new_path)
             continue
         hunk = _HUNK.match(line)
         if hunk:
@@ -276,6 +280,7 @@ def diff_changes(
             new_ln += 1
             continue
         lineno = new_ln if added else old_ln
+        current = new_path if added else old_path
         if added:
             new_ln += 1
         else:
@@ -385,21 +390,25 @@ def _show_at(rev: str, path: str) -> str | None:
         return None
 
 
-def ffi_sources(sha: str, patch: str) -> dict[str, tuple[str | None, str | None]]:
+def ffi_sources(
+    sha: str, patch: str, show=_show_at
+) -> dict[str, tuple[str | None, str | None]]:
     """(pre-commit, post-commit) text of every changed FFI `.rs` file at `sha`.
 
     The diff alone cannot attribute a continuation-line edit to its
     `extern "C"` signature when the opener is outside the hunk's context;
-    the file can. A side that cannot be read (root commit, deleted file)
-    is `None`, and that side degrades to the line-local trigger.
+    the file can. Both sides of each header are read: a deleted or renamed
+    file's old text is at its old path. A side that cannot be read (root
+    commit, no such file on that side) is `None`, and that side degrades to
+    the line-local trigger.
     """
     out: dict[str, tuple[str | None, str | None]] = {}
     for line in patch.splitlines():
-        if not line.startswith("+++ "):
+        if not line.startswith(("--- ", "+++ ")):
             continue
         path = _diff_path(line[4:])
         if path and path.endswith(".rs") and path.startswith(RUST_FFI_PREFIXES):
-            out[path] = (_show_at(f"{sha}^", path), _show_at(sha, path))
+            out[path] = (show(f"{sha}^", path), show(sha, path))
     return out
 
 
@@ -835,6 +844,55 @@ def self_test() -> int:
     expect(
         "a test module with no closing line exempts nothing",
         renamed("#[cfg(test)]\nmod tests {\n", ""),
+    )
+
+    for gap, n in (("\n", 1), ("// helpers\n", 1), ("\n// a\n\n#[allow(x)]\n", 4)):
+        expect(
+            f"blank and comment lines before a test module are skipped ({gap!r})",
+            not renamed(f"#[cfg(test)]\n{gap}mod tests {{\n", "}\n", 3 + n),
+        )
+    expect(
+        "a comment between a #[cfg(test)] fn and a later mod exempts nothing",
+        renamed("#[cfg(test)]\nfn f() {}\n// m\nmod m {\n", "}\n", 5),
+    )
+
+    # Text read only through `ffi_sources`, as `main` does.
+    ffi_dir = "net/crates/net/bindings/go/compute-ffi/src"
+    test_only = '#[cfg(test)]\nmod tests {\n    extern "C" fn a() {}\n}\n'
+    prod = 'extern "C" fn a(\n    n: u32,\n) {\n}\n'
+
+    def removed(text: str, lineno: int, old: str, new: str | None) -> bool:
+        line = text.splitlines()[lineno - 1]
+        patch = (
+            f"--- a/{old}\n+++ {'b/' + new if new else '/dev/null'}\n"
+            f"@@ -{lineno} +{lineno - 1},0 @@\n-{line}\n"
+        )
+        tree = {("c^", old): text}
+        if new:
+            tree[("c", new)] = text.replace(line + "\n", "")
+        srcs = ffi_sources("c", patch, lambda rev, path: tree.get((rev, path)))
+        return diff_changes(patch, srcs)[2]
+
+    a, b = f"{ffi_dir}/a.rs", f"{ffi_dir}/b.rs"
+    expect(
+        "deleting a file that holds only a test module's callback does not trigger",
+        not removed(test_only, 3, a, None),
+    )
+    expect(
+        "a test callback removed while its file is renamed does not trigger",
+        not removed(test_only, 3, a, b),
+    )
+    expect(
+        "a production signature in a deleted file triggers",
+        removed(prod, 1, a, None),
+    )
+    expect(
+        "a continuation line removed while its file is renamed triggers",
+        removed(prod, 2, a, b),
+    )
+    expect(
+        "a signature removed while its file moves OUT of the FFI surface triggers",
+        removed(prod, 1, a, "net/crates/net/src/other.rs"),
     )
 
     if bad:
