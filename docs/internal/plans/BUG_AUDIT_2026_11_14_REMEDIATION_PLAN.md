@@ -2,23 +2,25 @@
 
 ## Status
 
-In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500. **Phase E done 2026-11-29** on branch `audit-phase-e`, except REPL-07 (a design note awaits review), LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), and two partial fixes: GANG-01 (nothing renews a running claim automatically) and SUBP-05 (the source still retires its copy before the target confirms the final replay). See "Phase E as landed". Phase F not started. No release target yet; each phase can ship on its own.
+In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500. **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (a design note awaits review), LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), and two partial fixes: GANG-01 (nothing renews a running claim automatically) and SUBP-05 (the source still retires its copy before the target confirms the final replay). See "Phase E as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
 
 ## The gap
 
 [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) is a read-only source audit. The rounds on `LZL0/bugs` (2026-11-15 and 2026-11-16, now merged) fixed the security findings, the availability batch and the seventeenth pass. Everything else is still open.
 
-**Count.** The audit has 483 `### <ID> — ` headings, although its header says 495. About 53 of them are named as fixed in the three fix-round sections at the end of the document. That leaves about 430 open:
+**Count.** The audit has 495 numbered finding headings, matching its header. About 53 of them are named as fixed in the three fix-round sections at the end of the document. That leaves about 442 open. This is the baseline taken before Phase A, and the table below is not updated as phases land; each phase's fixes are listed in its "as landed" section. The F5 correction below fixes the baseline itself (headings the first count missed), not what has been fixed since:
+
+*Corrected 2026-11-30 (F5):* this paragraph first read "483 `### <ID> — ` headings, although its header says 495". The header was right. The count matched only headings written `### <ID> — `, and twelve were written without the dash: PFACE-01, GRPC-01..06 and NRTC-01..05. They now have one. All twelve are open Mediums, so the Medium row below rises by 12, from ~225 to ~237.
 
 | Severity (as the audit labels it) | Open |
 |---|---|
 | High, including HERMES-01 (High/P1) | 86 |
 | Conditional or potential high (DELEGATION-01, WORLD-05, GANG-09) | 3 |
-| Medium | ~225 |
+| Medium | ~237 |
 | Low | 16 |
 | Qualified / conditional / known limitation | ~100 |
 
-How these numbers were produced: a script split the document at `## Security fix round` and treated every finding ID named after that point as fixed. Then it read the `**Severity` line of each remaining entry. That over-counts "fixed" slightly, because the fix-round sections also name findings explicitly left unfixed (NHS-02, ORG-04, CONSENT-04, MCP-11, HERMES-01/03/05/06/07); those are listed again under Phase F. Each entry is counted once, by the first word of its severity line, so one that reads "Qualified medium" is in the Qualified row, not Medium; the rows are exclusive on that basis. The Medium row first read ~228; a recount on the same basis gives about 225, the figure used under "Not in scope".
+How these numbers were produced: a script split the document at `## Security fix round` and treated every finding ID named after that point as fixed. Then it read the `**Severity` line of each remaining entry. That over-counts "fixed" slightly, because the fix-round sections also name findings explicitly left unfixed (NHS-02, ORG-04, CONSENT-04, MCP-11, HERMES-01/03/05/06/07); those are listed again under Phase F. Each entry is counted once, by the first word of its severity line, so one that reads "Qualified medium" is in the Qualified row, not Medium; the rows are exclusive on that basis. The Medium row first read ~228; a recount on the same basis gives about 225; with the twelve headings F5 found, about 237, the figure used under "Not in scope".
 
 *Corrected 2026-11-28:* the first count also under-counted "fixed". The fix rounds write grouped IDs such as `SUBNET-01/03/04/05/07`, and the script read only the first ID of each group. With groups expanded, two more were already fixed: SUBNET-03 (High) and SUBNET-07 (Low/Medium). The High row above is corrected from 87 to 86. `git log --all --since=2026-11-17` found no commit naming any finding ID, so, as of this count (taken before Phase A), nothing had been fixed since the 2026-11-16 round.
 
@@ -216,11 +218,30 @@ Every finding below was re-checked at the head of its slice and still present. E
 
 ### Phase F: decisions and housekeeping
 
-- F1 **DELEGATION-01**, once decision 1 is made.
-- F2 Record decisions 3–6 and 9 in the audit document. ORG-04 is implemented if decision 3 is accepted.
-- F3 **HERMES-03/05/06/07** (Mediums never started), and a CI job for the Hermes tests, which have never run in CI.
-- F4 The ANCHOR-04 race over the wire: two visitors competing for the last tenant slot.
-- F5 Fix the audit header's count (495 vs 483 headings) or explain the difference.
+- F1 ✅ `69b5cfd00` **DELEGATION-01**, once decision 1 is made.
+- F2 ✅ Record decisions 1, 3–6 and 9 in the audit document. ORG-04 (decision 3) was decided as documentation only: verification still accepts a future-dated window, and no verification change shipped.
+- F3 ✅ `39e290580` `e348a57e8` `9d0808d34` **HERMES-03/05/06/07** (Mediums never started), and a CI job for the Hermes tests, which had never run in CI. Green in CI run 46489965490 at `4f379f82b`: 142 passed, none skipped.
+- F4 ✅ `69985fa35` The ANCHOR-04 race over the wire: two visitors competing for the last tenant slot.
+- F5 ✅ `c652a6770` Fix the audit header's count (495 vs 483 headings) or explain the difference.
+
+#### Phase F as landed (2026-11-30)
+
+Branch `audit-phase-f`, stacked on Phase E.
+
+- **Decisions (maintainer, 2026-11-29):**
+  - 1, DELEGATION-01: no backward compatibility (v1 refused; no legacy flag).
+  - 3, ORG-04: document only; no code change.
+  - 4–6, CONSENT-04, MCP-11, CONSENT-03: accepted as recommended.
+  - 9, HERMES-02: ship as is. It and the NHS-01 line were already in the 0.47 release notes.
+
+  All of these are recorded in the audit's Phase F section.
+- **F1.** The challenge binds the provider's node id (`net-mcp-invoke-v2`). Tests: an invoke signed for another provider is refused (it fails with the provider dropped from the challenge), and so is a v1 envelope.
+- **F3.**
+  - HERMES-03: the real registry API; the test needs no wheel and fails with the old adapter.
+  - HERMES-05/06/07: one commit, since all three change the same service classes. Five lifecycle tests, all failing with the old `pins.py` and `federate.py`.
+  - The Hermes suite runs in `python-tests`. The floor is 149, the count with the wheel (72 without it).
+- **F4.** The race test passes; it fails with the cap enforcement at promotion disabled. The `rtc_admission` floor is 30.
+- **F5.** The header was right; twelve headings lacked the dash. The open-Medium figure is now ~237.
 
 ## Risks
 
@@ -233,7 +254,7 @@ Every finding below was re-checked at the head of its slice and still present. E
 
 ## Not in scope
 
-- About 225 Mediums, the 16 Lows and the ~100 qualified entries, except those that ride along under rule 4. A successor plan takes them after Phase E.
+- About 237 Mediums, the 16 Lows and the ~100 qualified entries, except those that ride along under rule 4. A successor plan takes them after Phase E.
 - NHS-02, the root cause of ANCHOR-01 and the CHAN-04 leftover: each needs its own protocol design (decision 7).
 - A new audit pass. This plan fixes the existing inventory.
 - Moving the bindings onto `net_sdk::Mesh` (`RUST_SDK_GAPS_PLAN.md` R2).
