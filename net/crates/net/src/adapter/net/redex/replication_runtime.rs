@@ -682,6 +682,12 @@ struct RuntimeState {
     /// events are not on disk. Until a sync succeeds, the advertised
     /// tail is clamped here, and every tick retries the sync.
     durable_floor: Arc<AtomicU64>,
+    /// REPL-07: the leader this replica last had its log checked
+    /// against, with the coordinator's transition count at the time.
+    /// While it does not match the believed leader and the current
+    /// count, `tick` sends a verifying request even with nothing to
+    /// fetch.
+    verified: Arc<Mutex<Option<(NodeId, u64)>>>,
 }
 
 /// [`RuntimeState::durable_floor`]'s "no failed sync pending".
@@ -787,6 +793,7 @@ pub fn spawn_replication_runtime(
         backoff: Arc::new(Mutex::new(CatchupBackoff::new())),
         outstanding: Arc::new(Mutex::new(OutstandingRequests::new())),
         durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+        verified: Arc::new(Mutex::new(None)),
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -1152,6 +1159,7 @@ async fn on_tick(
         outstanding,
         placement: _,
         durable_floor: floor,
+        verified,
     } = state;
     // Source `now` from tokio's clock so the silence-detection
     // pass inside the tracker tick honors tokio::time::pause() in
@@ -1224,6 +1232,9 @@ async fn on_tick(
     // tip, not the one cached when the original transition failed.
     coordinator.reconcile_advertisement().await;
     let wall_clock_ms = (inputs.wall_clock_provider)();
+    // REPL-07: what this replica vouches for below its tail, stamped on
+    // its requests.
+    let prefix_digest = inputs.file.chain_digest_before(tail_seq);
     // R-10: capture `current_role` inside the same critical
     // section that holds the tracker lock so a concurrent
     // transition can't land between the role read and the
@@ -1240,6 +1251,10 @@ async fn on_tick(
         // never awaits. The captured value lives only inside this
         // closure — `tick()` consumes it via its outcome.
         let current_role = coordinator.role();
+        let generation = coordinator.transition_count();
+        let verify_leader = current_role == ReplicaRole::Replica
+            && t.believed_leader()
+                .is_some_and(|leader| *verified.lock() != Some((leader, generation)));
         let outcome = tick(TickInputs {
             self_node_id: inputs.self_node_id,
             current_role,
@@ -1251,6 +1266,8 @@ async fn on_tick(
             chunk_max_bytes: SYNC_REQUEST_CHUNK_MAX_DEFAULT,
             now,
             default_bandwidth_class: inputs.default_bandwidth_class,
+            prefix_digest,
+            verify_leader,
         });
         let lag = observe_lag(current_role, &replica_set, inputs.self_node_id, &t, now);
         (outcome, lag)
@@ -1419,6 +1436,7 @@ async fn on_inbound(
         outstanding,
         placement: _,
         durable_floor: floor,
+        verified,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -1734,6 +1752,11 @@ async fn on_inbound(
                     .await;
             match apply_outcome {
                 Ok(new_tail) => {
+                    // REPL-07: the leader accepted this replica's prefix
+                    // (or could not check it, which no retry changes), and
+                    // the apply checked the leader's: no verifying request
+                    // is needed until the role or leader changes.
+                    *verified.lock() = Some((from, coordinator.transition_count()));
                     // The apply's sync covered everything appended
                     // before it, a failed one included (REPL-08). Only a
                     // chunk with events syncs: an empty one returns
@@ -2056,6 +2079,17 @@ async fn on_inbound(
                             "replication: NACK BadRange — skip_to rejected, falling back to heartbeat retry"
                         ),
                     }
+                }
+                SyncNackError::Diverged => {
+                    tracing::error!(
+                        from = from,
+                        since_seq = msg.since_seq,
+                        detail = %msg.detail,
+                        "replication: NACK Diverged — the local log disagrees with the leader's below since_seq; nothing appended"
+                    );
+                    backoff
+                        .lock()
+                        .record_empty(from, tokio::time::Instant::now().into_std());
                 }
                 SyncNackError::Backpressure => {
                     tracing::trace!(
@@ -2432,6 +2466,7 @@ mod tests {
             outstanding: Arc::new(Mutex::new(OutstandingRequests::new())),
             placement: None,
             durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+            verified: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -3102,6 +3137,7 @@ mod tests {
                 leader_first_retained_seq: 0,
                 events: Vec::new(),
                 request_id: 0,
+                prev_digest: None,
             },
         };
         on_inbound(
@@ -3115,6 +3151,7 @@ mod tests {
                 outstanding: outstanding.clone(),
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                verified: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -3142,6 +3179,7 @@ mod tests {
                     leader_first_retained_seq: 0,
                     events: Vec::new(),
                     request_id: 0,
+                    prev_digest: None,
                 },
             };
             on_inbound(
@@ -3155,6 +3193,7 @@ mod tests {
                     outstanding: outstanding.clone(),
                     placement: None,
                     durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                    verified: Arc::new(Mutex::new(None)),
                 },
                 event,
             )
@@ -3781,6 +3820,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: Default::default(),
+                prefix_digest: None,
             },
         };
         // Simulate the role flipping between the entry check and
@@ -3857,6 +3897,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: Default::default(),
+                prefix_digest: None,
             },
         };
         let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
@@ -3911,6 +3952,7 @@ mod tests {
                 leader_first_retained_seq: 0,
                 events: Vec::new(),
                 request_id: 0,
+                prev_digest: None,
             },
         };
         on_inbound(
@@ -3987,6 +4029,7 @@ mod tests {
                 leader_first_retained_seq: 0,
                 events: Vec::new(),
                 request_id: 0,
+                prev_digest: None,
             },
         };
         on_inbound(
@@ -4080,6 +4123,7 @@ mod tests {
                 outstanding: outstanding.clone(),
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                verified: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -4150,6 +4194,7 @@ mod tests {
                 outstanding: outstanding.clone(),
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                verified: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -4393,6 +4438,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: BandwidthClass::Background,
+                prefix_digest: None,
             },
         };
         let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
@@ -4482,6 +4528,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: BandwidthClass::Foreground,
+                prefix_digest: None,
             },
         };
         let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
@@ -4582,6 +4629,7 @@ mod tests {
                         },
                     ],
                     request_id: 0,
+                    prev_digest: None,
                 },
             },
         )
@@ -4626,6 +4674,7 @@ mod tests {
                     leader_first_retained_seq: 0,
                     events: Vec::new(),
                     request_id: 0,
+                    prev_digest: None,
                 },
             },
         )
@@ -4701,5 +4750,194 @@ mod tests {
             state.backoff.lock().is_in_backoff(0x20, Instant::now()),
             "repeated EventTooLarge NACKs must back the leader off"
         );
+    }
+
+    // ── REPL-07: a divergent replica, end to end through the runtime ──
+
+    use super::super::replication_state::TransitionSignal;
+
+    /// Runtime inputs whose tail is `file`'s real `next_seq`.
+    fn inputs_over(self_id: NodeId, replicas: Vec<NodeId>, file: RedexFile) -> RuntimeInputs {
+        let tail_file = file.clone();
+        RuntimeInputs {
+            tail_provider: Arc::new(move || tail_file.next_seq()),
+            file,
+            ..build_inputs(self_id, replicas, 60_000)
+        }
+    }
+
+    fn heap_file(name: &str, payloads: &[&str]) -> RedexFile {
+        let f = build_file_for_tests_named(name);
+        for p in payloads {
+            f.append(p.as_bytes()).unwrap();
+        }
+        f
+    }
+
+    fn build_file_for_tests_named(name: &str) -> RedexFile {
+        let r = super::super::Redex::new();
+        r.open_file(
+            &ChannelName::new(name).unwrap(),
+            super::super::RedexFileConfig::default(),
+        )
+        .unwrap()
+    }
+
+    /// One replica (0x10) following one leader (0x20). Drives the
+    /// replica's tick, hands its request to the leader's runtime, and
+    /// hands the leader's answer back. Returns the request the replica
+    /// sent and what the leader answered, or `None` for no request.
+    async fn replica_round(
+        replica_file: &RedexFile,
+        leader_file: &RedexFile,
+        replica_coord: &Arc<ReplicationCoordinator>,
+        replica_state: &RuntimeState,
+    ) -> Option<(SyncRequest, Option<SyncNack>)> {
+        let replica_inputs = inputs_over(0x10, vec![0x10, 0x20], replica_file.clone());
+        let leader_inputs = inputs_over(0x20, vec![0x10, 0x20], leader_file.clone());
+        replica_state.tracker.lock().record_heartbeat(
+            0x20,
+            ReplicaRole::Leader,
+            leader_file.next_seq(),
+            tokio::time::Instant::now().into_std(),
+        );
+        let replica_out = Arc::new(RecorderDispatcher::default());
+        on_tick(
+            &replica_inputs,
+            replica_coord,
+            &(replica_out.clone() as Arc<dyn ReplicationDispatcher>),
+            replica_state,
+        )
+        .await;
+        let (_, request) = replica_out.sync_requests.lock().first().cloned()?;
+
+        let (leader_coord, _registry) = build_coordinator(0x20, vec![0x10, 0x20]);
+        for (role, signal) in [
+            (ReplicaRole::Replica, TransitionSignal::CapabilitySelected),
+            (ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats),
+            (ReplicaRole::Leader, TransitionSignal::ElectionWon),
+        ] {
+            leader_coord.transition_to(role, signal).await.unwrap();
+        }
+        let leader_out = Arc::new(RecorderDispatcher::default());
+        on_inbound(
+            &leader_inputs,
+            &leader_coord,
+            &(leader_out.clone() as Arc<dyn ReplicationDispatcher>),
+            &build_state(
+                Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+                build_budget(),
+            ),
+            Inbound::SyncRequest {
+                from: 0x10,
+                msg: request.clone(),
+            },
+        )
+        .await;
+        let nack = leader_out.sync_nacks.lock().first().map(|(_, n)| n.clone());
+        let answer = match (&nack, leader_out.sync_responses.lock().first()) {
+            (Some(n), _) => Inbound::SyncNack {
+                from: 0x20,
+                msg: n.clone(),
+            },
+            (None, Some((_, r))) => Inbound::SyncResponse {
+                from: 0x20,
+                msg: r.clone(),
+            },
+            (None, None) => panic!("the leader answered nothing"),
+        };
+        on_inbound(
+            &replica_inputs,
+            replica_coord,
+            &(replica_out.clone() as Arc<dyn ReplicationDispatcher>),
+            replica_state,
+            answer,
+        )
+        .await;
+        Some((request, nack))
+    }
+
+    async fn replica_coordinator() -> Arc<ReplicationCoordinator> {
+        let (coord, _registry) = build_coordinator(0x10, vec![0x10, 0x20]);
+        coord
+            .transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .unwrap();
+        coord
+    }
+
+    #[tokio::test]
+    async fn a_shorter_divergent_replica_is_told_and_appends_nothing() {
+        // The audit's scenario: [a0] against the winner's [b0, b1].
+        let leader = heap_file("repl07/rt-short-b", &["b0", "b1"]);
+        let replica = heap_file("repl07/rt-short-a", &["a0"]);
+        let coord = replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let (request, nack) = replica_round(&replica, &leader, &coord, &state)
+            .await
+            .expect("a lagging replica requests");
+        assert_eq!(request.prefix_digest, replica.chain_digest_before(1));
+        assert_eq!(
+            nack.map(|n| n.error_code),
+            Some(super::super::replication::SyncNackError::Diverged)
+        );
+        assert_eq!(replica.next_seq(), 1, "b1 must not land after a0");
+    }
+
+    #[tokio::test]
+    async fn an_equal_tail_divergent_replica_still_verifies_and_is_told() {
+        // Before REPL-07 a replica with nothing to fetch sent nothing, so
+        // [a0, a1] against [b0, b1] was never compared.
+        let leader = heap_file("repl07/rt-equal-b", &["b0", "b1"]);
+        let replica = heap_file("repl07/rt-equal-a", &["a0", "a1"]);
+        let coord = replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let (request, nack) = replica_round(&replica, &leader, &coord, &state)
+            .await
+            .expect("an unverified replica requests even at an equal tail");
+        assert_eq!(request.since_seq, 2);
+        assert_eq!(
+            nack.map(|n| n.error_code),
+            Some(super::super::replication::SyncNackError::Diverged)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_matching_replica_verifies_once_per_leader() {
+        let leader = heap_file("repl07/rt-match-b", &["m0", "m1"]);
+        let replica = heap_file("repl07/rt-match-a", &["m0", "m1"]);
+        let coord = replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let (_, nack) = replica_round(&replica, &leader, &coord, &state)
+            .await
+            .expect("the first tick verifies");
+        assert!(nack.is_none());
+        assert!(
+            replica_round(&replica, &leader, &coord, &state)
+                .await
+                .is_none(),
+            "verified and caught up: no further request"
+        );
+        // A role change forces a fresh check.
+        coord
+            .transition_to(ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats)
+            .await
+            .unwrap();
+        coord
+            .transition_to(ReplicaRole::Replica, TransitionSignal::ElectionLost)
+            .await
+            .unwrap();
+        assert!(replica_round(&replica, &leader, &coord, &state)
+            .await
+            .is_some());
     }
 }

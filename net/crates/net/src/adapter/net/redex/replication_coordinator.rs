@@ -219,6 +219,11 @@ pub struct ReplicationCoordinator {
     sink: Arc<dyn ChainTagSink>,
     metrics: Arc<ChannelMetricsAtomic>,
     state: Mutex<ReplicaRole>,
+    /// Count of applied transitions. The replication runtime pairs it
+    /// with the leader a replica last verified its log against
+    /// (REPL-07), so any role change, however brief, forces a fresh
+    /// check.
+    transitions: AtomicU64,
     tail_seq: AtomicU64,
     /// Serializes the entire `transition_to` body — state update +
     /// metric bumps + chain-tag side effect — so two racing
@@ -265,6 +270,7 @@ impl ReplicationCoordinator {
             sink,
             metrics,
             state: Mutex::new(ReplicaRole::Idle),
+            transitions: AtomicU64::new(0),
             tail_seq: AtomicU64::new(0),
             transition_lock: tokio::sync::Mutex::new(()),
             advertisement_stale: AtomicBool::new(false),
@@ -300,6 +306,13 @@ impl ReplicationCoordinator {
     /// may change immediately after the lock releases.
     pub fn role(&self) -> ReplicaRole {
         *self.state.lock()
+    }
+
+    /// How many transitions this coordinator has applied. Changes on
+    /// every role change, including a quick `Replica → Candidate →
+    /// Replica` the current role alone would not reveal.
+    pub fn transition_count(&self) -> u64 {
+        self.transitions.load(Ordering::Acquire)
     }
 
     /// Read the local `tail_seq`. The coordinator advances this
@@ -442,6 +455,7 @@ impl ReplicationCoordinator {
             }
             let t = StateTransition::apply(from, target, signal)?;
             *state = target;
+            self.transitions.fetch_add(1, Ordering::AcqRel);
             t
         };
 

@@ -61553,6 +61553,7 @@ mod replication_dispatch_tests {
             chunk_max: 4096,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let payload = req.to_bytes();
         let router = RecorderRouter::default();
@@ -61573,6 +61574,7 @@ mod replication_dispatch_tests {
             leader_first_retained_seq: 0,
             events: vec![],
             request_id: 0,
+            prev_digest: None,
         };
         let payload = resp.to_bytes();
         let router = RecorderRouter::default();

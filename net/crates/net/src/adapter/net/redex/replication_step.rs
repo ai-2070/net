@@ -136,6 +136,18 @@ pub struct TickInputs<'a> {
     /// Per-channel default bandwidth class. Stamped on every
     /// emitted `SyncRequest`. v0.3 Phase D2.
     pub default_bandwidth_class: super::bandwidth::BandwidthClass,
+    /// BUG_AUDIT_2026_11_14 REPL-07: the local chain digest of
+    /// everything below `tail_seq`
+    /// ([`RedexFile::chain_digest_before`](super::RedexFile::chain_digest_before)),
+    /// stamped on every emitted `SyncRequest` so the leader can tell a
+    /// divergent log from a lagging one.
+    pub prefix_digest: Option<u64>,
+    /// REPL-07: this replica has not yet had its log checked against the
+    /// believed leader since it last changed role or leader. A Replica
+    /// then requests even with nothing to fetch: a log that diverged
+    /// with the same or a longer tail than the leader's (a partition in
+    /// which both sides wrote) is otherwise never compared.
+    pub verify_leader: bool,
 }
 
 /// What [`tick`] returns.
@@ -228,7 +240,8 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
 
     // Lag detection — when the believed leader's last-observed
     // tail_seq exceeds our local tail, issue a SyncRequest so the
-    // catch-up helper can advance us. One request per lagging
+    // catch-up helper can advance us. REPL-07: also when the log has
+    // not been verified against this leader yet, whatever the tails. One request per lagging
     // tick; if a response is already in flight the replica's
     // `apply_sync_response` will advance the tail and the next
     // tick re-evaluates. Repeated requests within a flight window
@@ -247,7 +260,7 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
             .filter(|&l| l != inputs.self_node_id)
         {
             if let Some(peer) = inputs.tracker.peer_state(leader) {
-                if peer.tail_seq > inputs.tail_seq {
+                if peer.tail_seq > inputs.tail_seq || inputs.verify_leader {
                     outcome.outbound.push(OutboundMessage::SyncRequest {
                         target: leader,
                         msg: SyncRequest {
@@ -262,6 +275,7 @@ pub fn tick(inputs: TickInputs<'_>) -> StepOutcome {
                             // pending state.
                             request_id: 0,
                             class: inputs.default_bandwidth_class,
+                            prefix_digest: inputs.prefix_digest,
                         },
                     });
                 }
@@ -381,6 +395,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert!(outcome.outbound.is_empty());
@@ -401,6 +417,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert!(outcome.outbound.is_empty());
@@ -422,6 +440,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert_eq!(outcome.outbound.len(), 3);
@@ -453,6 +473,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert_eq!(outcome.outbound.len(), 2);
@@ -486,6 +508,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         // Self is the only member; no peer to send to.
@@ -509,6 +533,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert_eq!(outcome.outbound.len(), 1);
@@ -538,6 +564,8 @@ mod tests {
             chunk_max_bytes: 0,
             now,
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         // Heartbeat emitted to the (now-silent) leader.
@@ -571,6 +599,8 @@ mod tests {
             chunk_max_bytes: 0,
             now,
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert!(outcome.transition.is_none());
@@ -601,6 +631,8 @@ mod tests {
             chunk_max_bytes: 0,
             now,
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert!(outcome.transition.is_none());
@@ -629,6 +661,8 @@ mod tests {
             chunk_max_bytes: 0,
             now,
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert!(outcome.transition.is_none());
@@ -704,6 +738,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let a = tick(mk_inputs());
         let b = tick(mk_inputs());
@@ -728,6 +764,8 @@ mod tests {
             chunk_max_bytes: 0,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         let OutboundMessage::Heartbeat { msg, .. } = &outcome.outbound[0] else {
@@ -760,6 +798,8 @@ mod tests {
             chunk_max_bytes: 256 * 1024,
             now: at(base, 100),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         // One heartbeat to the leader + one SyncRequest to the
@@ -797,6 +837,8 @@ mod tests {
             chunk_max_bytes: 256 * 1024,
             now: at(base, 100),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         // Only the heartbeat — no SyncRequest, no transition.
@@ -822,6 +864,8 @@ mod tests {
             chunk_max_bytes: 256 * 1024,
             now: t0(),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         // Heartbeat to peer 0x42, but no SyncRequest (no leader
@@ -855,6 +899,8 @@ mod tests {
             chunk_max_bytes: 256 * 1024,
             now: at(base, 100),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         assert!(outcome
@@ -887,6 +933,8 @@ mod tests {
             chunk_max_bytes: 256 * 1024,
             now,
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         // Heartbeat is still emitted (Replica heartbeats regardless),
@@ -926,6 +974,8 @@ mod tests {
             chunk_max_bytes: 256 * 1024,
             now: at(base, 100),
             default_bandwidth_class: Default::default(),
+            prefix_digest: None,
+            verify_leader: false,
         };
         let outcome = tick(inputs);
         // No SyncRequest addressed to anyone; the believed
@@ -936,6 +986,49 @@ mod tests {
                 .iter()
                 .all(|m| !matches!(m, OutboundMessage::SyncRequest { .. })),
             "self-as-leader must not produce a SyncRequest"
+        );
+    }
+
+    /// REPL-07: a replica that has not verified its log against the
+    /// leader asks even with nothing to fetch, carrying its digest; one
+    /// that has, does not.
+    #[test]
+    fn an_unverified_replica_requests_at_an_equal_tail_with_its_digest() {
+        let base = t0();
+        let mut tracker = empty_tracker();
+        tracker.record_heartbeat(0x20, ReplicaRole::Leader, 10, base);
+        let replica_set = [0x10, 0x20];
+        let run = |verify_leader: bool| {
+            tick(TickInputs {
+                self_node_id: 0x10,
+                current_role: ReplicaRole::Replica,
+                channel_id: channel_id_for("repl07/step"),
+                tail_seq: 10,
+                replica_set: &replica_set,
+                tracker: &tracker,
+                wall_clock_ms: 0,
+                chunk_max_bytes: 0,
+                now: at(base, 10),
+                default_bandwidth_class: Default::default(),
+                prefix_digest: Some(0xabc),
+                verify_leader,
+            })
+            .outbound
+            .into_iter()
+            .filter_map(|m| match m {
+                OutboundMessage::SyncRequest { target, msg } => Some((target, msg)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let requests = run(true);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, 0x20);
+        assert_eq!(requests[0].1.since_seq, 10);
+        assert_eq!(requests[0].1.prefix_digest, Some(0xabc));
+        assert!(
+            run(false).is_empty(),
+            "verified and caught up: nothing to ask"
         );
     }
 }

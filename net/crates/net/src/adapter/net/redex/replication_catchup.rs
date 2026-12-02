@@ -174,6 +174,16 @@ pub enum ApplyError {
         /// meaning the histories diverge.
         divergence_suspected: bool,
     },
+    /// BUG_AUDIT_2026_11_14 REPL-07: the leader's chain digest below
+    /// the chunk ([`SyncResponse::prev_digest`]) differs from this
+    /// file's. The two logs disagree somewhere below `below_seq`, so
+    /// nothing was appended: the leader's events would extend a history
+    /// it never had.
+    #[error("the local log diverges from the leader's below seq {below_seq}")]
+    Diverged {
+        /// The join point: the logs differ somewhere below it.
+        below_seq: u64,
+    },
     /// Underlying `append_batch` errored. Wrapped string because
     /// `RedexError` isn't Eq.
     #[error("append failed: {0}")]
@@ -242,6 +252,37 @@ pub fn handle_sync_request(
     }
 
     let local_next = file.next_seq();
+
+    // REPL-07: the replica's log must match ours below the join point,
+    // or every event we ship extends a history we never had. A replica
+    // holding entries past our tail has diverged too: we will issue
+    // those sequences with our own payloads. Without a digest (the
+    // replica cannot vouch for its prefix, or predates the field), or
+    // when we cannot vouch for ours, there is nothing to compare.
+    if let Some(replica_digest) = request.prefix_digest {
+        let diverged = if request.since_seq > local_next {
+            Some(format!(
+                "replica's log reaches seq {} past the leader's tail {}",
+                request.since_seq, local_next
+            ))
+        } else {
+            match file.chain_digest_before(request.since_seq) {
+                Some(ours) if ours != replica_digest => Some(format!(
+                    "chain digest below seq {} differs: leader {ours:#018x}, replica {replica_digest:#018x}",
+                    request.since_seq
+                )),
+                _ => None,
+            }
+        };
+        if let Some(detail) = diverged {
+            return SyncRequestOutcome::Nack {
+                error_code: SyncNackError::Diverged,
+                leader_first_retained_seq,
+                detail,
+            };
+        }
+    }
+
     if request.since_seq >= local_next {
         // Replica is caught up. Empty chunk is the signal.
         return SyncRequestOutcome::Response(SyncResponse {
@@ -250,6 +291,7 @@ pub fn handle_sync_request(
             leader_first_retained_seq,
             request_id: request.request_id,
             events: Vec::new(),
+            prev_digest: file.chain_digest_before(request.since_seq),
         });
     }
 
@@ -364,6 +406,7 @@ pub fn handle_sync_request(
         leader_first_retained_seq,
         request_id: request.request_id,
         events: out,
+        prev_digest: file.chain_digest_before(first_seq),
     })
 }
 
@@ -404,6 +447,34 @@ pub async fn apply_sync_response_async(
         })
 }
 
+/// REPL-07, replica side: at the join point (`first_seq == local_next`),
+/// compare the leader's digest of the prefix with ours, or adopt it
+/// when this file holds nothing below the join point it could
+/// contradict (after a skip-ahead). A file that holds entries but has
+/// no anchor for them can neither check nor adopt, and proceeds.
+fn check_or_adopt_prefix(
+    file: &RedexFile,
+    response: &SyncResponse,
+    local_next: u64,
+) -> Result<(), ApplyError> {
+    let Some(theirs) = response.prev_digest else {
+        return Ok(());
+    };
+    if response.first_seq != local_next {
+        return Ok(());
+    }
+    match file.chain_digest_before(local_next) {
+        Some(ours) if ours != theirs => Err(ApplyError::Diverged {
+            below_seq: local_next,
+        }),
+        Some(_) => Ok(()),
+        None => {
+            file.adopt_chain_anchor(local_next, theirs);
+            Ok(())
+        }
+    }
+}
+
 /// Replica-side: validate + apply a chunk to `file`. Returns the
 /// new tail (`file.next_seq()` after the apply).
 ///
@@ -422,6 +493,9 @@ pub async fn apply_sync_response_async(
 ///    [`ApplyError::StaleChunk`] (chunk is in the past) or
 ///    [`ApplyError::GapBeforeChunk`] (chunk leaves a hole the
 ///    replica didn't ask for).
+/// 6. REPL-07: the leader's [`SyncResponse::prev_digest`] matches the
+///    local chain digest below `first_seq` ([`ApplyError::Diverged`]
+///    otherwise). A file with nothing below the join point adopts it.
 ///
 /// On success, applies via [`RedexFile::append_batch`] and returns
 /// the new `next_seq`.
@@ -450,6 +524,7 @@ pub fn apply_sync_response(
                 local_next,
             });
         }
+        check_or_adopt_prefix(file, response, local_next)?;
         return Ok(local_next);
     }
     let first = &response.events[0];
@@ -498,6 +573,7 @@ pub fn apply_sync_response(
             divergence_suspected,
         });
     }
+    check_or_adopt_prefix(file, response, local_next)?;
     // Apply via the seq-guarded append. Each payload is already a
     // Bytes (Vec<u8> → Bytes was the §5.2 fix); cloning is now a
     // true refcount bump rather than the alloc + memcpy that
@@ -623,6 +699,7 @@ mod tests {
             chunk_max: 4096,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -644,6 +721,7 @@ mod tests {
             chunk_max: 4096,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -663,6 +741,7 @@ mod tests {
             chunk_max: 4096,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -686,6 +765,7 @@ mod tests {
             chunk_max: 4096,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Nack { error_code, .. } = handle_sync_request(&f, &req, expected)
         else {
@@ -705,6 +785,7 @@ mod tests {
             chunk_max: 0,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -731,6 +812,7 @@ mod tests {
             chunk_max: 60,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -757,6 +839,7 @@ mod tests {
             chunk_max: 50, // smaller than the first event alone
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -798,6 +881,7 @@ mod tests {
             chunk_max: 100,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         // Confirm the normal-size path still works (i.e. our
         // new guard didn't break shipping legitimate events).
@@ -832,6 +916,7 @@ mod tests {
             chunk_max: 16 * 1024 * 1024,
             request_id: 0,
             class: BandwidthClass::Foreground,
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(fg_resp) = handle_sync_request(&f, &fg, cid) else {
             panic!("expected Response");
@@ -842,6 +927,7 @@ mod tests {
             chunk_max: 16 * 1024 * 1024,
             request_id: 0,
             class: BandwidthClass::Background,
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(bg_resp) = handle_sync_request(&f, &bg, cid) else {
             panic!("expected Response");
@@ -875,6 +961,7 @@ mod tests {
             chunk_max: 4096,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -924,6 +1011,7 @@ mod tests {
                 leader_first_retained_seq: 0,
                 events,
                 request_id: 0,
+                prev_digest: None,
             };
             let returned_tail = apply_sync_response(&dst, &response, cid).expect("apply");
             assert_eq!(
@@ -962,6 +1050,7 @@ mod tests {
                 },
             ],
             request_id: 0,
+            prev_digest: None,
         };
         let new_tail = apply_sync_response(&dst, &response, cid).expect("apply");
         assert_eq!(new_tail, 3);
@@ -979,6 +1068,7 @@ mod tests {
             leader_first_retained_seq: 0,
             events: vec![],
             request_id: 0,
+            prev_digest: None,
         };
         let new_tail = apply_sync_response(&dst, &response, cid).expect("apply");
         assert_eq!(new_tail, 2);
@@ -998,6 +1088,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"x"),
             }],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, local_cid).expect_err("mismatch");
         assert!(matches!(err, ApplyError::ChannelMismatch { .. }));
@@ -1016,6 +1107,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"x"),
             }],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("mismatch");
         assert!(matches!(err, ApplyError::FirstSeqMismatch { .. }));
@@ -1044,6 +1136,7 @@ mod tests {
                 },
             ],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must reject");
         assert!(matches!(err, ApplyError::NonMonotonic { index: 2 }));
@@ -1079,6 +1172,7 @@ mod tests {
                 },
             ],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must reject");
         assert!(
@@ -1106,6 +1200,7 @@ mod tests {
                 },
             ],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must reject");
         assert!(matches!(err, ApplyError::NonMonotonic { index: 1 }));
@@ -1126,6 +1221,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"stale"),
             }],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must reject");
         assert!(matches!(
@@ -1155,6 +1251,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"future"),
             }],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must reject");
         match err {
@@ -1196,6 +1293,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"future"),
             }],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must gap");
         match err {
@@ -1225,6 +1323,7 @@ mod tests {
             leader_first_retained_seq: 0,
             events: vec![],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must reject");
         assert!(matches!(
@@ -1252,6 +1351,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"future"),
             }],
             request_id: 0,
+            prev_digest: None,
         };
         let err = apply_sync_response(&dst, &response, cid).expect_err("must gap");
         match err {
@@ -1288,6 +1388,7 @@ mod tests {
             chunk_max: 4096,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&leader, &req, cid) else {
             panic!("expected Response");
@@ -1323,6 +1424,7 @@ mod tests {
             chunk_max: 60,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(r1) = handle_sync_request(&leader, &req1, cid) else {
             panic!();
@@ -1337,6 +1439,7 @@ mod tests {
             chunk_max: 60,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(r2) = handle_sync_request(&leader, &req2, cid) else {
             panic!();
@@ -1389,6 +1492,7 @@ mod tests {
                 },
             ],
             request_id: 0,
+            prev_digest: None,
         };
 
         // First apply rejects with GapBeforeChunk.
@@ -1444,6 +1548,7 @@ mod tests {
                 chunk_max: 256 * 1024,
                 request_id: since,
                 class: Default::default(),
+                prefix_digest: None,
             };
             let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
                 panic!("expected a response");
@@ -1476,6 +1581,7 @@ mod tests {
             chunk_max: 256 * 1024,
             request_id: 1,
             class: Default::default(),
+            prefix_digest: None,
         };
         match handle_sync_request(&f, &req, cid) {
             SyncRequestOutcome::Nack { error_code, .. } => {
@@ -1505,6 +1611,7 @@ mod tests {
             chunk_max: 16,
             request_id: 7,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("oversize-but-under-ceiling first event must ship, not NACK");
@@ -1526,6 +1633,7 @@ mod tests {
             chunk_max: 4096,
             request_id: 8,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(next) = handle_sync_request(&f, &next_req, cid) else {
             panic!("expected Response");
@@ -1555,6 +1663,7 @@ mod tests {
             chunk_max: 50,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
             panic!("expected Response");
@@ -1592,6 +1701,7 @@ mod tests {
                 },
             ],
             request_id: 0,
+            prev_digest: None,
         };
 
         let new_tail = apply_sync_response_async(replica.clone(), response, cid)
@@ -1625,6 +1735,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"x"),
             }],
             request_id: 0,
+            prev_digest: None,
         };
 
         let err = apply_sync_response_async(replica.clone(), response, expected)
@@ -1663,11 +1774,187 @@ mod tests {
                 },
             ],
             request_id: 0,
+            prev_digest: None,
         };
         let new_tail = apply_sync_response(&dst, &response, cid).expect("guarded apply");
         assert_eq!(new_tail, 5);
         assert_eq!(dst.next_seq(), 5);
         assert_eq!(&dst.read_one(3).unwrap().payload[..], b"d");
         assert_eq!(&dst.read_one(4).unwrap().payload[..], b"e");
+    }
+
+    // ── REPL-07: divergent logs ───────────────────────────────────
+
+    fn file_with(name: &str, payloads: &[&str]) -> RedexFile {
+        let f = build_file(name);
+        for p in payloads {
+            f.append(p.as_bytes()).unwrap();
+        }
+        f
+    }
+
+    fn request_from(replica: &RedexFile, cid: ChannelId) -> SyncRequest {
+        let since_seq = replica.next_seq();
+        SyncRequest {
+            channel_id: cid,
+            since_seq,
+            chunk_max: 0,
+            request_id: 1,
+            class: Default::default(),
+            prefix_digest: replica.chain_digest_before(since_seq),
+        }
+    }
+
+    fn expect_diverged(outcome: SyncRequestOutcome) {
+        match outcome {
+            SyncRequestOutcome::Nack { error_code, .. } => {
+                assert_eq!(error_code, SyncNackError::Diverged)
+            }
+            SyncRequestOutcome::Response(r) => {
+                panic!("a divergent replica was served {} events", r.events.len())
+            }
+        }
+    }
+
+    /// The audit's scenario: the partition left A with `[a0]` and B with
+    /// `[b0, b1]`; B won. A asks from its tail, 1, and must be told its
+    /// log diverged instead of receiving `b1` to append after `a0`.
+    #[test]
+    fn a_shorter_divergent_replica_is_refused_not_served() {
+        let cid = channel_id_for("repl07/short");
+        let leader = file_with("repl07/short-b", &["b0", "b1"]);
+        let replica = file_with("repl07/short-a", &["a0"]);
+        expect_diverged(handle_sync_request(
+            &leader,
+            &request_from(&replica, cid),
+            cid,
+        ));
+    }
+
+    /// Equal tails that diverged: before REPL-07 nothing ever compared
+    /// them, since the replica had nothing to fetch.
+    #[test]
+    fn an_equal_tail_divergent_replica_is_refused() {
+        let cid = channel_id_for("repl07/equal");
+        let leader = file_with("repl07/equal-b", &["b0", "b1"]);
+        let replica = file_with("repl07/equal-a", &["a0", "a1"]);
+        expect_diverged(handle_sync_request(
+            &leader,
+            &request_from(&replica, cid),
+            cid,
+        ));
+    }
+
+    #[test]
+    fn a_replica_holding_entries_past_the_leaders_tail_is_refused() {
+        let cid = channel_id_for("repl07/ahead");
+        let leader = file_with("repl07/ahead-b", &["x0"]);
+        let replica = file_with("repl07/ahead-a", &["x0", "a1"]);
+        expect_diverged(handle_sync_request(
+            &leader,
+            &request_from(&replica, cid),
+            cid,
+        ));
+    }
+
+    #[test]
+    fn a_matching_replica_is_served_with_the_leaders_digest() {
+        let cid = channel_id_for("repl07/match");
+        let leader = file_with("repl07/match-b", &["s0", "s1", "s2"]);
+        let replica = file_with("repl07/match-a", &["s0"]);
+        let SyncRequestOutcome::Response(resp) =
+            handle_sync_request(&leader, &request_from(&replica, cid), cid)
+        else {
+            panic!("a matching replica must be served");
+        };
+        assert_eq!(resp.first_seq, 1);
+        assert_eq!(resp.prev_digest, leader.chain_digest_before(1));
+        assert_eq!(apply_sync_response(&replica, &resp, cid).unwrap(), 3);
+        assert_eq!(
+            replica.chain_digest_before(3),
+            leader.chain_digest_before(3)
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_digest_is_served_unchecked() {
+        // A replica that cannot vouch for its prefix (or predates the
+        // field) gets the old behaviour.
+        let cid = channel_id_for("repl07/legacy");
+        let leader = file_with("repl07/legacy-b", &["b0", "b1"]);
+        let replica = file_with("repl07/legacy-a", &["a0"]);
+        let request = SyncRequest {
+            prefix_digest: None,
+            ..request_from(&replica, cid)
+        };
+        assert!(matches!(
+            handle_sync_request(&leader, &request, cid),
+            SyncRequestOutcome::Response(_)
+        ));
+    }
+
+    /// The replica checks the leader's digest too, so a leader that does
+    /// not check requests (or a request that carried none) still cannot
+    /// extend a divergent log.
+    #[test]
+    fn a_replica_refuses_a_chunk_whose_prefix_digest_differs() {
+        let cid = channel_id_for("repl07/apply");
+        let leader = file_with("repl07/apply-b", &["b0", "b1"]);
+        let replica = file_with("repl07/apply-a", &["a0"]);
+        let request = SyncRequest {
+            prefix_digest: None,
+            ..request_from(&replica, cid)
+        };
+        let SyncRequestOutcome::Response(resp) = handle_sync_request(&leader, &request, cid) else {
+            panic!("unchecked request is served");
+        };
+        assert_eq!(
+            apply_sync_response(&replica, &resp, cid),
+            Err(ApplyError::Diverged { below_seq: 1 })
+        );
+        assert_eq!(replica.next_seq(), 1, "nothing appended");
+        // The same holds for the empty chunk an equal-tail replica gets.
+        let caught_up = file_with("repl07/apply-c", &["c0", "c1"]);
+        let request = SyncRequest {
+            prefix_digest: None,
+            ..request_from(&caught_up, cid)
+        };
+        let SyncRequestOutcome::Response(resp) = handle_sync_request(&leader, &request, cid) else {
+            panic!("unchecked request is served");
+        };
+        assert!(resp.events.is_empty());
+        assert_eq!(
+            apply_sync_response(&caught_up, &resp, cid),
+            Err(ApplyError::Diverged { below_seq: 2 })
+        );
+    }
+
+    /// After a skip-ahead the replica holds nothing below the join point,
+    /// adopts the leader's digest from the next chunk, and its following
+    /// requests are checked again.
+    #[test]
+    fn a_skipped_replica_adopts_the_leaders_digest_and_is_checked_again() {
+        let cid = channel_id_for("repl07/adopt");
+        let leader = build_file("repl07/adopt-b");
+        append_n(&leader, 6, "e");
+        let replica = build_file("repl07/adopt-a");
+        replica.skip_to(4).unwrap();
+        let first = request_from(&replica, cid);
+        assert_eq!(first.prefix_digest, None, "nothing to vouch for yet");
+        let SyncRequestOutcome::Response(resp) = handle_sync_request(&leader, &first, cid) else {
+            panic!("served");
+        };
+        assert_eq!(apply_sync_response(&replica, &resp, cid).unwrap(), 6);
+        assert_eq!(
+            replica.chain_digest_before(6),
+            leader.chain_digest_before(6)
+        );
+        // Now a local write the leader never made is caught.
+        replica.append(b"rogue").unwrap();
+        expect_diverged(handle_sync_request(
+            &leader,
+            &request_from(&replica, cid),
+            cid,
+        ));
     }
 }

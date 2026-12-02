@@ -72,6 +72,13 @@ pub const SYNC_REQUEST_SIZE: usize = 3 + 32 + 8 + 4 + 8; // 55
 /// sizes (legacy 55-byte frames degrade to `Foreground`).
 pub const SYNC_REQUEST_SIZE_V2_CLASS: usize = SYNC_REQUEST_SIZE + 1; // 56
 
+/// Encoded size of a [`SyncRequest`] that carries a
+/// [`prefix_digest`](SyncRequest::prefix_digest) (BUG_AUDIT_2026_11_14
+/// REPL-07): [`SYNC_REQUEST_SIZE_V2_CLASS`] plus the 8-byte digest. A
+/// request without one is still sent at the 56-byte size, and a decoder
+/// that predates the field reads the class byte and ignores the rest.
+pub const SYNC_REQUEST_SIZE_V3_DIGEST: usize = SYNC_REQUEST_SIZE_V2_CLASS + 8; // 64
+
 /// Fixed encoded size of a [`SyncHeartbeat`] message including the
 /// 3-byte subprotocol header.
 pub const SYNC_HEARTBEAT_SIZE: usize = 3 + 32 + 8 + 1 + 8; // 52
@@ -181,6 +188,15 @@ pub enum SyncNackError {
     /// `Backpressure`. A replica that predates this code fails to
     /// decode the NACK and drops it, which is the old outcome.
     EventTooLarge = 5,
+    /// BUG_AUDIT_2026_11_14 REPL-07: the replica's log disagrees with
+    /// the leader's below `since_seq`: its
+    /// [`prefix_digest`](SyncRequest::prefix_digest) differs from the
+    /// leader's chain digest there, or it holds entries past the
+    /// leader's tail. Appending anything after that point would serve a
+    /// history the leader never had, so the replica must stop and be
+    /// rebuilt. A replica that predates this code fails to decode the
+    /// NACK and drops it; its request then simply goes unanswered.
+    Diverged = 6,
 }
 
 impl SyncNackError {
@@ -191,6 +207,7 @@ impl SyncNackError {
             3 => Some(Self::Backpressure),
             4 => Some(Self::ChannelClosed),
             5 => Some(Self::EventTooLarge),
+            6 => Some(Self::Diverged),
             _ => None,
         }
     }
@@ -250,6 +267,16 @@ pub struct SyncRequest {
     /// 55-byte frames omit it and decode as
     /// [`BandwidthClass::Foreground`](super::bandwidth::BandwidthClass::Foreground).
     pub class: super::bandwidth::BandwidthClass,
+    /// BUG_AUDIT_2026_11_14 REPL-07: the replica's chain digest of
+    /// everything below `since_seq`
+    /// ([`RedexFile::chain_digest_before`](super::RedexFile::chain_digest_before)).
+    /// The leader compares it with its own and answers
+    /// [`SyncNackError::Diverged`] on a mismatch, so a replica whose
+    /// log differs anywhere below the join point is told so instead of
+    /// appending the leader's events after it. `None` (the replica
+    /// cannot vouch for its prefix, or predates the field) skips the
+    /// check. Encoded as 8 trailing bytes after `class`.
+    pub prefix_digest: Option<u64>,
 }
 
 /// Leader → replica: bounded chunk of events answering the matching
@@ -283,6 +310,14 @@ pub struct SyncResponse {
     /// In-order event records. `event_seq` increases monotonically
     /// across the slice; no gaps within a chunk.
     pub events: Vec<SyncEvent>,
+    /// BUG_AUDIT_2026_11_14 REPL-07: the leader's chain digest of
+    /// everything below `first_seq`. A replica that holds that prefix
+    /// checks it against its own; one that holds nothing there (after a
+    /// skip-ahead) adopts it, so its later requests can be checked.
+    /// `None` when the leader cannot vouch for the prefix or predates the
+    /// field. Encoded as 8 trailing bytes after the events, which a
+    /// decoder that predates the field ignores.
+    pub prev_digest: Option<u64>,
 }
 
 /// Bidirectional liveness heartbeat. Leader emits these to all
@@ -369,9 +404,9 @@ pub enum WireError {
     /// range the four-state model pins.
     #[error("redex wire role byte {0} is not a valid ReplicaRole (0..=3)")]
     BadRole(u8),
-    /// `error_code` byte in a [`SyncNack`] is outside the `1..=5`
+    /// `error_code` byte in a [`SyncNack`] is outside the `1..=6`
     /// range the typed-error variants pin.
-    #[error("redex wire error_code {0} is not a valid SyncNackError (1..=5)")]
+    #[error("redex wire error_code {0} is not a valid SyncNackError (1..=6)")]
     BadErrorCode(u8),
     /// `detail` bytes in a [`SyncNack`] are not valid UTF-8.
     #[error("redex wire NACK detail is not valid UTF-8")]
@@ -428,14 +463,19 @@ impl SyncRequest {
     /// [`SYNC_REQUEST_SIZE_V2_CLASS`] (56 bytes) — the trailing
     /// class byte is the only delta from the v0.2 layout.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(SYNC_REQUEST_SIZE_V2_CLASS);
+        let mut buf = Vec::with_capacity(SYNC_REQUEST_SIZE_V3_DIGEST);
         put_header(&mut buf, DISPATCH_SYNC_REQUEST);
         buf.put_slice(self.channel_id.as_bytes());
         buf.put_u64_le(self.since_seq);
         buf.put_u32_le(self.chunk_max);
         buf.put_u64_le(self.request_id);
         buf.put_u8(self.class.as_u8());
-        debug_assert_eq!(buf.len(), SYNC_REQUEST_SIZE_V2_CLASS);
+        if let Some(digest) = self.prefix_digest {
+            buf.put_u64_le(digest);
+            debug_assert_eq!(buf.len(), SYNC_REQUEST_SIZE_V3_DIGEST);
+        } else {
+            debug_assert_eq!(buf.len(), SYNC_REQUEST_SIZE_V2_CLASS);
+        }
         buf
     }
 
@@ -466,12 +506,16 @@ impl SyncRequest {
         } else {
             super::bandwidth::BandwidthClass::default()
         };
+        // Trailing prefix digest (REPL-07). Absent on 55- and 56-byte
+        // frames.
+        let prefix_digest = (cursor.remaining() >= 8).then(|| cursor.get_u64_le());
         Ok(Self {
             channel_id,
             since_seq,
             chunk_max,
             request_id,
             class,
+            prefix_digest,
         })
     }
 }
@@ -482,9 +526,9 @@ impl SyncRequest {
 
 /// A [`SyncResponse`]'s fixed bytes: the 3-byte subprotocol header,
 /// `channel_id` (32), `first_seq`, `leader_first_retained_seq` and
-/// `request_id` (8 each) and the event count (4). Each event adds
-/// 8 + 4 + its payload.
-pub const SYNC_RESPONSE_FIXED_BYTES: usize = 3 + 32 + 8 + 8 + 8 + 4;
+/// `request_id` (8 each), the event count (4) and the trailing
+/// `prev_digest` (8, REPL-07). Each event adds 8 + 4 + its payload.
+pub const SYNC_RESPONSE_FIXED_BYTES: usize = 3 + 32 + 8 + 8 + 8 + 4 + 8;
 
 impl SyncResponse {
     /// Serialize to bytes. Variable size: header + 32 + 8 + 8 + 8 +
@@ -519,6 +563,9 @@ impl SyncResponse {
             let payload_len = u32::try_from(event.payload.len()).unwrap_or(u32::MAX);
             buf.put_u32_le(payload_len);
             buf.put_slice(&event.payload);
+        }
+        if let Some(digest) = self.prev_digest {
+            buf.put_u64_le(digest);
         }
         buf
     }
@@ -595,12 +642,15 @@ impl SyncResponse {
                 payload: event_payload,
             });
         }
+        // Trailing prev digest (REPL-07), absent from older leaders.
+        let prev_digest = (cursor.remaining() >= 8).then(|| cursor.get_u64_le());
         Ok(Self {
             channel_id,
             first_seq,
             leader_first_retained_seq,
             request_id,
             events,
+            prev_digest,
         })
     }
 }
@@ -694,7 +744,7 @@ impl SyncNack {
     }
 
     /// Deserialize from bytes. Errors on truncation, header
-    /// mismatch, `error_code` outside `1..=5`, or non-UTF-8 detail.
+    /// mismatch, `error_code` outside `1..=6`, or non-UTF-8 detail.
     pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
         let payload = check_header(data, DISPATCH_SYNC_NACK)?;
         let prefix_needed = 32 + 8 + 1 + 8 + 8 + 2;
@@ -776,6 +826,7 @@ mod tests {
             chunk_max: 1_048_576,
             request_id: 0xAA55_AA55_AA55_AA55,
             class: super::super::bandwidth::BandwidthClass::Background,
+            prefix_digest: None,
         };
         let bytes = original.to_bytes();
         // v0.3 Phase D2: new senders emit the v2 56-byte frame
@@ -799,6 +850,7 @@ mod tests {
             chunk_max: 1024,
             request_id: 0xBEEF,
             class: super::super::bandwidth::BandwidthClass::Realtime,
+            prefix_digest: None,
         };
         // Encode v2 then truncate the trailing class byte to
         // simulate a legacy 55-byte frame.
@@ -827,6 +879,7 @@ mod tests {
             chunk_max: 0x1122_3344,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         };
         let bytes = req.to_bytes();
         // Subprotocol header is u16 LE = 0x0E00 → bytes [0x00, 0x0E];
@@ -848,6 +901,7 @@ mod tests {
             chunk_max: 1,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         }
         .to_bytes();
         bytes[2] = DISPATCH_SYNC_RESPONSE; // wrong code
@@ -863,6 +917,7 @@ mod tests {
             chunk_max: 1,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         }
         .to_bytes();
         bytes[0] = 0x00;
@@ -882,6 +937,7 @@ mod tests {
             chunk_max: 1,
             request_id: 0,
             class: Default::default(),
+            prefix_digest: None,
         }
         .to_bytes();
         // v0.3 Phase D2 backward-compat: cuts at or above the
@@ -911,6 +967,7 @@ mod tests {
             leader_first_retained_seq: 42,
             events: vec![],
             request_id: 7,
+            prev_digest: None,
         };
         let bytes = original.to_bytes();
         let decoded = SyncResponse::from_bytes(&bytes).expect("decode");
@@ -938,6 +995,7 @@ mod tests {
                 },
             ],
             request_id: 123,
+            prev_digest: None,
         };
         let bytes = original.to_bytes();
         let decoded = SyncResponse::from_bytes(&bytes).expect("decode");
@@ -955,6 +1013,7 @@ mod tests {
             leader_first_retained_seq: 0x1112_1314_1516_1718,
             events: vec![],
             request_id: 0,
+            prev_digest: None,
         };
         let bytes = original.to_bytes();
         // Header (3) + channel_id (32) = 35; first_seq (8) at 35..43;
@@ -980,6 +1039,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"truncated"),
             }],
             request_id: 0,
+            prev_digest: None,
         }
         .to_bytes();
         // Cut off the last 3 bytes of the payload.
@@ -1003,6 +1063,7 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"victim"),
             }],
             request_id: 0,
+            prev_digest: None,
         }
         .to_bytes();
         // Layout: header(3) + channel_id(32) + first_seq(8) +
@@ -1026,6 +1087,7 @@ mod tests {
             leader_first_retained_seq: 0,
             events: vec![],
             request_id: 0,
+            prev_digest: None,
         }
         .to_bytes();
         // event_count lives at offset 59..63 (see layout above).
@@ -1246,5 +1308,79 @@ mod tests {
     #[test]
     fn subprotocol_id_pinned() {
         assert_eq!(SUBPROTOCOL_REDEX, 0x0E00);
+    }
+
+    // ── REPL-07: digests on the wire ──────────────────────────────
+
+    #[test]
+    fn a_sync_request_carries_its_prefix_digest_in_eight_trailing_bytes() {
+        let with = SyncRequest {
+            channel_id: sample_channel_id(),
+            since_seq: 7,
+            chunk_max: 1024,
+            request_id: 9,
+            class: super::super::bandwidth::BandwidthClass::Foreground,
+            prefix_digest: Some(0x0123_4567_89ab_cdef),
+        };
+        let bytes = with.to_bytes();
+        assert_eq!(bytes.len(), SYNC_REQUEST_SIZE_V3_DIGEST);
+        assert_eq!(SyncRequest::from_bytes(&bytes).unwrap(), with);
+        // A decoder that predates the field reads the 56-byte prefix
+        // only; that prefix is exactly the frame without a digest.
+        let without = SyncRequest {
+            prefix_digest: None,
+            ..with.clone()
+        };
+        assert_eq!(
+            &bytes[..SYNC_REQUEST_SIZE_V2_CLASS],
+            without.to_bytes().as_slice()
+        );
+        assert_eq!(
+            SyncRequest::from_bytes(&without.to_bytes())
+                .unwrap()
+                .prefix_digest,
+            None
+        );
+    }
+
+    #[test]
+    fn a_sync_response_carries_its_prev_digest_after_the_events() {
+        let with = SyncResponse {
+            channel_id: sample_channel_id(),
+            first_seq: 3,
+            leader_first_retained_seq: 0,
+            request_id: 5,
+            events: vec![SyncEvent {
+                event_seq: 3,
+                payload: bytes::Bytes::from_static(b"payload"),
+            }],
+            prev_digest: Some(0xfeed_f00d),
+        };
+        let bytes = with.to_bytes();
+        assert_eq!(SyncResponse::from_bytes(&bytes).unwrap(), with);
+        let without = SyncResponse {
+            prev_digest: None,
+            ..with.clone()
+        };
+        let old_shape = without.to_bytes();
+        assert_eq!(&bytes[..old_shape.len()], old_shape.as_slice());
+        assert_eq!(bytes.len(), old_shape.len() + 8);
+        assert_eq!(SyncResponse::from_bytes(&old_shape).unwrap(), without);
+        assert!(bytes.len() <= SYNC_RESPONSE_FIXED_BYTES + 8 + 4 + 7);
+    }
+
+    #[test]
+    fn a_diverged_nack_round_trips_as_code_six() {
+        let nack = SyncNack {
+            channel_id: sample_channel_id(),
+            since_seq: 4,
+            error_code: SyncNackError::Diverged,
+            leader_first_retained_seq: 0,
+            request_id: 1,
+            detail: "differs".into(),
+        };
+        let bytes = nack.to_bytes();
+        assert_eq!(bytes[3 + 32 + 8], 6);
+        assert_eq!(SyncNack::from_bytes(&bytes).unwrap(), nack);
     }
 }
