@@ -2,7 +2,7 @@
 
 ## Status
 
-In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500. **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (a design note awaits review), LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), and two partial fixes: GANG-01 (nothing renews a running claim automatically) and SUBP-05 (the source still retires its copy before the target confirms the final replay). See "Phase E as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
+In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500; **C1–C5 done 2026-12-02** on branch `fixes-2`, see "Phase C as landed". **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (a design note awaits review), LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), and two partial fixes: GANG-01 (nothing renews a running claim automatically) and SUBP-05 (the source still retires its copy before the target confirms the final replay). See "Phase E as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
 
 ## The gap
 
@@ -140,14 +140,23 @@ Each fix carries a regression test checked to fail with the fix reverted, unless
 
 | Slice | Findings | Proof |
 |---|---|---|
-| C0 📝 drafted | [`RELIABLE_SEND_ADMISSION_DESIGN.md`](RELIABLE_SEND_ADMISSION_DESIGN.md): the admission transition, the owner guard, the receive-side latches, and decision 8 (decided: sequences continue across a reopen; no wire change, so RPC-04 stays in Phase C, slice C4) | Reviewed before C1 starts. Re-check table at `1c2e2c663`: all findings still present. Baseline benchmark commands are in the doc; the numbers have not been run yet. |
-| C1 | **RPC-05/06, WIRE-05/06** (one admission transition, `admit_tx` + `TxTicket`, for `send_on_stream` and fragment groups). WIRE-14 partly rides along. | Interleaving tests with deterministic loss: each audit trigger, followed by delivery of every later reliable packet; a loom model for RPC-05. The admission benchmark lands first, against the old code. |
-| C2 | **WIRE-07/08** (owner guard: cancellation, failed rollback, partial fragment groups) | Cancel a send at each await point; credit never exceeds the window, and no reserved sequence is left without an owner. |
-| C3 | **WIRE-01/02/03/04** (publish, batch and control producers go through admission; acks no longer depend on the byte window) | Lose one datagram from a batch, and it is retransmitted. With `window_bytes = 0` on both ends, data is acked and not retransmitted until retries run out. The WIRE-03/04 publish triggers each deliver every later reliable packet. |
-| C4 | **WIRE-10/11/12, RPC-04** (lifetime carried to delivery; latches for receive-abandoned and send-failed; sequence continuity across a reopen) | Native tests that mirror the leaf's `StreamFailed` and `send_failed` witnesses; close and reopen on one side, then the peer delivers the next send, whether its receiver kept the stream or is fresh; an eager close that dropped unacked reliable data latches the ID, and reopening it is refused with `StreamError::Failed`; a peer `StreamReset` clears the receive latch. |
-| C5 | **RPC-01/02/07** (duplex credit, terminal states waking credit waiters, pump supervision). Mediums RPC-03 and RPC-08 ride along. Independent of C1–C4. | The audit's window-of-one triggers for each. |
+| C0 ✅ #1500 | [`RELIABLE_SEND_ADMISSION_DESIGN.md`](RELIABLE_SEND_ADMISSION_DESIGN.md): the admission transition, the owner guard, the receive-side latches, and decision 8 (decided: sequences continue across a reopen; no wire change, so RPC-04 stays in Phase C, slice C4) | Reviewed before C1 starts. Re-check table at `1c2e2c663`: all findings still present. The baseline was recorded at `18e2a43b7`; see `../performance/RELIABLE_SEND_ADMISSION_BENCH.md`. |
+| C1 ✅ `78acfb0f4` | **RPC-05/06, WIRE-05/06** (one admission transition, `admit_tx` + `TxTicket`, for `send_on_stream` and fragment groups). WIRE-14 partly rides along. | Interleaving tests with deterministic loss: each audit trigger, followed by delivery of every later reliable packet; a loom model for RPC-05. The admission benchmark lands first, against the old code. |
+| C2 ✅ `4cc0ccf47` | **WIRE-07/08** (owner guard: cancellation, failed rollback, partial fragment groups) | Cancel a send at each await point; credit never exceeds the window, and no reserved sequence is left without an owner. |
+| C3 ✅ `21df3a411` | **WIRE-01/02/03/04** (publish, batch and control producers go through admission; acks no longer depend on the byte window) | Lose one datagram from a batch, and it is retransmitted. With `window_bytes = 0` on both ends, data is acked and not retransmitted until retries run out. The WIRE-03/04 publish triggers each deliver every later reliable packet. |
+| C4 ✅ `8cd3a5b9c` | **WIRE-10/11/12, RPC-04** (lifetime carried to delivery; latches for receive-abandoned and send-failed; sequence continuity across a reopen) | Native tests that mirror the leaf's `StreamFailed` and `send_failed` witnesses; close and reopen on one side, then the peer delivers the next send, whether its receiver kept the stream or is fresh; an eager close that dropped unacked reliable data latches the ID, and reopening it is refused with `StreamError::Failed`; a peer `StreamReset` clears the receive latch. |
+| C5 ✅ `e0bf29ab1` `9c3afcb9f` | **RPC-01/02/07** (duplex credit, terminal states waking credit waiters, pump supervision). Mediums RPC-03 and RPC-08 ride along. Independent of C1–C4. | The audit's window-of-one triggers for each. |
 
 Before/after benchmarks of the send path go in `../performance/`. The Risks section says what happens on a regression.
+
+#### Phase C as landed (2026-12-02)
+
+All seventeen High findings (and RPC-03, RPC-08 and part of WIRE-14) are fixed. Each witness was checked to fail with its fix reverted, except the fresh-receiver RPC-04 test, which is a guard. The details are in the audit's "Follow-up round — 2026-12-02, Phase C" section: the commits, the four decisions (taken as recommended), the departures from the design, and the behaviour changes. In short:
+
+- **Admission granularity.** Sequences, credit and mode are admitted per packet or per fragment group. Only retransmit slots are reserved per call.
+- **Publish and the batch producers.** They are not congestion-gated.
+- **The leaf receiver.** It needed a fix to accept fillers.
+- **Benchmark numbers.** They are in [`../performance/RELIABLE_SEND_ADMISSION_BENCH.md`](../performance/RELIABLE_SEND_ADMISSION_BENCH.md).
 
 ### Phase D: teardown ownership
 

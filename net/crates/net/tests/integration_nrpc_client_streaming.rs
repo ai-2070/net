@@ -566,3 +566,143 @@ async fn client_streaming_server_deadline_force_drops_hanging_handler() {
         other => panic!("expected Timeout or ServerError(Internal), got {other:?}"),
     }
 }
+
+/// Waits, then fails the call without reading a single request chunk — so it
+/// never grants an upload credit.
+struct RejectLaterHandler;
+
+#[async_trait::async_trait]
+impl RpcClientStreamingHandler for RejectLaterHandler {
+    async fn call(
+        &self,
+        _ctx: RpcStreamingContext,
+        _requests: RequestStream,
+    ) -> Result<RpcResponsePayload, RpcHandlerError> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Err(RpcHandlerError::Application {
+            code: 0x8001,
+            message: "no thanks".into(),
+        })
+    }
+}
+
+/// Never returns and never reads its uploads.
+struct IgnoreEverythingHandler;
+
+#[async_trait::async_trait]
+impl RpcClientStreamingHandler for IgnoreEverythingHandler {
+    async fn call(
+        &self,
+        _ctx: RpcStreamingContext,
+        _requests: RequestStream,
+    ) -> Result<RpcResponsePayload, RpcHandlerError> {
+        std::future::pending().await
+    }
+}
+
+/// RPC-02 — a remote terminal wakes an upload parked on credit with that
+/// terminal, and `finish` still returns it. Pre-fix the send hung, and its
+/// `&mut` borrow kept `finish` out of reach.
+#[tokio::test]
+async fn rpc02_remote_terminal_wakes_a_parked_client_stream_send() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_client_stream("reject", Arc::new(RejectLaterHandler))
+        .expect("serve_rpc_client_stream");
+    let mut call = caller
+        .call_client_stream(
+            server.node_id(),
+            "reject",
+            CallOptions {
+                request_window_initial: Some(1),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_client_stream");
+    call.send(Bytes::from_static(b"a")).await.expect("send a");
+    let refused = tokio::time::timeout(Duration::from_secs(5), call.send(Bytes::from_static(b"b")))
+        .await
+        .expect("a send must not outlive the call's terminal")
+        .expect_err("the call is over");
+    assert!(
+        matches!(&refused, RpcError::ServerError { message, .. } if message == "no thanks"),
+        "the send reports the call's own terminal, got {refused:?}",
+    );
+    let terminal = call.finish().await.expect_err("the terminal");
+    assert!(
+        matches!(&terminal, RpcError::ServerError { message, .. } if message == "no thanks"),
+        "finish still returns the terminal, got {terminal:?}",
+    );
+}
+
+/// RPC-02 — the call's deadline bounds a send parked on credit even when the
+/// peer never answers at all.
+#[tokio::test]
+async fn rpc02_deadline_bounds_a_parked_client_stream_send() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_client_stream("ignore", Arc::new(IgnoreEverythingHandler))
+        .expect("serve_rpc_client_stream");
+    let mut call = caller
+        .call_client_stream(
+            server.node_id(),
+            "ignore",
+            CallOptions {
+                request_window_initial: Some(1),
+                deadline: Some(std::time::Instant::now() + Duration::from_millis(400)),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_client_stream");
+    call.send(Bytes::from_static(b"a")).await.expect("send a");
+    let err = tokio::time::timeout(Duration::from_secs(5), call.send(Bytes::from_static(b"b")))
+        .await
+        .expect("the deadline bounds the wait")
+        .expect_err("no credit can arrive");
+    assert!(matches!(err, RpcError::Timeout { .. }), "got {err:?}");
+}
+
+/// RPC-03 — a send whose publication fails gives its credit back.
+#[tokio::test]
+async fn rpc03_a_failed_first_client_stream_send_keeps_its_credit() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let _serve = server
+        .serve_rpc_client_stream(
+            "collect",
+            Arc::new(CollectingHandler { seen: seen.clone() }),
+        )
+        .expect("serve_rpc_client_stream");
+    let mut call = caller
+        .call_client_stream(
+            server.node_id(),
+            "collect",
+            CallOptions {
+                request_window_initial: Some(1),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_client_stream");
+    // Larger than any single packet: refused before anything is published.
+    call.send(Bytes::from(vec![0u8; 1 << 20]))
+        .await
+        .expect_err("an oversized publish is refused");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        call.send(Bytes::from_static(b"small")),
+    )
+    .await
+    .expect("the failed send must not have spent the only credit")
+    .expect("retry");
+    call.finish().await.expect("finish");
+    assert_eq!(*seen.lock(), vec![Bytes::from_static(b"small")]);
+}

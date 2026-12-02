@@ -6238,3 +6238,266 @@ async fn an_oversized_send_is_refused_rather_than_evicting_a_descriptor() {
          free, which is the whole alternative to eviction"
     );
 }
+
+/// **WIRE-08** a reliable fragment group whose send is cancelled after its
+/// HEAD reached the wire is still delivered whole: dropping the send settles
+/// the unsent pieces by handing them to retransmit, because the receiver has
+/// already accepted the head and only the rest of the group completes it.
+///
+/// Inverse: settle the tail by refunding it (the pre-fix guard) — the group
+/// never completes and the peer reaps it as abandoned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire08_a_group_cancelled_after_its_head_is_still_delivered_whole() {
+    use net::adapter::net::{StreamDeliverHook, StreamDeliverVerdict};
+    const STREAM: u64 = 0x07B8;
+    const SIZE: usize = 20_000;
+
+    let (a, b, _, _) = pair_with(rtc_config(), rtc_config()).await;
+    let a_id = a.node_id();
+    advertise_reassembly(&a, &b).await;
+    let stream = b
+        .open_stream(a_id, STREAM, reliable_config())
+        .expect("open_stream");
+
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let hook: StreamDeliverHook = {
+        let parked = parked.clone();
+        Arc::new(move |stream_id, seq, _| {
+            let parked = parked.clone();
+            Box::pin(async move {
+                if stream_id == STREAM && seq == 1 {
+                    parked.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                StreamDeliverVerdict::Deliver
+            })
+        })
+    };
+    b.set_stream_deliver_hook_for_test(Some(hook));
+    let payload = nonce_payload(b"WIRE-08-", 0x5A5A_0808_u64, SIZE);
+    let task = tokio::spawn({
+        let (b, stream, payload) = (b.clone(), stream.clone(), payload.clone());
+        async move {
+            b.send_on_stream(&stream, std::slice::from_ref(&payload))
+                .await
+        }
+    });
+    parked.notified().await;
+    task.abort();
+    let _ = task.await;
+    b.set_stream_deliver_hook_for_test(None);
+
+    let delivered = collect_payload_events(&a, &payload, Duration::from_secs(10)).await;
+    assert_eq!(delivered.len(), 1, "the whole group, once");
+    assert!(delivered[0] == payload, "byte-identical");
+    assert_eq!(
+        a.rtc_reassembly().abandoned_total(),
+        0,
+        "nothing was abandoned"
+    );
+}
+
+/// **WIRE-11** a receive half that abandoned a reliable message it had
+/// already acknowledged is LATCHED: its later frames are refused rather than
+/// delivered past the hole, the consumer is told once, the reverse direction
+/// keeps its progress, and the peer's `StreamReset` — the fresh receive half
+/// the latch waits for — clears it, after which the stream delivers again.
+///
+/// Inverse: drop `latch_recv_failed` from `dispose_abandoned_rtc_groups` —
+/// nothing is reported, and the next reliable packet is delivered past a
+/// message the consumer never got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire11_an_abandoned_receive_half_is_latched_reported_and_cleared_by_a_reset() {
+    use net::adapter::net::rtc::GROUP_TTL;
+    use net_wire::protocol::{FRAG_FRAGMENTED, FRAG_LAST};
+    use net_wire::session::StreamTerminalCause;
+
+    const STREAM: u64 = 0x07B1;
+    const GROUP: u16 = 61;
+    let (a, b, _, _) = pair_with(rtc_config(), rtc_config()).await;
+    let (a_id, b_id) = (a.node_id(), b.node_id());
+    let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    {
+        let told = told.clone();
+        a.register_stream_terminal(STREAM, Arc::new(move |t| told.lock().push(t)))
+            .expect("terminal sink");
+    }
+    let head = leaf_fragment(
+        &b,
+        a_id,
+        STREAM,
+        (GROUP, 0, FRAG_FRAGMENTED),
+        0,
+        b"W11-head--",
+    );
+    b.send_built_packet_for_test(a_id, &head)
+        .await
+        .expect("the head leaves B");
+    tokio::time::sleep(GROUP_TTL + Duration::from_millis(300)).await;
+    let tail = leaf_fragment(
+        &b,
+        a_id,
+        STREAM,
+        (GROUP, 10, FRAG_FRAGMENTED | FRAG_LAST),
+        0,
+        b"tail",
+    );
+    b.send_built_packet_for_test(a_id, &tail)
+        .await
+        .expect("the tail leaves B");
+    let a_to_b = a.peer_session_for_test(b_id).expect("session").clone();
+    assert!(
+        wait_for(|| a_to_b.is_recv_failed(STREAM), Duration::from_secs(5)).await,
+        "the abandoned group latches the receive half"
+    );
+    assert!(
+        wait_for(|| !told.lock().is_empty(), Duration::from_secs(2)).await,
+        "and the consumer is told"
+    );
+
+    // Refused while latched.
+    let refused = leaf_fragment(&b, a_id, STREAM, (0, 0, 0), 0, b"W11-refused");
+    b.send_built_packet_for_test(a_id, &refused)
+        .await
+        .expect("leaves B");
+    assert!(
+        collect_tagged(&a, b"W11-refused", 1, Duration::from_millis(500))
+            .await
+            .is_empty(),
+        "nothing is delivered past the abandoned message"
+    );
+
+    // The reverse direction is untouched.
+    let back = a
+        .open_stream(b_id, STREAM, reliable_config())
+        .expect("A's send half");
+    a.send_on_stream(&back, &[Bytes::from_static(b"W11-reverse")])
+        .await
+        .expect("A sends");
+    assert_eq!(
+        collect_tagged(&b, b"W11-reverse", 1, Duration::from_secs(5))
+            .await
+            .len(),
+        1,
+        "the reverse direction keeps its progress"
+    );
+
+    // B resets its send half: the latch clears and the stream delivers.
+    b.peer_session_for_test(a_id)
+        .expect("session")
+        .note_receive_terminal(STREAM);
+    assert!(
+        wait_for(|| !a_to_b.is_recv_failed(STREAM), Duration::from_secs(5)).await,
+        "the peer's StreamReset clears the latch"
+    );
+    let forward = b
+        .open_stream(a_id, STREAM, reliable_config())
+        .expect("B's send half");
+    b.send_on_stream(&forward, &[Bytes::from_static(b"W11-after-reset")])
+        .await
+        .expect("B sends");
+    assert_eq!(
+        collect_tagged(&a, b"W11-after-reset", 1, Duration::from_secs(5))
+            .await
+            .len(),
+        1,
+        "and the stream delivers again"
+    );
+    let told = told.lock().clone();
+    assert_eq!(told.len(), 1, "told once: {told:?}");
+    assert_eq!(told[0].cause, StreamTerminalCause::ReceiveAbandoned);
+}
+
+/// **WIRE-10** a fragment is owned by the receive lifetime that ACCEPTED its
+/// sequence, not by whatever holds the id when reassembly runs. The head is
+/// held inside the ingress between acceptance and reassembly while A closes
+/// and reopens the stream; when the group then expires, the abandonment
+/// belongs to the closed predecessor and leaves the successor alone.
+///
+/// Inverse: re-read the epoch from the live stream in
+/// `reassemble_rtc_fragments` — the group is keyed under the successor, and
+/// its expiry ends (and latches) the successor's receive half.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn wire10_a_fragment_belongs_to_the_lifetime_that_accepted_it() {
+    use net::adapter::net::rtc::{IngressPause, GROUP_TTL};
+    use net_wire::protocol::FRAG_FRAGMENTED;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::mpsc;
+
+    const STREAM: u64 = 0x07B2;
+    const GROUP: u16 = 62;
+    let (a, b, _, _) = pair_with(rtc_config(), rtc_config()).await;
+    let (a_id, b_id) = (a.node_id(), b.node_id());
+    let first = a
+        .open_stream(b_id, STREAM, reliable_config())
+        .expect("A's predecessor lifetime");
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    let armed = Arc::new(AtomicBool::new(true));
+    {
+        let armed = Arc::clone(&armed);
+        a.rtc_reassembly()
+            .set_dispatch_pause(Some(IngressPause::new(move || {
+                if !armed.swap(false, AtomicOrdering::AcqRel) {
+                    return;
+                }
+                entered_tx.send(()).expect("the test is waiting for this");
+                release_rx
+                    .lock()
+                    .recv()
+                    .expect("the test releases the ingress");
+            })));
+    }
+    let head = leaf_fragment(
+        &b,
+        a_id,
+        STREAM,
+        (GROUP, 0, FRAG_FRAGMENTED),
+        0,
+        b"W10-head--",
+    );
+    b.send_built_packet_for_test(a_id, &head)
+        .await
+        .expect("the head leaves B");
+    let entered = tokio::task::spawn_blocking(move || {
+        entered_rx.recv_timeout(Duration::from_secs(10)).is_ok()
+    })
+    .await
+    .expect("join");
+    assert!(
+        entered,
+        "the head must be held between acceptance and reassembly"
+    );
+
+    a.close_stream_handle(&first)
+        .expect("close the accepting lifetime");
+    let _second = a
+        .open_stream(b_id, STREAM, reliable_config())
+        .expect("A's successor lifetime");
+    release_tx.send(()).expect("release the held ingress");
+    a.rtc_reassembly().set_dispatch_pause(None);
+
+    // The group expires; its abandonment belongs to the predecessor. A
+    // later fragment on another stream is what runs the expiry.
+    tokio::time::sleep(GROUP_TTL + Duration::from_millis(300)).await;
+    let trigger = leaf_fragment(
+        &b,
+        a_id,
+        STREAM + 1,
+        (GROUP + 1, 0, FRAG_FRAGMENTED),
+        0,
+        b"W10-trigger",
+    );
+    b.send_built_packet_for_test(a_id, &trigger)
+        .await
+        .expect("the trigger leaves B");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let a_to_b = a.peer_session_for_test(b_id).expect("session").clone();
+    assert!(
+        !a_to_b.is_recv_failed(STREAM),
+        "the successor's receive half must not end over a group its \
+         predecessor accepted"
+    );
+}

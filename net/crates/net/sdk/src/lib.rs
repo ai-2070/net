@@ -312,7 +312,8 @@ pub use ::net::adapter::net::{
 
 #[cfg(feature = "net")]
 pub use crate::mesh::{
-    Mesh, MeshBuilder, StreamDataSubscription, StreamInboundEvent, StreamInbox, SubscribeOptions,
+    Mesh, MeshBuilder, StreamDataSubscription, StreamInboundEvent, StreamInbox, StreamTerminal,
+    StreamTerminalCause, StreamTerminalSubscription, SubscribeOptions,
 };
 
 // Raw substrate handle. The SDK's `Mesh` is the ergonomic

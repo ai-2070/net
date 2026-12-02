@@ -35,7 +35,9 @@ use tokio::task::JoinHandle;
 
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
-use crate::adapter::net::cortex::rpc::{ProtectedStreamOwners, StreamTerminalReason};
+use crate::adapter::net::cortex::rpc::{
+    ProtectedStreamOwners, StreamSendTerminal, StreamTerminalReason,
+};
 use crate::adapter::net::cortex::{
     build_trace_headers, encode_request_grant, encode_rpc_route, encode_stream_grant,
     parse_request_window_initial, peek_request_service, request_wire_size, EventMeta,
@@ -2695,6 +2697,91 @@ async fn publish_request_chunk(
     .map_err(RpcError::Transport)
 }
 
+/// Why an upload `send` is refused once its call has a terminal (RPC-02).
+/// A failure terminal is the call's own error, classified exactly as the
+/// receive half classifies it; a SUCCESS terminal means the server finished
+/// without reading the rest of the upload, so there is no call error to
+/// return and retrying the send is a caller bug.
+fn send_after_terminal_error(resp: &RpcResponsePayload, elapsed_ms: u64) -> RpcError {
+    if resp.status.is_ok() {
+        return RpcError::Codec {
+            direction: CodecDirection::Encode,
+            message: "send() called after the server completed the call".to_string(),
+        };
+    }
+    classify_stream_terminal(resp.clone(), elapsed_ms)
+}
+
+/// The upload gate in front of every client-streaming / duplex `send`:
+/// refuse a call that already has a terminal, then await one credit when the
+/// call is flow-controlled — bounded by the call's terminal and its deadline
+/// (RPC-02).
+///
+/// The returned permit is the caller's until its publish commits (RPC-03):
+/// forget it then. Dropping it — a failed admission mint, a failed publish,
+/// or the `send` future itself dropped mid-publish — gives the credit back,
+/// because a credit the server never saw spent is one it never re-grants.
+async fn acquire_send_credit(
+    credit_sem: Option<&Arc<tokio::sync::Semaphore>>,
+    terminal: &StreamSendTerminal,
+    deadline_ns: u64,
+    started: Instant,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, RpcError> {
+    let elapsed_ms = || started.elapsed().as_millis() as u64;
+    if let Some(resp) = terminal.get() {
+        return Err(send_after_terminal_error(resp, elapsed_ms()));
+    }
+    let Some(sem) = credit_sem else {
+        return Ok(None);
+    };
+    let acquire = Arc::clone(sem).acquire_owned();
+    let acquired = if deadline_ns > 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let remaining = std::time::Duration::from_nanos(deadline_ns.saturating_sub(now));
+        match tokio::time::timeout(remaining, acquire).await {
+            Ok(acquired) => acquired,
+            Err(_elapsed) => {
+                return Err(RpcError::Timeout {
+                    elapsed_ms: elapsed_ms(),
+                })
+            }
+        }
+    } else {
+        acquire.await
+    };
+    // Closed by the grant pump once the call has its terminal, or by the
+    // cancel watcher.
+    let permit = acquired.map_err(|_| match terminal.get() {
+        Some(resp) => send_after_terminal_error(resp, elapsed_ms()),
+        None => RpcError::Cancelled,
+    })?;
+    // A grant may have landed just before the terminal: the call is over
+    // all the same, and its credit is not this send's to spend.
+    if let Some(resp) = terminal.get() {
+        return Err(send_after_terminal_error(resp, elapsed_ms()));
+    }
+    Ok(Some(permit))
+}
+
+/// Pump REQUEST_GRANT credits into the upload semaphore until the call's
+/// pending entry is gone — terminal, cancel or handle drop — then CLOSE it, so
+/// a `send` parked on credit that can no longer arrive wakes (RPC-02).
+fn spawn_request_grant_pump(
+    sem: &Arc<tokio::sync::Semaphore>,
+    mut grant_rx: tokio::sync::mpsc::UnboundedReceiver<u32>,
+) -> JoinHandle<()> {
+    let sem = Arc::clone(sem);
+    tokio::spawn(async move {
+        while let Some(credits) = grant_rx.recv().await {
+            add_request_grant_credits(&sem, credits);
+        }
+        sem.close();
+    })
+}
+
 /// Internal state of a [`ClientStreamCallRaw`]. The state machine
 /// is small: open the call (initial REQUEST not yet sent), then
 /// send N items (the first becomes the initial REQUEST, subsequent
@@ -2782,6 +2869,8 @@ pub struct ClientStreamCallRaw {
     /// pending entry's grant mpsc into `credit_sem`. Aborted on
     /// Drop. `None` when flow control is off.
     grant_pump: Option<JoinHandle<()>>,
+    /// The terminal as the upload half sees it — see [`StreamSendTerminal`].
+    send_terminal: Arc<StreamSendTerminal>,
     /// Single-shot terminal-RESPONSE receiver. Taken by `finish`;
     /// after that `Drop` doesn't attempt to await again.
     terminal_rx: Option<tokio::sync::oneshot::Receiver<RpcResponsePayload>>,
@@ -2820,6 +2909,14 @@ impl ClientStreamCallRaw {
     /// before publishing.
     ///
     /// Returns `Err(RpcError::Codec)` if called after [`Self::finish`].
+    ///
+    /// Once the call has its terminal, `send` is refused with it — the
+    /// server's error, or `RpcError::Codec` if the server completed the call
+    /// successfully without reading further — and a `send` parked on credit
+    /// wakes with it. The wait is also bounded by [`CallOptions::deadline`]
+    /// (`RpcError::Timeout`). [`Self::finish`] still returns the terminal.
+    ///
+    /// A failed `send` spends no credit, so it can be retried.
     pub async fn send(&mut self, body: Bytes) -> Result<(), RpcError> {
         match self.state {
             ClientStreamState::Finishing | ClientStreamState::Done => {
@@ -2830,17 +2927,16 @@ impl ClientStreamCallRaw {
             }
             _ => {}
         }
-        // Gate on credit when flow control is opted into.
-        if let Some(sem) = self.credit_sem.as_ref() {
-            // Closed only by the cancel watcher.
-            let permit = sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| RpcError::Cancelled)?;
-            permit.forget();
-        }
-        self.observer.add_request_bytes(body.len() as u32);
+        // Refused once the call has a terminal; gated on credit when flow
+        // control is opted into.
+        let permit = acquire_send_credit(
+            self.credit_sem.as_ref(),
+            &self.send_terminal,
+            self.deadline_ns,
+            self.started,
+        )
+        .await?;
+        let body_len = body.len() as u32;
         match self.state {
             ClientStreamState::JustOpened => {
                 // First send → initial REQUEST. C11 (slice 2.1): the LAZY
@@ -2890,6 +2986,11 @@ impl ClientStreamCallRaw {
             }
             ClientStreamState::Finishing | ClientStreamState::Done => unreachable!(),
         }
+        // The publish committed: the credit is spent.
+        if let Some(permit) = permit {
+            permit.forget();
+        }
+        self.observer.add_request_bytes(body_len);
         Ok(())
     }
 
@@ -2904,6 +3005,10 @@ impl ClientStreamCallRaw {
     /// Consumes the handle — Drop after `finish` is a no-op.
     pub async fn finish(mut self) -> Result<RpcReply, RpcError> {
         match self.state {
+            // Cancelled (or otherwise ended) before anything was sent: the
+            // terminal is already here, so the call is never opened. Read
+            // it below.
+            ClientStreamState::JustOpened if self.send_terminal.get().is_some() => {}
             ClientStreamState::JustOpened => {
                 // Zero-item degenerate path + C11 (slice 2.1): the LAZY mint
                 // over the FINALIZED initial REQUEST (contract 2 — the signed
@@ -2929,6 +3034,9 @@ impl ClientStreamCallRaw {
                 self.publish_initial_request(&req).await?;
                 relay.sent(&self.mesh);
             }
+            // The terminal is already here: the server's call is gone, so
+            // there is no upload left to end. Read it below.
+            ClientStreamState::Sending if self.send_terminal.get().is_some() => {}
             ClientStreamState::Sending => {
                 let chunk = RpcRequestChunkPayload {
                     call_id: self.call_id,
@@ -3126,6 +3234,8 @@ struct DuplexInner {
     /// server's call is still live and the Drop's wire CANCEL is the
     /// §2.2 retirement trigger.
     clean_close: std::sync::atomic::AtomicBool,
+    /// The terminal as the upload half sees it — see [`StreamSendTerminal`].
+    send_terminal: Arc<StreamSendTerminal>,
     /// Observer-fire bookkeeping. Latched from the various
     /// terminal-observation sites (DuplexCall::next /
     /// DuplexStream::poll_next yielding End or Error); fired
@@ -3200,16 +3310,14 @@ impl DuplexSink {
             }
             _ => {}
         }
-        if let Some(sem) = self.credit_sem.as_ref() {
-            // Closed only by the cancel watcher.
-            let permit = sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| RpcError::Cancelled)?;
-            permit.forget();
-        }
-        self.inner.observer.add_request_bytes(body.len() as u32);
+        let permit = acquire_send_credit(
+            self.credit_sem.as_ref(),
+            &self.inner.send_terminal,
+            self.deadline_ns,
+            self.inner.observer.started,
+        )
+        .await?;
+        let body_len = body.len() as u32;
         match self.state {
             ClientStreamState::JustOpened => {
                 // First send → initial REQUEST. C11 (slice 2.1): the LAZY
@@ -3260,6 +3368,11 @@ impl DuplexSink {
             }
             ClientStreamState::Finishing | ClientStreamState::Done => unreachable!(),
         }
+        // The publish committed: the credit is spent.
+        if let Some(permit) = permit {
+            permit.forget();
+        }
+        self.inner.observer.add_request_bytes(body_len);
         Ok(())
     }
 
@@ -3267,6 +3380,18 @@ impl DuplexSink {
     /// frame. The response stream continues until the server's
     /// terminal RESPONSE arrives (use the sibling `DuplexStream`).
     pub async fn finish_sending(mut self) -> Result<(), RpcError> {
+        // The call already has its terminal: there is no upload left to end,
+        // and a call that never opened must not be opened now. The receive
+        // half reports the terminal.
+        if self.inner.send_terminal.get().is_some()
+            && !matches!(
+                self.state,
+                ClientStreamState::Finishing | ClientStreamState::Done
+            )
+        {
+            self.state = ClientStreamState::Finishing;
+            return Ok(());
+        }
         match self.state {
             ClientStreamState::JustOpened => {
                 // Zero-item degenerate path + C11 (slice 2.1): the LAZY mint
@@ -3383,6 +3508,12 @@ pub struct DuplexStream {
     inner: Arc<DuplexInner>,
     chunks_rx: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
     done: bool,
+    /// The response window (`CallOptions::stream_window_initial`), or
+    /// `None` when the response side is not flow-controlled. This half
+    /// replenishes it as chunks are consumed, split or not.
+    stream_window: Option<u32>,
+    /// Consumed chunks not yet granted back — see [`accumulate_auto_grant`].
+    grant_pending: u32,
 }
 
 impl DuplexStream {
@@ -3405,6 +3536,22 @@ impl futures::Stream for DuplexStream {
         }
         match self.chunks_rx.poll_recv(cx) {
             std::task::Poll::Ready(Some(StreamItem::Chunk(body))) => {
+                // Auto-grant, the same batched cadence as `RpcStream`:
+                // pre-fix the duplex receive half never granted, so a
+                // finite response window ran dry and stayed dry (RPC-01).
+                if let Some(window) = self.stream_window {
+                    if let Some(amount) = accumulate_auto_grant(&mut self.grant_pending, window) {
+                        spawn_grant_publish(
+                            Arc::clone(&self.inner.mesh),
+                            self.inner.target_node_id,
+                            self.inner.request_channel_hash,
+                            self.inner.request_stream_id,
+                            self.inner.self_origin,
+                            self.inner.call_id,
+                            amount,
+                        );
+                    }
+                }
                 self.inner.observer.add_response_bytes(body.len() as u32);
                 std::task::Poll::Ready(Some(Ok(body)))
             }
@@ -6877,8 +7024,8 @@ impl MeshNode {
 
         let call_id = mint_random_call_id();
         let pending = self.rpc_client_pending();
-        let (terminal_rx, mut grant_rx) =
-            pending.register_client_streaming(call_id, target_node_id);
+        let (terminal_rx, grant_rx, send_terminal) =
+            pending.register_client_streaming_latched(call_id, target_node_id);
 
         // Build the header set + flags we'll queue for the initial
         // REQUEST (deferred to the first send / finish).
@@ -6903,14 +7050,9 @@ impl MeshNode {
         let credit_sem = opts
             .request_window_initial
             .map(|n| Arc::new(tokio::sync::Semaphore::new(n as usize)));
-        let grant_pump = credit_sem.as_ref().map(|sem| {
-            let sem = Arc::clone(sem);
-            tokio::spawn(async move {
-                while let Some(credits) = grant_rx.recv().await {
-                    add_request_grant_credits(&sem, credits);
-                }
-            })
-        });
+        let grant_pump = credit_sem
+            .as_ref()
+            .map(|sem| spawn_request_grant_pump(sem, grant_rx));
 
         let deadline_ns = opts.deadline.map(instant_to_unix_nanos).unwrap_or(0);
         let observer = StreamingObserverState::new(Arc::clone(self), target_node_id, service, 0);
@@ -6933,6 +7075,7 @@ impl MeshNode {
             deadline_ns,
             credit_sem,
             grant_pump,
+            send_terminal,
             terminal_rx: Some(terminal_rx),
             state: ClientStreamState::JustOpened,
             started: Instant::now(),
@@ -7534,7 +7677,8 @@ impl MeshNode {
 
         let call_id = mint_random_call_id();
         let pending = self.rpc_client_pending();
-        let (chunks_rx, mut grant_rx) = pending.register_duplex(call_id, target_node_id);
+        let (chunks_rx, grant_rx, send_terminal) =
+            pending.register_duplex_latched(call_id, target_node_id);
 
         let mut initial_flags = FLAG_RPC_CLIENT_STREAMING_REQUEST | FLAG_RPC_STREAMING_RESPONSE;
         let mut initial_headers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -7559,14 +7703,9 @@ impl MeshNode {
         let credit_sem = opts
             .request_window_initial
             .map(|n| Arc::new(tokio::sync::Semaphore::new(n as usize)));
-        let grant_pump = credit_sem.as_ref().map(|sem| {
-            let sem = Arc::clone(sem);
-            tokio::spawn(async move {
-                while let Some(credits) = grant_rx.recv().await {
-                    add_request_grant_credits(&sem, credits);
-                }
-            })
-        });
+        let grant_pump = credit_sem
+            .as_ref()
+            .map(|sem| spawn_request_grant_pump(sem, grant_rx));
 
         let deadline_ns = opts.deadline.map(instant_to_unix_nanos).unwrap_or(0);
         let observer = StreamingObserverState::new(Arc::clone(self), target_node_id, service, 0);
@@ -7590,6 +7729,7 @@ impl MeshNode {
             call_id,
             initial_sent: std::sync::atomic::AtomicBool::new(false),
             clean_close: std::sync::atomic::AtomicBool::new(false),
+            send_terminal,
             observer,
             _cancel_keep_alive: Some(cancel_keep_alive),
         });
@@ -7608,6 +7748,8 @@ impl MeshNode {
             inner,
             chunks_rx,
             done: false,
+            stream_window: opts.stream_window_initial,
+            grant_pending: 0,
         };
         Ok(DuplexCallRaw { sink, stream })
     }

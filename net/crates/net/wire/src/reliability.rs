@@ -226,6 +226,14 @@ pub trait ReliabilityMode: Send + Sync {
     /// delivery, so there is nothing to retract.
     fn abandon_send(&mut self) {}
 
+    /// Sender-side: this lifetime's send half is over — it gave up on a
+    /// sequence ([`Self::abandoned_seq`]) or was abandoned on purpose
+    /// ([`Self::abandon_send`]). Unlike the taken-and-cleared give-up
+    /// flag, this stays: admission reads it (WIRE-12). Default `false`.
+    fn send_failed(&self) -> bool {
+        false
+    }
+
     /// The receiver's cumulative ack — the lowest sequence not yet
     /// contiguously received (`next_expected`). The peer piggybacks this
     /// on its window grants so the sender can prune (H-9). Default 0
@@ -311,8 +319,53 @@ pub trait ReliabilityMode: Send + Sync {
         None
     }
 
+    /// Reserve retransmit slots for `positions` packets that are being
+    /// admitted now and will register their descriptors later (RPC-06).
+    ///
+    /// A checked-but-unreserved headroom is stale by the time the packet
+    /// is on the wire: two concurrent calls each saw room for themselves
+    /// and together evicted a descriptor. A reservation is settled by
+    /// [`Self::register_reserved`] or [`Self::release_reserved`].
+    ///
+    /// Counts reservations against the congestion window too, so a burst
+    /// of admissions cannot all pass a check none of them has yet
+    /// consumed (WIRE-14, in part). With nothing outstanding at all, one
+    /// admission larger than the congestion window is let through: refused
+    /// it could never be sent.
+    ///
+    /// `congestion: false` skips the congestion check, for producers that
+    /// were never congestion-gated.
+    ///
+    /// A refusal reserves nothing. Default: this mode tracks nothing.
+    fn try_reserve(&mut self, _positions: usize, _congestion: bool) -> ReserveOutcome {
+        ReserveOutcome::Untracked
+    }
+
+    /// Register the descriptor of a packet whose slot
+    /// [`Self::try_reserve`] took, consuming the reservation. Never
+    /// evicts. Default no-op.
+    fn register_reserved(&mut self, _descriptor: Arc<RetransmitDescriptor>) {}
+
+    /// Give back `positions` reservations whose packets will not be sent.
+    /// Default no-op.
+    fn release_reserved(&mut self, _positions: usize) {}
+
     /// Check if there are unacknowledged packets
     fn has_pending(&self) -> bool;
+
+    /// Whether this send half still owes anything: unacknowledged packets,
+    /// or admitted packets that have not registered yet. A stream removed
+    /// while either is true leaves its receiver a hole no successor can
+    /// fill. Default: [`Self::has_pending`].
+    fn has_outstanding(&self) -> bool {
+        self.has_pending()
+    }
+
+    /// Test-only: every retained descriptor, oldest first.
+    #[cfg(test)]
+    fn get_timed_out_for_test(&self) -> Vec<Arc<RetransmitDescriptor>> {
+        Vec::new()
+    }
 
     /// Receiver-side: forget everything tracked about what the peer
     /// has sent on this stream, leaving the send half untouched.
@@ -407,6 +460,20 @@ pub trait ReliabilityMode: Send + Sync {
 
     /// Get the name of this reliability mode
     fn name(&self) -> &'static str;
+}
+
+/// Outcome of [`ReliabilityMode::try_reserve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveOutcome {
+    /// The slots are held; settle every one of them.
+    Reserved,
+    /// This mode keeps no descriptors, so there is nothing to settle.
+    Untracked,
+    /// Not enough retransmit slots are unclaimed. Retryable: an
+    /// acknowledgement frees one.
+    DescriptorsFull,
+    /// The congestion window has no room. Retryable likewise.
+    CongestionFull,
 }
 
 /// Fire-and-forget reliability mode.
@@ -594,6 +661,11 @@ pub struct ReliableStream {
     protocol_anomalies: u64,
     /// Pending unacknowledged packets (bounded)
     pending: VecDeque<UnackedPacket>,
+    /// Slots of `pending` promised to admitted packets that have not
+    /// registered their descriptors yet. Counted wherever `pending` is
+    /// counted as in flight; `pending.len() + reserved <= max_pending`
+    /// for admitted traffic.
+    reserved: usize,
     /// Retransmit timeout
     rto: Duration,
     /// Maximum pending packets
@@ -655,6 +727,8 @@ pub struct ReliableStream {
     /// Kept beside [`Self::failed`], which is taken-and-cleared by
     /// the owning node and so cannot answer the question later.
     abandoned_seq: Option<u64>,
+    /// Set by [`ReliabilityMode::abandon_send`]; never cleared.
+    send_abandoned: bool,
 }
 
 impl ReliableStream {
@@ -790,6 +864,7 @@ impl ReliableStream {
             last_sacked: Vec::new(),
             protocol_anomalies: 0,
             pending: VecDeque::new(),
+            reserved: 0,
             rto,
             max_pending,
             max_retries,
@@ -802,7 +877,25 @@ impl ReliableStream {
             recover: None,
             ack_frontier: None,
             abandoned_seq: None,
+            send_abandoned: false,
         }
+    }
+
+    /// Whether `seq` was already reported received — cumulatively, or by
+    /// the newest SACK.
+    fn already_acknowledged(&self, seq: u64) -> bool {
+        self.ack_frontier.is_some_and(|frontier| seq < frontier)
+            || self
+                .last_sacked
+                .iter()
+                .any(|&(start, end)| seq >= start && seq < end)
+    }
+
+    /// Packets this stream owns a retransmit slot for: registered and
+    /// unacknowledged, plus admitted and not registered yet.
+    #[inline]
+    fn in_flight(&self) -> usize {
+        self.pending.len() + self.reserved
     }
 
     /// How long a packet that has already been retransmitted
@@ -1154,7 +1247,11 @@ impl ReliabilityMode for ReliableStream {
         // unobservable: a `max_pending`-undersized stream looked
         // healthy from the sender side until NACKs started arriving
         // for sequences whose retransmit had already been dropped.
-        if self.pending.len() >= self.max_pending {
+        //
+        // Admitted traffic never gets here full: it registers into a slot
+        // `try_reserve` took. This stays for producers that register
+        // without one.
+        if self.in_flight() >= self.max_pending && !self.pending.is_empty() {
             self.pending.pop_front();
             self.untracked_evictions = self.untracked_evictions.saturating_add(1);
             // Rate-limit the warning: the first eviction is the signal,
@@ -1400,6 +1497,11 @@ impl ReliabilityMode for ReliableStream {
 
     fn abandon_send(&mut self) {
         self.failed = true;
+        self.send_abandoned = true;
+    }
+
+    fn send_failed(&self) -> bool {
+        self.send_abandoned || self.abandoned_seq.is_some()
     }
 
     #[inline]
@@ -1585,17 +1687,72 @@ impl ReliabilityMode for ReliableStream {
         // On a loss-free path cwnd grows past the retransmit window, so
         // `pending.len()` (also ≤ retransmit window) never reaches it —
         // the gate only bites under sustained loss, which is the point.
-        (self.pending.len() as f64) < self.cwnd
+        (self.in_flight() as f64) < self.cwnd
     }
 
     #[inline]
     fn retransmit_headroom(&self) -> Option<usize> {
-        Some(self.max_pending.saturating_sub(self.pending.len()))
+        Some(self.max_pending.saturating_sub(self.in_flight()))
+    }
+
+    fn try_reserve(&mut self, positions: usize, congestion: bool) -> ReserveOutcome {
+        let outstanding = self.in_flight();
+        if outstanding + positions > self.max_pending {
+            return ReserveOutcome::DescriptorsFull;
+        }
+        // The congestion gate for the last of them, so one position is gated exactly
+        // as it always was.
+        if congestion
+            && outstanding > 0
+            && (outstanding + positions.saturating_sub(1)) as f64 >= self.cwnd
+        {
+            return ReserveOutcome::CongestionFull;
+        }
+        self.reserved += positions;
+        ReserveOutcome::Reserved
+    }
+
+    fn register_reserved(&mut self, descriptor: Arc<RetransmitDescriptor>) {
+        debug_assert!(self.reserved > 0, "registering a slot nobody reserved");
+        self.reserved = self.reserved.saturating_sub(1);
+        // The ack can beat the registration: the sender commits after the
+        // transport accepted the packet, and a fast peer's ack may already
+        // have been applied. A descriptor kept for an acknowledged packet
+        // would only be retransmitted spuriously.
+        if self.already_acknowledged(descriptor.seq) {
+            return;
+        }
+        self.pending.push_back(UnackedPacket {
+            descriptor,
+            sent_at: SystemClock::now(),
+            retries: 0,
+        });
+    }
+
+    fn release_reserved(&mut self, positions: usize) {
+        debug_assert!(
+            self.reserved >= positions,
+            "releasing more than was reserved"
+        );
+        self.reserved = self.reserved.saturating_sub(positions);
     }
 
     #[inline]
     fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    #[inline]
+    fn has_outstanding(&self) -> bool {
+        self.in_flight() > 0
+    }
+
+    #[cfg(test)]
+    fn get_timed_out_for_test(&self) -> Vec<Arc<RetransmitDescriptor>> {
+        self.pending
+            .iter()
+            .map(|u| Arc::clone(&u.descriptor))
+            .collect()
     }
 
     /// The accepted-but-undelivered set is exactly the out-of-order
@@ -2401,6 +2558,22 @@ mod tests {
             "evicted seqs must not produce retransmit descriptors, got {} entries",
             retransmits.len(),
         );
+    }
+
+    /// A reserved slot whose ack was applied before its descriptor
+    /// registered keeps nothing: a fast peer's ack can beat the sender's
+    /// commit, and a descriptor kept for an acknowledged packet would only be
+    /// retransmitted spuriously.
+    #[test]
+    fn a_registration_that_loses_the_race_with_its_ack_keeps_nothing() {
+        let mut mode = ReliableStream::with_settings(Duration::from_millis(50), 8, 3);
+        assert_eq!(mode.try_reserve(2, true), ReserveOutcome::Reserved);
+        mode.on_ack(1);
+        mode.register_reserved(descriptor(0, Bytes::from_static(b"acked")));
+        assert!(!mode.has_pending(), "acknowledged before it registered");
+        mode.register_reserved(descriptor(1, Bytes::from_static(b"live")));
+        assert!(mode.has_pending());
+        assert_eq!(mode.retransmit_headroom(), Some(7));
     }
 
     #[test]

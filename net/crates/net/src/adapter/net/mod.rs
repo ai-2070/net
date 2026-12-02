@@ -244,14 +244,19 @@ pub use mesh::{
     MeshNodeConfig, NoiseStaticKey, OrgCallInFlight, OrgLeaderMetrics, OrgSensingRoutingCounters,
     PartitionFilter, PublishChainConflict, SensingLeaseReleaseRefused, SensingReadinessOverlay,
     SensingRegistrationError, SessionPath, StartRefused, StreamInboundEvent, StreamInboundSink,
-    StreamInbox, SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
-    NOISE_STATIC_KEY_CONTEXT, TRANSFER_CHUNK_IDLE_TIMEOUT,
+    StreamInbox, StreamTerminal, StreamTerminalSink, SubnetFloorQueryError,
+    UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG, NOISE_STATIC_KEY_CONTEXT,
+    TRANSFER_CHUNK_IDLE_TIMEOUT,
 };
 /// Exported only so the fixtures-gated ordered-egress accessors have nameable
 /// types in integration tests; each is `#[doc(hidden)]` at its definition and
 /// none of them exposes authority material or any control over the egress.
 #[cfg(any(test, feature = "fixtures"))]
 pub use mesh::{OrgEgressSendObserver, OrgEgressSendPhase, OrgEgressState};
+/// Exported only so `set_stream_deliver_hook_for_test` has nameable types;
+/// `#[doc(hidden)]` and fixtures-gated at their definitions.
+#[cfg(any(test, feature = "fixtures"))]
+pub use mesh::{StreamDeliverHook, StreamDeliverVerdict};
 /// The one label → stream-id derivation, shared with the browser leaf.
 pub use net_wire::channel::name::{stream_id_from_label, LABELED_STREAM_DISCRIMINATOR};
 #[cfg(feature = "netdb")]
@@ -291,7 +296,7 @@ pub use router::{
 };
 pub use session::{
     ControlDebitGuard, NetSession, SessionManager, StreamCloseOutcome, StreamDrainState,
-    StreamState, TxAdmit, TxSlotGuard,
+    StreamState, StreamTerminalCause, TxAdmit, TxSlotGuard,
 };
 pub use state::{
     LogIndex, ObservedHorizon, SnapshotStore, StateSnapshot, CAUSAL_LINK_SIZE, SUBPROTOCOL_CAUSAL,
@@ -1533,119 +1538,43 @@ impl Adapter for NetAdapter {
             .udp()
             .ok_or_else(|| AdapterError::Connection("peer is not a UDP endpoint".into()))?;
 
-        // Read stream config under the lock, then drop it immediately.
-        // Holding the DashMap RefMut across .await would deadlock against
-        // the receiver task which also calls get_or_create_stream().
-        let reliable = {
-            let stream = session.get_or_create_stream(stream_id);
-            stream.with_reliability(|r| r.needs_ack())
-            // RefMut dropped here
-        };
-
-        // Convert events to bytes and batch them
-        let mut current_batch: Vec<Bytes> = Vec::with_capacity(64);
-        let mut current_size = 0usize;
+        if batch.events.is_empty() {
+            return Ok(());
+        }
+        // One admission for the whole batch (WIRE-02): sequences, retransmit
+        // slots, the stream's effective mode and its boundary. No DashMap
+        // lock is held across the sends below.
+        let packets = mesh::batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        let mut ticket = mesh::admit_batch(session, stream_id, &packets)?;
 
         // Thread-local pool with counter-based nonces — zero contention
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
 
-        for event in &batch.events {
-            let event_bytes = event.raw.clone();
-            let frame_size = EventFrame::LEN_SIZE + event_bytes.len();
-
-            // Check if adding this event would exceed packet size
-            if current_size + frame_size > protocol::MAX_PAYLOAD_SIZE && !current_batch.is_empty() {
-                // Acquire stream lock briefly for seq + reliability tracking
-                let seq;
-                {
-                    let stream = session.get_or_create_stream(stream_id);
-                    seq = stream.next_tx_seq();
-                }
-
-                let flags = if reliable {
-                    PacketFlags::RELIABLE
-                } else {
-                    PacketFlags::NONE
-                };
-
-                let packet = builder.build(stream_id, seq, &current_batch, flags);
-
-                // No DashMap lock held during this .await
-                socket
-                    .send_to(&packet, peer_addr)
-                    .await
-                    .map_err(|e| AdapterError::Connection(format!("send failed: {}", e)))?;
-
-                // Track for reliability with PRE-encryption inputs.
-                // Stashing the encrypted bytes was unsound: the
-                // receiver's replay window rejects retransmits that
-                // carry a stale wire counter. The descriptor lets
-                // the retransmit driver call `builder.build` again
-                // with a fresh counter.
-                if reliable {
-                    // Per perf #133 — Arc-wrap the descriptor before
-                    // handing it to the reliability mode. The
-                    // retransmit window then shares the inner
-                    // `Vec<Bytes>` rather than holding an owned copy.
-                    let descriptor = std::sync::Arc::new(reliability::RetransmitDescriptor {
-                        seq,
-                        stream_id,
-                        events: current_batch.clone(),
-                        flags,
-                        // The `on_batch` adapter path never
-                        // fragments: it splits a BATCH across
-                        // packets and never one event.
-                        fragment: None,
-                        header: None,
-                    });
-                    let stream = session.get_or_create_stream(stream_id);
-                    stream.with_reliability(|r| r.on_send(descriptor));
-                }
-
-                current_batch.clear();
-                current_size = 0;
-            }
-
-            current_batch.push(event_bytes);
-            current_size += frame_size;
-        }
-
-        // Send remaining events
-        if !current_batch.is_empty() {
-            let seq;
-            {
-                let stream = session.get_or_create_stream(stream_id);
-                seq = stream.next_tx_seq();
-            }
-
-            let flags = if reliable {
-                PacketFlags::RELIABLE
-            } else {
-                PacketFlags::NONE
-            };
-
-            let packet = builder.build(stream_id, seq, &current_batch, flags);
-
+        for (events, bytes) in &packets {
+            let (seq, flags) = (ticket.seq(), ticket.flags());
+            let packet = builder.build(stream_id, seq, events, flags);
             socket
                 .send_to(&packet, peer_addr)
                 .await
                 .map_err(|e| AdapterError::Connection(format!("send failed: {}", e)))?;
-
-            if reliable {
-                // Per perf #133 — see the matching call site above.
-                let descriptor = std::sync::Arc::new(reliability::RetransmitDescriptor {
+            // Tracked with PRE-encryption inputs: the receiver's replay
+            // window rejects a retransmit that carries a stale wire
+            // counter, so the retransmit driver rebuilds it.
+            ticket.commit(*bytes, || {
+                std::sync::Arc::new(reliability::RetransmitDescriptor {
                     seq,
                     stream_id,
-                    events: current_batch.clone(),
+                    events: events.clone(),
                     flags,
+                    // This path splits a BATCH across packets and never
+                    // fragments one event.
                     fragment: None,
                     header: None,
-                });
-                let stream = session.get_or_create_stream(stream_id);
-                stream.with_reliability(|r| r.on_send(descriptor));
-            }
+                })
+            });
         }
+        drop(builder);
 
         session.touch();
 

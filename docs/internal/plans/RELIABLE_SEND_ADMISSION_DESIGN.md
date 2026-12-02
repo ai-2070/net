@@ -2,13 +2,13 @@
 
 ## Status
 
-Draft, 2026-11-28, for review before C1 starts. Slice C0 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) Phase C. No code yet. Every file:line below was re-read at `1c2e2c663` (master). Nothing was built or run for this draft. The send-path baseline is listed under "Benchmark" and has not been run yet.
+**Implemented 2026-12-02** (C1–C5 on branch `fixes-2`; departures from this design are listed in the audit's Phase C follow-up round). Originally drafted 2026-11-28; the re-check table and file:line references below are from that draft, at `1c2e2c663`. The benchmark results are in [`RELIABLE_SEND_ADMISSION_BENCH.md`](../performance/RELIABLE_SEND_ADMISSION_BENCH.md).
 
 Decision 8 (RPC-04) is decided here: **sequences continue across a reopen, and the wire format does not change.** RPC-04 stays in Phase C, in slice C4.
 
 ## The gap
 
-[`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) has fifteen High findings in the native send and receive lifetime (WIRE-01..08 and 10..12, RPC-01/02/04..07) and one Medium that rides along (RPC-08). WIRE-09 was fixed in Phase A.
+[`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) has seventeen High findings in the native send and receive lifetime (WIRE-01..08 and 10..12, RPC-01/02/04..07), plus the Mediums that ride along: RPC-03, RPC-08 and (in part) WIRE-14. WIRE-09 was fixed in Phase A.
 
 The audit's repair directions agree on the root cause. A native reliable send makes four decisions, and each is made in a different place at a different time:
 
@@ -262,7 +262,7 @@ There is no existing benchmark of `send_on_stream`. The sends benchmarked today 
 
 The wire-level `reliability` benchmark covers `on_receive` and `on_ack`.
 
-**Baseline: to be run** at `1c2e2c663`, from `net/crates/net`:
+**Baseline:** recorded as `c0-pre` at `18e2a43b7` (the master Phase C started from), with these commands from `net/crates/net`; the results are in [`RELIABLE_SEND_ADMISSION_BENCH.md`](../performance/RELIABLE_SEND_ADMISSION_BENCH.md):
 
 ```bash
 cargo bench -p net-mesh-sdk --features net,cortex --bench nrpc_qps       -- --save-baseline c0-pre

@@ -124,6 +124,16 @@ retries = 0
 filter = 'binary(rtc_loopback) or binary(rtc_backpressure) or binary(rtc_repairs) or binary(rtc_routed_restore) or binary(rtc_signalling) or binary(rtc_admission) or binary(rtc_install_race) or binary(rtc_reclaim) or binary(rtc_classifier) or binary(rtc_admission_probes)'
 retries = 0
 
+# Reliable send admission witnesses (Phase C of
+# BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) get NO retries: they drive a
+# deliberate interleaving — a parked send against a promotion, a cancelled
+# send against a later admission, a close against unacknowledged data — or a
+# send/receive latch, and "it passed on the second try" says nothing about
+# any of them.
+[[profile.default.overrides]]
+filter = 'binary(stream_send_admission) or test(/^adapter::net::mesh::send_admission_tests::/)'
+retries = 0
+
 # Machine-readable results for the named-witness gates.
 #
 # Several CI steps pin security- and ordering-critical tests BY NAME and must

@@ -1394,6 +1394,7 @@ jobs:
           cargo nextest run --no-fail-fast --no-tests=fail --features fixtures
           --test integration_net
           --test three_node_integration
+          --test stream_send_admission
           --test channel_auth
           --test channel_auth_hardening
           --test channel_auth_origin_binding

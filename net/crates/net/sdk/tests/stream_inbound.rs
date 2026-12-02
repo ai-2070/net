@@ -306,3 +306,46 @@ async fn a_panicking_handler_is_contained_and_the_node_keeps_receiving() {
     assert_eq!(seen.lock()[0].payload.as_ref(), b"after");
     assert_eq!(sub.panics(), 1);
 }
+
+/// WIRE-11/12: `on_stream_terminal` tells the application once when a
+/// stream's send half fails. Here: a reliable send nobody acknowledges
+/// (the host refuses everything from alice), then an eager close, which
+/// latches the id — the reopen is refused, and the failure maps to the
+/// typed `SdkError::StreamFailed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_stream_terminal_reports_a_failed_send_half_once() {
+    use net_sdk::error::SdkError;
+    use net_sdk::{StreamTerminal, StreamTerminalCause};
+
+    let (host, alice) = connected_pair().await;
+    let told: Arc<Mutex<Vec<StreamTerminal>>> = Arc::new(Mutex::new(Vec::new()));
+    let _watch = {
+        let told = told.clone();
+        alice
+            .on_stream_terminal(SID, move |t| told.lock().push(t))
+            .expect("the only terminal sink on SID")
+    };
+    assert!(
+        alice.on_stream_terminal(SID, |_| {}).is_none(),
+        "one terminal sink per stream id"
+    );
+    host.inner().block_peer(alice.local_addr());
+    let stream = stream_to_host(&alice, &host);
+    send(&alice, &stream, b"never acknowledged").await;
+    alice.close_stream_handle(&stream).expect("eager close");
+
+    eventually("the failed send half is reported", || {
+        !told.lock().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let told = told.lock().clone();
+    assert_eq!(told.len(), 1, "told once: {told:?}");
+    assert_eq!(told[0].cause, StreamTerminalCause::SendFailed);
+    assert_eq!(told[0].stream_id, SID);
+    let reopened = alice.open_stream(host.node_id(), SID, reliable());
+    assert!(
+        matches!(reopened, Err(SdkError::StreamFailed)),
+        "the latched id cannot be reopened on this session, and says so typed"
+    );
+}
