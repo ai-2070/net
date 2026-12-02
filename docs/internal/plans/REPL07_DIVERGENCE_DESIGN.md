@@ -2,7 +2,7 @@
 
 ## Status
 
-**Draft for review, 2026-11-29.** Written for slice E4 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md). The maintainer chose to review a design before any code. No code for REPL-07 has landed; the rest of E4 (REPL-08, PART-01, MDB-01, MDB-03) has.
+**R7a–R7c implemented 2026-12-02** on branch `repl-07`, with the three decisions below taken as recommended (2026-12-01). R7d, automatic rebuild, is not implemented. Departures from this design are listed in the audit's REPL-07 follow-up round. Drafted 2026-11-29 for slice E4 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md).
 
 ## The defect
 
