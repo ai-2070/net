@@ -325,8 +325,11 @@ pub trait ReliabilityMode: Send + Sync {
     /// admission larger than the congestion window is let through: refused
     /// it could never be sent.
     ///
+    /// `congestion: false` skips the congestion check, for producers that
+    /// were never congestion-gated.
+    ///
     /// A refusal reserves nothing. Default: this mode tracks nothing.
-    fn try_reserve(&mut self, _positions: usize) -> ReserveOutcome {
+    fn try_reserve(&mut self, _positions: usize, _congestion: bool) -> ReserveOutcome {
         ReserveOutcome::Untracked
     }
 
@@ -1658,14 +1661,17 @@ impl ReliabilityMode for ReliableStream {
         Some(self.max_pending.saturating_sub(self.in_flight()))
     }
 
-    fn try_reserve(&mut self, positions: usize) -> ReserveOutcome {
+    fn try_reserve(&mut self, positions: usize, congestion: bool) -> ReserveOutcome {
         let outstanding = self.in_flight();
         if outstanding + positions > self.max_pending {
             return ReserveOutcome::DescriptorsFull;
         }
         // The congestion gate for the last of them, so one position is gated exactly
         // as it always was.
-        if outstanding > 0 && (outstanding + positions.saturating_sub(1)) as f64 >= self.cwnd {
+        if congestion
+            && outstanding > 0
+            && (outstanding + positions.saturating_sub(1)) as f64 >= self.cwnd
+        {
             return ReserveOutcome::CongestionFull;
         }
         self.reserved += positions;

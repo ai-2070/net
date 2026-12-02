@@ -961,20 +961,30 @@ impl NetSession {
             let reliable = req.requested_reliable || state.tx_promoted();
             let mut tracked = false;
             let mut from_call = false;
-            if reliable {
+            if reliable && req.congestion {
                 from_call = req
                     .reservation
                     .as_ref()
                     .is_some_and(|call| call.covers(self, req.stream_id, epoch, positions));
                 tracked = from_call
-                    || match mode.try_reserve(positions as usize) {
+                    || match mode.try_reserve(positions as usize, true) {
                         ReserveOutcome::Reserved => true,
                         ReserveOutcome::Untracked => false,
                         ReserveOutcome::DescriptorsFull => return TxAdmission::DescriptorsFull,
                         ReserveOutcome::CongestionFull => return TxAdmission::CongestionFull,
                     };
+            } else if reliable {
+                tracked = match mode.try_reserve(positions as usize, false) {
+                    ReserveOutcome::Reserved => true,
+                    ReserveOutcome::Untracked => false,
+                    ReserveOutcome::DescriptorsFull | ReserveOutcome::CongestionFull => {
+                        return TxAdmission::DescriptorsFull
+                    }
+                };
             }
-            if !state.try_acquire_tx_credit(req.bytes) {
+            if req.credit == CreditMode::Unconditional {
+                state.note_tx_bytes_sent(req.bytes);
+            } else if !state.try_acquire_tx_credit(req.bytes) {
                 if tracked && !from_call {
                     mode.release_reserved(positions as usize);
                 }
@@ -1012,6 +1022,7 @@ impl NetSession {
             },
             tracked,
             group: None,
+            unconditional: req.credit == CreditMode::Unconditional,
         })
     }
 
@@ -1048,7 +1059,7 @@ impl NetSession {
         }
         let mut slots = 0;
         if packets > 0 && (requested_reliable || state.tx_promoted()) {
-            match state.reliability.lock().try_reserve(packets as usize) {
+            match state.reliability.lock().try_reserve(packets as usize, true) {
                 ReserveOutcome::Reserved => slots = packets,
                 ReserveOutcome::Untracked => {}
                 ReserveOutcome::DescriptorsFull => return Err(TxAdmission::DescriptorsFull),
@@ -1081,8 +1092,27 @@ pub struct TxRequest<'a> {
     pub requested_reliable: bool,
     /// Mark a fire-and-forget packet for the lossy carrier.
     pub lossy: bool,
+    /// How the bytes are charged.
+    pub credit: CreditMode,
+    /// Whether a reliable admission is held to the congestion window. A
+    /// producer that has never been congestion-gated, and has no caller to
+    /// hand a retryable refusal to, passes `false`: its reliable packets
+    /// still need retransmit slots, which it is refused without.
+    pub congestion: bool,
     /// The call's own retransmit slots, if it reserved any up front.
     pub reservation: Option<&'a mut TxCallReservation>,
+}
+
+/// How [`NetSession::admit_tx`] charges a send's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditMode {
+    /// Against the byte window: refused with [`TxAdmission::WindowFull`]
+    /// when it has no room.
+    Windowed,
+    /// Debited without refusal, as [`StreamState::note_tx_bytes_sent`] does,
+    /// for producers that never had byte backpressure. The receiver charges
+    /// their packets all the same, so the ledger must see them.
+    Unconditional,
 }
 
 /// Outcome of [`NetSession::admit_tx`].
@@ -1231,6 +1261,9 @@ pub struct TxTicket {
     /// The event and fragment id, when these positions are one fragment
     /// group — what lets a drop complete the group instead of breaking it.
     group: Option<(Bytes, u16)>,
+    /// The bytes were debited without admission ([`CreditMode::Unconditional`]),
+    /// so an unsent position gives them back as a control debit.
+    unconditional: bool,
 }
 
 impl std::fmt::Debug for TxTicket {
@@ -1368,7 +1401,11 @@ impl Drop for TxTicket {
 
         // Nothing of these positions is on the wire: their bytes come back,
         // and as many as are still the newest sequences are reclaimed.
-        state.refund_tx_credit(self.bytes_left);
+        if self.unconditional {
+            state.refund_control_debit(self.bytes_left);
+        } else {
+            state.refund_tx_credit(self.bytes_left);
+        }
         let mut top = end;
         while top > first_unsettled && state.try_rollback_tx_seq(top - 1) {
             top -= 1;
@@ -6616,6 +6653,8 @@ mod tests {
             bytes,
             requested_reliable: reliable,
             lossy: false,
+            credit: CreditMode::Windowed,
+            congestion: true,
             reservation: None,
         }
     }

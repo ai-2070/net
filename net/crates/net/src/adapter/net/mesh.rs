@@ -306,6 +306,69 @@ async fn await_credit_or_stall(
     Ok(())
 }
 
+/// One batch producer's packets: `events` cut where the next one would
+/// overflow [`protocol::MAX_PAYLOAD_SIZE`], each with its wire bytes.
+pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Bytes>, u32)> {
+    let mut packets = Vec::new();
+    let mut current: Vec<Bytes> = Vec::with_capacity(64);
+    let mut size = 0usize;
+    for event in events {
+        let frame = EventFrame::LEN_SIZE + event.len();
+        if size + frame > protocol::MAX_PAYLOAD_SIZE && !current.is_empty() {
+            packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
+            size = 0;
+        }
+        current.push(event);
+        size += frame;
+    }
+    if !current.is_empty() {
+        packets.push((current, wire_bytes_for_payload(size)));
+    }
+    packets
+}
+
+/// Admit a batch producer's whole batch as one run of consecutive sequences
+/// (WIRE-02).
+///
+/// These producers (`send_to_peer_node`, `send_routed`, `NetAdapter::on_batch`)
+/// used to take raw sequences and flag them RELIABLE while registering no
+/// descriptor (or, `on_batch`, without a slot or a boundary): one lost
+/// datagram was a hole nothing could fill. Now every packet has a reserved
+/// retransmit slot, the stream's effective mode and the boundary. Their bytes
+/// are debited without refusal — they never had byte backpressure — and
+/// they are not congestion-gated, but a reliable batch the descriptor window
+/// cannot own is refused before anything is sent.
+pub(super) fn admit_batch(
+    session: &Arc<NetSession>,
+    stream_id: u64,
+    packets: &[(Vec<Bytes>, u32)],
+) -> Result<net_wire::session::TxTicket, AdapterError> {
+    let requested_reliable = session
+        .get_or_create_stream(stream_id)
+        .with_reliability(|r| r.needs_ack());
+    match session.admit_tx(TxRequest {
+        stream_id,
+        lifetime: None,
+        positions: packets.len() as u32,
+        bytes: packets
+            .iter()
+            .fold(0u32, |sum, (_, bytes)| sum.saturating_add(*bytes)),
+        requested_reliable,
+        lossy: false,
+        credit: CreditMode::Unconditional,
+        congestion: false,
+        reservation: None,
+    }) {
+        TxAdmission::Admitted(ticket) => Ok(ticket),
+        TxAdmission::WindowFull | TxAdmission::DescriptorsFull | TxAdmission::CongestionFull => {
+            Err(AdapterError::Backpressure)
+        }
+        TxAdmission::StreamClosed | TxAdmission::SessionSuperseded => Err(
+            AdapterError::Connection(format!("stream {stream_id:#x} closed while admitting")),
+        ),
+    }
+}
+
 /// The `send_on_stream` error a [`NetSession::admit_tx`] refusal is. The
 /// retryable refusals are one `Backpressure`: what clears each of them — a
 /// grant, an acknowledgement — is the same thing to wait for.
@@ -912,8 +975,8 @@ use super::reroute::ReroutePolicy;
 use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
 use super::session::{
-    ControlDebitGuard, NetSession, StreamCloseOutcome, StreamDrainState, StreamLifetime,
-    StreamState, TxAdmission, TxAdmit, TxCallReservation, TxRequest, CONTROL_STREAM_ID,
+    ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
+    StreamLifetime, StreamState, TxAdmission, TxCallReservation, TxRequest, CONTROL_STREAM_ID,
 };
 use super::stream::{Stream, StreamConfig, StreamError, StreamStats};
 use super::subnet::{
@@ -3150,7 +3213,7 @@ pub(crate) enum IdentityProofReply {
 }
 
 /// Suffix of the error a single-packet publish returns when the stream's
-/// send window is full (`TxAdmit::WindowFull`). That is pressure, not a
+/// send window is full (`TxAdmission::WindowFull`). That is pressure, not a
 /// fault: the window refills as the peer receives. Matched by
 /// [`is_publish_backpressure`]; keep the two together.
 pub(super) const PUBLISH_BACKPRESSURED: &str = "backpressured";
@@ -16998,6 +17061,18 @@ impl MeshNode {
     #[doc(hidden)]
     pub fn set_stream_deliver_hook_for_test(&self, hook: Option<StreamDeliverHook>) {
         *self.stream_deliver_hook.lock() = hook;
+    }
+
+    /// Fixtures-only: what the stream deliver hook says about `packet`.
+    #[cfg(any(test, feature = "fixtures"))]
+    async fn stream_deliver_test_verdict(&self, packet: &[u8]) -> StreamDeliverVerdict {
+        let hook = self.stream_deliver_hook.lock().clone();
+        match (hook, protocol::NetHeader::from_bytes(packet)) {
+            (Some(hook), Some(header)) => {
+                hook(header.stream_id, header.sequence, header.flags).await
+            }
+            _ => StreamDeliverVerdict::Deliver,
+        }
     }
 
     /// Fixtures-only: see `publish_test_drop`.
@@ -35351,10 +35426,18 @@ impl MeshNode {
             } else {
                 disposition = InboundDisposition::Drop;
             }
+            // **WIRE-01: a reliable stream owes acknowledgements whatever
+            // its byte window.** The window frame is also what carries the
+            // cumulative ack, so with the window disabled (`0`) no ack
+            // was ever sent, and every reliable packet was retransmitted
+            // until its retries ran out and the stream failed.
+            let reliable = stream.reliable_mode();
+            let windowed = stream.rx_credit().window_bytes() != 0;
             if accepted && charge_bytes {
-                stream.on_bytes_consumed(payload_bytes)
-            } else if stream.rx_credit().window_bytes() != 0 && (accepted || stream.reliable_mode())
-            {
+                stream
+                    .on_bytes_consumed(payload_bytes)
+                    .or_else(|| reliable.then(|| stream.rx_credit().consumed()))
+            } else if (accepted || reliable) && (windowed || reliable) {
                 // Nothing was consumed against the window, but the
                 // ack is still owed: either the sequence was refused
                 // on a reliable stream (a retransmit whose ack the
@@ -36966,55 +37049,30 @@ impl MeshNode {
 
         let session = &session;
         let stream_id = batch.shard_id as u64;
-
-        let reliable = {
-            let stream = session.get_or_create_stream(stream_id);
-            stream.with_reliability(|r| r.needs_ack())
-        };
+        if batch.events.is_empty() {
+            return Ok(());
+        }
+        let packets = batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        let mut ticket = admit_batch(session, stream_id, &packets)?;
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
-
-        let mut current_batch: Vec<Bytes> = Vec::with_capacity(64);
-        let mut current_size = 0usize;
-
-        for event in &batch.events {
-            let event_bytes = event.raw.clone();
-            let frame_size = EventFrame::LEN_SIZE + event_bytes.len();
-
-            if current_size + frame_size > protocol::MAX_PAYLOAD_SIZE && !current_batch.is_empty() {
-                let seq = {
-                    let stream = session.get_or_create_stream(stream_id);
-                    stream.next_tx_seq()
-                };
-                let flags = if reliable {
-                    PacketFlags::RELIABLE
-                } else {
-                    PacketFlags::NONE
-                };
-                let packet = builder.build(stream_id, seq, &current_batch, flags);
+        for (events, bytes) in &packets {
+            let (seq, flags) = (ticket.seq(), ticket.flags());
+            let packet = builder.build(stream_id, seq, events, flags);
+            #[cfg(any(test, feature = "fixtures"))]
+            let lost_for_test = matches!(
+                self.stream_deliver_test_verdict(&packet).await,
+                StreamDeliverVerdict::Lose
+            );
+            #[cfg(not(any(test, feature = "fixtures")))]
+            let lost_for_test = false;
+            if !lost_for_test {
                 send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
-
-                current_batch.clear();
-                current_size = 0;
             }
-
-            current_batch.push(event_bytes);
-            current_size += frame_size;
-        }
-
-        if !current_batch.is_empty() {
-            let seq = {
-                let stream = session.get_or_create_stream(stream_id);
-                stream.next_tx_seq()
-            };
-            let flags = if reliable {
-                PacketFlags::RELIABLE
-            } else {
-                PacketFlags::NONE
-            };
-            let packet = builder.build(stream_id, seq, &current_batch, flags);
-            send_datagram(&self.sink, &route.frame(&packet), peer_addr).await?;
+            ticket.commit(*bytes, || {
+                retransmit_descriptor(stream_id, seq, events, flags, None)
+            });
         }
 
         // builder is dropped here — auto-released back to the pool
@@ -37051,10 +37109,11 @@ impl MeshNode {
             .unwrap_or(dest_addr); // fall back to direct if no route
 
         let stream_id = batch.shard_id as u64;
-        let reliable = {
-            let stream = session.get_or_create_stream(stream_id);
-            stream.with_reliability(|r| r.needs_ack())
-        };
+        if batch.events.is_empty() {
+            return Ok(());
+        }
+        let packets = batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        let mut ticket = admit_batch(&session, stream_id, &packets)?;
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
@@ -37063,62 +37122,22 @@ impl MeshNode {
         let routing_header = RoutingHeader::new(dest_node_id, self.node_id as u32, 8);
         let routing_bytes = routing_header.to_bytes();
 
-        let mut current_batch: Vec<Bytes> = Vec::with_capacity(64);
-        let mut current_size = 0usize;
-
-        for event in &batch.events {
-            let event_bytes = event.raw.clone();
-            let frame_size = EventFrame::LEN_SIZE + event_bytes.len();
-
-            if current_size + frame_size > protocol::MAX_PAYLOAD_SIZE && !current_batch.is_empty() {
-                let seq = {
-                    let stream = session.get_or_create_stream(stream_id);
-                    stream.next_tx_seq()
-                };
-                let flags = if reliable {
-                    PacketFlags::RELIABLE
-                } else {
-                    PacketFlags::NONE
-                };
-                // Build encrypted packet, then prepend routing header
-                let net_packet = builder.build(stream_id, seq, &current_batch, flags);
-                let mut routed =
-                    bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + net_packet.len());
-                routed.extend_from_slice(&routing_bytes);
-                routed.extend_from_slice(&net_packet);
-
-                self.sink
-                    .send(&routed, next_hop)
-                    .await
-                    .map_err(|e| AdapterError::Connection(format!("send failed: {}", e)))?;
-
-                current_batch.clear();
-                current_size = 0;
-            }
-
-            current_batch.push(event_bytes);
-            current_size += frame_size;
-        }
-
-        if !current_batch.is_empty() {
-            let seq = {
-                let stream = session.get_or_create_stream(stream_id);
-                stream.next_tx_seq()
-            };
-            let flags = if reliable {
-                PacketFlags::RELIABLE
-            } else {
-                PacketFlags::NONE
-            };
-            let net_packet = builder.build(stream_id, seq, &current_batch, flags);
+        for (events, bytes) in &packets {
+            let (seq, flags) = (ticket.seq(), ticket.flags());
+            // Build encrypted packet, then prepend routing header
+            let net_packet = builder.build(stream_id, seq, events, flags);
             let mut routed = bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + net_packet.len());
             routed.extend_from_slice(&routing_bytes);
             routed.extend_from_slice(&net_packet);
-
             self.sink
                 .send(&routed, next_hop)
                 .await
                 .map_err(|e| AdapterError::Connection(format!("send failed: {}", e)))?;
+            // Retransmits are rebuilt for the session's own route, which
+            // is how every registered packet to this peer is recovered.
+            ticket.commit(*bytes, || {
+                retransmit_descriptor(stream_id, seq, events, flags, None)
+            });
         }
 
         drop(builder);
@@ -48840,33 +48859,29 @@ impl MeshNode {
         // `DEFAULT_STREAM_WINDOW_BYTES` so publish traffic rides
         // the same v2 byte-credit window as `send_on_stream`.
         session.open_stream_with(stream_id, reliable, 1);
-        // The lifetime this packet belongs to, for the retransmit
-        // registration below (a close+reopen racing this send must not
-        // credit the new lifetime with the old packet).
-        let epoch = session.try_stream(stream_id).map(|s| s.epoch());
 
-        // Charge credit on the wire-byte size of the packet we're
-        // about to build. The `TxSlotGuard` refunds on Drop unless
-        // we `commit()` after a successful socket send, so a failed
-        // send doesn't strand credit.
+        // Credit, sequence, retransmit slot, effective mode and boundary are
+        // one admission (`NetSession::admit_tx`): a publish used to take
+        // its mode from its argument and state no boundary, so a
+        // fire-and-forget publish could weaken a reliable stream (WIRE-04)
+        // and a reliable one could follow a lost fire-and-forget prefix
+        // with no statement of where reliability began (WIRE-03). Its
+        // retransmit slot is reserved, so the window can no longer evict
+        // an unacknowledged publish to make room (RPC-06): a full window
+        // refuses as backpressure. Publish was never congestion-gated and
+        // has no retry contract, so it stays ungated.
         let needed = wire_bytes_for_payload(payload_bytes);
         let credit_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         // Bounded exponential backoff between credit attempts (review
-        // finding 9). This replaces a 1 ms fixed poll: per fragment that
-        // was up to 1 s of 1 ms wakeups while the caller holds one of the
-        // node-wide [`MeshNode::LARGE_RESPONSE_PUMP_SLOTS`] response
-        // pumps. Real credit-available notification is the review's
-        // preferred closure but needs a wake hook inside `StreamState`'s
-        // credit ledger (`net-mesh-wire`'s `wire/src/session.rs`:
-        // `refund_tx_credit` / `apply_authoritative_grant` /
-        // `refund_control_debit` are the only places credit grows, and
-        // that crate is outside this change's ownership) — recorded as a
-        // named follow-up. The cap keeps worst-case resume latency at one
-        // backoff interval; `fragment_wait_resumes_after_credit_refund`'s
-        // 300 ms bound fails any larger cap.
+        // finding 9): per fragment, a 1 ms fixed poll was up to 1 s of
+        // wakeups while the caller holds one of the node-wide
+        // [`MeshNode::LARGE_RESPONSE_PUMP_SLOTS`] response pumps. The cap
+        // keeps worst-case resume latency at one backoff interval;
+        // `fragment_wait_resumes_after_credit_refund`'s 300 ms bound fails
+        // any larger cap.
         const BACKOFF_CAP: Duration = Duration::from_millis(32);
         let mut credit_backoff = Duration::from_millis(1);
-        let (guard, seq) = loop {
+        let mut ticket = loop {
             if fragment_session.is_some_and(|expected| {
                 session.session_id() != expected
                     || session.is_receive_lifetime_retired()
@@ -48876,33 +48891,44 @@ impl MeshNode {
                     "RPC response session retired".into(),
                 ));
             }
-            match session.try_acquire_tx_credit_guard(stream_id, needed) {
-                TxAdmit::Acquired { guard, seq } => break (guard, seq),
-                TxAdmit::WindowFull
+            match session.admit_tx(TxRequest {
+                stream_id,
+                lifetime: None,
+                positions: 1,
+                bytes: needed,
+                requested_reliable: reliable,
+                lossy: false,
+                credit: CreditMode::Windowed,
+                congestion: false,
+                reservation: None,
+            }) {
+                TxAdmission::Admitted(ticket) => break ticket,
+                TxAdmission::WindowFull | TxAdmission::DescriptorsFull
                     if fragment_session.is_some()
                         && tokio::time::Instant::now() < credit_deadline =>
                 {
                     tokio::time::sleep(credit_backoff).await;
                     credit_backoff = (credit_backoff * 2).min(BACKOFF_CAP);
                 }
-                TxAdmit::WindowFull => {
+                TxAdmission::WindowFull
+                | TxAdmission::DescriptorsFull
+                | TxAdmission::CongestionFull => {
                     return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
                         "publish: stream {:#x} {PUBLISH_BACKPRESSURED}",
                         stream_id
                     )));
                 }
-                TxAdmit::StreamClosed => {
+                TxAdmission::StreamClosed => {
                     return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
                         "publish: stream {:#x} closed",
                         stream_id
                     )));
                 }
-                // `try_acquire_tx_credit_guard` carries no handle and so
-                // no incarnation to mismatch: the publish path resolved
-                // this `session` itself moments ago. Unreachable, and
-                // reported as the closed stream it effectively is rather
-                // than silently treated as success.
-                TxAdmit::SessionSuperseded => {
+                // No lifetime was named, so no incarnation can mismatch:
+                // the publish path resolved this `session` itself moments
+                // ago. Unreachable, and reported as the closed stream it
+                // effectively is rather than silently treated as success.
+                TxAdmission::SessionSuperseded => {
                     return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
                         "publish: stream {:#x} belongs to a superseded session",
                         stream_id
@@ -48910,6 +48936,7 @@ impl MeshNode {
                 }
             }
         };
+        let seq = ticket.seq();
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
@@ -48942,23 +48969,9 @@ impl MeshNode {
         // bits are benign for the chain-routing use case (the
         // receiver compares full hashes when it matters).
         builder.set_origin_hash(self.identity.entity_id().origin_hash());
-        // Match the rest of the sender call sites
-        // (`send_to_peer:3661`, `send_to_peer:3685`, `send_routed:3755`,
-        // `send_routed:3785`, `send_on_stream:6110`, `mod.rs:1016, 1063`):
-        // thread `reliable` into the packet header. Pre-fix this site
-        // hard-coded `PacketFlags::NONE` and only fed `reliable` into
-        // `open_stream_with`. Today the dispatch path doesn't inspect
-        // `flags.is_reliable()` (reliability is per-stream, set on
-        // open), so the bug is latent — but the per-call-site
-        // inconsistency would silently bite if a future receiver path
-        // started consulting the packet flag the way `proxy.rs` /
-        // `route.rs` / `router.rs` already consult `is_priority` /
-        // `is_control`.
-        let flags = if reliable {
-            PacketFlags::RELIABLE
-        } else {
-            PacketFlags::NONE
-        };
+        // The ticket's flags: the stream's effective mode, and the boundary
+        // statement if this sequence holds it.
+        let flags = ticket.flags();
         let packet = builder.build_subprotocol(
             stream_id, seq, events, flags, 0, /* subprotocol_id 0 = event-plane */
         );
@@ -48973,7 +48986,17 @@ impl MeshNode {
         let (wire, next_hop) = (route.frame(&packet), route.addr);
 
         #[cfg(any(test, feature = "fixtures"))]
-        let dropped_for_test = reliable && self.publish_test_should_drop();
+        let dropped_for_test = (reliable && self.publish_test_should_drop())
+            || match self.stream_deliver_test_verdict(&packet).await {
+                StreamDeliverVerdict::Deliver => false,
+                StreamDeliverVerdict::Lose => true,
+                StreamDeliverVerdict::Refuse => {
+                    return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
+                        "publish: stream {:#x} {PUBLISH_BACKPRESSURED}",
+                        stream_id
+                    )));
+                }
+            };
         #[cfg(not(any(test, feature = "fixtures")))]
         let dropped_for_test = false;
         if !dropped_for_test {
@@ -48984,30 +49007,23 @@ impl MeshNode {
                 )));
             }
         }
-        guard.commit(); // wire-accepted — bytes now belong to the receiver
-
-        // A RELIABLE packet must be recoverable: register it so the
-        // peer's NACK (or the RTO) resends it. This path flagged its
-        // packets RELIABLE and the receiver held gaps for them, but never
-        // registered them — so one lost datagram on, say, a streamed nRPC
-        // reply left a gap nobody could fill: the receiver stalled behind
-        // it, then dropped what queued after it
-        // (`docs/internal/plans/APP_INTEGRATION_BLOCKERS_PLAN.md` 3c).
-        if let Some(epoch) = epoch {
-            Self::register_retransmit(
-                &session,
-                stream_id,
-                epoch,
+        // Wire-accepted: the bytes belong to the receiver, and a RELIABLE
+        // packet is kept so the peer's NACK (or the RTO) can rebuild it —
+        // with the header stamps this path sets, or the rebuild lands on
+        // the wrong channel and chain (APP_INTEGRATION_BLOCKERS_PLAN 3c).
+        ticket.commit(needed, || {
+            Arc::new(super::RetransmitDescriptor {
                 seq,
-                events,
+                stream_id,
+                events: events.to_vec(),
                 flags,
-                None,
-                Some(net_wire::reliability::HeaderStamp {
+                fragment: None,
+                header: Some(net_wire::reliability::HeaderStamp {
                     channel_hash: channel_hash as u16,
                     origin_hash: self.identity.entity_id().origin_hash(),
                 }),
-            );
-        }
+            })
+        });
 
         drop(builder);
         session.touch();
@@ -54085,6 +54101,8 @@ impl MeshNode {
                 bytes: needed,
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
+                credit: CreditMode::Windowed,
+                congestion: true,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => ticket,
@@ -54131,55 +54149,6 @@ impl MeshNode {
                     }
                     return Err(error);
                 }
-            }
-        }
-    }
-
-    /// Register a just-sent reliable packet for retransmit (STREAM_RETRANSMIT
-    /// plan D-1). Stashing the pre-encryption descriptor (not the wire
-    /// bytes) lets the NACK / timeout retransmit paths rebuild the packet
-    /// with a fresh AEAD counter — a stale-counter replay would be
-    /// rejected by the receiver's replay window. No-op for unreliable
-    /// streams. The epoch guard skips registration if a close+reopen
-    /// raced and replaced the stream state since the credit was acquired.
-    ///
-    /// Clock note (T-4): `on_send` stamps `sent_at = Instant::now()` here,
-    /// at enqueue time. For a `scheduled` stream the packet may then sit
-    /// in the FairScheduler queue before the router's send loop ships it,
-    /// so a deep scheduler backlog starts the RTT/RTO clock slightly
-    /// before the packet is on the wire — biasing the adaptive-RTO sample
-    /// low and risking a marginally early timeout-driven resend. This
-    /// self-corrects (the next clean RTT sample re-converges) and the
-    /// scheduler queue is shallow in practice; stamping at dequeue would
-    /// need the descriptor visible in the router send loop, which it
-    /// isn't, so the enqueue-time stamp is accepted.
-    // Eight plain fields of one descriptor; bundling them would only move
-    // the same list into a struct literal at each of the three callers.
-    #[allow(clippy::too_many_arguments)]
-    fn register_retransmit(
-        session: &Arc<NetSession>,
-        stream_id: u64,
-        epoch: u64,
-        seq: u64,
-        events: &[Bytes],
-        flags: PacketFlags,
-        fragment: Option<net_wire::reliability::FragmentStamp>,
-        header: Option<net_wire::reliability::HeaderStamp>,
-    ) {
-        if !flags.contains(PacketFlags::RELIABLE) {
-            return;
-        }
-        let descriptor = Arc::new(super::RetransmitDescriptor {
-            seq,
-            stream_id,
-            events: events.to_vec(),
-            flags,
-            fragment,
-            header,
-        });
-        if let Some(state) = session.try_stream(stream_id) {
-            if state.epoch() == epoch {
-                state.with_reliability(|r| r.on_send(descriptor));
             }
         }
     }
@@ -54274,6 +54243,8 @@ impl MeshNode {
                 bytes: group_bytes,
                 requested_reliable: stream.config().reliability.is_reliable(),
                 lossy: stream.config().lossy,
+                credit: CreditMode::Windowed,
+                congestion: true,
                 reservation: reservation.as_mut(),
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
@@ -54372,17 +54343,13 @@ impl MeshNode {
         stream_id: u64,
     ) -> Result<(), StreamError> {
         #[cfg(any(test, feature = "fixtures"))]
-        {
-            let hook = self.stream_deliver_hook.lock().clone();
-            if let (Some(hook), Some(header)) = (hook, protocol::NetHeader::from_bytes(packet)) {
-                match hook(stream_id, header.sequence, header.flags).await {
-                    StreamDeliverVerdict::Deliver => {}
-                    // Accepted by the transport, lost on the wire.
-                    StreamDeliverVerdict::Lose => return Ok(()),
-                    StreamDeliverVerdict::Refuse => return Err(StreamError::Backpressure),
-                }
-            }
+        match self.stream_deliver_test_verdict(packet).await {
+            StreamDeliverVerdict::Deliver => {}
+            // Accepted by the transport, lost on the wire.
+            StreamDeliverVerdict::Lose => return Ok(()),
+            StreamDeliverVerdict::Refuse => return Err(StreamError::Backpressure),
         }
+        let _ = stream_id;
         if scheduled {
             let queued = super::router::QueuedPacket {
                 data: Bytes::copy_from_slice(packet),
@@ -70538,6 +70505,10 @@ mod rpc_large_response_lifecycle_tests;
 #[cfg(test)]
 #[path = "mesh_stream_inbound_tests.rs"]
 mod stream_inbound_tests;
+
+#[cfg(test)]
+#[path = "mesh_send_admission_tests.rs"]
+mod send_admission_tests;
 
 #[cfg(test)]
 #[path = "mesh_leaf_liveness_tests.rs"]

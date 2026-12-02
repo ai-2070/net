@@ -20,7 +20,7 @@ use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use net::adapter::net::{NetSession, PacketFlags, RetransmitDescriptor};
 use net_wire::crypto::SessionKeys;
-use net_wire::session::{StreamLifetime, TxAdmission, TxRequest};
+use net_wire::session::{CreditMode, StreamLifetime, TxAdmission, TxRequest};
 use net_wire::PeerAddr;
 
 const STREAM: u64 = 0xBE11;
@@ -71,6 +71,8 @@ fn cycle(session: &Arc<NetSession>, epoch: u64, reliable: bool, positions: u32) 
             bytes: BYTES,
             requested_reliable: reliable,
             lossy: false,
+            credit: CreditMode::Windowed,
+            congestion: true,
             reservation: None,
         }) {
             TxAdmission::Admitted(ticket) => break ticket,
