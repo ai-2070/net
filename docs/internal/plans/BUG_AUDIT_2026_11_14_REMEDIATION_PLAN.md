@@ -151,7 +151,7 @@ Before/after benchmarks of the send path go in `../performance/`. The Risks sect
 
 #### Phase C as landed (2026-12-02)
 
-All fifteen High findings (and RPC-03, RPC-08 and part of WIRE-14) are fixed. Each witness was checked to fail with its fix reverted, except the fresh-receiver RPC-04 test, which is a guard. The details are in the audit's "Follow-up round — 2026-12-02, Phase C" section: the commits, the four decisions (taken as recommended), the departures from the design, and the behaviour changes. In short:
+All seventeen High findings (and RPC-03, RPC-08 and part of WIRE-14) are fixed. Each witness was checked to fail with its fix reverted, except the fresh-receiver RPC-04 test, which is a guard. The details are in the audit's "Follow-up round — 2026-12-02, Phase C" section: the commits, the four decisions (taken as recommended), the departures from the design, and the behaviour changes. In short:
 
 - **Admission granularity.** Sequences, credit and mode are admitted per packet or per fragment group. Only retransmit slots are reserved per call.
 - **Publish and the batch producers.** They are not congestion-gated.

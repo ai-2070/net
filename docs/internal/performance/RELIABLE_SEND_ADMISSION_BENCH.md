@@ -1,6 +1,6 @@
 # Reliable send admission: benchmarks (Phase C)
 
-Measurements for [`RELIABLE_SEND_ADMISSION_DESIGN.md`](../plans/RELIABLE_SEND_ADMISSION_DESIGN.md), taken on the Windows development workstation on 2026-12-01 and 2026-12-02. The baseline `c0-pre` was recorded at `18e2a43b7` (master, before Phase C) with the commands in the design's "Benchmark" section. Criterion medians; the brackets are its confidence interval.
+Measurements for [`RELIABLE_SEND_ADMISSION_DESIGN.md`](../plans/RELIABLE_SEND_ADMISSION_DESIGN.md), taken on the Windows development workstation on 2026-12-01 and 2026-12-02. The baseline `c0-pre` was recorded at `18e2a43b7` (master, before Phase C) with the commands in the design's "Benchmark" section. Every figure is a Criterion median, and every percentage is computed from the medians shown. The raw Criterion logs (with confidence intervals and its own change estimates, which compare whole distributions and so differ a little from a ratio of medians) were kept locally, not committed.
 
 ## Budget
 
@@ -10,13 +10,13 @@ The budget for C1–C3 is a median regression of at most 2% on `nrpc_qps` c1/32B
 
 | Bar | `c0-pre` | After C1–C3 | After C1–C4 | Old code, re-run 2026-12-02 |
 |---|---|---|---|---|
-| c1/32B | 60.20 µs | 62.73 µs (+4.0%) | 62.63 µs (+4.4%) | 61.08 µs (+1.8%) |
-| c1/1KiB | 65.99 µs | 68.73 µs (+3.6%) | 66.36 µs (+1.0%) | 65.23 µs (+0.2%) |
-| c16/32B | 282.68 µs | 283.87 µs (+3.7%, p = 0.05) | — | — |
-| c128/32B | 2.04 ms | 1.96 ms (−1.3%, not significant) | — | — |
-| c16/1KiB | 304.36 µs | 300.63 µs (−0.6%, not significant) | — | — |
+| c1/32B | 60.20 µs | 62.73 µs (+4.2%) | 62.63 µs (+4.0%) | 61.08 µs (+1.5%) |
+| c1/1KiB | 65.99 µs | 68.73 µs (+4.1%) | 66.36 µs (+0.6%) | 65.23 µs (−1.2%) |
+| c16/32B | 282.68 µs | 283.87 µs (+0.4%) | — | — |
+| c128/32B | 2.04 ms | 1.96 ms (−4.2%) | — | — |
+| c16/1KiB | 304.36 µs | 300.63 µs (−1.2%) | — | — |
 
-**The machine drifted.** Re-running the unchanged pre-Phase-C code against `c0-pre` (the last column) shows it 1.8% slower on c1/32B than when the baseline was taken. Against that same-session run, C1–C4 cost:
+**The machine drifted.** Re-running the unchanged pre-Phase-C code against `c0-pre` (the last column) shows it 1.5% slower on c1/32B than when the baseline was taken. Against that same-session run, C1–C4 cost:
 
 - **c1/32B:** 62.63 µs against 61.08 µs, **+2.5%**;
 - **c1/1KiB:** 66.36 µs against 65.23 µs, **+1.7%**.
@@ -31,15 +31,15 @@ The budget for C1–C3 is a median regression of at most 2% on `nrpc_qps` c1/32B
 
 | Bar | `c0-pre` | After C1–C3 | After C1–C4 |
 |---|---|---|---|
-| `nrpc_stream_server/n16/64B` | 213.27 µs | +0.1% (not significant) | — |
-| `nrpc_stream_server/n256/64B` | 2.32 ms | −0.3% (not significant) | — |
-| `nrpc_stream_server/n16/1KiB` | 232.25 µs | −0.1% (not significant) | — |
-| `nrpc_stream_server/n256/1KiB` | 2.57 ms | −0.2% (not significant) | — |
-| `nrpc_duplex/n16/64B` | 236.05 µs | +2.3% | +3.5% |
-| `nrpc_duplex/n16/1KiB` | 257.23 µs | +9.1% | +2.5% |
-| `nrpc_duplex/n256/64B` | 2.46 ms | +3.5% | — |
+| `nrpc_stream_server/n16/64B` | 213.27 µs | 214.40 µs (+0.5%) | — |
+| `nrpc_stream_server/n256/64B` | 2.32 ms | 2.30 ms (−0.7%) | — |
+| `nrpc_stream_server/n16/1KiB` | 232.25 µs | 233.92 µs (+0.7%) | — |
+| `nrpc_stream_server/n256/1KiB` | 2.57 ms | 2.56 ms (−0.6%) | — |
+| `nrpc_duplex/n16/64B` | 236.05 µs | 239.70 µs (+1.5%) | 243.35 µs (+3.1%) |
+| `nrpc_duplex/n16/1KiB` | 257.23 µs | 273.11 µs (+6.2%) | 263.68 µs (+2.5%) |
+| `nrpc_duplex/n256/64B` | 2.46 ms | 2.53 ms (+3.1%) | — |
 
-The duplex rows include C5: a public duplex call now runs under the stream supervisor, which is one more task per call. They also include the same ~1.8% machine drift as above. Corrected for the drift, duplex is within its 3% budget except n256/64B, which was measured once.
+The duplex rows include C5: a public duplex call now runs under the stream supervisor, which is one more task per call. They also include the same ~1.5% machine drift as above. Corrected for the drift, duplex is within its 3% budget except n256/64B, which was measured once.
 
 The n256/1KiB duplex bar is not measurable on either side. Its sender panics when `finish_sending` meets publish backpressure, which the bench does not retry, and the receive loop then waits for an END that never comes. This is a bench defect present at `c0-pre` too.
 
@@ -50,10 +50,10 @@ One stream, no socket: admission, settlement, descriptor registration and the ac
 | Case | `c0-pre` | After C1 |
 |---|---|---|
 | fire-and-forget p1, 1 thread | 62.5 ns | 71.7 ns (+15%) |
-| fire-and-forget p1, 16 threads | 104 ns | 281 ns (+169%) |
-| fire-and-forget p8, 1 thread | 62.6 ns | 83.7 ns (+32%) |
-| reliable p1, 1 thread | 253 ns | 227 ns (−7%) |
-| reliable p1, 16 threads | 1.19 µs | 1.39 µs (+15%) |
+| fire-and-forget p1, 16 threads | 103.7 ns | 281.3 ns (+171%) |
+| fire-and-forget p8, 1 thread | 62.6 ns | 83.7 ns (+34%) |
+| reliable p1, 1 thread | 253.2 ns | 226.7 ns (−10%) |
+| reliable p1, 16 threads | 1.19 µs | 1.39 µs (+16%) |
 | reliable p8, 16 threads | 6.06 µs | 6.69 µs (+10%) |
 
 **Fire-and-forget** admission now takes the stream's lock, where it was lock-free before. Uncontended, that costs about 10 ns. With 16 threads hammering one stream it costs more than double, but no real producer sends that densely on one stream. **Reliable** admission costs about the same as before: it trades the separate headroom check and on-send locks for one admission lock.
