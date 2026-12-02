@@ -50,7 +50,55 @@ use net::adapter::Adapter;
 
 /// Per-stream inbound types: one event with its authenticated sender,
 /// and the pull queue [`Mesh::open_stream_inbox`] returns.
-pub use net::adapter::net::{StreamInboundEvent, StreamInbox};
+pub use net::adapter::net::{StreamInboundEvent, StreamInbox, StreamTerminal, StreamTerminalCause};
+
+/// A registration made by [`Mesh::on_stream_terminal`]. Dropping it
+/// unregisters exactly this registration.
+pub struct StreamTerminalSubscription {
+    node: std::sync::Weak<MeshNode>,
+    stream_id: u64,
+    registration_id: u64,
+    closed: std::sync::atomic::AtomicBool,
+    panics: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl StreamTerminalSubscription {
+    /// The stream this subscription watches.
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// How many times the handler panicked (each contained).
+    pub fn panics(&self) -> u64 {
+        self.panics.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stop watching. Idempotent; `true` only for the call that removed
+    /// this registration.
+    pub fn close(&self) -> bool {
+        if self.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return false;
+        }
+        self.node.upgrade().is_some_and(|node| {
+            node.unregister_stream_terminal(self.stream_id, self.registration_id)
+        })
+    }
+}
+
+impl Drop for StreamTerminalSubscription {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl std::fmt::Debug for StreamTerminalSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamTerminalSubscription")
+            .field("stream_id", &self.stream_id)
+            .field("registration_id", &self.registration_id)
+            .finish()
+    }
+}
 use net::event::StoredEvent;
 
 use crate::error::{Result, SdkError};
@@ -1513,6 +1561,47 @@ impl Mesh {
         };
         let registration_id = self.node.register_stream_inbound(stream_id, sink)?;
         Some(StreamDataSubscription {
+            node: Arc::downgrade(&self.node),
+            stream_id,
+            registration_id,
+            closed: std::sync::atomic::AtomicBool::new(false),
+            panics,
+        })
+    }
+
+    /// Call `handler` once when `stream_id` ends terminally on this node:
+    /// its send half failed — retransmits exhausted, abandoned, or closed
+    /// with reliable data unacknowledged — or its receive half abandoned a
+    /// message it had already acknowledged. A failed send half then
+    /// refuses sends and reopens on this session
+    /// (`SdkError::StreamFailed`); an abandoned receive half refuses
+    /// further data until the peer resets its send half.
+    ///
+    /// `handler` runs on the mesh's retransmit tick: it must not block or
+    /// panic (a panic is contained and counted, as for
+    /// [`Self::on_stream_data`]). One sink per stream id: `None` when the
+    /// stream already has one. Dropping the returned subscription
+    /// unregisters exactly this registration.
+    pub fn on_stream_terminal<F>(
+        &self,
+        stream_id: u64,
+        handler: F,
+    ) -> Option<StreamTerminalSubscription>
+    where
+        F: Fn(StreamTerminal) + Send + Sync + 'static,
+    {
+        let panics = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sink: net::adapter::net::StreamTerminalSink = {
+            let panics = panics.clone();
+            Arc::new(move |terminal| {
+                let call = std::panic::AssertUnwindSafe(|| handler(terminal));
+                if std::panic::catch_unwind(call).is_err() {
+                    panics.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        };
+        let registration_id = self.node.register_stream_terminal(stream_id, sink)?;
+        Some(StreamTerminalSubscription {
             node: Arc::downgrade(&self.node),
             stream_id,
             registration_id,

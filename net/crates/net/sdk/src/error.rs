@@ -100,6 +100,14 @@ pub enum SdkError {
     #[error("{0}")]
     StartRefused(net::adapter::net::StartRefused),
 
+    /// The stream id's send half failed on this session and is latched
+    /// terminal (`StreamError::Failed`): retransmits exhausted, abandoned,
+    /// or closed with reliable data unacknowledged. Nothing was sent.
+    /// Retrying the same id on this session can never succeed; use another
+    /// stream id or a new session. See [`crate::Mesh::on_stream_terminal`].
+    #[error("stream failed: its send half on this session is terminal")]
+    StreamFailed,
+
     /// One event handed to a stream send is larger than a single Net
     /// packet can carry, so nothing was sent.
     ///
@@ -167,6 +175,7 @@ impl From<net::adapter::net::StreamError> for SdkError {
             StreamError::SessionSuperseded => SdkError::SessionSuperseded,
             StreamError::Transport(msg) => SdkError::Adapter(msg),
             StreamError::EventTooLarge { size, limit } => SdkError::EventTooLarge { size, limit },
+            StreamError::Failed => SdkError::StreamFailed,
             // `StreamError` is `#[non_exhaustive]`: a variant this SDK
             // predates must surface as a failure, and specifically not
             // as `Backpressure` (which a caller retries) or

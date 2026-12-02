@@ -363,6 +363,10 @@ pub(super) fn admit_batch(
         TxAdmission::WindowFull | TxAdmission::DescriptorsFull | TxAdmission::CongestionFull => {
             Err(AdapterError::Backpressure)
         }
+        TxAdmission::SendFailed => Err(AdapterError::Connection(format!(
+            "stream {stream_id:#x}: {}",
+            StreamError::Failed
+        ))),
         TxAdmission::StreamClosed | TxAdmission::SessionSuperseded => Err(
             AdapterError::Connection(format!("stream {stream_id:#x} closed while admitting")),
         ),
@@ -378,6 +382,7 @@ fn stream_admission_error(refusal: &TxAdmission) -> StreamError {
             StreamError::Backpressure
         }
         TxAdmission::SessionSuperseded => StreamError::SessionSuperseded,
+        TxAdmission::SendFailed => StreamError::Failed,
         TxAdmission::StreamClosed | TxAdmission::Admitted(_) => StreamError::NotConnected,
     }
 }
@@ -588,6 +593,10 @@ fn dispose_abandoned_rtc_groups(
         }
         session.reset_rx_stream(stream_id);
         reassembly.retire_stream(group.session_id, stream_id, group.epoch, now);
+        // WIRE-11: and the receive half is latched — its later frames
+        // are refused rather than delivered past the hole, and the
+        // consumer is told once. The peer's `StreamReset` clears it.
+        session.latch_recv_failed(stream_id);
         tracing::warn!(
             session_id = group.session_id,
             stream_id = format!("{stream_id:#x}"),
@@ -976,7 +985,8 @@ use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
 use super::session::{
     ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
-    StreamLifetime, StreamState, TxAdmission, TxCallReservation, TxRequest, CONTROL_STREAM_ID,
+    StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
+    CONTROL_STREAM_ID,
 };
 use super::stream::{Stream, StreamConfig, StreamError, StreamStats};
 use super::subnet::{
@@ -2250,6 +2260,25 @@ pub type StreamInboundSink = Arc<dyn Fn(StreamInboundEvent) + Send + Sync + 'sta
 
 /// Registered stream sinks by full stream id: `(registration_id, sink)`.
 type StreamInboundMap = DashMap<u64, (u64, StreamInboundSink)>;
+
+/// A stream ended terminally on this node (WIRE-11, WIRE-12) — told once per
+/// stream and cause to the sink registered for it
+/// ([`MeshNode::register_stream_terminal`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTerminal {
+    /// The peer the stream is shared with.
+    pub from_node: u64,
+    /// The stream.
+    pub stream_id: u64,
+    /// Which half ended, and why.
+    pub cause: StreamTerminalCause,
+}
+
+/// A registered terminal sink. Called from the mesh's retransmit tick: it
+/// must not block.
+pub type StreamTerminalSink = Arc<dyn Fn(StreamTerminal) + Send + Sync + 'static>;
+
+type StreamTerminalMap = DashMap<u64, (u64, StreamTerminalSink)>;
 
 /// A queue of one stream's events, each with its authenticated sender
 /// ([`MeshNode::open_stream_inbox`]). Closing — or dropping — it
@@ -13382,6 +13411,8 @@ pub struct MeshNode {
     rpc_inbound_dispatchers: Arc<RpcInboundDispatcherMap>,
     /// Registered stream sinks, shared with every `DispatchCtx`.
     stream_inbound: Arc<StreamInboundMap>,
+    /// Registered terminal sinks ([`Self::register_stream_terminal`]).
+    stream_terminal: Arc<StreamTerminalMap>,
     /// Monotonic source of stream-sink registration ids.
     stream_registration_seq: Arc<std::sync::atomic::AtomicU64>,
     /// OA2-E0.1: monotonic source of registration ids for
@@ -16190,6 +16221,7 @@ impl MeshNode {
             #[cfg(feature = "cortex")]
             rpc_inbound_dispatchers: Arc::new(DashMap::new()),
             stream_inbound: Arc::new(DashMap::new()),
+            stream_terminal: Arc::new(DashMap::new()),
             stream_registration_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "cortex")]
             rpc_registration_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -33850,7 +33882,7 @@ impl MeshNode {
                                 "dropping StreamWindow grant for recently-closed stream"
                             );
                         } else if let Some(state) = session.try_stream(grant.stream_id) {
-                            state.apply_authoritative_grant(grant.total_consumed);
+                            state.apply_grant(grant.total_consumed, grant.ack_seq);
                             // Prune the retransmit window up to the peer's
                             // cumulative ack (H-9) — stops acked packets
                             // from lingering, timing out, and spuriously
@@ -34019,6 +34051,9 @@ impl MeshNode {
                 #[cfg(feature = "webrtc")]
                 let reset_epoch = session.try_stream(reset.stream_id).map(|s| s.epoch());
                 session.reset_rx_stream(reset.stream_id);
+                // WIRE-11: the reset is the fresh receive half a latched
+                // receive half was waiting for.
+                session.clear_recv_failed(reset.stream_id);
                 // **NR6:** the reset ends that stream's RECEIVE
                 // lifetime, so its partial fragment groups end with
                 // it. Leave them and a delayed old tail completes a
@@ -34831,6 +34866,9 @@ impl MeshNode {
         // out-of-order arrival is parked whole — the bytes, and the
         // header they were parsed with — and released once the
         // sequences in front of it have been delivered.
+        // WIRE-10: the receive lifetime that accepted this packet's
+        // sequence, carried to reassembly instead of re-read there.
+        let mut accepted: Option<StreamLifetime> = None;
         if !released && parsed.header.subprotocol_id == 0 {
             match Self::account_inbound_stream_packet(&parsed, payload_bytes, true, session, ctx) {
                 // Same ordering rule as the control-plane site above.
@@ -34840,7 +34878,7 @@ impl MeshNode {
                     Self::hold_inbound_in_order(parsed, decrypted, session, lifetime);
                     return;
                 }
-                InboundDisposition::Deliver(_) => {}
+                InboundDisposition::Deliver(lifetime) => accepted = Some(lifetime),
                 InboundDisposition::Drop => return,
                 InboundDisposition::Hold(lifetime) => {
                     Self::hold_inbound_in_order(parsed, decrypted, session, lifetime);
@@ -34849,6 +34887,9 @@ impl MeshNode {
             }
         }
 
+        // Only reassembly (RTC) reads it.
+        #[cfg(not(feature = "webrtc"))]
+        let _ = accepted;
         let events = EventFrame::read_events(decrypted, parsed.header.event_count);
 
         let stream_id = parsed.header.stream_id;
@@ -34912,7 +34953,7 @@ impl MeshNode {
         // piece crossed the wire and its window must be returned
         // even when the group is still incomplete.
         #[cfg(feature = "webrtc")]
-        let events = match Self::reassemble_rtc_fragments(&parsed, session, events, ctx) {
+        let events = match Self::reassemble_rtc_fragments(&parsed, session, accepted, events, ctx) {
             Some(events) => events,
             None => return,
         };
@@ -35327,6 +35368,12 @@ impl MeshNode {
     ) -> InboundDisposition {
         let stream_id = parsed.header.stream_id;
         let seq = parsed.header.sequence;
+        // WIRE-11: a receive half this side gave up on takes nothing more
+        // that would ride its cursor — not a sequence, not credit, not an
+        // ack. The feedback frames are the credit loop itself, and pass.
+        if charge_bytes && session.is_recv_failed(stream_id) {
+            return InboundDisposition::Drop;
+        }
         // **NR4.** The lifetime that ACCEPTS the sequence, captured
         // while its map guard is still held and carried out of this
         // call, so the hold can prove it is inserting into the same
@@ -35816,6 +35863,7 @@ impl MeshNode {
     /// past `max_retries` are dropped from the window by `get_timed_out`.
     fn spawn_retransmit_loop(&self) -> JoinHandle<()> {
         let peers = self.peers.clone();
+        let stream_terminal = self.stream_terminal.clone();
         let local_id = self.node_id;
         let sink = self.sink.clone();
         let shutdown = self.shutdown.clone();
@@ -35896,6 +35944,11 @@ impl MeshNode {
                 let mut resets: Vec<(WireRoute, Arc<NetSession>, Vec<u64>)> = Vec::new();
                 for peer in peers.iter() {
                     let mut failed = peer.value().session.take_failed_stream_ids();
+                    // WIRE-12: the send half is over for good on this
+                    // session. Admission and opens read the latch.
+                    for stream_id in &failed {
+                        peer.value().session.latch_send_failed(*stream_id);
+                    }
                     for stream_id in peer.value().session.take_receive_terminals() {
                         if !failed.contains(&stream_id) {
                             failed.push(stream_id);
@@ -35907,6 +35960,22 @@ impl MeshNode {
                             peer.value().session.clone(),
                             failed,
                         ));
+                    }
+                }
+                // WIRE-11/12: tell each stream's terminal sink once.
+                let mut told: Vec<(u64, u64, StreamTerminalCause)> = Vec::new();
+                for peer in peers.iter() {
+                    for (stream_id, cause) in peer.value().session.take_stream_terminals() {
+                        told.push((*peer.key(), stream_id, cause));
+                    }
+                }
+                for (from_node, stream_id, cause) in told {
+                    if let Some(sink) = stream_terminal.get(&stream_id).map(|e| e.1.clone()) {
+                        sink(StreamTerminal {
+                            from_node,
+                            stream_id,
+                            cause,
+                        });
                     }
                 }
                 for (addr, session, failed) in resets {
@@ -37244,6 +37313,39 @@ impl MeshNode {
         self.rpc_inbound_dispatchers
             .remove_if(&wire, |_, v| v.is_empty());
         Some(removed)
+    }
+
+    /// Tell `sink` once when `stream_id` ends terminally on this node: its
+    /// send half failed, or its receive half was abandoned (WIRE-11,
+    /// WIRE-12, [`StreamTerminal`]). Without it a failed send half showed
+    /// only as the next send's refusal, and an abandoned receive half not at
+    /// all. Vacant-only, like [`Self::register_stream_inbound`]: `None` when
+    /// the stream already has a terminal sink.
+    pub fn register_stream_terminal(
+        &self,
+        stream_id: u64,
+        sink: StreamTerminalSink,
+    ) -> Option<u64> {
+        use dashmap::mapref::entry::Entry;
+        match self.stream_terminal.entry(stream_id) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => {
+                let registration_id = self
+                    .stream_registration_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                slot.insert((registration_id, sink));
+                Some(registration_id)
+            }
+        }
+    }
+
+    /// Remove exactly the terminal sink [`Self::register_stream_terminal`]
+    /// returned `registration_id` for; `false` if another holds the id.
+    pub fn unregister_stream_terminal(&self, stream_id: u64, registration_id: u64) -> bool {
+        self.stream_terminal
+            .remove_if(&stream_id, |_, (id, _)| *id == registration_id)
+            .is_some()
     }
 
     /// Deliver every event arriving on `stream_id` to `sink`, with the
@@ -45109,6 +45211,7 @@ impl MeshNode {
     fn reassemble_rtc_fragments(
         parsed: &ParsedPacket,
         session: &NetSession,
+        accepted: Option<StreamLifetime>,
         events: Vec<Bytes>,
         ctx: &DispatchCtx,
     ) -> Option<Vec<Bytes>> {
@@ -45165,9 +45268,18 @@ impl MeshNode {
         // the stream was closed under us and epoch 0 is a lifetime no
         // `StreamState` ever has, which keeps the group's owner
         // unambiguous either way.
-        let epoch = session
-            .try_stream(parsed.header.stream_id)
-            .map_or(0, |s| s.epoch());
+        //
+        // **WIRE-10:** the lifetime is the one that ACCEPTED the sequence,
+        // carried here from the ingress. Re-reading it from the live
+        // stream keyed a piece accepted by a closed lifetime under its
+        // reopened successor, whose receive half that group's expiry
+        // then ended. A frame released from the in-order hold carries no
+        // ingress lifetime; it is read as before.
+        let stream_id = parsed.header.stream_id;
+        let epoch = match accepted {
+            Some(lifetime) if lifetime.session_id == session.session_id() => lifetime.epoch,
+            _ => session.try_stream(stream_id).map_or(0, |s| s.epoch()),
+        };
         let outcome = ctx.rtc_reassembly.accept_under_lifetime(
             super::rtc::FragmentPiece::from_header(
                 session.session_id(),
@@ -45176,7 +45288,12 @@ impl MeshNode {
                 piece.clone(),
             ),
             std::time::Instant::now(),
-            &|| session.is_receive_lifetime_retired(),
+            // Under the reassembler's guard: a piece whose accepting
+            // lifetime is no longer live opens nothing.
+            &|| {
+                session.is_receive_lifetime_retired()
+                    || session.try_stream(stream_id).map(|s| s.epoch()) != Some(epoch)
+            },
         );
         // **NR2: the production drain.** Whatever that call destroyed
         // — this piece's own refused group, a deadline this piece's
@@ -48932,6 +49049,13 @@ impl MeshNode {
                     return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
                         "publish: stream {:#x} belongs to a superseded session",
                         stream_id
+                    )));
+                }
+                TxAdmission::SendFailed => {
+                    return PeerPublishOutcome::SendFailed(AdapterError::Connection(format!(
+                        "publish: stream {:#x}: {}",
+                        stream_id,
+                        StreamError::Failed
                     )));
                 }
             }
@@ -53413,6 +53537,15 @@ impl MeshNode {
                 peer_node_id
             ))
         })?;
+        // WIRE-12 / RPC-04: a failed send half stays refused on this
+        // session, reopen included — its receiver may be holding a gap no
+        // successor can fill.
+        if peer.session.is_send_failed(stream_id) {
+            return Err(AdapterError::Connection(format!(
+                "open_stream: stream {stream_id:#x}: {}",
+                StreamError::Failed
+            )));
+        }
         let reliable = config.reliability.is_reliable();
         // The handle's two-part identity (R12): the incarnation this
         // stream belongs to, and the freshly-allocated (or existing,

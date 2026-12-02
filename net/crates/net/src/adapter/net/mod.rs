@@ -244,8 +244,9 @@ pub use mesh::{
     MeshNodeConfig, NoiseStaticKey, OrgCallInFlight, OrgLeaderMetrics, OrgSensingRoutingCounters,
     PartitionFilter, PublishChainConflict, SensingLeaseReleaseRefused, SensingReadinessOverlay,
     SensingRegistrationError, SessionPath, StartRefused, StreamInboundEvent, StreamInboundSink,
-    StreamInbox, SubnetFloorQueryError, UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG,
-    NOISE_STATIC_KEY_CONTEXT, TRANSFER_CHUNK_IDLE_TIMEOUT,
+    StreamInbox, StreamTerminal, StreamTerminalSink, SubnetFloorQueryError,
+    UnregisteredChannelPolicy, ACK_RANGES_CAPABILITY_TAG, NOISE_STATIC_KEY_CONTEXT,
+    TRANSFER_CHUNK_IDLE_TIMEOUT,
 };
 /// Exported only so the fixtures-gated ordered-egress accessors have nameable
 /// types in integration tests; each is `#[doc(hidden)]` at its definition and
@@ -295,7 +296,7 @@ pub use router::{
 };
 pub use session::{
     ControlDebitGuard, NetSession, SessionManager, StreamCloseOutcome, StreamDrainState,
-    StreamState, TxAdmit, TxSlotGuard,
+    StreamState, StreamTerminalCause, TxAdmit, TxSlotGuard,
 };
 pub use state::{
     LogIndex, ObservedHorizon, SnapshotStore, StateSnapshot, CAUSAL_LINK_SIZE, SUBPROTOCOL_CAUSAL,

@@ -55,6 +55,49 @@ pub const FIRE_AND_FORGET_RECLAIM_AFTER: Duration = Duration::from_secs(2);
 /// for correct credit accounting across lifetimes.
 pub const GRANT_QUARANTINE_WINDOW: Duration = Duration::from_secs(2);
 
+/// How many closed streams' send tails one session remembers
+/// ([`NetSession::close_stream`], RPC-04). A reopen after its tail was
+/// evicted starts at sequence 0 again — the pre-RPC-04 behaviour — which is
+/// reachable only after this many distinct ids were closed on one session
+/// while the peer still holds the oldest. Counted
+/// ([`NetSession::closed_tx_evictions`]).
+pub const MAX_CLOSED_TX_TAILS: usize = 4096;
+
+/// What a closed stream's SEND half leaves for its successor under the same
+/// id (RPC-04): the sequence space and the byte ledger continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedTxTail {
+    /// The successor's first sequence.
+    pub next_seq: u64,
+    /// Bytes the predecessor sent.
+    pub tx_bytes_sent: u64,
+    /// The highest cumulative-consumed total it had applied.
+    pub max_consumed_seen: u64,
+    /// Control debt it still owed.
+    pub overdraft: u64,
+}
+
+#[derive(Debug, Default)]
+struct ClosedTxTails {
+    tails: std::collections::HashMap<u64, ClosedTxTail>,
+    order: std::collections::VecDeque<u64>,
+    evicted: u64,
+}
+
+/// Why a stream ended terminally on one side — the
+/// [`NetSession::take_stream_terminals`] record a consumer is told once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StreamTerminalCause {
+    /// This side's SEND half failed: retransmits exhausted, abandoned, or
+    /// closed with reliable data unacknowledged (WIRE-12).
+    SendFailed,
+    /// This side's RECEIVE half ended: it abandoned a reliable message it
+    /// had already acknowledged, so the stream cannot be delivered in order
+    /// past it (WIRE-11).
+    ReceiveAbandoned,
+}
+
 /// One gapped stream's proactive-tick report (STREAM_ACK_BATCHING
 /// R-4), produced by [`NetSession::collect_gap_reports`] under a
 /// single reliability lock per stream so the NACK and the SACK ranges
@@ -182,6 +225,22 @@ pub struct NetSession {
     /// send-side give-up emits. Bounded by the number of distinct
     /// stream ids, deduplicated on push: one stream ends once.
     receive_terminals: parking_lot::Mutex<Vec<u64>>,
+    /// Stream ids whose SEND half failed on this incarnation (WIRE-12) —
+    /// the native mirror of the leaf's `send_failed`. No incarnation in
+    /// the key: a `NetSession` IS one incarnation, so a new session starts
+    /// without it. Opens and admissions refuse a latched id.
+    send_failed: parking_lot::Mutex<std::collections::HashSet<u64>>,
+    /// Stream ids whose RECEIVE half this side gave up on (WIRE-11): their
+    /// non-feedback frames are refused. Cleared by the peer's
+    /// `StreamReset` — the fresh receive half the latch waits for.
+    recv_failed: parking_lot::Mutex<std::collections::HashSet<u64>>,
+    /// Entries across both latches, so the per-packet checks cost one
+    /// relaxed load while nothing is latched.
+    latched: AtomicUsize,
+    /// Latch transitions a consumer has not been told about yet.
+    stream_terminals: parking_lot::Mutex<Vec<(u64, StreamTerminalCause)>>,
+    /// Closed streams' send tails (RPC-04).
+    closed_tx: parking_lot::Mutex<ClosedTxTails>,
     /// Monotonic sequence counter for subprotocol control packets
     /// (grants, membership acks, etc.) that don't belong to a
     /// user-opened stream. Using a separate counter keeps control
@@ -284,6 +343,11 @@ impl NetSession {
             stream_epoch_counter: AtomicU64::new(1),
             recently_closed: DashMap::new(),
             receive_terminals: parking_lot::Mutex::new(Vec::new()),
+            send_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            recv_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            latched: AtomicUsize::new(0),
+            stream_terminals: parking_lot::Mutex::new(Vec::new()),
+            closed_tx: parking_lot::Mutex::new(ClosedTxTails::default()),
             control_tx_seq: AtomicU64::new(0),
             cached_node_id: AtomicU64::new(0),
             // Unlike `tx_key`, the route-hop keys ARE retained: a
@@ -457,13 +521,130 @@ impl NetSession {
     /// why sharing one sentinel across implicit lifetimes is not an
     /// ownership identity.
     #[inline]
-    fn implicit_stream_state(&self, reliable: bool) -> StreamState {
-        StreamState::new_full_with_epoch(
-            reliable,
-            1,
-            DEFAULT_STREAM_WINDOW_BYTES,
-            self.next_stream_epoch(),
+    fn implicit_stream_state(&self, stream_id: u64, reliable: bool) -> StreamState {
+        self.continue_closed(
+            stream_id,
+            StreamState::new_full_with_epoch(
+                reliable,
+                1,
+                DEFAULT_STREAM_WINDOW_BYTES,
+                self.next_stream_epoch(),
+            ),
         )
+    }
+
+    /// Continue a closed predecessor's send half on its successor (RPC-04).
+    ///
+    /// A peer that kept its receive stream holds that predecessor's
+    /// frontier, so a successor restarting at sequence 0 had every packet
+    /// acknowledged as a duplicate and never delivered. Continuing the
+    /// sequence space is correct for every receiver: one that kept its
+    /// stream delivers in order, and a fresh one is told where reliability
+    /// begins — the successor's boundary is unclaimed, so its first
+    /// reliable packet states it. The ledger continues too, and
+    /// [`StreamState::apply_grant`] rebases it once if the receiver turns out
+    /// to be fresh. The grant quarantine is lifted for the id: the ack
+    /// rule there is what keeps a predecessor's late grant from crediting
+    /// the successor now.
+    fn continue_closed(&self, stream_id: u64, state: StreamState) -> StreamState {
+        let tail = {
+            let mut closed = self.closed_tx.lock();
+            let tail = closed.tails.remove(&stream_id);
+            if tail.is_some() {
+                closed.order.retain(|id| *id != stream_id);
+            }
+            tail
+        };
+        // The quarantine is lifted only for a continued ledger, whose
+        // grants are qualified by their ack instead. A fresh one keeps it:
+        // nothing else would stop a predecessor's late grant crediting it.
+        if tail.is_some_and(|tail| state.continue_from(tail)) {
+            self.recently_closed.remove(&stream_id);
+        }
+        state
+    }
+
+    /// Whatever a removed stream's send half leaves (RPC-04): its tail for
+    /// a successor, and — when it still had reliable data unacknowledged —
+    /// the latch and the `StreamReset` that say its send half gave up. A
+    /// receiver that kept its stream holds a reliable hole above a final
+    /// boundary, and no successor's sequences can fill it.
+    fn retire_send_half(&self, stream_id: u64, state: &StreamState) {
+        if state.with_reliability(|r| r.has_pending()) {
+            self.latch_send_failed(stream_id);
+            self.note_receive_terminal(stream_id);
+        }
+        let tail = state.tail();
+        let mut closed = self.closed_tx.lock();
+        if closed.tails.insert(stream_id, tail).is_none() {
+            closed.order.push_back(stream_id);
+        }
+        while closed.tails.len() > MAX_CLOSED_TX_TAILS {
+            let Some(oldest) = closed.order.pop_front() else {
+                break;
+            };
+            closed.tails.remove(&oldest);
+            closed.evicted += 1;
+        }
+    }
+
+    /// Closed send tails dropped by the [`MAX_CLOSED_TX_TAILS`] bound.
+    pub fn closed_tx_evictions(&self) -> u64 {
+        self.closed_tx.lock().evicted
+    }
+
+    /// Latch `stream_id`'s send half failed (WIRE-12). `true` the first
+    /// time, which also queues the one terminal record a consumer is owed.
+    pub fn latch_send_failed(&self, stream_id: u64) -> bool {
+        let new = self.send_failed.lock().insert(stream_id);
+        if new {
+            self.latched.fetch_add(1, Ordering::AcqRel);
+            self.stream_terminals
+                .lock()
+                .push((stream_id, StreamTerminalCause::SendFailed));
+        }
+        new
+    }
+
+    /// Latch `stream_id`'s receive half abandoned (WIRE-11). `true` the
+    /// first time, which also queues the one terminal record.
+    pub fn latch_recv_failed(&self, stream_id: u64) -> bool {
+        let new = self.recv_failed.lock().insert(stream_id);
+        if new {
+            self.latched.fetch_add(1, Ordering::AcqRel);
+            self.stream_terminals
+                .lock()
+                .push((stream_id, StreamTerminalCause::ReceiveAbandoned));
+        }
+        new
+    }
+
+    /// The peer reset its send half: the fresh receive half the receive
+    /// latch was waiting for. `true` when a latch was cleared.
+    pub fn clear_recv_failed(&self, stream_id: u64) -> bool {
+        let cleared = self.recv_failed.lock().remove(&stream_id);
+        if cleared {
+            self.latched.fetch_sub(1, Ordering::AcqRel);
+        }
+        cleared
+    }
+
+    /// Whether `stream_id`'s send half is latched failed.
+    #[inline]
+    pub fn is_send_failed(&self, stream_id: u64) -> bool {
+        self.latched.load(Ordering::Acquire) != 0 && self.send_failed.lock().contains(&stream_id)
+    }
+
+    /// Whether `stream_id`'s receive half is latched abandoned.
+    #[inline]
+    pub fn is_recv_failed(&self, stream_id: u64) -> bool {
+        self.latched.load(Ordering::Acquire) != 0 && self.recv_failed.lock().contains(&stream_id)
+    }
+
+    /// Take the latch transitions not yet reported: each stream and cause
+    /// once.
+    pub fn take_stream_terminals(&self) -> Vec<(u64, StreamTerminalCause)> {
+        std::mem::take(&mut *self.stream_terminals.lock())
     }
 
     /// Get the session ID
@@ -513,7 +694,7 @@ impl NetSession {
     ) -> dashmap::mapref::one::RefMut<'_, u64, StreamState> {
         self.streams
             .entry(stream_id)
-            .or_insert_with(|| self.implicit_stream_state(self.default_reliable))
+            .or_insert_with(|| self.implicit_stream_state(stream_id, self.default_reliable))
     }
 
     /// Allocate the next TX sequence on `stream_id`, debit
@@ -610,7 +791,7 @@ impl NetSession {
         let stream = self
             .streams
             .entry(stream_id)
-            .or_insert_with(|| self.implicit_stream_state(reliable));
+            .or_insert_with(|| self.implicit_stream_state(stream_id, reliable));
         match mode_boundary {
             // A stated boundary promotes as well as places: it is
             // the sender saying "reliable from here", which is
@@ -958,6 +1139,11 @@ impl NetSession {
                 return TxAdmission::StreamClosed;
             }
             let mut mode = state.reliability.lock();
+            // WIRE-12: a failed send half admits nothing more. Its receiver
+            // was told the half ended and has moved on.
+            if mode.send_failed() || self.is_send_failed(req.stream_id) {
+                return TxAdmission::SendFailed;
+            }
             let reliable = req.requested_reliable || state.tx_promoted();
             let mut tracked = false;
             let mut from_call = false;
@@ -1057,6 +1243,9 @@ impl NetSession {
         if epoch != lifetime.epoch {
             return Err(TxAdmission::StreamClosed);
         }
+        if self.is_send_failed(stream_id) || state.with_reliability(|r| r.send_failed()) {
+            return Err(TxAdmission::SendFailed);
+        }
         let mut slots = 0;
         if packets > 0 && (requested_reliable || state.tx_promoted()) {
             match state.reliability.lock().try_reserve(packets as usize, true) {
@@ -1135,6 +1324,8 @@ pub enum TxAdmission {
     StreamClosed,
     /// The caller addressed a session incarnation this is not.
     SessionSuperseded,
+    /// This stream id's send half is latched failed (WIRE-12).
+    SendFailed,
 }
 
 /// The unclaimed retransmit slots of one multi-packet call — see
@@ -1433,6 +1624,20 @@ impl Drop for TxTicket {
             );
         }
     }
+}
+
+/// An unresolved continued ledger — see [`StreamState::continue_from`].
+#[derive(Debug, Clone, Copy)]
+struct Continuation {
+    /// The successor's first sequence: only a grant acknowledging it or
+    /// later speaks for this lifetime.
+    first_seq: u64,
+    /// The predecessor's sent bytes, carried into the ledger.
+    carried_sent: u64,
+    /// The predecessor's consumed total.
+    carried_consumed: u64,
+    /// Credit held back until the receiver is known.
+    withheld: u32,
 }
 
 /// Outcome of [`NetSession::close_stream_for_lifetime`].
@@ -1800,11 +2005,9 @@ impl NetSession {
             }
             Entry::Vacant(v) => {
                 let epoch = self.next_stream_epoch();
-                v.insert(StreamState::new_full_with_epoch(
-                    reliable,
-                    fairness_weight,
-                    tx_window,
-                    epoch,
+                v.insert(self.continue_closed(
+                    stream_id,
+                    StreamState::new_full_with_epoch(reliable, fairness_weight, tx_window, epoch),
                 ));
                 epoch
             }
@@ -1828,6 +2031,7 @@ impl NetSession {
             // Whatever it was holding goes with it: the consumer
             // that was owed those frames is the one closing.
             self.forget_in_order_hold(&state);
+            self.retire_send_half(stream_id, &state);
         }
     }
 
@@ -1869,6 +2073,7 @@ impl NetSession {
                 state.deactivate();
                 self.recently_closed.insert(stream_id, SystemClock::now());
                 self.forget_in_order_hold(&state);
+                self.retire_send_half(stream_id, &state);
                 StreamCloseOutcome::Closed
             }
         }
@@ -2126,6 +2331,7 @@ impl NetSession {
             if let Some((_, state)) = self.streams.remove(&sid) {
                 state.deactivate();
                 self.recently_closed.insert(sid, SystemClock::now());
+                self.retire_send_half(sid, &state);
                 evicted += 1;
                 let discarded = self.forget_in_order_hold(&state);
                 let accepted_undelivered = state.with_reliability(|r| r.rx_accepted_undelivered());
@@ -2178,6 +2384,7 @@ impl NetSession {
                         Some((_, state)) => {
                             state.deactivate();
                             self.recently_closed.insert(sid, SystemClock::now());
+                            self.retire_send_half(sid, &state);
                             evicted += 1;
                             // NR4: the cap branch is the sharper half
                             // — it can take a gapped stream that is
@@ -2587,6 +2794,10 @@ pub struct StreamState {
     /// `tx_credit_remaining + (tx_bytes_sent - max_consumed_seen)
     /// == tx_window + overdraft`.
     overdraft: AtomicU64,
+    /// A successor's unresolved continuation (RPC-04): `Some` from
+    /// [`Self::continue_from`] until the first grant that names this
+    /// lifetime tells a receiver that kept its stream from a fresh one.
+    continued: parking_lot::Mutex<Option<Continuation>>,
     /// Bytes this sender has **written off as lost** on a
     /// fire-and-forget stream ([`FIRE_AND_FORGET_RECLAIM_AFTER`]).
     ///
@@ -2931,6 +3142,7 @@ impl StreamState {
             tx_bytes_sent: AtomicU64::new(0),
             max_consumed_seen: AtomicU64::new(0),
             overdraft: AtomicU64::new(0),
+            continued: parking_lot::Mutex::new(None),
             tx_written_off: AtomicU64::new(0),
             tx_reclaim_checkpoint: parking_lot::Mutex::new(ReclaimCheckpoint {
                 sent: 0,
@@ -2943,6 +3155,102 @@ impl StreamState {
             epoch,
             inorder: parking_lot::Mutex::new(InOrderBuffer::default()),
         }
+    }
+
+    /// What this stream's send half leaves for a successor (RPC-04).
+    pub fn tail(&self) -> ClosedTxTail {
+        ClosedTxTail {
+            next_seq: self.tx_seq.load(Ordering::Acquire),
+            tx_bytes_sent: self.tx_bytes_sent.load(Ordering::Acquire),
+            max_consumed_seen: self.max_consumed_seen.load(Ordering::Acquire),
+            overdraft: self.overdraft.load(Ordering::Acquire),
+        }
+    }
+
+    /// Continue a closed predecessor's send half (RPC-04): its sequence
+    /// space, and its byte ledger, which a receiver that kept its stream
+    /// reports cumulatively.
+    ///
+    /// A FRESH receiver counts from zero again, so the first total that
+    /// names this lifetime ([`Self::apply_grant`]) decides which it is: at
+    /// or above the carried consumed total `M` it is a receiver that kept
+    /// its stream (its total never goes down), below `M` a fresh one, and
+    /// the ledger is rebased onto this lifetime's own bytes. To keep that
+    /// test unambiguous, fewer than `M` bytes go in flight until then — a
+    /// fresh receiver cannot have consumed more than was sent.
+    ///
+    /// A predecessor that was acknowledged less than one packet leaves too
+    /// little to reconcile against, and the ledger starts fresh. Returns
+    /// whether a continued ledger is being tracked.
+    fn continue_from(&self, tail: ClosedTxTail) -> bool {
+        self.tx_seq.store(tail.next_seq, Ordering::Release);
+        // Too little was ever acknowledged to hold the successor below it
+        // without starving it: under one packet, the ledger starts fresh.
+        // A receiver that kept its stream then reports a total including
+        // the predecessor's bytes, which the sent-watermark clamp bounds to
+        // a one-time overshoot of less than one packet.
+        if self.tx_window == 0 || tail.max_consumed_seen <= crate::protocol::MAX_PACKET_SIZE as u64
+        {
+            return false;
+        }
+        let in_flight = tail.tx_bytes_sent.saturating_sub(tail.max_consumed_seen);
+        let open = u64::from(self.tx_window).saturating_sub(in_flight);
+        let credit = open.min(tail.max_consumed_seen - 1);
+        self.tx_bytes_sent
+            .store(tail.tx_bytes_sent, Ordering::Release);
+        self.max_consumed_seen
+            .store(tail.max_consumed_seen, Ordering::Release);
+        self.overdraft.store(tail.overdraft, Ordering::Release);
+        self.tx_credit_remaining
+            .store(credit as u32, Ordering::Release);
+        *self.continued.lock() = Some(Continuation {
+            first_seq: tail.next_seq,
+            carried_sent: tail.tx_bytes_sent,
+            carried_consumed: tail.max_consumed_seen,
+            withheld: (open - credit) as u32,
+        });
+        true
+    }
+
+    /// Apply an authoritative `StreamWindow` grant acknowledging sequences
+    /// below `ack_seq` — [`Self::apply_authoritative_grant`], first
+    /// resolving a continued ledger (RPC-04): a successor continuing a closed predecessor's ledger.
+    ///
+    /// While unresolved, a total only counts if its grant acknowledges
+    /// this lifetime's first sequence (its ack is past it): the
+    /// predecessor's grants ack at most up to that sequence and must not
+    /// be mistaken for a fresh receiver.
+    pub fn apply_grant(&self, total_consumed: u64, ack_seq: u64) {
+        let mut continued = self.continued.lock();
+        if let Some(c) = *continued {
+            if ack_seq <= c.first_seq {
+                self.credit_grants_received.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // Ordered against admissions, which take this lock to spend
+            // credit.
+            let _admissions = self.reliability.lock();
+            if total_consumed >= c.carried_consumed {
+                // The receiver kept its stream: the carried ledger stands.
+                self.tx_credit_remaining
+                    .fetch_add(c.withheld, Ordering::AcqRel);
+            } else {
+                // A fresh receiver: from here the ledger counts only this
+                // lifetime's bytes, which is what it counts.
+                let own = self
+                    .tx_bytes_sent
+                    .load(Ordering::Acquire)
+                    .saturating_sub(c.carried_sent);
+                self.tx_bytes_sent.store(own, Ordering::Release);
+                self.max_consumed_seen.store(0, Ordering::Release);
+                let open = u64::from(self.tx_window).saturating_sub(own);
+                self.tx_credit_remaining
+                    .store(open.min(u64::from(u32::MAX)) as u32, Ordering::Release);
+            }
+            *continued = None;
+        }
+        drop(continued);
+        self.apply_authoritative_grant(total_consumed);
     }
 
     /// Refresh last-activity timestamp. Called on every send and on
@@ -6825,6 +7133,12 @@ mod tests {
         assert_eq!(headroom(), 29, "the undrawn 14 came back");
         // The predecessor's reservation never touches a successor stream.
         let stale = session.reserve_tx_call(7, lifetime, 4, true).unwrap();
+        // Acknowledged first: closing with reliable data in flight latches
+        // the id (RPC-04).
+        session
+            .try_stream(7)
+            .unwrap()
+            .with_reliability(|r| r.on_ack(3));
         session.close_stream(7);
         session.open_stream_full(7, true, 1, 0);
         let successor = session
@@ -7021,5 +7335,87 @@ mod tests {
                 FRAG_FRAGMENTED | FRAG_LAST
             ]
         );
+    }
+
+    /// RPC-04 — a successor continues its closed predecessor's sequence
+    /// space and ledger; a late grant from the predecessor (an ack below
+    /// the successor's first sequence) is not mistaken for a fresh receiver,
+    /// and the first grant that names the successor decides.
+    #[test]
+    fn rpc04_a_successor_continues_and_resolves_its_ledger() {
+        let (session, _) = admission_session(16, true, 100_000);
+        {
+            let mut t = admit(&session, request(16, 1, 20_000, true));
+            let d = tx_descriptor(&t);
+            t.commit(20_000, || d);
+        }
+        let state = session.try_stream(16).unwrap();
+        state.apply_authoritative_grant(20_000);
+        state.with_reliability(|r| r.on_ack(1));
+        drop(state);
+        session.close_stream(16);
+        session.open_stream_full(16, true, 1, 100_000);
+        let state = session.try_stream(16).unwrap();
+        assert_eq!(state.current_tx_seq(), 1, "the sequence space continues");
+        assert_eq!(
+            state.tx_credit_remaining(),
+            19_999,
+            "fewer than the carried consumed total may go in flight"
+        );
+        // A late grant for the predecessor: ignored.
+        state.apply_grant(20_000, 1);
+        assert_eq!(state.tx_credit_remaining(), 19_999);
+        drop(state);
+        {
+            let mut t = admit(&session, request(16, 1, 100, true));
+            let d = tx_descriptor(&t);
+            t.commit(100, || d);
+        }
+        let state = session.try_stream(16).unwrap();
+        // A fresh receiver: its total (100) is below the carried 20 000.
+        state.apply_grant(100, 2);
+        assert_eq!(state.tx_bytes_sent(), 100, "rebased onto its own bytes");
+        assert_eq!(state.tx_credit_remaining(), 100_000, "and fully open");
+    }
+
+    /// RPC-04 — a receiver that kept its stream reports at or above the
+    /// carried total: the carried ledger stands and the withheld credit
+    /// comes back.
+    #[test]
+    fn rpc04_a_kept_receiver_restores_the_withheld_credit() {
+        let (session, _) = admission_session(17, true, 100_000);
+        {
+            let mut t = admit(&session, request(17, 1, 20_000, true));
+            let d = tx_descriptor(&t);
+            t.commit(20_000, || d);
+        }
+        session
+            .try_stream(17)
+            .unwrap()
+            .apply_authoritative_grant(20_000);
+        session.close_stream(17);
+        session.open_stream_full(17, true, 1, 100_000);
+        let state = session.try_stream(17).unwrap();
+        state.apply_grant(20_000, 2);
+        assert_eq!(state.tx_credit_remaining(), 100_000);
+        assert_eq!(state.tx_bytes_sent(), 20_000);
+    }
+
+    /// WIRE-12 — the latch: admission refuses, and the consumer is told
+    /// once.
+    #[test]
+    fn wire12_a_latched_send_half_admits_nothing() {
+        let (session, _) = admission_session(18, true, 1000);
+        assert!(session.latch_send_failed(18));
+        assert!(!session.latch_send_failed(18), "latched once");
+        assert!(matches!(
+            session.admit_tx(request(18, 1, 1, false)),
+            TxAdmission::SendFailed
+        ));
+        assert_eq!(
+            session.take_stream_terminals(),
+            vec![(18, StreamTerminalCause::SendFailed)]
+        );
+        assert!(session.take_stream_terminals().is_empty());
     }
 }

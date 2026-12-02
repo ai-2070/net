@@ -234,6 +234,15 @@ pub enum StreamError {
         /// The largest event this transport can carry, in bytes.
         limit: usize,
     },
+    /// This stream id's SEND half failed on this session and is latched
+    /// terminal: its retransmits were exhausted, it was abandoned, or it
+    /// was closed with reliable data still unacknowledged (WIRE-12,
+    /// RPC-04). Nothing was sent. The peer has been told
+    /// (`StreamReset`), but a receiver that kept the stream may still be
+    /// waiting on a sequence nothing will ever fill, so the id stays
+    /// refused — sends and reopens alike — until the session is replaced.
+    /// Retrying the same id on this session can never succeed.
+    Failed,
 }
 
 impl fmt::Display for StreamError {
@@ -251,6 +260,11 @@ impl fmt::Display for StreamError {
                  (MAX_EVENT_SIZE); nothing was sent — split the payload at the \
                  application layer",
                 size, limit
+            ),
+            StreamError::Failed => write!(
+                f,
+                "stream failed: its send half on this session is terminal; \
+                 use another stream id or a new session"
             ),
         }
     }

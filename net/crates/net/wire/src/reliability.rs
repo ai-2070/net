@@ -226,6 +226,14 @@ pub trait ReliabilityMode: Send + Sync {
     /// delivery, so there is nothing to retract.
     fn abandon_send(&mut self) {}
 
+    /// Sender-side: this lifetime's send half is over — it gave up on a
+    /// sequence ([`Self::abandoned_seq`]) or was abandoned on purpose
+    /// ([`Self::abandon_send`]). Unlike the taken-and-cleared give-up
+    /// flag, this stays: admission reads it (WIRE-12). Default `false`.
+    fn send_failed(&self) -> bool {
+        false
+    }
+
     /// The receiver's cumulative ack — the lowest sequence not yet
     /// contiguously received (`next_expected`). The peer piggybacks this
     /// on its window grants so the sender can prune (H-9). Default 0
@@ -711,6 +719,8 @@ pub struct ReliableStream {
     /// Kept beside [`Self::failed`], which is taken-and-cleared by
     /// the owning node and so cannot answer the question later.
     abandoned_seq: Option<u64>,
+    /// Set by [`ReliabilityMode::abandon_send`]; never cleared.
+    send_abandoned: bool,
 }
 
 impl ReliableStream {
@@ -859,6 +869,7 @@ impl ReliableStream {
             recover: None,
             ack_frontier: None,
             abandoned_seq: None,
+            send_abandoned: false,
         }
     }
 
@@ -1468,6 +1479,11 @@ impl ReliabilityMode for ReliableStream {
 
     fn abandon_send(&mut self) {
         self.failed = true;
+        self.send_abandoned = true;
+    }
+
+    fn send_failed(&self) -> bool {
+        self.send_abandoned || self.abandoned_seq.is_some()
     }
 
     #[inline]

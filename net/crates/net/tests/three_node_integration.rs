@@ -4008,16 +4008,19 @@ async fn test_stream_open_close_idempotency() {
         "second send on re-opened stream continues tx_seq"
     );
 
-    // Close + re-open creates fresh state.
+    // Close removes the state. Neither node runs its receive loop, so
+    // both reliable sends are still unacknowledged: the eager close
+    // latches the id and a reopen is refused (RPC-04) — a peer that kept
+    // its stream would hold a gap no successor could fill. A drained
+    // close continues the sequence space instead
+    // (`stream_send_admission::rpc04_*`).
     a.close_stream_handle(&second)
         .expect("handle-addressed close");
     assert!(a.stream_stats(nid_b, 77).is_none());
-    let third = a.open_stream(nid_b, 77, StreamConfig::new()).unwrap();
-    a.send_on_stream(&third, &[Bytes::from_static(b"{}")])
-        .await
-        .unwrap();
-    let stats3 = a.stream_stats(nid_b, 77).unwrap();
-    assert_eq!(stats3.tx_seq, 1, "after close+reopen tx_seq resets");
+    assert!(
+        a.open_stream(nid_b, 77, StreamConfig::new()).is_err(),
+        "an undrained close refuses the reopen"
+    );
 
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
@@ -4063,12 +4066,15 @@ async fn test_regression_send_on_stream_rejects_closed_stream() {
     r1.unwrap();
     r2.unwrap();
 
-    // Open a reliable stream, send once to prime state.
+    // Open a stream, send once to prime state. Fire-and-forget: a
+    // reliable send nobody acknowledges (neither node runs its receive
+    // loop) would make the close below latch the id (RPC-04), and the
+    // reopen this test also exercises would be refused.
     let stream = a
         .open_stream(
             nid_b,
             123,
-            StreamConfig::new().with_reliability(Reliability::Reliable),
+            StreamConfig::new().with_reliability(Reliability::FireAndForget),
         )
         .unwrap();
     a.send_on_stream(&stream, &[Bytes::from_static(b"{}")])

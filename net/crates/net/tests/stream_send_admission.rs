@@ -18,8 +18,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use net::adapter::net::{
     EntityKeypair, MeshNode, MeshNodeConfig, PacketFlags, Reliability, SocketBufferConfig, Stream,
-    StreamConfig, StreamDeliverHook, StreamDeliverVerdict, StreamError,
+    StreamConfig, StreamDeliverHook, StreamDeliverVerdict, StreamError, StreamTerminal,
 };
+use net_wire::session::StreamTerminalCause;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -357,4 +358,164 @@ async fn wire07_a_cancelled_send_leaves_no_hole_behind_it() {
             .any(|e| e.starts_with(b"cancelled")),
         "a cancelled send is delivered as nothing, never late"
     );
+}
+
+/// Collects every terminal `node` reports for [`STREAM`].
+fn terminals(node: &MeshNode) -> Arc<Mutex<Vec<StreamTerminal>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    node.register_stream_terminal(STREAM, Arc::new(move |t| sink.lock().push(t)))
+        .expect("the terminal sink");
+    seen
+}
+
+/// Lose every packet on [`STREAM`].
+fn lose_everything(pair: &Pair) {
+    pair.hook(|_, _| Box::pin(async { StreamDeliverVerdict::Lose }));
+}
+
+async fn wait_for(mut f: impl FnMut() -> bool, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f()
+}
+
+/// WIRE-12 — a send half whose retransmits are exhausted is latched
+/// terminal: the next send is refused typed, a reopen is refused, and the
+/// consumer is told once. Pre-fix admission kept admitting onto a stream
+/// whose receiver had already been told the send half gave up and had reset
+/// its cursor, so later reliable data waited behind a hole forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire12_an_exhausted_send_half_is_refused_and_reported() {
+    let pair = Pair::new().await;
+    let told = terminals(&pair.a);
+    let reliable = pair.open(Reliability::Reliable, 1 << 20);
+    // Nothing from A reaches B, retransmits included: no ack ever comes.
+    pair.b.block_peer(pair.a.local_addr());
+    pair.a
+        .send_on_stream(&reliable, &[event("never-arrives", 64)])
+        .await
+        .expect("accepted by the transport");
+    let horizon = net_wire::reliability::ReliableStream::give_up_horizon(
+        net_wire::reliability::ReliableStream::DEFAULT_RTO,
+        net_wire::reliability::ReliableStream::DEFAULT_MAX_RETRIES,
+    );
+    assert!(
+        wait_for(|| !told.lock().is_empty(), horizon + Duration::from_secs(5)).await,
+        "the give-up must be reported"
+    );
+    let err = pair
+        .a
+        .send_on_stream(&reliable, &[event("after", 64)])
+        .await
+        .expect_err("a failed send half admits nothing");
+    assert!(matches!(err, StreamError::Failed), "got {err:?}");
+    assert!(
+        pair.a
+            .open_stream(pair.b.node_id(), STREAM, StreamConfig::new())
+            .is_err(),
+        "and the id cannot be reopened on this session"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let told = told.lock().clone();
+    assert_eq!(told.len(), 1, "told once: {told:?}");
+    assert_eq!(told[0].cause, StreamTerminalCause::SendFailed);
+    assert_eq!(told[0].from_node, pair.b.node_id());
+}
+
+/// RPC-04 — closing and reopening a stream id continues its sequence space,
+/// so a peer that KEPT its receive stream delivers the successor's data.
+/// Pre-fix the successor restarted at sequence 0, below the peer's frontier,
+/// and every packet was acknowledged as a duplicate and never delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc04_a_reopened_stream_is_delivered_by_a_peer_that_kept_it() {
+    let pair = Pair::new().await;
+    let first = pair.open(Reliability::Reliable, 1 << 20);
+    let before = event("before-close", 64);
+    pair.a
+        .send_on_stream(&first, std::slice::from_ref(&before))
+        .await
+        .expect("send");
+    pair.expect_delivered(std::slice::from_ref(&before), "the predecessor")
+        .await;
+    pair.a
+        .close_stream_graceful_handle(&first, Duration::from_secs(5))
+        .await
+        .expect("a drained close");
+    let second = pair.open(Reliability::Reliable, 1 << 20);
+    let after = event("after-reopen", 64);
+    pair.a
+        .send_on_stream(&second, std::slice::from_ref(&after))
+        .await
+        .expect("send on the successor");
+    pair.expect_delivered(&[after], "the successor").await;
+}
+
+/// RPC-04 — the same with a FRESH receiver (the peer closed too): the
+/// successor's first reliable packet states the boundary, and the window does
+/// not stall on a ledger the fresh receiver does not share — more than a
+/// window's worth goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc04_a_reopened_stream_reaches_a_fresh_receiver_without_stalling() {
+    const WINDOW: u32 = 64 * 1024;
+    let pair = Pair::new().await;
+    let first = pair.open(Reliability::Reliable, WINDOW);
+    let warmup: Vec<Bytes> = (0..20).map(|i| event(&format!("warm-{i}"), 4000)).collect();
+    for e in &warmup {
+        pair.a
+            .send_with_retry(&first, std::slice::from_ref(e), 64)
+            .await
+            .expect("warm-up send");
+    }
+    pair.expect_delivered(&warmup, "the predecessor").await;
+    pair.a
+        .close_stream_graceful_handle(&first, Duration::from_secs(5))
+        .await
+        .expect("a drained close");
+    pair.b.close_stream(pair.a.node_id(), STREAM);
+    let second = pair.open(Reliability::Reliable, WINDOW);
+    let after: Vec<Bytes> = (0..40)
+        .map(|i| event(&format!("fresh-{i}"), 4000))
+        .collect();
+    for e in &after {
+        pair.a
+            .send_with_retry(&second, std::slice::from_ref(e), 64)
+            .await
+            .expect("successor send");
+    }
+    pair.expect_delivered(&after, "the successor, past a whole window")
+        .await;
+}
+
+/// RPC-04 — closing a stream with reliable data unacknowledged latches it:
+/// the receiver may hold a gap no successor can fill, so the reopen is
+/// refused typed and the send half is reported failed. Pre-fix the reopen
+/// succeeded and its data was silently lost behind the gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc04_an_undrained_eager_close_refuses_the_reopen() {
+    let pair = Pair::new().await;
+    let told = terminals(&pair.a);
+    let reliable = pair.open(Reliability::Reliable, 1 << 20);
+    lose_everything(&pair);
+    pair.a
+        .send_on_stream(&reliable, &[event("unacked", 64)])
+        .await
+        .expect("accepted by the transport");
+    pair.a.close_stream_handle(&reliable).expect("eager close");
+    assert!(
+        pair.a
+            .open_stream(pair.b.node_id(), STREAM, StreamConfig::new())
+            .is_err(),
+        "the reopen is refused"
+    );
+    assert!(
+        wait_for(|| !told.lock().is_empty(), Duration::from_secs(2)).await,
+        "the failed send half is reported"
+    );
+    assert_eq!(told.lock()[0].cause, StreamTerminalCause::SendFailed);
 }
