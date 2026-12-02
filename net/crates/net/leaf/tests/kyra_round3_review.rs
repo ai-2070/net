@@ -222,7 +222,8 @@ fn debit_replacement(explicit: bool) {
         session.open_stream_with(id, false, 1);
     }
     let successor = session.next_tx_seq_charged(id, 30);
-    assert_eq!(successor.seq(), 0);
+    // A reopened id continues the closed one's sequence space (RPC-04).
+    assert_eq!(successor.seq(), 1);
     successor.commit();
     let before = {
         let state = session.try_stream(id).unwrap();

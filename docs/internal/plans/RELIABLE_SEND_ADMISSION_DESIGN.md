@@ -8,7 +8,7 @@ Decision 8 (RPC-04) is decided here: **sequences continue across a reopen, and t
 
 ## The gap
 
-[`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) has seventeen High findings in the native send and receive lifetime (WIRE-01..08 and 10..12, RPC-01/02/04..07) and one Medium that rides along (RPC-08). WIRE-09 was fixed in Phase A.
+[`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) has seventeen High findings in the native send and receive lifetime (WIRE-01..08 and 10..12, RPC-01/02/04..07), plus the Mediums that ride along: RPC-03, RPC-08 and (in part) WIRE-14. WIRE-09 was fixed in Phase A.
 
 The audit's repair directions agree on the root cause. A native reliable send makes four decisions, and each is made in a different place at a different time:
 
@@ -262,7 +262,7 @@ There is no existing benchmark of `send_on_stream`. The sends benchmarked today 
 
 The wire-level `reliability` benchmark covers `on_receive` and `on_ack`.
 
-**Baseline: to be run** at `1c2e2c663`, from `net/crates/net`:
+**Baseline:** recorded as `c0-pre` at `18e2a43b7` (the master Phase C started from), with these commands from `net/crates/net`; the results are in [`RELIABLE_SEND_ADMISSION_BENCH.md`](../performance/RELIABLE_SEND_ADMISSION_BENCH.md):
 
 ```bash
 cargo bench -p net-mesh-sdk --features net,cortex --bench nrpc_qps       -- --save-baseline c0-pre

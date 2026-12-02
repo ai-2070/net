@@ -37349,6 +37349,9 @@ impl MeshNode {
 
     /// Whether `stream_id`'s send half to `peer_node_id` is latched failed
     /// on the current session (WIRE-12): sends and reopens are refused.
+    ///
+    /// A snapshot: the peer's session may be replaced right after. Use it to
+    /// classify a refusal already received, not to predict one.
     pub fn is_stream_send_failed(&self, peer_node_id: u64, stream_id: u64) -> bool {
         self.peers
             .get(&peer_node_id)

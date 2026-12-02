@@ -1416,13 +1416,18 @@ impl Mesh {
         config: StreamConfig,
     ) -> Result<Stream> {
         // A latched send half is refused typed: retrying the id on this
-        // session can never succeed (WIRE-12, RPC-04).
-        if self.node.is_stream_send_failed(peer_node_id, stream_id) {
-            return Err(SdkError::StreamFailed);
-        }
+        // session can never succeed (WIRE-12, RPC-04). Classified only once
+        // the core open itself failed, so a successful open — on a
+        // replacement session, say — is never second-guessed.
         self.node
             .open_stream(peer_node_id, stream_id, config)
-            .map_err(SdkError::from)
+            .map_err(|e| {
+                if self.node.is_stream_send_failed(peer_node_id, stream_id) {
+                    SdkError::StreamFailed
+                } else {
+                    SdkError::from(e)
+                }
+            })
     }
 
     /// Close the stream this handle owns: drop its `StreamState` and
