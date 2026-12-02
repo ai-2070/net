@@ -20,7 +20,7 @@ use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use net::adapter::net::{NetSession, PacketFlags, RetransmitDescriptor};
 use net_wire::crypto::SessionKeys;
-use net_wire::session::TxSendAdmit;
+use net_wire::session::{StreamLifetime, TxAdmission, TxRequest};
 use net_wire::PeerAddr;
 
 const STREAM: u64 = 0xBE11;
@@ -59,43 +59,32 @@ fn descriptor(seq: u64, flags: PacketFlags) -> Arc<RetransmitDescriptor> {
 
 /// One send's bookkeeping, as `MeshNode::send_on_stream` performs it.
 fn cycle(session: &Arc<NetSession>, epoch: u64, reliable: bool, positions: u32) {
-    let (guard, first) = loop {
-        {
-            let state = session.try_stream(STREAM).expect("open");
-            assert_eq!(state.epoch(), epoch);
-            if reliable
-                && (!state.with_reliability(|r| r.can_send())
-                    || state
-                        .with_reliability(|r| r.retransmit_headroom())
-                        .is_some_and(|room| room < positions as usize))
-            {
-                drop(state);
-                std::hint::spin_loop();
-                continue;
-            }
-        }
-        match session.try_admit_stream_send(
-            STREAM,
-            session.session_id(),
-            epoch,
-            BYTES,
+    let lifetime = StreamLifetime {
+        session_id: session.session_id(),
+        epoch,
+    };
+    let mut ticket = loop {
+        match session.admit_tx(TxRequest {
+            stream_id: STREAM,
+            lifetime: Some(lifetime),
             positions,
-            reliable,
-        ) {
-            TxSendAdmit::Admitted {
-                guard, first_seq, ..
-            } => break (guard, first_seq),
+            bytes: BYTES,
+            requested_reliable: reliable,
+            lossy: false,
+            reservation: None,
+        }) {
+            TxAdmission::Admitted(ticket) => break ticket,
+            TxAdmission::DescriptorsFull | TxAdmission::CongestionFull => std::hint::spin_loop(),
             other => panic!("admission refused: {other:?}"),
         }
     };
-    guard.commit();
+    let first = ticket.first_seq();
+    for i in 0..positions {
+        let bytes = if i == 0 { BYTES } else { 0 };
+        let (seq, flags) = (ticket.seq(), ticket.flags());
+        ticket.commit(bytes, || descriptor(seq, flags));
+    }
     if reliable {
-        for i in 0..u64::from(positions) {
-            let descriptor = descriptor(first + i, PacketFlags::RELIABLE);
-            let state = session.try_stream(STREAM).expect("open");
-            assert_eq!(state.epoch(), epoch);
-            state.with_reliability(|r| r.on_send(descriptor));
-        }
         let state = session.try_stream(STREAM).expect("open");
         state.with_reliability(|r| r.on_ack(first + u64::from(positions)));
     }

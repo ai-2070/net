@@ -311,6 +311,34 @@ pub trait ReliabilityMode: Send + Sync {
         None
     }
 
+    /// Reserve retransmit slots for `positions` packets that are being
+    /// admitted now and will register their descriptors later (RPC-06).
+    ///
+    /// A checked-but-unreserved headroom is stale by the time the packet
+    /// is on the wire: two concurrent calls each saw room for themselves
+    /// and together evicted a descriptor. A reservation is settled by
+    /// [`Self::register_reserved`] or [`Self::release_reserved`].
+    ///
+    /// Counts reservations against the congestion window too, so a burst
+    /// of admissions cannot all pass a check none of them has yet
+    /// consumed (WIRE-14, in part). With nothing outstanding at all, one
+    /// admission larger than the congestion window is let through: refused
+    /// it could never be sent.
+    ///
+    /// A refusal reserves nothing. Default: this mode tracks nothing.
+    fn try_reserve(&mut self, _positions: usize) -> ReserveOutcome {
+        ReserveOutcome::Untracked
+    }
+
+    /// Register the descriptor of a packet whose slot
+    /// [`Self::try_reserve`] took, consuming the reservation. Never
+    /// evicts. Default no-op.
+    fn register_reserved(&mut self, _descriptor: Arc<RetransmitDescriptor>) {}
+
+    /// Give back `positions` reservations whose packets will not be sent.
+    /// Default no-op.
+    fn release_reserved(&mut self, _positions: usize) {}
+
     /// Check if there are unacknowledged packets
     fn has_pending(&self) -> bool;
 
@@ -407,6 +435,20 @@ pub trait ReliabilityMode: Send + Sync {
 
     /// Get the name of this reliability mode
     fn name(&self) -> &'static str;
+}
+
+/// Outcome of [`ReliabilityMode::try_reserve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveOutcome {
+    /// The slots are held; settle every one of them.
+    Reserved,
+    /// This mode keeps no descriptors, so there is nothing to settle.
+    Untracked,
+    /// Not enough retransmit slots are unclaimed. Retryable: an
+    /// acknowledgement frees one.
+    DescriptorsFull,
+    /// The congestion window has no room. Retryable likewise.
+    CongestionFull,
 }
 
 /// Fire-and-forget reliability mode.
@@ -594,6 +636,11 @@ pub struct ReliableStream {
     protocol_anomalies: u64,
     /// Pending unacknowledged packets (bounded)
     pending: VecDeque<UnackedPacket>,
+    /// Slots of `pending` promised to admitted packets that have not
+    /// registered their descriptors yet. Counted wherever `pending` is
+    /// counted as in flight; `pending.len() + reserved <= max_pending`
+    /// for admitted traffic.
+    reserved: usize,
     /// Retransmit timeout
     rto: Duration,
     /// Maximum pending packets
@@ -790,6 +837,7 @@ impl ReliableStream {
             last_sacked: Vec::new(),
             protocol_anomalies: 0,
             pending: VecDeque::new(),
+            reserved: 0,
             rto,
             max_pending,
             max_retries,
@@ -803,6 +851,13 @@ impl ReliableStream {
             ack_frontier: None,
             abandoned_seq: None,
         }
+    }
+
+    /// Packets this stream owns a retransmit slot for: registered and
+    /// unacknowledged, plus admitted and not registered yet.
+    #[inline]
+    fn in_flight(&self) -> usize {
+        self.pending.len() + self.reserved
     }
 
     /// How long a packet that has already been retransmitted
@@ -1154,7 +1209,11 @@ impl ReliabilityMode for ReliableStream {
         // unobservable: a `max_pending`-undersized stream looked
         // healthy from the sender side until NACKs started arriving
         // for sequences whose retransmit had already been dropped.
-        if self.pending.len() >= self.max_pending {
+        //
+        // Admitted traffic never gets here full: it registers into a slot
+        // `try_reserve` took. This stays for producers that register
+        // without one.
+        if self.in_flight() >= self.max_pending && !self.pending.is_empty() {
             self.pending.pop_front();
             self.untracked_evictions = self.untracked_evictions.saturating_add(1);
             // Rate-limit the warning: the first eviction is the signal,
@@ -1585,12 +1644,44 @@ impl ReliabilityMode for ReliableStream {
         // On a loss-free path cwnd grows past the retransmit window, so
         // `pending.len()` (also ≤ retransmit window) never reaches it —
         // the gate only bites under sustained loss, which is the point.
-        (self.pending.len() as f64) < self.cwnd
+        (self.in_flight() as f64) < self.cwnd
     }
 
     #[inline]
     fn retransmit_headroom(&self) -> Option<usize> {
-        Some(self.max_pending.saturating_sub(self.pending.len()))
+        Some(self.max_pending.saturating_sub(self.in_flight()))
+    }
+
+    fn try_reserve(&mut self, positions: usize) -> ReserveOutcome {
+        let outstanding = self.in_flight();
+        if outstanding + positions > self.max_pending {
+            return ReserveOutcome::DescriptorsFull;
+        }
+        // The congestion gate for the last of them, so one position is gated exactly
+        // as it always was.
+        if outstanding > 0 && (outstanding + positions.saturating_sub(1)) as f64 >= self.cwnd {
+            return ReserveOutcome::CongestionFull;
+        }
+        self.reserved += positions;
+        ReserveOutcome::Reserved
+    }
+
+    fn register_reserved(&mut self, descriptor: Arc<RetransmitDescriptor>) {
+        debug_assert!(self.reserved > 0, "registering a slot nobody reserved");
+        self.reserved = self.reserved.saturating_sub(1);
+        self.pending.push_back(UnackedPacket {
+            descriptor,
+            sent_at: SystemClock::now(),
+            retries: 0,
+        });
+    }
+
+    fn release_reserved(&mut self, positions: usize) {
+        debug_assert!(
+            self.reserved >= positions,
+            "releasing more than was reserved"
+        );
+        self.reserved = self.reserved.saturating_sub(positions);
     }
 
     #[inline]

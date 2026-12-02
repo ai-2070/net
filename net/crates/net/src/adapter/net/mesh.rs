@@ -306,6 +306,41 @@ async fn await_credit_or_stall(
     Ok(())
 }
 
+/// The `send_on_stream` error a [`NetSession::admit_tx`] refusal is. The
+/// retryable refusals are one `Backpressure`: what clears each of them — a
+/// grant, an acknowledgement — is the same thing to wait for.
+fn stream_admission_error(refusal: &TxAdmission) -> StreamError {
+    match refusal {
+        TxAdmission::WindowFull | TxAdmission::DescriptorsFull | TxAdmission::CongestionFull => {
+            StreamError::Backpressure
+        }
+        TxAdmission::SessionSuperseded => StreamError::SessionSuperseded,
+        TxAdmission::StreamClosed | TxAdmission::Admitted(_) => StreamError::NotConnected,
+    }
+}
+
+/// The rebuild inputs of one stream packet (STREAM_RETRANSMIT plan D-1):
+/// pre-encryption, so a retransmit gets a fresh AEAD counter — a replayed
+/// one is rejected by the receiver's replay window. `fragment` is kept so a
+/// rebuilt piece is restamped; without it the peer would hand its
+/// application a partial payload as a whole event.
+fn retransmit_descriptor(
+    stream_id: u64,
+    seq: u64,
+    events: &[Bytes],
+    flags: PacketFlags,
+    fragment: Option<net_wire::reliability::FragmentStamp>,
+) -> Arc<super::RetransmitDescriptor> {
+    Arc::new(super::RetransmitDescriptor {
+        seq,
+        stream_id,
+        events: events.to_vec(),
+        flags,
+        fragment,
+        header: None,
+    })
+}
+
 /// One entry in the per-mesh pending-grant queue. Captures the
 /// AEAD session (for cipher + packet pool + next_control_tx_seq)
 /// and the peer's wire address. The receive path already has both
@@ -878,7 +913,7 @@ use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
 use super::session::{
     ControlDebitGuard, NetSession, StreamCloseOutcome, StreamDrainState, StreamLifetime,
-    StreamState, TxAdmit, TxSendAdmit, CONTROL_STREAM_ID,
+    StreamState, TxAdmission, TxAdmit, TxCallReservation, TxRequest, CONTROL_STREAM_ID,
 };
 use super::stream::{Stream, StreamConfig, StreamError, StreamStats};
 use super::subnet::{
@@ -2120,6 +2155,30 @@ pub struct StreamInboundEvent {
     /// One event's payload, as the sender framed it.
     pub payload: Bytes,
 }
+
+/// What a [`StreamDeliverHook`] does with one packet.
+#[cfg(any(test, feature = "fixtures"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDeliverVerdict {
+    /// Hand it to the transport.
+    Deliver,
+    /// Report it accepted and drop it: wire loss.
+    Lose,
+    /// Refuse it with `Backpressure`, as a full scheduler queue does.
+    Refuse,
+}
+
+/// Fixtures-only seam on the stream send path: called with each packet's
+/// `(stream_id, sequence, flags)` after admission and before the transport.
+/// Its future may park the send.
+#[cfg(any(test, feature = "fixtures"))]
+#[doc(hidden)]
+pub type StreamDeliverHook = Arc<
+    dyn Fn(u64, u64, PacketFlags) -> futures::future::BoxFuture<'static, StreamDeliverVerdict>
+        + Send
+        + Sync,
+>;
 
 /// A registered stream sink. Called on the receive path, once per
 /// event, in delivery order: it must not block. Hand the event to a
@@ -13672,6 +13731,9 @@ pub struct MeshNode {
     /// a wire loss as both ends see it. `[n, counter]`.
     #[cfg(any(test, feature = "fixtures"))]
     publish_test_drop: [std::sync::atomic::AtomicU64; 2],
+    /// Test seam on `deliver_stream_packet`: see [`StreamDeliverHook`].
+    #[cfg(any(test, feature = "fixtures"))]
+    stream_deliver_hook: parking_lot::Mutex<Option<StreamDeliverHook>>,
     /// Fixtures-only observation of the unary nRPC serve bridge's
     /// hand-off to the fold, in hand-off order. Held on the node
     /// rather than on the handle so a witness may install it before
@@ -16165,6 +16227,8 @@ impl MeshNode {
             #[cfg(any(test, feature = "fixtures"))]
             publish_test_drop: Default::default(),
             #[cfg(any(test, feature = "fixtures"))]
+            stream_deliver_hook: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "fixtures"))]
             rpc_dispatch_observer: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(any(test, feature = "fixtures"))]
             org_egress_send_observer: Arc::new(parking_lot::Mutex::new(None)),
@@ -16926,6 +16990,14 @@ impl MeshNode {
     #[doc(hidden)]
     pub fn publish_drop_seen_for_test(&self) -> u64 {
         self.publish_test_drop[1].load(Ordering::Relaxed)
+    }
+
+    /// Fixtures-only: interpose on every `send_on_stream` packet between its
+    /// admission and the transport. `None` removes the hook.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn set_stream_deliver_hook_for_test(&self, hook: Option<StreamDeliverHook>) {
+        *self.stream_deliver_hook.lock() = hook;
     }
 
     /// Fixtures-only: see `publish_test_drop`.
@@ -53721,32 +53793,16 @@ impl MeshNode {
         }
 
         let stream_id = stream.stream_id();
-        // **R4-1: the promoted stream INHERITS.** Reliability is
-        // configured per handle, and two handles can be open on one
-        // stream id — so a still-fire-and-forget handle used to keep
-        // emitting `PacketFlags::NONE` above the stream's reliable
-        // boundary and registering no retransmit descriptor. The
-        // receiver of that shared sequence space has one mode per
-        // stream: it promotes at the boundary and then holds every
-        // sequence above it as a reliable obligation, so a
-        // fire-and-forget gap above the boundary is either NACKed
-        // forever or (before its fallback was made conservative)
-        // acknowledged unreceived.
-        //
-        // The leaf's producer already rules this way
-        // (`LeafSession::build_packets`): once a stream is promoted,
-        // a fire-and-forget handle's flag is a REQUEST and the
-        // stream's mode is the contract. Inheriting cannot break a
-        // caller — reliable is strictly stronger than
-        // fire-and-forget, so one that asked for "may be lost" and
-        // got "will not be lost" received everything it asked for —
-        // and it costs exactly what makes the receiver's obligation
-        // answerable: a descriptor and a stamp.
-        let reliable = stream.config().reliability.is_reliable()
-            || session
-                .try_stream(stream_id)
-                .is_some_and(|s| s.tx_promoted());
-        let lossy = stream.config().lossy;
+        // **R4-1: the promoted stream INHERITS.** Two handles can be open
+        // on one stream id, and after promotion a still-fire-and-forget
+        // handle's packets are sent reliable: the receiver of the shared
+        // sequence space has one mode per stream, so an unrebuildable
+        // sequence above the boundary is a hole nothing can fill. This
+        // handle's flag is therefore a REQUEST, and each packet's
+        // effective mode is decided where its sequence is —
+        // `NetSession::admit_tx`. Deciding it once per call was stale the
+        // moment a concurrent send promoted the stream (WIRE-05).
+        let requested_reliable = stream.config().reliability.is_reliable();
         // Opt-in: bulk-transfer streams route their originating sends
         // through the FairScheduler (T-0.5) instead of straight to the
         // socket, so they participate in per-stream weighted fairness.
@@ -53758,69 +53814,46 @@ impl MeshNode {
         // loop counts what it actually emits and the debug assertion
         // at the end pins the two together.
         //
-        // Byte credit is not descriptor admission. `can_send()`
-        // below is the congestion gate and it is checked ONCE for
-        // the call, while each packet then took byte admission only;
-        // past the descriptor window `ReliableStream::on_send`
-        // evicts the OLDEST unacknowledged descriptor, so a lost
-        // head became unrebuildable while its send returned `Ok`. A
-        // newly allowed multi-piece event made that reachable
-        // without caller batching or concurrency at all: 31 pending
-        // single-packet sends plus a two-piece event needs 33 slots
-        // of 32. So the whole call is admitted against the
-        // descriptor window before any piece of it commits, exactly
-        // as the leaf admits a whole message
-        // (`LeafSession::build_packets`' `retransmit_headroom`
-        // reservation), or it is refused typed with nothing on the
-        // wire.
+        // Byte credit is not descriptor admission: past the descriptor
+        // window a lost head is unrebuildable while its send returned
+        // `Ok`. So the whole call's retransmit slots are RESERVED before
+        // any piece of it commits, exactly as the leaf admits a whole
+        // message, or it is refused typed with nothing on the wire.
+        // Reserved, not checked: two concurrent calls each saw the same
+        // free slots (RPC-06).
         let packets = Self::stream_call_packets(events, fragmenting);
 
-        // Refuse to send on a stream that isn't currently open, OR
-        // whose live state has a different epoch than the handle. The
-        // second case covers the subtle "close + reopen with the same
-        // id" bug: the handle's epoch was captured at its original
-        // open, but a reopen allocates a fresh `StreamState` with a
-        // new epoch. A naive existence-only check would silently
-        // reroute the send onto the new stream — wrong config, wrong
-        // stats, wrong tx_window accounting.
-        match session.try_stream(stream_id) {
-            None => return Err(StreamError::NotConnected),
-            Some(state) if state.epoch() != stream.epoch() => {
-                return Err(StreamError::NotConnected);
+        // Refuses a stream that isn't open, or whose live state is a
+        // different lifetime than the handle's (a close + reopen under the
+        // same id must not silently reroute the send), and a reliable call
+        // the descriptor or congestion window cannot own — retryable,
+        // because an acknowledgement frees a slot, and refused before the
+        // first commit, so `send_with_retry` may replay the whole slice.
+        // A one-packet call's admission is all of that by itself.
+        let mut reservation = if packets == 1 {
+            None
+        } else {
+            match session.reserve_tx_call(
+                stream_id,
+                StreamLifetime {
+                    session_id: stream.session_id(),
+                    epoch: stream.epoch(),
+                },
+                packets as u32,
+                requested_reliable,
+            ) {
+                Ok(reservation) => Some(reservation),
+                Err(refusal) => {
+                    tracing::debug!(
+                        stream_id = format!("{stream_id:#x}"),
+                        packets,
+                        ?refusal,
+                        "stream send refused before its first packet"
+                    );
+                    return Err(stream_admission_error(&refusal));
+                }
             }
-            // Congestion gate (H-6): if in-flight is already at the
-            // congestion window, back-pressure — the caller's
-            // `send_with_retry` retries as acks open the window, pacing
-            // the stream to its cwnd under loss. Loss-free streams never
-            // hit this (cwnd grows past the in-flight count), so normal
-            // and low-volume (nRPC) traffic is unaffected.
-            Some(state) if reliable && !state.with_reliability(|r| r.can_send()) => {
-                return Err(StreamError::Backpressure);
-            }
-            // R5-N2: and the descriptor window, for every packet
-            // this call will emit. Retryable for the same reason the
-            // congestion gate is — an acknowledgement frees a slot —
-            // and refused before the first commit, so
-            // `send_with_retry` may safely replay the whole slice.
-            Some(state)
-                if reliable
-                    && state
-                        .with_reliability(|r| r.retransmit_headroom())
-                        .is_some_and(|headroom| headroom < packets) =>
-            {
-                tracing::debug!(
-                    stream_id = format!("{stream_id:#x}"),
-                    packets,
-                    headroom = state
-                        .with_reliability(|r| r.retransmit_headroom())
-                        .unwrap_or(0),
-                    "stream send refused: the reliable descriptor window \
-                     cannot own every packet of this call"
-                );
-                return Err(StreamError::Backpressure);
-            }
-            Some(_) => {}
-        }
+        };
 
         let pool = session.thread_local_pool();
         let mut builder = pool.get();
@@ -53837,16 +53870,6 @@ impl MeshNode {
         // never hit the wire, so pretending they did would strand
         // credit. `NotConnected` is surfaced when the stream
         // disappears mid-call.
-        let flags = if reliable {
-            PacketFlags::RELIABLE
-        } else if lossy {
-            // `net_wire::carrier`: a browser session carries it on the
-            // unordered, zero-retransmit DataChannel.
-            PacketFlags::LOSSY
-        } else {
-            PacketFlags::NONE
-        };
-
         // #19 atomicity: once ANY packet of this call has been committed
         // (put on the wire / handed to the scheduler), the call is past
         // the point of no return. Surfacing `Backpressure` to the caller
@@ -53878,10 +53901,9 @@ impl MeshNode {
                         stream_id,
                         peer_addr,
                         scheduled,
-                        flags,
                         &current_batch,
                         current_size,
-                        None,
+                        &mut reservation,
                         &mut committed_any,
                     )
                     .await?;
@@ -53896,8 +53918,8 @@ impl MeshNode {
                     stream_id,
                     peer_addr,
                     scheduled,
-                    flags,
                     event,
+                    &mut reservation,
                     &mut committed_any,
                 )
                 .await?;
@@ -53913,10 +53935,9 @@ impl MeshNode {
                     stream_id,
                     peer_addr,
                     scheduled,
-                    flags,
                     &current_batch,
                     current_size,
-                    None,
+                    &mut reservation,
                     &mut committed_any,
                 )
                 .await?;
@@ -53936,10 +53957,9 @@ impl MeshNode {
                 stream_id,
                 peer_addr,
                 scheduled,
-                flags,
                 &current_batch,
                 current_size,
-                None,
+                &mut reservation,
                 &mut committed_any,
             )
             .await?;
@@ -54005,12 +54025,11 @@ impl MeshNode {
     /// queue on a `scheduled` stream. The fix has two halves:
     ///
     /// * **No permanent gap.** On the scheduler-backpressure failure path
-    ///   the guard's `Drop` refunds the byte credit, and we additionally
-    ///   roll back the just-consumed sequence via
-    ///   [`NetSession::try_rollback_tx_seq`] (a CAS that only reclaims the
-    ///   most-recently-issued seq). The packet was never on the wire, so
-    ///   reclaiming the seq leaves no hole for the receiver to NACK
-    ///   forever.
+    ///   the [`TxTicket`] drops uncommitted: it refunds the byte credit,
+    ///   frees the retransmit slot and reclaims the sequence when it is
+    ///   still the most recently issued one. The packet was never on the
+    ///   wire, so reclaiming the seq leaves no hole for the receiver to
+    ///   NACK forever.
     /// * **No duplicate replay.** `*committed_any` tracks whether an
     ///   earlier flush in the same call already put a packet on the wire.
     ///   Before the first commit, backpressure propagates as
@@ -54031,16 +54050,9 @@ impl MeshNode {
         stream_id: u64,
         peer_addr: PeerAddr,
         scheduled: bool,
-        flags: PacketFlags,
         batch: &[Bytes],
         batch_size: usize,
-        // `fragment` is the stamp this packet carries when it is one
-        // piece of a group: stamped one-shot on the build below and
-        // kept on the retransmit descriptor so a rebuild restamps
-        // it. A rebuilt piece with `frag_flags == 0` would reach the
-        // peer as a whole event and be handed to its application as
-        // a partial payload.
-        fragment: Option<net_wire::reliability::FragmentStamp>,
+        reservation: &mut Option<TxCallReservation>,
         committed_any: &mut bool,
     ) -> Result<(), StreamError> {
         // Charge the **wire size** (Net header + AEAD tag + payload)
@@ -54056,114 +54068,68 @@ impl MeshNode {
         // sender forever (#4 follow-up). Only consulted on the committed
         // path; pre-commit backpressure still returns immediately.
         let stall_deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
-        // R4-1: a boundary claimed on an attempt whose packet was
-        // then rolled back is still this send's to state — the claim
-        // is one-shot, so a retry that does not restamp it would
-        // leave the receiver with no statement at all.
-        let mut claimed_boundary: Option<u64> = None;
         loop {
-            // One lookup for the credit, the sequence and the
-            // reliable-mode boundary claim — a close+reopen race
-            // can't slip a stale sequence from the old lifetime onto
-            // the new state, and the claim cannot name a HIGHER
-            // sequence than a concurrent first reliable send's (R4-1:
-            // the boundary must be the lowest reliable sequence, or
-            // the receiver concedes a reliable one below it). The
-            // session id is passed too so the admission itself
-            // refuses a predecessor's lifetime rather than relying on
-            // the caller having resolved the right session (R12).
-            let (guard, seq, boundary) = match session.try_admit_stream_send(
+            // The credit, the sequence, the effective mode and the
+            // reliable-mode boundary are one admission on one exact
+            // lifetime (R4-1, R12). The packet's flags come from the
+            // ticket and nowhere else: a boundary whose packet was rolled
+            // back belongs to the STREAM, so whichever attempt gets that
+            // sequence states it (WIRE-06).
+            let mut ticket = match session.admit_tx(TxRequest {
                 stream_id,
-                stream.session_id(),
-                stream.epoch(),
-                needed,
-                1,
-                flags.contains(PacketFlags::RELIABLE),
-            ) {
-                TxSendAdmit::Admitted {
-                    guard,
-                    first_seq,
-                    boundary,
-                } => (guard, first_seq, boundary),
-                TxSendAdmit::WindowFull => {
-                    if *committed_any {
-                        // Already committed earlier packets this call —
-                        // a return would trigger a whole-slice replay.
-                        // Wait for a receiver grant to free credit, but
-                        // give up (terminal error, no replay) once the
-                        // stall budget is exhausted.
-                        await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
-                        continue;
+                lifetime: Some(StreamLifetime {
+                    session_id: stream.session_id(),
+                    epoch: stream.epoch(),
+                }),
+                positions: 1,
+                bytes: needed,
+                requested_reliable: stream.config().reliability.is_reliable(),
+                lossy: stream.config().lossy,
+                reservation: reservation.as_mut(),
+            }) {
+                TxAdmission::Admitted(ticket) => ticket,
+                refusal => {
+                    match stream_admission_error(&refusal) {
+                        // Already committed earlier packets this call — a
+                        // return would trigger a whole-slice replay. Wait
+                        // for a grant or an acknowledgement, but give up
+                        // (terminal error, no replay) once the stall
+                        // budget is exhausted.
+                        StreamError::Backpressure if *committed_any => {
+                            await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                            continue;
+                        }
+                        error => return Err(error),
                     }
-                    return Err(StreamError::Backpressure);
                 }
-                TxSendAdmit::StreamClosed => return Err(StreamError::NotConnected),
-                TxSendAdmit::SessionSuperseded => return Err(StreamError::SessionSuperseded),
             };
-            if boundary.is_some() {
-                claimed_boundary = boundary;
-            }
-            // **R4-1: the boundary is STATED, not inferred.** This
-            // packet's sequence is the first reliable one on the
-            // stream, and saying so is what lets the receiver concede
-            // the fire-and-forget sequences below it without
-            // acknowledging anything it never got — and what stops it
-            // conceding a reliable one. The flag rides the retransmit
-            // descriptor too, so a lost boundary packet re-announces
-            // itself on rebuild. Exactly the leaf's rule
-            // (`LeafSession::build_packets`).
-            let flags = if claimed_boundary == Some(seq) {
-                flags.with(PacketFlags::MODE_BOUNDARY)
-            } else {
-                flags
-            };
-            // The stamp is one-shot: `build` consumes it, so it is
-            // set inside the retry loop and re-set on every attempt.
-            if let Some(f) = fragment {
-                builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
-            }
+            let seq = ticket.seq();
+            let flags = ticket.flags();
             let packet = builder.build(stream_id, seq, batch, flags);
             match self
                 .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
                 .await
             {
                 Ok(()) => {
-                    guard.commit(); // accepted (socket or scheduler) — bytes are the receiver's now
-                    Self::register_retransmit(
-                        session,
-                        stream_id,
-                        stream.epoch(),
-                        seq,
-                        batch,
-                        flags,
-                        fragment,
-                        None,
-                    );
+                    // Accepted (socket or scheduler): the bytes are the
+                    // receiver's now, and a reliable packet's descriptor
+                    // rides with the flags it was sent with, so a lost
+                    // boundary re-announces itself on rebuild.
+                    ticket.commit(needed, || {
+                        retransmit_descriptor(stream_id, seq, batch, flags, None)
+                    });
                     *committed_any = true;
                     return Ok(());
                 }
-                Err(StreamError::Backpressure) => {
-                    // Scheduler queue full: the packet did NOT reach the
-                    // wire. Drop the guard (refunds the byte credit) and
-                    // roll back the consumed sequence so no receiver gap
-                    // is left behind, then either retry internally (if a
-                    // prefix is already committed) or surface backpressure
-                    // for a safe whole-slice replay.
-                    drop(guard);
-                    session.try_rollback_tx_seq(stream_id, stream.epoch(), seq);
-                    if *committed_any {
+                Err(error) => {
+                    // The packet did NOT reach the wire: the ticket's drop
+                    // refunds the credit and reclaims the sequence.
+                    drop(ticket);
+                    if matches!(error, StreamError::Backpressure) && *committed_any {
                         await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
                         continue;
                     }
-                    return Err(StreamError::Backpressure);
-                }
-                Err(e) => {
-                    // Transport/other error: the guard's Drop refunds the
-                    // credit. Roll back the seq too — the packet never
-                    // reached the wire, so the sequence is unused.
-                    drop(guard);
-                    session.try_rollback_tx_seq(stream_id, stream.epoch(), seq);
-                    return Err(e);
+                    return Err(error);
                 }
             }
         }
@@ -54255,9 +54221,9 @@ impl MeshNode {
     /// the shared reliable stream. Interleaving whole EVENTS is
     /// compatible with the batching contract; interleaving a group's
     /// pieces is not, and the sequence space is the thing that has to
-    /// say so. `NetSession::try_admit_stream_send` reserves the
-    /// range, the group's byte credit and the boundary claim under
-    /// ONE lookup; nothing is held across the awaits below.
+    /// say so. `NetSession::admit_tx` takes the range, the group's byte
+    /// credit, its retransmit slots and the boundary under ONE lock;
+    /// no lock is held across the awaits below.
     ///
     /// A fire-and-forget group is lossy by construction: its pieces
     /// register no descriptor, so a lost piece leaves the group
@@ -54273,8 +54239,8 @@ impl MeshNode {
         stream_id: u64,
         peer_addr: PeerAddr,
         scheduled: bool,
-        flags: PacketFlags,
         event: &Bytes,
+        reservation: &mut Option<TxCallReservation>,
         committed_any: &mut bool,
     ) -> Result<(), StreamError> {
         use net_wire::protocol::{FRAG_FRAGMENTED, FRAG_LAST};
@@ -54303,51 +54269,42 @@ impl MeshNode {
         let mut delay = Duration::from_millis(5);
         let cap = Duration::from_millis(200);
         let stall_deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
-        let (guard, first_seq, boundary) = loop {
-            match session.try_admit_stream_send(
+        let mut ticket = loop {
+            match session.admit_tx(TxRequest {
                 stream_id,
-                stream.session_id(),
-                stream.epoch(),
-                group_bytes,
-                pieces as u32,
-                flags.contains(PacketFlags::RELIABLE),
-            ) {
-                TxSendAdmit::Admitted {
-                    guard,
-                    first_seq,
-                    boundary,
-                } => break (guard, first_seq, boundary),
-                TxSendAdmit::WindowFull => {
+                lifetime: Some(StreamLifetime {
+                    session_id: stream.session_id(),
+                    epoch: stream.epoch(),
+                }),
+                positions: pieces as u32,
+                bytes: group_bytes,
+                requested_reliable: stream.config().reliability.is_reliable(),
+                lossy: stream.config().lossy,
+                reservation: reservation.as_mut(),
+            }) {
+                TxAdmission::Admitted(ticket) => break ticket,
+                refusal => match stream_admission_error(&refusal) {
                     // Before the first commit of the CALL this is a
                     // safe whole-slice replay; after it, waiting is
                     // the only option that does not duplicate the
                     // committed prefix. Either way no piece of this
                     // group exists yet, so the group is whole in
                     // both outcomes (#19).
-                    if *committed_any {
+                    StreamError::Backpressure if *committed_any => {
                         await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
-                        continue;
                     }
-                    return Err(StreamError::Backpressure);
-                }
-                TxSendAdmit::StreamClosed => return Err(StreamError::NotConnected),
-                TxSendAdmit::SessionSuperseded => return Err(StreamError::SessionSuperseded),
+                    error => return Err(error),
+                },
             }
         };
 
         let mut offset = 0usize;
-        let mut sent = 0usize;
-        let mut delivered_bytes = 0u32;
         while offset < event.len() {
             let end = (offset + protocol::MAX_EVENT_SIZE).min(event.len());
             let last = end == event.len();
             let piece = event.slice(offset..end);
-            let seq = first_seq + sent as u64;
-            let piece_flags = if boundary == Some(seq) {
-                flags.with(PacketFlags::MODE_BOUNDARY)
-            } else {
-                flags
-            };
+            let seq = ticket.seq();
+            let flags = ticket.flags();
             let stamp = net_wire::reliability::FragmentStamp {
                 fragment_id,
                 // The ceiling and `MAX_FRAGMENTS_PER_GROUP` are
@@ -54363,24 +54320,16 @@ impl MeshNode {
                 // The stamp is one-shot: `build` consumes it, so it
                 // is set on every attempt.
                 builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);
-                let packet = builder.build(stream_id, seq, batch, piece_flags);
+                let packet = builder.build(stream_id, seq, batch, flags);
                 match self
                     .deliver_stream_packet(scheduled, &packet, peer_addr, stream_id)
                     .await
                 {
                     Ok(()) => {
-                        Self::register_retransmit(
-                            session,
-                            stream_id,
-                            stream.epoch(),
-                            seq,
-                            batch,
-                            piece_flags,
-                            Some(stamp),
-                            None,
-                        );
+                        ticket.commit(piece_bytes, || {
+                            retransmit_descriptor(stream_id, seq, batch, flags, Some(stamp))
+                        });
                         *committed_any = true;
-                        delivered_bytes = delivered_bytes.saturating_add(piece_bytes);
                         break;
                     }
                     // The group's sequence range is already reserved,
@@ -54392,43 +54341,18 @@ impl MeshNode {
                     // same stall budget every committed flush uses.
                     Err(StreamError::Backpressure) => {
                         await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
-                        continue;
                     }
-                    Err(e) => {
-                        // The group is broken: the delivered prefix
-                        // is on the wire and owns its bytes, the rest
-                        // never existed. Commit what was delivered,
-                        // refund the tail, and reclaim the unused
-                        // sequences from the TOP so the receiver is
-                        // left no hole it would NACK forever (the
-                        // reclaim is a CAS per sequence, so a
-                        // concurrent send that raced ahead simply
-                        // leaves them consumed, exactly as one
-                        // rolled-back packet always could).
-                        let unused = group_bytes.saturating_sub(delivered_bytes);
-                        guard.commit();
-                        if unused > 0 {
-                            if let Some(state) = session.try_stream(stream_id) {
-                                if state.epoch() == stream.epoch() {
-                                    state.refund_tx_credit(unused);
-                                }
-                            }
-                        }
-                        for back in (sent..pieces).rev() {
-                            session.try_rollback_tx_seq(
-                                stream_id,
-                                stream.epoch(),
-                                first_seq + back as u64,
-                            );
-                        }
-                        return Err(e);
-                    }
+                    // The group is broken. Like every other exit from
+                    // here — the stall above, a cancelled future — the
+                    // ticket's drop settles the undelivered tail: its
+                    // bytes come back, the delivered prefix keeps its
+                    // own, and the unused sequences are reclaimed from
+                    // the top.
+                    Err(e) => return Err(e),
                 }
             }
-            sent += 1;
             offset = end;
         }
-        guard.commit();
         Ok(())
     }
 
@@ -54465,6 +54389,18 @@ impl MeshNode {
         peer_addr: PeerAddr,
         stream_id: u64,
     ) -> Result<(), StreamError> {
+        #[cfg(any(test, feature = "fixtures"))]
+        {
+            let hook = self.stream_deliver_hook.lock().clone();
+            if let (Some(hook), Some(header)) = (hook, protocol::NetHeader::from_bytes(packet)) {
+                match hook(stream_id, header.sequence, header.flags).await {
+                    StreamDeliverVerdict::Deliver => {}
+                    // Accepted by the transport, lost on the wire.
+                    StreamDeliverVerdict::Lose => return Ok(()),
+                    StreamDeliverVerdict::Refuse => return Err(StreamError::Backpressure),
+                }
+            }
+        }
         if scheduled {
             let queued = super::router::QueuedPacket {
                 data: Bytes::copy_from_slice(packet),

@@ -946,3 +946,74 @@ fn partition_during_claim_lets_at_most_one_leader_hold_active() {
         );
     });
 }
+
+// ─────────────────────────────────────────────────────────────
+// Reliable send admission (RPC-05): sequence allocation and the
+// reliable-mode boundary.
+//
+// Mirrors `NetSession::admit_tx` (`wire/src/session.rs`). The receiver
+// concedes every sequence below the boundary, so the boundary must be the
+// LOWEST reliable sequence. The old pattern — `fetch_add`, then a
+// compare-exchange claim — let a concurrent sender that allocated second
+// claim first; its model is kept as a should-panic so the defect stays
+// demonstrated. The production pattern does both under one lock.
+// ─────────────────────────────────────────────────────────────
+
+const UNCLAIMED: u64 = u64::MAX;
+
+struct SendHalf {
+    tx_seq: AtomicU64,
+    boundary: AtomicU64,
+    lock: loom::sync::Mutex<()>,
+}
+
+impl SendHalf {
+    fn new() -> Self {
+        Self {
+            tx_seq: AtomicU64::new(0),
+            boundary: AtomicU64::new(UNCLAIMED),
+            lock: loom::sync::Mutex::new(()),
+        }
+    }
+
+    fn allocate_then_claim(&self) -> u64 {
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .boundary
+            .compare_exchange(UNCLAIMED, seq, Ordering::AcqRel, Ordering::Acquire);
+        seq
+    }
+
+    fn admit(&self) -> u64 {
+        let _guard = self.lock.lock().unwrap();
+        self.allocate_then_claim()
+    }
+}
+
+fn boundary_model(send: fn(&SendHalf) -> u64) {
+    loom::model(move || {
+        let half = Arc::new(SendHalf::new());
+        let other = {
+            let half = half.clone();
+            thread::spawn(move || send(&half))
+        };
+        let mine = send(&half);
+        let theirs = other.join().unwrap();
+        assert_eq!(
+            half.boundary.load(Ordering::Acquire),
+            mine.min(theirs),
+            "the boundary must be the lowest reliable sequence"
+        );
+    });
+}
+
+#[test]
+#[should_panic(expected = "lowest reliable sequence")]
+fn boundary_claimed_after_allocation_can_exclude_an_earlier_reliable_send() {
+    boundary_model(SendHalf::allocate_then_claim);
+}
+
+#[test]
+fn boundary_claimed_under_the_admission_lock_is_the_lowest_reliable_sequence() {
+    boundary_model(SendHalf::admit);
+}

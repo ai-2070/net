@@ -235,6 +235,10 @@ pub use mesh::OrgCoalescedMetrics;
 /// fixtures-gated at its definition.
 #[cfg(any(test, feature = "fixtures"))]
 pub use mesh::SensingOffLockObservation;
+/// Exported only so `set_stream_deliver_hook_for_test` has nameable types;
+/// `#[doc(hidden)]` and fixtures-gated at their definitions.
+#[cfg(any(test, feature = "fixtures"))]
+pub use mesh::{StreamDeliverHook, StreamDeliverVerdict};
 /// Exported only so `upgrade_try_acquire_for_test` has a nameable
 /// return type in integration tests; `#[doc(hidden)]` at the definition.
 #[cfg(feature = "nat-traversal")]
