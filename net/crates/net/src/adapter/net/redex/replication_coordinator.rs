@@ -183,6 +183,23 @@ pub enum CoordinatorError {
     /// state until the next successful announce.
     #[error("chain-tag side-effect failed: {0}")]
     TagSink(#[source] AdapterError),
+    /// This replica's log diverged from its leader's (REPL-07) and it
+    /// is quarantined: every transition except to `Idle` is refused
+    /// until [`ReplicationCoordinator::clear_divergence`].
+    #[error("replica quarantined: its log diverged from leader {:#x} below seq {}", .0.leader, .0.below_seq)]
+    Quarantined(Divergence),
+}
+
+/// A replica log found diverged from its leader's (BUG_AUDIT_2026_11_14
+/// REPL-07), as recorded by [`ReplicationCoordinator::quarantine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Divergence {
+    /// The leader whose log disagreed with ours.
+    pub leader: u64,
+    /// The join point at which it was detected: the two logs differ
+    /// somewhere below this sequence (or ours reaches past the
+    /// leader's tail).
+    pub below_seq: u64,
 }
 
 /// Stable identity for a replicated channel. The
@@ -224,6 +241,10 @@ pub struct ReplicationCoordinator {
     /// (REPL-07), so any role change, however brief, forces a fresh
     /// check.
     transitions: AtomicU64,
+    /// Set when this replica's log was found diverged from its leader's
+    /// (REPL-07). While set, the coordinator stays `Idle`: no
+    /// replication, no chain advertisement, no candidacy.
+    divergence: Mutex<Option<Divergence>>,
     tail_seq: AtomicU64,
     /// Serializes the entire `transition_to` body — state update +
     /// metric bumps + chain-tag side effect — so two racing
@@ -271,6 +292,7 @@ impl ReplicationCoordinator {
             metrics,
             state: Mutex::new(ReplicaRole::Idle),
             transitions: AtomicU64::new(0),
+            divergence: Mutex::new(None),
             tail_seq: AtomicU64::new(0),
             transition_lock: tokio::sync::Mutex::new(()),
             advertisement_stale: AtomicBool::new(false),
@@ -313,6 +335,47 @@ impl ReplicationCoordinator {
     /// Replica` the current role alone would not reveal.
     pub fn transition_count(&self) -> u64 {
         self.transitions.load(Ordering::Acquire)
+    }
+
+    /// The divergence this replica is quarantined for, if any
+    /// (REPL-07).
+    pub fn divergence(&self) -> Option<Divergence> {
+        *self.divergence.lock()
+    }
+
+    /// Quarantine this replica: its log diverged from its leader's
+    /// (REPL-07). Records `divergence`, counts it, and moves to `Idle`
+    /// (withdrawing the chain advertisement, so holder discovery and
+    /// remote reads stop selecting this node). Every later transition
+    /// out of `Idle` is refused with [`CoordinatorError::Quarantined`]
+    /// until [`Self::clear_divergence`]. Nothing in the local log is
+    /// discarded: rebuilding it is an operator decision.
+    ///
+    /// Idempotent: a second call while quarantined keeps the first
+    /// divergence and does nothing.
+    pub async fn quarantine(&self, divergence: Divergence) -> Result<(), CoordinatorError> {
+        {
+            let mut slot = self.divergence.lock();
+            if slot.is_some() {
+                return Ok(());
+            }
+            *slot = Some(divergence);
+        }
+        self.metrics.incr_divergence_detected();
+        if self.role() == ReplicaRole::Idle {
+            return Ok(());
+        }
+        self.transition_to(ReplicaRole::Idle, TransitionSignal::DivergenceDetected)
+            .await
+            .map(|_| ())
+    }
+
+    /// Lift a quarantine (REPL-07), once an operator has rebuilt this
+    /// node's log (for example by closing and unlinking the file so it
+    /// re-syncs from the leader). Returns the divergence it cleared. The
+    /// node stays `Idle` until placement selects it again.
+    pub fn clear_divergence(&self) -> Option<Divergence> {
+        self.divergence.lock().take()
     }
 
     /// Read the local `tail_seq`. The coordinator advances this
@@ -441,6 +504,12 @@ impl ReplicationCoordinator {
         // Drop it before the await — the sink call is async and
         // we don't want to hold a sync mutex across an await
         // point.
+        // REPL-07: a quarantined replica only ever goes to Idle.
+        if target != ReplicaRole::Idle {
+            if let Some(d) = *self.divergence.lock() {
+                return Err(CoordinatorError::Quarantined(d));
+            }
+        }
         let transition = {
             let mut state = self.state.lock();
             let from = *state;
