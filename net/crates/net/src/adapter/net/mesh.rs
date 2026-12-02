@@ -54243,8 +54243,6 @@ impl MeshNode {
         reservation: &mut Option<TxCallReservation>,
         committed_any: &mut bool,
     ) -> Result<(), StreamError> {
-        use net_wire::protocol::{FRAG_FRAGMENTED, FRAG_LAST};
-
         debug_assert!(
             event.len() > protocol::MAX_EVENT_SIZE
                 && event.len() <= protocol::MAX_FRAGMENTED_EVENT_SIZE,
@@ -54256,15 +54254,11 @@ impl MeshNode {
         let pieces = event.len().div_ceil(protocol::MAX_EVENT_SIZE);
         // The group's wire bytes, charged once: the same per-packet
         // overhead each piece would have been charged separately.
-        let mut group_bytes = 0u32;
-        let mut offset = 0usize;
-        while offset < event.len() {
-            let end = (offset + protocol::MAX_EVENT_SIZE).min(event.len());
-            group_bytes = group_bytes.saturating_add(wire_bytes_for_payload(
-                EventFrame::LEN_SIZE + (end - offset),
-            ));
-            offset = end;
-        }
+        let group_bytes = (0..pieces)
+            .map(|index| net_wire::session::fragment_piece(event, 0, index).0.len())
+            .fold(0u32, |sum, len| {
+                sum.saturating_add(wire_bytes_for_payload(EventFrame::LEN_SIZE + len))
+            });
 
         let mut delay = Duration::from_millis(5);
         let cap = Duration::from_millis(200);
@@ -54298,22 +54292,11 @@ impl MeshNode {
             }
         };
 
-        let mut offset = 0usize;
-        while offset < event.len() {
-            let end = (offset + protocol::MAX_EVENT_SIZE).min(event.len());
-            let last = end == event.len();
-            let piece = event.slice(offset..end);
+        ticket.set_fragment_group(event.clone(), fragment_id);
+        for index in 0..pieces {
             let seq = ticket.seq();
             let flags = ticket.flags();
-            let stamp = net_wire::reliability::FragmentStamp {
-                fragment_id,
-                // The ceiling and `MAX_FRAGMENTS_PER_GROUP` are
-                // asserted at compile time to keep every start
-                // offset inside the header's u16, and the band
-                // assertion above keeps this event inside them.
-                fragment_offset: offset as u16,
-                frag_flags: FRAG_FRAGMENTED | if last { FRAG_LAST } else { 0 },
-            };
+            let (piece, stamp) = net_wire::session::fragment_piece(event, fragment_id, index);
             let batch = std::slice::from_ref(&piece);
             let piece_bytes = wire_bytes_for_payload(EventFrame::LEN_SIZE + piece.len());
             loop {
@@ -54351,7 +54334,6 @@ impl MeshNode {
                     Err(e) => return Err(e),
                 }
             }
-            offset = end;
         }
         Ok(())
     }

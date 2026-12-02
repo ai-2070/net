@@ -3407,7 +3407,27 @@ impl LeafNode {
         // replaced session restarts its fragment ids at 1, so
         // keying on the peer would let a predecessor's partial
         // group absorb a successor's first fragment.
-        let mut records: Vec<StreamRecord> = Vec::with_capacity(opened.events.len());
+        let mut records: Vec<StreamRecord> = Vec::with_capacity(opened.events.len().max(1));
+        // A packet with NO events still owns its sequence: it is what a
+        // sender puts on the wire to settle a sequence its cancelled send
+        // can no longer reclaim (a filler). It is a record that delivers
+        // nothing, so the cursor moves past it — dropped here, every later
+        // record on a reliable stream was held behind it for good.
+        if opened.events.is_empty()
+            && opened.fragment_id == 0
+            && !crate::session::is_stream_control(subprotocol_id)
+        {
+            records.push(StreamRecord {
+                seq: opened.sequence,
+                span: 1,
+                stream_id: opened.stream_id,
+                subprotocol_id,
+                reliable: opened.reliable,
+                origin_hash: opened.origin_hash,
+                channel_hash: opened.channel_hash,
+                payloads: Vec::new(),
+            });
+        }
         for event in opened.events {
             let meta = PieceMeta {
                 sequence: opened.sequence,
@@ -5831,6 +5851,62 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A reliable packet that carries NO events is accepted, acknowledged
+    /// and delivered as nothing: the receive frontier moves past it and the
+    /// next packet is delivered. The native sender settles a cancelled send
+    /// whose sequence it cannot reclaim with exactly such a packet (WIRE-07,
+    /// `RELIABLE_SEND_ADMISSION_DESIGN.md` §2), so every receiver has to
+    /// take it.
+    #[test]
+    fn an_empty_reliable_packet_is_delivered_as_nothing() {
+        let (mut a, mut b) = pair();
+        let (aid, bid) = (a.node_id(), b.node_id());
+        let handle = a
+            .open_stream(
+                bid,
+                "fillers",
+                Reliability::Reliable,
+                Some(crate::stream::LEAF_STREAM_DISCRIMINATOR | 10),
+                Some(10),
+            )
+            .expect("open");
+        a.stream_send(handle, b"one").expect("send");
+        let first = a.take_outbound().remove(0).packet;
+        let header = ParsedPacket::parse(first.clone(), rtc_addr(0, 1))
+            .expect("parses")
+            .header;
+        let filler = {
+            let wire = a.sessions.get(bid).expect("session").wire();
+            let seq = wire.get_or_create_stream(header.stream_id).next_tx_seq();
+            let mut builder = wire.thread_local_pool().get();
+            builder.set_channel_hash(header.channel_hash);
+            builder.set_origin_hash(header.origin_hash);
+            builder.build_subprotocol(
+                header.stream_id,
+                seq,
+                &[],
+                PacketFlags::RELIABLE,
+                header.subprotocol_id,
+            )
+        };
+        a.stream_send(handle, b"two").expect("send");
+        let third = a.take_outbound().remove(0).packet;
+
+        for packet in [first, filler, third] {
+            b.on_datagram(aid, packet, clock::now());
+        }
+        assert_eq!(delivered(&mut b), vec![b"one".to_vec(), b"two".to_vec()]);
+        let stream = b.sessions.get(aid).expect("session").wire();
+        assert_eq!(
+            stream
+                .try_stream(header.stream_id)
+                .expect("stream")
+                .with_reliability(|r| r.rx_ack_seq()),
+            3,
+            "all three sequences are acknowledged"
+        );
     }
 
     /// **R3's recovery witness.** One reliable packet is deliberately

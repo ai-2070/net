@@ -1011,6 +1011,7 @@ impl NetSession {
                 PacketFlags::NONE
             },
             tracked,
+            group: None,
         })
     }
 
@@ -1157,16 +1158,61 @@ impl Drop for TxCallReservation {
     }
 }
 
+/// Wire bytes the receiver charges for a packet that carries no events — a
+/// filler ([`TxTicket`]'s settlement).
+pub const FILLER_WIRE_BYTES: u32 =
+    (crate::protocol::HEADER_SIZE + crate::protocol::TAG_SIZE) as u32;
+
+/// Piece `index` of `event` sent as fragment group `fragment_id`: its bytes
+/// and its stamp. Cut at [`crate::protocol::MAX_EVENT_SIZE`],
+/// [`crate::protocol::FRAG_FRAGMENTED`] on every piece and
+/// [`crate::protocol::FRAG_LAST`] on the last — the one cut the sender and a
+/// ticket settling the group's tail both use.
+pub fn fragment_piece(
+    event: &Bytes,
+    fragment_id: u16,
+    index: usize,
+) -> (Bytes, crate::reliability::FragmentStamp) {
+    use crate::protocol::{FRAG_FRAGMENTED, FRAG_LAST, MAX_EVENT_SIZE};
+    let start = (index * MAX_EVENT_SIZE).min(event.len());
+    let end = (start + MAX_EVENT_SIZE).min(event.len());
+    let stamp = crate::reliability::FragmentStamp {
+        fragment_id,
+        // The fragmentation ceiling keeps every start offset inside the
+        // header's u16 (asserted where the ceiling is defined).
+        fragment_offset: start as u16,
+        frag_flags: FRAG_FRAGMENTED | if end == event.len() { FRAG_LAST } else { 0 },
+    };
+    (event.slice(start..end), stamp)
+}
+
 /// The owner of an admitted send's positions, from admission until each is
 /// settled (`RELIABLE_SEND_ADMISSION_DESIGN.md` §2).
 ///
 /// Positions settle in order. [`Self::commit`] says the transport accepted
-/// the next one; dropping the ticket settles the rest — an error, an early
-/// return, a cancelled future — by returning their bytes and retransmit
-/// slots and reclaiming their sequences from the top.
+/// the next one. Dropping the ticket settles the rest — an error, an early
+/// return, a cancelled future: the drop is synchronous and owns them all
+/// (WIRE-07, WIRE-08).
 ///
-/// Epoch-fenced: if the stream was closed and reopened meanwhile, the
-/// successor's ledger and sequences are not touched.
+/// * **Reclaimed:** an unsent position at the top of the sequence space is
+///   taken back, with its bytes and its retransmit slot.
+/// * **Filler:** a RELIABLE position that cannot be reclaimed — a later
+///   admission already holds a higher sequence — is handed to retransmit as
+///   a packet with no events and the position's own flags. The receiver
+///   accepts the sequence and delivers nothing, so nobody waits behind a
+///   hole only a dead call could have filled. The call failed or was
+///   cancelled, so delivering nothing is its correct outcome; the data is
+///   not sent late, where a caller that retried would see it twice.
+/// * **Real tail:** once a reliable fragment group's head is on the wire,
+///   its unsent pieces are handed to retransmit as they are
+///   ([`Self::set_fragment_group`]): the receiver has accepted the head, so
+///   only the rest of the group completes it. The call may still report
+///   failure, and the caller must not replay it (#19).
+///
+/// Bytes are kept per position: committed bytes and a real tail's stay
+/// charged, a reclaimed position's come back, and a filler is charged its
+/// own size. Epoch-fenced: if the stream was closed and reopened meanwhile,
+/// the successor's ledger and sequences are not touched.
 pub struct TxTicket {
     session: Arc<NetSession>,
     stream_id: u64,
@@ -1182,6 +1228,9 @@ pub struct TxTicket {
     base_flags: PacketFlags,
     /// Whether each owned position holds a reserved retransmit slot.
     tracked: bool,
+    /// The event and fragment id, when these positions are one fragment
+    /// group — what lets a drop complete the group instead of breaking it.
+    group: Option<(Bytes, u16)>,
 }
 
 impl std::fmt::Debug for TxTicket {
@@ -1217,6 +1266,22 @@ impl TxTicket {
         self.base_flags.contains(PacketFlags::RELIABLE)
     }
 
+    /// These positions are fragment group `fragment_id` of `event`, cut by
+    /// [`fragment_piece`]. If the ticket drops after the group's head was
+    /// committed, its reliable tail is handed to retransmit rather than
+    /// abandoned.
+    pub fn set_fragment_group(&mut self, event: Bytes, fragment_id: u16) {
+        self.group = Some((event, fragment_id));
+    }
+
+    fn flags_at(&self, seq: u64) -> PacketFlags {
+        if self.boundary == seq {
+            self.base_flags.with(PacketFlags::MODE_BOUNDARY)
+        } else {
+            self.base_flags
+        }
+    }
+
     /// The next unsettled position's packet flags — the only place a
     /// stream packet's mode comes from. The position at the stream's
     /// boundary states it
@@ -1224,11 +1289,7 @@ impl TxTicket {
     /// whichever call or retry ends up sending it.
     #[inline]
     pub fn flags(&self) -> PacketFlags {
-        if self.boundary == self.seq() {
-            self.base_flags.with(PacketFlags::MODE_BOUNDARY)
-        } else {
-            self.base_flags
-        }
+        self.flags_at(self.seq())
     }
 
     /// The transport ACCEPTED the next position's packet. `bytes` of this
@@ -1272,16 +1333,67 @@ impl Drop for TxTicket {
             return;
         }
         let mut mode = state.reliability.lock();
-        if self.tracked {
-            mode.release_reserved((self.positions - self.settled) as usize);
-        }
-        state.refund_tx_credit(self.bytes_left);
-        // From the top: each is a CAS, so a concurrent send that raced
-        // ahead leaves the rest consumed.
-        for position in (self.settled..self.positions).rev() {
-            if !state.try_rollback_tx_seq(self.first_seq + u64::from(position)) {
-                break;
+        let reliable = self.reliable();
+        let first_unsettled = self.first_seq + u64::from(self.settled);
+        let end = self.first_seq + u64::from(self.positions);
+        let keep = |mode: &mut Box<dyn ReliabilityMode>, descriptor| {
+            if self.tracked {
+                mode.register_reserved(descriptor);
+            } else {
+                mode.on_send(descriptor);
             }
+        };
+
+        // A reliable group whose head is on the wire: complete it.
+        if reliable && self.settled > 0 {
+            if let Some((event, fragment_id)) = self.group.as_ref() {
+                for seq in first_unsettled..end {
+                    let (piece, stamp) =
+                        fragment_piece(event, *fragment_id, (seq - self.first_seq) as usize);
+                    keep(
+                        &mut mode,
+                        Arc::new(RetransmitDescriptor {
+                            seq,
+                            stream_id: self.stream_id,
+                            events: vec![piece],
+                            flags: self.flags_at(seq),
+                            fragment: Some(stamp),
+                            header: None,
+                        }),
+                    );
+                }
+                return;
+            }
+        }
+
+        // Nothing of these positions is on the wire: their bytes come back,
+        // and as many as are still the newest sequences are reclaimed.
+        state.refund_tx_credit(self.bytes_left);
+        let mut top = end;
+        while top > first_unsettled && state.try_rollback_tx_seq(top - 1) {
+            top -= 1;
+        }
+        if self.tracked {
+            mode.release_reserved((end - top) as usize);
+        }
+        if !reliable {
+            // Fire-and-forget never promised the sequence anything.
+            return;
+        }
+        // The rest sit below a later admission's sequences: fillers.
+        for seq in first_unsettled..top {
+            state.note_tx_bytes_sent(FILLER_WIRE_BYTES);
+            keep(
+                &mut mode,
+                Arc::new(RetransmitDescriptor {
+                    seq,
+                    stream_id: self.stream_id,
+                    events: Vec::new(),
+                    flags: self.flags_at(seq),
+                    fragment: None,
+                    header: None,
+                }),
+            );
         }
     }
 }
@@ -6745,6 +6857,130 @@ mod tests {
         assert_eq!(
             state.with_reliability(|r| r.retransmit_headroom()),
             Some(31)
+        );
+    }
+
+    fn pending_descriptors(session: &NetSession, stream_id: u64) -> Vec<(u64, usize, bool)> {
+        let state = session.try_stream(stream_id).unwrap();
+        let mut nack = Vec::new();
+        state.with_reliability(|r| {
+            for d in r.get_timed_out_for_test() {
+                nack.push((d.seq, d.events.len(), d.fragment.is_some()));
+            }
+        });
+        nack
+    }
+
+    /// WIRE-07 — a reliable position that cannot be reclaimed is settled
+    /// as a FILLER: an event-less descriptor with the position's flags, in
+    /// the slot the admission reserved, charged its own size. Pre-fix it was
+    /// a hole above the boundary that no descriptor could fill.
+    #[test]
+    fn wire07_an_unreclaimable_reliable_position_becomes_a_filler() {
+        let (session, _) = admission_session(12, true, 1000);
+        let cancelled = admit(&session, request(12, 1, 100, true));
+        let mut later = admit(&session, request(12, 1, 100, true));
+        let d = tx_descriptor(&later);
+        later.commit(100, || d);
+        drop(cancelled);
+        let state = session.try_stream(12).unwrap();
+        assert_eq!(state.current_tx_seq(), 2, "sequence 0 is below a live one");
+        assert_eq!(
+            state.tx_credit_remaining(),
+            1000 - 100 - FILLER_WIRE_BYTES,
+            "the cancelled send's bytes came back; the filler is charged"
+        );
+        assert_eq!(
+            state.with_reliability(|r| r.retransmit_headroom()),
+            Some(30)
+        );
+        drop(state);
+        assert_eq!(
+            pending_descriptors(&session, 12),
+            vec![(1, 0, false), (0, 0, false)],
+            "the filler for sequence 0 is registered behind the later send"
+        );
+    }
+
+    /// The filler is the boundary statement too, if the cancelled send held
+    /// it.
+    #[test]
+    fn wire07_a_filler_at_the_boundary_states_it() {
+        let (session, _) = admission_session(13, true, 1 << 20);
+        let cancelled = admit(&session, request(13, 1, 1, true));
+        let _later = admit(&session, request(13, 1, 1, true));
+        drop(cancelled);
+        let state = session.try_stream(13).unwrap();
+        let flags = state.with_reliability(|r| {
+            r.get_timed_out_for_test()
+                .into_iter()
+                .find(|d| d.seq == 0)
+                .map(|d| d.flags)
+        });
+        assert_eq!(
+            flags,
+            Some(PacketFlags::RELIABLE.with(PacketFlags::MODE_BOUNDARY))
+        );
+    }
+
+    /// A fire-and-forget position never becomes a filler: it promised
+    /// nothing.
+    #[test]
+    fn wire07_fire_and_forget_positions_are_not_filled() {
+        let (session, _) = admission_session(14, false, 1000);
+        let cancelled = admit(&session, request(14, 1, 100, false));
+        let _later = admit(&session, request(14, 1, 100, false));
+        drop(cancelled);
+        let state = session.try_stream(14).unwrap();
+        assert_eq!(state.tx_credit_remaining(), 900);
+        assert!(!state.with_reliability(|r| r.has_pending()));
+    }
+
+    /// WIRE-08 — a reliable fragment group abandoned after its head is
+    /// completed by retransmit: its unsent pieces are registered as they
+    /// are, and their bytes stay charged. Pre-fix the drop refunded the
+    /// whole group, delivered prefix included, and the group was broken.
+    #[test]
+    fn wire08_a_group_abandoned_after_its_head_is_completed_by_retransmit() {
+        let (session, _) = admission_session(15, true, 1 << 20);
+        let event = Bytes::from(vec![7u8; crate::protocol::MAX_EVENT_SIZE * 2 + 10]);
+        let mut group = admit(&session, request(15, 3, 300, true));
+        group.set_fragment_group(event.clone(), 9);
+        let (head, stamp) = fragment_piece(&event, 9, 0);
+        let flags = group.flags();
+        group.commit(100, || {
+            Arc::new(RetransmitDescriptor {
+                seq: 0,
+                stream_id: 15,
+                events: vec![head],
+                flags,
+                fragment: Some(stamp),
+                header: None,
+            })
+        });
+        drop(group);
+        let state = session.try_stream(15).unwrap();
+        assert_eq!(state.tx_credit_remaining(), (1 << 20) - 300);
+        assert_eq!(state.current_tx_seq(), 3);
+        drop(state);
+        assert_eq!(
+            pending_descriptors(&session, 15),
+            vec![(0, 1, true), (1, 1, true), (2, 1, true)]
+        );
+        let tail = session.try_stream(15).unwrap().with_reliability(|r| {
+            r.get_timed_out_for_test()
+                .into_iter()
+                .map(|d| d.fragment.unwrap().frag_flags)
+                .collect::<Vec<_>>()
+        });
+        use crate::protocol::{FRAG_FRAGMENTED, FRAG_LAST};
+        assert_eq!(
+            tail,
+            vec![
+                FRAG_FRAGMENTED,
+                FRAG_FRAGMENTED,
+                FRAG_FRAGMENTED | FRAG_LAST
+            ]
         );
     }
 }

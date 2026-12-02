@@ -6238,3 +6238,61 @@ async fn an_oversized_send_is_refused_rather_than_evicting_a_descriptor() {
          free, which is the whole alternative to eviction"
     );
 }
+
+/// **WIRE-08** a reliable fragment group whose send is cancelled after its
+/// HEAD reached the wire is still delivered whole: dropping the send settles
+/// the unsent pieces by handing them to retransmit, because the receiver has
+/// already accepted the head and only the rest of the group completes it.
+///
+/// Inverse: settle the tail by refunding it (the pre-fix guard) — the group
+/// never completes and the peer reaps it as abandoned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire08_a_group_cancelled_after_its_head_is_still_delivered_whole() {
+    use net::adapter::net::{StreamDeliverHook, StreamDeliverVerdict};
+    const STREAM: u64 = 0x07B8;
+    const SIZE: usize = 20_000;
+
+    let (a, b, _, _) = pair_with(rtc_config(), rtc_config()).await;
+    let a_id = a.node_id();
+    advertise_reassembly(&a, &b).await;
+    let stream = b
+        .open_stream(a_id, STREAM, reliable_config())
+        .expect("open_stream");
+
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let hook: StreamDeliverHook = {
+        let parked = parked.clone();
+        Arc::new(move |stream_id, seq, _| {
+            let parked = parked.clone();
+            Box::pin(async move {
+                if stream_id == STREAM && seq == 1 {
+                    parked.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                StreamDeliverVerdict::Deliver
+            })
+        })
+    };
+    b.set_stream_deliver_hook_for_test(Some(hook));
+    let payload = nonce_payload(b"WIRE-08-", 0x5A5A_0808_u64, SIZE);
+    let task = tokio::spawn({
+        let (b, stream, payload) = (b.clone(), stream.clone(), payload.clone());
+        async move {
+            b.send_on_stream(&stream, std::slice::from_ref(&payload))
+                .await
+        }
+    });
+    parked.notified().await;
+    task.abort();
+    let _ = task.await;
+    b.set_stream_deliver_hook_for_test(None);
+
+    let delivered = collect_payload_events(&a, &payload, Duration::from_secs(10)).await;
+    assert_eq!(delivered.len(), 1, "the whole group, once");
+    assert!(delivered[0] == payload, "byte-identical");
+    assert_eq!(
+        a.rtc_reassembly().abandoned_total(),
+        0,
+        "nothing was abandoned"
+    );
+}

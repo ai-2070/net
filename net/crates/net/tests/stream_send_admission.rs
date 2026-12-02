@@ -305,3 +305,56 @@ async fn rpc06_concurrent_calls_cannot_share_retransmit_slots() {
     task.await.expect("task").expect("the first call");
     pair.expect_delivered(&first, "the first call").await;
 }
+
+/// WIRE-07 — a reliable send cancelled while its packet waits for the
+/// transport leaves no hole: a later send already holds the next sequence,
+/// so the cancelled one is settled as a filler, and everything after it is
+/// delivered. Pre-fix the guard refunded bytes and nothing owned the
+/// sequence, so every later reliable packet waited behind it forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire07_a_cancelled_send_leaves_no_hole_behind_it() {
+    let pair = Pair::new().await;
+    let reliable = pair.open(Reliability::Reliable, 1 << 20);
+    let parked = Arc::new(Notify::new());
+    {
+        let parked = parked.clone();
+        pair.hook(move |seq, _| {
+            let parked = parked.clone();
+            Box::pin(async move {
+                if seq == 0 {
+                    parked.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                StreamDeliverVerdict::Deliver
+            })
+        });
+    }
+    let cancelled = tokio::spawn({
+        let (a, stream) = (pair.a.clone(), reliable.clone());
+        async move { a.send_on_stream(&stream, &[event("cancelled", 64)]).await }
+    });
+    parked.notified().await;
+    let later = event("later", 64);
+    pair.a
+        .send_on_stream(&reliable, std::slice::from_ref(&later))
+        .await
+        .expect("a later send");
+    cancelled.abort();
+    let _ = cancelled.await;
+    pair.a.set_stream_deliver_hook_for_test(None);
+    let last = event("last", 64);
+    pair.a
+        .send_on_stream(&reliable, std::slice::from_ref(&last))
+        .await
+        .expect("the next send");
+    pair.expect_delivered(&[later, last.clone()], "past the cancelled send")
+        .await;
+    assert!(
+        !pair
+            .delivered
+            .lock()
+            .iter()
+            .any(|e| e.starts_with(b"cancelled")),
+        "a cancelled send is delivered as nothing, never late"
+    );
+}

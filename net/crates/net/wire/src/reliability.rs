@@ -342,6 +342,12 @@ pub trait ReliabilityMode: Send + Sync {
     /// Check if there are unacknowledged packets
     fn has_pending(&self) -> bool;
 
+    /// Test-only: every retained descriptor, oldest first.
+    #[cfg(test)]
+    fn get_timed_out_for_test(&self) -> Vec<Arc<RetransmitDescriptor>> {
+        Vec::new()
+    }
+
     /// Receiver-side: forget everything tracked about what the peer
     /// has sent on this stream, leaving the send half untouched.
     ///
@@ -1687,6 +1693,14 @@ impl ReliabilityMode for ReliableStream {
     #[inline]
     fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    fn get_timed_out_for_test(&self) -> Vec<Arc<RetransmitDescriptor>> {
+        self.pending
+            .iter()
+            .map(|u| Arc::clone(&u.descriptor))
+            .collect()
     }
 
     /// The accepted-but-undelivered set is exactly the out-of-order
