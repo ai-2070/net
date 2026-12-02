@@ -10,8 +10,11 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::super::channel::ChannelName;
+use super::chain::chain_step;
+#[cfg(feature = "redex-disk")]
+use super::chain::{ChainAnchor, CHAIN_GENESIS};
 use super::config::RedexFileConfig;
-use super::entry::{payload_checksum, RedexEntry, INLINE_PAYLOAD_SIZE};
+use super::entry::{checksum_from_hash, payload_hash, RedexEntry, INLINE_PAYLOAD_SIZE};
 use super::error::RedexError;
 use super::event::RedexEvent;
 use super::retention::compute_eviction_count;
@@ -45,8 +48,53 @@ struct FileState {
     /// a persistent file, recovered entries get "now" as their
     /// fake timestamp.
     timestamps: Vec<u64>,
+    /// REPL-07: the chain digest after each retained entry, parallel to
+    /// `index` (see `chain.rs`). Meaningful only while `chain_anchor`
+    /// is known; otherwise each slot holds 0.
+    chain: Vec<u64>,
+    /// The chain digest of everything below the first retained entry
+    /// (of the whole log while none is retained). `None` when this file
+    /// cannot know it: after a skip-ahead past entries it never held, or
+    /// a persistent file whose evicted prefix predates the anchor
+    /// sidecar.
+    chain_anchor: Option<u64>,
     segment: HeapSegment,
     watchers: Vec<TailWatcher>,
+}
+
+impl FileState {
+    /// Extend the chain by the entry just pushed onto `index`.
+    fn chain_push(&mut self, seq: u64, payload_hash: u64) {
+        let digest = match self.chain_anchor {
+            Some(anchor) => {
+                let prev = self.chain.last().copied().unwrap_or(anchor);
+                chain_step(prev, seq, payload_hash)
+            }
+            None => 0,
+        };
+        self.chain.push(digest);
+    }
+
+    /// The chain digest of every entry below `seq`, or `None` when this
+    /// file cannot vouch for that prefix: the anchor is unknown, `seq` is
+    /// past `next_seq`, or entries below `seq` were evicted.
+    fn chain_digest_before(&self, seq: u64, next_seq: u64) -> Option<u64> {
+        let anchor = self.chain_anchor?;
+        if seq > next_seq {
+            return None;
+        }
+        match self.index.first() {
+            None => (seq == next_seq).then_some(anchor),
+            Some(first) if seq < first.seq => None,
+            Some(first) if seq == first.seq => Some(anchor),
+            Some(_) => {
+                // The last retained entry below `seq`; at least the first
+                // one is, by the arms above.
+                let below = self.index.partition_point(|e| e.seq < seq);
+                self.chain.get(below.checked_sub(1)?).copied()
+            }
+        }
+    }
 }
 
 /// Shared inner state. Handles are cheap `Arc` clones of this.
@@ -119,6 +167,8 @@ impl RedexFile {
                 state: Mutex::new(FileState {
                     index: Vec::new(),
                     timestamps: Vec::new(),
+                    chain: Vec::new(),
+                    chain_anchor: Some(super::chain::CHAIN_GENESIS),
                     segment: HeapSegment::with_capacity(capacity),
                     watchers: Vec::new(),
                 }),
@@ -170,7 +220,46 @@ impl RedexFile {
             .unwrap_or(0)
             .max(recovered.next_seq_floor);
 
-        let segment = HeapSegment::from_existing(recovered.payload_bytes);
+        let mut segment = HeapSegment::from_existing(recovered.payload_bytes);
+        // REPL-07: rebuild the chain digests by one pass over the
+        // recovered payloads, from the anchor the last compaction kept
+        // (or genesis, for a log that still starts at sequence 0). An
+        // anchor recorded for a different first position, or none at all
+        // for a log whose prefix was evicted, leaves the chain unknown.
+        let first_position = recovered.index.first().map_or(next_seq, |e| e.seq);
+        let mut chain_anchor = match recovered.chain_anchor {
+            Some(a) if a.seq == first_position => Some(a.digest),
+            _ if first_position == 0 => Some(CHAIN_GENESIS),
+            _ => None,
+        };
+        let mut chain = Vec::with_capacity(recovered.index.len());
+        if let Some(anchor) = chain_anchor {
+            let mut prev = anchor;
+            for entry in &recovered.index {
+                let payload = if entry.is_inline() {
+                    entry.inline_payload().map(|p| Bytes::copy_from_slice(&p))
+                } else {
+                    segment.read(entry.payload_offset as u64, entry.payload_len)
+                };
+                let Some(payload) = payload else {
+                    chain_anchor = None;
+                    break;
+                };
+                prev = chain_step(prev, entry.seq, payload_hash(&payload));
+                chain.push(prev);
+            }
+        }
+        if chain_anchor.is_none() {
+            chain = vec![0; recovered.index.len()];
+            if first_position > 0 {
+                tracing::warn!(
+                    channel = %name.as_str(),
+                    first_position,
+                    "redex: no chain anchor for this file's evicted prefix; replication \
+                     cannot check it for divergence (REPL-07) until it is rebuilt"
+                );
+            }
+        }
         // Use the persisted timestamps if they're present and match
         // the recovered index length; otherwise fall back to `now()`
         // and warn so operators know age-based retention is degraded
@@ -197,6 +286,8 @@ impl RedexFile {
         let state = FileState {
             index: recovered.index,
             timestamps,
+            chain,
+            chain_anchor,
             segment,
             watchers: Vec::new(),
         };
@@ -443,6 +534,56 @@ impl RedexFile {
         self.inner.state.lock().index.first().map(|e| e.seq)
     }
 
+    /// The rolling chain digest of every event below `seq`
+    /// (BUG_AUDIT_2026_11_14 REPL-07): two files hold the same payloads
+    /// at every sequence below `seq` exactly when their digests match,
+    /// up to a 64-bit hash collision.
+    ///
+    /// `None` when this file cannot vouch for that prefix: `seq` is past
+    /// [`Self::next_seq`], an event below `seq` has been evicted, or the
+    /// file has no anchor for its evicted prefix (after a skip-ahead, or a
+    /// persistent file whose prefix was evicted before the anchor sidecar
+    /// existed). Retention keeps the digest of what it evicts, so
+    /// `chain_digest_before(lowest_retained_seq)` stays answerable.
+    pub fn chain_digest_before(&self, seq: u64) -> Option<u64> {
+        let state = self.inner.state.lock();
+        state.chain_digest_before(seq, self.inner.next_seq.load(Ordering::Acquire))
+    }
+
+    /// Adopt `digest` as the chain digest of everything below `at_seq`,
+    /// for a file that has none (REPL-07). Only an empty file whose next
+    /// sequence is `at_seq` adopts: it holds nothing the digest could
+    /// contradict. Returns whether it adopted.
+    ///
+    /// A replica calls this with its leader's digest after a skip-ahead,
+    /// so later requests can be checked again. A persistent file also
+    /// records the anchor on disk; if that write fails it still adopts
+    /// in memory, and the anchor is lost at the next reopen.
+    pub(crate) fn adopt_chain_anchor(&self, at_seq: u64, digest: u64) -> bool {
+        let mut state = self.inner.state.lock();
+        if state.chain_anchor.is_some()
+            || !state.index.is_empty()
+            || self.inner.next_seq.load(Ordering::Acquire) != at_seq
+        {
+            return false;
+        }
+        #[cfg(feature = "redex-disk")]
+        if let Some(disk) = self.disk() {
+            if let Err(e) = disk.write_chain_anchor(ChainAnchor {
+                seq: at_seq,
+                digest,
+            }) {
+                tracing::warn!(
+                    channel = %self.inner.name.as_str(),
+                    error = %e,
+                    "redex: could not persist an adopted chain anchor; it holds until reopen"
+                );
+            }
+        }
+        state.chain_anchor = Some(digest);
+        true
+    }
+
     /// Append one event. Returns the assigned sequence.
     ///
     /// Failure modes: `PayloadTooLarge` if the segment is full or the
@@ -486,7 +627,8 @@ impl RedexFile {
     )]
     pub fn append(&self, payload: &[u8]) -> Result<u64, RedexError> {
         self.check_not_closed()?;
-        let cks = payload_checksum(payload);
+        let hash = payload_hash(payload);
+        let cks = checksum_from_hash(hash);
         let ts = now_ns();
 
         let mut state = self.inner.state.lock();
@@ -536,6 +678,7 @@ impl RedexFile {
             .expect("pre-validated capacity; segment append cannot fail");
         state.index.push(entry);
         state.timestamps.push(ts);
+        state.chain_push(seq, hash);
 
         // The `Bytes::copy_from_slice` below is purely for watcher
         // delivery; durable storage already landed via `segment.append`.
@@ -556,7 +699,8 @@ impl RedexFile {
     /// atomicity contract as [`Self::append`].
     pub fn append_inline(&self, payload: &[u8; INLINE_PAYLOAD_SIZE]) -> Result<u64, RedexError> {
         self.check_not_closed()?;
-        let cks = payload_checksum(payload);
+        let hash = payload_hash(payload);
+        let cks = checksum_from_hash(hash);
         let ts = now_ns();
 
         let mut state = self.inner.state.lock();
@@ -593,6 +737,7 @@ impl RedexFile {
 
         state.index.push(entry);
         state.timestamps.push(ts);
+        state.chain_push(seq, hash);
 
         if !state.watchers.is_empty() {
             let event = RedexEvent {
@@ -753,10 +898,13 @@ impl RedexFile {
         // the segment yet. This lets us write the batch to disk
         // before committing any in-memory state.
         let mut events: Vec<RedexEvent> = Vec::with_capacity(payloads.len());
+        let mut hashes: Vec<u64> = Vec::with_capacity(payloads.len());
         let mut running = base;
         for (i, payload) in payloads.iter().enumerate() {
             let seq = first_seq + i as u64;
-            let cks = payload_checksum(payload);
+            let hash = payload_hash(payload);
+            hashes.push(hash);
+            let cks = checksum_from_hash(hash);
             let entry = RedexEntry::new_heap(
                 seq,
                 offset_to_u32(running).expect("pre-validated final offset fits u32"),
@@ -794,9 +942,10 @@ impl RedexFile {
             .segment
             .append_many(payloads)
             .expect("pre-validated capacity; segment append cannot fail under the state lock");
-        for event in &events {
+        for (event, &hash) in events.iter().zip(&hashes) {
             state.index.push(event.entry);
             state.timestamps.push(ts);
+            state.chain_push(event.entry.seq, hash);
         }
 
         for event in &events {
@@ -832,7 +981,8 @@ impl RedexFile {
     )]
     pub fn append_ordered(&self, payload: &[u8]) -> Result<u64, RedexError> {
         self.check_not_closed()?;
-        let cks = payload_checksum(payload);
+        let hash = payload_hash(payload);
+        let cks = checksum_from_hash(hash);
         let ts = now_ns();
 
         let mut state = self.inner.state.lock();
@@ -872,6 +1022,7 @@ impl RedexFile {
             .expect("pre-validated capacity; segment append cannot fail");
         state.index.push(entry);
         state.timestamps.push(ts);
+        state.chain_push(seq, hash);
 
         if !state.watchers.is_empty() {
             let event = RedexEvent {
@@ -891,7 +1042,8 @@ impl RedexFile {
         payload: &[u8; INLINE_PAYLOAD_SIZE],
     ) -> Result<u64, RedexError> {
         self.check_not_closed()?;
-        let cks = payload_checksum(payload);
+        let hash = payload_hash(payload);
+        let cks = checksum_from_hash(hash);
         let ts = now_ns();
 
         let mut state = self.inner.state.lock();
@@ -913,6 +1065,7 @@ impl RedexFile {
 
         state.index.push(entry);
         state.timestamps.push(ts);
+        state.chain_push(seq, hash);
 
         if !state.watchers.is_empty() {
             let event = RedexEvent {
@@ -974,10 +1127,13 @@ impl RedexFile {
 
         // Pre-compute entries without touching the segment yet.
         let mut events: Vec<RedexEvent> = Vec::with_capacity(payloads.len());
+        let mut hashes: Vec<u64> = Vec::with_capacity(payloads.len());
         let mut running = base;
         for (i, payload) in payloads.iter().enumerate() {
             let seq = first_seq + i as u64;
-            let cks = payload_checksum(payload);
+            let hash = payload_hash(payload);
+            hashes.push(hash);
+            let cks = checksum_from_hash(hash);
             let entry = RedexEntry::new_heap(
                 seq,
                 offset_to_u32(running).expect("pre-validated final offset fits u32"),
@@ -1013,9 +1169,10 @@ impl RedexFile {
             .segment
             .append_many(payloads)
             .expect("pre-validated capacity; segment append cannot fail under the state lock");
-        for event in &events {
+        for (event, &hash) in events.iter().zip(&hashes) {
             state.index.push(event.entry);
             state.timestamps.push(ts);
+            state.chain_push(event.entry.seq, hash);
         }
 
         for event in &events {
@@ -1446,6 +1603,8 @@ impl RedexFile {
         // truncation drops on next reopen — the append survives in
         // memory until restart, then vanishes. Holding the lock
         // makes appends queue behind this compaction.
+        // REPL-07: the evicted entries' digest becomes the anchor.
+        let new_chain_anchor = state.chain_anchor.and(state.chain.get(drop - 1).copied());
         #[cfg(feature = "redex-disk")]
         if let Some(disk) = self.inner.disk.as_ref() {
             let surviving_index: Vec<RedexEntry> = state.index[drop..].to_vec();
@@ -1455,11 +1614,16 @@ impl RedexFile {
             // (PERSIST-01). Appends allocate under this same state lock,
             // so this is exactly the next seq to issue.
             let next_seq_floor = self.inner.next_seq.load(Ordering::Acquire);
+            let anchor = new_chain_anchor.map(|digest| ChainAnchor {
+                seq: surviving_index.first().map_or(next_seq_floor, |e| e.seq),
+                digest,
+            });
             if let Err(e) = disk.compact_to(
                 &surviving_index,
                 &surviving_timestamps,
                 dat_base,
                 next_seq_floor,
+                anchor,
             ) {
                 tracing::warn!(
                     error = %e,
@@ -1510,12 +1674,15 @@ impl RedexFile {
             })
             .collect();
         let new_timestamps: Vec<u64> = state.timestamps[drop..].to_vec();
+        let new_chain: Vec<u64> = state.chain[drop..].to_vec();
 
-        // Phase 2: atomically replace. The two `=` assignments and
+        // Phase 2: atomically replace. The `=` assignments and
         // the segment mutations below are panic-free against the
         // primitives they invoke (Vec drop, simple inline arithmetic).
         state.index = new_index;
         state.timestamps = new_timestamps;
+        state.chain = new_chain;
+        state.chain_anchor = new_chain_anchor;
         state.segment.evict_prefix_to(dat_base);
         #[cfg(feature = "redex-disk")]
         if self.inner.disk.is_some() {
@@ -1618,6 +1785,12 @@ impl RedexFile {
             state.index = new_index;
             state.timestamps = new_timestamps;
         }
+        // REPL-07: the skipped sequences were never held here, so no
+        // digest of the log below `target_seq` can be known locally. A
+        // replica re-anchors from its leader on the next chunk
+        // (`adopt_chain_anchor`).
+        state.chain_anchor = None;
+        state.chain = vec![0; state.index.len()];
 
         // Advance next_seq. Subsequent appends assign target_seq +
         // 0, target_seq + 1, etc. The local sequence space has a
@@ -4262,5 +4435,291 @@ mod tests {
             other => panic!("expected Channel error, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ── REPL-07: the rolling chain digest ──────────────────────────
+
+    /// The digest before each sequence `0..=n` for `payloads` written
+    /// from sequence 0, computed without the file.
+    fn reference_chain(payloads: &[&[u8]]) -> Vec<u64> {
+        let mut out = vec![super::super::chain::CHAIN_GENESIS];
+        for (seq, p) in payloads.iter().enumerate() {
+            let prev = *out.last().unwrap();
+            out.push(super::super::chain::chain_step(
+                prev,
+                seq as u64,
+                super::super::entry::payload_hash(p),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn files_with_the_same_events_have_the_same_digest_at_every_sequence() {
+        // One file written through every append path, an inline entry
+        // included; the other in one batch of the same bytes. The digest
+        // depends on payloads and sequences only, not on how they were
+        // stored.
+        let payloads: [&[u8]; 6] = [
+            b"alpha",
+            b"8bytes!!",
+            b"gamma",
+            b"delta",
+            b"epsilon",
+            b"zeta",
+        ];
+        let a = make_file("chain/a");
+        a.append(payloads[0]).unwrap();
+        a.append_inline(payloads[1].try_into().unwrap()).unwrap();
+        a.append_ordered(payloads[2]).unwrap();
+        a.append_batch(&[Bytes::from_static(b"delta")]).unwrap();
+        a.append_batch_ordered(&[Bytes::from_static(b"epsilon")])
+            .unwrap();
+        a.append_batch_if_next_seq(5, &[Bytes::from_static(b"zeta")])
+            .unwrap();
+        let b = make_file("chain/b");
+        let all: Vec<Bytes> = payloads.iter().map(|p| Bytes::copy_from_slice(p)).collect();
+        b.append_batch(&all).unwrap();
+
+        let reference = reference_chain(&payloads);
+        for seq in 0..=6u64 {
+            let want = Some(reference[seq as usize]);
+            assert_eq!(a.chain_digest_before(seq), want, "a at {seq}");
+            assert_eq!(b.chain_digest_before(seq), want, "b at {seq}");
+        }
+        assert_eq!(a.chain_digest_before(7), None, "past the tail");
+    }
+
+    #[test]
+    fn one_changed_event_changes_every_later_digest() {
+        let a = make_file("chain/changed-a");
+        let b = make_file("chain/changed-b");
+        for (i, p) in [b"one".as_slice(), b"two", b"three", b"four"]
+            .iter()
+            .enumerate()
+        {
+            a.append(p).unwrap();
+            b.append(if i == 1 { b"TWO".as_slice() } else { p })
+                .unwrap();
+        }
+        assert_eq!(a.chain_digest_before(1), b.chain_digest_before(1));
+        for seq in 2..=4 {
+            assert_ne!(
+                a.chain_digest_before(seq),
+                b.chain_digest_before(seq),
+                "at {seq}"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_keeps_the_digest_of_what_it_evicts() {
+        let f = RedexFile::new(
+            ChannelName::new("chain/retention").unwrap(),
+            RedexFileConfig::default().with_retention_max_events(3),
+        );
+        let payloads: Vec<Vec<u8>> = (0..10).map(|i| format!("event-{i}").into_bytes()).collect();
+        for p in &payloads {
+            f.append(p).unwrap();
+        }
+        f.sweep_retention();
+        assert_eq!(f.lowest_retained_seq(), Some(7));
+        let mut refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let reference = reference_chain(&refs);
+        for seq in 7..=10u64 {
+            assert_eq!(
+                f.chain_digest_before(seq),
+                Some(reference[seq as usize]),
+                "at {seq}"
+            );
+        }
+        assert_eq!(
+            f.chain_digest_before(6),
+            None,
+            "an evicted prefix is not vouched for"
+        );
+        // Appends after the sweep chain on from the kept digests.
+        f.append(b"event-10").unwrap();
+        refs.push(b"event-10");
+        assert_eq!(f.chain_digest_before(11), Some(reference_chain(&refs)[11]));
+    }
+
+    #[test]
+    fn retention_that_evicts_everything_keeps_the_head_digest() {
+        let f = RedexFile::new(
+            ChannelName::new("chain/evict-all").unwrap(),
+            RedexFileConfig::default().with_retention_max_events(0),
+        );
+        f.append(b"x").unwrap();
+        f.append(b"y").unwrap();
+        f.sweep_retention();
+        assert!(f.is_empty());
+        assert_eq!(
+            f.chain_digest_before(2),
+            Some(reference_chain(&[b"x", b"y"])[2])
+        );
+    }
+
+    #[test]
+    fn skip_ahead_leaves_the_chain_unknown_until_an_anchor_is_adopted() {
+        let f = make_file("chain/skip");
+        f.append(b"local").unwrap();
+        f.skip_to(10).unwrap();
+        assert_eq!(f.chain_digest_before(10), None);
+        assert!(
+            !f.adopt_chain_anchor(9, 77),
+            "only at the file's next sequence"
+        );
+        assert!(f.adopt_chain_anchor(10, 77));
+        assert!(
+            !f.adopt_chain_anchor(10, 78),
+            "an anchored file keeps its anchor"
+        );
+        assert_eq!(f.chain_digest_before(10), Some(77));
+        f.append(b"next").unwrap();
+        assert_eq!(
+            f.chain_digest_before(11),
+            Some(super::super::chain::chain_step(
+                77,
+                10,
+                super::super::entry::payload_hash(b"next")
+            ))
+        );
+    }
+
+    #[test]
+    fn a_file_holding_entries_never_adopts_an_anchor() {
+        let f = make_file("chain/no-adopt");
+        f.append(b"a").unwrap();
+        f.skip_to(5).unwrap();
+        // An entry the leader's anchor could contradict.
+        f.append(b"b").unwrap();
+        assert!(!f.adopt_chain_anchor(6, 1));
+        assert_eq!(f.chain_digest_before(6), None);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn reopening_a_persistent_file_rebuilds_the_same_digests() {
+        let dir = tmp_persistent_dir("chain_reopen");
+        let payloads: [&[u8]; 4] = [b"heap-one", b"inline!!", b"heap-three", b"heap-four"];
+        let before: Vec<Option<u64>> = {
+            let f = make_persistent("chain/reopen", &dir);
+            f.append(payloads[0]).unwrap();
+            f.append_inline(payloads[1].try_into().unwrap()).unwrap();
+            f.append(payloads[2]).unwrap();
+            f.append(payloads[3]).unwrap();
+            let d = (0..=4).map(|s| f.chain_digest_before(s)).collect();
+            f.close().unwrap();
+            d
+        };
+        let reference: Vec<Option<u64>> =
+            reference_chain(&payloads).into_iter().map(Some).collect();
+        assert_eq!(before, reference);
+        let f = make_persistent("chain/reopen", &dir);
+        let after: Vec<Option<u64>> = (0..=4).map(|s| f.chain_digest_before(s)).collect();
+        assert_eq!(after, reference);
+        let _ = f.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    fn open_persistent_with_retention(name: &str, dir: &std::path::Path, keep: u64) -> RedexFile {
+        use super::super::manager::Redex;
+        Redex::new()
+            .with_persistent_dir(dir)
+            .open_file(
+                &ChannelName::new(name).unwrap(),
+                RedexFileConfig::default()
+                    .with_persistent(true)
+                    .with_retention_max_events(keep),
+            )
+            .unwrap()
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_persistent_file_keeps_its_anchor_across_retention_and_reopen() {
+        let dir = tmp_persistent_dir("chain_anchor");
+        let payloads: Vec<Vec<u8>> = (0..6)
+            .map(|i| format!("persisted-{i}").into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let reference = reference_chain(&refs);
+        {
+            let f = open_persistent_with_retention("chain/anchor", &dir, 2);
+            for p in &payloads {
+                f.append(p).unwrap();
+            }
+            f.sweep_retention();
+            assert_eq!(f.lowest_retained_seq(), Some(4));
+            f.close().unwrap();
+        }
+        let f = open_persistent_with_retention("chain/anchor", &dir, 2);
+        assert_eq!(f.lowest_retained_seq(), Some(4));
+        for seq in 4..=6u64 {
+            assert_eq!(
+                f.chain_digest_before(seq),
+                Some(reference[seq as usize]),
+                "at {seq}"
+            );
+        }
+        let _ = f.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_persistent_file_without_an_anchor_for_its_evicted_prefix_is_unknown() {
+        // A generation compacted before the sidecar existed: its evicted
+        // prefix cannot be re-hashed, so the file vouches for nothing
+        // rather than for a digest that would read as a divergence.
+        let dir = tmp_persistent_dir("chain_legacy");
+        {
+            let f = open_persistent_with_retention("chain/legacy", &dir, 2);
+            for i in 0..5 {
+                f.append(format!("legacy-{i}").as_bytes()).unwrap();
+            }
+            f.sweep_retention();
+            let live = f.inner.disk.as_ref().unwrap().live_dir();
+            f.close().unwrap();
+            std::fs::remove_file(live.join("chain")).unwrap();
+        }
+        let f = open_persistent_with_retention("chain/legacy", &dir, 2);
+        assert_eq!(f.lowest_retained_seq(), Some(3));
+        for seq in 3..=5 {
+            assert_eq!(f.chain_digest_before(seq), None, "at {seq}");
+        }
+        let _ = f.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn an_adopted_anchor_survives_a_reopen() {
+        // An empty persistent file with no anchor (everything evicted
+        // before the sidecar existed) adopts its leader's, and keeps it.
+        let dir = tmp_persistent_dir("chain_adopt");
+        {
+            let f = open_persistent_with_retention("chain/adopt", &dir, 0);
+            f.append(b"gone-0").unwrap();
+            f.append(b"gone-1").unwrap();
+            f.sweep_retention();
+            assert!(f.is_empty());
+            let live = f.inner.disk.as_ref().unwrap().live_dir();
+            f.close().unwrap();
+            std::fs::remove_file(live.join("chain")).unwrap();
+        }
+        {
+            let f = open_persistent_with_retention("chain/adopt", &dir, 0);
+            assert_eq!(f.next_seq(), 2);
+            assert_eq!(f.chain_digest_before(2), None);
+            assert!(f.adopt_chain_anchor(2, 0xfeed));
+            f.close().unwrap();
+        }
+        let f = open_persistent_with_retention("chain/adopt", &dir, 0);
+        assert_eq!(f.chain_digest_before(2), Some(0xfeed));
+        let _ = f.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

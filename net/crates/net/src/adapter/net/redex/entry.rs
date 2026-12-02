@@ -180,7 +180,21 @@ impl RedexEntry {
 /// Compute the low-28-bit xxh3 truncation used as the record checksum.
 #[inline]
 pub fn payload_checksum(payload: &[u8]) -> u32 {
-    (xxh3_64(payload) as u32) & CHECKSUM_MASK
+    checksum_from_hash(xxh3_64(payload))
+}
+
+/// The full 64-bit xxh3 of a payload. The record checksum is its low
+/// 28 bits ([`checksum_from_hash`]); the chain digest (REPL-07) takes
+/// all 64, so one hash of the payload serves both.
+#[inline]
+pub(super) fn payload_hash(payload: &[u8]) -> u64 {
+    xxh3_64(payload)
+}
+
+/// The record checksum carried by a payload whose full hash is `hash`.
+#[inline]
+pub(super) fn checksum_from_hash(hash: u64) -> u32 {
+    (hash as u32) & CHECKSUM_MASK
 }
 
 #[cfg(test)]

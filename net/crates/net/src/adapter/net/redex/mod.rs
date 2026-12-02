@@ -18,6 +18,7 @@
 //! integration land in later phases.
 
 mod bandwidth;
+mod chain;
 mod config;
 #[cfg(feature = "redex-disk")]
 mod disk;
