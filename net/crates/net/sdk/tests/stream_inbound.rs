@@ -343,12 +343,9 @@ async fn on_stream_terminal_reports_a_failed_send_half_once() {
     assert_eq!(told.len(), 1, "told once: {told:?}");
     assert_eq!(told[0].cause, StreamTerminalCause::SendFailed);
     assert_eq!(told[0].stream_id, SID);
+    let reopened = alice.open_stream(host.node_id(), SID, reliable());
     assert!(
-        alice.open_stream(host.node_id(), SID, reliable()).is_err(),
-        "the latched id cannot be reopened on this session"
+        matches!(reopened, Err(SdkError::StreamFailed)),
+        "the latched id cannot be reopened on this session, and says so typed"
     );
-    assert!(matches!(
-        SdkError::from(net::adapter::net::StreamError::Failed),
-        SdkError::StreamFailed
-    ));
 }

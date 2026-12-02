@@ -2754,10 +2754,16 @@ async fn acquire_send_credit(
     };
     // Closed by the grant pump once the call has its terminal, or by the
     // cancel watcher.
-    acquired.map(Some).map_err(|_| match terminal.get() {
+    let permit = acquired.map_err(|_| match terminal.get() {
         Some(resp) => send_after_terminal_error(resp, elapsed_ms()),
         None => RpcError::Cancelled,
-    })
+    })?;
+    // A grant may have landed just before the terminal: the call is over
+    // all the same, and its credit is not this send's to spend.
+    if let Some(resp) = terminal.get() {
+        return Err(send_after_terminal_error(resp, elapsed_ms()));
+    }
+    Ok(Some(permit))
 }
 
 /// Pump REQUEST_GRANT credits into the upload semaphore until the call's
@@ -2999,6 +3005,10 @@ impl ClientStreamCallRaw {
     /// Consumes the handle — Drop after `finish` is a no-op.
     pub async fn finish(mut self) -> Result<RpcReply, RpcError> {
         match self.state {
+            // Cancelled (or otherwise ended) before anything was sent: the
+            // terminal is already here, so the call is never opened. Read
+            // it below.
+            ClientStreamState::JustOpened if self.send_terminal.get().is_some() => {}
             ClientStreamState::JustOpened => {
                 // Zero-item degenerate path + C11 (slice 2.1): the LAZY mint
                 // over the FINALIZED initial REQUEST (contract 2 — the signed
@@ -3370,6 +3380,18 @@ impl DuplexSink {
     /// frame. The response stream continues until the server's
     /// terminal RESPONSE arrives (use the sibling `DuplexStream`).
     pub async fn finish_sending(mut self) -> Result<(), RpcError> {
+        // The call already has its terminal: there is no upload left to end,
+        // and a call that never opened must not be opened now. The receive
+        // half reports the terminal.
+        if self.inner.send_terminal.get().is_some()
+            && !matches!(
+                self.state,
+                ClientStreamState::Finishing | ClientStreamState::Done
+            )
+        {
+            self.state = ClientStreamState::Finishing;
+            return Ok(());
+        }
         match self.state {
             ClientStreamState::JustOpened => {
                 // Zero-item degenerate path + C11 (slice 2.1): the LAZY mint

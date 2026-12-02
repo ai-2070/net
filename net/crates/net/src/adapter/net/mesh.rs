@@ -33520,9 +33520,16 @@ impl MeshNode {
         };
 
         let stream_id = parsed.header.stream_id;
-        Self::dispatch_local_packet(parsed, decrypted, from_node, session, ctx, false);
-        while let Some(held) = session.take_in_order_frame(stream_id) {
-            Self::dispatch_local_packet(held.parsed, held.decrypted, from_node, session, ctx, true);
+        Self::dispatch_local_packet(parsed, decrypted, from_node, session, ctx, None);
+        while let Some((held, lifetime)) = session.take_in_order_frame_with_lifetime(stream_id) {
+            Self::dispatch_local_packet(
+                held.parsed,
+                held.decrypted,
+                from_node,
+                session,
+                ctx,
+                Some(lifetime),
+            );
         }
         true
     }
@@ -33563,8 +33570,8 @@ impl MeshNode {
     /// Dispatch one decrypted packet: stream accounting, then the
     /// subprotocol chain, then the event plane.
     ///
-    /// `released` marks a frame coming back out of its stream's
-    /// in-order hold. Such a frame was accounted when it arrived —
+    /// `released` is `Some` for a frame coming back out of its stream's
+    /// in-order hold, naming the lifetime that held (and accepted) it. Such a frame was accounted when it arrived —
     /// its sequence is recorded, its bytes are charged and its ack is
     /// on the way — so re-running the accounting would offer the
     /// sequence a second time and be told, correctly, that it is a
@@ -33575,7 +33582,7 @@ impl MeshNode {
         from_node: u64,
         session: &NetSession,
         ctx: &DispatchCtx,
-        released: bool,
+        released: Option<StreamLifetime>,
     ) {
         let inbound = &ctx.inbound;
         let num_shards = ctx.num_shards;
@@ -33601,7 +33608,7 @@ impl MeshNode {
         // session's own control-sequence counter
         // (`NetSession::next_control_tx_seq`), not a stream's, and no
         // sender tracks them for retransmit.
-        if !released
+        if released.is_none()
             && Self::accounts_inbound_subprotocol(parsed.header.subprotocol_id)
             && parsed.header.stream_id != CONTROL_STREAM_ID
             && !parsed.header.flags.is_handshake()
@@ -34868,8 +34875,8 @@ impl MeshNode {
         // sequences in front of it have been delivered.
         // WIRE-10: the receive lifetime that accepted this packet's
         // sequence, carried to reassembly instead of re-read there.
-        let mut accepted: Option<StreamLifetime> = None;
-        if !released && parsed.header.subprotocol_id == 0 {
+        let mut accepted: Option<StreamLifetime> = released;
+        if released.is_none() && parsed.header.subprotocol_id == 0 {
             match Self::account_inbound_stream_packet(&parsed, payload_bytes, true, session, ctx) {
                 // Same ordering rule as the control-plane site above.
                 InboundDisposition::Deliver(lifetime)
@@ -37338,6 +37345,14 @@ impl MeshNode {
                 Some(registration_id)
             }
         }
+    }
+
+    /// Whether `stream_id`'s send half to `peer_node_id` is latched failed
+    /// on the current session (WIRE-12): sends and reopens are refused.
+    pub fn is_stream_send_failed(&self, peer_node_id: u64, stream_id: u64) -> bool {
+        self.peers
+            .get(&peer_node_id)
+            .is_some_and(|peer| peer.session.is_send_failed(stream_id))
     }
 
     /// Remove exactly the terminal sink [`Self::register_stream_terminal`]
@@ -45273,8 +45288,8 @@ impl MeshNode {
         // carried here from the ingress. Re-reading it from the live
         // stream keyed a piece accepted by a closed lifetime under its
         // reopened successor, whose receive half that group's expiry
-        // then ended. A frame released from the in-order hold carries no
-        // ingress lifetime; it is read as before.
+        // then ended. A frame released from the in-order hold carries the
+        // lifetime that held it.
         let stream_id = parsed.header.stream_id;
         let epoch = match accepted {
             Some(lifetime) if lifetime.session_id == session.session_id() => lifetime.epoch,

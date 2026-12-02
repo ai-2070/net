@@ -70,15 +70,22 @@ fn lose_once(node: &MeshNode, stream_id: u64, seqs: &[u64]) {
     })));
 }
 
+/// Wait for exactly `want`, in order, with nothing else delivered: a
+/// reliable stream owes in-order delivery, once.
 async fn expect_delivered(seen: &Seen, want: &[&[u8]], what: &str) {
     for _ in 0..500 {
-        {
-            let got = seen.lock();
-            if want.iter().all(|w| got.iter().any(|g| g.as_ref() == *w)) {
-                return;
-            }
+        if seen.lock().len() >= want.len() {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Long enough for a duplicate or a straggler to show.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    {
+        let got = seen.lock();
+        if got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.as_ref() == *w) {
+            return;
+        }
     }
     panic!(
         "{what}: delivered {:?}",

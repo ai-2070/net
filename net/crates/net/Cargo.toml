@@ -562,6 +562,10 @@ name = "reliability"
 harness = false
 required-features = ["net"]
 
+[[test]]
+name = "stream_send_admission"
+required-features = ["net", "fixtures"]
+
 [[bench]]
 name = "stream_admission"
 harness = false

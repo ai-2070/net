@@ -68,7 +68,8 @@ impl StreamTerminalSubscription {
         self.stream_id
     }
 
-    /// How many times the handler panicked (each contained).
+    /// How many times the handler panicked, each contained (unwinding builds
+    /// only; see [`Mesh::on_stream_terminal`]).
     pub fn panics(&self) -> u64 {
         self.panics.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1414,6 +1415,11 @@ impl Mesh {
         stream_id: u64,
         config: StreamConfig,
     ) -> Result<Stream> {
+        // A latched send half is refused typed: retrying the id on this
+        // session can never succeed (WIRE-12, RPC-04).
+        if self.node.is_stream_send_failed(peer_node_id, stream_id) {
+            return Err(SdkError::StreamFailed);
+        }
         self.node
             .open_stream(peer_node_id, stream_id, config)
             .map_err(SdkError::from)
@@ -1577,9 +1583,11 @@ impl Mesh {
     /// (`SdkError::StreamFailed`); an abandoned receive half refuses
     /// further data until the peer resets its send half.
     ///
-    /// `handler` runs on the mesh's retransmit tick: it must not block or
-    /// panic (a panic is contained and counted, as for
-    /// [`Self::on_stream_data`]). One sink per stream id: `None` when the
+    /// `handler` runs on the mesh's retransmit tick: it must not block. It
+    /// must not panic either: in an unwinding build a panic is contained and
+    /// counted ([`StreamTerminalSubscription::panics`]), but under
+    /// `panic = "abort"` (this workspace's `release` profile) it aborts the
+    /// process, as for [`Self::on_stream_data`]. One sink per stream id: `None` when the
     /// stream already has one. Dropping the returned subscription
     /// unregisters exactly this registration.
     pub fn on_stream_terminal<F>(

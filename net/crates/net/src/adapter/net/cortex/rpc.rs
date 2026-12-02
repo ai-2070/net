@@ -7179,7 +7179,11 @@ impl RpcServerStreamingFold {
                     call.retire(StreamTerminalReason::Cancelled);
                     return Ok(());
                 }
-                if let Some(token) = self.in_flight.lock().remove(&key) {
+                // Cancelled, not removed: the supervisor's completion is the
+                // one removal point, and while the entry stands a same-key
+                // REQUEST is refused as a duplicate instead of installing a
+                // successor that completion would then remove.
+                if let Some(token) = self.in_flight.lock().get(&key).cloned() {
                     token.cancel();
                 }
                 // Also drop the flow-control entry and CLOSE its
@@ -8678,7 +8682,11 @@ impl RpcDuplexFold {
                     call.retire(StreamTerminalReason::Cancelled);
                     return Ok(());
                 }
-                if let Some(token) = self.in_flight.lock().remove(&key) {
+                // Cancelled, not removed: the supervisor's completion is the
+                // one removal point, and while the entry stands a same-key
+                // REQUEST is refused as a duplicate instead of installing a
+                // successor that completion would then remove.
+                if let Some(token) = self.in_flight.lock().get(&key).cloned() {
                     token.cancel();
                 }
                 self.senders.lock().remove(&key);
@@ -12431,6 +12439,56 @@ mod tests {
         assert!(flow_control.lock().contains_key(&key));
         registration.complete_owning(Some(&successor));
         assert!(!flow_control.lock().contains_key(&key));
+    }
+
+    /// A public CANCEL leaves the call's in-flight entry to the supervisor's
+    /// completion: a same-key REQUEST arriving while the cancelled handler is
+    /// still winding down is refused as a duplicate, instead of installing a
+    /// successor that the old call's completion would then remove.
+    #[tokio::test]
+    async fn a_same_key_request_after_cancel_waits_for_the_old_call() {
+        struct SlowToStop;
+        #[async_trait::async_trait]
+        impl RpcDuplexHandler for SlowToStop {
+            async fn call(
+                &self,
+                ctx: RpcStreamingContext,
+                _requests: RequestStream,
+                _responses: RpcResponseSink,
+            ) -> Result<(), RpcHandlerError> {
+                ctx.cancellation.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(())
+            }
+        }
+        let (emit, captured) = capturing_async_emitter();
+        let mut fold = RpcDuplexFold::new(Arc::new(SlowToStop), emit);
+        let open = || {
+            inbound(
+                0xA,
+                rpc_request_event(0xD6, 77, duplex_request(0, "4")).payload,
+            )
+        };
+        fold.apply_inbound(&open()).unwrap();
+        fold.apply_inbound(&inbound(0xA, rpc_cancel_event(0xD6, 77).payload))
+            .unwrap();
+        fold.apply_inbound(&open()).unwrap();
+        assert!(
+            wait_until(|| !captured.lock().is_empty(), Duration::from_secs(2)).await,
+            "the second REQUEST is answered"
+        );
+        let first = captured.lock()[0].2.clone();
+        assert_eq!(first.status, RpcStatus::Internal);
+        assert_eq!(
+            &first.body[..],
+            b"duplicate REQUEST for already-in-flight call_id"
+        );
+        assert!(
+            wait_until(|| captured.lock().len() == 2, Duration::from_secs(2)).await,
+            "and the cancelled call still ends with its own terminal"
+        );
+        assert_eq!(captured.lock()[1].2.status, RpcStatus::Cancelled);
+        assert!(fold.in_flight_keys().is_empty());
     }
 
     /// A public duplex handler may half-close — drop its sink — and go on

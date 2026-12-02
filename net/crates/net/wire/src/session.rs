@@ -570,7 +570,7 @@ impl NetSession {
     /// receiver that kept its stream holds a reliable hole above a final
     /// boundary, and no successor's sequences can fill it.
     fn retire_send_half(&self, stream_id: u64, state: &StreamState) {
-        if state.with_reliability(|r| r.has_pending()) {
+        if state.with_reliability(|r| r.has_outstanding()) {
             self.latch_send_failed(stream_id);
             self.note_receive_terminal(stream_id);
         }
@@ -2236,6 +2236,18 @@ impl NetSession {
     /// receiver's contiguous frontier — is what decides how much.
     /// Nothing held anywhere in the session is one relaxed load.
     pub fn take_in_order_frame(&self, stream_id: u64) -> Option<HeldFrame> {
+        self.take_in_order_frame_with_lifetime(stream_id)
+            .map(|(frame, _)| frame)
+    }
+
+    /// [`Self::take_in_order_frame`], with the receive lifetime that held —
+    /// and accepted — the frame. A hold never outlives its lifetime (a
+    /// close drops it), so this is the frame's accepting lifetime, carried
+    /// on to whatever the release feeds (WIRE-10).
+    pub fn take_in_order_frame_with_lifetime(
+        &self,
+        stream_id: u64,
+    ) -> Option<(HeldFrame, StreamLifetime)> {
         if self.inorder_held.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -2243,7 +2255,11 @@ impl NetSession {
         let next_expected = state.with_reliability(|r| r.rx_ack_seq());
         let frame = state.take_in_order_below(next_expected)?;
         self.inorder_held.fetch_sub(1, Ordering::Relaxed);
-        Some(frame)
+        let lifetime = StreamLifetime {
+            session_id: self.session_id,
+            epoch: state.epoch(),
+        };
+        Some((frame, lifetime))
     }
 
     /// Drop a stream's hold and take its frames out of the session's
@@ -3243,6 +3259,9 @@ impl StreamState {
                     .saturating_sub(c.carried_sent);
                 self.tx_bytes_sent.store(own, Ordering::Release);
                 self.max_consumed_seen.store(0, Ordering::Release);
+                // The predecessor's control debt is owed to a receiver
+                // that no longer exists; the fresh one never reports it.
+                self.overdraft.store(0, Ordering::Release);
                 let open = u64::from(self.tx_window).saturating_sub(own);
                 self.tx_credit_remaining
                     .store(open.min(u64::from(u32::MAX)) as u32, Ordering::Release);
@@ -7131,31 +7150,17 @@ mod tests {
         assert_eq!(headroom(), 15, "packets draw on the call's own slots");
         drop(call);
         assert_eq!(headroom(), 29, "the undrawn 14 came back");
-        // The predecessor's reservation never touches a successor stream.
-        let stale = session.reserve_tx_call(7, lifetime, 4, true).unwrap();
-        // Acknowledged first: closing with reliable data in flight latches
-        // the id (RPC-04).
+        // A call still in progress is owed to the peer: closing the stream
+        // under it latches the id (RPC-04), and its reservation, dropped
+        // afterwards, touches nothing.
+        let in_progress = session.reserve_tx_call(7, lifetime, 4, true).unwrap();
         session
             .try_stream(7)
             .unwrap()
             .with_reliability(|r| r.on_ack(3));
         session.close_stream(7);
-        session.open_stream_full(7, true, 1, 0);
-        let successor = session
-            .reserve_tx_call(
-                7,
-                StreamLifetime {
-                    session_id: session.session_id(),
-                    epoch: session.try_stream(7).unwrap().epoch(),
-                },
-                4,
-                true,
-            )
-            .unwrap();
-        drop(stale);
-        assert_eq!(headroom(), 28);
-        drop(successor);
-        assert_eq!(headroom(), 32);
+        assert!(session.is_send_failed(7));
+        drop(in_progress);
     }
 
     /// WIRE-14 (the reservation half) — admissions count against the
@@ -7417,5 +7422,17 @@ mod tests {
             vec![(18, StreamTerminalCause::SendFailed)]
         );
         assert!(session.take_stream_terminals().is_empty());
+    }
+
+    /// RPC-04 — an admission that has not committed yet is still owed to the
+    /// peer: closing the stream under it latches the id, as unacknowledged
+    /// data does.
+    #[test]
+    fn rpc04_a_close_under_an_uncommitted_admission_latches() {
+        let (session, _) = admission_session(19, true, 1 << 20);
+        let in_flight = admit(&session, request(19, 1, 1, true));
+        session.close_stream(19);
+        drop(in_flight);
+        assert!(session.is_send_failed(19));
     }
 }

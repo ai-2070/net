@@ -353,6 +353,14 @@ pub trait ReliabilityMode: Send + Sync {
     /// Check if there are unacknowledged packets
     fn has_pending(&self) -> bool;
 
+    /// Whether this send half still owes anything: unacknowledged packets,
+    /// or admitted packets that have not registered yet. A stream removed
+    /// while either is true leaves its receiver a hole no successor can
+    /// fill. Default: [`Self::has_pending`].
+    fn has_outstanding(&self) -> bool {
+        self.has_pending()
+    }
+
     /// Test-only: every retained descriptor, oldest first.
     #[cfg(test)]
     fn get_timed_out_for_test(&self) -> Vec<Arc<RetransmitDescriptor>> {
@@ -871,6 +879,16 @@ impl ReliableStream {
             abandoned_seq: None,
             send_abandoned: false,
         }
+    }
+
+    /// Whether `seq` was already reported received — cumulatively, or by
+    /// the newest SACK.
+    fn already_acknowledged(&self, seq: u64) -> bool {
+        self.ack_frontier.is_some_and(|frontier| seq < frontier)
+            || self
+                .last_sacked
+                .iter()
+                .any(|&(start, end)| seq >= start && seq < end)
     }
 
     /// Packets this stream owns a retransmit slot for: registered and
@@ -1697,6 +1715,13 @@ impl ReliabilityMode for ReliableStream {
     fn register_reserved(&mut self, descriptor: Arc<RetransmitDescriptor>) {
         debug_assert!(self.reserved > 0, "registering a slot nobody reserved");
         self.reserved = self.reserved.saturating_sub(1);
+        // The ack can beat the registration: the sender commits after the
+        // transport accepted the packet, and a fast peer's ack may already
+        // have been applied. A descriptor kept for an acknowledged packet
+        // would only be retransmitted spuriously.
+        if self.already_acknowledged(descriptor.seq) {
+            return;
+        }
         self.pending.push_back(UnackedPacket {
             descriptor,
             sent_at: SystemClock::now(),
@@ -1715,6 +1740,11 @@ impl ReliabilityMode for ReliableStream {
     #[inline]
     fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    #[inline]
+    fn has_outstanding(&self) -> bool {
+        self.in_flight() > 0
     }
 
     #[cfg(test)]
@@ -2528,6 +2558,22 @@ mod tests {
             "evicted seqs must not produce retransmit descriptors, got {} entries",
             retransmits.len(),
         );
+    }
+
+    /// A reserved slot whose ack was applied before its descriptor
+    /// registered keeps nothing: a fast peer's ack can beat the sender's
+    /// commit, and a descriptor kept for an acknowledged packet would only be
+    /// retransmitted spuriously.
+    #[test]
+    fn a_registration_that_loses_the_race_with_its_ack_keeps_nothing() {
+        let mut mode = ReliableStream::with_settings(Duration::from_millis(50), 8, 3);
+        assert_eq!(mode.try_reserve(2, true), ReserveOutcome::Reserved);
+        mode.on_ack(1);
+        mode.register_reserved(descriptor(0, Bytes::from_static(b"acked")));
+        assert!(!mode.has_pending(), "acknowledged before it registered");
+        mode.register_reserved(descriptor(1, Bytes::from_static(b"live")));
+        assert!(mode.has_pending());
+        assert_eq!(mode.retransmit_headroom(), Some(7));
     }
 
     #[test]
