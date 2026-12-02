@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft, 2026-11-28, for review before C1 starts. Slice C0 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) Phase C. No code yet. Every file:line below was re-read at `1c2e2c663` (master). Nothing was built or run for this draft. The send-path baseline is listed under "Benchmark" and has not been run yet.
+**Implemented 2026-12-02** (C1–C5 on branch `fixes-2`; the departures from this text are listed in the audit's Phase C follow-up round). Originally drafted 2026-11-28, for review before C1 starts. Slice C0 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) Phase C. No code yet. Every file:line below was re-read at `1c2e2c663` (master). Nothing was built or run for this draft. The send-path baseline is listed under "Benchmark" and has not been run yet.
 
 Decision 8 (RPC-04) is decided here: **sequences continue across a reopen, and the wire format does not change.** RPC-04 stays in Phase C, in slice C4.
 
