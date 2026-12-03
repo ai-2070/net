@@ -556,32 +556,26 @@ impl RedexFile {
     /// contradict. Returns whether it adopted.
     ///
     /// A replica calls this with its leader's digest after a skip-ahead,
-    /// so later requests can be checked again. A persistent file also
-    /// records the anchor on disk; if that write fails it still adopts
-    /// in memory, and the anchor is lost at the next reopen.
-    pub(crate) fn adopt_chain_anchor(&self, at_seq: u64, digest: u64) -> bool {
+    /// so later requests can be checked again. A persistent file records
+    /// the anchor on disk first; if that write fails nothing is adopted
+    /// and the error is returned, so the caller appends nothing either.
+    pub(crate) fn adopt_chain_anchor(&self, at_seq: u64, digest: u64) -> Result<bool, RedexError> {
         let mut state = self.inner.state.lock();
         if state.chain_anchor.is_some()
             || !state.index.is_empty()
             || self.inner.next_seq.load(Ordering::Acquire) != at_seq
         {
-            return false;
+            return Ok(false);
         }
         #[cfg(feature = "redex-disk")]
         if let Some(disk) = self.disk() {
-            if let Err(e) = disk.write_chain_anchor(ChainAnchor {
+            disk.write_chain_anchor(ChainAnchor {
                 seq: at_seq,
                 digest,
-            }) {
-                tracing::warn!(
-                    channel = %self.inner.name.as_str(),
-                    error = %e,
-                    "redex: could not persist an adopted chain anchor; it holds until reopen"
-                );
-            }
+            })?;
         }
         state.chain_anchor = Some(digest);
-        true
+        Ok(true)
     }
 
     /// Append one event. Returns the assigned sequence.
@@ -4439,6 +4433,12 @@ mod tests {
 
     // ── REPL-07: the rolling chain digest ──────────────────────────
 
+    impl RedexFile {
+        fn adopt_chain_anchor_ok(&self, at_seq: u64, digest: u64) -> bool {
+            self.adopt_chain_anchor(at_seq, digest).unwrap()
+        }
+    }
+
     /// The digest before each sequence `0..=n` for `payloads` written
     /// from sequence 0, computed without the file.
     fn reference_chain(payloads: &[&[u8]]) -> Vec<u64> {
@@ -4567,12 +4567,12 @@ mod tests {
         f.skip_to(10).unwrap();
         assert_eq!(f.chain_digest_before(10), None);
         assert!(
-            !f.adopt_chain_anchor(9, 77),
+            !f.adopt_chain_anchor_ok(9, 77),
             "only at the file's next sequence"
         );
-        assert!(f.adopt_chain_anchor(10, 77));
+        assert!(f.adopt_chain_anchor_ok(10, 77));
         assert!(
-            !f.adopt_chain_anchor(10, 78),
+            !f.adopt_chain_anchor_ok(10, 78),
             "an anchored file keeps its anchor"
         );
         assert_eq!(f.chain_digest_before(10), Some(77));
@@ -4594,7 +4594,7 @@ mod tests {
         f.skip_to(5).unwrap();
         // An entry the leader's anchor could contradict.
         f.append(b"b").unwrap();
-        assert!(!f.adopt_chain_anchor(6, 1));
+        assert!(!f.adopt_chain_anchor_ok(6, 1));
         assert_eq!(f.chain_digest_before(6), None);
     }
 
@@ -4714,12 +4714,67 @@ mod tests {
             let f = open_persistent_with_retention("chain/adopt", &dir, 0);
             assert_eq!(f.next_seq(), 2);
             assert_eq!(f.chain_digest_before(2), None);
-            assert!(f.adopt_chain_anchor(2, 0xfeed));
+            assert!(f.adopt_chain_anchor_ok(2, 0xfeed));
             f.close().unwrap();
         }
         let f = open_persistent_with_retention("chain/adopt", &dir, 0);
         assert_eq!(f.chain_digest_before(2), Some(0xfeed));
         let _ = f.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn an_anchor_that_cannot_be_persisted_is_not_adopted() {
+        // REPL-07 review: adopting in memory only would leave the file,
+        // after a restart, holding entries with no anchor and no way to
+        // adopt one again.
+        let dir = tmp_persistent_dir("chain_adopt_fail");
+        let live = {
+            let f = open_persistent_with_retention("chain/adopt-fail", &dir, 0);
+            f.append(b"gone").unwrap();
+            f.sweep_retention();
+            let live = f.inner.disk.as_ref().unwrap().live_dir();
+            f.close().unwrap();
+            std::fs::remove_file(live.join("chain")).unwrap();
+            live
+        };
+        let f = open_persistent_with_retention("chain/adopt-fail", &dir, 0);
+        // A directory where the sidecar goes: the rename into place fails.
+        std::fs::create_dir(live.join("chain")).unwrap();
+        assert!(f.adopt_chain_anchor(1, 0xfeed).is_err());
+        assert_eq!(f.chain_digest_before(1), None, "nothing adopted");
+        let _ = f.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn an_unreadable_anchor_sidecar_fails_the_open() {
+        // REPL-07 review: read as absence, a transient error would let the
+        // open publish a generation without the anchor, losing it for good.
+        let dir = tmp_persistent_dir("chain_unreadable");
+        {
+            let f = open_persistent_with_retention("chain/unreadable", &dir, 1);
+            f.append(b"a").unwrap();
+            f.append(b"b").unwrap();
+            f.sweep_retention();
+            let live = f.inner.disk.as_ref().unwrap().live_dir();
+            f.close().unwrap();
+            std::fs::remove_file(live.join("chain")).unwrap();
+            std::fs::create_dir(live.join("chain")).unwrap();
+        }
+        use super::super::manager::Redex;
+        let opened = Redex::new().with_persistent_dir(&dir).open_file(
+            &ChannelName::new("chain/unreadable").unwrap(),
+            RedexFileConfig::default()
+                .with_persistent(true)
+                .with_retention_max_events(1),
+        );
+        assert!(
+            opened.is_err(),
+            "an I/O error on the sidecar must not read as absence"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

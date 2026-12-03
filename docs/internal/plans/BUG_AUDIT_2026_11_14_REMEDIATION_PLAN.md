@@ -187,7 +187,7 @@ All nine findings were still present at `1c2e2c663`. Each fix has a regression t
 | E1 ✅ | **CGRP-01/02/03/04/05/07/08** (CGRP-06 rides along), after the failover design note | Consecutive promotions across two standbys lose no input and report the real result. |
 | E2 ✅ (GANG-01 partly open) | **GANG-01/02/03, MCP-01** | A claim outlives a running job; crash handling applies the failure before releasing placement; failover respects at-most-once. |
 | E3 ✅ (SUBP-05 partly open) | **WORLD-01/03/04/07, NC-01/03/05, SUBP-05/06.** WORLD-05 rides along. | One test per finding, using the existing world and netcode harnesses. |
-| E4 ✅ (REPL-07 rebuild open) | **REPL-07/08, PART-01, MDB-01/03** | Divergent log prefixes reconcile; a failed sync never advances progress; join call IDs are unique per input; inbox overflow is an error, not a truncated result. |
+| E4 ✅ (REPL-07 detection and quarantine; rebuild open) | **REPL-07/08, PART-01, MDB-01/03** | Divergent log prefixes are detected and quarantined (rebuild open); a failed sync never advances progress; join call IDs are unique per input; inbox overflow is an error, not a truncated result. |
 | E5 (LEAF-01/02 open) | **BLOB-01/04/05/06, LEAF-01/02, CLI-01, TLS-03** | One test per finding; TLS-03 gets a stalled-I/O test that hits the deadline. |
 
 #### Phase E as landed (2026-11-29)

@@ -255,32 +255,34 @@ pub fn handle_sync_request(
 
     // REPL-07: the replica's log must match ours below the join point,
     // or every event we ship extends a history we never had. A replica
-    // holding entries past our tail has diverged too: we will issue
-    // those sequences with our own payloads. Without a digest (the
-    // replica cannot vouch for its prefix, or predates the field), or
-    // when we cannot vouch for ours, there is nothing to compare.
-    if let Some(replica_digest) = request.prefix_digest {
-        let diverged = if request.since_seq > local_next {
-            Some(format!(
-                "replica's log reaches seq {} past the leader's tail {}",
-                request.since_seq, local_next
-            ))
-        } else {
-            match file.chain_digest_before(request.since_seq) {
-                Some(ours) if ours != replica_digest => Some(format!(
-                    "chain digest below seq {} differs: leader {ours:#018x}, replica {replica_digest:#018x}",
-                    request.since_seq
-                )),
-                _ => None,
-            }
-        };
-        if let Some(detail) = diverged {
-            return SyncRequestOutcome::Nack {
-                error_code: SyncNackError::Diverged,
-                leader_first_retained_seq,
-                detail,
-            };
+    // holding entries past our tail has diverged whether or not it can
+    // vouch for its prefix: we will issue those sequences with our own
+    // payloads. Otherwise, without a digest (the replica cannot vouch
+    // for its prefix, or predates the field), or when we cannot vouch
+    // for ours, there is nothing to compare.
+    let diverged = if request.since_seq > local_next {
+        Some(format!(
+            "replica's log reaches seq {} past the leader's tail {}",
+            request.since_seq, local_next
+        ))
+    } else {
+        match (
+            request.prefix_digest,
+            file.chain_digest_before(request.since_seq),
+        ) {
+            (Some(replica_digest), Some(ours)) if ours != replica_digest => Some(format!(
+                "chain digest below seq {} differs: leader {ours:#018x}, replica {replica_digest:#018x}",
+                request.since_seq
+            )),
+            _ => None,
         }
+    };
+    if let Some(detail) = diverged {
+        return SyncRequestOutcome::Nack {
+            error_code: SyncNackError::Diverged,
+            leader_first_retained_seq,
+            detail,
+        };
     }
 
     if request.since_seq >= local_next {
@@ -469,8 +471,15 @@ fn check_or_adopt_prefix(
         }),
         Some(_) => Ok(()),
         None => {
-            file.adopt_chain_anchor(local_next, theirs);
-            Ok(())
+            // A persistent file that cannot record the anchor takes
+            // nothing: appending would leave it holding entries with no
+            // anchor after a restart, unable to adopt one again. Refused,
+            // it stays empty and adopts on a later chunk.
+            file.adopt_chain_anchor(local_next, theirs)
+                .map(|_| ())
+                .map_err(|e| {
+                    ApplyError::AppendFailed(format!("could not persist the chain anchor: {e:?}"))
+                })
         }
     }
 }
@@ -950,8 +959,12 @@ mod tests {
         // declaration + the conditional clamp in code review.
     }
 
+    /// REPL-07: a replica whose log reaches past the leader's tail holds
+    /// sequences the leader will issue with its own payloads. That is a
+    /// divergence whether or not the replica can vouch for its prefix;
+    /// it used to get an empty "caught up" chunk.
     #[test]
-    fn since_seq_beyond_tail_returns_empty() {
+    fn since_seq_beyond_tail_is_diverged_even_without_a_digest() {
         let f = build_file("redex/beyond");
         append_n(&f, 3, "evt");
         let cid = channel_id_for("redex/beyond");
@@ -963,11 +976,10 @@ mod tests {
             class: Default::default(),
             prefix_digest: None,
         };
-        let SyncRequestOutcome::Response(resp) = handle_sync_request(&f, &req, cid) else {
-            panic!("expected Response");
+        let SyncRequestOutcome::Nack { error_code, .. } = handle_sync_request(&f, &req, cid) else {
+            panic!("a replica past the leader's tail must not be told it is caught up");
         };
-        assert!(resp.events.is_empty());
-        assert_eq!(resp.first_seq, 100);
+        assert_eq!(error_code, SyncNackError::Diverged);
     }
 
     // ────────────────────────────────────────────────────────────────

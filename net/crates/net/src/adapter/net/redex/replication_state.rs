@@ -80,9 +80,10 @@ pub enum TransitionSignal {
     PlacementDeselected,
     /// BUG_AUDIT_2026_11_14 REPL-07: the leader (or the replica's own
     /// check of the leader's chain digest) found this replica's log
-    /// diverged from the leader's. Drives `Replica → Idle` (or
-    /// `Candidate → Idle`, when an election started meanwhile) and
-    /// withdraws the chain advertisement: the replica is quarantined
+    /// diverged from the leader's. Drives `Replica → Idle`, or
+    /// `Candidate`/`Leader → Idle` when a role change raced the
+    /// detection, and withdraws the chain advertisement: the node is
+    /// quarantined
     /// until an operator rebuilds its log
     /// ([`ReplicationCoordinator::clear_divergence`](super::ReplicationCoordinator::clear_divergence)).
     DivergenceDetected,
@@ -190,7 +191,7 @@ impl StateTransition {
                 ReplicaRole::Idle,
                 TransitionSignal::PlacementDeselected,
             ) | (
-                ReplicaRole::Replica | ReplicaRole::Candidate,
+                ReplicaRole::Replica | ReplicaRole::Candidate | ReplicaRole::Leader,
                 ReplicaRole::Idle,
                 TransitionSignal::DivergenceDetected,
             )
@@ -523,8 +524,12 @@ mod tests {
     }
 
     #[test]
-    fn divergence_detected_drives_replica_or_candidate_to_idle_only() {
-        for from in [ReplicaRole::Replica, ReplicaRole::Candidate] {
+    fn divergence_detected_drives_any_active_role_to_idle_only() {
+        for from in [
+            ReplicaRole::Replica,
+            ReplicaRole::Candidate,
+            ReplicaRole::Leader,
+        ] {
             assert!(StateTransition::apply(
                 from,
                 ReplicaRole::Idle,
@@ -532,12 +537,6 @@ mod tests {
             )
             .is_ok());
         }
-        assert!(StateTransition::apply(
-            ReplicaRole::Leader,
-            ReplicaRole::Idle,
-            TransitionSignal::DivergenceDetected
-        )
-        .is_err());
         assert!(StateTransition::apply(
             ReplicaRole::Replica,
             ReplicaRole::Leader,

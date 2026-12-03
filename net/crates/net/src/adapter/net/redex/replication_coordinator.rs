@@ -362,12 +362,21 @@ impl ReplicationCoordinator {
             *slot = Some(divergence);
         }
         self.metrics.incr_divergence_detected();
-        if self.role() == ReplicaRole::Idle {
-            return Ok(());
-        }
-        self.transition_to(ReplicaRole::Idle, TransitionSignal::DivergenceDetected)
+        // The latch is set, so from here every transition except to Idle
+        // is refused (checked under `transition_lock`). A transition that
+        // was already past that check (an election completing, say) lands
+        // first; this one then takes the node from wherever it ended up.
+        // No role check outside the lock: it could race that transition.
+        match self
+            .transition_to(ReplicaRole::Idle, TransitionSignal::DivergenceDetected)
             .await
-            .map(|_| ())
+        {
+            Ok(_) => Ok(()),
+            // Already Idle: `Idle → Idle` is not a transition, and the
+            // latch keeps it there.
+            Err(CoordinatorError::Transition(_)) if self.role() == ReplicaRole::Idle => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Lift a quarantine (REPL-07), once an operator has rebuilt this
@@ -1220,5 +1229,39 @@ mod tests {
             before + 1,
             "announce_divergence_total must bump by exactly 1 on the failed withdraw"
         );
+    }
+
+    /// REPL-07 review: a quarantine that races a role change still ends
+    /// Idle, from Leader too, and nothing leaves Idle afterwards.
+    #[tokio::test]
+    async fn a_quarantine_reaches_idle_from_leader_and_holds() {
+        let (_sink, _registry, c) = build_coordinator();
+        for (role, signal) in [
+            (ReplicaRole::Replica, TransitionSignal::CapabilitySelected),
+            (ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats),
+            (ReplicaRole::Leader, TransitionSignal::ElectionWon),
+        ] {
+            c.transition_to(role, signal).await.unwrap();
+        }
+        let d = Divergence {
+            leader: 0x20,
+            below_seq: 3,
+        };
+        c.quarantine(d).await.unwrap();
+        assert_eq!(c.role(), ReplicaRole::Idle);
+        assert_eq!(c.divergence(), Some(d));
+        // A second quarantine while Idle is a no-op, not an error.
+        c.quarantine(Divergence {
+            leader: 0x30,
+            below_seq: 9,
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.divergence(), Some(d));
+        assert!(matches!(
+            c.transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+                .await,
+            Err(CoordinatorError::Quarantined(_))
+        ));
     }
 }

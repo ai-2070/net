@@ -2178,10 +2178,13 @@ async fn quarantine_diverged(
         tracing::warn!(error = ?e, "replication: quarantine transition failed; the divergence is still recorded");
     }
     clear_leader_belief_and_tokens(&state.tracker, &state.outstanding);
-    if let (Some(p), Some(resolver)) = (&state.placement, &inputs.replica_resolver) {
-        if !p.withdrawn.swap(true, AtomicOrdering::AcqRel) {
-            resolver.withdraw_candidate().await;
-        }
+    // Leave the candidate pool for the quarantine only. `on_tick` skips
+    // placement while quarantined, so nothing re-announces candidacy; once
+    // `clear_divergence` lifts it, `resolve_placement` runs again and
+    // `ensure_candidate` re-announces. The permanent `withdrawn` flag
+    // (disk pressure) is not touched.
+    if let Some(resolver) = &inputs.replica_resolver {
+        resolver.withdraw_candidate().await;
     }
     tracing::error!(
         channel = %inputs.channel.channel_name,
@@ -2286,8 +2289,9 @@ async fn handle_disk_pressure(
 /// accounting. Header + per-event overhead per `replication.rs`'s
 /// `to_bytes` shape.
 fn estimate_response_bytes(resp: &SyncResponse) -> u64 {
-    // Header: 3 + 32 + 8 + 4 = 47 bytes.
-    let mut bytes: u64 = 47;
+    // Header: 3 + 32 + 8 + 4 = 47 bytes, plus the optional 8-byte
+    // `prev_digest` trailer (REPL-07).
+    let mut bytes: u64 = 47 + if resp.prev_digest.is_some() { 8 } else { 0 };
     for ev in &resp.events {
         // event_seq u64 + payload_len u32 + payload bytes.
         bytes += 8 + 4 + ev.payload.len() as u64;
@@ -5149,5 +5153,96 @@ mod tests {
             })
         );
         assert_eq!(coord.role(), ReplicaRole::Idle);
+    }
+
+    #[derive(Default)]
+    struct CountingResolver {
+        ensures: std::sync::atomic::AtomicU64,
+        withdraws: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::replication_placement::ReplicaSetResolver for CountingResolver {
+        fn resolve(&self) -> Vec<NodeId> {
+            vec![0x10, 0x20]
+        }
+        fn factor(&self) -> usize {
+            2
+        }
+        fn settle_window(&self) -> Duration {
+            Duration::ZERO
+        }
+        async fn ensure_candidate(&self) {
+            self.ensures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn withdraw_candidate(&self) {
+            self.withdraws
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// REPL-07 review: with dynamic placement, a quarantined replica
+    /// leaves the candidate pool, and rejoins it once the operator lifts
+    /// the quarantine (it used to be withdrawn for good, like disk
+    /// pressure).
+    #[tokio::test]
+    async fn a_lifted_quarantine_rejoins_dynamic_placement() {
+        let resolver = Arc::new(CountingResolver::default());
+        let mut inputs = build_inputs(0x10, vec![0x10, 0x20], 60_000);
+        inputs.replica_resolver = Some(resolver.clone());
+        let (coord, _sink) = counted_replica_coordinator().await;
+        let mut state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        state.placement = Some(PlacementState {
+            set: Mutex::new(vec![0x10, 0x20]),
+            set_since: Mutex::new(tokio::time::Instant::now()),
+            withdrawn: AtomicBool::new(false),
+        });
+        quarantine_diverged(&inputs, &coord, &state, 0x20, 1).await;
+        assert_eq!(
+            resolver.withdraws.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let out: Arc<dyn ReplicationDispatcher> = Arc::new(RecorderDispatcher::default());
+        on_tick(&inputs, &coord, &out, &state).await;
+        assert_eq!(
+            resolver.ensures.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no candidacy while quarantined"
+        );
+        coord.clear_divergence();
+        on_tick(&inputs, &coord, &out, &state).await;
+        assert!(
+            resolver.ensures.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "a lifted quarantine re-announces candidacy"
+        );
+    }
+
+    #[test]
+    fn the_response_estimate_counts_the_digest_trailer() {
+        let resp = SyncResponse {
+            channel_id: channel_id_for("test/runtime"),
+            first_seq: 0,
+            leader_first_retained_seq: 0,
+            request_id: 0,
+            events: Vec::new(),
+            prev_digest: None,
+        };
+        let with = SyncResponse {
+            prev_digest: Some(1),
+            ..resp.clone()
+        };
+        assert_eq!(
+            estimate_response_bytes(&with),
+            estimate_response_bytes(&resp) + 8
+        );
+        assert_eq!(
+            with.to_bytes().len() - resp.to_bytes().len(),
+            8,
+            "the estimate tracks the encoding"
+        );
     }
 }

@@ -5,9 +5,11 @@
 //! Phase A scaffold of `docs/internal/plans/REDEX_DISTRIBUTED_PLAN.md`. Implements
 //! the byte layouts pinned in §2 of that plan:
 //!
-//! - `SyncRequest`   (`0x20`, replica → leader)  — 47 bytes, fixed.
+//! - `SyncRequest`   (`0x20`, replica → leader)  — 55, 56 or 64 bytes
+//!   (legacy, with the class byte, with the REPL-07 prefix digest).
 //! - `SyncResponse`  (`0x21`, leader → replica) — variable; bounded by
-//!   the matching request's `chunk_max`.
+//!   the matching request's `chunk_max`, plus an optional 8-byte
+//!   prev digest (REPL-07).
 //! - `SyncHeartbeat` (`0x22`, bidirectional)    — 52 bytes, fixed.
 //! - `SyncNack`      (`0x23`, leader → replica) — variable; carries
 //!   an optional UTF-8 diagnostic.
@@ -238,8 +240,9 @@ pub struct SyncEvent {
 }
 
 /// Replica → leader: pull request for events
-/// `[since_seq, since_seq + chunk_max)`. 55 bytes (v0.2 legacy)
-/// or 56 bytes (v0.3 Phase D with trailing class byte).
+/// `[since_seq, since_seq + chunk_max)`. 55 bytes (v0.2 legacy),
+/// 56 bytes (v0.3 Phase D with trailing class byte), or 64 bytes
+/// with the trailing REPL-07 prefix digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncRequest {
     /// 32-byte BLAKE2s hash of the channel name.
@@ -459,9 +462,9 @@ fn get_channel_id(cursor: &mut &[u8]) -> ChannelId {
 // ============================================================================
 
 impl SyncRequest {
-    /// Serialize to bytes. v0.3 Phase D senders always emit
-    /// [`SYNC_REQUEST_SIZE_V2_CLASS`] (56 bytes) — the trailing
-    /// class byte is the only delta from the v0.2 layout.
+    /// Serialize to bytes: [`SYNC_REQUEST_SIZE_V2_CLASS`] (56 bytes),
+    /// or [`SYNC_REQUEST_SIZE_V3_DIGEST`] (64 bytes) when a
+    /// [`prefix_digest`](Self::prefix_digest) is present.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(SYNC_REQUEST_SIZE_V3_DIGEST);
         put_header(&mut buf, DISPATCH_SYNC_REQUEST);
@@ -479,9 +482,10 @@ impl SyncRequest {
         buf
     }
 
-    /// Deserialize from bytes. Accepts both v0.2 (55 bytes) and
-    /// v0.3 Phase D (56 bytes) frames — a v0.2 frame missing
-    /// the trailing class byte decodes as
+    /// Deserialize from bytes. Accepts v0.2 (55 bytes), v0.3 Phase D
+    /// (56 bytes) and REPL-07 (64 bytes) frames. A frame without the
+    /// 8-byte trailer decodes with `prefix_digest = None`; a v0.2 frame
+    /// missing the trailing class byte decodes as
     /// [`BandwidthClass::Foreground`](super::bandwidth::BandwidthClass::Foreground)
     /// for backward compat. An unknown class discriminant value
     /// (forward-compat) also decodes as `Foreground` — see
@@ -532,7 +536,8 @@ pub const SYNC_RESPONSE_FIXED_BYTES: usize = 3 + 32 + 8 + 8 + 8 + 4 + 8;
 
 impl SyncResponse {
     /// Serialize to bytes. Variable size: header + 32 + 8 + 8 + 8 +
-    /// 4 + Σ(8 + 4 + payload.len()) over events.
+    /// 4 + Σ(8 + 4 + payload.len()) over events, + 8 when
+    /// [`prev_digest`](Self::prev_digest) is present (REPL-07).
     /// (R-23: added 8 bytes for `request_id` echo.)
     pub fn to_bytes(&self) -> Vec<u8> {
         // Cap the pre-allocation against `u32::MAX` — `event_count`

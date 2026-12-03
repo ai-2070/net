@@ -57,13 +57,13 @@ Three ways to give the two sides something comparable:
 
 ## Wire
 
-- **`SyncRequest`.** Gains an optional trailing `prefix_digest: Option<u64>`, `H(since_seq - 1)`. A 56-byte frame is the current v0.3 shape, and a longer one carries the digest. An old replica sends none, and the leader skips the check.
+- **`SyncRequest`.** Gains an optional trailing `prefix_digest: Option<u64>`, `H(since_seq - 1)`. *As built, so does `SyncResponse` (`prev_digest`, the leader's digest below `first_seq`).* A 56-byte frame is the current v0.3 shape, and a longer one carries the digest. An old replica sends none, and the leader skips the check.
 - **`SyncNack`.** Gains `Diverged = 6`, with `detail` carrying the leader's digest. A replica that predates the variant fails to decode the NACK and drops it, the same convention REPL-01 used for `EventTooLarge = 5`.
 - **Retention.** A request whose `since_seq - 1` is below the leader's first retained sequence is answered with `BadRange`, as today. The replica re-anchors at the leader's first retained entry, using the anchor digest the leader keeps.
 
 ## Storage (D2)
 
-- **Index format.** Each index entry gains `H(n)`, 8 bytes, alongside the existing 20-byte entry, or a parallel `.chain` file so the existing index format is untouched. Recommendation: the parallel file. Existing persistent files have none, and it can be built by one scan on open.
+- **Index format.** Each index entry gains `H(n)`, 8 bytes, alongside the existing 20-byte entry, or a parallel `.chain` file so the existing index format is untouched. Recommendation: the parallel file. Existing persistent files have none, and it can be built by one scan on open. *As built: the per-entry digests are always rebuilt by that scan; the only stored value is the anchor, the one digest a scan cannot recompute. A persistent file whose prefix was evicted before the sidecar existed has no anchor and is not checked.*
 - **Heap segments.** These keep `H` in memory beside the index.
 - **Retention.** A sweep records `H(first_retained - 1)` as the anchor before it drops entries.
 
@@ -71,16 +71,16 @@ Three ways to give the two sides something comparable:
 
 | Slice | Content | Proof |
 |---|---|---|
-| R7a | The D2 digest: computed on append, rebuilt on open, kept across retention. | Two files with the same events have equal `H` at every sequence; one changed event changes every later `H`. Reopening a persistent file rebuilds the same `H`. |
-| R7b | The wire field and the leader check (a `Diverged` NACK), plus the verifying request on following a new leader. | The audit's scenario: `[a0]` and `[b0, b1]`, heal, B wins. A is told `Diverged` and does not append `b1`. Also the equal-tail case. |
-| R7c | P1 quarantine on the replica: no reads, no advertisement, and the typed state. | After `Diverged`, A neither serves reads nor appears in `find_chain_holders`, and the metric is set. |
-| R7d (optional) | P2: `RedexFile::truncate_from(seq)` for heap and disk, and rebuild behind `on_divergence = Rebuild`. | After the rebuild, A's log is identical to B's, the dropped entries are reported, and a persistent file survives a reopen. |
+| R7a ✅ `9d3e172a1` (2026-12-02) | The D2 digest: computed on append, rebuilt on open, kept across retention. *As built: only the anchor is stored; per-entry digests are rebuilt on open.* | Two files with the same events have equal `H` at every sequence; one changed event changes every later `H`. Reopening a persistent file rebuilds the same `H`. |
+| R7b ✅ `28ce2066b` (2026-12-02) | The wire field and the leader check (a `Diverged` NACK), plus the verifying request on following a new leader. *As built: the response carries the leader's digest too, checked or adopted by the replica; a replica past the leader's tail is diverged.* | The audit's scenario: `[a0]` and `[b0, b1]`, heal, B wins. A is told `Diverged` and does not append `b1`. Also the equal-tail case. |
+| R7c ✅ `444b63330` (2026-12-02) | P1 quarantine on the replica: no reads, no advertisement, and the typed state. *As built: remote reads stop (the advertisement is withdrawn); local readers are not blocked and check `ReplicationChannelStatus::diverged`.* | After `Diverged`, A neither serves reads nor appears in `find_chain_holders`, and the metric is set. |
+| R7d (optional, open) | P2: `RedexFile::truncate_from(seq)` for heap and disk, and rebuild behind `on_divergence = Rebuild`. | After the rebuild, A's log is identical to B's, the dropped entries are reported, and a persistent file survives a reopen. |
 
-## Decisions for the maintainer
+## Decisions (maintainer, 2026-12-01)
 
-1. **Detection:** D2, the rolling digest (recommended), or D1 as a stopgap only?
-2. **Policy:** P1 quarantine as the default (recommended), with P2 automatic rebuild as an opt-in. Or P2 as the default?
-3. **Storage:** a parallel `.chain` file (recommended) or a widened index entry?
+1. **Detection:** D2, the rolling digest.
+2. **Policy:** P1 quarantine as the default; P2 automatic rebuild later, as an opt-in.
+3. **Storage:** a separate file, not a widened index entry. *As built, it holds only the anchor (`chain`, one per generation).*
 
 ## Not in scope
 

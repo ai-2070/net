@@ -125,23 +125,22 @@ pub(super) struct RecoveredSegment {
 /// File name of a generation's chain-anchor sidecar (REPL-07).
 const CHAIN_ANCHOR_FILE: &str = "chain";
 
-/// Read a generation's chain-anchor sidecar. `None` when it is missing
-/// or does not validate (logged).
-fn read_chain_anchor(gen_dir: &Path) -> Option<ChainAnchor> {
+/// Read a generation's chain-anchor sidecar. `Ok(None)` when it is
+/// missing or does not validate (logged). An I/O error is returned, not
+/// read as absence: the open may publish a fresh generation, which would
+/// then lose an anchor that a retry could still read.
+fn read_chain_anchor(gen_dir: &Path) -> Result<Option<ChainAnchor>, RedexError> {
     let path = gen_dir.join(CHAIN_ANCHOR_FILE);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "redex: unreadable chain-anchor sidecar; ignoring");
-            return None;
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(RedexError::io(e)),
     };
     let anchor = decode_anchor(&bytes);
     if anchor.is_none() {
         tracing::warn!(path = %path.display(), "redex: corrupt chain-anchor sidecar; ignoring");
     }
-    anchor
+    Ok(anchor)
 }
 
 /// Write `anchor` as `dir`'s chain-anchor sidecar and sync it.
@@ -669,7 +668,7 @@ impl DiskSegment {
             }
         }
         let recovered_seq_floor = read_seq_floor(&live_dir);
-        let recovered_chain_anchor = read_chain_anchor(&live_dir);
+        let recovered_chain_anchor = read_chain_anchor(&live_dir)?;
 
         let idx_file = OpenOptions::new()
             .create(true)
@@ -756,8 +755,11 @@ impl DiskSegment {
             let ts = timestamps
                 .take()
                 .unwrap_or_else(|| vec![now_ns_disk(); index.len()]);
-            // Recovery only ever drops entries from the tail, so the
-            // prefix the anchor summarises is unchanged.
+            // The anchor summarises entries below the first retained one,
+            // which recovery never brings back. It carries over as is; the
+            // file layer trusts it only if its seq still names the first
+            // retained entry, and a mid-file entry recovery dropped shows
+            // up as a chain that no longer matches the leader's.
             disk.compact_to(&index, &ts, 0, next_seq_floor, recovered_chain_anchor)?;
             tracing::warn!(
                 entries = index.len(),

@@ -57,8 +57,8 @@ The replication subprotocol partitions its payload via a single `dispatch_code: 
 
 | Code | Direction | Purpose | Size |
 |------|-----------|---------|------|
-| `0x20` `SYNC_REQUEST` | replica → leader | Replica asks for events `[since_seq, since_seq + chunk_max)` | 47 B (fixed) |
-| `0x21` `SYNC_RESPONSE` | leader → replica | Bounded chunk of in-order events | variable |
+| `0x20` `SYNC_REQUEST` | replica → leader | Replica asks for events `[since_seq, since_seq + chunk_max)` | 55 B (v0.2), 56 B (with class byte), 64 B (with prefix digest, REPL-07) |
+| `0x21` `SYNC_RESPONSE` | leader → replica | Bounded chunk of in-order events, optionally followed by an 8-byte prev digest (REPL-07) | variable |
 | `0x22` `SYNC_HEARTBEAT` | bidirectional | Liveness + tail-seq exchange | 52 B (fixed) |
 | `0x23` `SYNC_NACK` | leader → replica | Structured rejection (typed `error_code`) | variable |
 | `0x24..0x2F` | reserved | Future variants (range-bounded sync, parallel-stream sync, etc.) | — |
@@ -70,6 +70,8 @@ The replication subprotocol partitions its payload via a single `dispatch_code: 
 - `2` `BadRange` → trim local tail; retry from leader's first available `seq`.
 - `3` `Backpressure` → exponential backoff; same `SYNC_REQUEST`.
 - `4` `ChannelClosed` → withdraw replica role; emit metric.
+- `5` `EventTooLarge` → the event at `since_seq` exceeds what one `SYNC_RESPONSE` can carry; hold position and back off (REPL-01).
+- `6` `Diverged` → the replica's log disagrees with the leader's below `since_seq` (its prefix digest differs, or it reaches past the leader's tail); quarantine the replica (REPL-07).
 
 Silent stream close is reserved for transport-level failure only; every application-level rejection MUST surface as `SyncNack`.
 
