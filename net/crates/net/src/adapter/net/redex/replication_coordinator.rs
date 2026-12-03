@@ -351,8 +351,10 @@ impl ReplicationCoordinator {
     /// until [`Self::clear_divergence`]. Nothing in the local log is
     /// discarded: rebuilding it is an operator decision.
     ///
-    /// Idempotent: a second call while quarantined keeps the first
-    /// divergence and does nothing.
+    /// Idempotent: a repeat call keeps the first divergence and does not
+    /// count it again. It still drives the move to `Idle`, which
+    /// finishes an earlier call that was cancelled before its transition
+    /// ran; when the node is already `Idle` that is a no-op.
     pub async fn quarantine(&self, divergence: Divergence) -> Result<(), CoordinatorError> {
         // Keep the first divergence, but always (re)drive the transition: a
         // first call cancelled while it waited on `transition_lock` left the
@@ -1285,8 +1287,10 @@ mod tests {
             leader: 0x20,
             below_seq: 3,
         };
-        // Simulate the cancelled call: the latch is set, the role is not.
+        // Simulate the cancelled call: the latch is set and counted (both
+        // happen before its transition is awaited), the role is not.
         *c.divergence.lock() = Some(first);
+        c.metrics().incr_divergence_detected();
         assert_eq!(c.role(), ReplicaRole::Replica);
         c.quarantine(Divergence {
             leader: 0x30,
@@ -1296,5 +1300,12 @@ mod tests {
         .unwrap();
         assert_eq!(c.role(), ReplicaRole::Idle);
         assert_eq!(c.divergence(), Some(first));
+        assert_eq!(
+            c.metrics()
+                .divergence_detected_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the repeat call must not count the divergence again"
+        );
     }
 }
