@@ -87,6 +87,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use super::super::channel::ChannelName;
+use super::chain::{decode_anchor, encode_anchor, ChainAnchor};
 use super::entry::{RedexEntry, REDEX_ENTRY_SIZE};
 use super::error::RedexError;
 
@@ -112,6 +113,48 @@ pub(super) struct RecoveredSegment {
     /// followed by a reopen restarted allocation at 0 and re-issued
     /// sequence numbers that cursors, tokens and checkpoints already named.
     pub next_seq_floor: u64,
+    /// The generation's chain anchor (REPL-07): the digest of every entry
+    /// below its first retained one, written by the compaction that
+    /// evicted them. `None` when the generation has none (never
+    /// compacted, or compacted before the sidecar existed) or it does not
+    /// validate. The file layer checks that its `seq` matches the first
+    /// retained position before trusting it.
+    pub chain_anchor: Option<ChainAnchor>,
+}
+
+/// File name of a generation's chain-anchor sidecar (REPL-07).
+const CHAIN_ANCHOR_FILE: &str = "chain";
+
+/// Read a generation's chain-anchor sidecar. `Ok(None)` when it is
+/// missing or does not validate (logged). An I/O error is returned, not
+/// read as absence: the open may publish a fresh generation, which would
+/// then lose an anchor that a retry could still read.
+fn read_chain_anchor(gen_dir: &Path) -> Result<Option<ChainAnchor>, RedexError> {
+    let path = gen_dir.join(CHAIN_ANCHOR_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            tracing::error!(error = %e, path = %path.display(), "redex: unreadable chain-anchor sidecar; failing open");
+            return Err(RedexError::io(e));
+        }
+    };
+    let anchor = decode_anchor(&bytes);
+    if anchor.is_none() {
+        tracing::warn!(path = %path.display(), "redex: corrupt chain-anchor sidecar; ignoring");
+    }
+    Ok(anchor)
+}
+
+/// Write `anchor` as `dir`'s chain-anchor sidecar and sync it.
+fn write_chain_anchor_file(path: &Path, anchor: ChainAnchor) -> std::io::Result<()> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(&encode_anchor(anchor))?;
+    f.sync_all()
 }
 
 /// File name of a generation's sequence-floor sidecar (PERSIST-01).
@@ -628,6 +671,7 @@ impl DiskSegment {
             }
         }
         let recovered_seq_floor = read_seq_floor(&live_dir);
+        let recovered_chain_anchor = read_chain_anchor(&live_dir)?;
 
         let idx_file = OpenOptions::new()
             .create(true)
@@ -714,7 +758,12 @@ impl DiskSegment {
             let ts = timestamps
                 .take()
                 .unwrap_or_else(|| vec![now_ns_disk(); index.len()]);
-            disk.compact_to(&index, &ts, 0, next_seq_floor)?;
+            // The anchor summarises entries below the first retained one,
+            // which recovery never brings back. It carries over as is; the
+            // file layer trusts it only if its seq still names the first
+            // retained entry, and a mid-file entry recovery dropped shows
+            // up as a chain that no longer matches the leader's.
+            disk.compact_to(&index, &ts, 0, next_seq_floor, recovered_chain_anchor)?;
             tracing::warn!(
                 entries = index.len(),
                 generation = disk.live_gen.load(Ordering::Acquire),
@@ -738,6 +787,7 @@ impl DiskSegment {
             payload_bytes,
             timestamps,
             next_seq_floor: recovered_seq_floor,
+            chain_anchor: recovered_chain_anchor,
         })
     }
 
@@ -836,6 +886,19 @@ impl DiskSegment {
     /// on every platform).
     fn live_gen_path(&self, file_name: &str) -> PathBuf {
         gen_dir(&self.dir, self.live_gen.load(Ordering::Acquire)).join(file_name)
+    }
+
+    /// Record `anchor` as the live generation's chain anchor (REPL-07),
+    /// for a file that adopted one from its leader. Written to a
+    /// temporary name and renamed into place, so a crash leaves either
+    /// the old sidecar or the new one. The caller holds the file's
+    /// state lock, which also serializes `compact_to`.
+    pub(super) fn write_chain_anchor(&self, anchor: ChainAnchor) -> Result<(), RedexError> {
+        let dir = gen_dir(&self.dir, self.live_gen.load(Ordering::Acquire));
+        let tmp = dir.join("chain.tmp");
+        write_chain_anchor_file(&tmp, anchor).map_err(RedexError::io)?;
+        durable_rename(&tmp, &dir.join(CHAIN_ANCHOR_FILE)).map_err(RedexError::io)?;
+        fsync_dir(&dir).map_err(RedexError::io)
     }
 
     /// Test-only: live generation number. Lets tests construct
@@ -1439,6 +1502,7 @@ impl DiskSegment {
         surviving_timestamps: &[u64],
         dat_base: u64,
         next_seq_floor: u64,
+        chain_anchor: Option<ChainAnchor>,
     ) -> Result<(), RedexError> {
         // Refuse compact against a poisoned segment. The flag
         // is set by the partial-write rollback paths when they
@@ -1562,6 +1626,13 @@ impl DiskSegment {
             f.write_all(&encode_seq_floor(next_seq_floor))
                 .map_err(RedexError::io)?;
             f.sync_all().map_err(RedexError::io)?;
+        }
+        // REPL-07: the chain digest of the entries this compaction
+        // evicts, so the surviving entries' digests can be rebuilt on
+        // the next open. Same durability as the seq floor.
+        if let Some(anchor) = chain_anchor {
+            write_chain_anchor_file(&next_dir.join(CHAIN_ANCHOR_FILE), anchor)
+                .map_err(RedexError::io)?;
         }
         {
             let mut f = OpenOptions::new()
@@ -3054,7 +3125,7 @@ mod tests {
         let dat_base = entries[2].payload_offset as u64;
         recovered
             .disk
-            .compact_to(&surviving, &surviving_ts, dat_base, 0)
+            .compact_to(&surviving, &surviving_ts, dat_base, 0, None)
             .unwrap();
 
         let live = recovered.disk.live_dir();
@@ -3496,7 +3567,9 @@ mod tests {
             offset += p.len() as u32;
         }
         r.disk.sync().unwrap();
-        r.disk.compact_to(&entries, &[100, 101, 102], 0, 3).unwrap();
+        r.disk
+            .compact_to(&entries, &[100, 101, 102], 0, 3, None)
+            .unwrap();
         assert_eq!(r.disk.live_gen(), FIRST_GENERATION + 1);
         let live = r.disk.live_dir();
         drop(r);
@@ -3591,7 +3664,9 @@ mod tests {
         let e = RedexEntry::new_heap(0, 0, p.len() as u32, 0, payload_checksum(p));
         r.disk.append_entry_at(&e, p, 1).unwrap();
         r.disk.sync().unwrap();
-        r.disk.compact_to(&[], &[], p.len() as u64, 7).unwrap();
+        r.disk
+            .compact_to(&[], &[], p.len() as u64, 7, None)
+            .unwrap();
         drop(r);
 
         let reopened = DiskSegment::open(&base, &name, 0, 0).unwrap();
@@ -3838,7 +3913,7 @@ mod tests {
         let surviving_ts = vec![3_000u64];
         recovered
             .disk
-            .compact_to(&surviving, &surviving_ts, third_dat_base, 0)
+            .compact_to(&surviving, &surviving_ts, third_dat_base, 0, None)
             .unwrap();
 
         // Worker handles must now reflect the compacted file sizes.
@@ -4081,7 +4156,7 @@ mod tests {
         let surviving_ts = vec![3_000u64];
         recovered
             .disk
-            .compact_to(&surviving, &surviving_ts, third_dat_base, 0)
+            .compact_to(&surviving, &surviving_ts, third_dat_base, 0, None)
             .expect("happy path compact must succeed");
 
         // After successful compact, every cached file slot must
@@ -4192,7 +4267,7 @@ mod tests {
 
         let err = recovered
             .disk
-            .compact_to(&[], &[], 0, 0)
+            .compact_to(&[], &[], 0, 0, None)
             .expect_err("poisoned segment must refuse compact_to");
         assert!(
             format!("{}", err).contains("poisoned"),
@@ -4640,7 +4715,7 @@ mod tests {
         recovered.disk.append_entry_at(&e, payload, 1).unwrap();
         recovered.disk.sync().unwrap();
         let surviving = vec![*recovered.index.first().unwrap_or(&e)];
-        let _ = recovered.disk.compact_to(&surviving, &[1], 0, 0);
+        let _ = recovered.disk.compact_to(&surviving, &[1], 0, 0, None);
         // We don't actually care whether compact succeeded; only
         // that there's a v<live>/ directory we can corrupt the
         // manifest to test against.
@@ -4813,7 +4888,7 @@ mod tests {
 
         // Compact: surviving = the one entry, dat_base = 0.
         let surviving = vec![e];
-        r.disk.compact_to(&surviving, &[11], 0, 0).unwrap();
+        r.disk.compact_to(&surviving, &[11], 0, 0, None).unwrap();
 
         // Generation rolled by exactly one.
         assert_eq!(r.disk.live_gen(), FIRST_GENERATION + 1);
@@ -4853,7 +4928,7 @@ mod tests {
         r.disk.sync().unwrap();
 
         // Compact rolls v1 -> v2 and sweeps v1.
-        r.disk.compact_to(&[e1], &[100], 0, 0).unwrap();
+        r.disk.compact_to(&[e1], &[100], 0, 0, None).unwrap();
         assert_eq!(r.disk.live_gen(), FIRST_GENERATION + 1);
 
         // Append once more so v2 has a meaningful tail. Then
@@ -5098,7 +5173,7 @@ mod tests {
         // correctly fail compact, which isn't what we're testing).
         super::arm_fsync_dir_failure_at(2);
 
-        r.disk.compact_to(&[e], &[5], 0, 0).expect(
+        r.disk.compact_to(&[e], &[5], 0, 0, None).expect(
             "compact_to must report success when fsync_dir fails \
              AFTER the manifest rename succeeded",
         );

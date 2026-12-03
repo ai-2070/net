@@ -18,6 +18,7 @@
 //! integration land in later phases.
 
 mod bandwidth;
+mod chain;
 mod config;
 #[cfg(feature = "redex-disk")]
 mod disk;
@@ -62,7 +63,7 @@ pub use replication::{
     SyncResponse, WireError as ReplicationWireError, DISPATCH_REPLICA_SYNC_RESERVED_END,
     DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
     SUBPROTOCOL_REDEX, SYNC_HEARTBEAT_SIZE, SYNC_NACK_DETAIL_MAX, SYNC_REQUEST_SIZE,
-    SYNC_REQUEST_SIZE_V2_CLASS,
+    SYNC_REQUEST_SIZE_V2_CLASS, SYNC_REQUEST_SIZE_V3_DIGEST,
 };
 pub use replication_budget::{BandwidthBudget, BACKGROUND_STARVE_WINDOW_DEFAULT};
 pub use replication_catchup::{
@@ -76,7 +77,7 @@ pub use replication_config::{
     REPLICATION_FACTOR_DEFAULT, REPLICATION_FACTOR_MAX, REPLICATION_FACTOR_MIN,
 };
 pub use replication_coordinator::{
-    ChainTagSink, ChannelIdentity, CoordinatorError, ReplicaTransitionEvent,
+    ChainTagSink, ChannelIdentity, CoordinatorError, Divergence, ReplicaTransitionEvent,
     ReplicaTransitionObserver, ReplicationCoordinator,
 };
 pub use replication_election::{elect, ElectionOutcome};

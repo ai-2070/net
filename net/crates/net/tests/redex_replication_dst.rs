@@ -355,6 +355,8 @@ impl VirtualCluster {
                 chunk_max_bytes: DST_CHUNK_MAX_BYTES,
                 now: self.now,
                 default_bandwidth_class: self.default_bandwidth_class,
+                prefix_digest: None,
+                verify_leader: false,
             })
         };
 
@@ -1107,6 +1109,8 @@ fn wall_clock_ms_is_deterministic_function_of_step_counter() {
                 chunk_max_bytes: DST_CHUNK_MAX_BYTES,
                 now: cluster.now,
                 default_bandwidth_class: cluster.default_bandwidth_class,
+                prefix_digest: None,
+                verify_leader: false,
             });
             for msg in outcome.outbound {
                 if let OutboundMessage::Heartbeat { msg, .. } = msg {

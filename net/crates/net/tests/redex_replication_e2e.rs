@@ -1310,3 +1310,35 @@ async fn reopening_a_channel_never_drops_its_candidacy() {
     }
     redex.close_file(&name).ok();
 }
+
+/// REPL-07 review: a resolver that withdrew its candidacy (a quarantine)
+/// and later re-claimed it (the quarantine lifted) must still release the
+/// tag when it is dropped without a graceful shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reclaimed_candidacy_is_released_when_its_resolver_drops() {
+    use net::adapter::net::redex::{MeshReplicaPlacement, ReplicaSetResolver};
+    let node = build_node().await;
+    node.start();
+    let name = cn("repl/reclaim");
+    let cid = net::adapter::net::redex::ChannelId::from_name(&name);
+    let resolver = MeshReplicaPlacement::new(
+        node.clone(),
+        name,
+        1,
+        false,
+        &std::collections::BTreeMap::new(),
+    );
+    resolver.ensure_candidate().await;
+    assert!(node.advertises_replica_candidate(cid.as_bytes()));
+    resolver.withdraw_candidate().await;
+    assert!(!node.advertises_replica_candidate(cid.as_bytes()));
+    resolver.ensure_candidate().await;
+    assert!(node.advertises_replica_candidate(cid.as_bytes()));
+    drop(resolver);
+    wait_until(
+        5,
+        "a dropped resolver left its re-claimed candidacy advertised",
+        || !node.advertises_replica_candidate(cid.as_bytes()),
+    )
+    .await;
+}

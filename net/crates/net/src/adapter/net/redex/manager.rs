@@ -108,6 +108,11 @@ pub struct ReplicationChannelStatus {
     /// view is canonical; replica views catch up via the heartbeat
     /// cycle.
     pub tail_seq: u64,
+    /// Set when this node's replica log was found diverged from its
+    /// leader's and the channel is quarantined (REPL-07): an operator
+    /// must rebuild the log, then call
+    /// [`ReplicationCoordinator::clear_divergence`].
+    pub diverged: Option<super::replication_coordinator::Divergence>,
 }
 
 impl Drop for ReplicationWiring {
@@ -623,6 +628,7 @@ impl Redex {
                     channel_name: coordinator.channel().channel_name.clone(),
                     role: coordinator.role(),
                     tail_seq: coordinator.tail_seq(),
+                    diverged: coordinator.divergence(),
                 }
             })
             .collect();

@@ -183,6 +183,23 @@ pub enum CoordinatorError {
     /// state until the next successful announce.
     #[error("chain-tag side-effect failed: {0}")]
     TagSink(#[source] AdapterError),
+    /// This replica's log diverged from its leader's (REPL-07) and it
+    /// is quarantined: every transition except to `Idle` is refused
+    /// until [`ReplicationCoordinator::clear_divergence`].
+    #[error("replica quarantined: its log diverged from leader {:#x} below seq {}", .0.leader, .0.below_seq)]
+    Quarantined(Divergence),
+}
+
+/// A replica log found diverged from its leader's (BUG_AUDIT_2026_11_14
+/// REPL-07), as recorded by [`ReplicationCoordinator::quarantine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Divergence {
+    /// The leader whose log disagreed with ours.
+    pub leader: u64,
+    /// The join point at which it was detected: the two logs differ
+    /// somewhere below this sequence (or ours reaches past the
+    /// leader's tail).
+    pub below_seq: u64,
 }
 
 /// Stable identity for a replicated channel. The
@@ -219,6 +236,15 @@ pub struct ReplicationCoordinator {
     sink: Arc<dyn ChainTagSink>,
     metrics: Arc<ChannelMetricsAtomic>,
     state: Mutex<ReplicaRole>,
+    /// Count of applied transitions. The replication runtime pairs it
+    /// with the leader a replica last verified its log against
+    /// (REPL-07), so any role change, however brief, forces a fresh
+    /// check.
+    transitions: AtomicU64,
+    /// Set when this replica's log was found diverged from its leader's
+    /// (REPL-07). While set, the coordinator stays `Idle`: no
+    /// replication, no chain advertisement, no candidacy.
+    divergence: Mutex<Option<Divergence>>,
     tail_seq: AtomicU64,
     /// Serializes the entire `transition_to` body — state update +
     /// metric bumps + chain-tag side effect — so two racing
@@ -265,6 +291,8 @@ impl ReplicationCoordinator {
             sink,
             metrics,
             state: Mutex::new(ReplicaRole::Idle),
+            transitions: AtomicU64::new(0),
+            divergence: Mutex::new(None),
             tail_seq: AtomicU64::new(0),
             transition_lock: tokio::sync::Mutex::new(()),
             advertisement_stale: AtomicBool::new(false),
@@ -300,6 +328,72 @@ impl ReplicationCoordinator {
     /// may change immediately after the lock releases.
     pub fn role(&self) -> ReplicaRole {
         *self.state.lock()
+    }
+
+    /// How many transitions this coordinator has applied. Changes on
+    /// every role change, including a quick `Replica → Candidate →
+    /// Replica` the current role alone would not reveal.
+    pub fn transition_count(&self) -> u64 {
+        self.transitions.load(Ordering::Acquire)
+    }
+
+    /// The divergence this replica is quarantined for, if any
+    /// (REPL-07).
+    pub fn divergence(&self) -> Option<Divergence> {
+        *self.divergence.lock()
+    }
+
+    /// Quarantine this replica: its log diverged from its leader's
+    /// (REPL-07). Records `divergence`, counts it, and moves to `Idle`
+    /// (withdrawing the chain advertisement, so holder discovery and
+    /// remote reads stop selecting this node). Every later transition
+    /// out of `Idle` is refused with [`CoordinatorError::Quarantined`]
+    /// until [`Self::clear_divergence`]. Nothing in the local log is
+    /// discarded: rebuilding it is an operator decision.
+    ///
+    /// Idempotent: a repeat call keeps the first divergence and does not
+    /// count it again. It still drives the move to `Idle`, which
+    /// finishes an earlier call that was cancelled before its transition
+    /// ran; when the node is already `Idle` that is a no-op.
+    pub async fn quarantine(&self, divergence: Divergence) -> Result<(), CoordinatorError> {
+        // Keep the first divergence, but always (re)drive the transition: a
+        // first call cancelled while it waited on `transition_lock` left the
+        // latch set with the role unchanged, and a repeat call must finish
+        // the job rather than return early.
+        let first = {
+            let mut slot = self.divergence.lock();
+            let first = slot.is_none();
+            if first {
+                *slot = Some(divergence);
+            }
+            first
+        };
+        if first {
+            self.metrics.incr_divergence_detected();
+        }
+        // The latch is set, so from here every transition except to Idle
+        // is refused (checked under `transition_lock`). A transition that
+        // was already past that check (an election completing, say) lands
+        // first; this one then takes the node from wherever it ended up.
+        // No role check outside the lock: it could race that transition.
+        match self
+            .transition_to(ReplicaRole::Idle, TransitionSignal::DivergenceDetected)
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Already Idle: `Idle → Idle` is not a transition, and the
+            // latch keeps it there.
+            Err(CoordinatorError::Transition(_)) if self.role() == ReplicaRole::Idle => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Lift a quarantine (REPL-07), once an operator has rebuilt this
+    /// node's log (for example by closing and unlinking the file so it
+    /// re-syncs from the leader). Returns the divergence it cleared. The
+    /// node stays `Idle` until placement selects it again.
+    pub fn clear_divergence(&self) -> Option<Divergence> {
+        self.divergence.lock().take()
     }
 
     /// Read the local `tail_seq`. The coordinator advances this
@@ -428,6 +522,12 @@ impl ReplicationCoordinator {
         // Drop it before the await — the sink call is async and
         // we don't want to hold a sync mutex across an await
         // point.
+        // REPL-07: a quarantined replica only ever goes to Idle.
+        if target != ReplicaRole::Idle {
+            if let Some(d) = *self.divergence.lock() {
+                return Err(CoordinatorError::Quarantined(d));
+            }
+        }
         let transition = {
             let mut state = self.state.lock();
             let from = *state;
@@ -442,6 +542,7 @@ impl ReplicationCoordinator {
             }
             let t = StateTransition::apply(from, target, signal)?;
             *state = target;
+            self.transitions.fetch_add(1, Ordering::AcqRel);
             t
         };
 
@@ -1136,6 +1237,75 @@ mod tests {
             after,
             before + 1,
             "announce_divergence_total must bump by exactly 1 on the failed withdraw"
+        );
+    }
+
+    /// REPL-07 review: a quarantine from Leader ends Idle, and nothing
+    /// leaves Idle afterwards.
+    #[tokio::test]
+    async fn a_quarantine_reaches_idle_from_leader_and_holds() {
+        let (_sink, _registry, c) = build_coordinator();
+        for (role, signal) in [
+            (ReplicaRole::Replica, TransitionSignal::CapabilitySelected),
+            (ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats),
+            (ReplicaRole::Leader, TransitionSignal::ElectionWon),
+        ] {
+            c.transition_to(role, signal).await.unwrap();
+        }
+        let d = Divergence {
+            leader: 0x20,
+            below_seq: 3,
+        };
+        c.quarantine(d).await.unwrap();
+        assert_eq!(c.role(), ReplicaRole::Idle);
+        assert_eq!(c.divergence(), Some(d));
+        // A second quarantine while Idle is a no-op, not an error.
+        c.quarantine(Divergence {
+            leader: 0x30,
+            below_seq: 9,
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.divergence(), Some(d));
+        assert!(matches!(
+            c.transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+                .await,
+            Err(CoordinatorError::Quarantined(_))
+        ));
+    }
+
+    /// REPL-07 review: a quarantine whose transition never ran (its future
+    /// was cancelled after the latch was set) is finished by the next
+    /// call, which keeps the first divergence and counts it once.
+    #[tokio::test]
+    async fn a_repeated_quarantine_finishes_an_interrupted_one() {
+        let (_sink, _registry, c) = build_coordinator();
+        c.transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .unwrap();
+        let first = Divergence {
+            leader: 0x20,
+            below_seq: 3,
+        };
+        // Simulate the cancelled call: the latch is set and counted (both
+        // happen before its transition is awaited), the role is not.
+        *c.divergence.lock() = Some(first);
+        c.metrics().incr_divergence_detected();
+        assert_eq!(c.role(), ReplicaRole::Replica);
+        c.quarantine(Divergence {
+            leader: 0x30,
+            below_seq: 9,
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.role(), ReplicaRole::Idle);
+        assert_eq!(c.divergence(), Some(first));
+        assert_eq!(
+            c.metrics()
+                .divergence_detected_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the repeat call must not count the divergence again"
         );
     }
 }

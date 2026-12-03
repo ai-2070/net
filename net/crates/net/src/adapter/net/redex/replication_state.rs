@@ -78,6 +78,15 @@ pub enum TransitionSignal {
     /// `Candidate` and `Leader` to `Idle`; withdraws the chain
     /// advertisement like every `* → Idle` transition.
     PlacementDeselected,
+    /// BUG_AUDIT_2026_11_14 REPL-07: the leader (or the replica's own
+    /// check of the leader's chain digest) found this replica's log
+    /// diverged from the leader's. Drives `Replica → Idle`, or
+    /// `Candidate`/`Leader → Idle` when a role change raced the
+    /// detection, and withdraws the chain advertisement: the node is
+    /// quarantined
+    /// until an operator rebuilds its log
+    /// ([`ReplicationCoordinator::clear_divergence`](super::ReplicationCoordinator::clear_divergence)).
+    DivergenceDetected,
 }
 
 /// Result of validating + applying a state transition.
@@ -181,6 +190,10 @@ impl StateTransition {
                 ReplicaRole::Replica | ReplicaRole::Candidate | ReplicaRole::Leader,
                 ReplicaRole::Idle,
                 TransitionSignal::PlacementDeselected,
+            ) | (
+                ReplicaRole::Replica | ReplicaRole::Candidate | ReplicaRole::Leader,
+                ReplicaRole::Idle,
+                TransitionSignal::DivergenceDetected,
             )
         );
         if !permitted {
@@ -508,5 +521,27 @@ mod tests {
         // Candidate→Replica, Leader→Idle, Replica→Idle, Idle→Idle.
         // Plus Candidate→Idle is reachable via ChannelClose. So 8.
         assert_eq!(valid_pairs, 8, "expected 8 reachable (from, to) pairs");
+    }
+
+    #[test]
+    fn divergence_detected_drives_any_active_role_to_idle_only() {
+        for from in [
+            ReplicaRole::Replica,
+            ReplicaRole::Candidate,
+            ReplicaRole::Leader,
+        ] {
+            assert!(StateTransition::apply(
+                from,
+                ReplicaRole::Idle,
+                TransitionSignal::DivergenceDetected
+            )
+            .is_ok());
+        }
+        assert!(StateTransition::apply(
+            ReplicaRole::Replica,
+            ReplicaRole::Leader,
+            TransitionSignal::DivergenceDetected
+        )
+        .is_err());
     }
 }

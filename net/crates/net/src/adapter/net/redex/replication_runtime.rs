@@ -682,6 +682,12 @@ struct RuntimeState {
     /// events are not on disk. Until a sync succeeds, the advertised
     /// tail is clamped here, and every tick retries the sync.
     durable_floor: Arc<AtomicU64>,
+    /// REPL-07: the leader this replica last had its log checked
+    /// against, with the coordinator's transition count at the time.
+    /// While it does not match the believed leader and the current
+    /// count, `tick` sends a verifying request even with nothing to
+    /// fetch.
+    verified: Arc<Mutex<Option<(NodeId, u64)>>>,
 }
 
 /// [`RuntimeState::durable_floor`]'s "no failed sync pending".
@@ -787,6 +793,7 @@ pub fn spawn_replication_runtime(
         backoff: Arc::new(Mutex::new(CatchupBackoff::new())),
         outstanding: Arc::new(Mutex::new(OutstandingRequests::new())),
         durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+        verified: Arc::new(Mutex::new(None)),
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -1087,6 +1094,9 @@ async fn bootstrap_replica(
                     .arm_leader_wait(tokio::time::Instant::now().into_std());
             }
         }
+        Err(CoordinatorError::Quarantined(d)) => {
+            tracing::warn!(divergence = ?d, "replication: bootstrap refused; replica is quarantined");
+        }
     }
 }
 
@@ -1152,6 +1162,7 @@ async fn on_tick(
         outstanding,
         placement: _,
         durable_floor: floor,
+        verified,
     } = state;
     // Source `now` from tokio's clock so the silence-detection
     // pass inside the tracker tick honors tokio::time::pause() in
@@ -1159,6 +1170,11 @@ async fn on_tick(
     // drives this on_tick call. Pre-fix std::Instant::now() kept
     // moving while virtual time was paused.
     let now = tokio::time::Instant::now().into_std();
+    // REPL-07: a quarantined replica takes no part until an operator
+    // lifts the quarantine: no placement, heartbeats or requests.
+    if coordinator.divergence().is_some() {
+        return;
+    }
     if !resolve_placement(inputs, coordinator, state).await {
         // Deselected this tick: the node is `Idle` now and has nothing
         // to emit.
@@ -1224,6 +1240,9 @@ async fn on_tick(
     // tip, not the one cached when the original transition failed.
     coordinator.reconcile_advertisement().await;
     let wall_clock_ms = (inputs.wall_clock_provider)();
+    // REPL-07: what this replica vouches for below its tail, stamped on
+    // its requests.
+    let prefix_digest = inputs.file.chain_digest_before(tail_seq);
     // R-10: capture `current_role` inside the same critical
     // section that holds the tracker lock so a concurrent
     // transition can't land between the role read and the
@@ -1240,6 +1259,10 @@ async fn on_tick(
         // never awaits. The captured value lives only inside this
         // closure — `tick()` consumes it via its outcome.
         let current_role = coordinator.role();
+        let generation = coordinator.transition_count();
+        let verify_leader = current_role == ReplicaRole::Replica
+            && t.believed_leader()
+                .is_some_and(|leader| *verified.lock() != Some((leader, generation)));
         let outcome = tick(TickInputs {
             self_node_id: inputs.self_node_id,
             current_role,
@@ -1251,6 +1274,8 @@ async fn on_tick(
             chunk_max_bytes: SYNC_REQUEST_CHUNK_MAX_DEFAULT,
             now,
             default_bandwidth_class: inputs.default_bandwidth_class,
+            prefix_digest,
+            verify_leader,
         });
         let lag = observe_lag(current_role, &replica_set, inputs.self_node_id, &t, now);
         (outcome, lag)
@@ -1398,6 +1423,13 @@ async fn on_tick(
                         );
                         clear_leader_belief_and_tokens(tracker, outstanding);
                     }
+                    Err(CoordinatorError::Quarantined(d)) => {
+                        // Unreachable in practice (`on_tick` returns early
+                        // while quarantined), but a quarantine landing
+                        // mid-tick refuses the election's outcome.
+                        tracing::warn!(divergence = ?d, "replication: election outcome refused; replica is quarantined");
+                        clear_leader_belief_and_tokens(tracker, outstanding);
+                    }
                 }
             }
         }
@@ -1419,6 +1451,7 @@ async fn on_inbound(
         outstanding,
         placement: _,
         durable_floor: floor,
+        verified,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -1734,6 +1767,11 @@ async fn on_inbound(
                     .await;
             match apply_outcome {
                 Ok(new_tail) => {
+                    // REPL-07: the leader accepted this replica's prefix
+                    // (or could not check it, which no retry changes), and
+                    // the apply checked the leader's: no verifying request
+                    // is needed until the role or leader changes.
+                    *verified.lock() = Some((from, coordinator.transition_count()));
                     // The apply's sync covered everything appended
                     // before it, a failed one included (REPL-08). Only a
                     // chunk with events syncs: an empty one returns
@@ -1847,6 +1885,14 @@ async fn on_inbound(
                             resolver.withdraw_candidate().await;
                         }
                     }
+                }
+                Err(super::replication_catchup::ApplyError::Diverged { below_seq }) => {
+                    tracing::error!(
+                        from = from,
+                        below_seq = below_seq,
+                        "replication: the leader's chain digest differs from the local log's; nothing appended"
+                    );
+                    quarantine_diverged(inputs, coordinator, state, from, below_seq).await;
                 }
                 Err(super::replication_catchup::ApplyError::GapBeforeChunk {
                     first_seq,
@@ -2057,6 +2103,15 @@ async fn on_inbound(
                         ),
                     }
                 }
+                SyncNackError::Diverged => {
+                    tracing::error!(
+                        from = from,
+                        since_seq = msg.since_seq,
+                        detail = %msg.detail,
+                        "replication: NACK Diverged — the local log disagrees with the leader's below since_seq; nothing appended"
+                    );
+                    quarantine_diverged(inputs, coordinator, state, from, msg.since_seq).await;
+                }
                 SyncNackError::Backpressure => {
                     tracing::trace!(
                         from = from,
@@ -2104,6 +2159,39 @@ async fn on_inbound(
             }
         }
     }
+}
+
+/// REPL-07: quarantine this replica after its log was found diverged
+/// from `leader`'s below `below_seq`. The coordinator moves to `Idle`
+/// and stays there (withdrawing the chain advertisement); with dynamic
+/// placement the node also leaves the candidate pool, so the peers
+/// select a healthy replica in its place. Nothing local is discarded.
+async fn quarantine_diverged(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    state: &RuntimeState,
+    leader: NodeId,
+    below_seq: u64,
+) {
+    let divergence = super::replication_coordinator::Divergence { leader, below_seq };
+    if let Err(e) = coordinator.quarantine(divergence).await {
+        tracing::warn!(error = ?e, "replication: quarantine transition failed; the divergence is still recorded");
+    }
+    clear_leader_belief_and_tokens(&state.tracker, &state.outstanding);
+    // Leave the candidate pool for the quarantine only. `on_tick` skips
+    // placement while quarantined, so nothing re-announces candidacy; once
+    // `clear_divergence` lifts it, `resolve_placement` runs again and
+    // `ensure_candidate` re-announces. The permanent `withdrawn` flag
+    // (disk pressure) is not touched.
+    if let Some(resolver) = &inputs.replica_resolver {
+        resolver.withdraw_candidate().await;
+    }
+    tracing::error!(
+        channel = %inputs.channel.channel_name,
+        leader = format!("{leader:#x}"),
+        below_seq,
+        "replication: replica quarantined — its log diverged from the leader's; rebuild it, then clear_divergence"
+    );
 }
 
 /// React to a disk-pressure signal from `apply_sync_response`. The
@@ -2201,8 +2289,9 @@ async fn handle_disk_pressure(
 /// accounting. Header + per-event overhead per `replication.rs`'s
 /// `to_bytes` shape.
 fn estimate_response_bytes(resp: &SyncResponse) -> u64 {
-    // Header: 3 + 32 + 8 + 4 = 47 bytes.
-    let mut bytes: u64 = 47;
+    // Header: 3 + 32 + 8 + 4 = 47 bytes, plus the optional 8-byte
+    // `prev_digest` trailer (REPL-07).
+    let mut bytes: u64 = 47 + if resp.prev_digest.is_some() { 8 } else { 0 };
     for ev in &resp.events {
         // event_seq u64 + payload_len u32 + payload bytes.
         bytes += 8 + 4 + ev.payload.len() as u64;
@@ -2432,6 +2521,7 @@ mod tests {
             outstanding: Arc::new(Mutex::new(OutstandingRequests::new())),
             placement: None,
             durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+            verified: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -3102,6 +3192,7 @@ mod tests {
                 leader_first_retained_seq: 0,
                 events: Vec::new(),
                 request_id: 0,
+                prev_digest: None,
             },
         };
         on_inbound(
@@ -3115,6 +3206,7 @@ mod tests {
                 outstanding: outstanding.clone(),
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                verified: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -3142,6 +3234,7 @@ mod tests {
                     leader_first_retained_seq: 0,
                     events: Vec::new(),
                     request_id: 0,
+                    prev_digest: None,
                 },
             };
             on_inbound(
@@ -3155,6 +3248,7 @@ mod tests {
                     outstanding: outstanding.clone(),
                     placement: None,
                     durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                    verified: Arc::new(Mutex::new(None)),
                 },
                 event,
             )
@@ -3781,6 +3875,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: Default::default(),
+                prefix_digest: None,
             },
         };
         // Simulate the role flipping between the entry check and
@@ -3857,6 +3952,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: Default::default(),
+                prefix_digest: None,
             },
         };
         let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
@@ -3911,6 +4007,7 @@ mod tests {
                 leader_first_retained_seq: 0,
                 events: Vec::new(),
                 request_id: 0,
+                prev_digest: None,
             },
         };
         on_inbound(
@@ -3987,6 +4084,7 @@ mod tests {
                 leader_first_retained_seq: 0,
                 events: Vec::new(),
                 request_id: 0,
+                prev_digest: None,
             },
         };
         on_inbound(
@@ -4080,6 +4178,7 @@ mod tests {
                 outstanding: outstanding.clone(),
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                verified: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -4150,6 +4249,7 @@ mod tests {
                 outstanding: outstanding.clone(),
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
+                verified: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -4393,6 +4493,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: BandwidthClass::Background,
+                prefix_digest: None,
             },
         };
         let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
@@ -4482,6 +4583,7 @@ mod tests {
                 chunk_max: 1024,
                 request_id: 0,
                 class: BandwidthClass::Foreground,
+                prefix_digest: None,
             },
         };
         let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(100)));
@@ -4582,6 +4684,7 @@ mod tests {
                         },
                     ],
                     request_id: 0,
+                    prev_digest: None,
                 },
             },
         )
@@ -4626,6 +4729,7 @@ mod tests {
                     leader_first_retained_seq: 0,
                     events: Vec::new(),
                     request_id: 0,
+                    prev_digest: None,
                 },
             },
         )
@@ -4700,6 +4804,445 @@ mod tests {
         assert!(
             state.backoff.lock().is_in_backoff(0x20, Instant::now()),
             "repeated EventTooLarge NACKs must back the leader off"
+        );
+    }
+
+    // ── REPL-07: a divergent replica, end to end through the runtime ──
+
+    use super::super::replication_state::TransitionSignal;
+
+    /// Runtime inputs whose tail is `file`'s real `next_seq`.
+    fn inputs_over(self_id: NodeId, replicas: Vec<NodeId>, file: RedexFile) -> RuntimeInputs {
+        let tail_file = file.clone();
+        RuntimeInputs {
+            tail_provider: Arc::new(move || tail_file.next_seq()),
+            file,
+            ..build_inputs(self_id, replicas, 60_000)
+        }
+    }
+
+    fn heap_file(name: &str, payloads: &[&str]) -> RedexFile {
+        let f = build_file_for_tests_named(name);
+        for p in payloads {
+            f.append(p.as_bytes()).unwrap();
+        }
+        f
+    }
+
+    fn build_file_for_tests_named(name: &str) -> RedexFile {
+        let r = super::super::Redex::new();
+        r.open_file(
+            &ChannelName::new(name).unwrap(),
+            super::super::RedexFileConfig::default(),
+        )
+        .unwrap()
+    }
+
+    /// One replica (0x10) following one leader (0x20). Drives the
+    /// replica's tick, hands its request to the leader's runtime, and
+    /// hands the leader's answer back. Returns the request the replica
+    /// sent and what the leader answered, or `None` for no request.
+    async fn replica_round(
+        replica_file: &RedexFile,
+        leader_file: &RedexFile,
+        replica_coord: &Arc<ReplicationCoordinator>,
+        replica_state: &RuntimeState,
+    ) -> Option<(SyncRequest, Option<SyncNack>)> {
+        let replica_inputs = inputs_over(0x10, vec![0x10, 0x20], replica_file.clone());
+        let leader_inputs = inputs_over(0x20, vec![0x10, 0x20], leader_file.clone());
+        replica_state.tracker.lock().record_heartbeat(
+            0x20,
+            ReplicaRole::Leader,
+            leader_file.next_seq(),
+            tokio::time::Instant::now().into_std(),
+        );
+        let replica_out = Arc::new(RecorderDispatcher::default());
+        on_tick(
+            &replica_inputs,
+            replica_coord,
+            &(replica_out.clone() as Arc<dyn ReplicationDispatcher>),
+            replica_state,
+        )
+        .await;
+        let (_, request) = replica_out.sync_requests.lock().first().cloned()?;
+
+        let (leader_coord, _registry) = build_coordinator(0x20, vec![0x10, 0x20]);
+        for (role, signal) in [
+            (ReplicaRole::Replica, TransitionSignal::CapabilitySelected),
+            (ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats),
+            (ReplicaRole::Leader, TransitionSignal::ElectionWon),
+        ] {
+            leader_coord.transition_to(role, signal).await.unwrap();
+        }
+        let leader_out = Arc::new(RecorderDispatcher::default());
+        on_inbound(
+            &leader_inputs,
+            &leader_coord,
+            &(leader_out.clone() as Arc<dyn ReplicationDispatcher>),
+            &build_state(
+                Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+                build_budget(),
+            ),
+            Inbound::SyncRequest {
+                from: 0x10,
+                msg: request.clone(),
+            },
+        )
+        .await;
+        let nack = leader_out.sync_nacks.lock().first().map(|(_, n)| n.clone());
+        let answer = match (&nack, leader_out.sync_responses.lock().first()) {
+            (Some(n), _) => Inbound::SyncNack {
+                from: 0x20,
+                msg: n.clone(),
+            },
+            (None, Some((_, r))) => Inbound::SyncResponse {
+                from: 0x20,
+                msg: r.clone(),
+            },
+            (None, None) => panic!("the leader answered nothing"),
+        };
+        on_inbound(
+            &replica_inputs,
+            replica_coord,
+            &(replica_out.clone() as Arc<dyn ReplicationDispatcher>),
+            replica_state,
+            answer,
+        )
+        .await;
+        Some((request, nack))
+    }
+
+    async fn replica_coordinator() -> Arc<ReplicationCoordinator> {
+        let (coord, _registry) = build_coordinator(0x10, vec![0x10, 0x20]);
+        coord
+            .transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .unwrap();
+        coord
+    }
+
+    #[tokio::test]
+    async fn a_shorter_divergent_replica_is_told_and_appends_nothing() {
+        // The audit's scenario: [a0] against the winner's [b0, b1].
+        let leader = heap_file("repl07/rt-short-b", &["b0", "b1"]);
+        let replica = heap_file("repl07/rt-short-a", &["a0"]);
+        let coord = replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let (request, nack) = replica_round(&replica, &leader, &coord, &state)
+            .await
+            .expect("a lagging replica requests");
+        assert_eq!(request.prefix_digest, replica.chain_digest_before(1));
+        assert_eq!(
+            nack.map(|n| n.error_code),
+            Some(super::super::replication::SyncNackError::Diverged)
+        );
+        assert_eq!(replica.next_seq(), 1, "b1 must not land after a0");
+    }
+
+    #[tokio::test]
+    async fn an_equal_tail_divergent_replica_still_verifies_and_is_told() {
+        // Before REPL-07 a replica with nothing to fetch sent nothing, so
+        // [a0, a1] against [b0, b1] was never compared.
+        let leader = heap_file("repl07/rt-equal-b", &["b0", "b1"]);
+        let replica = heap_file("repl07/rt-equal-a", &["a0", "a1"]);
+        let coord = replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let (request, nack) = replica_round(&replica, &leader, &coord, &state)
+            .await
+            .expect("an unverified replica requests even at an equal tail");
+        assert_eq!(request.since_seq, 2);
+        assert_eq!(
+            nack.map(|n| n.error_code),
+            Some(super::super::replication::SyncNackError::Diverged)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_matching_replica_verifies_once_per_leader() {
+        let leader = heap_file("repl07/rt-match-b", &["m0", "m1"]);
+        let replica = heap_file("repl07/rt-match-a", &["m0", "m1"]);
+        let coord = replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let (_, nack) = replica_round(&replica, &leader, &coord, &state)
+            .await
+            .expect("the first tick verifies");
+        assert!(nack.is_none());
+        assert!(
+            replica_round(&replica, &leader, &coord, &state)
+                .await
+                .is_none(),
+            "verified and caught up: no further request"
+        );
+        // A role change forces a fresh check.
+        coord
+            .transition_to(ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats)
+            .await
+            .unwrap();
+        coord
+            .transition_to(ReplicaRole::Replica, TransitionSignal::ElectionLost)
+            .await
+            .unwrap();
+        assert!(replica_round(&replica, &leader, &coord, &state)
+            .await
+            .is_some());
+    }
+
+    // ── REPL-07 (R7c): quarantine ──────────────────────────────────
+
+    use super::super::replication_coordinator::Divergence;
+
+    #[derive(Default)]
+    struct CountingTagSink {
+        announces: std::sync::atomic::AtomicU64,
+        withdraws: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl ChainTagSink for CountingTagSink {
+        async fn announce_chain(
+            &self,
+            _origin_hash: u64,
+            _tip_seq: u64,
+        ) -> Result<(), AdapterError> {
+            self.announces
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn withdraw_chain(&self, _origin_hash: u64) -> Result<(), AdapterError> {
+            self.withdraws
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn counted_replica_coordinator() -> (Arc<ReplicationCoordinator>, Arc<CountingTagSink>) {
+        let sink = Arc::new(CountingTagSink::default());
+        let registry = ReplicationMetricsRegistry::new();
+        let coord = Arc::new(ReplicationCoordinator::new(
+            ChannelIdentity {
+                channel_name: "test/runtime".to_string(),
+                origin_hash: 0xCAFE_BABE,
+            },
+            ReplicationConfig::new(),
+            sink.clone() as Arc<dyn ChainTagSink>,
+            &registry,
+        ));
+        coord
+            .transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .unwrap();
+        (coord, sink)
+    }
+
+    #[tokio::test]
+    async fn a_diverged_replica_is_quarantined_and_stays_out() {
+        let leader = heap_file("repl07/q-b", &["b0", "b1"]);
+        let replica = heap_file("repl07/q-a", &["a0"]);
+        let (coord, sink) = counted_replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let (_, nack) = replica_round(&replica, &leader, &coord, &state)
+            .await
+            .expect("requests");
+        assert!(nack.is_some(), "the leader refused the divergent replica");
+
+        assert_eq!(coord.role(), ReplicaRole::Idle);
+        assert_eq!(
+            coord.divergence(),
+            Some(Divergence {
+                leader: 0x20,
+                below_seq: 1
+            })
+        );
+        assert_eq!(
+            sink.withdraws.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "holder discovery must stop selecting this node"
+        );
+        assert_eq!(
+            coord
+                .metrics()
+                .divergence_detected_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(replica.next_seq(), 1, "nothing appended, nothing discarded");
+
+        // Stays out: no re-selection, and a tick emits nothing at all.
+        assert!(matches!(
+            coord
+                .transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+                .await,
+            Err(CoordinatorError::Quarantined(_))
+        ));
+        assert!(
+            replica_round(&replica, &leader, &coord, &state)
+                .await
+                .is_none(),
+            "a quarantined replica sends no request"
+        );
+
+        // An operator rebuilds the log and lifts the quarantine.
+        assert!(coord.clear_divergence().is_some());
+        coord
+            .transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chunk_whose_prefix_digest_differs_quarantines_the_replica() {
+        // A leader that did not check (an older one, or a request without
+        // a digest): the replica's own check of the chunk catches it.
+        let leader = heap_file("repl07/q2-b", &["b0", "b1"]);
+        let replica = heap_file("repl07/q2-a", &["a0"]);
+        let (coord, _sink) = counted_replica_coordinator().await;
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        let now = tokio::time::Instant::now().into_std();
+        state
+            .tracker
+            .lock()
+            .record_heartbeat(0x20, ReplicaRole::Leader, 2, now);
+        state.outstanding.lock().record(0x20, 7, now);
+        let SyncRequestOutcome::Response(resp) = handle_sync_request(
+            &leader,
+            &SyncRequest {
+                channel_id: channel_id_for("test/runtime"),
+                since_seq: 1,
+                chunk_max: 0,
+                request_id: 7,
+                class: Default::default(),
+                prefix_digest: None,
+            },
+            channel_id_for("test/runtime"),
+        ) else {
+            panic!("an unchecked request is served");
+        };
+        let out = Arc::new(RecorderDispatcher::default());
+        on_inbound(
+            &inputs_over(0x10, vec![0x10, 0x20], replica.clone()),
+            &coord,
+            &(out as Arc<dyn ReplicationDispatcher>),
+            &state,
+            Inbound::SyncResponse {
+                from: 0x20,
+                msg: resp,
+            },
+        )
+        .await;
+        assert_eq!(replica.next_seq(), 1, "b1 must not land after a0");
+        assert_eq!(
+            coord.divergence(),
+            Some(Divergence {
+                leader: 0x20,
+                below_seq: 1
+            })
+        );
+        assert_eq!(coord.role(), ReplicaRole::Idle);
+    }
+
+    #[derive(Default)]
+    struct CountingResolver {
+        ensures: std::sync::atomic::AtomicU64,
+        withdraws: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::replication_placement::ReplicaSetResolver for CountingResolver {
+        fn resolve(&self) -> Vec<NodeId> {
+            vec![0x10, 0x20]
+        }
+        fn factor(&self) -> usize {
+            2
+        }
+        fn settle_window(&self) -> Duration {
+            Duration::ZERO
+        }
+        async fn ensure_candidate(&self) {
+            self.ensures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn withdraw_candidate(&self) {
+            self.withdraws
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// REPL-07 review: with dynamic placement, a quarantined replica
+    /// leaves the candidate pool, and rejoins it once the operator lifts
+    /// the quarantine (it used to be withdrawn for good, like disk
+    /// pressure).
+    #[tokio::test]
+    async fn a_lifted_quarantine_rejoins_dynamic_placement() {
+        let resolver = Arc::new(CountingResolver::default());
+        let mut inputs = build_inputs(0x10, vec![0x10, 0x20], 60_000);
+        inputs.replica_resolver = Some(resolver.clone());
+        let (coord, _sink) = counted_replica_coordinator().await;
+        let mut state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            build_budget(),
+        );
+        state.placement = Some(PlacementState {
+            set: Mutex::new(vec![0x10, 0x20]),
+            set_since: Mutex::new(tokio::time::Instant::now()),
+            withdrawn: AtomicBool::new(false),
+        });
+        quarantine_diverged(&inputs, &coord, &state, 0x20, 1).await;
+        assert_eq!(
+            resolver.withdraws.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let out: Arc<dyn ReplicationDispatcher> = Arc::new(RecorderDispatcher::default());
+        on_tick(&inputs, &coord, &out, &state).await;
+        assert_eq!(
+            resolver.ensures.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no candidacy while quarantined"
+        );
+        coord.clear_divergence();
+        on_tick(&inputs, &coord, &out, &state).await;
+        assert!(
+            resolver.ensures.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "a lifted quarantine re-announces candidacy"
+        );
+    }
+
+    #[test]
+    fn the_response_estimate_counts_the_digest_trailer() {
+        let resp = SyncResponse {
+            channel_id: channel_id_for("test/runtime"),
+            first_seq: 0,
+            leader_first_retained_seq: 0,
+            request_id: 0,
+            events: Vec::new(),
+            prev_digest: None,
+        };
+        let with = SyncResponse {
+            prev_digest: Some(1),
+            ..resp.clone()
+        };
+        assert_eq!(
+            estimate_response_bytes(&with),
+            estimate_response_bytes(&resp) + 8
+        );
+        assert_eq!(
+            with.to_bytes().len() - resp.to_bytes().len(),
+            8,
+            "the estimate tracks the encoding"
         );
     }
 }

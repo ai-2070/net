@@ -2,7 +2,7 @@
 
 ## Status
 
-In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500; **C1–C5 done 2026-12-02** on branch `fixes-2`, see "Phase C as landed". **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (a design note awaits review), LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), and two partial fixes: GANG-01 (nothing renews a running claim automatically) and SUBP-05 (the source still retires its copy before the target confirms the final replay). See "Phase E as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
+In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500; **C1–C5 done 2026-12-02** on branch `fixes-2`, see "Phase C as landed". **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (since fixed on branch `repl-07`, 2026-12-02: detection and quarantine; automatic rebuild left open), LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), and two partial fixes: GANG-01 (nothing renews a running claim automatically) and SUBP-05 (the source still retires its copy before the target confirms the final replay). See "Phase E as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
 
 ## The gap
 
@@ -187,7 +187,7 @@ All nine findings were still present at `1c2e2c663`. Each fix has a regression t
 | E1 ✅ | **CGRP-01/02/03/04/05/07/08** (CGRP-06 rides along), after the failover design note | Consecutive promotions across two standbys lose no input and report the real result. |
 | E2 ✅ (GANG-01 partly open) | **GANG-01/02/03, MCP-01** | A claim outlives a running job; crash handling applies the failure before releasing placement; failover respects at-most-once. |
 | E3 ✅ (SUBP-05 partly open) | **WORLD-01/03/04/07, NC-01/03/05, SUBP-05/06.** WORLD-05 rides along. | One test per finding, using the existing world and netcode harnesses. |
-| E4 (REPL-07 open) | **REPL-07/08, PART-01, MDB-01/03** | Divergent log prefixes reconcile; a failed sync never advances progress; join call IDs are unique per input; inbox overflow is an error, not a truncated result. |
+| E4 ✅ (REPL-07 detection and quarantine; rebuild open) | **REPL-07/08, PART-01, MDB-01/03** | Divergent log prefixes are detected and quarantined (rebuild open); a failed sync never advances progress; join call IDs are unique per input; inbox overflow is an error, not a truncated result. |
 | E5 (LEAF-01/02 open) | **BLOB-01/04/05/06, LEAF-01/02, CLI-01, TLS-03** | One test per finding; TLS-03 gets a stalled-I/O test that hits the deadline. |
 
 #### Phase E as landed (2026-11-29)
@@ -215,7 +215,7 @@ Every finding below was re-checked at the head of its slice and still present. E
   - MDB-03 `7168f8637`: an inbox overflow ends the call in an error.
   - PART-01 `fc54630b9`: the failure cleanup is fenced on the verdict and incarnation, step by step, under the session gate replacement takes. The witness is a test-only hook; the RED check disabled the fence.
   - REPL-08 `fdf668949`: `ApplyError::SyncFailed`, and a durable floor clamps the advertised tail until a sync succeeds. Disabling the floor was the RED check.
-  - **REPL-07 is not fixed.** The maintainer asked for a design first: [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md) (`616230404`). It recommends a rolling chain digest, with quarantine as the default.
+  - **REPL-07** was designed first: [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md) (`616230404`). Slices R7a–R7c (the rolling chain digest, detection, quarantine) landed 2026-12-02 on branch `repl-07`; see the audit's REPL-07 follow-up round. R7d, automatic rebuild, is open.
 - **E5.**
   - CLI-01 `0c3c66fd9`: `channels.json` updates are serialized, with owned staging files.
   - TLS-03 `5b48db8af`: an ACME order is bounded end to end (`ACME_ORDER_TIMEOUT`, ten minutes).

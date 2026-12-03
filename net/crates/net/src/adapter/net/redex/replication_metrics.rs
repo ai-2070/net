@@ -32,6 +32,7 @@
 //! | `dataforts_replication_skip_ahead_total` | counter | `channel` |
 //! | `dataforts_replication_election_thrash_total` | counter | `channel` |
 //! | `dataforts_replication_witness_withdrawals_total` | counter | `channel` |
+//! | `dataforts_replication_divergence_detected_total` | counter | `channel` |
 //!
 //! Lag gauge is split by `role` so a single channel's
 //! leader-side-view-of-lag and replica-side-view-of-lag are
@@ -104,6 +105,9 @@ pub struct ChannelMetricsAtomic {
     /// even though local state is Idle. Recovery is opportunistic
     /// on the next `transition_to` call.
     pub announce_divergence_total: AtomicU64,
+    /// Cumulative times this node's replica log was found diverged
+    /// from its leader's and the replica quarantined (REPL-07).
+    pub divergence_detected_total: AtomicU64,
 }
 
 impl Default for ChannelMetricsAtomic {
@@ -126,6 +130,7 @@ impl ChannelMetricsAtomic {
             election_thrash_total: AtomicU64::new(0),
             witness_withdrawals_total: AtomicU64::new(0),
             announce_divergence_total: AtomicU64::new(0),
+            divergence_detected_total: AtomicU64::new(0),
         }
     }
 
@@ -172,6 +177,13 @@ impl ChannelMetricsAtomic {
     /// skip rather than replay a gap above `skip_threshold`.
     pub fn incr_skip_ahead(&self) {
         self.skip_ahead_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bump the divergence counter (REPL-07): a replica found its log
+    /// diverged from the leader's and quarantined itself.
+    pub fn incr_divergence_detected(&self) {
+        self.divergence_detected_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bump the election-thrash counter when an election fires
@@ -286,6 +298,7 @@ impl ReplicationMetricsRegistry {
                 election_thrash_total: m.election_thrash_total.load(Ordering::Relaxed),
                 witness_withdrawals_total: m.witness_withdrawals_total.load(Ordering::Relaxed),
                 announce_divergence_total: m.announce_divergence_total.load(Ordering::Relaxed),
+                divergence_detected_total: m.divergence_detected_total.load(Ordering::Relaxed),
             });
         }
         // Stable order — the snapshot's serialized form (and
@@ -347,6 +360,10 @@ pub struct ChannelMetrics {
     /// says otherwise; recovery is opportunistic on the next
     /// `transition_to` call.
     pub announce_divergence_total: u64,
+    /// Cumulative replica quarantines for a log diverged from the
+    /// leader's (REPL-07). Non-zero means an operator must rebuild that
+    /// replica's log.
+    pub divergence_detected_total: u64,
 }
 
 /// Read-side snapshot of every tracked channel, sorted by channel
@@ -435,6 +452,7 @@ impl ReplicationMetricsSnapshot {
             bump("election_thrash_total", c.election_thrash_total);
             bump("witness_withdrawals_total", c.witness_withdrawals_total);
             bump("announce_divergence_total", c.announce_divergence_total);
+            bump("divergence_detected_total", c.divergence_detected_total);
         }
         totals
     }
@@ -479,6 +497,11 @@ const COUNTER_DESCRIPTORS: &[(&str, &str, CounterGetter)] = &[
          non-zero values mean the mesh may still advertise this node as a chain holder.",
         "dataforts_replication_announce_divergence_total",
         |c| c.announce_divergence_total,
+    ),
+    (
+        "Times a replica found its log diverged from the leader's and was quarantined.",
+        "dataforts_replication_divergence_detected_total",
+        |c| c.divergence_detected_total,
     ),
 ];
 
@@ -735,6 +758,7 @@ mod tests {
             "dataforts_replication_election_thrash_total",
             "dataforts_replication_witness_withdrawals_total",
             "dataforts_replication_announce_divergence_total",
+            "dataforts_replication_divergence_detected_total",
         ] {
             assert!(
                 text.contains(name),
@@ -757,8 +781,8 @@ mod tests {
         // HELP + TYPE blocks per metric.
         let help_lines = text.matches("# HELP ").count();
         let type_lines = text.matches("# TYPE ").count();
-        assert_eq!(help_lines, 8, "expected 8 HELP lines, got {help_lines}");
-        assert_eq!(type_lines, 8, "expected 8 TYPE lines, got {type_lines}");
+        assert_eq!(help_lines, 9, "expected 9 HELP lines, got {help_lines}");
+        assert_eq!(type_lines, 9, "expected 9 TYPE lines, got {type_lines}");
     }
 
     #[test]
@@ -846,5 +870,17 @@ mod tests {
             .load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(raw, LAG_SATURATED_MICROS);
         assert_ne!(raw, LAG_NOT_OBSERVED);
+    }
+
+    #[test]
+    fn divergence_detected_is_counted_and_exported() {
+        let r = ReplicationMetricsRegistry::new();
+        let m = r.for_channel("repl07");
+        m.incr_divergence_detected();
+        let snap = r.snapshot();
+        assert_eq!(snap.channel("repl07").unwrap().divergence_detected_total, 1);
+        assert!(snap
+            .prometheus_text()
+            .contains("dataforts_replication_divergence_detected_total{channel=\"repl07\"} 1"));
     }
 }

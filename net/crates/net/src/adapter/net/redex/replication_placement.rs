@@ -177,6 +177,11 @@ impl ReplicaSetResolver for MeshReplicaPlacement {
     }
 
     async fn ensure_candidate(&self) {
+        // A claim after a graceful withdraw (a lifted REPL-07 quarantine)
+        // re-arms the drop-time release, or an aborted runtime would leave
+        // the re-claimed tag advertised.
+        self.released
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Err(e) = self
             .mesh
             .claim_replica_candidate(self.holder, self.channel_id.as_bytes())
