@@ -134,7 +134,10 @@ fn read_chain_anchor(gen_dir: &Path) -> Result<Option<ChainAnchor>, RedexError> 
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(RedexError::io(e)),
+        Err(e) => {
+            tracing::error!(error = %e, path = %path.display(), "redex: unreadable chain-anchor sidecar; failing open");
+            return Err(RedexError::io(e));
+        }
     };
     let anchor = decode_anchor(&bytes);
     if anchor.is_none() {

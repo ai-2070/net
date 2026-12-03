@@ -511,8 +511,19 @@ impl SyncRequest {
             super::bandwidth::BandwidthClass::default()
         };
         // Trailing prefix digest (REPL-07). Absent on 55- and 56-byte
-        // frames.
-        let prefix_digest = (cursor.remaining() >= 8).then(|| cursor.get_u64_le());
+        // frames. A partial one is malformed, not "no digest": read as
+        // absent it would silently skip the divergence check. Bytes past
+        // a whole digest are left for future fields.
+        let prefix_digest = match cursor.remaining() {
+            0 => None,
+            n if n < 8 => {
+                return Err(WireError::Truncated {
+                    need: SYNC_REQUEST_SIZE_V3_DIGEST,
+                    have: data.len(),
+                })
+            }
+            _ => Some(cursor.get_u64_le()),
+        };
         Ok(Self {
             channel_id,
             since_seq,
@@ -1387,5 +1398,27 @@ mod tests {
         let bytes = nack.to_bytes();
         assert_eq!(bytes[3 + 32 + 8], 6);
         assert_eq!(SyncNack::from_bytes(&bytes).unwrap(), nack);
+    }
+
+    #[test]
+    fn a_partial_prefix_digest_is_refused_not_read_as_absent() {
+        let full = SyncRequest {
+            channel_id: sample_channel_id(),
+            since_seq: 7,
+            chunk_max: 1024,
+            request_id: 9,
+            class: super::super::bandwidth::BandwidthClass::Foreground,
+            prefix_digest: Some(42),
+        }
+        .to_bytes();
+        for cut in SYNC_REQUEST_SIZE_V2_CLASS + 1..SYNC_REQUEST_SIZE_V3_DIGEST {
+            assert!(
+                matches!(
+                    SyncRequest::from_bytes(&full[..cut]),
+                    Err(WireError::Truncated { .. })
+                ),
+                "{cut}-byte frame"
+            );
+        }
     }
 }

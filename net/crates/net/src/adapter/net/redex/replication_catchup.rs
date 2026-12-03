@@ -210,7 +210,11 @@ pub enum ApplyError {
 ///
 /// Behavior:
 ///
-/// - Empty range (`since_seq >= file.next_seq()`): returns a
+/// - Divergence (REPL-07): `since_seq > file.next_seq()` (the replica
+///   holds entries past the leader's tail), or the request's
+///   `prefix_digest` differs from the leader's chain digest below
+///   `since_seq`: returns [`SyncNackError::Diverged`].
+/// - Caught up (`since_seq == file.next_seq()`): returns a
 ///   `SyncResponse` with `first_seq = since_seq` and `events = []`.
 ///   This is the steady-state "replica is caught up" signal; the
 ///   replica advances its heartbeat ack without doing any work.

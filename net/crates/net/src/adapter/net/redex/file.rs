@@ -4772,8 +4772,8 @@ mod tests {
                 .with_retention_max_events(1),
         );
         assert!(
-            opened.is_err(),
-            "an I/O error on the sidecar must not read as absence"
+            matches!(opened, Err(RedexError::Io(_))),
+            "an I/O error on the sidecar must fail the open, not read as absence"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

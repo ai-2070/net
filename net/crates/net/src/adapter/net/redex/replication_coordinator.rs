@@ -354,14 +354,21 @@ impl ReplicationCoordinator {
     /// Idempotent: a second call while quarantined keeps the first
     /// divergence and does nothing.
     pub async fn quarantine(&self, divergence: Divergence) -> Result<(), CoordinatorError> {
-        {
+        // Keep the first divergence, but always (re)drive the transition: a
+        // first call cancelled while it waited on `transition_lock` left the
+        // latch set with the role unchanged, and a repeat call must finish
+        // the job rather than return early.
+        let first = {
             let mut slot = self.divergence.lock();
-            if slot.is_some() {
-                return Ok(());
+            let first = slot.is_none();
+            if first {
+                *slot = Some(divergence);
             }
-            *slot = Some(divergence);
+            first
+        };
+        if first {
+            self.metrics.incr_divergence_detected();
         }
-        self.metrics.incr_divergence_detected();
         // The latch is set, so from here every transition except to Idle
         // is refused (checked under `transition_lock`). A transition that
         // was already past that check (an election completing, say) lands
@@ -1231,8 +1238,8 @@ mod tests {
         );
     }
 
-    /// REPL-07 review: a quarantine that races a role change still ends
-    /// Idle, from Leader too, and nothing leaves Idle afterwards.
+    /// REPL-07 review: a quarantine from Leader ends Idle, and nothing
+    /// leaves Idle afterwards.
     #[tokio::test]
     async fn a_quarantine_reaches_idle_from_leader_and_holds() {
         let (_sink, _registry, c) = build_coordinator();
@@ -1263,5 +1270,31 @@ mod tests {
                 .await,
             Err(CoordinatorError::Quarantined(_))
         ));
+    }
+
+    /// REPL-07 review: a quarantine whose transition never ran (its future
+    /// was cancelled after the latch was set) is finished by the next
+    /// call, which keeps the first divergence and counts it once.
+    #[tokio::test]
+    async fn a_repeated_quarantine_finishes_an_interrupted_one() {
+        let (_sink, _registry, c) = build_coordinator();
+        c.transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .unwrap();
+        let first = Divergence {
+            leader: 0x20,
+            below_seq: 3,
+        };
+        // Simulate the cancelled call: the latch is set, the role is not.
+        *c.divergence.lock() = Some(first);
+        assert_eq!(c.role(), ReplicaRole::Replica);
+        c.quarantine(Divergence {
+            leader: 0x30,
+            below_seq: 9,
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.role(), ReplicaRole::Idle);
+        assert_eq!(c.divergence(), Some(first));
     }
 }
