@@ -119,7 +119,7 @@
   },
   "devDependencies": {
     "@next/bundle-analyzer": "16.5.0",
-    "@next/eslint-plugin-next": "16.4.6",
+    "@next/eslint-plugin-next": "16.5.0",
     "@tailwindcss/postcss": "4.3.5",
     "@tailwindcss/typography": "0.5.20",
     "@tanstack/react-query-devtools": "5.108.4",
