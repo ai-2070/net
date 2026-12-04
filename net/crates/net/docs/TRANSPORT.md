@@ -63,6 +63,15 @@ pub struct SessionKeys {
 
 The four keys are expanded from the Noise `Split()` outputs -- the secret the handshake's DH results feed through the chaining key -- one output per direction, each under its own direction-named label (`net-packet-i2r-v2`, `net-route-hop-r2i-v2`, ...), with the handshake hash appended to the KDF info purely as channel binding. The handshake hash is never key material on its own: a PSK holder with the negotiated prologue, the responder's static public key and msg1/msg2 can recompute it, so keys derived from it alone would be readable by every PSK holder and would lose forward secrecy. The prologue tag `net-handshake-v2` versions this derivation on every handshake path: the mesh's direct and routed handshakes use `net-handshake-v2 ‖ routing_id(src_node_id) ‖ routing_id(dest_node_id)` (`handshake_prologue`, each id a u64 LE), where `routing_id(x) = (x as u32) as u64` -- the low 32 bits, zero-extended, because the routing header carries only 32-bit ids; the full node id travels inside the AEAD-protected msg1 payload -- and the default constructors (`NoiseHandshake::initiator` / `responder`, used by the point-to-point `NetAdapter`) use the 16-byte tag alone. A peer on the earlier hash-only derivation (`net-handshake-v1`, or no prologue) therefore fails the handshake at msg1 rather than establishing a session it cannot decrypt.
 
+**Who initiated a routed handshake.** Because NKpsk0's initiator is anonymous, the responder learns no initiator static: `remote_static_pub` is all zeros on every session a node *accepted* and carries the peer's key only on sessions it *initiated*. The node id in msg1 is therefore a claim, and any PSK holder can make it. A routed msg1 payload is:
+
+```text
+node_id (u64 LE, 8) ‖ entity_id (32) ‖ ed25519 signature (64)
+signature over: "net-routed-handshake-initiator-v1" ‖ prologue ‖ responder static public key ‖ node_id
+```
+
+The trailing 96 bytes are the initiator's proof that it owns `node_id` (`node_id = entity_id.node_id()`), verified strictly and checked against any entity already pinned for that node id. A responder that already holds a live session for the node id lets a *proven* re-handshake rotate it (a restart, a direct-path upgrade), subject to the busy gate; an *unproven* one -- a legacy 8-byte payload, a read-only identity, or a proof that fails -- may only replace a session that has timed out (`session_timeout`). An exact replay of the msg1 a session was built from is always dropped. The proof is bound to its handshake by the Noise AEAD rather than the initiator ephemeral (snow fixes the payload before generating the ephemeral): only the two endpoints can read it, and the ciphertext cannot be moved into another msg1. Responders that predate the proof read the first 8 bytes and ignore the rest, so the format is compatible in both directions.
+
 `PacketCipher` wraps the AEAD primitive with a monotonic counter for nonce generation, eliminating nonce-reuse risk without randomness.
 
 ## Packet Pools

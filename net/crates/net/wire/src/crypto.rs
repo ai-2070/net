@@ -105,8 +105,14 @@ pub struct SessionKeys {
     /// the daemon's ed25519 seed to this key, knowing the only
     /// party that can unseal it is the peer whose static private
     /// key completed this handshake. `[0; 32]` is a sentinel for
-    /// "not available" — some test paths construct `SessionKeys`
-    /// directly and don't go through a real handshake.
+    /// "not available".
+    ///
+    /// **Only the initiator ever has it.** NKpsk0 transmits the
+    /// responder's static and nothing else: the initiator is
+    /// anonymous, so on every RESPONDER-side session this is all
+    /// zeros. It therefore says nothing about who initiated, and
+    /// must never be compared to authenticate an initiator (pinned
+    /// by `nkpsk0_responder_learns_no_initiator_static`).
     pub remote_static_pub: [u8; 32],
     /// Key authenticating route-hop envelopes this node SENDS on this
     /// edge (SUBNET_AUTH_PLAN.md D6).
@@ -394,12 +400,11 @@ impl NoiseHandshake {
         };
 
         // Capture the remote static pubkey BEFORE `into_transport_mode`
-        // consumes the handshake state. Populated on both sides of
-        // NKpsk0: initiator learned it out-of-band and handed it to
-        // snow via `remote_public_key`; responder learned it from
-        // `-> s` in the Noise pattern. Zero-filled if snow returns
-        // `None` (shouldn't happen post-handshake but `get_remote_static`
-        // is nominally fallible).
+        // consumes the handshake state. Populated on the INITIATOR only:
+        // it learned the responder's static out of band and handed it to
+        // snow via `remote_public_key`. NKpsk0 has no `-> s` token — the
+        // initiator never sends a static — so snow returns `None` on the
+        // responder and this stays zero-filled there.
         let mut remote_static_pub = [0u8; 32];
         if let Some(rs) = state.get_remote_static() {
             let len = rs.len().min(32);
@@ -1306,6 +1311,42 @@ mod tests {
         // Keys should be swapped (initiator tx = responder rx)
         assert_eq!(init_keys.tx_key, resp_keys.rx_key);
         assert_eq!(init_keys.rx_key, resp_keys.tx_key);
+    }
+
+    /// NKpsk0's initiator is anonymous: the responder learns no
+    /// initiator static, so `remote_static_pub` is all zeros on every
+    /// responder-side session, and two DIFFERENT initiators are
+    /// indistinguishable by it. Anything that wants to know who
+    /// initiated must authenticate that some other way. The mesh's
+    /// routed rotation gate once compared this field and so treated
+    /// every PSK holder as "the same peer".
+    #[test]
+    fn nkpsk0_responder_learns_no_initiator_static() {
+        let psk = [0x42u8; 32];
+        let responder_keypair = StaticKeypair::generate();
+        let responder_view = || {
+            let mut initiator = NoiseHandshake::initiator(&psk, &responder_keypair.public).unwrap();
+            let mut responder = NoiseHandshake::responder(&psk, &responder_keypair).unwrap();
+            responder
+                .read_message(&initiator.write_message(b"").unwrap())
+                .unwrap();
+            initiator
+                .read_message(&responder.write_message(b"").unwrap())
+                .unwrap();
+            let init_keys = initiator.into_session_keys().unwrap();
+            assert_eq!(
+                init_keys.remote_static_pub, responder_keypair.public,
+                "the initiator does learn the responder's static"
+            );
+            responder.into_session_keys().unwrap().remote_static_pub
+        };
+        let first = responder_view();
+        let second = responder_view();
+        assert_eq!(first, [0u8; 32], "the responder learns no initiator static");
+        assert_eq!(
+            first, second,
+            "two independent initiators look identical to the responder"
+        );
     }
 
     #[test]

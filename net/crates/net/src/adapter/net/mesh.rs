@@ -2043,25 +2043,27 @@ impl Drop for PeerRegistrationGuard {
 /// `MeshNode::handle_routed_handshake` for the call site.
 #[derive(Debug, PartialEq, Eq)]
 enum RoutedRotationOutcome {
-    /// A live session for the same `peer_node_id` is already
-    /// established with the SAME `remote_static_pub` — drop the
-    /// inbound msg1 as a replay. NKpsk0's responder uses a fresh
-    /// ephemeral on each reply, so without this guard a captured
-    /// msg1 replayed by a passive attacker would derive new session
-    /// keys and silently swap them in, breaking AEAD verification
-    /// on the legitimate peer's subsequent packets.
+    /// The inbound msg1 carries the SAME initiator ephemeral the
+    /// existing session was built from — a bit-for-bit replay. Drop
+    /// it. NKpsk0's responder uses a fresh ephemeral on each reply,
+    /// so without this guard a captured msg1 replayed by a passive
+    /// attacker would derive new session keys and silently swap them
+    /// in, breaking AEAD verification on the legitimate peer's
+    /// subsequent packets.
     DropReplay,
-    /// A live session for the same `peer_node_id` exists with a
-    /// DIFFERENT `remote_static_pub`. Refuse the rotation: the
-    /// existing session is still within `session_timeout`. Pre-fix
-    /// this branch unconditionally overwrote the live session,
-    /// opening a trivial DoS — anyone holding the PSK and any valid
-    /// Noise static could swap session keys for any peer that ever
-    /// handshook on a routed path. A legitimate peer rotating its
-    /// static must wait for its existing session to time out before
-    /// the new keys are accepted.
+    /// The initiator did not prove it is `peer_node_id`
+    /// ([`RoutedInitiator::Unproven`]) and the existing session is
+    /// still within `session_timeout`. Refuse the rotation.
+    ///
+    /// NKpsk0's initiator is anonymous: the responder learns no
+    /// initiator static, and the node id in msg1 is a claim, not a
+    /// credential. Anyone holding the mesh PSK can produce a valid
+    /// msg1 naming any node id. Accepting an unproven rotation of a
+    /// live session therefore hands that session — keys, pinned
+    /// entity and all — to whoever sent the msg1. An unproven
+    /// initiator may only replace a session that has timed out.
     RefuseFresh,
-    /// A same-static re-handshake arrived (would normally rotate),
+    /// A proven re-handshake arrived (would normally rotate),
     /// but the existing session is **live and busy** — it has open
     /// application streams or unacked in-flight reliable data. Swapping
     /// now would drop that in-flight state with no retransmit on the
@@ -2103,6 +2105,106 @@ fn session_is_busy(session: &NetSession) -> bool {
     session.has_unacked() || session.has_open_streams_where(|id| !is_control_stream_id(id))
 }
 
+/// Domain tag of the routed-handshake initiator proof.
+const ROUTED_INITIATOR_PROOF_DOMAIN: &[u8] = b"net-routed-handshake-initiator-v1";
+
+/// Length of a routed msg1 payload that carries an initiator proof:
+/// `node_id u64 LE (8) ‖ entity_id (32) ‖ ed25519 signature (64)`.
+///
+/// A legacy initiator sends the node id alone (8 bytes). Responders
+/// read the first 8 bytes and, before this proof existed, ignored the
+/// rest — so the proof is invisible to them and the wire stays
+/// compatible in both directions.
+const ROUTED_MSG1_PROOF_LEN: usize = 8 + 32 + 64;
+
+/// What the initiator's identity signs: the proof domain, the
+/// handshake prologue (version tag ‖ src routing id ‖ dst routing id),
+/// the responder's Noise static public key, and the full node id.
+///
+/// The proof is not bound to the initiator ephemeral (snow generates
+/// it inside `write_message`, after the payload is fixed). It is bound
+/// to THIS handshake by transport instead: the msg1 payload is
+/// encrypted under a key derived from `es`, with the handshake hash —
+/// which already absorbed the ephemeral — as AEAD associated data. Only
+/// the initiator and the responder can read it, and the ciphertext
+/// cannot be moved into another msg1.
+fn routed_initiator_proof_transcript(
+    prologue: &[u8],
+    responder_static: &[u8; 32],
+    node_id: u64,
+) -> Vec<u8> {
+    let mut transcript =
+        Vec::with_capacity(ROUTED_INITIATOR_PROOF_DOMAIN.len() + prologue.len() + 32 + 8);
+    transcript.extend_from_slice(ROUTED_INITIATOR_PROOF_DOMAIN);
+    transcript.extend_from_slice(prologue);
+    transcript.extend_from_slice(responder_static);
+    transcript.extend_from_slice(&node_id.to_le_bytes());
+    transcript
+}
+
+/// The routed msg1 payload an initiator sends: its node id and, when
+/// its identity can sign, a proof that it owns that node id
+/// (`node_id = identity.node_id()`). A read-only identity sends the
+/// legacy 8-byte payload and is treated as [`RoutedInitiator::Unproven`].
+fn routed_msg1_payload(
+    identity: &EntityKeypair,
+    prologue: &[u8],
+    responder_static: &[u8; 32],
+) -> Vec<u8> {
+    let node_id = identity.node_id();
+    let mut payload = Vec::with_capacity(ROUTED_MSG1_PROOF_LEN);
+    payload.extend_from_slice(&node_id.to_le_bytes());
+    let transcript = routed_initiator_proof_transcript(prologue, responder_static, node_id);
+    if let Ok(signature) = identity.try_sign(&transcript) {
+        payload.extend_from_slice(identity.entity_id().as_bytes());
+        payload.extend_from_slice(&signature.to_bytes());
+    }
+    payload
+}
+
+/// Whether a routed initiator proved it is the node id it claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutedInitiator {
+    /// msg1 carried an identity whose node id is `peer_node_id`, not
+    /// contradicted by the node's pinned entity, with a valid strict
+    /// ed25519 signature over this handshake's proof transcript.
+    Proven,
+    /// No proof, a malformed one, or one that does not verify.
+    Unproven,
+}
+
+/// Classify a decrypted routed msg1 payload. `peer_node_id` is the
+/// node id the payload's first 8 bytes claim (already checked against
+/// the routing header). `pinned` is the entity this node has pinned for
+/// `peer_node_id`, if any.
+fn routed_initiator_from_payload(
+    payload: &[u8],
+    peer_node_id: u64,
+    prologue: &[u8],
+    responder_static: &[u8; 32],
+    pinned: Option<&EntityId>,
+) -> RoutedInitiator {
+    let Some(proof) = payload.get(8..ROUTED_MSG1_PROOF_LEN) else {
+        return RoutedInitiator::Unproven;
+    };
+    let (entity_bytes, signature) = proof.split_at(32);
+    let (Ok(entity_bytes), Ok(signature)) = (
+        <[u8; 32]>::try_from(entity_bytes),
+        <[u8; 64]>::try_from(signature),
+    ) else {
+        return RoutedInitiator::Unproven;
+    };
+    let entity = EntityId::from_bytes(entity_bytes);
+    if entity.node_id() != peer_node_id || pinned.is_some_and(|p| *p != entity) {
+        return RoutedInitiator::Unproven;
+    }
+    let transcript = routed_initiator_proof_transcript(prologue, responder_static, peer_node_id);
+    match entity.verify_bytes(&transcript, &signature) {
+        Ok(()) => RoutedInitiator::Proven,
+        Err(_) => RoutedInitiator::Unproven,
+    }
+}
+
 /// Decide whether an inbound routed handshake is allowed to install
 /// new session keys for `peer_node_id`.
 ///
@@ -2111,26 +2213,29 @@ fn session_is_busy(session: &NetSession) -> bool {
 /// existing session was built from msg1 with the SAME ephemeral the
 /// inbound msg1 is bit-for-bit a replay — a fresh responder ephemeral
 /// otherwise derives a NEW key pair every time, silently swapping
-/// session keys out from under the legitimate initiator. When the
-/// static matches but the ephemeral differs the same peer is
-/// legitimately re-initiating (fresh msg1 with a new ephemeral, which
-/// only the holder of the static + PSK can produce); accept the
-/// rotation.
+/// session keys out from under the legitimate initiator.
+///
+/// Otherwise the decision rests on `initiator`. A proven initiator is
+/// the peer itself re-initiating (a restart, a direct-path upgrade):
+/// rotate, subject to the busy gate. An unproven one may only replace
+/// a timed-out session — see [`RoutedRotationOutcome::RefuseFresh`].
+///
+/// The decision does NOT compare `remote_static_pub`. On a
+/// responder-installed entry that field is all zeros (NKpsk0 never
+/// transmits an initiator static), and a fresh msg1 yields zeros too,
+/// so a static comparison passes for every initiator.
 fn routed_rotation_outcome(
     existing: &PeerInfo,
-    new_static: &[u8; 32],
+    initiator: RoutedInitiator,
     new_ephemeral: &[u8; 32],
     session_timeout: Duration,
     busy_liveness: Duration,
 ) -> RoutedRotationOutcome {
-    if existing.remote_static_pub == *new_static {
-        // Same peer (by static). Distinguish exact-replay msg1
-        // from legitimate re-handshake using the initiator's
-        // ephemeral.
-        if existing.last_initiator_ephemeral.as_ref() == Some(new_ephemeral) {
-            return RoutedRotationOutcome::DropReplay;
-        }
-        // Legitimate re-handshake. Normally rotates — but if the
+    if existing.last_initiator_ephemeral.as_ref() == Some(new_ephemeral) {
+        return RoutedRotationOutcome::DropReplay;
+    }
+    if initiator == RoutedInitiator::Proven {
+        // The peer itself is re-initiating. Normally rotates — but if the
         // existing session is live and busy (open streams or unacked
         // in-flight data), defer: swapping now would drop that
         // in-flight state (C3).
@@ -22686,15 +22791,15 @@ impl MeshNode {
     /// static private key completed the Noise handshake.
     ///
     /// Returns `None` if we have no session with `node_id`, or if
-    /// the underlying handshake produced a zero-filled static
-    /// pubkey (a sentinel for test-only code paths that construct
-    /// `SessionKeys` without running a real handshake).
+    /// the session carries no peer static: every session this node
+    /// ACCEPTED (NKpsk0's initiator never sends one), plus test paths
+    /// that construct `SessionKeys` without a real handshake.
     pub fn peer_static_x25519(&self, node_id: u64) -> Option<[u8; 32]> {
         let entry = self.peers.get(&node_id)?;
         let pk = entry.value().remote_static_pub;
-        // Zero-filled → "not available." Real handshakes populate
-        // this from `snow`'s post-handshake `get_remote_static`,
-        // which returns 32 bytes of non-identity-zero X25519 pubkey.
+        // Zero-filled → "not available." Only sessions this node
+        // initiated carry the peer's static (`SessionKeys::
+        // remote_static_pub`).
         if pk == [0u8; 32] {
             None
         } else {
@@ -32908,6 +33013,21 @@ impl MeshNode {
             );
             return;
         }
+        // Did the initiator prove it owns `peer_node_id`? Decides whether
+        // it may rotate a live session (`routed_rotation_outcome`). The
+        // pin is copied out so no `peer_entity_ids` guard is held across
+        // the `peers.entry` below.
+        let pinned_entity = ctx
+            .peer_entity_ids
+            .get(&peer_node_id)
+            .map(|e| e.value().clone());
+        let initiator = routed_initiator_from_payload(
+            &msg1_payload,
+            peer_node_id,
+            &prologue,
+            &ctx.static_keypair.public,
+            pinned_entity.as_ref(),
+        );
 
         let msg2 = match noise.write_message(&[]) {
             Ok(m) => m,
@@ -32989,7 +33109,16 @@ impl MeshNode {
         //    the legitimate peer (or a permitted key rotation) installs
         //    the new keys cleanly.
         //
-        // The replay guard fires for the SAME `remote_static_pub`:
+        // 3. The static comparison #3 relied on never discriminated on
+        //    this side: NKpsk0's initiator sends no static, so every
+        //    responder-installed entry and every inbound msg1 carried
+        //    the same all-zero `remote_static_pub`. Any PSK holder
+        //    claiming a peer's node id passed as "the same peer" and
+        //    took over its live session, keys included. The gate now
+        //    keys on `initiator` — a signature by the identity that
+        //    owns `peer_node_id` — instead.
+        //
+        // The replay guard fires for the SAME initiator ephemeral:
         // NKpsk0's responder uses a fresh ephemeral on each reply, so
         // a captured-and-replayed msg1 derives different session keys
         // every time. Without this guard the live session's keys would
@@ -33034,7 +33163,7 @@ impl MeshNode {
                         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
                             match routed_rotation_outcome(
                                 occ.get(),
-                                &remote_static_pub,
+                                initiator,
                                 &initiator_ephemeral,
                                 ctx.session_timeout,
                                 ctx.busy_liveness,
@@ -33042,19 +33171,20 @@ impl MeshNode {
                                 RoutedRotationOutcome::DropReplay => {
                                     tracing::warn!(
                                         peer_node_id,
-                                        "routed handshake: dropping msg1 — live session already \
-                                     established for this peer with matching remote_static_pub \
-                                     AND identical initiator ephemeral (replay guard)"
+                                        "routed handshake: dropping msg1 — the existing session \
+                                     for this peer was built from an identical initiator \
+                                     ephemeral (replay guard)"
                                     );
                                     None
                                 }
                                 RoutedRotationOutcome::RefuseFresh => {
                                     tracing::warn!(
                                         peer_node_id,
-                                        "routed handshake: refusing key rotation — existing \
-                                     session is still within session_timeout. New keys \
-                                     can be installed once the live session has gone \
-                                     silent for at least session_timeout (rotation gate)"
+                                        "routed handshake: refusing key rotation — the \
+                                     initiator did not prove it owns this node id and the \
+                                     existing session is still within session_timeout. An \
+                                     unproven initiator can replace the session only once \
+                                     it has timed out (rotation gate)"
                                     );
                                     None
                                 }
@@ -54655,13 +54785,19 @@ impl MeshNode {
         // is carried inside the msg1 payload (Noise-AEAD-authenticated),
         // so the responder learns it after decryption and can address
         // msg2 back to the correct u64 identity.
+        //
+        // The payload also carries a proof that this node owns its node
+        // id (`routed_msg1_payload`). Without it, the responder treats
+        // the handshake as unproven and refuses to let it replace a live
+        // session — which a direct-path upgrade and a post-restart
+        // re-handshake both need.
         let pending_key = routing_id(dest_node_id);
         let prologue = handshake_prologue(routing_id(self.node_id), pending_key);
         let mut noise =
             NoiseHandshake::initiator_with_prologue(&self.config.psk, dest_pubkey, &prologue)
                 .map_err(|e| AdapterError::Fatal(format!("handshake init failed: {}", e)))?;
         let msg1 = noise
-            .write_message(&self.node_id.to_le_bytes())
+            .write_message(&routed_msg1_payload(&self.identity, &prologue, dest_pubkey))
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
 
         // Register pending-initiator state so the dispatch loop can
@@ -60596,12 +60732,12 @@ mod heartbeat_aead_tests {
     /// an attacker byte into UB / wrap. This pin ensures the
     /// hardening stays in place even if the upstream gate moves.
     /// Regression for `BUG_AUDIT_2026_05_03_MESH.md` #3 (replay
-    /// guard arm): a routed msg1 whose `remote_static_pub` matches
-    /// the live session's static must be dropped so the live
-    /// session's keys aren't overwritten by NKpsk0's fresh-ephemeral
-    /// reply.
+    /// guard arm): a routed msg1 carrying the initiator ephemeral the
+    /// live session was built from must be dropped — proven or not —
+    /// so the live session's keys aren't overwritten by NKpsk0's
+    /// fresh-ephemeral reply.
     #[test]
-    fn routed_rotation_outcome_drops_replay_for_matching_static_and_ephemeral() {
+    fn routed_rotation_outcome_drops_replay_for_matching_ephemeral() {
         let addr: PeerAddr = PeerAddr::Udp("10.0.0.1:9000".parse().unwrap());
         let (init_keys, _) = make_session_keys();
         let session = Arc::new(NetSession::new(init_keys, addr, 4, false));
@@ -60619,23 +60755,33 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                RoutedInitiator::Proven,
                 &ephemeral_a,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
             ),
             RoutedRotationOutcome::DropReplay,
         );
+        assert_eq!(
+            routed_rotation_outcome(
+                &info,
+                RoutedInitiator::Unproven,
+                &ephemeral_a,
+                Duration::from_millis(0),
+                Duration::from_millis(0)
+            ),
+            RoutedRotationOutcome::DropReplay,
+            "a replay is dropped even when the session has timed out",
+        );
     }
 
-    /// Regression for the pass-2 follow-up: a routed msg1 with the
-    /// SAME static but a DIFFERENT ephemeral is a legitimate
-    /// re-handshake from the same peer (only the static + PSK
-    /// holder can produce a fresh ephemeral). Pre-fix the gate
-    /// flagged this as a replay and refused — breaking the
-    /// `connect_direct` retarget path. AcceptRotation now.
+    /// Regression for the pass-2 follow-up: a PROVEN routed msg1 with
+    /// a fresh ephemeral is the peer itself re-initiating (a restart,
+    /// a direct-path upgrade). Pre-fix the gate flagged this as a
+    /// replay and refused — breaking the `connect_direct` retarget
+    /// path. AcceptRotation.
     #[test]
-    fn routed_rotation_outcome_accepts_reinit_with_fresh_ephemeral() {
+    fn routed_rotation_outcome_accepts_proven_reinit_with_fresh_ephemeral() {
         let addr: PeerAddr = PeerAddr::Udp("10.0.0.1:9000".parse().unwrap());
         let (init_keys, _) = make_session_keys();
         let session = Arc::new(NetSession::new(init_keys, addr, 4, false));
@@ -60654,7 +60800,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                RoutedInitiator::Proven,
                 &ephemeral_new,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60664,13 +60810,11 @@ mod heartbeat_aead_tests {
     }
 
     /// Regression for `BUG_AUDIT_2026_05_03_MESH.md` #3 (rotation
-    /// gate, fresh-session arm): a routed msg1 with a *different*
-    /// `remote_static_pub` for an existing peer must NOT overwrite
-    /// the live session while the existing session is still within
-    /// `session_timeout`. Pre-fix this branch unconditionally
-    /// inserted the new keys, opening a trivial DoS where any party
-    /// with the PSK and a valid Noise static could break AEAD
-    /// verification on every legitimate packet to the affected peer.
+    /// gate, fresh-session arm): an UNPROVEN routed msg1 for an
+    /// existing peer must NOT overwrite the live session while the
+    /// existing session is still within `session_timeout`. Any PSK
+    /// holder can produce such a msg1 naming any node id; letting it
+    /// rotate hands the session to the sender.
     #[test]
     fn routed_rotation_outcome_refuses_rotation_while_session_is_fresh() {
         let addr: PeerAddr = PeerAddr::Udp("10.0.0.1:9000".parse().unwrap());
@@ -60685,12 +60829,11 @@ mod heartbeat_aead_tests {
             #[cfg(feature = "webrtc")]
             admission: crate::adapter::net::rtc::PeerAdmission::default(),
         };
-        let new_static = [0xBBu8; 32];
         let new_ephemeral = [0xDDu8; 32];
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &new_static,
+                RoutedInitiator::Unproven,
                 &new_ephemeral,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60701,7 +60844,7 @@ mod heartbeat_aead_tests {
 
     /// Companion to the fresh-session refusal: once the live session
     /// has gone silent for at least `session_timeout`, a rotation
-    /// from a different `remote_static_pub` IS accepted. This pins
+    /// from an unproven initiator IS accepted. This pins
     /// that the gate eventually unblocks — a permanent refusal would
     /// be a different kind of bug (legitimate peers rotating keys
     /// could never reconnect).
@@ -60723,12 +60866,11 @@ mod heartbeat_aead_tests {
         // uses wall-clock `SystemTime::now()` so a real sleep
         // advances it.
         std::thread::sleep(Duration::from_millis(5));
-        let new_static = [0xBBu8; 32];
         let new_ephemeral = [0xDDu8; 32];
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &new_static,
+                RoutedInitiator::Unproven,
                 &new_ephemeral,
                 Duration::from_millis(1),
                 Duration::from_millis(1)
@@ -60737,7 +60879,7 @@ mod heartbeat_aead_tests {
         );
     }
 
-    /// Direct-path upgrade C3 (responder half): a same-static
+    /// Direct-path upgrade C3 (responder half): a proven
     /// re-handshake that would normally rotate is DEFERRED when the
     /// existing session is live and busy (an open application stream),
     /// so an in-flight transfer isn't dropped by the swap.
@@ -60759,11 +60901,11 @@ mod heartbeat_aead_tests {
             #[cfg(feature = "webrtc")]
             admission: crate::adapter::net::rtc::PeerAdmission::default(),
         };
-        // Same static, fresh ephemeral, live (30 s timeout) + busy.
+        // Proven, fresh ephemeral, live (30 s timeout) + busy.
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                RoutedInitiator::Proven,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60798,7 +60940,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info(session.clone()),
-                &static_a,
+                RoutedInitiator::Proven,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60810,7 +60952,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info(session),
-                &static_a,
+                RoutedInitiator::Proven,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60844,7 +60986,7 @@ mod heartbeat_aead_tests {
         let outcome = || {
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                RoutedInitiator::Proven,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_millis(20),
@@ -61055,7 +61197,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                RoutedInitiator::Proven,
                 &[0xDDu8; 32],
                 Duration::from_millis(1),
                 Duration::from_millis(1)
@@ -62508,6 +62650,268 @@ mod routed_handshake_pending_tests {
         assert!(
             !node.pending_handshakes.contains_key(&key),
             "a completed initiation is consumed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod routed_handshake_rotation_tests {
+    //! The routed rotation gate against REAL NKpsk0 handshakes.
+    //!
+    //! The `routed_rotation_outcome_*` unit tests feed the gate a
+    //! [`RoutedInitiator`] directly. A real NKpsk0 responder never learns
+    //! an initiator static, and whether an initiator counts as proven is
+    //! decided from the msg1 payload — so these drive
+    //! `handle_routed_handshake` end to end.
+    use super::*;
+    use std::net::SocketAddr;
+
+    const PSK: [u8; 32] = [0x7Au8; 32];
+
+    /// A responder node plus the upstream hop (a relay) its routed
+    /// handshakes arrive through. The upstream socket receives every
+    /// msg2 the responder sends back.
+    struct Harness {
+        node: MeshNode,
+        ctx: DispatchCtx,
+        upstream: tokio::net::UdpSocket,
+        source: PeerAddr,
+    }
+
+    impl Harness {
+        async fn new() -> Self {
+            let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let node = MeshNode::new(EntityKeypair::generate(), MeshNodeConfig::new(addr, PSK))
+                .await
+                .expect("MeshNode::new");
+            let ctx = node.dispatch_ctx();
+            let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let source = PeerAddr::Udp(upstream.local_addr().unwrap());
+            Self {
+                node,
+                ctx,
+                upstream,
+                source,
+            }
+        }
+
+        fn prologue(&self, claimed_node_id: u64) -> [u8; 32] {
+            handshake_prologue(routing_id(claimed_node_id), routing_id(self.node.node_id))
+        }
+
+        /// Deliver a routed msg1 claiming `claimed_node_id` with the given
+        /// Noise payload. Returns the initiator half, awaiting msg2.
+        fn send_msg1(&self, claimed_node_id: u64, payload: &[u8]) -> NoiseHandshake {
+            let prologue = self.prologue(claimed_node_id);
+            let mut noise =
+                NoiseHandshake::initiator_with_prologue(&PSK, self.node.public_key(), &prologue)
+                    .unwrap();
+            let msg1 = noise.write_message(payload).unwrap();
+            let mut builder = PacketBuilder::new(&[0u8; 32], 0);
+            let inner = builder.build_handshake(&msg1);
+            let parsed = ParsedPacket::parse(inner, self.source).expect("handshake packet parses");
+            let header = RoutingHeader::new(
+                self.node.node_id,
+                claimed_node_id as u32,
+                DEFAULT_HANDSHAKE_TTL,
+            );
+            MeshNode::handle_routed_handshake(&parsed, &header, self.source, &self.ctx);
+            noise
+        }
+
+        /// The proof-carrying payload `try_connect_via_once` sends.
+        fn proven_payload(&self, identity: &EntityKeypair) -> Vec<u8> {
+            routed_msg1_payload(
+                identity,
+                &self.prologue(identity.node_id()),
+                self.node.public_key(),
+            )
+        }
+
+        /// The Noise bytes of the next routed msg2 sent upstream.
+        async fn next_msg2(&self) -> Option<Vec<u8>> {
+            let mut buf = vec![0u8; 8192];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), self.upstream.recv_from(&mut buf))
+                    .await
+                    .ok()?
+                    .ok()?;
+            let inner = bytes::Bytes::copy_from_slice(&buf[ROUTING_HEADER_SIZE..n]);
+            Some(ParsedPacket::parse(inner, self.source)?.payload.to_vec())
+        }
+
+        /// Complete `noise` with the next msg2; return the session binding.
+        async fn complete(&self, mut noise: NoiseHandshake) -> Option<[u8; 32]> {
+            let msg2 = self.next_msg2().await?;
+            noise.read_message(&msg2).ok()?;
+            noise.into_session_keys_with_binding().ok().map(|(_, b)| b)
+        }
+
+        fn session(&self, node_id: u64) -> Arc<NetSession> {
+            self.node
+                .peers
+                .get(&node_id)
+                .expect("peer installed")
+                .session
+                .clone()
+        }
+
+        /// Install `identity`'s session through a proven handshake and mark
+        /// it live (the peer has just spoken).
+        async fn establish_live(&self, identity: &EntityKeypair) -> Arc<NetSession> {
+            let noise = self.send_msg1(identity.node_id(), &self.proven_payload(identity));
+            let binding = self
+                .complete(noise)
+                .await
+                .expect("first handshake completes");
+            let session = self.session(identity.node_id());
+            assert_eq!(session.handshake_binding(), Some(binding));
+            session.note_inbound();
+            session
+        }
+    }
+
+    /// A party holding only the mesh PSK must not be able to displace a
+    /// live responder-side session by claiming the peer's node id.
+    ///
+    /// The legitimate peer handshakes and speaks (the session is live and
+    /// within `session_timeout`). A second initiator — same PSK, no other
+    /// secret, a node id it does not own — then sends a routed msg1.
+    ///
+    /// Inverse: key the gate on `remote_static_pub` again — this fails,
+    /// and the attacker holds the replacement session's keys.
+    #[tokio::test]
+    async fn an_unauthenticated_routed_msg1_cannot_displace_a_live_session() {
+        let h = Harness::new().await;
+        let legit = EntityKeypair::generate();
+        let original = h.establish_live(&legit).await;
+
+        // Legacy payload: the claimed node id alone.
+        let attacker = h.send_msg1(legit.node_id(), &legit.node_id().to_le_bytes());
+
+        let now = h.session(legit.node_id());
+        if now.session_id() != original.session_id() {
+            let captured = h
+                .complete(attacker)
+                .await
+                .is_some_and(|b| now.handshake_binding() == Some(b));
+            panic!(
+                "a PSK-only initiator claiming the peer's node id displaced a live \
+                 session (attacker holds the replacement session's keys: {captured})"
+            );
+        }
+        assert!(
+            h.next_msg2().await.is_none(),
+            "a refused msg1 must get no msg2"
+        );
+    }
+
+    /// The peer itself re-initiating — a direct-path upgrade, or a restart
+    /// — proves its identity and rotates its live, idle session at once.
+    #[tokio::test]
+    async fn a_proven_re_handshake_rotates_a_live_session() {
+        let h = Harness::new().await;
+        let legit = EntityKeypair::generate();
+        let original = h.establish_live(&legit).await;
+
+        let again = h.send_msg1(legit.node_id(), &h.proven_payload(&legit));
+        let binding = h.complete(again).await.expect("re-handshake completes");
+
+        let now = h.session(legit.node_id());
+        assert_ne!(
+            now.session_id(),
+            original.session_id(),
+            "a proven re-handshake must rotate the live session"
+        );
+        assert_eq!(now.handshake_binding(), Some(binding));
+    }
+
+    /// A valid proof by the WRONG identity is not a proof: an attacker
+    /// signs with its own key but claims the peer's node id.
+    #[tokio::test]
+    async fn a_proof_by_another_identity_does_not_count() {
+        let h = Harness::new().await;
+        let legit = EntityKeypair::generate();
+        let original = h.establish_live(&legit).await;
+
+        let attacker = EntityKeypair::generate();
+        let prologue = h.prologue(legit.node_id());
+        let transcript =
+            routed_initiator_proof_transcript(&prologue, h.node.public_key(), legit.node_id());
+        let mut payload = legit.node_id().to_le_bytes().to_vec();
+        payload.extend_from_slice(attacker.entity_id().as_bytes());
+        payload.extend_from_slice(&attacker.sign(&transcript).to_bytes());
+        let _ = h.send_msg1(legit.node_id(), &payload);
+
+        assert_eq!(
+            h.session(legit.node_id()).session_id(),
+            original.session_id(),
+            "an identity that does not own the node id must not rotate its session"
+        );
+    }
+
+    /// The peer's genuine proof, made for a DIFFERENT responder, does not
+    /// count here: the transcript binds the responder's Noise static.
+    #[tokio::test]
+    async fn a_proof_for_another_responder_does_not_count() {
+        let h = Harness::new().await;
+        let legit = EntityKeypair::generate();
+        let original = h.establish_live(&legit).await;
+
+        let elsewhere = crate::adapter::net::crypto::StaticKeypair::generate();
+        let foreign = routed_msg1_payload(&legit, &h.prologue(legit.node_id()), &elsewhere.public);
+        let _ = h.send_msg1(legit.node_id(), &foreign);
+
+        assert_eq!(
+            h.session(legit.node_id()).session_id(),
+            original.session_id(),
+            "a proof bound to another responder must not rotate this session"
+        );
+    }
+
+    /// Classification of the msg1 payload itself.
+    #[test]
+    fn routed_initiator_classification() {
+        let responder = [0x5Au8; 32];
+        let legit = EntityKeypair::generate();
+        let id = legit.node_id();
+        let prologue = handshake_prologue(routing_id(id), 0x0B0B);
+        let proven = routed_msg1_payload(&legit, &prologue, &responder);
+        assert_eq!(proven.len(), ROUTED_MSG1_PROOF_LEN);
+        let classify = |payload: &[u8], pinned: Option<&EntityId>| {
+            routed_initiator_from_payload(payload, id, &prologue, &responder, pinned)
+        };
+
+        assert_eq!(classify(&proven, None), RoutedInitiator::Proven);
+        assert_eq!(
+            classify(&proven, Some(legit.entity_id())),
+            RoutedInitiator::Proven
+        );
+        assert_eq!(
+            classify(&id.to_le_bytes(), None),
+            RoutedInitiator::Unproven,
+            "the legacy 8-byte payload proves nothing"
+        );
+        assert_eq!(
+            classify(&proven[..ROUTED_MSG1_PROOF_LEN - 1], None),
+            RoutedInitiator::Unproven,
+            "a truncated proof"
+        );
+        let mut tampered = proven.clone();
+        tampered[ROUTED_MSG1_PROOF_LEN - 1] ^= 1;
+        assert_eq!(classify(&tampered, None), RoutedInitiator::Unproven);
+        let other = EntityKeypair::generate();
+        assert_eq!(
+            classify(&proven, Some(other.entity_id())),
+            RoutedInitiator::Unproven,
+            "a proof contradicting the pinned entity"
+        );
+        let mut extended = proven.clone();
+        extended.extend_from_slice(&[0u8; 16]);
+        assert_eq!(
+            classify(&extended, None),
+            RoutedInitiator::Proven,
+            "trailing bytes are reserved for future fields"
         );
     }
 }
