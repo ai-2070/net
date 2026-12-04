@@ -1,0 +1,26 @@
+net/crates/net/wire/src/crypto.rs
+  s_24d684e6c372dd::t_e6d97df5607d74 108-115
+  s_24d684e6c372dd::t_56d76db66f9f9f 1328
+  s_24d684e6c372dd::t_b6e22efc3683da 403-407
+  s_24d684e6c372dd::t_8341143b581ce5 1316-1327,1329-1351
+net/crates/net/docs/TRANSPORT.md
+  s_24d684e6c372dd::t_78fd4f6416f8f0 66-74
+net/crates/net/src/adapter/net/mesh.rs
+  s_24d684e6c372dd::t_dd74b216a4696a 2046-2052,2054-2064,2066,2108-2207,2216-2226,2229,2234-2238,22794-22796,22800-22802,33016-33030,33112-33121,33166,33174-33176,33183-33187,54788-54793,54800,60735-60738,60740,60758,60765-60775,60778-60782,60784,60803,60813-60817,60836,60847,60873,60882,60904,60908,60943,60955,60989,61200,62657-62918
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5b3d467441d6c1fc830fa89cb715f5afa805a7ef",
+  "prompts": {},
+  "sessions": {
+    "s_24d684e6c372dd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "38e6fb0b-270b-472e-ae2d-be6ccc7ad58a",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
