@@ -14477,6 +14477,15 @@ pub struct MeshNode {
     /// never silently dropped until the re-announce keep-alive
     /// (RT-1).
     announce_gate: Arc<parking_lot::Mutex<AnnounceGate>>,
+    /// Broadcasts whose public announcement was too large to send — over
+    /// the single-packet [`protocol::MAX_EVENT_SIZE`] — counted once per
+    /// broadcast, not per peer. See
+    /// [`Self::capability_announce_oversize_total`].
+    announce_oversize_total: AtomicU64,
+    /// Encoded size of the public announcement the most recent broadcast
+    /// carried, when it was over the limit; `0` when it fit. See
+    /// [`Self::capability_announcement_oversize`].
+    announce_oversize_last: AtomicU64,
     /// Serializes the synchronous critical section of
     /// `announce_from_baseline` — the user-caps read/write, the
     /// `capability_version` bump, and the `local_announcement` store.
@@ -16552,6 +16561,8 @@ impl MeshNode {
                 broadcast_claim_generation: 0,
                 last_broadcast_exposure_generation: 0,
             })),
+            announce_oversize_total: AtomicU64::new(0),
+            announce_oversize_last: AtomicU64::new(0),
             local_emission: Arc::new(ArcSwapOption::empty()),
             user_caps: Arc::new(parking_lot::RwLock::new(None)),
             #[cfg(feature = "redex")]
@@ -49682,6 +49693,11 @@ impl MeshNode {
     /// `Arc` to schedule that flush with, so the broadcast is dropped
     /// outright. See [`Self::start`] for why that combination makes a
     /// changed announcement look like a stale peer-side fold.
+    ///
+    /// An announcement whose encoded form exceeds the single-packet
+    /// [`protocol::MAX_EVENT_SIZE`] limit is never broadcast either: it
+    /// is logged at warn, counted, and reported by
+    /// [`Self::capability_announcement_oversize`].
     pub async fn announce_capabilities(&self, caps: CapabilitySet) -> Result<(), AdapterError> {
         // Default to signed — the node always has a keypair (either
         // caller-supplied or ephemeral at construction time), so
@@ -50629,9 +50645,66 @@ impl MeshNode {
     /// fan-out. Shared by the immediate announce path and the RT-1 trailing-edge
     /// flush so the two can't drift (RT-1 review Finding 14).
     async fn broadcast_emission(&self, emission: &SendEmission) {
+        self.note_public_announcement_size(emission.public.len());
         let peer_ids: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
         for node_id in peer_ids {
             self.send_emission_to(node_id, emission).await;
+        }
+    }
+
+    /// Report a public announcement too large to send.
+    ///
+    /// The public announcement rides ONE unfragmented packet, so an encoded
+    /// form over [`protocol::MAX_EVENT_SIZE`] can reach no peer:
+    /// `send_subprotocol_to_node` refuses it for each of them, and that
+    /// per-peer failure is only traced. Meanwhile this node's own
+    /// self-index holds the announcement and `announce_capabilities`
+    /// returns `Ok` — so without this the node believes it announced while
+    /// every peer sees nothing (tool JSON schemas in `metadata` are the
+    /// usual way to get here). Called once per broadcast: warns, counts,
+    /// and records the size for [`Self::capability_announcement_oversize`].
+    fn note_public_announcement_size(&self, len: usize) {
+        if len > protocol::MAX_EVENT_SIZE {
+            self.announce_oversize_total.fetch_add(1, Ordering::Relaxed);
+            self.announce_oversize_last
+                .store(len as u64, Ordering::Relaxed);
+            tracing::warn!(
+                size = len,
+                limit = protocol::MAX_EVENT_SIZE,
+                "capability: this node's announcement is {len} bytes, over the {}-byte \
+                 single-packet limit, so no peer will receive it (the local self-index \
+                 still holds it). Shrink what it carries — large tool schemas or \
+                 metadata are the usual cause",
+                protocol::MAX_EVENT_SIZE,
+            );
+        } else {
+            self.announce_oversize_last.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// How many capability-announcement broadcasts carried a public
+    /// announcement too large to send (over the
+    /// [`protocol::MAX_EVENT_SIZE`] single-packet limit). Counted once per
+    /// broadcast — the immediate send, the trailing-edge flush and the
+    /// keep-alive re-announce each count — not once per peer. Monotonic.
+    pub fn capability_announce_oversize_total(&self) -> u64 {
+        self.announce_oversize_total.load(Ordering::Relaxed)
+    }
+
+    /// The encoded size, in bytes, of this node's public capability
+    /// announcement if the most recent broadcast found it over the
+    /// [`protocol::MAX_EVENT_SIZE`] single-packet limit — in which case no
+    /// peer received it. `None` once a broadcast fits again, and before the
+    /// first broadcast.
+    ///
+    /// `announce_capabilities` returns `Ok` for an oversized announcement:
+    /// it was accepted locally, and the automatic re-announces that follow
+    /// other calls (e.g. `serve_rpc`) must not start failing. This is
+    /// where a caller checks that peers can actually see it.
+    pub fn capability_announcement_oversize(&self) -> Option<usize> {
+        match self.announce_oversize_last.load(Ordering::Relaxed) {
+            0 => None,
+            len => usize::try_from(len).ok(),
         }
     }
 

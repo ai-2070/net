@@ -319,6 +319,115 @@ async fn late_joiner_receives_session_open_push() {
     );
 }
 
+/// The single-packet ceiling a public announcement must fit under.
+const ANNOUNCE_LIMIT: usize = net_wire::protocol::MAX_EVENT_SIZE;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Announce on `node` (before it has peers) until its encoded public
+/// announcement is exactly `target` bytes, padding a metadata value.
+/// Returns the capability set that hit the target.
+async fn announce_exactly(node: &Arc<MeshNode>, tag: &str, target: usize) -> CapabilitySet {
+    let caps = |n: usize| {
+        CapabilitySet::new()
+            .add_tag(tag)
+            .with_metadata("pad", "x".repeat(n))
+    };
+    let mut pad = 0usize;
+    for _ in 0..8 {
+        node.announce_capabilities(caps(pad))
+            .await
+            .expect("announce failed");
+        let len = node
+            .announcement_bytes_for_send_at_for_test(unix_now())
+            .expect("an emission")
+            .len();
+        if len == target {
+            return caps(pad);
+        }
+        pad = (pad + target)
+            .checked_sub(len)
+            .expect("target is above the unpadded size");
+    }
+    panic!("could not size the announcement to exactly {target} bytes");
+}
+
+/// An announcement of exactly the single-packet limit is delivered: the
+/// limit is inclusive, so the oversize report below is not over-eager.
+#[tokio::test]
+async fn an_announcement_at_the_single_packet_limit_reaches_the_peer() {
+    let a = build_node_with(|cfg| cfg.with_min_announce_interval(Duration::ZERO)).await;
+    announce_exactly(&a, "at-limit", ANNOUNCE_LIMIT).await;
+
+    let b = build_node().await;
+    handshake(&a, &b).await;
+
+    let filter = CapabilityFilter::new().require_tag("at-limit");
+    let a_id = a.node_id();
+    assert!(
+        wait_until(&b, |n| n.find_nodes_by_filter(&filter).contains(&a_id)).await,
+        "a {ANNOUNCE_LIMIT}-byte announcement must reach the peer"
+    );
+    assert_eq!(a.capability_announce_oversize_total(), 0);
+    assert_eq!(a.capability_announcement_oversize(), None);
+}
+
+/// One byte over the limit, the announcement cannot reach any peer — and
+/// that must be reported, not swallowed. Before this was reported, the
+/// node indexed its own announcement, `announce_capabilities` returned
+/// `Ok`, and the only trace of the failure was a per-peer `trace!` line.
+///
+/// Inverse: drop `note_public_announcement_size` from
+/// `broadcast_emission` — the oversize count stays 0 and this fails.
+#[tokio::test]
+async fn an_announcement_over_the_single_packet_limit_is_reported_not_silently_dropped() {
+    let a = build_node_with(|cfg| cfg.with_min_announce_interval(Duration::ZERO)).await;
+    let caps = announce_exactly(&a, "over-limit", ANNOUNCE_LIMIT + 1).await;
+
+    let b = build_node().await;
+    handshake(&a, &b).await;
+    let before = a.capability_announce_oversize_total();
+    a.announce_capabilities(caps)
+        .await
+        .expect("an oversized announcement is still accepted locally");
+
+    assert!(
+        a.capability_announce_oversize_total() > before,
+        "the oversized broadcast must be counted"
+    );
+    let size = a
+        .capability_announcement_oversize()
+        .expect("the oversized announcement must be reported");
+    assert!(size > ANNOUNCE_LIMIT, "reported size {size}");
+
+    let filter = CapabilityFilter::new().require_tag("over-limit");
+    let a_id = a.node_id();
+    assert!(
+        a.find_nodes_by_filter(&filter).contains(&a_id),
+        "the node's own self-index still holds it"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !b.find_nodes_by_filter(&filter).contains(&a_id),
+        "no peer can receive an announcement over the single-packet limit"
+    );
+
+    // Shrinking it clears the report and it goes out.
+    a.announce_capabilities(CapabilitySet::new().add_tag("over-limit"))
+        .await
+        .expect("announce failed");
+    assert_eq!(a.capability_announcement_oversize(), None);
+    assert!(
+        wait_until(&b, |n| n.find_nodes_by_filter(&filter).contains(&a_id)).await,
+        "the shrunk announcement must reach the peer"
+    );
+}
+
 #[tokio::test]
 async fn require_signed_capabilities_drops_unsigned_announcements() {
     // Post-E-1, `announce_capabilities` signs by default. Test the
