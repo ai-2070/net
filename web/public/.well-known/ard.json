@@ -5,7 +5,7 @@
       "displayName": "NET: event bus, RPC and agent handoff",
       "type": "application/agent-skills+md",
       "url": "https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-event-bus/SKILL.md",
-      "description": "Agent Skill for building on NET, the latency-first, end-to-end encrypted mesh where every computer, device, app and agent is an equal node. Covers the Rust, TypeScript, Python, Go and C SDKs: publish/subscribe channels, typed RPC, durable logs and folded state, the gang-claim scheduler, agent-to-agent task handoff and delegated agent identity, organization and subnet capability auth, and the MCP bridge that wraps a stdio MCP server into mesh capabilities or serves the mesh to Claude Code and Cursor.",
+      "description": "Agent Skill for building on NET, the latency-first, end-to-end encrypted mesh where every computer, device, app and agent is an equal node. Covers the Rust, TypeScript, Python, Go and C SDKs: publish/subscribe channels, typed RPC, durable logs and folded state, the gang-claim scheduler, organization and subnet capability auth, and the MCP bridge that wraps a stdio MCP server into mesh capabilities or serves the mesh to Claude Code and Cursor; plus agent-to-agent task handoff and delegated agent identity in Rust, TypeScript and Python.",
       "representativeQueries": [
         "set up publish and subscribe between two services without a broker",
         "hand a long-running task to another agent over an encrypted mesh",
