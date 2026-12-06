@@ -1,0 +1,38 @@
+# NET: Network Event Transport
+
+> NET is a latency-first, end-to-end encrypted mesh where every computer, device, app and agent is an equal node: no clients, no servers, no coordinators. Capability discovery, typed RPC, event streams, durable logs, folded state, artifacts and WebRTC browser nodes are one substrate. Rust core with TypeScript, Python, Go and C SDKs. Open source (Apache 2.0 or MIT).
+
+You find what another machine can do, call it through typed RPC, and move artifacts between participants, while whoever owns a resource keeps control of access.
+
+- [Website](https://ai2070.net): what NET is, with the docs and products built on it
+- [Source code](https://github.com/ai-2070/net): the repository on GitHub
+- [Quickstart](https://ai2070.net/docs/start/quickstart): run the first program
+
+## Docs
+
+- [Start](https://ai2070.net/docs/start): understand NET's capability model, run the first program, and choose the SDK for your language
+- [Concepts](https://ai2070.net/docs/concepts): the capability, identity, state and authority model behind NET's APIs
+- [Guides](https://ai2070.net/docs/guides): task-oriented guides for capabilities, events, durable state, artifacts, scheduling and deployment
+- [Tutorials](https://ai2070.net/docs/tutorials): end-to-end builds that connect NET's APIs into complete systems
+- [SDKs and C ABI](https://ai2070.net/docs/sdk): choose a language, build a capability provider and caller, then follow the shared announce, discover, invoke, watch, artifact and error path
+- [Browser SDK](https://ai2070.net/docs/sdk/browser): NET in the browser over WebRTC
+- [Reference](https://ai2070.net/docs/reference): exact API, schema, wire, configuration and compatibility details
+- [Payments](https://ai2070.net/docs/payments): how a capability charges for its work and a caller pays to invoke it, without NET touching the money
+- [Where NET fits](https://ai2070.net/docs/worldview): what NET is for, how it relates to the systems you already use, and when another tool is the simpler choice
+- [Agent Briefs](https://ai2070.net/docs/agent-briefs): task briefs written for a coding agent to execute, each with a verifiable end state
+- [Release notes](https://ai2070.net/docs/releases): what changed in each version
+
+## Built on NET
+
+- [NET for games](https://ai2070.net/games): multiplayer for any game engine, plug and play for Three.js; players connect directly, with no game server to run
+- [Athena Agents](https://ai2070.net/athena-agents): build teams of AI agents, each with a job, a model and its tools, and watch them work together on a live map; runs on your own computer, with no account
+
+## Packages
+
+- [Rust: net-mesh-sdk](https://crates.io/crates/net-mesh-sdk)
+- [TypeScript: @net-mesh/sdk](https://www.npmjs.com/package/@net-mesh/sdk)
+- [Python: net-mesh-sdk](https://pypi.org/project/net-mesh-sdk/)
+
+## Optional
+
+- [Biomarker Tracker](https://biomarkers.ai2070.net): AI 2070's free, local-first blood test tracker, a separate product
