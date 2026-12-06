@@ -1273,6 +1273,8 @@ export function assertEveryAdaptivePageDetected(): void {
     if (existsSync(join(absPath, SHARED_BODY)))
       onDisk.push(slugChain.join("/"));
     for (const entry of readdirSync(absPath)) {
+      // Dot entries are skipped here as in `buildFolder`, so this check sees the same tree.
+      if (entry.startsWith(".")) continue;
       const entryPath = join(absPath, entry);
       if (!statSync(entryPath).isDirectory()) continue;
       const childSlug = [...slugChain, normalizeSlug(entry)];

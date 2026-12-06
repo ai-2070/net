@@ -32,6 +32,9 @@ You find what another machine can do, call it through typed RPC, and move artifa
 - [Rust: net-mesh-sdk](https://crates.io/crates/net-mesh-sdk)
 - [TypeScript: @net-mesh/sdk](https://www.npmjs.com/package/@net-mesh/sdk)
 - [Python: net-mesh-sdk](https://pypi.org/project/net-mesh-sdk/)
+- [Go: github.com/ai-2070/net/go](https://pkg.go.dev/github.com/ai-2070/net/go): the Go binding, with cgo linking ([docs](https://ai2070.net/docs/sdk/go))
+- [C ABI](https://ai2070.net/docs/sdk/c): generated C headers and one shared library
+- [Browser: @net-mesh/browser](https://www.npmjs.com/package/@net-mesh/browser): a NET node in a browser tab over a WebRTC DataChannel ([docs](https://ai2070.net/docs/sdk/browser))
 
 ## Optional
 
