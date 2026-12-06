@@ -1,7 +1,7 @@
 {
   "entries": [
     {
-      "identifier": "urn:air:ai2070.net:skill/net-event-bus",
+      "identifier": "urn:air:ai2070.net:skills:net-event-bus",
       "displayName": "NET: event bus, RPC and agent handoff",
       "type": "application/agent-skills+md",
       "url": "https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-event-bus/SKILL.md",
@@ -15,7 +15,7 @@
       ]
     },
     {
-      "identifier": "urn:air:ai2070.net:skill/net-browser",
+      "identifier": "urn:air:ai2070.net:skills:net-browser",
       "displayName": "NET in the browser and multiplayer games",
       "type": "application/agent-skills+md",
       "url": "https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-browser/SKILL.md",
@@ -28,7 +28,7 @@
       ]
     },
     {
-      "identifier": "urn:air:ai2070.net:skill/net-payments",
+      "identifier": "urn:air:ai2070.net:skills:net-payments",
       "displayName": "NET Payments: charge for capabilities and agent tasks",
       "type": "application/agent-skills+md",
       "url": "https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-payments/SKILL.md",
