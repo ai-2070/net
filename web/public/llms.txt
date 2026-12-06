@@ -27,6 +27,15 @@ You find what another machine can do, call it through typed RPC, and move artifa
 - [NET for games](https://ai2070.net/games): multiplayer for any game engine, plug and play for Three.js; players connect directly, with no game server to run
 - [Athena Agents](https://ai2070.net/athena-agents): build teams of AI agents, each with a job, a model and its tools, and watch them work together on a live map; runs on your own computer, with no account
 
+## Agent skills
+
+Agent Skills that teach a coding agent to build on NET, also listed for agents in [ard.json](https://ai2070.net/.well-known/ard.json) (Agentic Resource Discovery).
+
+- [net-event-bus](https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-event-bus/SKILL.md): event bus, typed RPC, durable logs, the scheduler and the MCP bridge across the Rust, TypeScript, Python, Go and C SDKs, and agent-to-agent handoff in Rust, TypeScript and Python
+- [net-browser](https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-browser/SKILL.md): NET in a browser tab over WebRTC, the networked store, netcode and large worlds for multiplayer games
+- [net-payments](https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-payments/SKILL.md): x402-native pricing and payment for capabilities and agent tasks
+- [All skills (GitHub)](https://github.com/ai-2070/net-claude-skill): install them for Claude Code or another agent
+
 ## Packages
 
 - [Rust: net-mesh-sdk](https://crates.io/crates/net-mesh-sdk)
