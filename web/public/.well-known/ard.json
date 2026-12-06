@@ -1,0 +1,44 @@
+{
+  "entries": [
+    {
+      "identifier": "urn:air:ai2070.net:skill/net-event-bus",
+      "displayName": "NET: event bus, RPC and agent handoff",
+      "type": "application/agent-skills+md",
+      "url": "https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-event-bus/SKILL.md",
+      "description": "Agent Skill for building on NET, the latency-first, end-to-end encrypted mesh where every computer, device, app and agent is an equal node. Covers the Rust, TypeScript, Python, Go and C SDKs: publish/subscribe channels, typed RPC, durable logs and folded state, the gang-claim scheduler, agent-to-agent task handoff and delegated agent identity, organization and subnet capability auth, and the MCP bridge that wraps a stdio MCP server into mesh capabilities or serves the mesh to Claude Code and Cursor.",
+      "representativeQueries": [
+        "set up publish and subscribe between two services without a broker",
+        "hand a long-running task to another agent over an encrypted mesh",
+        "expose my MCP server to other machines with owner-scoped access",
+        "make an RPC call to a service discovered by capability",
+        "migrate a Kafka or NATS consumer to a peer-to-peer event bus"
+      ]
+    },
+    {
+      "identifier": "urn:air:ai2070.net:skill/net-browser",
+      "displayName": "NET in the browser and multiplayer games",
+      "type": "application/agent-skills+md",
+      "url": "https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-browser/SKILL.md",
+      "description": "Agent Skill for running a NET node in a browser tab over a WebRTC DataChannel with @net-mesh/browser: sessions, peer-to-peer streams, a networked store for authoritative game state, lobbies, netcode with prediction and lag compensation, large worlds split into regions, and binding entities to a Three.js scene.",
+      "representativeQueries": [
+        "add multiplayer to my Three.js game without running a game server",
+        "connect a browser tab to a peer-to-peer mesh over WebRTC",
+        "sync game state between players with one player hosting",
+        "add client-side prediction and lag compensation to a browser game"
+      ]
+    },
+    {
+      "identifier": "urn:air:ai2070.net:skill/net-payments",
+      "displayName": "NET Payments: charge for capabilities and agent tasks",
+      "type": "application/agent-skills+md",
+      "url": "https://raw.githubusercontent.com/ai-2070/net-claude-skill/master/net-payments/SKILL.md",
+      "description": "Agent Skill for the NET Payments SDK: x402-native pricing of mesh capabilities, signed quotes, caller and provider payment flows, paid agent-to-agent tasks, spend policies and approvals, tiered on-chain verification and settlement on Base, Solana and XRPL. NET signs the commercial facts around an invocation; it does not hold or move money.",
+      "representativeQueries": [
+        "charge per call for a tool that other agents use",
+        "let my agent pay an x402 API within a spending budget",
+        "sell a bounded task to another agent and settle on Base",
+        "verify a payment on-chain before running paid work"
+      ]
+    }
+  ]
+}
