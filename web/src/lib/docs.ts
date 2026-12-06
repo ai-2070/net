@@ -379,7 +379,10 @@ function readFrontmatter(filePath: string): DocFrontmatter {
 
 function buildFolder(absPath: string, slugChain: string[]): DocFolder {
   const folderName = slugChain[slugChain.length - 1] ?? "";
-  const entries = readdirSync(absPath).sort((a, b) => a.localeCompare(b));
+  // Dot entries (a stray .next build folder, editor files) are never docs pages.
+  const entries = readdirSync(absPath)
+    .filter((e) => !e.startsWith("."))
+    .sort((a, b) => a.localeCompare(b));
   const folders: DocFolder[] = [];
   let files: DocFile[] = [];
   let readme: DocFile | null = null;
@@ -582,7 +585,10 @@ function buildDocTree(): DocTree {
   if (!existsSync(DOCS_ROOT)) {
     return { rootReadme: null, rootFiles: [], folders: [] };
   }
-  const entries = readdirSync(DOCS_ROOT).sort((a, b) => a.localeCompare(b));
+  // Dot entries (a stray .next build folder, editor files) are never docs pages.
+  const entries = readdirSync(DOCS_ROOT)
+    .filter((e) => !e.startsWith("."))
+    .sort((a, b) => a.localeCompare(b));
   const folders: DocFolder[] = [];
   const rootFiles: DocFile[] = [];
   let rootReadme: DocFile | null = null;
@@ -1267,6 +1273,8 @@ export function assertEveryAdaptivePageDetected(): void {
     if (existsSync(join(absPath, SHARED_BODY)))
       onDisk.push(slugChain.join("/"));
     for (const entry of readdirSync(absPath)) {
+      // Dot entries are skipped here as in `buildFolder`, so this check sees the same tree.
+      if (entry.startsWith(".")) continue;
       const entryPath = join(absPath, entry);
       if (!statSync(entryPath).isDirectory()) continue;
       const childSlug = [...slugChain, normalizeSlug(entry)];
