@@ -104,7 +104,7 @@
         "zustand": "5.1.0",
       },
       "devDependencies": {
-        "@next/bundle-analyzer": "16.5.0",
+        "@next/bundle-analyzer": "16.5.1",
         "@next/eslint-plugin-next": "16.5.1",
         "@tailwindcss/postcss": "4.3.5",
         "@tailwindcss/typography": "0.5.20",
@@ -325,7 +325,7 @@
 
     "@neondatabase/serverless": ["@neondatabase/serverless@1.2.0", "", {}, "sha512-tnaqgixUengZQNd9ZrS3ytQfamJzLKY8QxgqWQTNHHtB+KrFQWk77JTbbpg4RD+J3qE4eO2lVytvGDX5Kj6FdQ=="],
 
-    "@next/bundle-analyzer": ["@next/bundle-analyzer@16.5.0", "", { "dependencies": { "webpack-bundle-analyzer": "4.10.1" } }, "sha512-TecPFZbrxSWE1L4ueJb6fXYbj+8AjLewqhDehYbZPeV3oGNJ06bKhsCDVZSH595eK/idMMUaSSLl3dDz5qOT9A=="],
+    "@next/bundle-analyzer": ["@next/bundle-analyzer@16.5.1", "", { "dependencies": { "webpack-bundle-analyzer": "4.10.1" } }, "sha512-fHtq2hGhZwSmftLVjdOSLsSNoAJoeQQf8D4B487pHhBM9XFB1fLhJjVn5QCYeieypPxfAC6+m0ykKTmW3QXiWA=="],
 
     "@next/env": ["@next/env@16.5.0", "", {}, "sha512-OjJ76ZNpTqioAHu8DI2MEx5J0hmHwaRHq/rN7KHb0HkjNiryFwvcQ+6hg3WrrFaIBrA7CyyeYm0Sbsy2FQw5uA=="],
 
