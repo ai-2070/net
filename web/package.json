@@ -118,7 +118,7 @@
     "zustand": "5.1.0"
   },
   "devDependencies": {
-    "@next/bundle-analyzer": "16.5.0",
+    "@next/bundle-analyzer": "16.5.1",
     "@next/eslint-plugin-next": "16.5.1",
     "@tailwindcss/postcss": "4.3.5",
     "@tailwindcss/typography": "0.5.20",
