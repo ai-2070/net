@@ -267,7 +267,7 @@ const NET_THEME = {
 } as const;
 
 const prettyCodeOptions: PrettyCodeOptions = {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  // biome-ignore lint/suspicious/noExplicitAny: the `as const` theme literal does not satisfy rehype-pretty-code's theme type
   theme: NET_THEME as any,
   keepBackground: false,
   defaultLang: { block: "text", inline: "text" },

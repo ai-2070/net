@@ -1,4 +1,3 @@
-/* eslint-disable unicorn/no-await-expression-member */
 import "server-only";
 
 import type { Cache } from "cache-manager";
@@ -27,7 +26,6 @@ function createCacheManager(): Cache {
       new Keyv({
         store: new KeyvCacheableMemory({ ttl: globals.defaultTtl }),
         serialize: (x) => v8.serialize(x).toString("base64"),
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-return
         deserialize: (s) => v8.deserialize(Buffer.from(s, "base64")),
       }),
     ],

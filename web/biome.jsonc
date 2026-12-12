@@ -1,0 +1,61 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  // Lint only. Prettier still owns formatting (`bun run prettier`), so
+  // Biome's formatter and its import-sorting assist stay off: two
+  // formatters on one tree fight over every file.
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "ignoreUnknown": true
+  },
+  "formatter": {
+    "enabled": false
+  },
+  "assist": {
+    "enabled": false
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "linter": {
+    "enabled": true,
+    // The Biome counterpart of eslint-config-next's core-web-vitals and
+    // react-hooks rules.
+    "domains": {
+      "next": "recommended",
+      "react": "recommended"
+    },
+    "rules": {
+      "preset": "recommended",
+      // Baseline. These rules already had violations in the tree when Biome
+      // replaced ESLint, so they are held at "warn" to keep `bun run lint`
+      // green while still listing every hit. Clear a rule's warnings, then
+      // delete its line here so it goes back to failing the run.
+      "a11y": {
+        "noSvgWithoutTitle": "warn",
+        "useAriaPropsSupportedByRole": "warn",
+        "useKeyWithClickEvents": "warn",
+        "useSemanticElements": "warn"
+      },
+      "correctness": {
+        "noComponentHookFactories": "warn",
+        "useExhaustiveDependencies": "warn",
+        "useJsxKeyInIterable": "warn"
+      },
+      "security": {
+        "noDangerouslySetInnerHtml": "warn"
+      },
+      "suspicious": {
+        "noArrayIndexKey": "warn",
+        "noAssignInExpressions": "warn",
+        "noCommentText": "warn",
+        "useIterableCallbackReturn": "warn"
+      }
+    }
+  }
+}

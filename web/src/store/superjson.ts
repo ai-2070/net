@@ -12,19 +12,15 @@ export const getItem = <T>(name: string): StorageValue<T> | null => {
 
   try {
     // Use more specific type assertions
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const parsed = JSON.parse(str) as {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      // biome-ignore lint/suspicious/noExplicitAny: superjson's JSON payload is untyped by design
       state: any;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      // biome-ignore lint/suspicious/noExplicitAny: superjson's meta payload is untyped by design
       meta: any;
     };
 
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-explicit-any
     return superjson.deserialize({
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-explicit-any
       json: parsed.state,
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-explicit-any
       meta: parsed.meta,
     });
   } catch (error) {
@@ -38,7 +34,6 @@ export const getItem = <T>(name: string): StorageValue<T> | null => {
  */
 export const setItem = <T>(name: string, value: StorageValue<T>): void => {
   if (typeof window !== "undefined") {
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
     const serialized = superjson.serialize(value);
     const str = JSON.stringify({
       state: serialized.json,
@@ -65,5 +60,5 @@ export const superjsonStorage = {
   getItem,
   setItem,
   removeItem,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  // biome-ignore lint/suspicious/noExplicitAny: one storage adapter serves every persisted store's state type
 } as PersistStorage<any>;

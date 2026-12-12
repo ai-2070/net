@@ -119,6 +119,13 @@ jobs:
       - name: Typecheck
         run: bun run check:types
 
+      # Biome replaced ESLint, which crashed on every file under ESLint 10
+      # (`eslint-plugin-react` via eslint-config-next) and was never run here.
+      # Rules that already had violations when Biome landed are held at
+      # "warn" in web/biome.jsonc, so this fails only on new errors.
+      - name: Lint
+        run: bun run lint
+
       # Every page declares a migration state, the states are exhaustive and
       # disjoint over the tree, and the adaptive_pending allowlist only shrinks.
       # Runs from the repo root because the manifest is product metadata under
@@ -244,20 +251,14 @@ jobs:
         working-directory: .
         run: .github/scripts/check-c-doc-snippets.py --self-test --require-cc
 
-      # No lint or format step, and both omissions are deliberate:
+      # No format step, and the omission is deliberate: `prettier --check`
+      # fails on 119 files under web/, source and content alike;
+      # `bun run prettier` exists but has never been enforced.
       #
-      #   - ESLint is currently broken repo-wide. `eslint-plugin-react`
-      #     (via eslint-config-next) crashes under ESLint 10 with
-      #     "contextOrFilename.getFilename is not a function" on every
-      #     file. `next lint` is also gone in Next 16.
-      #   - `prettier --check` fails on 119 files under web/, source and
-      #     content alike; `bun run prettier` exists but has never been
-      #     enforced.
-      #
-      # Both are worth fixing, and both mean touching files far outside
-      # the docs — so they're their own change, not a silent side effect
-      # of the first workflow to cover this directory. Adding a step that
-      # fails every run would just train people to ignore it.
+      # It is worth fixing, and it means touching files far outside the
+      # docs — so it's its own change, not a silent side effect of the
+      # first workflow to cover this directory. Adding a step that fails
+      # every run would just train people to ignore it.
 
   build:
     name: Build

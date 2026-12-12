@@ -1,4 +1,3 @@
-/* eslint-disable unicorn/numeric-separators-style */
 const globals = {
   isVercel: Boolean(process.env.NEXT_PUBLIC_VERCEL_URL),
   isProduction: Boolean(process.env.NEXT_PUBLIC_VERCEL_URL),

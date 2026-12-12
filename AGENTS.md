@@ -74,7 +74,7 @@ cargo test --lib --features "$UNIT_FEATURES"   # unit surface — see the featur
 cargo test --doc --features "$UNIT_FEATURES"   # doctests are a SEPARATE target; --lib does not run them
 
 go test ./...          # from go/ — cgo must actually be enabled (see Bindings)
-bun run check          # from web/ — docs links + releases sync + types
+bun run check          # from web/ — docs links + releases sync + types + Biome lint
 ```
 
 `TESTS.md` (repo root) is the guide to running tests without wasting time.
