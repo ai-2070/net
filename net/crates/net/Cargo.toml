@@ -466,7 +466,7 @@ postcard = { version = "1", features = ["use-std"] }
 # which socket2 has no setter for: without it another process can bind the
 # same port and split the node's traffic. Already in the lock via tokio.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
