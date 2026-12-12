@@ -1,0 +1,32 @@
+web/package.json
+  s_346011f41a8265::t_686a478d61f477 123
+  s_346011f41a8265::t_c76ccb7e892374 11-12,18
+web/src/components/DocsContent.tsx
+  s_346011f41a8265::t_0d476464d6da3d 270
+web/src/store/superjson.ts
+  s_346011f41a8265::t_0d476464d6da3d 16,18,63
+AGENTS.md
+  s_346011f41a8265::t_01f132eee5feaa 77
+web/biome.jsonc
+  s_346011f41a8265::t_0d476464d6da3d 1-61
+.github/workflows/web.yml
+  s_346011f41a8265::t_01f132eee5feaa 122-128,254-256,258-261
+web/bun.lock
+  s_346011f41a8265::t_0089af5b364925 107,136,138,140,142,144,146,148,150,152,154,156,158,160,162,164,166,168,170,172,174,176,870,1122,1228,1266
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "33f127477a7016b33e9dfdf752fcdfeb3b7f6a50",
+  "prompts": {},
+  "sessions": {
+    "s_346011f41a8265": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8132476f-828d-4c13-bd06-5d97a1f67aac",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "LZL0 <12474488+LZL0@users.noreply.github.com>"
+    }
+  }
+}
