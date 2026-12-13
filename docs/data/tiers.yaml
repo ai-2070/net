@@ -29,7 +29,7 @@
 #   - Rust-native reference pages                -> sdk_native (nav owner only;
 #     D7 keeps their physical path and canonical URL unchanged)
 #
-# Counts: adaptive=24 adaptive_pending=0 boundary_native=5 sdk_native=23 universal=103, total=155
+# Counts: adaptive=24 adaptive_pending=0 boundary_native=5 sdk_native=23 universal=107, total=159
 #
 # Governed by docs/internal/plans/DOCS_POLYGLOT_LENS_PLAN.md
 

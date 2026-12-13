@@ -88,15 +88,93 @@ FENCE_TOKENS = {
 }
 
 # Leading whitespace is allowed: a fence inside a list item is indented.
-FENCE = re.compile(r"^[ \t]*```([A-Za-z0-9_+-]*)[^\n]*\n(.*?)^[ \t]*```[ \t]*$",
-                   re.MULTILINE | re.DOTALL)
+# A fence, read the way a markdown renderer reads it. A line of backticks is an
+# opener only where it can be one: indented at most three columns from the
+# container it sits in. Four or more is an INDENTED CODE BLOCK, which renders
+# as literal text, backticks and all — so a "go block" written that way shows
+# the reader no Go block, and must not satisfy a Go row. The one container the
+# corpus indents fences inside is a list item, so that is the one tracked.
+OPENER = re.compile(r"^([ \t]*)(`{3,})([A-Za-z0-9_+-]*)[^`\n]*$")
+LIST_ITEM = re.compile(r"^[ ]*(?:[-*+]|\d{1,9}[.)])[ ]+(?=\S)")
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _indent(line: str) -> int:
+    flat = line.expandtabs(4)
+    return len(flat) - len(flat.lstrip(" "))
+
+
+def _opens_fence(lines: list[str], at: int) -> bool:
+    """Is the backtick run on line `at` a fence opener in its container?"""
+    indent = _indent(lines[at])
+    if indent <= 3:
+        return True
+    for prev in reversed(lines[:at]):
+        if not prev.strip():
+            continue
+        flat = prev.expandtabs(4)
+        item = LIST_ITEM.match(flat)
+        if item:
+            content = len(item.group(0))  # column where the item's text starts
+            if content <= indent:
+                return indent - content <= 3
+            continue  # a deeper item; it cannot contain this line
+        if _indent(flat) <= 3:
+            return False  # reached top-level prose: no list item holds it
+    return False
+
+
+def fences(source: str) -> list[tuple[str, str]]:
+    """(info token, body) for every fence in `source`, in order."""
+    out = []
+    lines = source.split("\n")
+    i = 0
+    while i < len(lines):
+        m = OPENER.match(lines[i])
+        if not m or not _opens_fence(lines, i):
+            i += 1
+            continue
+        close = re.compile(r"^[ \t]*`{%d,}[ \t]*$" % len(m.group(2)))
+        body = []
+        i += 1
+        while i < len(lines) and not close.match(lines[i]):
+            body.append(lines[i])
+            i += 1
+        out.append((m.group(3), "\n".join(body)))
+        i += 1  # past the closer
+    return out
+
+
+def has(symbol: str, text: str, idents: set[str] | None = None) -> bool:
+    """Is `symbol` in `text` as a whole name, not as part of a longer one?
+
+    Substring matching let `Free` pass on `net_redex_free`'s neighbours and
+    `name` pass on `ChannelName`: a row could "prove" an API that is not there.
+    """
+    if IDENT.fullmatch(symbol):
+        if idents is not None:
+            return symbol in idents
+        return re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
+                         % re.escape(symbol), text) is not None
+    return symbol in text  # a path or `A::b` spelling: compared as written
+
+
+# Names an inline row may not carry: each is a real method somewhere in every
+# binding, so finding it resolves nothing. Compared case-insensitively, so the
+# Go spelling (`Close`) is refused with the others.
+GENERIC = frozenset("""
+    name process start build free close send recv finish sync tail get open new
+    state snapshot restore spawn append deliver connect serve raw rpc submit
+    complete identity builder ingest adapter event config stats flush poll
+    publish shutdown split tasks memories promote requirements
+""".split())
 
 RED, GREEN, DIM, OFF = "\033[31m", "\033[32m", "\033[2m", "\033[0m"
 
 
 def fenced(source: str, lens: str) -> str:
     """Everything inside this lens's code fences, and nothing else."""
-    return "\n".join(body for token, body in FENCE.findall(source)
+    return "\n".join(body for token, body in fences(source)
                      if token in FENCE_TOKENS[lens])
 
 
@@ -131,6 +209,7 @@ def run(manifest_path: str, docs_dir: str) -> int:
     fail = 0
     doc = load(manifest_path)
     trees = blobs()
+    names = {lens: set(IDENT.findall(blob)) for lens, blob in trees.items()}
     # (label, lenses, file for a lens, how to narrow that file to the claim)
     entries = []
     for page, lenses in sorted((doc.get("pages") or {}).items()):
@@ -165,14 +244,19 @@ def run(manifest_path: str, docs_dir: str) -> int:
             frag_src = narrow(open(frag, encoding="utf-8").read(), lens)
             for symbol in symbols or []:
                 total += 1
-                if symbol not in trees[lens]:
+                if noun == "page" and symbol.lower() in GENERIC:
+                    print(f"  {RED}✗{OFF} {page}/{lens}: `{symbol}` is too "
+                          f"generic to identify an API; leave it off the row")
+                    fail += 1
+                    continue
+                if not has(symbol, trees[lens], names[lens]):
                     print(f"  {RED}✗{OFF} {page}/{lens}: `{symbol}` resolves "
                           f"nowhere in the {lens} tree")
                     fail += 1
                     continue
                 # And the page has to actually name it. A manifest that drifts
                 # ahead of the prose proves a symbol nobody is being shown.
-                if symbol not in frag_src:
+                if not has(symbol, frag_src):
                     where = ("fragment never mentions it" if noun == "fragment"
                              else f"page has it in no {lens} code block")
                     print(f"  {RED}✗{OFF} {page}/{lens}: `{symbol}` is declared "
@@ -225,9 +309,38 @@ def self_test() -> int:
              "net_totally_invented")),
         ("an inline page that does not exist", "no such page",
          lambda d: d["inline"].update({"guides/nonexistent": {"go": ["New"]}})),
+        # Whole names only. `sweep_retentio` is inside `sweep_retention` in the
+        # tree and on the page; it is not a symbol either of them has.
+        ("a generic name on an inline row", "too generic",
+         lambda d: d["inline"]["guides/durable-logs"]["go"].append("Close")),
+        ("a symbol that is only part of a longer name", "resolves nowhere",
+         lambda d: d["inline"]["guides/durable-logs"]["python"].append(
+             "sweep_retentio")),
     ]
 
     failures = 0
+
+    # The fence reader, on markdown shaped to fool it. Four columns of indent
+    # at top level is an indented code block: the reader sees backticks, not Go.
+    tick = "`" * 3
+    shapes = [
+        ("a top-level fence", f"{tick}go\nnet.New()\n{tick}\n", True),
+        ("a fence inside a list item",
+         f"1. Step\n\n   {tick}go\n   net.New()\n   {tick}\n", True),
+        ("a fence under a nested list item",
+         f"- a\n  - b\n\n    {tick}go\n    net.New()\n    {tick}\n", True),
+        ("an indented code block that only looks like a fence",
+         f"Prose.\n\n    {tick}go\n    net.New()\n    {tick}\n", False),
+        ("a block indented too far for its list item",
+         f"- a\n\n        {tick}go\n        net.New()\n        {tick}\n", False),
+    ]
+    for label, markdown, is_go in shapes:
+        if ("net.New()" in fenced(markdown, "go")) == is_go:
+            print(f"  {GREEN}✓{OFF} read {label} correctly")
+        else:
+            print(f"  {RED}✗{OFF} misread {label}")
+            failures += 1
+
     for label, expect, mutate in cases:
         import copy
         scratch = copy.deepcopy(src)
