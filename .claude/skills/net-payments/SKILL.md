@@ -108,11 +108,13 @@ carrying a mental model that produces compiling-but-rejected code.
      `bindings/go.md`, `bindings/c.md`. `bindings/coverage.md` is the
      per-operation matrix and the authoritative answer to "does this language
      have X".
-   - **Payments is not in the ergonomic wrapper.** Neither `@net-mesh/sdk` nor
-     `net_sdk` contains a line of it. Every payments symbol in Node and Python
-     is in `@net-mesh/core` and `net` respectively, and there is no
-     `@net-mesh/payments` package. An import from the wrapper fails in a way
-     that looks like a missing feature.
+   - **The ergonomic wrapper has two payment factories and nothing else.**
+     `createPaymentProvider` / `createCapabilityGateway` (`@net-mesh/sdk`) and
+     `create_payment_provider` / `create_capability_gateway` (`net_sdk`) return
+     the native provider and gateway. Every other payments symbol in Node and
+     Python is in `@net-mesh/core` and `net` respectively, and there is no
+     `@net-mesh/payments` package. Importing one of those from the wrapper
+     fails in a way that looks like a missing feature.
    - **Never default to Rust because the substrate is Rust. With no project
      context and no language named, ask** — the answer decides whether there is
      any code to write.

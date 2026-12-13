@@ -11,11 +11,11 @@
  * ```typescript
  * import { NetDb, TaskStatus, CortexError } from '@net-mesh/sdk';
  *
- * const db = await NetDb.open({ originHash: 0xABCDEF01, withTasks: true });
+ * const db = await NetDb.open({ originHash: 0xABCDEF01n, withTasks: true });
  * const tasks = db.tasks!;
  *
  * try {
- *   tasks.create(1n, 'write docs', 100n);
+ *   const seq = tasks.create(1n, 'write docs', 100n);
  *   await tasks.waitForSeq(seq);
  * } catch (e) {
  *   if (e instanceof CortexError) { /* handle adapter-level error *\/ }

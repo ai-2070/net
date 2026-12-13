@@ -21,9 +21,10 @@
 // it, so any of it could have flipped silently.
 //
 // These tests use shutdown as the failure trigger rather than backpressure:
-// under `drop_oldest` / `drop_newest` a full buffer is *not* an error (the
-// binding evicts and returns Ok), and under `fail_producer` the buffer state is
-// timing-dependent. Shutdown is the one deterministic ingestion failure.
+// under `drop_oldest` a full buffer is *not* an error (the shard evicts the
+// oldest event and returns Ok), and under `drop_newest` / `fail_producer` it is
+// one, but only once the buffer is actually full, which is timing-dependent.
+// Shutdown is the one deterministic ingestion failure.
 
 import { describe, expect, it } from 'vitest';
 

@@ -2622,7 +2622,7 @@ impl PyNetDb {
         self.memories.clone()
     }
 
-    /// Snapshot every enabled model into one opaque bincode blob.
+    /// Snapshot every enabled model into one opaque postcard blob.
     /// Persist the returned bytes; restore via `open_from_snapshot`.
     fn snapshot(&self) -> PyResult<Vec<u8>> {
         let tasks = match &self.tasks {

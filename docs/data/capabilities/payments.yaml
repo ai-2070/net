@@ -60,11 +60,9 @@ operations:
       anchor: PricingTerms
     Node / TS:
       status: supported
-      mode: core-only
       anchor: author_pricing_terms
     Python:
       status: supported
-      mode: core-only
       anchor: author_pricing_terms
     Go:
       status: not exposed
@@ -94,11 +92,9 @@ operations:
       anchor: PaymentEngine
     Node / TS:
       status: supported
-      mode: core-only
       anchor: payment_provider
     Python:
       status: supported
-      mode: core-only
       anchor: payment_provider
     Go:
       status: not exposed
@@ -111,11 +107,9 @@ operations:
       anchor: publish_billing
     Node / TS:
       status: supported
-      mode: core-only
       anchor: read_billing
     Python:
       status: supported
-      mode: core-only
       anchor: read_billing
     Go:
       status: not exposed
@@ -128,11 +122,9 @@ operations:
       anchor: CallerPaymentFlow
     Node / TS:
       status: supported
-      mode: core-only
       anchor: build_flow
     Python:
       status: supported
-      mode: core-only
       anchor: build_flow
     Go:
       status: not exposed
@@ -145,11 +137,9 @@ operations:
       anchor: SpendPolicyEngine
     Node / TS:
       status: supported
-      mode: core-only
       anchor: requires_payment_approval
     Python:
       status: supported
-      mode: core-only
       anchor: collect_required
     Go:
       status: not exposed
@@ -192,11 +182,9 @@ operations:
       anchor: SchemeSigner
     Node / TS:
       status: supported
-      mode: core-only
       anchor: payment_signer
     Python:
       status: supported
-      mode: core-only
       anchor: payment_signer
     Go:
       status: not exposed

@@ -91,7 +91,7 @@ use crate::common::bigint_u64;
 /// `openFromSnapshot`. Callers persist both fields together.
 #[napi(object)]
 pub struct CortexSnapshot {
-    /// bincode-serialized materialized state.
+    /// postcard-serialized materialized state.
     pub state_bytes: Buffer,
     /// Highest RedEX sequence folded into `state_bytes`. `null` if
     /// no event had been folded at snapshot time.
@@ -2209,7 +2209,7 @@ pub struct NetDbOpenConfig {
 /// and consumed by [`NetDb::open_from_snapshot`].
 #[napi(object)]
 pub struct NetDbBundle {
-    /// Bincode-encoded [`InnerNetDbSnapshot`] — opaque to callers.
+    /// Postcard-encoded [`InnerNetDbSnapshot`] — opaque to callers.
     pub state_bytes: Buffer,
 }
 

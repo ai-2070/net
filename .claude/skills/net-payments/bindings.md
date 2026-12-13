@@ -12,8 +12,8 @@ cannot make one.
 | Your project is in | Read | Short version |
 |---|---|---|
 | Rust | `bindings/rust.md` | The whole thing |
-| Python | `bindings/python.md` | Full demand + supply, `core-only` |
-| Node / TypeScript | `bindings/typescript.md` | Full demand + supply, `core-only` |
+| Python | `bindings/python.md` | Full demand + supply, through two SDK factories |
+| Node / TypeScript | `bindings/typescript.md` | Full demand + supply, through two SDK factories |
 | Go | `bindings/go.md` | No payments API. Conformance test only |
 | C | `bindings/c.md` | No payments API at all |
 
@@ -24,11 +24,14 @@ to "does this language have X". Read it before promising a caller flow.
 
 ## The single most common wrong assumption
 
-**Payments is not in the ergonomic wrapper.** Neither `@net-mesh/sdk` nor
-`net_sdk` contains a line of payments code. Every payments symbol in Node and
-Python lives in the low-level package — `@net-mesh/core` and `net` respectively.
-An import from the wrapper will fail, and the failure looks like a missing
-feature rather than a wrong package.
+**The ergonomic wrapper has two payment factories, not a payments API.**
+`@net-mesh/sdk` exports `createPaymentProvider` and `createCapabilityGateway`;
+`net_sdk` exports `create_payment_provider` and `create_capability_gateway`. Each
+takes an SDK `MeshNode` and returns the native object, so the provider and
+gateway verbs are the binding's own. Every other payments symbol in Node and
+Python lives in the low-level package — `@net-mesh/core` and `net` respectively —
+and importing one of those from the wrapper fails in a way that looks like a
+missing feature rather than a wrong package.
 
 There is also **no `@net-mesh/payments` package**. The name is reserved and
 unpublished; everything ships inside `@net-mesh/core`.
