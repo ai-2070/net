@@ -951,7 +951,10 @@ pub trait AuditSink: Send + Sync {
 /// In-memory audit log
 struct AuditLog {
     entries: RwLock<VecDeque<AuditEntry>>,
-    config: AuditConfig,
+    /// The live settings: `update_envelope` replaces them (POL-05). A lock of
+    /// its own, not a read of the envelope, because `check` logs while it
+    /// holds an envelope read (see POL-03).
+    config: RwLock<AuditConfig>,
     sink: Option<Box<dyn AuditSink>>,
 }
 
@@ -959,21 +962,32 @@ impl AuditLog {
     fn new(config: AuditConfig) -> Self {
         Self {
             entries: RwLock::new(VecDeque::with_capacity(config.max_entries)),
-            config,
+            config: RwLock::new(config),
             sink: None,
         }
     }
 
+    /// Replace the settings. A smaller `max_entries` drops the oldest
+    /// entries now, not on the next write.
+    fn set_config(&self, config: AuditConfig) {
+        let max_entries = config.max_entries;
+        *self.config.write() = config;
+        let mut entries = self.entries.write();
+        let excess = entries.len().saturating_sub(max_entries);
+        entries.drain(..excess);
+    }
+
     fn log(&self, entry: AuditEntry) {
-        if !self.config.enabled {
+        let config = self.config.read().clone();
+        if !config.enabled {
             return;
         }
 
         // Check if we should log this event
         let should_log = match entry.outcome {
-            AuditOutcome::Success => self.config.log_success,
-            AuditOutcome::Blocked => self.config.log_blocked,
-            AuditOutcome::Warning => self.config.log_warnings,
+            AuditOutcome::Success => config.log_success,
+            AuditOutcome::Blocked => config.log_blocked,
+            AuditOutcome::Warning => config.log_warnings,
             AuditOutcome::Error => true,
         };
 
@@ -988,10 +1002,12 @@ impl AuditLog {
 
         // Store in memory (O(1) eviction via VecDeque)
         let mut entries = self.entries.write();
-        if entries.len() >= self.config.max_entries {
+        while !entries.is_empty() && entries.len() >= config.max_entries {
             entries.pop_front();
         }
-        entries.push_back(entry);
+        if config.max_entries > 0 {
+            entries.push_back(entry);
+        }
     }
 
     fn get_entries(&self, limit: usize) -> Vec<AuditEntry> {
@@ -1131,9 +1147,14 @@ impl SafetyEnforcer {
     /// kill, whether it came from configuration or from [`Self::kill`]. Read
     /// the envelope with [`Self::envelope`], change it, and write it back, so
     /// an update to other settings carries the switch's current state.
+    ///
+    /// The new `audit` settings apply to the active log at once, a smaller
+    /// `max_entries` included.
     pub fn update_envelope(&self, envelope: SafetyEnvelope) {
         let kill_switch = envelope.kill_switch.clone();
+        let audit = envelope.audit.clone();
         *self.envelope.write() = envelope;
+        self.audit_log.set_config(audit);
         self.apply_kill_switch_config(&kill_switch);
         self.log_event(AuditEventType::EnvelopeUpdated, None, AuditOutcome::Success);
     }
@@ -2062,6 +2083,58 @@ mod tests {
         let enforcer = SafetyEnforcer::with_envelope(envelope);
         assert_eq!(enforcer.check(&req), Ok(()));
         assert!(!enforcer.is_killed());
+    }
+
+    /// POL-05: the audit log kept the settings it was built with, so
+    /// enabling, disabling, filtering or shrinking it through
+    /// `update_envelope` changed only the reported envelope.
+    #[test]
+    fn updated_audit_settings_reach_the_active_log() {
+        let mut envelope = SafetyEnvelope::default();
+        envelope.audit.enabled = false;
+        let enforcer = SafetyEnforcer::with_envelope(envelope);
+        enforcer.kill("while disabled");
+        assert!(enforcer.audit_entries(10).is_empty());
+
+        // Enabled, with successes logged: kills and resets are recorded.
+        let mut envelope = enforcer.envelope();
+        envelope.audit.enabled = true;
+        envelope.audit.log_success = true;
+        enforcer.update_envelope(envelope);
+        enforcer.reset();
+        enforcer.kill("while enabled");
+        let events: Vec<_> = enforcer
+            .audit_entries(10)
+            .into_iter()
+            .map(|e| e.event_type)
+            .collect();
+        assert!(
+            events.contains(&AuditEventType::KillSwitchTriggered),
+            "{events:?}"
+        );
+
+        // A smaller retention applies now, not on the next write.
+        let mut envelope = enforcer.envelope();
+        envelope.audit.max_entries = 1;
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.audit_entries(10).len(), 1);
+
+        // Filtering successes out, then disabling, stops recording.
+        let mut envelope = enforcer.envelope();
+        envelope.audit.log_success = false;
+        envelope.audit.max_entries = 100;
+        enforcer.update_envelope(envelope);
+        let before = enforcer.audit_entries(100).len();
+        enforcer.reset();
+        enforcer.kill("filtered");
+        assert_eq!(enforcer.audit_entries(100).len(), before);
+
+        let mut envelope = enforcer.envelope();
+        envelope.audit.enabled = false;
+        envelope.audit.log_success = true;
+        enforcer.update_envelope(envelope);
+        enforcer.reset();
+        assert_eq!(enforcer.audit_entries(100).len(), before);
     }
 
     #[test]
