@@ -2425,7 +2425,19 @@ impl RpcHandler for ConfiguredStatusHandler {
             // evicted, or whose process is gone, still answers what the
             // admission record knows — including the interrupted states a
             // successor owner inherits.
-            if let Ok(Some(found)) = self.cfg.store.lookup(owner, &task_id).await {
+            //
+            // A lookup that fails is an error, never `null` (A2A-05): `null`
+            // means "no such task", and an unreadable or corrupt journal may
+            // hold a paid, launched task. The caller sees the failure.
+            let found = self.cfg.store.lookup(owner, &task_id).await.map_err(|e| {
+                RpcHandlerError::Application {
+                    code: NRPC_TYPED_HANDLER_ERROR,
+                    message: bounded_reason(format!(
+                        "the admission journal could not be read for this task: {e}"
+                    )),
+                }
+            })?;
+            if let Some(found) = found {
                 record = found.state.status().map(|state| TaskRecord {
                     brief: found.brief,
                     state,

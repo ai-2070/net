@@ -2281,3 +2281,33 @@ async fn a_panicking_preflight_releases_its_hold() {
     );
     await_released(&f, "release-unwound").await;
 }
+
+/// A2A-05: a status lookup that misses the registry (an evicted entry, a
+/// restarted process) falls back to the journal, and a failed journal read
+/// was answered as a successful `null`: "no such task", about a task the
+/// unreadable journal may record as paid and launched. The failure must
+/// reach the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_journal_is_an_error_not_an_absent_task() {
+    let work = brief("status-unreadable");
+    let f = serve(ServeOpts {
+        seed_paid: Some((work.clone(), "adm-seed".to_string(), "q-seed".to_string())),
+        ..ServeOpts::paid()
+    })
+    .await;
+
+    // Known only to the journal: the registry is fresh.
+    let known = f
+        .caller
+        .task_status(f.target, &work.task_id)
+        .await
+        .expect("status");
+    assert!(known.is_some(), "the journal answers for the paid task");
+
+    std::fs::write(&f.path, b"{ not a journal").expect("corrupt the journal");
+    let unreadable = f.caller.task_status(f.target, &work.task_id).await;
+    assert!(
+        unreadable.is_err(),
+        "an unreadable journal must not read as an absent task: {unreadable:?}"
+    );
+}
