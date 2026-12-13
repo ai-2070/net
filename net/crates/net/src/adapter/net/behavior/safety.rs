@@ -1132,7 +1132,7 @@ impl SafetyEnforcer {
         }
 
         // Check kill switch first
-        self.check_kill_switch()?;
+        self.check_kill_switch(&envelope)?;
 
         // Check rate limits
         self.check_rate_limits(req, &envelope)?;
@@ -1180,7 +1180,7 @@ impl SafetyEnforcer {
         }
 
         // Check kill switch
-        self.check_kill_switch()?;
+        self.check_kill_switch(&envelope)?;
 
         let limits = &envelope.resource_limits;
         let enforce = envelope.mode == EnforcementMode::Enforce;
@@ -1562,13 +1562,15 @@ impl SafetyEnforcer {
 
     // Internal methods
 
-    fn check_kill_switch(&self) -> Result<(), SafetyViolation> {
+    /// `envelope` is the caller's own read of the envelope. Taking a second
+    /// read here would queue behind a writer waiting on the caller's first
+    /// one, and parking_lot blocks new readers while a writer waits (POL-03).
+    fn check_kill_switch(&self, envelope: &SafetyEnvelope) -> Result<(), SafetyViolation> {
         if !self.kill_switch.load(Ordering::Relaxed) {
             return Ok(());
         }
 
         // Check auto-reset
-        let envelope = self.envelope.read();
         if let Some(auto_reset_secs) = envelope.kill_switch.auto_reset_secs {
             // Copy the timestamp out in its own statement: an `if let` on
             // `*self.kill_switch_at.read()` keeps the read guard alive through
@@ -1577,7 +1579,6 @@ impl SafetyEnforcer {
             let killed_at = *self.kill_switch_at.read();
             if let Some(killed_at) = killed_at {
                 if killed_at.elapsed() >= Duration::from_secs(auto_reset_secs as u64) {
-                    drop(envelope);
                     self.reset_expired_kill(killed_at);
                     // A kill triggered since the expired one still stands.
                     if !self.kill_switch.load(Ordering::SeqCst) {
@@ -1938,6 +1939,38 @@ mod tests {
         });
         assert_eq!(acquired, Ok(()));
         assert!(!enforcer.is_killed());
+    }
+
+    /// POL-03: `check` and `acquire` hold an envelope read while they run the
+    /// kill check, and the kill check took a second read. With an
+    /// `update_envelope` queued in between, parking_lot parks that second
+    /// read behind the writer, which waits for the first: both stop. The
+    /// schedule is built exactly: this thread holds the read, and the writer
+    /// is known to be queued once a fresh `try_read` fails.
+    #[test]
+    fn an_active_kill_check_takes_no_second_envelope_read() {
+        let enforcer = Arc::new(SafetyEnforcer::new());
+        enforcer.kill("active");
+
+        let e = Arc::clone(&enforcer);
+        let checked = finishes("an active kill check with a writer queued", move || {
+            let held = e.envelope.read();
+            let writer = {
+                let e = Arc::clone(&e);
+                std::thread::spawn(move || e.update_envelope(SafetyEnvelope::default()))
+            };
+            while e.envelope.try_read().is_some() {
+                std::thread::yield_now();
+            }
+            let result = e.check_kill_switch(&held);
+            drop(held);
+            writer.join().expect("writer thread");
+            result
+        });
+        assert!(matches!(
+            checked,
+            Err(SafetyViolation::KillSwitchActive { .. })
+        ));
     }
 
     #[test]
