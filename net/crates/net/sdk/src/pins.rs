@@ -640,6 +640,11 @@ enum WatchSignal {
 
 /// What one watcher event means for the subscription.
 ///
+/// - The watched directory itself removed or renamed away ends it
+///   (PSTORE-02). Linux reports that as a SUCCESSFUL event naming the
+///   directory, then drops the watch; filtered by the store's filename, it
+///   was discarded, nothing watched the replacement directory, and `next()`
+///   waited forever instead of returning `None`.
 /// - A read-only access is not a change (PSTORE-01). Linux reports every
 ///   open of the store, including the watcher's own reload, so treating it
 ///   as dirty fed each reload back into the next, without end. A close after
@@ -649,11 +654,15 @@ enum WatchSignal {
 #[cfg(feature = "pin-watch")]
 fn classify_event(
     event: &notify::Event,
-    _dir: &std::path::Path,
+    dir: &std::path::Path,
     want: Option<&std::ffi::OsStr>,
 ) -> Option<WatchSignal> {
-    use notify::event::{AccessKind, AccessMode, EventKind};
+    use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
+    let names_dir = event.paths.iter().any(|p| p == dir);
     match event.kind {
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) if names_dir => {
+            return Some(WatchSignal::Backend);
+        }
         EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
         EventKind::Access(_) => return None,
         _ => {}
@@ -866,13 +875,13 @@ mod tests {
         );
     }
 
-    /// PSTORE-01, as Linux's inotify backend reports them (so the
+    /// PSTORE-01 / PSTORE-02, as Linux's inotify backend reports them (so the
     /// verdicts hold on every workstation, not just a Linux one).
     #[cfg(feature = "pin-watch")]
     #[test]
     fn watcher_events_are_classified_by_what_they_mean() {
         use notify::event::{
-            AccessKind, AccessMode, CreateKind, DataChange, EventKind, ModifyKind,
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind, ModifyKind, RemoveKind,
         };
         let dir = std::path::Path::new("/store");
         let file = dir.join("pins.json");
@@ -904,6 +913,19 @@ mod tests {
                 "{kind:?}"
             );
         }
+        // PSTORE-02: the watched directory removed or renamed away ends the
+        // subscription.
+        assert!(matches!(
+            on(EventKind::Remove(RemoveKind::Folder), dir),
+            Some(WatchSignal::Backend)
+        ));
+        assert!(matches!(
+            on(
+                EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any)),
+                dir
+            ),
+            Some(WatchSignal::Backend)
+        ));
         // Another file in the directory is neither.
         assert!(on(
             EventKind::Modify(ModifyKind::Data(DataChange::Any)),
