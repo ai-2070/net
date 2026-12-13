@@ -82,13 +82,17 @@ These come first because each one bears on who may do what, or on money.
 
 ### Phase B: durable state, logs and replication (25)
 
+✅ All 25 landed on branch `mediums-b`; the audit's round *Follow-up round — 2026-12-13, Mediums Phase B* lists the commits, witnesses and behaviour changes.
+
 | Slice | Findings | Proof |
 |---|---|---|
-| B1 | **CTX-01/02/03/04, WFLOW-01** | Retryable failure keeps success dependencies. Concurrent joins cannot reset a running or done reducer. The last adapter's drop stops its materializer. A failed restore leaves the checkpoint as it was. An imported snapshot does not skip later writes. |
-| B2 | **REPL-02/03/04/05/06/09** | An indivisible valid event always fits some bandwidth class. Advertisement recovery replays the lost role notification. Replicated managers keep their own routers. A fully evicted leader reports its real floor. Replication is registered before the file is published. `NotLeader` re-arms discovery. |
-| B3 | **MIG-02/03/04, SUBP-02** | Every waiter sees the same migration outcome, a retryable failure included. A timed abort leaves the evidence other waiters read. A retry sleep cannot outlive the migration deadlines. Concurrent idempotent startup keeps the handler's partial snapshot. Coordinate with the SUBP-05 work, which changes the same handlers. |
-| B4 | **BACK-04/05/06/07/08** | A fatal decode after an empty good prefix surfaces. Temporary stream creation failures are retryable. The JetStream request timeout reaches publish. Redis honours or rejects the advertised pipeline, pool and timeout settings. An existing stream is validated against the requested configuration. These need the Redis and JetStream service containers, as in CI. |
-| B5 | **PSTORE-01/02, POLL-02, TVIEW-01/02** | Pin watching ignores its own reads. A deleted watched directory ends the subscription. Paged fetches keep cross-shard order. The ASCII needle path matches Unicode lowercase. Closing an idle native iterator releases its watch. |
+| B1 ✅ | **CTX-01/02/03/04, WFLOW-01** | Retryable failure keeps success dependencies. Concurrent joins cannot reset a running or done reducer. The last adapter's drop stops its materializer. A failed restore leaves the checkpoint as it was. An imported snapshot does not skip later writes. |
+| B2 ✅ | **REPL-02/03/04/05/06/09** | An indivisible valid event always fits some bandwidth class. Advertisement recovery replays the lost role notification. Replicated managers keep their own routers. A fully evicted leader reports its real floor. Replication is registered before the file is published. `NotLeader` re-arms discovery. |
+| B3 ✅ | **MIG-02/03/04, SUBP-02** | Every waiter sees the same migration outcome, a retryable failure included. A timed abort leaves the evidence other waiters read. A retry sleep cannot outlive the migration deadlines. Concurrent idempotent startup keeps the handler's partial snapshot. Coordinate with the SUBP-05 work, which changes the same handlers. |
+| B4 ✅ | **BACK-04/05/06/07/08** | A fatal decode after an empty good prefix surfaces. Temporary stream creation failures are retryable. The JetStream request timeout reaches publish. Redis honours or rejects the advertised pipeline, pool and timeout settings. An existing stream is validated against the requested configuration. These need the Redis and JetStream service containers, as in CI. |
+| B5 ✅ | **PSTORE-01/02, POLL-02, TVIEW-01/02** | Pin watching ignores its own reads. A deleted watched directory ends the subscription. Paged fetches keep cross-shard order. The ASCII needle path matches Unicode lowercase. Closing an idle native iterator releases its watch. |
+
+As landed, where it departs from the proof column: REPL-02 admits a single event beyond its class's reach at Foreground cost, rather than fitting it into some class. BACK-07 honours `pipeline_size` as a bound on `batch.max_size`, checked at configuration, because splitting a batch would lose its all-or-none write; the pool's default is one connection. BACK-08 refuses a contradicting stream and does not rewrite it. POLL-02 returns a shorter ordered page rather than refilling. The B4 service witnesses ran against local Docker containers: CI does not run `integration_redis` or `integration_jetstream`, contrary to "as in CI" above. TVIEW-02 also covers the Redex tail iterators, and its witness is Node-only.
 
 ### Phase C: RPC, cancellation and bindings (24)
 
