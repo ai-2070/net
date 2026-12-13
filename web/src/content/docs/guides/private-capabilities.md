@@ -536,7 +536,12 @@ defer upload.Close()
 if err := upload.Send(firstChunk); err != nil {
 	return err
 }
+// An opening refusal surfaces here, not on Send.
 accepted, err := upload.Finish()
+if err != nil {
+	return err
+}
+fmt.Print(string(accepted))
 
 call, err := client.CallDuplex(ctx, "session.open")
 if err != nil {

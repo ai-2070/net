@@ -71,7 +71,10 @@ policy before the options. The Go binding has no retry, hedge, or circuit-breake
 helper; a Go caller writes that loop itself around `TypedCall` or `TypedCallService`.
 
 The deadline also behaves differently. Rust's `deadline` is an absolute instant that
-does not advance between attempts, so it bounds the whole retry sequence. The
+does not advance between attempts, so every attempt shares the one deadline. It
+does not bound the backoff sleeps, though: an attempt that starts after the instant
+fails at once, so the whole sequence can run as long as the deadline plus the sum
+of the backoffs. The
 TypeScript `deadlineMs` and Python `deadline_ms` options are relative, and each
 attempt starts a new window.
 

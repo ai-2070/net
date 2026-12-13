@@ -180,9 +180,31 @@ handle = sdk.register_daemon(CounterDaemon(), daemon_identity)
 ```
 
 ```go
+// RegisterDaemonWithCallbacks takes a net.MeshOsDaemon, not the compute
+// runtime's net.MeshDaemon above: it needs Name, and Process and Snapshot have
+// their own signatures. Embed net.MeshOsDefaultDaemon for the no-op defaults
+// and adapt the counter.
+type meshOsCounter struct {
+    net.MeshOsDefaultDaemon
+    counter counterDaemon
+}
+
+func (d *meshOsCounter) Name() string { return "counter" }
+
+func (d *meshOsCounter) Process(_ net.MeshOsCausalEvent) ([][]byte, error) {
+    return d.counter.Process(net.CausalEvent{}) // the counter ignores the event
+}
+
+func (d *meshOsCounter) Snapshot() ([]byte, bool) {
+    state, err := d.counter.Snapshot()
+    return state, err == nil
+}
+
+func (d *meshOsCounter) Restore(state []byte) error { return d.counter.Restore(state) }
+
 // sdk, err := net.StartMeshOsDaemonSdk(net.MeshOsConfig{}) ran once for this node.
-// counter implements net.MeshOsDaemon; the identity is a 32-byte ed25519 seed.
-handle, err := sdk.RegisterDaemonWithCallbacks(counter, daemonSeed)
+// The identity is a 32-byte ed25519 seed.
+handle, err := sdk.RegisterDaemonWithCallbacks(&meshOsCounter{}, daemonSeed)
 if err != nil {
     return err
 }

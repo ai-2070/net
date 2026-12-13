@@ -143,6 +143,10 @@ export interface Stats {
   eventsIngested: bigint;
   /** Events dropped due to backpressure. */
   eventsDropped: bigint;
+  /** Batches handed to the adapter. The direct observer for dispatch
+   *  progress, and the only counter that moves under the default
+   *  `drop_oldest` mode, where `eventsDropped` never increments. */
+  batchesDispatched: bigint;
 }
 
 /** Options for subscribing to events. */

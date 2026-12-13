@@ -111,8 +111,11 @@ for the distinction between a returned call and a verified workflow outcome.
    )
    ```
 
-3. **Kill the provider that answered** between two calls. The snippets assume it
-   was the primary:
+3. **Kill the provider that answered** between two calls. Read the tag on the step 2
+   response first: killing the other one leaves the answering provider up, and the
+   post-kill call can land on it again and fail the tag check below. The snippets
+   show the branch where the primary answered; if the standby did, close `h2` and
+   shut down `standby` instead:
 
    ```rust
    drop(h1); // dropping the serve handle unregisters the service
