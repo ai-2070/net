@@ -586,6 +586,17 @@ impl GameRegistry {
 
     /// The open game for `(origin, game)`, created if there is room.
     fn open_game(&self, origin: &str, game: &str, now: u64) -> Result<Arc<Game>, GameAnchorError> {
+        self.open_game_tracked(origin, game, now)
+            .map(|(game, _)| game)
+    }
+
+    /// [`Self::open_game`], and whether this call created the game.
+    fn open_game_tracked(
+        &self,
+        origin: &str,
+        game: &str,
+        now: u64,
+    ) -> Result<(Arc<Game>, bool), GameAnchorError> {
         let Some(open) = self.open.as_ref() else {
             return Err(GameAnchorError::UnknownGame(game.to_string()));
         };
@@ -596,7 +607,7 @@ impl GameRegistry {
             return Err(GameAnchorError::InvalidOrigin(origin.to_string()));
         }
         if let Some(existing) = self.games.read().get(&open_key(origin, game)) {
-            return Ok(Arc::clone(existing));
+            return Ok((Arc::clone(existing), false));
         }
         if self.open_count() >= open.config.capacity {
             self.reclaim_idle(now);
@@ -613,7 +624,44 @@ impl GameRegistry {
         // between the two; a duplicate line (two racing admissions of one
         // game) is skipped on load.
         self.append_state(origin, game);
-        Ok(created)
+        Ok((created, true))
+    }
+
+    /// Remove the open game `entry`, which this request created, if nothing
+    /// has been issued from it: its issuance was refused (ANCHOR-05). Only
+    /// that exact incarnation, and under its issuance gate, so a concurrent
+    /// request that did issue from it keeps it.
+    fn withdraw_unissued(&self, origin: &str, game: &str, entry: &Arc<Game>) {
+        let key = open_key(origin, game);
+        let removed = {
+            let mut games = self.games.write();
+            let mut by_root = self.by_root.write();
+            if !games.get(&key).is_some_and(|g| Arc::ptr_eq(g, entry)) {
+                false
+            } else {
+                let mut reclaimed = entry.reclaimed.lock();
+                if *reclaimed || entry.counters.credentials_issued.load(Ordering::Relaxed) > 0 {
+                    false
+                } else {
+                    *reclaimed = true;
+                    games.remove(&key);
+                    by_root.remove(entry.root.entity_id().as_bytes());
+                    true
+                }
+            }
+        };
+        if removed {
+            self.write_state();
+        }
+    }
+
+    /// Whether the aggregate open-game issuance window for `now` is spent.
+    fn open_window_spent(&self, now: u64) -> bool {
+        let Some(open) = self.open.as_ref() else {
+            return false;
+        };
+        let window = open.window.lock();
+        window.0 == now / 60 && window.1 >= open.config.total_per_minute
     }
 
     /// Drop the open games idle past [`OpenGames::idle_after`]. Only a
@@ -939,10 +987,34 @@ impl GameRegistry {
         // and the next lookup re-creates the game (same derived root). The
         // bound only matters if reclamation keeps winning, which needs an
         // `idle_after` shorter than the time between lookup and issuance.
+        //
+        // ANCHOR-05: a request the aggregate issuance window refuses must not
+        // create a game. Creating first (allocating a registry slot,
+        // appending it to the state file) and refusing after let refused
+        // requests for distinct ids fill the registry, `OpenGamesFull` for
+        // every other visitor, and survive a restart. A spent window
+        // refuses a new game before it exists; a game this call created
+        // and was still refused for (the window filled between the two) is
+        // withdrawn.
+        let exists = self.games.read().contains_key(&open_key(origin, game));
+        if !exists
+            && is_valid_game_id(game)
+            && is_valid_origin(origin)
+            && self.open_window_spent(now)
+        {
+            return Err(GameAnchorError::RateLimited(game.to_string()));
+        }
         for _ in 0..OPEN_ISSUE_ATTEMPTS {
-            let entry = self.open_game(origin, game, now)?;
-            if let Some(credential) = self.issue_open_from(&entry, game, issuer, anchor, now)? {
-                return Ok(credential);
+            let (entry, created) = self.open_game_tracked(origin, game, now)?;
+            match self.issue_open_from(&entry, game, issuer, anchor, now) {
+                Ok(Some(credential)) => return Ok(credential),
+                Ok(None) => {}
+                Err(e) => {
+                    if created && matches!(e, GameAnchorError::RateLimited(_)) {
+                        self.withdraw_unissued(origin, game, &entry);
+                    }
+                    return Err(e);
+                }
             }
         }
         Err(GameAnchorError::OpenGamesFull)
@@ -2038,6 +2110,71 @@ mod tests {
         games
             .issue_open_credential_at(SITE_A, "three", &issuer, &params(), NOW + 60)
             .unwrap();
+    }
+
+    /// ANCHOR-05: with the aggregate window spent, a request for a new
+    /// game id still created the game (a registry slot, a state-file line)
+    /// before the window refused it. Refused requests for distinct ids
+    /// filled the registry, answering `OpenGamesFull` to every other
+    /// visitor, and their records survived a restart. A refused request
+    /// creates nothing.
+    #[test]
+    fn a_request_the_issuance_window_refuses_creates_no_game() {
+        let path = scratch_file("refused-creates-nothing");
+        let mut open = OpenGames::new(Some(path.clone()));
+        open.total_per_minute = 1;
+        open.capacity = 3;
+        let games = open_registry(open);
+        let issuer = Identity::generate();
+        games
+            .issue_open_credential_at(SITE_A, "first", &issuer, &params(), NOW)
+            .unwrap();
+
+        for id in ["second", "third", "fourth"] {
+            assert_eq!(
+                games
+                    .issue_open_credential_at(SITE_A, id, &issuer, &params(), NOW)
+                    .unwrap_err(),
+                GameAnchorError::RateLimited(id.into())
+            );
+        }
+        assert_eq!(
+            games.open_stats().map(|s| s.games),
+            Some(1),
+            "only the game that issued holds a slot"
+        );
+        assert_eq!(games.open_root_of(SITE_A, "second"), None);
+
+        // The next minute admits a new game: the registry was not filled.
+        games
+            .issue_open_credential_at(SITE_B, "fifth", &issuer, &params(), NOW + 60)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A refusal that lands after the creation (the window filled between
+    /// the pre-check and the issuance) withdraws the game it created.
+    #[test]
+    fn a_game_created_and_then_refused_is_withdrawn() {
+        let mut open = OpenGames::new(None);
+        open.total_per_minute = 1;
+        let games = open_registry(open);
+        let issuer = Identity::generate();
+
+        // Stand in for the race: the window is spent only after this
+        // request's pre-check, so the creation happens first.
+        let (entry, created) = games.open_game_tracked(SITE_A, "raced", NOW).unwrap();
+        assert!(created);
+        games
+            .issue_open_credential_at(SITE_A, "other", &issuer, &params(), NOW)
+            .unwrap();
+        assert!(matches!(
+            games.issue_open_from(&entry, "raced", &issuer, &params(), NOW),
+            Err(GameAnchorError::RateLimited(_))
+        ));
+        games.withdraw_unissued(SITE_A, "raced", &entry);
+        assert_eq!(games.open_root_of(SITE_A, "raced"), None);
+        assert_eq!(games.open_stats().map(|s| s.games), Some(1));
     }
 
     /// A restarted anchor still enrolls a page reconnecting with an
