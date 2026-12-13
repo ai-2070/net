@@ -6,7 +6,15 @@
 #
 # States
 #   universal         one URL, no language segment
-#   adaptive          universal body + per-binding fragments (D2 composition)
+#   adaptive          the reader's language changes what the page shows. Two
+#                     mechanisms, chosen by the page's shape:
+#                       - composition (D2): `_shared.md` + per-binding
+#                         fragments, one URL per language. For a page whose
+#                         language-specific part is one block.
+#                       - inline code groups: one file, adjacent fences per
+#                         language rendered as one tabbed block. For a guide
+#                         whose snippets are woven through its prose. Its SDK
+#                         symbols are held by `inline:` in spine-symbols.yaml.
 #   adaptive_pending  not yet composed; acknowledged, see the allowlist. NOT
 #                     necessarily Rust-only — `reference/redis-dedup` already
 #                     carries all five languages as per-language sections, which
@@ -21,7 +29,7 @@
 #   - Rust-native reference pages                -> sdk_native (nav owner only;
 #     D7 keeps their physical path and canonical URL unchanged)
 #
-# Counts: adaptive=2 adaptive_pending=28 boundary_native=5 sdk_native=21 universal=99, total=155
+# Counts: adaptive=9 adaptive_pending=21 boundary_native=5 sdk_native=21 universal=99, total=155
 #
 # Governed by docs/internal/plans/DOCS_POLYGLOT_LENS_PLAN.md
 
@@ -101,7 +109,7 @@ pages:
   start: universal
   start/claude-skills: universal
   start/install: adaptive
-  start/quickstart: adaptive_pending
+  start/quickstart: adaptive
   start/what-is-net: universal
   guides: universal
   guides/agent-to-agent: adaptive_pending
@@ -109,16 +117,16 @@ pages:
   guides/cortex-folds: adaptive_pending
   guides/daemons-and-placement: adaptive_pending
   guides/dataforts: adaptive_pending
-  guides/discover-and-invoke: adaptive_pending
-  guides/durable-logs: adaptive_pending
-  guides/event-bus: adaptive_pending
+  guides/discover-and-invoke: adaptive
+  guides/durable-logs: adaptive
+  guides/event-bus: adaptive
   guides/expose-net-as-mcp: universal
   guides/gang-scheduler: adaptive_pending
-  guides/mesh-streams: adaptive_pending
+  guides/mesh-streams: adaptive
   guides/nat-and-traversal: universal
   guides/netdb-queries: adaptive_pending
-  guides/nrpc: adaptive_pending
-  guides/private-capabilities: adaptive_pending
+  guides/nrpc: adaptive
+  guides/private-capabilities: adaptive
   guides/protected-streaming: universal
   guides/production-deployment: adaptive_pending
   guides/recover-failed-workflow: adaptive_pending
@@ -204,7 +212,7 @@ pages:
 # another converts in the same change, netting zero. So the exact list is
 # committed, and shrinking it is visible in the diff.
 adaptive_pending:
-  max: 28
+  max: 21
   pages:
     - agent-briefs/build-a-recoverable-capability
     - agent-briefs/generate-typed-tool-bindings
@@ -214,14 +222,8 @@ adaptive_pending:
     - guides/cortex-folds
     - guides/daemons-and-placement
     - guides/dataforts
-    - guides/discover-and-invoke
-    - guides/durable-logs
-    - guides/event-bus
     - guides/gang-scheduler
-    - guides/mesh-streams
     - guides/netdb-queries
-    - guides/nrpc
-    - guides/private-capabilities
     - guides/production-deployment
     - guides/recover-failed-workflow
     - guides/task-lifecycle
@@ -230,7 +232,6 @@ adaptive_pending:
     - payments/failure-schematic
     - payments/non-custodial-signing
     - payments/spend-policy-and-approvals
-    - start/quickstart
     - tutorials/distributed-daemon
     - tutorials/event-sourced-service
     - tutorials/fleet-telemetry

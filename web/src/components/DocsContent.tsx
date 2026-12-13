@@ -8,7 +8,10 @@ import rehypeSlug from "rehype-slug";
 import rehypeAutolinkHeadings from "rehype-autolink-headings";
 import { Children, isValidElement } from "react";
 import type { ReactNode, AnchorHTMLAttributes } from "react";
-import { CodeBlock } from "@/components/CodeBlock";
+import { CodeBlock, extractText } from "@/components/CodeBlock";
+import { CodeGroup, type CodeGroupPanel } from "@/components/CodeGroup";
+import { fenceLanguage, LANGUAGES } from "@/lib/docs-language";
+import rehypeCodeGroups, { CODE_GROUP_PROP } from "@/lib/rehype-code-groups";
 import { getDocIndex } from "@/lib/docs";
 import { KEYWORD_LINKS } from "@/lib/keyword-links";
 import remarkKeywordLinks from "@/lib/remark-keyword-links";
@@ -604,6 +607,33 @@ const mdxComponents = {
     return <figure {...rest}>{children}</figure>;
   },
 
+  // A run of adjacent fences in different SDK languages arrives as
+  //   <div data-code-group> <figure>…</figure> <figure>…</figure> </div>
+  // (see `rehypeCodeGroups`). Each child is still an unrendered `figure`
+  // element at this point, so its `<pre>` can be lifted out and handed to the
+  // group, which supplies one chrome bar for all of them instead of one each.
+  div: ({ children, ...rest }: { children?: ReactNode }) => {
+    if (!(CODE_GROUP_PROP in rest)) return <div {...rest}>{children}</div>;
+    const panels: CodeGroupPanel[] = [];
+    for (const child of Children.toArray(children)) {
+      if (!isValidElement(child)) continue;
+      const body = (child.props as { children?: ReactNode }).children;
+      const lang = fenceLanguage(langOf(body));
+      if (lang === null) continue;
+      panels.push({
+        lang,
+        text: extractText(body).replace(/\n$/, ""),
+        node: body,
+      });
+    }
+    // Tab order is the dock's order, whatever order the author wrote the
+    // fences in — so a tab never changes position between two groups.
+    panels.sort(
+      (a, b) => LANGUAGES.indexOf(a.lang) - LANGUAGES.indexOf(b.lang),
+    );
+    return <CodeGroup panels={panels} />;
+  },
+
   // Pre inside a rehype-pretty-code figure has `data-language` set — CodeBlock
   // already provides the container chrome, so render the pre minimally (just
   // padding). Pre WITHOUT data-language is a standalone block (raw HTML
@@ -787,6 +817,8 @@ export function DocsContent({
             rehypePlugins: [
               rehypeSlug,
               [rehypePrettyCode, prettyCodeOptions],
+              // After pretty-code: it groups the figures that plugin emits.
+              rehypeCodeGroups,
               [
                 rehypeAutolinkHeadings,
                 {

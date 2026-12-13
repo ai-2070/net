@@ -128,3 +128,125 @@ pages:
          RpcKindNoRoute, RpcKindCodecEncode, RpcKindCodecDecode,
          RpcKindTransport, RpcKindUnknown, ErrBackpressure, ErrTokenExpired,
          GroupError, AppError, NrpcTypedBadRequest]
+
+# Guides that carry every language inline, as adjacent fences rendered as one
+# tabbed block (see "Code in several languages" in web/README.md).
+#
+# Same evidence level as the spine above, with one stricter rule: a symbol on a
+# `go` row must appear inside a ```go fence of that page, not merely somewhere
+# in the file. These pages hold four languages side by side, so a whole-file
+# search would pass a Go row on the strength of the Rust block next to it.
+#
+# Rows list what a snippet names. A field napi renames on the way out
+# (`heartbeat_ms` in the binding, `heartbeatMs` in TypeScript) resolves under
+# neither spelling and is left off rather than listed in a form no reader types.
+inline:
+  start/quickstart:
+    rust: [EventBus, EventBusConfig, Event, ConsumeRequest, Filter, AdapterConfig,
+      NetAdapterConfig, StaticKeypair, ingest, flush, stats, shutdown, poll,
+      events_ingested, events_dispatched, events_dropped]
+    typescript: [NetNode, create, emit, flush, stats, shutdown, poll, eventsIngested,
+      eventsDropped, raw, rawBytes, generateNetKeypair, publicKey, peerPublicKey]
+    python: [NetNode, emit, flush, stats, shutdown, poll, events_ingested,
+      events_dropped, raw, generate_net_keypair, public_key, mesh_bind, mesh_peer,
+      mesh_psk, mesh_role, mesh_peer_public_key]
+    go: [New, Config, NetConfig, IngestRaw, Ingest, Flush, Stats, Shutdown, Poll,
+      PollWith, PollOptions, EventsIngested, EventsDropped, Events, GenerateNetKeypair,
+      BindAddr, PeerAddr, PSK, Role, PeerPublicKey, PublicKey]
+  guides/mesh-streams:
+    rust: [MeshBuilder, Reliability, StreamConfig, build, open_stream,
+      with_reliability, with_window_bytes, send_on_stream, SdkError, Backpressure,
+      NotConnected, send_with_retry, send_blocking, stream_stats]
+    typescript: [MeshNode, create, openStream, sendOnStream, sendWithRetry,
+      sendBlocking, streamStats, BackpressureError, NotConnectedError]
+    python: [MeshNode, open_stream, send_on_stream, send_with_retry, send_blocking,
+      stream_stats, BackpressureError, NotConnectedError]
+    go: [NewMeshNode, MeshConfig, OpenStream, StreamConfig, WindowBytesOf, Send,
+      SendWithRetry, SendBlocking, StreamStats, ErrBackpressure, ErrNotConnected]
+  guides/discover-and-invoke:
+    rust: [CapabilityFilter, find_nodes, MeshBuilder, CallOptions, CallOptionsTyped,
+      Codec, serve_rpc_typed, call_typed, list_tools, watch_tools]
+    typescript: [MeshNode, findNodes, rpc, serve, call, listTools, watchTools]
+    python: [MeshNode, find_nodes, rpc, serve, call, list_tools, watch_tools]
+    go: [CapabilityFilter, FindNodes, MeshConfig, NewMeshNode, NewMeshRpc,
+      NewTypedMeshRpc, TypedServe, TypedCall, WatchTools, WatchOptions]
+  guides/durable-logs:
+    rust: [Redex, with_persistent_dir, RedexFileConfig, with_persistent,
+      with_fsync_policy, FsyncPolicy, EveryN, ChannelName, open_file, append,
+      append_batch, read_range, tail, sync, close, with_retention_max_bytes,
+      with_retention_max_age, ReplicationConfig, PlacementStrategy, with_factor,
+      with_heartbeat_ms, with_replication, enable_replication]
+    typescript: [Redex, openFile, append, appendBatch, readRange, tail, sync, close,
+      enableReplication, persistentDir, persistent, fsyncEveryN, retentionMaxBytes,
+      retentionMaxAgeMs, replication, factor]
+    python: [Redex, open_file, append, append_batch, read_range, tail, sync, close,
+      enable_replication, persistent_dir, persistent, fsync_every_n,
+      retention_max_bytes, retention_max_age_ms, replication, replication_factor,
+      replication_heartbeat_ms]
+    go: [NewRedex, Free, OpenFile, RedexFileConfig, Append, ReadRange, Tail, Sync,
+      Close, EnableReplication, RedexReplicationConfig, Persistent, FsyncEveryN,
+      RetentionMaxBytes, RetentionMaxAgeMs, Replication, Factor, HeartbeatMs]
+  guides/event-bus:
+    rust: [EventBus, EventBusConfig, AdapterConfig, BatchConfig, BackpressureMode,
+      NetAdapterConfig, initiator, builder, num_shards, batch, backpressure_mode,
+      adapter, build, Event, ingest, RawEvent, from_bytes, ingest_raw, ConsumeRequest,
+      filter, shards, Filter, poll, next_id, shutdown, stats, events_ingested,
+      events_dropped, events_dispatched, start_scaling_monitor, manual_scale_up,
+      manual_scale_down, RedisAdapterConfig, flush, SubscribeOpts, subscribe, limit,
+      raw_str]
+    typescript: [NetNode, create, emit, emitBuffer, poll, nextId, shutdown, stats,
+      eventsIngested, eventsDropped, flush, subscribe]
+    python: [NetNode, emit, emit_raw, poll, next_id, shutdown, stats, events_ingested,
+      events_dropped, flush, subscribe]
+    go: [New, Config, NetConfig, Ingest, IngestRaw, PollWith, PollOptions, Poll,
+      NextID, Events, Shutdown, Stats, EventsIngested, EventsDropped, Flush]
+  guides/private-capabilities:
+    rust: [install_org_authority, install_provider_grant_audience, OrgAccess,
+      OrgCaller, is_same_org, serve_org, serve_org_streaming, serve_org_client_stream,
+      serve_org_duplex, OrgCredentials, from_parts, org, call, call_streaming,
+      call_client_stream, call_duplex, send, finish, into_split]
+    typescript: [installOrgAuthority, installProviderGrantAudience, OrgAccess,
+      serveOrg, serveOrgStreaming, serveOrgClientStream, serveOrgDuplex,
+      OrgCredentials, create, OrgClient, bind, call, callStreaming, callClientStream,
+      callDuplex, send, finish]
+    python: [install_org_authority, install_provider_grant_audience, serve_org_typed,
+      serve_org_streaming, serve_org_client_stream, serve_org_duplex, OrgCredentials,
+      TypedOrgClient, OrgClient, bind, call, call_streaming, call_client_stream,
+      call_duplex, send, finish, finish_sending]
+    go: [InstallOrgAuthority, InstallProviderGrantAudience, ServeOrg,
+      ServeOrgStreaming, ServeOrgClientStream, ServeOrgDuplex, OrgAccessGranted,
+      OrgAccessSameOrg, OrgCaller, IsSameOrg, ActingOrg, TypedResponseSink,
+      TypedRequestStream, NewOrgCredentials, OrgCredentialsConfig, NewOrgClient,
+      OrgCall, CallStreaming, CallClientStream, CallDuplex, Recv, Send, Finish, Split,
+      Close, ErrStreamDone]
+  guides/nrpc:
+    rust: [Codec, CallOptions, CallOptionsTyped, CallOptionsExt, ResponseSinkTyped,
+      RpcCallEvent, RpcObserver, RetryPolicy, ToolEvent, metadata_for, serve_rpc_typed,
+      call_service_typed, call_typed, serve_rpc_streaming_typed, call_streaming_typed,
+      call_client_stream_typed, call_duplex_typed, into_split, finish_sending,
+      with_where, node_arc, reserve_cancel_token, cancel, set_rpc_observer,
+      rpc_metrics_snapshot, call_typed_with_retry, list_tools, call_tool,
+      serve_tool_streaming, call_tool_streaming, to_openai_tool,
+      lower_openai_tool_call]
+    typescript: [TypedMeshRpc, rpc, serve, callService, call, serveStreaming,
+      callStreaming, callClientStream, callDuplex, intoSplit, send, finish, tagKey,
+      whereHeader, setObserver, metricsSnapshot, RetryPolicy, callWithRetry, serveTool,
+      descriptorFrom, addToolCapabilitiesToAnnounce, announceCapabilities, listTools,
+      callTool, serveToolStreaming, callToolStreaming, ToolEvent, openai, toOpenaiTool,
+      lowerOpenaiToolCall]
+    python: [TypedMeshRpc, rpc, serve, call_service, call, serve_streaming,
+      call_streaming, call_client_stream, call_duplex, into_split, send, finish,
+      tag_key, where_header, Cancellable, RpcCancelledError, set_observer,
+      metrics_snapshot, RetryPolicy, call_with_retry, serve_tool, descriptor_for,
+      add_tool_capabilities_to_announce, announce_capabilities, list_tools, call_tool,
+      serve_tool_streaming, call_tool_streaming, openai, to_openai_tool,
+      lower_openai_tool_call]
+    go: [NewMeshRpc, NewTypedMeshRpc, TypedServe, TypedCallService, TypedCall,
+      TypedServeStreaming, TypedResponseSink, TypedCallStreaming, StreamOptions,
+      TypedCallClientStream, ClientStreamOptions, TypedCallDuplex, DuplexOptions,
+      Split, Recv, Send, Finish, Close, SetObserver, RpcCallEvent, MetricsSnapshot,
+      DescriptorFor, ToolOptions, RegisterTool, AddToolCapabilitiesToAnnounce,
+      CapabilitySetWire, CapabilitySet, ToolDescriptor, AnnounceCapabilities,
+      ListTools, CallTool, RegisterStreamingTool, ToolEvent, ToolEventDelta,
+      ToolEventResult, ToolEventProgress, ToolEventError, CallToolStreaming,
+      ToOpenAITool, LowerOpenAIToolCall]

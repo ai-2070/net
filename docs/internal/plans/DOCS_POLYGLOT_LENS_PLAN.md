@@ -148,6 +148,48 @@ at all: `addFolder` pushed a folder entry only for folders with a README, and an
 adaptive page has `_shared.md`, so `start/install` had been absent from every
 reading order since Phase 3.
 
+**Phase 5, first pass (2026-12-13)** — seven pages off the pending allowlist
+(28 → 21): `start/quickstart` and the self-serve path, `guides/event-bus`,
+`nrpc`, `discover-and-invoke`, `private-capabilities`, `durable-logs`,
+`mesh-streams`. 54 Rust snippets now sit beside 52 TypeScript, 52 Python and 49 Go
+versions; the missing ones are declared absences (no shard targeting in the
+TypeScript and Python `poll`, no shard scaling outside Rust, no Go batched
+append, subscribe iterator, capability-targeted call or retry helper).
+
+**This pass departs from D2 for guide-shaped pages, by owner decision.** These
+pages are not composed. Adjacent fences in different languages render as one
+tabbed block that follows the dock (`web/src/lib/rehype-code-groups.ts`,
+`CodeGroup.tsx`; convention in `web/README.md`). Composition appends one
+per-language block to a universal body, and a guide weaves ten snippets through
+its prose, each under the sentence that explains it. D2's objections to tabs
+were about switching *prose* (duplicate heading slugs, a TOC entry per
+language, link targets the checker cannot validate, a move to `.mdx`); here only
+code switches, the file stays `.md`, and none of them arise. Composition stays
+the mechanism for pages whose language-specific part is one block. A group that
+lacks the reader's language says so above the code rather than showing another
+binding's unannounced.
+
+`check-spine-symbols.py` gained an `inline:` section — 505 symbols across the
+seven pages, each required to appear inside a fence of its own language, with
+three new planted-defect cases. Evidence level is still `source-match`: nothing
+here was compiled or run except the quickstart's Rust, which CI already builds.
+
+Found en route, the same shape as Phase 4's findings — prose written from the
+Rust original and never checked against the binding: `listTools(rpc)` and
+`list_tools(node)` where the argument is the other handle; "Go has no watch
+iterator" when `WatchTools` exists; org snippets importing from the binding
+packages rather than the SDKs; "the codec is JSON everywhere" when Python's and
+Go's streaming verbs are bytes; a filter DSL described as covering numeric
+comparison and semver when it has equality and three combinators; a Python
+`cancel=` keyword that is an options-dict entry; tool registration described as
+announcing the tool in every binding when only Rust's does. And on
+`durable-logs`, three false statements about the core itself: retention does not
+run on append, a sweep compacts disk in the same step, and the opening snippet
+could not open a persistent file without a base directory. One of these is a
+product gap, not a docs defect: **TypeScript, Python and Go accept retention
+caps but expose no sweep call**, so on those bindings a cap is enforced only by
+replication's evict-oldest path.
+
 ### Three findings from the spine
 
 **1. The universal share is lower than the plan predicted, and the predictor is

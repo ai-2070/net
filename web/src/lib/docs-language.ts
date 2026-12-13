@@ -16,6 +16,39 @@ export function isLanguage(s: string | null | undefined): s is Language {
   return (LANGUAGES as readonly string[]).includes(s ?? "");
 }
 
+/** How each language reads in chrome: the dock's pills and a code group's
+ *  tabs. One table, so the two controls cannot name a language differently. */
+export const LANGUAGE_LABEL: Record<Language, string> = {
+  rust: "Rust",
+  ts: "TypeScript",
+  python: "Python",
+  go: "Go",
+  c: "C",
+};
+
+/** Fence tokens that name an SDK language.
+ *
+ * The corpus writes both `ts` and `typescript`; both are the TypeScript reader.
+ * Shell, TOML, JSON and `text` are absent on purpose — those blocks belong to
+ * no language's reading, so they never join a code group. */
+const FENCE_LANGUAGE: Record<string, Language> = {
+  rust: "rust",
+  rs: "rust",
+  typescript: "ts",
+  ts: "ts",
+  python: "python",
+  py: "python",
+  go: "go",
+  c: "c",
+};
+
+export function fenceLanguage(
+  fence: string | null | undefined,
+): Language | null {
+  if (!fence) return null;
+  return FENCE_LANGUAGE[fence] ?? null;
+}
+
 /** URL segment and fragment filename per language.
  *
  * Deliberately not the same string as the `Language` id: the store and the

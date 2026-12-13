@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every API symbol the composed SDK spine names must exist in its binding.
+"""Every API symbol the SDK spine and the inline-group pages name must exist.
 
 WHY THIS EXISTS. Phase 3 converted one page and found three invented C symbols,
 a version pin for an unpublished release, and the wrong entry-point class in two
@@ -21,6 +21,14 @@ example runs. Claiming more would be the thing this file exists to prevent —
 `docs/data/examples.yaml` carries the levels above this one, for code that is
 actually executed.
 
+TWO PAGE SHAPES, ONE RULE. The spine (`pages:`) is composed: one fragment file
+per lens, so "the page names it" means the fragment does. A guide with inline
+code groups (`inline:`) is one file carrying every language as adjacent fences,
+so there the symbol has to appear INSIDE A FENCE OF ITS OWN LANGUAGE. Searching
+the whole file would pass a Go row on the strength of the Rust block beside it,
+which is the exact defect — one binding's object graph written out in another's
+syntax — that this checker exists to catch.
+
 The list is authored, not extracted. A regex over code fences cannot tell an SDK
 symbol from a local variable, and a checker that guesses produces either noise
 nobody reads or silence nobody trusts.
@@ -32,6 +40,7 @@ nobody reads or silence nobody trusts.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 
@@ -69,7 +78,25 @@ TREES = {
     "go": (["go"], (".go",)),
 }
 
+# Fence tokens per lens. Mirrors FENCE_LANGUAGE in web/src/lib/docs-language.ts,
+# which is what decides which tab a fence renders under.
+FENCE_TOKENS = {
+    "rust": ("rust", "rs"),
+    "typescript": ("typescript", "ts"),
+    "python": ("python", "py"),
+    "go": ("go",),
+}
+
+FENCE = re.compile(r"^```([A-Za-z0-9_+-]*)[^\n]*\n(.*?)^```[ \t]*$",
+                   re.MULTILINE | re.DOTALL)
+
 RED, GREEN, DIM, OFF = "\033[31m", "\033[32m", "\033[2m", "\033[0m"
+
+
+def fenced(source: str, lens: str) -> str:
+    """Everything inside this lens's code fences, and nothing else."""
+    return "\n".join(body for token, body in FENCE.findall(source)
+                     if token in FENCE_TOKENS[lens])
 
 
 def blobs() -> dict[str, str]:
@@ -103,12 +130,23 @@ def run(manifest_path: str, docs_dir: str) -> int:
     fail = 0
     doc = load(manifest_path)
     trees = blobs()
-    pages = doc.get("pages") or {}
+    # (label, lenses, file for a lens, how to narrow that file to the claim)
+    entries = []
+    for page, lenses in sorted((doc.get("pages") or {}).items()):
+        entries.append((page, lenses,
+                        lambda lens, page=page: os.path.join(
+                            docs_dir, "sdk", page, f"{lens}.md"),
+                        lambda src, lens: src, "fragment"))
+    for slug, lenses in sorted((doc.get("inline") or {}).items()):
+        entries.append((slug, lenses,
+                        lambda lens, slug=slug: os.path.join(
+                            docs_dir, *slug.split("/")) + ".md",
+                        fenced, "page"))
 
     print(f"==> Spine symbols ({os.path.relpath(manifest_path, ROOT)})")
 
     total = resolved = 0
-    for page, lenses in sorted(pages.items()):
+    for page, lenses, locate, narrow, noun in entries:
         for lens, symbols in sorted((lenses or {}).items()):
             if lens not in TREES:
                 print(f"  {RED}✗{OFF} {page}/{lens}: unknown lens "
@@ -117,13 +155,13 @@ def run(manifest_path: str, docs_dir: str) -> int:
                 continue
             # A fragment must exist for the symbols to be claimed FROM. A
             # manifest entry for a fragment nobody wrote is a stale claim.
-            frag = os.path.join(docs_dir, "sdk", page, f"{lens}.md")
+            frag = locate(lens)
             if not os.path.exists(frag):
-                print(f"  {RED}✗{OFF} {page}/{lens}: no such fragment "
+                print(f"  {RED}✗{OFF} {page}/{lens}: no such {noun} "
                       f"({os.path.relpath(frag, ROOT)})")
                 fail += 1
                 continue
-            frag_src = open(frag, encoding="utf-8").read()
+            frag_src = narrow(open(frag, encoding="utf-8").read(), lens)
             for symbol in symbols or []:
                 total += 1
                 if symbol not in trees[lens]:
@@ -134,8 +172,10 @@ def run(manifest_path: str, docs_dir: str) -> int:
                 # And the page has to actually name it. A manifest that drifts
                 # ahead of the prose proves a symbol nobody is being shown.
                 if symbol not in frag_src:
+                    where = ("fragment never mentions it" if noun == "fragment"
+                             else f"page has it in no {lens} code block")
                     print(f"  {RED}✗{OFF} {page}/{lens}: `{symbol}` is declared "
-                          f"but the fragment never mentions it")
+                          f"but the {where}")
                     fail += 1
                     continue
                 resolved += 1
@@ -173,6 +213,17 @@ def self_test() -> int:
          lambda d: d["pages"]["announce"].update({"cobol": ["MOVE"]})),
         ("a fragment that does not exist", "no such fragment",
          lambda d: d["pages"].update({"nonexistent-page": {"rust": ["Mesh"]}})),
+        # The inline rule. `EventBusConfig` is on the event-bus guide and `Mesh`
+        # is all over the Go tree, but neither is in a ```go fence there: the
+        # first is the Rust block's, the second is nobody's.
+        ("an inline symbol only another language's block names",
+         "in no go code block",
+         lambda d: d["inline"]["guides/event-bus"]["go"].append("Mesh")),
+        ("an inline symbol that resolves nowhere", "resolves nowhere",
+         lambda d: d["inline"]["guides/nrpc"]["python"].append(
+             "net_totally_invented")),
+        ("an inline page that does not exist", "no such page",
+         lambda d: d["inline"].update({"guides/nonexistent": {"go": ["New"]}})),
     ]
 
     failures = 0
