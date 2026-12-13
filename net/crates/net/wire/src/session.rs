@@ -277,6 +277,9 @@ pub struct NetSession {
     /// This edge's outbound hop sequence — separate from the packet
     /// AEAD counter by design.
     route_hop_tx_seq: AtomicU64,
+    /// The incumbency-proof key (NHS-02), derived once from the two
+    /// route-hop keys. See [`crate::crypto::rotation_key`].
+    rotation_key: [u8; 32],
     /// Sliding replay window over inbound hop sequences.
     ///
     /// Lock-free single-writer state, not a mutex: the production
@@ -354,6 +357,10 @@ impl NetSession {
             // relay MACs every forwarded hop, and a MAC has no
             // nonce-reuse hazard to route around — the sequence is an
             // explicit transcript field, not derived counter state.
+            rotation_key: crate::crypto::rotation_key(
+                &keys.route_hop_tx_key,
+                &keys.route_hop_rx_key,
+            ),
             route_hop_tx_key: keys.route_hop_tx_key,
             route_hop_rx_key: keys.route_hop_rx_key,
             route_hop_tx_seq: AtomicU64::new(0),
@@ -660,6 +667,45 @@ impl NetSession {
     #[inline]
     pub fn handshake_binding(&self) -> Option<[u8; 32]> {
         self.handshake_binding
+    }
+
+    /// The tag proving this session's holder is the one asking to
+    /// replace it (NHS-02), for a new handshake from
+    /// `initiator_node_id` to `responder_node_id` whose msg1 carries
+    /// `initiator_ephemeral`. Only the two ends of this session can
+    /// compute it.
+    pub fn rotation_tag(
+        &self,
+        initiator_ephemeral: &[u8; 32],
+        initiator_node_id: u64,
+        responder_node_id: u64,
+    ) -> [u8; crate::crypto::ROTATION_TAG_SIZE] {
+        crate::crypto::rotation_tag(
+            &self.rotation_key,
+            initiator_ephemeral,
+            initiator_node_id,
+            responder_node_id,
+            self.session_id,
+        )
+    }
+
+    /// Does `tag`, claimed for `claimed_session_id`, prove incumbency
+    /// of THIS session for that handshake (NHS-02)? `false` for a tag
+    /// naming another session, of the wrong length, or under another
+    /// key. Constant-time in the tag.
+    pub fn verify_rotation_tag(
+        &self,
+        initiator_ephemeral: &[u8; 32],
+        initiator_node_id: u64,
+        responder_node_id: u64,
+        claimed_session_id: u64,
+        tag: &[u8],
+    ) -> bool {
+        if claimed_session_id != self.session_id {
+            return false;
+        }
+        let expected = self.rotation_tag(initiator_ephemeral, initiator_node_id, responder_node_id);
+        tag.len() == expected.len() && bool::from(subtle::ConstantTimeEq::ct_eq(&expected[..], tag))
     }
 
     /// Get the peer address
@@ -7434,5 +7480,72 @@ mod tests {
         session.close_stream(19);
         drop(in_flight);
         assert!(session.is_send_failed(19));
+    }
+
+    /// Both ends of one real handshake, as sessions.
+    fn session_pair() -> (NetSession, NetSession) {
+        let addr = PeerAddr::Udp("127.0.0.1:9999".parse().unwrap());
+        let (initiator, responder) = finished_handshakes();
+        let (ik, ih) = initiator.into_session_keys_with_binding().unwrap();
+        let (rk, rh) = responder.into_session_keys_with_binding().unwrap();
+        (
+            NetSession::with_binding(ik, ih, addr, 4, false),
+            NetSession::with_binding(rk, rh, addr, 4, false),
+        )
+    }
+
+    /// NHS-02: the two ends of a session compute the same incumbency
+    /// tag, whichever of them initiated, and each verifies the other's.
+    #[test]
+    fn both_ends_of_a_session_agree_on_its_incumbency_tag() {
+        let (init, resp) = session_pair();
+        assert_eq!(init.session_id(), resp.session_id());
+        let eph = [7u8; 32];
+        let tag = init.rotation_tag(&eph, 0xA, 0xB);
+        assert_eq!(tag, resp.rotation_tag(&eph, 0xA, 0xB));
+        assert!(resp.verify_rotation_tag(&eph, 0xA, 0xB, init.session_id(), &tag));
+        // The responder of the incumbent may be the one re-initiating.
+        let back = resp.rotation_tag(&eph, 0xB, 0xA);
+        assert!(init.verify_rotation_tag(&eph, 0xB, 0xA, resp.session_id(), &back));
+    }
+
+    /// NHS-02: a tag proves incumbency only for the msg1, the ids and
+    /// the session it was made for, and only under that session's keys.
+    #[test]
+    fn an_incumbency_tag_verifies_only_for_what_it_was_made_for() {
+        let (init, resp) = session_pair();
+        let (other, _) = session_pair();
+        let sid = init.session_id();
+        let eph = [7u8; 32];
+        let tag = init.rotation_tag(&eph, 0xA, 0xB);
+        assert!(resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &tag));
+        // Another msg1 (ephemeral).
+        assert!(!resp.verify_rotation_tag(&[8u8; 32], 0xA, 0xB, sid, &tag));
+        // Another claimed initiator or responder.
+        assert!(!resp.verify_rotation_tag(&eph, 0xC, 0xB, sid, &tag));
+        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xC, sid, &tag));
+        // Another incumbent session named.
+        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid ^ 1, &tag));
+        // A tag made under another session's keys, even when it names
+        // this session.
+        let forged = other.rotation_tag(&eph, 0xA, 0xB);
+        assert_ne!(forged, tag);
+        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &forged));
+        // Truncated or empty.
+        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &tag[..31]));
+        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &[]));
+    }
+
+    /// NHS-02: the incumbency key is not one of the session's other
+    /// keys, and it does not depend on which route-hop key is "tx".
+    #[test]
+    fn the_rotation_key_is_order_independent_and_distinct() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let k = crate::crypto::rotation_key(&a, &b);
+        assert_eq!(k, crate::crypto::rotation_key(&b, &a));
+        assert_ne!(k, a);
+        assert_ne!(k, b);
+        assert_ne!(k, crate::crypto::rotation_key(&a, &[3u8; 32]));
     }
 }

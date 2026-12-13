@@ -33,11 +33,12 @@ msg1 payload = node_id (u64 LE)
              ‖ [ incumbent_session_id (u64 LE) ‖ tag (32 bytes) ]     // present iff flags.PROOF
 tag = BLAKE2s-MAC(key = rotation_key(incumbent),
                   "net-routed-rotation-v1" ‖ initiator_ephemeral ‖ node_id ‖ dest_node_id ‖ incumbent_session_id)
-rotation_key = HKDF(i2r_key ‖ r2i_key, "net-rotation-key-v1")
+rotation_key = KDF(ikm = lo, info = "net-rotation-key-v1" ‖ hi)    // lo, hi = the session's two route-hop keys in byte order
 ```
 
 - The payload is Noise-encrypted, and the current responder reads only the first 8 bytes, so an old responder ignores everything after the node id.
-- `i2r_key`/`r2i_key` are the incumbent session's Noise Split keys, ordered by direction, so both ends derive the same key whichever side initiated the incumbent. Since NHS-01 they come from the DH chaining key, which a PSK-holding observer cannot reconstruct. The handshake hash (the session binding) can be reconstructed, so it must not be the MAC key.
+- The route-hop keys are expanded from the incumbent session's Noise Split outputs. Since NHS-01 those come from the DH chaining key, which a PSK-holding observer cannot reconstruct. The handshake hash (the session binding) can be reconstructed, so it must not be the MAC key.
+- Both ends hold both route-hop keys (each end's tx key is the other's rx key). Taking them in byte order rather than by role gives both ends the same key whichever side initiated the incumbent. A session keeps its route-hop keys (it keeps no packet tx key), so `SessionKeys`, a public struct of `net-mesh-wire`, is unchanged. Route-hop MACs always start with `net.subnet.route-hop.v1`, and the KDF's extract step MACs `net-kdf-v1`, so the keys' two uses never share a message.
 - The tag binds the new ephemeral (it cannot be lifted onto another msg1) and the incumbent session id (it cannot be used against a later incumbent).
 
 ### Capability flags
@@ -97,7 +98,7 @@ Bounds on what a stranger can make the responder do:
 
 | Slice | Content | Proof |
 |---|---|---|
-| N2a | `rotation_key` on `NetSession` (from its Split keys, role-aware), the proof's encode, decode and verification, and the corrected crypto comment. | Both ends of a handshake derive the same key; the tag verifies only for the same ephemeral, ids and session. |
+| N2a ✅ | `rotation_key` on `NetSession` (from its route-hop keys, in byte order), the proof's encode, decode and verification, and the corrected crypto comment. | Both ends of a handshake derive the same key; the tag verifies only for the same ephemeral, ids and session. |
 | N2b | The flags byte on every handshake message, `PeerInfo`'s probe bit, the proof on msg1 when the initiator holds a session with the destination, and gate rules 1, 2 and 4 (rule 3 refuses for now). This slice closes the hole. | A distinct PSK holder claiming a live peer's id is refused (the probe, as a regression test); the incumbent's own re-handshake still rotates; a silent incumbent is replaced without a proof; an old-format msg1 still installs a first session. |
 | N2c | The `0x0A03` probe and rule 3: the held reply, the probe round, the decision at the window's end, and the caps. | A restarted peer (no keys) against a live-looking incumbent gets in within the probe window, on its first attempt; a stranger against a peer that answers is refused; a held reply whose incumbent changed is dropped; the caps hold. |
 

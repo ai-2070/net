@@ -32888,18 +32888,14 @@ impl MeshNode {
         // payload. Verify its routing id matches the one we got on the
         // wire — a mismatch means the payload was crafted for a
         // different address than what arrived.
-        if msg1_payload.len() < 8 {
-            tracing::warn!(
-                "routed handshake: msg1 payload too short ({}); need 8 bytes of src node_id",
-                msg1_payload.len()
-            );
-            return;
-        }
-        #[expect(
-            clippy::unwrap_used,
-            reason = "msg1_payload.len() >= 8 guard above; [..8].try_into::<[u8; 8]>() is infallible"
-        )]
-        let peer_node_id = u64::from_le_bytes(msg1_payload[..8].try_into().unwrap());
+        let msg1 = match super::handshake_payload::decode_routed_msg1(&msg1_payload) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e, "routed handshake: msg1 payload refused");
+                return;
+            }
+        };
+        let peer_node_id = msg1.node_id;
         if routing_id(peer_node_id) != peer_routing_id {
             tracing::warn!(
                 payload = format!("{:#x}", peer_node_id),
