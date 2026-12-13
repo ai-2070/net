@@ -1014,6 +1014,15 @@ impl AdmissionTicket {
         self.brief.as_ref()
     }
 
+    /// The reserved entry's cancel token: tripped by
+    /// [`TaskRegistry::cancel`] from the moment of the reservation, before
+    /// any launch. A caller that awaits anything between reserving and
+    /// launching (an admission decision) watches it, so an acknowledged
+    /// cancel stops the admission too (A2A-02).
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+
     /// Keep this task's terminal record for `secs` instead of the global
     /// [`TERMINAL_RECORD_TTL_SECS`] (builder-style) — a catalog-driven
     /// service sets it from the offer's published `retention_secs`, so what
@@ -1082,10 +1091,18 @@ impl AdmissionTicket {
             // wins over a simultaneous cancel. Whatever it returns, a requested
             // cancel makes the outcome `Cancelled` — the requester asked to
             // stop, so a partial result isn't promoted.
-            let r = tokio::select! {
-                biased;
-                r = executor.run(brief, cancel.clone()) => r,
-                _ = cancel.cancelled() => Err("cancelled".to_string()),
+            // A reservation cancelled before its launch never starts: the
+            // `biased` select below polls the executor first, so without this
+            // check a cancel that was already acknowledged still let the
+            // executor's first poll run (A2A-02).
+            let r = if cancel.is_cancelled() {
+                Err("cancelled".to_string())
+            } else {
+                tokio::select! {
+                    biased;
+                    r = executor.run(brief, cancel.clone()) => r,
+                    _ = cancel.cancelled() => Err("cancelled".to_string()),
+                }
             };
             panic_guard.armed = false;
             // Cancellation precedence is decided inside `set_state_with`, under
@@ -2040,6 +2057,31 @@ mod tests {
         drop(held);
 
         assert_eq!(wait_terminal(&reg, &id).await, TaskState::Cancelled);
+    }
+
+    /// A2A-02, the launch half: `cancel` acknowledges a reservation still
+    /// `Requested`, and the launched task's `biased` select polled the
+    /// executor before the already-tripped token, so the work's first poll
+    /// ran anyway. A reservation cancelled before its launch never runs.
+    #[tokio::test]
+    async fn a_reservation_cancelled_before_launch_never_runs() {
+        let reg = TaskRegistry::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (started, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let brief = TaskBrief::new("cancelled while admitted");
+        let Admission::Reserved(ticket) = reg.reserve(TaskOwner::Local, brief).expect("reserves")
+        else {
+            panic!("a fresh id reserves");
+        };
+        let id = ticket.task_id().to_string();
+        assert!(reg.cancel(TaskOwner::Local, &id), "in flight");
+
+        ticket.launch(Arc::new(SignallingExecutor {
+            runs: Arc::clone(&runs),
+            started,
+        }));
+        assert_eq!(wait_terminal(&reg, &id).await, TaskState::Cancelled);
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the executor never ran");
     }
 
     fn completing_executor() -> Arc<dyn TaskExecutor> {

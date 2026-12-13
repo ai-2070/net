@@ -2163,3 +2163,46 @@ async fn an_ambiguous_key_resolves_only_the_incarnation_it_names() {
         "a resolved charge is not resolvable again"
     );
 }
+
+/// A2A-02: a configured submission waiting in the application preflight
+/// holds a `Requested` registry entry, and `cancel_task` on it answers
+/// `true`. Nothing in the admission window watched that token: a preflight
+/// that never returned kept the entry `Requested`, and one that did went
+/// on to launch, where the executor was polled once before the
+/// already-tripped cancel. An acknowledged cancel must end the admission
+/// and never run the work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_acknowledged_during_admission_never_launches() {
+    let fx = serve(ServeOpts {
+        offer: offer(false),
+        hold_preflight: true,
+        ..ServeOpts::paid()
+    })
+    .await;
+    let b = brief("t-cancelled-in-admission");
+
+    let submit = {
+        let (caller, target, b) = (Arc::clone(&fx.caller), fx.target, b.clone());
+        tokio::spawn(async move { caller.submit_task(target, &b).await })
+    };
+    fx.preflight.await_entered(1).await;
+
+    let acknowledged = fx
+        .caller
+        .cancel_task(fx.target, &b.task_id)
+        .await
+        .expect("cancel");
+    assert!(acknowledged, "the reservation is still in flight");
+    // Let the preflight through: an admission that ignored the cancel
+    // launches now.
+    fx.preflight.release();
+
+    let ack = tokio::time::timeout(Duration::from_secs(10), submit)
+        .await
+        .expect("the submission resolves")
+        .expect("join")
+        .expect("submit");
+    assert!(!ack.accepted, "a cancelled admission is refused: {ack:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.runs(), 0, "a cancelled reservation never runs");
+}

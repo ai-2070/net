@@ -184,6 +184,10 @@ pub const ERR_A2A_REPLY_TOO_LARGE: u16 = 0x8008;
 /// is idempotent per `(owner, task id)`.
 pub const A2A_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The refusal reason a configured submission gets when its reservation is
+/// cancelled before the launch (A2A-02).
+const CANCELLED_BEFORE_LAUNCH: &str = "cancelled by the requester before the task launched";
+
 /// The largest reply body — or request body — that can actually cross
 /// the A2A wire, in bytes.
 ///
@@ -1792,7 +1796,10 @@ impl ConfiguredA2a {
         // "held across the awaited preflight and redemption" bounded
         // rather than permanent.
         let mut deciding: Option<AdmissionRecord> = None;
-        let outcome = self.decide(&sub, &offer, &brief, &mut deciding).await;
+        let cancel = ticket.cancel_token().clone();
+        let outcome = self
+            .decide(&sub, &offer, &brief, &cancel, &mut deciding)
+            .await;
         if !matches!(outcome, Ok(Admitted::Launch)) {
             if let Some(record) = deciding.as_ref() {
                 let _ = self.store.close_decision(record, now_secs()).await;
@@ -1836,6 +1843,7 @@ impl ConfiguredA2a {
         sub: &Submission<'_>,
         offer: &A2aOffer,
         brief: &TaskBrief,
+        cancel: &CancelToken,
         deciding: &mut Option<AdmissionRecord>,
     ) -> Result<Admitted, ReservationRefusal> {
         let (owner, task_id, tool_id) = (sub.owner, sub.task_id, sub.tool_id);
@@ -1933,7 +1941,23 @@ impl ConfiguredA2a {
 
         // S5 — the application preflight runs again, on every path:
         // authority may have changed since prepare.
-        if let Err(reason) = self.run_preflight(owner, offer, brief).await {
+        //
+        // Raced against the reservation's cancel token (A2A-02): the
+        // registry acknowledges a cancel of a `Requested` entry, and a
+        // preflight that never returns would otherwise keep it `Requested`,
+        // or let it go on to launch. A cancel here is answered as a
+        // refusal by the same dispatch a failed preflight takes, which
+        // already knows what to do if money may have moved.
+        let preflight = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CANCELLED_BEFORE_LAUNCH.to_string()),
+            r = self.run_preflight(owner, offer, brief) => r,
+        };
+        if let Err(reason) = preflight {
+            return Err(self.revoked(sub, record.as_ref(), reason).await);
+        }
+        if cancel.is_cancelled() {
+            let reason = CANCELLED_BEFORE_LAUNCH.to_string();
             return Err(self.revoked(sub, record.as_ref(), reason).await);
         }
 
@@ -2037,6 +2061,20 @@ impl ConfiguredA2a {
                     )))
                 }
             }
+        }
+
+        // A cancel acknowledged while the payment was redeemed (or with a
+        // payment already on record) is not launched. The record is `Paid`
+        // now, so it goes to `Reconcile` with that reason, re-read from the
+        // store for its payer: money moved for work that will not run, and
+        // an operator resolves it.
+        if cancel.is_cancelled() {
+            let reason = CANCELLED_BEFORE_LAUNCH.to_string();
+            let current = match self.store.lookup(owner, task_id).await {
+                Ok(found) => found,
+                Err(e) => return Err(unavailable(e.to_string())),
+            };
+            return Err(self.revoked(sub, current.as_ref(), reason).await);
         }
 
         // S7 — the launch claim is durable BEFORE the spawn. A write
