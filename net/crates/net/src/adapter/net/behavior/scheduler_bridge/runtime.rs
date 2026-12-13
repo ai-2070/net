@@ -103,6 +103,9 @@ pub struct SchedulerBridge {
     /// desired intents are now normalized through this binding.
     bindings: HashMap<TaskId, DaemonRef>,
     bound: HashMap<DaemonRef, TaskId>,
+    /// `Started` signals refused because their task was parked with no
+    /// claim (GANG-08).
+    refused_starts: u64,
 }
 
 impl SchedulerBridge {
@@ -265,11 +268,40 @@ impl SchedulerBridge {
         if !signal_implies_transition(signal) {
             return None;
         }
-        if let Some(&task) = self.bound.get(daemon) {
+        let transition = if let Some(&task) = self.bound.get(daemon) {
             let map = HashMap::from([(daemon.clone(), task)]);
-            return apply_lifecycle(signal, daemon, &map);
+            apply_lifecycle(signal, daemon, &map)
+        } else {
+            apply_lifecycle(signal, daemon, &build_daemon_task_map(workflow))
+        };
+        // BUG_AUDIT_2026_11_14 GANG-08: a `Started` is an observation, not
+        // an authorization. A late or replayed one for a task parked
+        // `Waiting` (its acquisition failed) or `Blocked` (a dependency is
+        // unmet) used to make it `Running`, and the projection then asked
+        // for execution with no claim. Such a start is confirmed only while
+        // the task holds a claim. A task that is not parked (submitted, or
+        // already running) is confirmed as before: a task that needs no
+        // exclusive resource reaches `Running` this way.
+        if let Some(LifecycleTransition::ConfirmRunning(task)) = transition {
+            let parked = workflow
+                .get(task)
+                .is_some_and(|t| matches!(t.status, TaskStatus::Waiting | TaskStatus::Blocked));
+            if parked && self.claims.get(&daemon_ref(task)).is_none() {
+                self.refused_starts += 1;
+                tracing::debug!(
+                    task,
+                    "scheduler bridge: refused a start for a parked task holding no claim"
+                );
+                return None;
+            }
         }
-        apply_lifecycle(signal, daemon, &build_daemon_task_map(workflow))
+        transition
+    }
+
+    /// How many `Started` signals were refused because their task was
+    /// parked (`Waiting` or `Blocked`) and held no claim (GANG-08).
+    pub fn refused_starts(&self) -> u64 {
+        self.refused_starts
     }
 
     /// Gate a migration on the claim registry (Projection 5). `Ok` is the
@@ -329,6 +361,46 @@ mod tests {
         assert_eq!(intents.len(), 2);
         assert_eq!(by_name["task/1"].node, Some(7));
         assert!(by_name["task/2"].node.is_none());
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-08: a late or replayed `Started` for a
+    /// task parked `Waiting` after a failed acquisition does not make it
+    /// `Running` while it holds no claim. Before the fix every `Started`
+    /// for a known task became `ConfirmRunning`.
+    #[tokio::test]
+    async fn a_started_signal_cannot_start_a_parked_task_without_a_claim() {
+        use std::time::Instant;
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x5C4E_DB31).await.unwrap();
+        wf.submit(1).unwrap();
+        let seq = wf.wait(1).unwrap(); // parked: its acquisition failed
+        wf.wait_for_seq(seq).await.unwrap();
+
+        let mut bridge = SchedulerBridge::new();
+        let started = DaemonLifecycleSignal::Started { at: Instant::now() };
+        assert_eq!(
+            bridge.lifecycle_transition(&started, &daemon_ref(1), &wf.state().read()),
+            None,
+            "a parked task without a claim is not started by an observation"
+        );
+        assert_eq!(bridge.refused_starts(), 1);
+
+        // Holding a claim, the same start is confirmed.
+        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        assert_eq!(
+            bridge.lifecycle_transition(&started, &daemon_ref(1), &wf.state().read()),
+            Some(LifecycleTransition::ConfirmRunning(1)),
+        );
+
+        // A task that is not parked (one needing no exclusive resource)
+        // still reaches Running through its daemon's start.
+        let seq = wf.submit(2).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+        assert_eq!(
+            bridge.lifecycle_transition(&started, &daemon_ref(2), &wf.state().read()),
+            Some(LifecycleTransition::ConfirmRunning(2)),
+        );
+        assert_eq!(bridge.refused_starts(), 1);
     }
 
     #[tokio::test]
