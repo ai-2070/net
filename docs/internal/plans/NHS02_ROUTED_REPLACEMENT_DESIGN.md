@@ -65,32 +65,37 @@ Only a party holding the incumbent session's keys can produce a `ProbeAck` that 
 
 With an incumbent for `peer_node_id`:
 
-1. **Valid proof for the incumbent:** the same peer. Today's same-peer rules: drop an exact replay, defer while live and busy, otherwise rotate.
-2. **No proof, or a wrong one, and the incumbent is already silent** (no authenticated inbound for the liveness window, `session_rotation_defer_window`, 3 heartbeats, 15 s by default) **or timed out:** replace.
-3. **No proof, the incumbent is live, and its peer answers probes:** probe it. The responder holds the new handshake's reply instead of sending it, sends `Probe` three times across the probe window (`session_probe_timeout`, 1.5 s by default, kept below `handshake_timeout`), and decides when the window closes:
+0. **The msg1 that installed the incumbent** (same initiator ephemeral): drop it as a replay, proven or not.
+1. **Valid proof for the incumbent:** the same peer. Today's same-peer rules: defer while live and busy, otherwise rotate.
+2. **No proof, or a wrong one, and the incumbent timed out** (`session_timeout`): replace.
+3. **No proof, and the incumbent's peer answers probes:** probe it, however recently it was heard. The responder holds the new handshake's reply instead of sending it, sends `Probe` three times across the probe window (`session_probe_timeout`, 1.5 s by default, kept below `handshake_timeout`), and decides when the window closes:
    - answered: refuse, and drop the held reply;
    - unanswered, and the incumbent is still the one probed: install the new session and send the held msg2 then.
    The initiator is still inside its `handshake_timeout` (5 s) waiting for msg2, so a restarted peer gets back in within the probe window, on its first attempt.
-4. **No proof, the incumbent is live, and its peer does not answer probes** (an older node): refuse. Rule 2 lets it in once the incumbent falls silent, so 15 s is the upper bound.
+4. **No proof, and the incumbent's peer does not answer probes** (an older node): replace once the incumbent is silent (no authenticated inbound for the liveness window, `session_rotation_defer_window`, 3 heartbeats, 15 s by default), otherwise refuse. 15 s is the upper bound.
+
+*Why rule 3 probes a silent incumbent too:* heartbeats are link-local (the routed receive path drops them), so a relayed session carries authenticated inbound only when its peer has something to send. An idle relayed session looks silent after 15 s however alive its peer is. Silence is proof of nothing there; only a probe is.
+
+*As built in N2b* (before the probe exists), every unproven msg1 takes rule 4.
 
 `remote_static_pub` no longer enters the decision: under NK it carries no identity at the responder. The crypto comment is corrected.
 
 Bounds on what a stranger can make the responder do:
 
 - **One held reply and one probe round per peer at a time.** A newer unproven msg1 for the same peer replaces the held reply; it does not start a second round.
-- **A global cap on held replies** (`max_pending_probe_replacements`, 64 by default). Past it, an unproven msg1 against a live incumbent is refused as in rule 4.
+- **A global cap on held replies** (`max_pending_probe_replacements`, 64 by default). Past it, an unproven msg1 takes rule 4.
 - **No held reply outlives its window.** The decision runs once, under the same `peers.entry` guard and peer transition as today's install, against the incumbent session id that was probed. If anything replaced it meanwhile, the held reply is dropped.
 
 ### What this does not cover
 
 - **A first session.** With no incumbent, a PSK holder can still claim any node id. That is NK's anonymous-initiator property; binding node ids to entity keys is the identity-proof subprotocol's job (the audit notes it remains required).
-- **A peer whose incumbent is really dead.** Rule 2 and an unanswered probe admit whoever asks first, the genuine restarted peer or a stranger. That is the first-session case again.
+- **A peer whose incumbent is really dead.** A timeout, an unanswered probe, or rule 4's silence admits whoever asks first, the genuine restarted peer or a stranger. That is the first-session case again.
 - **Replay of an earlier valid msg1.** This is the "latest-only routed replay memory" root in the audit. Once the incumbent is silent or fails a probe, a replay is admitted too. Freshness needs state the responder doesn't keep; out of scope.
-- **An on-path relay that drops the probe answers.** It can make a live incumbent look dead within the probe window. It can already blackhole the session and win rule 2 after 15 s, so the probe does not widen what an on-path relay can do; it shortens the wait.
+- **An on-path relay that drops the probe answers.** It can make a live incumbent look dead within the probe window. It can already blackhole the session until it times out, so the probe does not widen what an on-path relay can do; it shortens the wait.
 
 ## Compatibility
 
-- **Old initiator, new responder:** no proof and no `ANSWERS_PROBE`. A live direct-path upgrade from an older node is refused until the relayed session goes silent (rule 4, then rule 2). The upgrade retries and the relayed session keeps working, so nothing fails, but the upgrade waits up to the liveness window.
+- **Old initiator, new responder:** no proof and no `ANSWERS_PROBE`. A live direct-path upgrade from an older node is refused until the relayed session goes silent (rule 4). The upgrade retries and the relayed session keeps working, so nothing fails, but the upgrade waits up to the liveness window.
 - **New initiator, old responder:** the flags, proof and probe are ignored; old behaviour.
 - **New node, old peer's incumbent:** that peer never answers probes, so its session is protected by rule 4 (refuse while live) rather than probed.
 - No golden-vector change: the routed handshake payload has no cross-language vectors. The browser leaf does not do routed handshakes. `SUBPROTOCOLS.md` gains `0x0A03`.
@@ -100,8 +105,8 @@ Bounds on what a stranger can make the responder do:
 | Slice | Content | Proof |
 |---|---|---|
 | N2a ✅ | `rotation_key` on `NetSession` (from its route-hop keys, in byte order), the proof's encode, decode and verification, and the corrected crypto comment. | Both ends of a handshake derive the same key; the tag verifies only for the same ephemeral, ids and session. |
-| N2b | The flags byte on every handshake message, `PeerInfo`'s probe bit, the proof on msg1 when the initiator holds a session with the destination, and gate rules 1, 2 and 4 (rule 3 refuses for now). This slice closes the hole. | A distinct PSK holder claiming a live peer's id is refused (the probe, as a regression test); the incumbent's own re-handshake still rotates; a silent incumbent is replaced without a proof; an old-format msg1 still installs a first session. |
-| N2c | The `0x0A03` probe and rule 3: the held reply, the probe round, the decision at the window's end, and the caps. | A restarted peer (no keys) against a live-looking incumbent gets in within the probe window, on its first attempt; a stranger against a peer that answers is refused; a held reply whose incumbent changed is dropped; the caps hold. |
+| N2b | The proof on msg1 (with its flags byte) when the initiator holds a session with the destination, and gate rules 0, 1, 2 and 4: every unproven msg1 takes rule 4 for now. This slice closes the hole. | A distinct PSK holder claiming a live peer's id is refused (the probe, as a regression test); the incumbent's own re-handshake still rotates; a silent incumbent is replaced without a proof; an old-format msg1 still installs a first session. |
+| N2c | The flags byte on msg2 and direct handshakes, `PeerInfo`'s probe bit from whichever message the peer sent, `LOCAL_FLAGS` gaining `ANSWERS_PROBE`, the `0x0A03` probe and rule 3: the held reply, the probe round, the decision at the window's end, and the caps. | A restarted peer (no keys) against a live-looking incumbent gets in within the probe window, on its first attempt; a stranger against a peer that answers is refused; a held reply whose incumbent changed is dropped; the caps hold. |
 
 ## Decisions (maintainer, 2026-12-13)
 

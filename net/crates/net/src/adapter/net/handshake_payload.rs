@@ -17,7 +17,8 @@
 //!
 //! See `docs/internal/plans/NHS02_ROUTED_REPLACEMENT_DESIGN.md`.
 
-// N2b wires the encoder and the flags into the handshakes.
+// N2c records the flags from msg2 and direct handshakes, and answers
+// probes.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::crypto::ROTATION_TAG_SIZE;

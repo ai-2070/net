@@ -2043,25 +2043,25 @@ impl Drop for PeerRegistrationGuard {
 /// `MeshNode::handle_routed_handshake` for the call site.
 #[derive(Debug, PartialEq, Eq)]
 enum RoutedRotationOutcome {
-    /// A live session for the same `peer_node_id` is already
-    /// established with the SAME `remote_static_pub` — drop the
-    /// inbound msg1 as a replay. NKpsk0's responder uses a fresh
-    /// ephemeral on each reply, so without this guard a captured
-    /// msg1 replayed by a passive attacker would derive new session
-    /// keys and silently swap them in, breaking AEAD verification
-    /// on the legitimate peer's subsequent packets.
+    /// The inbound msg1 is the one that installed the existing session
+    /// (same initiator ephemeral): drop it as a replay. NKpsk0's
+    /// responder uses a fresh ephemeral on each reply, so without this
+    /// guard a captured msg1 replayed by a passive attacker would derive
+    /// new session keys and silently swap them in, breaking AEAD
+    /// verification on the legitimate peer's subsequent packets.
     DropReplay,
-    /// A live session for the same `peer_node_id` exists with a
-    /// DIFFERENT `remote_static_pub`. Refuse the rotation: the
-    /// existing session is still within `session_timeout`. Pre-fix
-    /// this branch unconditionally overwrote the live session,
-    /// opening a trivial DoS — anyone holding the PSK and any valid
-    /// Noise static could swap session keys for any peer that ever
-    /// handshook on a routed path. A legitimate peer rotating its
-    /// static must wait for its existing session to time out before
-    /// the new keys are accepted.
+    /// The msg1 carries no valid proof of incumbency (NHS-02) and the
+    /// existing session is live: the peer has spoken on it within the
+    /// liveness window. Refuse. Anyone holding the PSK can claim any
+    /// node id, and the NK responder learns no initiator static to tell
+    /// them apart (`remote_static_pub` is all zeros on this side), so
+    /// pre-NHS-02 any PSK holder could swap the keys of any routed peer
+    /// whose session was quiet. The holder of the existing session
+    /// proves it; a peer that lost the session (it restarted) cannot,
+    /// but its old session falls silent at once, and once the window
+    /// passes its unproven handshake is accepted.
     RefuseFresh,
-    /// A same-static re-handshake arrived (would normally rotate),
+    /// A proven re-handshake arrived (would normally rotate),
     /// but the existing session is **live and busy** — it has open
     /// application streams or unacked in-flight reliable data. Swapping
     /// now would drop that in-flight state with no retransmit on the
@@ -2106,31 +2106,31 @@ fn session_is_busy(session: &NetSession) -> bool {
 /// Decide whether an inbound routed handshake is allowed to install
 /// new session keys for `peer_node_id`.
 ///
+/// `proven`: the msg1 carried a valid proof of incumbency for
+/// `existing`'s session (NHS-02, `NetSession::verify_rotation_tag`), so
+/// it comes from that session's holder. Only a proven handshake may
+/// replace a live session; an unproven one waits until the session is
+/// silent for `busy_liveness`.
+///
 /// `new_ephemeral` is the initiator's ephemeral public key from msg1
 /// (first 32 bytes of the NKpsk0 wire payload, in the clear). When the
 /// existing session was built from msg1 with the SAME ephemeral the
 /// inbound msg1 is bit-for-bit a replay — a fresh responder ephemeral
 /// otherwise derives a NEW key pair every time, silently swapping
-/// session keys out from under the legitimate initiator. When the
-/// static matches but the ephemeral differs the same peer is
-/// legitimately re-initiating (fresh msg1 with a new ephemeral, which
-/// only the holder of the static + PSK can produce); accept the
-/// rotation.
+/// session keys out from under the legitimate initiator.
 fn routed_rotation_outcome(
     existing: &PeerInfo,
-    new_static: &[u8; 32],
+    proven: bool,
     new_ephemeral: &[u8; 32],
     session_timeout: Duration,
     busy_liveness: Duration,
 ) -> RoutedRotationOutcome {
-    if existing.remote_static_pub == *new_static {
-        // Same peer (by static). Distinguish exact-replay msg1
-        // from legitimate re-handshake using the initiator's
-        // ephemeral.
-        if existing.last_initiator_ephemeral.as_ref() == Some(new_ephemeral) {
-            return RoutedRotationOutcome::DropReplay;
-        }
-        // Legitimate re-handshake. Normally rotates — but if the
+    if existing.last_initiator_ephemeral.as_ref() == Some(new_ephemeral) {
+        return RoutedRotationOutcome::DropReplay;
+    }
+    if proven {
+        // The session's own holder re-handshaking (a direct-path
+        // upgrade, say). Normally rotates — but if the
         // existing session is live and busy (open streams or unacked
         // in-flight data), defer: swapping now would drop that
         // in-flight state (C3).
@@ -2151,10 +2151,16 @@ fn routed_rotation_outcome(
         }
         return RoutedRotationOutcome::AcceptRotation;
     }
-    if existing.session.is_timed_out(session_timeout) {
-        RoutedRotationOutcome::AcceptRotation
-    } else {
+    // Unproven: someone without the session's keys — a stranger, or the
+    // peer itself after a restart. Replace only a session its holder has
+    // stopped using: no authenticated inbound for the liveness window,
+    // or timed out.
+    if existing.session.heard_within(busy_liveness)
+        && !existing.session.is_timed_out(session_timeout)
+    {
         RoutedRotationOutcome::RefuseFresh
+    } else {
+        RoutedRotationOutcome::AcceptRotation
     }
 }
 
@@ -32985,11 +32991,16 @@ impl MeshNode {
         //    the legitimate peer (or a permitted key rotation) installs
         //    the new keys cleanly.
         //
-        // The replay guard fires for the SAME `remote_static_pub`:
-        // NKpsk0's responder uses a fresh ephemeral on each reply, so
-        // a captured-and-replayed msg1 derives different session keys
-        // every time. Without this guard the live session's keys would
-        // get overwritten on every replay.
+        // The replay guard fires for the msg1 that installed the live
+        // session (same initiator ephemeral): NKpsk0's responder uses a
+        // fresh ephemeral on each reply, so a captured-and-replayed msg1
+        // derives different session keys every time. Without this guard
+        // the live session's keys would get overwritten on every replay.
+        //
+        // NHS-02: `remote_static_pub` (point 2 above) is all zeros on
+        // every responder-side session — NK's initiator has no static —
+        // so it never told two initiators apart. The gate now asks for a
+        // proof of incumbency instead (`routed_rotation_outcome`).
         let remote_static_pub = keys.remote_static_pub;
         // The non-installing arms (DropReplay / RefuseFresh)
         // return early; the AcceptRotation / Vacant arms each
@@ -33028,9 +33039,19 @@ impl MeshNode {
                 let committed = ctx.peer_transitions.with(peer_node_id, || {
                     let registered: Option<u64> = match ctx.peers.entry(peer_node_id) {
                         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                            // NHS-02: does the msg1 prove it comes from
+                            // the holder of the session it would replace?
+                            let proven = msg1.proof.is_some_and(|p| {
+                                occ.get().session.verify_rotation_tag(
+                                    peer_node_id,
+                                    ctx.local_node_id,
+                                    p.session_id,
+                                    &p.tag,
+                                )
+                            });
                             match routed_rotation_outcome(
                                 occ.get(),
-                                &remote_static_pub,
+                                proven,
                                 &initiator_ephemeral,
                                 ctx.session_timeout,
                                 ctx.busy_liveness,
@@ -33038,19 +33059,19 @@ impl MeshNode {
                                 RoutedRotationOutcome::DropReplay => {
                                     tracing::warn!(
                                         peer_node_id,
-                                        "routed handshake: dropping msg1 — live session already \
-                                     established for this peer with matching remote_static_pub \
-                                     AND identical initiator ephemeral (replay guard)"
+                                        "routed handshake: dropping msg1 — it is the one that \
+                                     installed the live session (identical initiator \
+                                     ephemeral; replay guard)"
                                     );
                                     None
                                 }
                                 RoutedRotationOutcome::RefuseFresh => {
                                     tracing::warn!(
                                         peer_node_id,
-                                        "routed handshake: refusing key rotation — existing \
-                                     session is still within session_timeout. New keys \
-                                     can be installed once the live session has gone \
-                                     silent for at least session_timeout (rotation gate)"
+                                        "routed handshake: refusing to replace a live session \
+                                     — msg1 carries no valid proof of incumbency. An \
+                                     unproven handshake is accepted once the live session \
+                                     has been silent for the liveness window (NHS-02)"
                                     );
                                     None
                                 }
@@ -54656,8 +54677,20 @@ impl MeshNode {
         let mut noise =
             NoiseHandshake::initiator_with_prologue(&self.config.psk, dest_pubkey, &prologue)
                 .map_err(|e| AdapterError::Fatal(format!("handshake init failed: {}", e)))?;
+        // NHS-02: when we already hold a session with the destination,
+        // prove it, so the responder lets this handshake replace it (a
+        // direct-path upgrade) while refusing the same claim from anyone
+        // else who knows the PSK.
+        let proof =
+            self.peers
+                .get(&dest_node_id)
+                .map(|p| super::handshake_payload::IncumbencyProof {
+                    session_id: p.session.session_id(),
+                    tag: p.session.rotation_tag(self.node_id, dest_node_id),
+                });
+        let payload = super::handshake_payload::encode_routed_msg1(self.node_id, proof.as_ref());
         let msg1 = noise
-            .write_message(&self.node_id.to_le_bytes())
+            .write_message(&payload)
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
 
         // Register pending-initiator state so the dispatch loop can
@@ -60615,7 +60648,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &ephemeral_a,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60650,7 +60683,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &ephemeral_new,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60681,12 +60714,11 @@ mod heartbeat_aead_tests {
             #[cfg(feature = "webrtc")]
             admission: crate::adapter::net::rtc::PeerAdmission::default(),
         };
-        let new_static = [0xBBu8; 32];
         let new_ephemeral = [0xDDu8; 32];
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &new_static,
+                false,
                 &new_ephemeral,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60719,12 +60751,11 @@ mod heartbeat_aead_tests {
         // uses wall-clock `SystemTime::now()` so a real sleep
         // advances it.
         std::thread::sleep(Duration::from_millis(5));
-        let new_static = [0xBBu8; 32];
         let new_ephemeral = [0xDDu8; 32];
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &new_static,
+                false,
                 &new_ephemeral,
                 Duration::from_millis(1),
                 Duration::from_millis(1)
@@ -60759,7 +60790,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60794,7 +60825,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info(session.clone()),
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60806,7 +60837,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info(session),
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -60840,7 +60871,7 @@ mod heartbeat_aead_tests {
         let outcome = || {
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_millis(20),
@@ -61051,7 +61082,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_millis(1),
                 Duration::from_millis(1)
@@ -62505,6 +62536,136 @@ mod routed_handshake_pending_tests {
             !node.pending_handshakes.contains_key(&key),
             "a completed initiation is consumed"
         );
+    }
+}
+
+#[cfg(test)]
+mod routed_replacement_tests {
+    //! NHS-02: a routed handshake may replace a live session only with a
+    //! proof of incumbency; without one, only once that session has
+    //! fallen silent.
+    use super::super::handshake_payload::{encode_routed_msg1, IncumbencyProof};
+    use super::*;
+    use std::net::SocketAddr;
+
+    const PSK: [u8; 32] = [0x6Eu8; 32];
+    const PEER: u64 = 0x0A11_C000_0000_0001;
+
+    async fn responder(heartbeat: Option<Duration>) -> MeshNode {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut config = MeshNodeConfig::new(addr, PSK);
+        if let Some(h) = heartbeat {
+            config = config.with_heartbeat_interval(h);
+        }
+        MeshNode::new(EntityKeypair::generate(), config)
+            .await
+            .expect("MeshNode::new")
+    }
+
+    /// Deliver a routed msg1 claiming to come from `claimed`, carrying
+    /// `payload`. Anyone holding the PSK can build this.
+    fn send_msg1(node: &MeshNode, ctx: &DispatchCtx, claimed: u64, payload: &[u8]) {
+        let prologue = handshake_prologue(routing_id(claimed), routing_id(node.node_id));
+        let mut noise =
+            NoiseHandshake::initiator_with_prologue(&PSK, &ctx.static_keypair.public, &prologue)
+                .unwrap();
+        let msg1 = noise.write_message(payload).unwrap();
+        let source = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        let mut builder = PacketBuilder::new(&[0u8; 32], 0);
+        let inner = builder.build_handshake(&msg1);
+        let parsed = ParsedPacket::parse(inner, source).expect("handshake packet parses");
+        let header = RoutingHeader::new(node.node_id, claimed as u32, DEFAULT_HANDSHAKE_TTL);
+        MeshNode::handle_routed_handshake(&parsed, &header, source, ctx);
+    }
+
+    fn session_of(node: &MeshNode, peer: u64) -> Option<u64> {
+        node.peers.get(&peer).map(|p| p.session.session_id())
+    }
+
+    /// The proof the holder of `node`'s session with `peer` would send.
+    /// Both ends of a session derive the same tag (witnessed in
+    /// `net_wire::session`), so the responder's own half stands in for
+    /// the peer's.
+    fn proof_for(node: &MeshNode, peer: u64) -> IncumbencyProof {
+        let p = node.peers.get(&peer).expect("a session with the peer");
+        IncumbencyProof {
+            session_id: p.session.session_id(),
+            tag: p.session.rotation_tag(peer, node.node_id),
+        }
+    }
+
+    /// The audit's attack: a second PSK holder claims a peer's id while
+    /// that peer's session is live. Pre-NHS-02 the responder recorded an
+    /// all-zero static for both and rotated to the attacker's keys. It
+    /// must refuse, with no proof, an old-format payload, or a proof
+    /// that does not verify.
+    ///
+    /// Inverse: treat every msg1 as proven — the first refusal fails.
+    #[tokio::test]
+    async fn a_psk_holder_claiming_a_live_peers_id_is_refused() {
+        let node = responder(None).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, None));
+        let genuine = session_of(&node, PEER).expect("the first session installs");
+
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, None));
+        assert_eq!(session_of(&node, PEER), Some(genuine), "no proof");
+
+        send_msg1(&node, &ctx, PEER, &PEER.to_le_bytes());
+        assert_eq!(session_of(&node, PEER), Some(genuine), "old format");
+
+        let forged = IncumbencyProof {
+            session_id: genuine,
+            tag: [0x55; 32],
+        };
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, Some(&forged)));
+        assert_eq!(session_of(&node, PEER), Some(genuine), "forged tag");
+    }
+
+    /// The incumbent's own re-handshake (the direct-path upgrade) still
+    /// rotates, and its proof does not carry over to the session it
+    /// installed.
+    #[tokio::test]
+    async fn the_incumbents_own_rehandshake_rotates() {
+        let node = responder(None).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, None));
+        let first = session_of(&node, PEER).unwrap();
+        let proof = proof_for(&node, PEER);
+
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, Some(&proof)));
+        let second = session_of(&node, PEER).unwrap();
+        assert_ne!(second, first, "a proven re-handshake rotates");
+
+        // The same proof names the session it replaced.
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, Some(&proof)));
+        assert_eq!(session_of(&node, PEER), Some(second), "a stale proof");
+    }
+
+    /// A peer that restarted lost its keys and cannot prove anything, but
+    /// its old session falls silent; past the liveness window its
+    /// unproven handshake is accepted.
+    #[tokio::test]
+    async fn a_silent_incumbent_is_replaced_without_a_proof() {
+        // Liveness window = 3 heartbeats = 3 ms.
+        let node = responder(Some(Duration::from_millis(1))).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, None));
+        let old = session_of(&node, PEER).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, None));
+        let new = session_of(&node, PEER).unwrap();
+        assert_ne!(new, old, "a silent incumbent is replaced");
+    }
+
+    /// An older initiator's msg1 (the bare node id) still installs a
+    /// first session.
+    #[tokio::test]
+    async fn an_old_format_msg1_installs_a_first_session() {
+        let node = responder(None).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &PEER.to_le_bytes());
+        assert!(session_of(&node, PEER).is_some());
     }
 }
 
