@@ -2,8 +2,8 @@
 
 **Status: direction agreed (2026-12-13): a declarative fold executed in Rust
 first, the pull cursor second as the escape hatch, JSON payloads only for the
-declarative form. Step 1 (Rust SDK re-exports) is done. The reducer set below
-awaits sign-off before step 2 is written.**
+declarative form. Step 1 (Rust SDK re-exports) is done. The view's spec in
+Part 1 was reviewed and agreed the same day; step 2 builds against it.**
 
 ## The gap
 
@@ -71,61 +71,135 @@ decodes each event's JSON payload, maintains the state, snapshots it and answers
 queries. It is a `CortexAdapter<ViewState>` with a built-in fold, bound exactly
 the way the tasks and memories adapters already are.
 
+The spec below was reviewed and agreed on 2026-12-13.
+
 ```json
 {
-  "key": "/order_id",
+  "key": ["/tenant", "/order_id"],
+  "when": { "path": "/type", "in": ["placed", "paid", "shipped", "deleted"] },
   "fields": {
-    "status":   { "last": "/status" },
-    "placed":   { "first": "/at", "when": { "path": "/type", "equals": "placed" } },
-    "events":   { "count": true },
-    "total":    { "sum": "/amount" },
-    "history":  { "append": "/status", "cap": 50 }
+    "status":   { "op": "last", "path": "/status" },
+    "placed":   { "op": "first", "path": "/at",
+                  "when": { "path": "/type", "equals": "placed" } },
+    "events":   { "op": "count" },
+    "total":    { "op": "sum", "path": "/amount" },
+    "history":  { "op": "append", "path": "/status", "cap": 50 },
+    "last_seq": { "op": "last", "path": "$seq" }
   },
-  "delete_when": { "path": "/type", "equals": "deleted" }
+  "delete_when": { "path": "/type", "equals": "deleted" },
+  "on_error": "skip"
 }
 ```
 
-- **`key`** is a JSON Pointer into the payload. Each distinct value is one row.
-  Omit it for a single global row.
-- **`fields`** names the row's columns. Each is one reducer over one pointer.
-- **`when`**, on a field or on the whole view, applies the reducer only to events
-  that match. It is how one view reads several event types.
-- **`delete_when`** removes the row.
+The config is parsed strictly: an unknown key, an unknown `op`, a missing `cap`
+or a malformed pointer fails `open`. Nothing is discovered at fold time.
 
-### Reducer set proposed for the first version
+### Paths
 
-| Reducer | Row value | Notes |
+A path is a JSON Pointer into the payload (`/status`, `/items/0/sku`), or one of
+three reserved names for the event itself:
+
+| Path | Value |
+| --- | --- |
+| `$seq` | The RedEX sequence of the event (integer). |
+| `$origin` | The producer's origin hash from the event header (integer). |
+| `$dispatch` | The header's dispatch byte (integer). |
+
+There is no `$timestamp`. The header's `seq_or_ts` field is a per-origin counter
+or unix nanos at the producer's choice (`cortex/meta.rs`), so the view cannot
+promise a time. A producer that wants one writes it into the payload.
+
+### Keys
+
+- `key` is one path or an array of paths. Omitted, the view has a single row.
+- Each component is canonicalised to a string: a string as is, an integer in
+  decimal. So `1` and `"1"` are the same row. A float, boolean, null, object or
+  array as a key component is a key error (see errors).
+- A composite key is the tuple of its components. `get` takes the same tuple;
+  `list` takes a prefix of leading components.
+
+### Reducers
+
+| `op` | Row value | Notes |
 | --- | --- | --- |
-| `last` | The most recent value at the pointer | Any JSON value. |
-| `first` | The first value seen | Never overwritten. |
-| `count` | Number of matching events | |
-| `sum` | Running total | Integers stay exact (`i64`, overflow is an error); any float makes it `f64`. |
-| `min`, `max` | Smallest / largest | Numbers, or strings compared bytewise. |
+| `last` | The most recent value at the path | Any JSON value, including `null`. |
+| `first` | The first value seen | Never overwritten. `null` counts as seen. |
+| `count` | Number of matching events | Takes no path. |
+| `sum` | Running total | Integer (`i64`) by default; a float is a type error. `"as": "float"` opts in to `f64`. Overflow is an error, never a wrap. No decimal type: money goes in minor units. |
+| `min`, `max` | Smallest / largest | All numbers or all strings (bytewise); mixing is a type error. |
 | `append` | List of values, oldest first | `cap` required; the oldest drop off. |
-| `set` | Distinct values | `cap` required. |
+| `set` | Distinct values | `cap` required; at the cap, new values are dropped and counted. |
+
+For `sum`, `min` and `max` an explicit `null` is treated as absent.
 
 Deliberately out: arithmetic between fields, joins across keys, and computed
 keys. The moment a view needs those it is a program, and Part 2 is for programs.
 
-### Behaviour that needs to be fixed in advance
+### Predicates
 
-- **Payloads are JSON.** The bytes after the event header must parse as a JSON
-  value. One that does not is a decode error: skipped and counted, as the
-  built-in folds do with a bad event.
-- **A missing key skips the event** for a keyed view. A missing field pointer
-  leaves that field untouched. Neither is an error.
-- **A type error is an error** (`sum` over a string): the fold stops under the
-  default policy, or skips under `skip`.
-- **Snapshots carry the config's hash.** Restoring into a view with a different
-  config is refused, since the state would mean something else.
-- **Not idempotent, like any counting fold.** `count`, `sum` and `append` double
-  up if an event is re-applied after a skip. Same caveat as the Rust tutorial.
+`when` (on the view or on one field) and `delete_when` share one grammar, all of
+it implemented in the first version:
+
+| Form | True when |
+| --- | --- |
+| `{ "path": P, "equals": V }` | The value at `P` equals `V` (JSON equality). |
+| `{ "path": P, "in": [V, ...] }` | The value at `P` equals one of them. |
+| `{ "path": P, "exists": true }` | `P` resolves (to anything, `null` included). `false` inverts. |
+| `{ "not": X }` | `X` is false. |
+| `{ "all": [X, ...] }`, `{ "any": [X, ...] }` | Every / at least one is true. |
+
+A path that does not resolve makes `equals` and `in` false; that is not an
+error. Nesting depth is capped at open.
+
+### Order of evaluation for one event
+
+1. Parse the payload as JSON. Failure is a payload error.
+2. Evaluate the view's `when`. False: the event is ignored (not an error).
+3. Resolve the key. Failure is a key error.
+4. Evaluate `delete_when`. True: **the row is removed and no reducer runs.** A
+   later event for the same key starts a fresh row, with counts from zero. No
+   tombstone is kept, so state stays bounded by live rows. A view that wants the
+   deleted row to stay visible uses `last` on a status field instead.
+5. For each field whose `when` holds, run its reducer. A path that does not
+   resolve leaves the field untouched (not an error). A type error or overflow
+   is a field error.
+
+### Errors
+
+Default `"on_error": "skip"`:
+
+- A **payload error** or **key error** skips the event.
+- A **field error** skips that field's update only; the event's other fields
+  still apply.
+- Each is counted in the view's stats by reason (payload, key, type, overflow,
+  cap), with the sequence of the most recent one. `stats()` exposes them.
+
+`"on_error": "stop"` halts the fold on the first error instead, as a Rust fold
+does under `FoldErrorPolicy::Stop`.
+
+**A skipped event is reported to the adapter as applied, never as a skip.** This
+is a correctness requirement, not a convenience. The adapter's snapshot position
+(`applied_through_seq`) only advances while no event has been skipped
+(`cortex/adapter.rs`, the strict-prefix watermark); after one adapter-level skip
+a restore replays from the gap and re-applies every later event, which doubles
+`count` and `sum`. Because the view absorbs its own errors into stats, the
+prefix never breaks and a restore is exact.
+
+### Snapshots
+
+- State and position are captured together under the state lock; the adapter
+  already does this.
+- The snapshot carries a hash of the **parsed** config (so formatting does not
+  matter) plus a reducer-semantics version. Restoring into a view whose config
+  or semantics version differs is refused.
+- Error stats are part of the state and travel with it.
 
 ### Queries, the same in every binding
 
-`get(key)`, `list({ prefix, limit, after })`, `count()`, `watch(key)`, plus what
-every adapter has: `ingest`, `wait_for_seq`, `wait_for_token`, `snapshot`,
-`open_from_snapshot`, `close`. Rows come back as JSON objects.
+`get(key)`, `list({ prefix, limit, after })`, `count()`, `watch(key)` (which
+also reports a delete), `stats()`, plus what every adapter has: `ingest`,
+`wait_for_seq`, `wait_for_token`, `snapshot`, `open_from_snapshot`, `close`. Rows
+come back as JSON objects.
 
 ### Why this is the cheap one
 
@@ -249,11 +323,21 @@ green.
 Made (2026-12-13): declarative view first, pull cursor second; JSON-only
 payloads for the view.
 
-Still needed before step 2:
+Made after review of the view spec (2026-12-13):
 
-1. **The reducer set and config shape above.** Anything missing that you already
-   know you want, or anything in it you would cut.
-2. **Names.** `ViewAdapter` and `FoldCursor` are working names.
+- Reducers are written `{ "op": ..., "path": ... }`; the config is parsed
+  strictly.
+- Errors are skipped and counted by default, per field; `"on_error": "stop"` is
+  the opt-in. Skips are absorbed by the view and never reach the adapter's skip
+  path.
+- `sum` is integer-only unless `"as": "float"`; overflow is an error; no decimal
+  type.
+- A delete wins over the event's reducers, and a later event starts a fresh
+  row. No tombstones.
+- The full predicate grammar and composite keys ship in the first version.
+- Reserved paths expose sequence, origin and dispatch. No timestamp.
+
+Open, not blocking: `ViewAdapter` and `FoldCursor` are still working names.
 
 Deferred to Part 2: the wrappers' default error policy (recommendation: stop)
 and snapshot serializer defaults.
