@@ -134,7 +134,7 @@ pub async fn spawn_with_psk(psk: &[u8; 32]) -> color_eyre::Result<Harness> {
     let operator_keypair = EntityKeypair::generate();
     let mut registry = OperatorRegistry::new();
     registry.register(&operator_keypair);
-    let verifier = Arc::new(AdminVerifier::new(Arc::new(registry), 1));
+    let verifier = Arc::new(AdminVerifier::new(Arc::new(registry.clone()), 1));
 
     let sdk = MeshOsDaemonSdk::start_with_verifier_and_migration_source(
         cfg,
@@ -148,8 +148,17 @@ pub async fn spawn_with_psk(psk: &[u8; 32]) -> color_eyre::Result<Harness> {
     // every other substrate accessor) returns the mesh-less
     // default, which is the empty ANCHOR column the operator used
     // to see no matter how many anchors announced.
-    let deck =
-        Arc::new(DeckClient::from_runtime(sdk.runtime(), identity).with_mesh(mesh.node_arc()));
+    //
+    // The client gets the verifier's registry too (DECK-01). Without it
+    // the client cannot tell a verifier is installed, signs nothing, and
+    // sends every ICE commit down the unsigned admin path: the loop records
+    // it `Unverified` with no operator, and the verifier's signature and
+    // attribution checks never run.
+    let deck = Arc::new(
+        DeckClient::from_runtime(sdk.runtime(), identity)
+            .with_operator_registry(registry)
+            .with_mesh(mesh.node_arc()),
+    );
 
     Ok(Harness {
         _sdk: sdk,
@@ -158,4 +167,45 @@ pub async fn spawn_with_psk(psk: &[u8; 32]) -> color_eyre::Result<Harness> {
         blob_adapters: Vec::new(),
         this_node,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DECK-01: the harness installed an `AdminVerifier` on the runtime
+    /// but gave the client no operator registry, so the client signed
+    /// nothing and every ICE commit took the unsigned admin path: the loop
+    /// recorded it `Unverified` with no operator. Driven the way the TUI's
+    /// confirmation does it (`app::dispatch_ice`): simulate, sign with the
+    /// client's identity, commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ice_commit_from_the_harness_is_signed_and_verified() {
+        let harness = spawn().await.expect("harness");
+        let deck = harness.deck();
+
+        let simulated = deck
+            .ice()
+            .freeze_cluster(Duration::from_secs(60))
+            .simulate()
+            .await
+            .expect("simulate");
+        let sig = deck.identity().sign_proposal(
+            simulated.action(),
+            simulated.issued_at_ms(),
+            &simulated.blast_hash(),
+        );
+        simulated.commit(&[sig]).await.expect("commit");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let record = loop {
+            if let Some(record) = deck.audit().collect().into_iter().next() {
+                break record;
+            }
+            assert!(std::time::Instant::now() < deadline, "no audit record");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(record.outcome, net_sdk::deck::VerificationOutcome::Accepted);
+        assert_eq!(record.operator_ids, vec![deck.identity().operator_id()]);
+    }
 }

@@ -1000,23 +1000,23 @@ jobs:
           cargo test -p net-deck --bins 2>&1 | tee /tmp/deck.log
           ran=$(grep -c '^test .* \.\.\. ok$' /tmp/deck.log || true)
           echo "deck unit tests: $ran"
-          # Floor = what THIS command reports (33), with net-deck's
-          # `default = []` (deck/Cargo.toml). The tree carries 35 test
+          # Floor = what THIS command reports (34), with net-deck's
+          # `default = []` (deck/Cargo.toml). The tree carries 36 test
           # attributes (the ICE column's ledger + rollup tests
-          # among them); two of the 35 are feature-gated out of this
+          # among them); two of the 36 are feature-gated out of this
           # command by design and are excluded from the floor deliberately
           # and by name:
           #   * `the_rollup_the_anchor_column_renders_carries_an_ingested_anchor`
           #     — app.rs, `#[cfg(feature = "webrtc")]` ("off by default");
           #   * `demo_boots_and_logs_appear` — demo/spawn.rs via `mod demo`,
           #     `#[cfg(feature = "demo")]` in main.rs ("dev-only").
-          # A floor the pinned command cannot reach (35) false-reds every
+          # A floor the pinned command cannot reach (36) false-reds every
           # run and guards nothing; the floor's real purpose — a suite that
           # silently shrinks — is served only by the measured count. Floors
           # follow measured counts: re-measure this exact command
           # and its exact `grep -c` shape when tests move.
-          if [ "$ran" -lt 33 ]; then
-            echo "::error::net-deck ran $ran tests, floor is 33 — \
+          if [ "$ran" -lt 34 ]; then
+            echo "::error::net-deck ran $ran tests, floor is 34 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi
