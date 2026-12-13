@@ -54,6 +54,13 @@ pub struct WorkflowAdapter {
     /// with the inner `WatermarkingFold` so reopening against existing
     /// same-origin events resumes past their `seq_or_ts`.
     app_seq: Arc<AtomicU64>,
+    /// Reduce submissions [`try_join`](super::try_join) appended and the
+    /// fold has not reached yet: reduce id -> its submit's seq. Held
+    /// across the check and the append, so two concurrent joins on this
+    /// adapter cannot both see the reduce absent and both submit it: a
+    /// late second submit reset a reducer that had started, or finished,
+    /// in between (CTX-02).
+    join_admission: parking_lot::Mutex<std::collections::HashMap<TaskId, u64>>,
 }
 
 impl WorkflowAdapter {
@@ -102,6 +109,7 @@ impl WorkflowAdapter {
             inner,
             origin_hash,
             app_seq,
+            join_admission: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -181,6 +189,18 @@ impl WorkflowAdapter {
             DISPATCH_TASK_CANCEL_REQUESTED,
             &CancelRequestedPayload { id },
         )
+    }
+
+    /// The join-admission table (CTX-02), with the highest seq the fold
+    /// has processed, for [`try_join`](super::try_join).
+    pub(crate) fn join_admission(
+        &self,
+    ) -> (
+        parking_lot::MutexGuard<'_, std::collections::HashMap<TaskId, u64>>,
+        Option<u64>,
+    ) {
+        let table = self.join_admission.lock();
+        (table, self.inner.folded_through_seq())
     }
 
     /// Read-only access to the materialized state.
@@ -296,6 +316,7 @@ impl WorkflowAdapter {
             inner,
             origin_hash,
             app_seq,
+            join_admission: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
