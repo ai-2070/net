@@ -1485,9 +1485,14 @@ impl SafetyEnforcer {
     /// Trigger the kill switch
     pub fn kill(&self, reason: impl Into<String>) {
         let reason = reason.into();
+        // `kill_switch_at`'s write lock orders the whole transition, so an
+        // auto-reset racing this kill cannot clear it (see
+        // `reset_expired_kill`).
+        let mut killed_at = self.kill_switch_at.write();
         self.kill_switch.store(true, Ordering::SeqCst);
-        *self.kill_switch_at.write() = Some(Instant::now());
+        *killed_at = Some(Instant::now());
         *self.kill_switch_reason.write() = Some(reason.clone());
+        drop(killed_at);
 
         self.log_event_with_details(
             AuditEventType::KillSwitchTriggered,
@@ -1499,9 +1504,26 @@ impl SafetyEnforcer {
 
     /// Reset the kill switch
     pub fn reset(&self) {
+        let mut killed_at = self.kill_switch_at.write();
         self.kill_switch.store(false, Ordering::SeqCst);
-        *self.kill_switch_at.write() = None;
+        *killed_at = None;
         *self.kill_switch_reason.write() = None;
+        drop(killed_at);
+
+        self.log_event(AuditEventType::KillSwitchReset, None, AuditOutcome::Success);
+    }
+
+    /// Reset the kill that was triggered at `expired`, and only that one: a
+    /// kill triggered since then, or a reset by another caller, wins.
+    fn reset_expired_kill(&self, expired: Instant) {
+        let mut killed_at = self.kill_switch_at.write();
+        if *killed_at != Some(expired) {
+            return;
+        }
+        self.kill_switch.store(false, Ordering::SeqCst);
+        *killed_at = None;
+        *self.kill_switch_reason.write() = None;
+        drop(killed_at);
 
         self.log_event(AuditEventType::KillSwitchReset, None, AuditOutcome::Success);
     }
@@ -1548,11 +1570,19 @@ impl SafetyEnforcer {
         // Check auto-reset
         let envelope = self.envelope.read();
         if let Some(auto_reset_secs) = envelope.kill_switch.auto_reset_secs {
-            if let Some(killed_at) = *self.kill_switch_at.read() {
+            // Copy the timestamp out in its own statement: an `if let` on
+            // `*self.kill_switch_at.read()` keeps the read guard alive through
+            // its body, and the reset below takes the same lock for writing
+            // (POL-02).
+            let killed_at = *self.kill_switch_at.read();
+            if let Some(killed_at) = killed_at {
                 if killed_at.elapsed() >= Duration::from_secs(auto_reset_secs as u64) {
                     drop(envelope);
-                    self.reset();
-                    return Ok(());
+                    self.reset_expired_kill(killed_at);
+                    // A kill triggered since the expired one still stands.
+                    if !self.kill_switch.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -1870,6 +1900,44 @@ mod tests {
         enforcer.reset();
         assert!(!enforcer.is_killed());
         assert!(enforcer.check(&req).is_ok());
+    }
+
+    /// Run `f` on its own thread and fail the test if it has not returned
+    /// within five seconds: the schedules below deadlock rather than fail.
+    fn finishes<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{what} did not finish within 5 s: deadlocked"))
+    }
+
+    /// POL-02: the automatic reset copied the kill timestamp out of an `if
+    /// let` whose read guard lived through the reset, which takes the same
+    /// lock for writing. An expired kill must reset, on both entry points.
+    #[test]
+    fn an_expired_kill_resets_instead_of_deadlocking() {
+        let mut envelope = SafetyEnvelope::default();
+        envelope.kill_switch.auto_reset_secs = Some(0);
+        let enforcer = Arc::new(SafetyEnforcer::with_envelope(envelope));
+
+        enforcer.kill("expires at once");
+        let e = Arc::clone(&enforcer);
+        let checked = finishes("check after an expired kill", move || {
+            e.check(&SafetyRequest::new())
+        });
+        assert_eq!(checked, Ok(()));
+        assert!(!enforcer.is_killed());
+
+        enforcer.kill("expires at once");
+        let e = Arc::clone(&enforcer);
+        let acquired = finishes("acquire after an expired kill", move || {
+            e.acquire(&SafetyRequest::new(), ResourceClaim::default())
+                .map(drop)
+        });
+        assert_eq!(acquired, Ok(()));
+        assert!(!enforcer.is_killed());
     }
 
     #[test]
