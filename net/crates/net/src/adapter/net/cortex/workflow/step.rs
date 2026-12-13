@@ -10,7 +10,7 @@
 //! *filter*, not a claim — a hint is never a hold).
 //!
 //! That contract is made **structural** here, not conventional:
-//! [`drive_capability_step`] takes only a [`WorkflowAdapter`] and a
+//! [`acquire_step`] takes only a [`WorkflowAdapter`] and a
 //! [`ClaimPipeline`] — it has no fold to touch, so a step *cannot*
 //! bypass Thunderdome by construction. The production pipeline
 //! ([`GangClaimPipeline`]) is the only thing wired to the reservation
@@ -28,7 +28,7 @@ use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityKeypair;
 
 use super::adapter::WorkflowAdapter;
-use super::types::TaskId;
+use super::types::{TaskId, TaskStatus};
 
 /// A held `Active` claim handle — proof a step may start its
 /// irreversible work on an exclusively-held capability (one island).
@@ -103,49 +103,120 @@ pub trait ClaimPipeline {
     }
 }
 
-/// What [`drive_capability_step`] did with the task.
-#[derive(Debug)]
-pub enum StepGate<'p, P: ClaimPipeline> {
-    /// The capability is held; the task is now `Running` and may
-    /// execute its step. Carries the guard that owns the claim.
+/// What [`acquire_step`] did with the task.
+pub enum Acquired<'p, P: ClaimPipeline> {
+    /// The capability is held and the task is confirmed `Running`: the
+    /// step may execute. Carries the guard that owns the claim.
     Running(ClaimGuard<'p, P>),
     /// The claim was rejected; the task is parked `Waiting` and will
     /// re-request on a later drive.
     Waiting,
+    /// The task was unknown or already settled, before or after the
+    /// claim. Nothing is held: a claim taken for it was released.
+    NotStartable,
 }
 
-/// Error from driving a capability-bearing step.
+impl<P: ClaimPipeline> std::fmt::Debug for Acquired<'_, P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Acquired::Running(guard) => f.debug_tuple("Running").field(guard).finish(),
+            Acquired::Waiting => f.write_str("Waiting"),
+            Acquired::NotStartable => f.write_str("NotStartable"),
+        }
+    }
+}
+
+/// How long [`acquire_step`] waits for the workflow fold to apply the
+/// task's `start` before it gives up, releases the claim and reports
+/// [`StepError::StartUnconfirmed`].
+pub const START_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Error from acquiring a capability-bearing step.
 #[derive(Debug)]
 pub enum StepError<E> {
     /// The claim pipeline errored.
     Pipeline(E),
     /// Writing the resulting task transition to the workflow chain
-    /// failed.
+    /// failed. Any claim taken for it was released.
     Workflow(super::super::error::CortexAdapterError),
+    /// Writing the task's `start` failed, and so did releasing the claim
+    /// taken for it. Both failures are kept: the claim lapses with its
+    /// reservation TTL.
+    Compensation {
+        /// Why the `start` append failed.
+        workflow: super::super::error::CortexAdapterError,
+        /// Why the release failed.
+        release: E,
+    },
+    /// The workflow fold did not apply the task's `start` (sequence
+    /// `seq`) within [`START_CONFIRM_TIMEOUT`], or its materializer
+    /// stopped. The claim was released.
+    StartUnconfirmed {
+        /// The `start` append's sequence.
+        seq: u64,
+    },
 }
 
-/// Drive a capability-bearing step: hand its requirement to `pipeline`
-/// and transition `task` accordingly — `Active` → `Running` (the step
-/// may execute), `Rejected` → `Waiting` (re-request later).
+/// Acquire a capability-bearing step: hand its requirement to
+/// `pipeline`, and move `task` to `Running` only once the claim is held
+/// and the start has really applied.
+///
+/// - **Pre-check.** An unknown or settled task is
+///   [`Acquired::NotStartable`] without a claim.
+/// - **Claim.** `Rejected` parks the task `Waiting`.
+/// - **Start, compensated (BUG_AUDIT_2026_11_14 GANG-04).** On `Active`
+///   the claim goes into its [`ClaimGuard`] first, then the `start` is
+///   appended. If the append fails, the claim is released before the
+///   error is returned; a failed release is returned with it
+///   ([`StepError::Compensation`]).
+/// - **Confirm (GANG-05).** An append that succeeded proves nothing on
+///   its own: the workflow fold ignores a transition for an unknown or
+///   settled task. The task is read back once the fold has applied the
+///   start, and only `Running` returns [`Acquired::Running`]. A task
+///   deleted or settled while the claim was taken gets its claim
+///   released and is `NotStartable`.
 ///
 /// The task **never** touches a reservation fold here: this function
 /// has none to touch. The only path to an exclusive resource is
 /// through `pipeline`, so "a step can't bypass Thunderdome" is a
 /// property of the signature, not a discipline.
-pub fn drive_capability_step<'p, P: ClaimPipeline>(
+pub async fn acquire_step<'p, P: ClaimPipeline>(
     wf: &WorkflowAdapter,
     pipeline: &'p mut P,
     task: TaskId,
     req: &CapabilityRequirement,
-) -> Result<StepGate<'p, P>, StepError<P::Error>> {
+) -> Result<Acquired<'p, P>, StepError<P::Error>> {
+    if !wf.get(task).is_some_and(|t| !t.status.is_terminal()) {
+        return Ok(Acquired::NotStartable);
+    }
     match pipeline.claim(req).map_err(StepError::Pipeline)? {
         ClaimResult::Active(claim) => {
-            wf.start(task).map_err(StepError::Workflow)?;
-            Ok(StepGate::Running(ClaimGuard::new(pipeline, claim)))
+            let guard = ClaimGuard::new(pipeline, claim);
+            let seq = match wf.start(task) {
+                Ok(seq) => seq,
+                Err(workflow) => {
+                    return Err(match guard.release() {
+                        Ok(()) => StepError::Workflow(workflow),
+                        Err(release) => StepError::Compensation { workflow, release },
+                    });
+                }
+            };
+            match tokio::time::timeout(START_CONFIRM_TIMEOUT, wf.wait_for_seq(seq)).await {
+                Ok(Ok(())) => {}
+                // Timed out, or the materializer stopped: the guard is
+                // dropped on the way out, which releases the claim.
+                Ok(Err(_)) | Err(_) => return Err(StepError::StartUnconfirmed { seq }),
+            }
+            if wf.get(task).map(|t| t.status) == Some(TaskStatus::Running) {
+                Ok(Acquired::Running(guard))
+            } else {
+                drop(guard);
+                Ok(Acquired::NotStartable)
+            }
         }
         ClaimResult::Rejected => {
             wf.wait(task).map_err(StepError::Workflow)?;
-            Ok(StepGate::Waiting)
+            Ok(Acquired::Waiting)
         }
     }
 }
@@ -620,11 +691,13 @@ mod tests {
             calls: 0,
             releases: 0,
         };
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
         let seq = wf.wait(1).unwrap(); // flush + read
         wf.wait_for_seq(seq).await.unwrap();
 
-        assert!(matches!(gate, StepGate::Waiting));
+        assert!(matches!(gate, Acquired::Waiting));
         drop(gate);
         assert_eq!(
             pipeline.calls, 1,
@@ -646,15 +719,15 @@ mod tests {
             releases: 0,
         };
         {
-            let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
-            let seq = wf.start(1).unwrap();
-            wf.wait_for_seq(seq).await.unwrap();
+            let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+                .await
+                .unwrap();
 
             assert_eq!(wf.get(1).unwrap().status, TaskStatus::Running);
 
             // Abnormal exit: the worker fails the step and releases the
             // claim through the guard (corrections cross-cutting rule).
-            let StepGate::Running(guard) = gate else {
+            let Acquired::Running(guard) = gate else {
                 panic!("expected the forced claim to run");
             };
             assert_eq!(guard.claim(), ActiveClaim { island: 0xA0 });
@@ -665,6 +738,110 @@ mod tests {
             pipeline.releases, 1,
             "the held claim is released on abnormal exit"
         );
+    }
+
+    /// A pipeline that commits `Active` on 0xA0 and, while doing so, runs
+    /// `effect` against the workflow: the interleaving a real claim (a
+    /// quorum round trip) leaves room for.
+    struct InterleavedPipeline<'a> {
+        wf: &'a WorkflowAdapter,
+        effect: fn(&WorkflowAdapter),
+        calls: u32,
+        releases: u32,
+    }
+    impl ClaimPipeline for InterleavedPipeline<'_> {
+        type Error = std::convert::Infallible;
+        fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
+            self.calls += 1;
+            (self.effect)(self.wf);
+            Ok(ClaimResult::Active(ActiveClaim { island: 0xA0 }))
+        }
+        fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
+            self.releases += 1;
+            Ok(())
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-04: a `start` append that fails after
+    /// the claim committed releases the claim before the error returns.
+    /// Before the fix the error carried no claim and the island stayed
+    /// held until its TTL.
+    #[tokio::test]
+    async fn a_failed_start_releases_the_claim() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F1).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let mut pipeline = InterleavedPipeline {
+            wf: &wf,
+            effect: |wf| wf.close_for_test().unwrap(),
+            calls: 0,
+            releases: 0,
+        };
+
+        let result = acquire_step(&wf, &mut pipeline, 1, &requirement()).await;
+
+        assert!(
+            matches!(result, Err(StepError::Workflow(_))),
+            "the start append failed: {result:?}"
+        );
+        drop(result);
+        assert_eq!(pipeline.calls, 1);
+        assert_eq!(
+            pipeline.releases, 1,
+            "the claim taken for the failed start was released"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-05: a task deleted while its claim was
+    /// being taken is not started, and the claim goes back. Before the
+    /// fix the `start` append succeeded, the fold ignored it for the
+    /// unknown task, and the step was authorized anyway.
+    #[tokio::test]
+    async fn a_task_deleted_during_the_claim_is_not_started() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F2).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let mut pipeline = InterleavedPipeline {
+            wf: &wf,
+            effect: |wf| {
+                wf.delete(1).unwrap();
+            },
+            calls: 0,
+            releases: 0,
+        };
+
+        let acquired = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(acquired, Acquired::NotStartable),
+            "a deleted task must not be authorized: {acquired:?}"
+        );
+        drop(acquired);
+        assert_eq!(pipeline.releases, 1, "its claim was released");
+        assert!(wf.get(1).is_none());
+    }
+
+    /// An unknown task is not startable, and no claim is taken for it.
+    #[tokio::test]
+    async fn an_unknown_task_takes_no_claim() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F3).await.unwrap();
+        let mut pipeline = InterleavedPipeline {
+            wf: &wf,
+            effect: |_| {},
+            calls: 0,
+            releases: 0,
+        };
+
+        let acquired = acquire_step(&wf, &mut pipeline, 9, &requirement())
+            .await
+            .unwrap();
+
+        assert!(matches!(acquired, Acquired::NotStartable));
+        drop(acquired);
+        assert_eq!(pipeline.calls, 0, "no claim for a task that is not there");
     }
 
     #[test]
@@ -772,13 +949,13 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D3).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
-        let seq = wf.start(1).unwrap();
-        wf.wait_for_seq(seq).await.unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
 
         match &gate {
-            StepGate::Running(guard) => assert_eq!(guard.claim(), ActiveClaim { island: 0xA0 }),
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+            Acquired::Running(guard) => assert_eq!(guard.claim(), ActiveClaim { island: 0xA0 }),
+            _ => panic!("expected the claim to commit Active"),
         }
         assert_eq!(wf.get(1).unwrap().status, TaskStatus::Running);
         // The island is held in Active by the leader — through
@@ -822,10 +999,12 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D6).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
         let guard = match gate {
-            StepGate::Running(g) => g,
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
         };
         // Held in Active.
         assert!(matches!(
@@ -871,11 +1050,13 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D4).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
         let seq = wf.wait(1).unwrap();
         wf.wait_for_seq(seq).await.unwrap();
 
-        assert!(matches!(gate, StepGate::Waiting));
+        assert!(matches!(gate, Acquired::Waiting));
         assert_eq!(wf.get(1).unwrap().status, TaskStatus::Waiting);
         // A rejected step leaves NOTHING reserved — no leaked hold.
         assert!(res.query(ReservationQuery::State(0xA0)).is_empty());
@@ -914,9 +1095,11 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D5).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
         assert!(
-            matches!(gate, StepGate::Waiting),
+            matches!(gate, Acquired::Waiting),
             "minority side can't reach Active → step waits"
         );
         // Never Active — no compute starts (the Thunderdome guarantee).
@@ -1158,10 +1341,12 @@ mod tests {
         let redex = Redex::new();
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00E2).await.unwrap();
         submitted_task(&wf, 1).await;
-        let mut guard = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap()
+        let mut guard = match acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap()
         {
-            StepGate::Running(g) => g,
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
         };
         let island = guard.claim().island;
 
@@ -1212,9 +1397,12 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00E3).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let guard = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap() {
-            StepGate::Running(g) => g,
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        let guard = match acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap()
+        {
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
         };
         assert!(!is_free(&res, 0xA0), "held while the guard lives");
         drop(guard);
@@ -1238,9 +1426,12 @@ mod tests {
         let redex = Redex::new();
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00E4).await.unwrap();
         submitted_task(&wf, 1).await;
-        let guard = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap() {
-            StepGate::Running(g) => g,
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        let guard = match acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap()
+        {
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
         };
 
         let progress = std::sync::atomic::AtomicU32::new(0);
