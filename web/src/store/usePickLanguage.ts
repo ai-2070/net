@@ -13,8 +13,11 @@ import { useLanguageStore } from "@/store/useLanguageStore";
  * re-adopts it as reader context on every render. A control that only wrote the
  * store there would be overruled a tick later and visibly snap back.
  *
- * So: always set reader context, and where the current page has a reading for
- * that language, go to it.
+ * So: where the current page has a reading for that language, go to it and let
+ * the page that arrives adopt the language; everywhere else, set reader
+ * context. Doing both on a rendition page wrote the new language, had
+ * `RenditionLinks` write the old one back, then wrote the new one again on
+ * arrival: three storage writes, each broadcast to other tabs.
  */
 export function usePickLanguage(): (l: Language) => void {
   const router = useRouter();
@@ -22,9 +25,12 @@ export function usePickLanguage(): (l: Language) => void {
   const renditions = useLanguageStore((s) => s.renditions);
   return useCallback(
     (l: Language) => {
-      setLanguage(l);
       const href = renditions?.[l];
-      if (href) router.push(href);
+      if (href) {
+        router.push(href);
+        return;
+      }
+      setLanguage(l);
     },
     [router, setLanguage, renditions],
   );

@@ -61,10 +61,11 @@ node.publish(channel, payload)
 ````
 
 - The convention is **adjacency**: nothing but blank lines between the fences.
-  A sentence between two fences makes them two blocks. There is no wrapper
-  element, so the source stays plain markdown.
-- Fences that count: `rust`, `typescript` / `ts`, `python`, `go`, `c`. Shell,
-  TOML, JSON and `text` fences never join a group.
+  A sentence between two fences makes them two blocks, and so does a titled
+  fence (one carrying `title="…"`), which always stands alone. There is no
+  wrapper element, so the source stays plain markdown.
+- Fences that count: `rust` / `rs`, `typescript` / `ts`, `python` / `py`, `go`,
+  `c`. Shell, TOML, JSON and `text` fences never join a group.
 - Two adjacent fences in the **same** language are two blocks, not one group.
 - Tab order is fixed (Rust, TypeScript, Python, Go, C) whatever order the
   fences are written in.

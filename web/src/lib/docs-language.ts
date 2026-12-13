@@ -46,7 +46,9 @@ export function fenceLanguage(
   fence: string | null | undefined,
 ): Language | null {
   if (!fence) return null;
-  return FENCE_LANGUAGE[fence] ?? null;
+  // Own properties only: a fence token is author input, and `constructor` or
+  // `toString` indexed into a plain object would return a function, not null.
+  return Object.hasOwn(FENCE_LANGUAGE, fence) ? FENCE_LANGUAGE[fence] : null;
 }
 
 /** URL segment and fragment filename per language.

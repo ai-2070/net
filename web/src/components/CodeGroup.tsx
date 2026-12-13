@@ -53,7 +53,9 @@ export function CodeGroup({ panels }: { panels: CodeGroupPanel[] }) {
     anchorTop.current = null;
     if (before === null || !root.current) return;
     const delta = root.current.getBoundingClientRect().top - before;
-    if (delta !== 0) window.scrollBy(0, delta);
+    // `instant` because the page sets `scroll-behavior: smooth`: an animated
+    // correction would let the block jump first and slide back afterwards.
+    if (delta !== 0) window.scrollBy({ top: delta, behavior: "instant" });
   }, [language]);
 
   if (!active) return null;
