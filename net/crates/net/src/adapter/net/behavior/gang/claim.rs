@@ -107,7 +107,7 @@ pub const ACTIVE_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from
 /// deadline (GANG-01). The fold's default TTL is 30 s, independent of
 /// `until_unix_us`, so a 60 s reservation used to vanish at 30 s and a
 /// second claimant could take an island still reserved.
-fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
+pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
     let now_us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)

@@ -151,13 +151,26 @@ impl<'a> TaskLease<'a> {
     ) -> Result<ApplyOutcome, TaskLeaseError> {
         let gen = self.generation;
         self.generation += 1;
+        // A lease longer than the fold's 30 s default retention must be
+        // signed with a TTL that covers its deadline, or the sweeper
+        // removes the entry while the lease is still live and a second
+        // owner can take it (GANG-01's cause, in this helper).
+        let ttl_secs = match state {
+            ReservationState::Reserved { until_unix_us, .. } => {
+                crate::adapter::net::behavior::gang::claim::reservation_ttl_secs(until_unix_us)
+            }
+            _ => None,
+        };
         let ann = SignedAnnouncement::sign(
             self.keypair,
             ReservationFold::KIND_ID,
             0,
             self.node_id,
             gen,
-            EnvelopeMeta::default(),
+            EnvelopeMeta {
+                ttl_secs,
+                ..EnvelopeMeta::default()
+            },
             ReservationAnnouncement {
                 resource_id: task,
                 state,
@@ -181,6 +194,43 @@ mod tests {
 
     fn fresh() -> u64 {
         current_timestamp_micros() + 60_000_000
+    }
+
+    /// GANG-01's TTL mismatch, in the task lease: a lease is retained
+    /// until its own deadline. Before the fix every lease was signed with
+    /// the fold's 30 s default, so a 60 s lease was swept at 30 s and a
+    /// second owner could take it while the first still held it.
+    #[test]
+    fn a_lease_is_retained_until_its_deadline() {
+        let fold = new_reservations();
+        let kp = EntityKeypair::generate();
+        let node = kp.entity_id().node_id();
+        let mut lease = TaskLease::new(&fold, &kp, node);
+        assert_eq!(
+            lease.acquire(0x1B, fresh()).unwrap(),
+            TaskLeaseOutcome::Acquired
+        );
+        let expires_at = fold
+            .with_state_query(|s| s.entries.get(&0x1B).map(|e| e.expires_at))
+            .expect("the lease entry");
+        let retained = expires_at.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            retained >= Duration::from_secs(55),
+            "a 60 s lease must outlive the 30 s default retention: {retained:?}"
+        );
+
+        // A short lease keeps the default.
+        assert_eq!(
+            lease
+                .acquire(0x1C, current_timestamp_micros() + 5_000_000)
+                .unwrap(),
+            TaskLeaseOutcome::Acquired
+        );
+        let short_retained = fold
+            .with_state_query(|s| s.entries.get(&0x1C).map(|e| e.expires_at))
+            .expect("the short lease entry")
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(short_retained <= ReservationFold::DEFAULT_TTL);
     }
 
     #[test]
