@@ -249,6 +249,16 @@ Left for the SDK, not the docs: `net_sdk.netdb.netdb_cm` passes `redex`
 positionally to `NetDb.open`, which is keyword-only and takes no redex, and its
 test monkeypatches `open` so it cannot notice.
 
+**Follow-ups closed (2026-12-13).** `netdb_cm` takes `NetDb.open`'s keyword-only
+arguments, with a test that stubs the binding's real signature. The retention
+sweep is exposed per file and per manager in Node, Python, Go and C, so a
+configured cap can be enforced outside Rust; `durable-logs` shows the call in
+every language. The payments record no longer marks SDK-reachable operations
+`core-only`, and the `net-payments` and `net-event-bus` skill references that
+contradicted the bindings are corrected. Still open: the custom fold has no
+binding, and the Go typed-streaming, tool, org and gang snippets have no Go
+test behind them.
+
 ### Three findings from the spine
 
 **1. The universal share is lower than the plan predicted, and the predictor is
