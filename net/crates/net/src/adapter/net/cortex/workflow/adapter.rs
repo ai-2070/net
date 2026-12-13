@@ -203,6 +203,12 @@ impl WorkflowAdapter {
         (table, self.inner.folded_through_seq())
     }
 
+    /// Close the adapter: stop its fold task. Dropping the last handle
+    /// does the same (CTX-03). See [`CortexAdapter::close`].
+    pub fn close(&self) -> Result<(), CortexAdapterError> {
+        self.inner.close()
+    }
+
     /// Read-only access to the materialized state.
     pub fn state(&self) -> Arc<RwLock<WorkflowState>> {
         self.inner.state()
