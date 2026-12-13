@@ -240,6 +240,12 @@ struct Inner {
     /// the migration handler and the Registering→Ready CAS.
     /// Measured in milliseconds; `0` = no stall.
     start_stall_ms: std::sync::atomic::AtomicU32,
+    /// The one migration handler this runtime installs (SUBP-02). Built
+    /// once and shared by every `start` call: the handler owns local state
+    /// (the chunk reassembler), so two concurrent `start`s that each built
+    /// and installed their own let the later install replace a handler a
+    /// transfer had already begun on, losing its partial chunks.
+    migration_handler: std::sync::OnceLock<Arc<MigrationSubprotocolHandler>>,
     /// Per-origin delivery interceptors, consulted BEFORE the registry.
     /// An interceptor performs the delivery itself. BUG_AUDIT_2026_11_14
     /// CGRP-08: a standby group installs one per member so that
@@ -339,6 +345,7 @@ impl DaemonRuntime {
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
                 start_stall_ms: std::sync::atomic::AtomicU32::new(0),
+                migration_handler: std::sync::OnceLock::new(),
                 interceptors: Mutex::new(HashMap::new()),
                 observer_id_counter: std::sync::atomic::AtomicU64::new(1),
                 orchestrator_policy: Mutex::new(MigrationOrchestratorPolicy::default()),
@@ -497,14 +504,17 @@ impl DaemonRuntime {
                     // the migration nondeterministically during
                     // startup.
                     //
-                    // Double-install is safe: `set_migration_handler`
-                    // is an `ArcSwap` store, so if two concurrent
-                    // `start()`s both reach this point the later
-                    // store just wins and the CAS picks one caller
-                    // to return first. Both built handlers are
-                    // functionally equivalent (same registry,
-                    // orchestrator, hooks).
-                    let handler = Arc::new(self.build_migration_handler());
+                    // Double-install is safe because both installs are
+                    // the SAME handler: it is built once per runtime
+                    // (SUBP-02). Two separately built handlers were not
+                    // equivalent: each owns its own chunk reassembler,
+                    // so a later install replaced the handler a transfer
+                    // had begun on and its partial chunks were lost.
+                    let handler = self
+                        .inner
+                        .migration_handler
+                        .get_or_init(|| Arc::new(self.build_migration_handler()))
+                        .clone();
                     self.inner.mesh.inner().set_migration_handler(handler);
 
                     // Test-only stall between install and CAS so
@@ -535,11 +545,8 @@ impl DaemonRuntime {
                     // callbacks against stale registry state.
                     //
                     // Under the `Ready` case we leave the handler
-                    // installed: the winning `start` caller also
-                    // installed an equivalent handler (same
-                    // registry, orchestrator, hooks), so whichever
-                    // `ArcSwap` store lands last is indistinguishable
-                    // from the winner's.
+                    // installed: it is the one instance the winner
+                    // installed too (SUBP-02).
                     if self.state() == State::ShuttingDown {
                         self.inner.mesh.inner().clear_migration_handler();
                         return Err(DaemonError::ShuttingDown);

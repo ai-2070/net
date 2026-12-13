@@ -23895,6 +23895,14 @@ impl MeshNode {
         self.migration_handler.store(None);
     }
 
+    /// **Test-only.** The migration handler currently installed, so a test
+    /// can tell one instance from another (SUBP-02).
+    #[cfg(feature = "fixtures")]
+    #[doc(hidden)]
+    pub fn installed_migration_handler(&self) -> Option<Arc<MigrationSubprotocolHandler>> {
+        self.migration_handler.load_full()
+    }
+
     /// OA-1: install the node's persisted org revocation store so
     /// announcement ingest floor-checks owner certificates.
     /// MONOTONIC (review-8 §4) and lifecycle-coherent (review-9):
