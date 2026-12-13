@@ -33,10 +33,10 @@ handles.** `createPaymentProvider` / `createCapabilityGateway` in `@net-mesh/sdk
 `create_capability_gateway` in `net_sdk` (`net/crates/net/sdk-py/src/net_sdk/payments.py`) take an SDK
 `MeshNode` and return the **native** provider and gateway. Every operation you
 reach through those two objects is therefore available from the wrapper, and its
-cell carries no mode. The same modules re-export a few native names (the gateway
-class, the paid-A2A errors and helpers; `bindings.md` lists them) and add one
-handle-adapting function, the A2A org-caller setter, which picks the native slot
-by target type; none of it is payment logic. What is still
+cell carries no mode. The same modules re-export a few native names, which differ
+by binding (`bindings.md` lists each), and add one handle-adapting function, the
+A2A org-caller setter, which picks the native slot by target type; none of it is
+payment logic. What is still
 `core-only` is what neither object gives you: the x402 envelope and carry
 helpers (`PaymentHttpClient`) and the facilitator verify/settle row. Publishing
 a paid capability is not on that list: `publishPaidTools` / `publish_paid_tools`
