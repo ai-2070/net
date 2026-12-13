@@ -281,7 +281,9 @@ pub struct NetSession {
     /// route-hop keys. See [`crate::crypto::rotation_key`].
     rotation_key: [u8; 32],
     /// The peer said, in the handshake that created this session, that it
-    /// answers incumbency probes (NHS-02). Set once, right after install.
+    /// answers incumbency probes (NHS-02). Set once: routed installs set it
+    /// before the session is published, direct and RTC installs right
+    /// after.
     peer_answers_probe: AtomicBool,
     /// Sliding replay window over inbound hop sequences.
     ///

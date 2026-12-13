@@ -27790,14 +27790,6 @@ impl MeshNode {
         &self.rtc_install_pause
     }
 
-    /// Install a DIRECT session with an RTC **install fence** (H2).
-    ///
-    /// Everything the fence carries is re-evaluated inside the
-    /// installer's entry lock: the endpoint's liveness on the exact
-    /// `(slot, generation)`, the caller's expectation about the
-    /// incumbent, and — for an upgrade — the incumbent's
-    /// quiescence. A precheck that answered before the Noise wait
-    /// answers a question about the past.
     /// Record what the peer said about itself in the handshake that
     /// created its session `session_id` (NHS-02): whether it answers
     /// incumbency probes. A no-op when that session is no longer the one
@@ -27807,6 +27799,11 @@ impl MeshNode {
     }
 
     /// [`Self::note_peer_flags`] over a peer table, for the dispatch side.
+    ///
+    /// Direct and RTC installs mark the session right after publishing it,
+    /// so a routed handshake gated in between reads `false` and applies
+    /// the older-peer rule (refuse while live) for that instant. Routed
+    /// installs mark it before publishing.
     fn note_peer_flags_in(
         peers: &DashMap<u64, PeerInfo>,
         peer_node_id: u64,
@@ -27823,6 +27820,14 @@ impl MeshNode {
         }
     }
 
+    /// Install a DIRECT session with an RTC **install fence** (H2).
+    ///
+    /// Everything the fence carries is re-evaluated inside the
+    /// installer's entry lock: the endpoint's liveness on the exact
+    /// `(slot, generation)`, the caller's expectation about the
+    /// incumbent, and — for an upgrade — the incumbent's
+    /// quiescence. A precheck that answered before the Noise wait
+    /// answers a question about the past.
     #[cfg(feature = "webrtc")]
     fn install_direct_fenced(
         &self,
