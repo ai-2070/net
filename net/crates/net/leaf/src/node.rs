@@ -1589,18 +1589,24 @@ impl LeafNode {
     }
 
     /// Tear down every session and fail every call still pending,
-    /// because the node is closing. Returns how many calls failed
-    /// after the sessions went.
+    /// because the node is closing. Returns how many calls failed.
     ///
     /// BUG_AUDIT_2026_11_14 LEAF-02: closing used to drop only the
     /// anchor's session. A call to a peer reached directly stayed
     /// pending, because its session outlived the close and the pump
     /// and the deadline sweep that could have settled it stopped with
-    /// the node. Every session goes here, each failing its calls
-    /// [`RpcError::SessionLost`], and anything still pending after
-    /// that (a call registered before its session existed) fails the
-    /// same way. Nothing is re-issued.
+    /// the node. Every pending call fails [`RpcError::SessionLost`]
+    /// here (org-scoped ones [`RetireReason::SessionLost`]), a call
+    /// registered before its session existed included, and then every
+    /// session, provisional admission and in-flight handshake goes,
+    /// each with one [`LeafEvent::Disconnected`]. The calls fail
+    /// first so the count covers all of them: a session's own
+    /// teardown would otherwise fail its calls uncounted. Nothing is
+    /// re-issued.
     pub fn close_all_sessions(&mut self, reason: &str) -> usize {
+        let unary = self.calls.fail_all(RpcError::SessionLost);
+        let streaming = self.org_calls.fail_all(RetireReason::SessionLost);
+        let serving = self.org_serves.fail_all(RetireReason::SessionLost);
         let mut peers: Vec<NodeId> = self.sessions.peers().collect();
         peers.extend(self.provisional.keys().copied());
         peers.extend(self.handshakes.keys().copied());
@@ -1609,9 +1615,6 @@ impl LeafNode {
         for peer in peers {
             self.drop_session(peer, reason);
         }
-        let unary = self.calls.fail_all(RpcError::SessionLost);
-        let streaming = self.org_calls.fail_all(RetireReason::SessionLost);
-        let serving = self.org_serves.fail_all(RetireReason::SessionLost);
         self.pump_org_frames();
         unary + streaming + serving
     }
@@ -7959,7 +7962,11 @@ mod tests {
         node.take_outbound();
         node.drain_events();
 
-        node.close_all_sessions("the node was closed");
+        assert_eq!(
+            node.close_all_sessions("the node was closed"),
+            2,
+            "the count covers every call the close failed"
+        );
 
         assert_eq!(
             to_anchor.try_recv().expect("alive").expect("resolved"),

@@ -4018,11 +4018,6 @@ impl LeafNode {
     pub fn close(&self) {
         with_node(&self.inner, |guard| {
             guard.closed = true;
-            // Every session, not only the anchor's: a peer reached
-            // directly holds its own, and the calls on it would
-            // otherwise wait forever, since the pump and the deadline
-            // sweep stop with the node (LEAF-02).
-            guard.node.close_all_sessions("the node was closed");
             // Every attempt this node still owns is retired here:
             // each pending term counted exactly once, each channel
             // closed, each pending Noise ownership revoked and the
@@ -4031,7 +4026,17 @@ impl LeafNode {
             // §10 partition never reconciles, and a listener left
             // attached keeps filing triggers into a queue whose
             // consumer has exited.
+            //
+            // Before the sessions go: retiring an admitted attempt
+            // drops its peer's session itself, with its one
+            // `Disconnected`. Dropping every session first would
+            // leave that drop a second event for the same peer.
             guard.retire_attempts();
+            // Every session, not only the anchor's: a peer reached
+            // directly holds its own, and the calls on it would
+            // otherwise wait forever, since the pump and the deadline
+            // sweep stop with the node (LEAF-02).
+            guard.node.close_all_sessions("the node was closed");
             // The attempt ends through the boundary: closing the
             // carrier's socket is the carrier's business, not this
             // module's.
