@@ -565,6 +565,11 @@ struct RateLimiter {
     /// access via packed `(window_floor, count)` — see
     /// [`RateBucket`] for the audit-#125 lost-write-race fix.
     per_source: DashMap<NodeId, RateBucket>,
+    /// Which global window the counters belong to: bumped on every reset of
+    /// `global_requests` and `global_tokens`, under `last_reset`'s write
+    /// lock. An acquisition records it, so its rollback can tell whether the
+    /// counter it would subtract from is still the one it added to (POL-07).
+    global_epoch: AtomicU64,
     /// Last time the global counters were reset (per-source
     /// buckets self-reset; this only governs the global
     /// counters and the periodic GC sweep).
@@ -582,6 +587,7 @@ impl RateLimiter {
         Self {
             global_requests: AtomicU64::new(0),
             global_tokens: AtomicU64::new(0),
+            global_epoch: AtomicU64::new(0),
             per_source: DashMap::new(),
             last_reset: RwLock::new(now),
             created_at: now,
@@ -613,6 +619,7 @@ impl RateLimiter {
             if last.elapsed() >= self.reset_interval {
                 self.global_requests.store(0, Ordering::Relaxed);
                 self.global_tokens.store(0, Ordering::Relaxed);
+                self.global_epoch.fetch_add(1, Ordering::AcqRel);
                 // per_source buckets self-reset on access — no
                 // `clear()` call here. Periodically sweep stale
                 // entries (more than 5 windows old) so the map
@@ -730,9 +737,20 @@ impl RateLimiter {
     /// `record_request` flow lets N concurrent acquirers all
     /// observe the pre-add value, all pass `check`, and all
     /// `record_request` past the cap.
-    fn try_acquire_global_rpm(&self, limit: u32, burst: f32) -> Result<(), SafetyViolation> {
+    ///
+    /// Returns the window the request was counted in, for
+    /// [`Self::rollback_global_rpm`].
+    fn try_acquire_global_rpm(
+        &self,
+        limit: u32,
+        burst: f32,
+    ) -> Result<GlobalWindow, SafetyViolation> {
         self.maybe_reset();
         let effective_limit = (limit as f32 * burst) as u64;
+        // Held across the epoch read and the add, so no reset falls
+        // between them: the add lands in the window the receipt names.
+        let _window = self.last_reset.read();
+        let epoch = self.global_epoch.load(Ordering::Acquire);
         match self
             .global_requests
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -742,7 +760,7 @@ impl RateLimiter {
                     Some(current + 1)
                 }
             }) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(GlobalWindow(epoch)),
             Err(current) => Err(SafetyViolation::RateLimitExceeded {
                 limit_type: RateLimitType::GlobalRpm,
                 current,
@@ -756,12 +774,15 @@ impl RateLimiter {
     /// Each per-source bucket carries its own
     /// `(window_floor, count)` packed atomic and self-resets when
     /// the floor advances — no global `clear()` race window.
+    ///
+    /// Returns the window floor the request was counted at, for
+    /// [`Self::rollback_source_rpm`].
     fn try_acquire_source_rpm(
         &self,
         source: &NodeId,
         limit: u32,
         burst: f32,
-    ) -> Result<(), SafetyViolation> {
+    ) -> Result<u32, SafetyViolation> {
         self.maybe_reset();
         let cur_floor = self.current_floor();
         let bucket = self
@@ -770,7 +791,7 @@ impl RateLimiter {
             .or_insert_with(|| RateBucket::new(cur_floor));
         let effective_limit = (limit as f32 * burst) as u64;
         match bucket.try_acquire(cur_floor, effective_limit) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(cur_floor),
             Err(current) => Err(SafetyViolation::RateLimitExceeded {
                 limit_type: RateLimitType::PerSourceRpm,
                 current: current as u64,
@@ -787,9 +808,11 @@ impl RateLimiter {
         tokens: u64,
         limit: u64,
         burst: f32,
-    ) -> Result<(), SafetyViolation> {
+    ) -> Result<GlobalWindow, SafetyViolation> {
         self.maybe_reset();
         let effective_limit = (limit as f64 * burst as f64) as u64;
+        let _window = self.last_reset.read();
+        let epoch = self.global_epoch.load(Ordering::Acquire);
         match self
             .global_tokens
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -800,7 +823,7 @@ impl RateLimiter {
                     Some(next)
                 }
             }) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(GlobalWindow(epoch)),
             Err(current) => Err(SafetyViolation::RateLimitExceeded {
                 limit_type: RateLimitType::TokensPerMinute,
                 current,
@@ -812,21 +835,46 @@ impl RateLimiter {
     /// Roll back a previous successful `try_acquire_*` commit.
     /// Called from `acquire()` when a later step fails so the
     /// counter doesn't overcount.
-    fn rollback_global_rpm(&self) {
-        self.global_requests.fetch_sub(1, Ordering::Relaxed);
+    ///
+    /// Only within the window the request was counted in (POL-07): once
+    /// the counters have reset, the request is no longer in them, and
+    /// subtracting it would take a slot from the new window (or wrap a
+    /// fresh zero to `u64::MAX`, refusing everything until the next reset).
+    fn rollback_global_rpm(&self, acquired: GlobalWindow) {
+        let _window = self.last_reset.read();
+        if self.global_epoch.load(Ordering::Acquire) == acquired.0 {
+            let _ = self
+                .global_requests
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+        }
     }
 
-    fn rollback_source_rpm(&self, source: &NodeId) {
+    /// Roll back one per-source slot counted at `acquired_floor`. A bucket
+    /// that has since moved to a later window keeps its count: that count
+    /// is other requests', not this one's (POL-07).
+    fn rollback_source_rpm(&self, source: &NodeId, acquired_floor: u32) {
         if let Some(bucket) = self.per_source.get(source) {
-            bucket.rollback(self.current_floor());
+            bucket.rollback(acquired_floor);
         }
     }
 
     #[allow(dead_code)] // symmetric with rollback_global_rpm / rollback_source_rpm
-    fn rollback_tokens(&self, tokens: u64) {
-        self.global_tokens.fetch_sub(tokens, Ordering::Relaxed);
+    fn rollback_tokens(&self, tokens: u64, acquired: GlobalWindow) {
+        let _window = self.last_reset.read();
+        if self.global_epoch.load(Ordering::Acquire) == acquired.0 {
+            let _ = self
+                .global_tokens
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(tokens))
+                });
+        }
     }
 }
+
+/// The global rate window an acquisition was counted in: the receipt its
+/// rollback checks (POL-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GlobalWindow(u64);
 
 // ============================================================================
 // Resource Usage Tracking
@@ -1346,37 +1394,18 @@ impl SafetyEnforcer {
         let rate = &envelope.rate_limits;
         let rate_burst = rate.burst_multiplier;
 
+        // The windows each rate counter was charged in, so a rollback
+        // subtracts from the same window and never a later one (POL-07).
+        let mut global_window = None;
+        let mut source_floor = None;
+
         if enforce {
-            if let Err(e) = self
+            match self
                 .rate_limiter
                 .try_acquire_global_rpm(rate.global_rpm, rate_burst)
             {
-                self.usage
-                    .concurrent
-                    .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
-                self.usage
-                    .memory_gb
-                    .fetch_sub(claim.memory_gb, Ordering::Relaxed);
-                self.usage
-                    .cost_cents_per_hour
-                    .fetch_sub(claim.cost_cents, Ordering::Relaxed);
-                self.log_event(
-                    AuditEventType::RateLimitHit,
-                    req.source_node,
-                    AuditOutcome::Blocked,
-                );
-                return Err(e);
-            }
-        }
-
-        if enforce {
-            if let Some(ref source) = req.source_node {
-                if let Err(e) = self.rate_limiter.try_acquire_source_rpm(
-                    source,
-                    rate.per_source_rpm,
-                    rate_burst,
-                ) {
-                    self.rate_limiter.rollback_global_rpm();
+                Ok(window) => global_window = Some(window),
+                Err(e) => {
                     self.usage
                         .concurrent
                         .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
@@ -1397,15 +1426,49 @@ impl SafetyEnforcer {
         }
 
         if enforce {
+            if let Some(ref source) = req.source_node {
+                match self.rate_limiter.try_acquire_source_rpm(
+                    source,
+                    rate.per_source_rpm,
+                    rate_burst,
+                ) {
+                    Ok(floor) => source_floor = Some(floor),
+                    Err(e) => {
+                        if let Some(window) = global_window {
+                            self.rate_limiter.rollback_global_rpm(window);
+                        }
+                        self.usage
+                            .concurrent
+                            .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
+                        self.usage
+                            .memory_gb
+                            .fetch_sub(claim.memory_gb, Ordering::Relaxed);
+                        self.usage
+                            .cost_cents_per_hour
+                            .fetch_sub(claim.cost_cents, Ordering::Relaxed);
+                        self.log_event(
+                            AuditEventType::RateLimitHit,
+                            req.source_node,
+                            AuditOutcome::Blocked,
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        if enforce {
             if let Err(e) = self.rate_limiter.try_acquire_tokens(
                 claim.tokens as u64,
                 rate.tokens_per_minute,
                 rate_burst,
             ) {
-                if let Some(ref source) = req.source_node {
-                    self.rate_limiter.rollback_source_rpm(source);
+                if let (Some(source), Some(floor)) = (req.source_node.as_ref(), source_floor) {
+                    self.rate_limiter.rollback_source_rpm(source, floor);
                 }
-                self.rate_limiter.rollback_global_rpm();
+                if let Some(window) = global_window {
+                    self.rate_limiter.rollback_global_rpm(window);
+                }
                 self.usage
                     .concurrent
                     .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
@@ -2175,6 +2238,61 @@ mod tests {
 
         let admitted = enforcer.acquire(&req, ResourceClaim::new().with_time_ms(100));
         assert!(admitted.is_ok());
+    }
+
+    /// POL-07, global counters: an acquire charged the RPM counter, the
+    /// minute rolled over before its token step failed (that step's
+    /// `maybe_reset` zeroed the counters), and the rollback subtracted from
+    /// the fresh zero, wrapping it to `u64::MAX` and refusing every request
+    /// until the next reset.
+    #[test]
+    fn a_rollback_after_the_window_resets_leaves_the_new_window_alone() {
+        let limiter = RateLimiter::new();
+        let charged = limiter
+            .try_acquire_global_rpm(10, 1.0)
+            .expect("first request");
+
+        // The minute ends; the token step's reset zeroes the counters, and
+        // a zero token budget refuses the request.
+        *limiter.last_reset.write() = Instant::now() - Duration::from_secs(61);
+        assert!(limiter.try_acquire_tokens(1, 0, 1.0).is_err());
+        assert_eq!(limiter.global_requests.load(Ordering::SeqCst), 0);
+
+        limiter.rollback_global_rpm(charged);
+        assert_eq!(
+            limiter.global_requests.load(Ordering::SeqCst),
+            0,
+            "the rollback reached into the new window"
+        );
+        assert!(limiter.try_acquire_global_rpm(10, 1.0).is_ok());
+    }
+
+    /// POL-07, per-source buckets: the rollback used the floor current at
+    /// rollback time, so a request charged in one window, rolled back in
+    /// the next, erased the new window's count of another request.
+    #[test]
+    fn a_source_rollback_uses_the_window_it_was_charged_in() {
+        let mut limiter = RateLimiter::new();
+        let source = make_node_id(7);
+        let charged_at = limiter
+            .try_acquire_source_rpm(&source, 10, 1.0)
+            .expect("first request");
+
+        // The next window begins and another request from the same source
+        // is counted in it.
+        limiter.created_at -= Duration::from_secs(60);
+        let next = limiter
+            .try_acquire_source_rpm(&source, 10, 1.0)
+            .expect("second request");
+        assert_eq!(next, charged_at + 1);
+
+        limiter.rollback_source_rpm(&source, charged_at);
+        let count = limiter
+            .per_source
+            .get(&source)
+            .map(|b| b.current_count(next))
+            .unwrap_or(0);
+        assert_eq!(count, 1, "the rollback erased the new window's request");
     }
 
     #[test]
