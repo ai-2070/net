@@ -20,9 +20,11 @@
 //!
 //! | from           | to             | who    | allowed |
 //! |----------------|----------------|--------|---------|
-//! | (no entry)     | any            | any    | yes     |
-//! | Free           | Reserved       | any    | yes     |
-//! | Free           | Active         | any    | yes (skip-Reserved fast path) |
+//! | (no entry)     | Free / Released, or holder = P | P | yes |
+//! | (no entry)     | holder ≠ P     | P      | no  (no claim on another's behalf) |
+//! | Free           | Reserved{P}    | P      | yes     |
+//! | Free           | Active{P}      | P      | yes (skip-Reserved fast path) |
+//! | Free / Released | Reserved, Active or Activated naming ≠P | P | no |
 //! | Free           | Free           | any    | no (no-op) |
 //! | Reserved{H}    | Free           | P=H    | yes (release) |
 //! | Reserved{H}    | Free           | P≠H    | no  (only holder releases) |
@@ -186,16 +188,18 @@ pub struct ReservationAnnouncement {
 /// Query shapes the [`ReservationFold`] answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReservationQuery {
-    /// Every resource currently in [`ReservationState::Free`].
+    /// Every resource nobody holds: [`ReservationState::Free`] or
+    /// [`ReservationState::Released`] ([`ReservationState::is_free`]).
     /// Useful for the scheduler to pick from.
     AllFree,
-    /// Every resource currently held by `node_id` in either
-    /// `Reserved` or `Active` state. Useful for cleanup when a
-    /// node leaves the mesh.
+    /// Every resource currently held by `node_id`, in `Reserved`,
+    /// `Active` or `Activated` state. Useful for cleanup when a node
+    /// leaves the mesh.
     HeldBy(NodeId),
     /// State of a single resource. Returns at most one entry.
     State(ResourceId),
-    /// Every resource currently in [`ReservationState::Active`].
+    /// Every resource running a job: [`ReservationState::Active`] or
+    /// [`ReservationState::Activated`] ([`ReservationState::is_active`]).
     /// Useful for operator dashboards.
     AllActive,
 }
@@ -244,6 +248,21 @@ pub fn live_holder_of(
     })
 }
 
+/// The fold retention a `Reserved` entry needs to outlive its own
+/// deadline (GANG-01): `Some(secs)` to sign into the announcement's
+/// `ttl_secs`, or `None` when [`ReservationFold::DEFAULT_TTL`] already
+/// covers it. The default is 30 s, independent of `until_unix_us`, so a
+/// 60 s reservation used to vanish at 30 s and a second claimant could
+/// take a resource still reserved.
+pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
+    let remaining_secs = until_unix_us
+        .saturating_sub(current_timestamp_micros())
+        .div_ceil(1_000_000)
+        + 1;
+    (remaining_secs > ReservationFold::DEFAULT_TTL.as_secs())
+        .then(|| u32::try_from(remaining_secs).unwrap_or(u32::MAX))
+}
+
 /// Marker type for the [`FoldKind`] impl. `ReservationFold`
 /// itself carries no state — that lives in the
 /// [`super::Fold`] instance parameterized by this type.
@@ -282,15 +301,25 @@ impl FoldKind for ReservationFold {
         existing: Option<&FoldEntry<Self>>,
         incoming: &SignedAnnouncement<Self::Payload>,
     ) -> MergeAction {
+        let publisher = incoming.node_id;
         let Some(entry) = existing else {
-            // No prior entry → first announcement always
-            // installs. The state machine starts from whatever
-            // the publisher claims; subsequent transitions are
-            // gated against this baseline.
-            return MergeAction::Insert;
+            // No prior entry → the first announcement installs, as
+            // over `Free`: the state machine starts from whatever the
+            // publisher claims, and later transitions are gated
+            // against this baseline. Like a claim of a free resource,
+            // it may name only the publisher as holder.
+            return if incoming
+                .payload
+                .state
+                .holder()
+                .is_none_or(|holder| holder == publisher)
+            {
+                MergeAction::Insert
+            } else {
+                MergeAction::Reject
+            };
         };
 
-        let publisher = incoming.node_id;
         let same_publisher = entry.node_id == publisher;
 
         // Same-publisher updates: gate on generation strictly
@@ -314,8 +343,18 @@ impl FoldKind for ReservationFold {
         // already authenticated the publisher claim; here we
         // only check the state-machine legality.
         match (&entry.payload.state, &incoming.payload.state) {
-            // Free (or a released acquisition) → anyone can claim.
-            (ReservationState::Free | ReservationState::Released { .. }, _) => MergeAction::Replace,
+            // Free (or a released acquisition) → anyone can claim it for
+            // themselves. A state naming a holder must name the
+            // publisher: nobody installs a claim on another node's
+            // behalf (an `Activated { holder: other }` would pin the
+            // island to a node that never claimed it).
+            (ReservationState::Free | ReservationState::Released { .. }, to) => {
+                if to.holder().is_none_or(|holder| holder == publisher) {
+                    MergeAction::Replace
+                } else {
+                    MergeAction::Reject
+                }
+            }
             // Reserved{H} → only legal foreign update is a
             // takeover of an expired reservation by a fresh
             // `Reserved` from the new holder.
@@ -503,7 +542,8 @@ mod tests {
     }
 
     // ----------------------------------------------------------
-    // First-time installs: no prior entry, any state lands.
+    // First-time installs: no prior entry, any state naming its
+    // publisher (or no holder) lands.
     // ----------------------------------------------------------
 
     #[test]
@@ -530,6 +570,65 @@ mod tests {
             assert_eq!(outcome, ApplyOutcome::Inserted);
         }
         assert_eq!(fold.metrics().applies_inserted(), 3);
+    }
+
+    /// Nobody installs a claim on another node's behalf. Over no entry,
+    /// `Free` or `Released`, a state naming a holder other than its
+    /// publisher is refused. Before the fix the cross-publisher arm
+    /// replaced a free entry unconditionally, so after A released, B
+    /// could install `Activated { holder: A }` and pin the resource to a
+    /// node that never claimed it.
+    #[test]
+    fn a_claim_naming_another_holder_is_refused() {
+        let fold = new_fold();
+        let (kp_a, kp_b) = (EntityKeypair::generate(), EntityKeypair::generate());
+        let r = 0x55;
+        assert_eq!(
+            fold.apply(sign_res(&kp_b, 0xB, 1, r, activated(0xA, 1)))
+                .unwrap(),
+            ApplyOutcome::Rejected,
+            "over no entry"
+        );
+
+        // A commits acquisition 2 and releases it.
+        fold.apply(sign_res(&kp_a, 0xA, 2, r, activated(0xA, 2)))
+            .unwrap();
+        assert_eq!(
+            fold.apply(sign_res(
+                &kp_a,
+                0xA,
+                3,
+                r,
+                ReservationState::Released { acquisition: 2 }
+            ))
+            .unwrap(),
+            ApplyOutcome::Replaced
+        );
+        for state in [
+            activated(0xA, 5),
+            activated(0xC, 5),
+            ReservationState::Reserved {
+                holder: 0xA,
+                until_unix_us: fresh_deadline_us(),
+            },
+            ReservationState::Active {
+                holder: 0xA,
+                job_id: 7,
+            },
+        ] {
+            assert_eq!(
+                fold.apply(sign_res(&kp_b, 0xB, 1, r, state.clone()))
+                    .unwrap(),
+                ApplyOutcome::Rejected,
+                "B cannot install {state:?} over A's release"
+            );
+        }
+        // B may still claim it for itself.
+        assert_eq!(
+            fold.apply(sign_res(&kp_b, 0xB, 1, r, activated(0xB, 5)))
+                .unwrap(),
+            ApplyOutcome::Replaced
+        );
     }
 
     // ----------------------------------------------------------
@@ -830,18 +929,27 @@ mod tests {
                 },
             ))
             .unwrap();
-        // First install — accepted regardless. The state-
-        // machine gate only applies to transitions; the
-        // initial baseline lands as-is. (A separate higher-
-        // level gate could refuse this; the fold runtime
-        // doesn't because the holder-vs-publisher constraint
-        // only makes sense in transition context.)
-        assert_eq!(outcome, ApplyOutcome::Inserted);
+        // Refused even as the first install: a claim of a free
+        // resource names its publisher, whether or not an entry
+        // exists yet (an absent entry and a `Free` one are the
+        // same resource state).
+        assert_eq!(outcome, ApplyOutcome::Rejected);
+        assert!(fold.query(ReservationQuery::State(r)).is_empty());
 
-        // Now publisher A tries to UPDATE to Reserved{holder=C}
-        // — illegal, A is same publisher trying to install a
-        // state whose holder is neither A nor consistent with
-        // the prior holder claim.
+        // A claims it for itself, then tries to UPDATE to
+        // Reserved{holder=C} — illegal: the same publisher
+        // installing a state whose holder is not A.
+        fold.apply(sign_res(
+            &kp,
+            0xA,
+            1,
+            r,
+            ReservationState::Reserved {
+                holder: 0xA,
+                until_unix_us: fresh_deadline_us(),
+            },
+        ))
+        .unwrap();
         let outcome = fold
             .apply(sign_res(
                 &kp,

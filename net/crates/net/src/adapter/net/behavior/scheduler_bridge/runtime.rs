@@ -120,8 +120,11 @@ impl SchedulerBridge {
         self.claims.insert(daemon_ref(task), claim);
     }
 
-    /// Clear `task`'s claim — call when the claim's `ClaimGuard` releases it. Returns the
-    /// released claim, if any. Idempotent.
+    /// Clear `task`'s claim — call when its `ClaimGuard` releases it, and
+    /// also when `ClaimGuard::run` returns `ClaimedStep::Lost`: a lost
+    /// claim left here would let a late `Started` restart the parked task
+    /// with no claim (GANG-08). Returns the cleared claim, if any.
+    /// Idempotent.
     ///
     /// A pending crash failure is NOT cleared here: only
     /// [`Self::settle_failures`] does, once the failure is folded. A
@@ -234,7 +237,10 @@ impl SchedulerBridge {
     }
 
     /// Map a daemon lifecycle signal to the workflow transition to apply
-    /// (Projection 3), or `None` for a system daemon / no-op signal. A
+    /// (Projection 3), or `None` for a system daemon, a no-op signal, or a
+    /// refused `Started` (one for a task parked `Waiting` or `Blocked` that
+    /// holds no claim; GANG-08, counted by
+    /// [`refused_starts`](Self::refused_starts)). A
     /// signal that can't imply a transition (health / saturation reports,
     /// graceful exit) returns *before* the daemon→task map is built, so the
     /// common high-frequency signals cost nothing. For a transition-bearing

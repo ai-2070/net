@@ -187,9 +187,18 @@ pub enum StepError<E> {
     /// The workflow fold did not apply the task's `start` (sequence
     /// `seq`) within [`START_CONFIRM_TIMEOUT`], or its materializer
     /// stopped. The claim was released.
+    ///
+    /// The `start` is already in the chain and applies whenever the
+    /// materializer catches up, so before the release a `wait` was
+    /// appended behind it: the chain applies in order, so the task ends
+    /// parked `Waiting`, not `Running` with no claim. `park` is that
+    /// append's failure, if it failed: the task may then still reach
+    /// `Running`, and the worker must park or fail it.
     StartUnconfirmed {
         /// The `start` append's sequence.
         seq: u64,
+        /// Why the compensating `wait` append failed, if it did.
+        park: Option<super::super::error::CortexAdapterError>,
     },
 }
 
@@ -210,7 +219,10 @@ pub enum StepError<E> {
 ///   settled task. The task is read back once the fold has applied the
 ///   start, and only `Running` returns [`Acquired::Running`]. A task
 ///   deleted or settled while the claim was taken gets its claim
-///   released and is `NotStartable`.
+///   released and is `NotStartable`. A start not applied within
+///   [`START_CONFIRM_TIMEOUT`] is followed by a `wait`, so it can never
+///   leave the task `Running` once its claim is released
+///   ([`StepError::StartUnconfirmed`]).
 ///
 /// The task **never** touches a reservation fold here: this function
 /// has none to touch. The only path to an exclusive resource is
@@ -239,9 +251,16 @@ pub async fn acquire_step<'p, P: ClaimPipeline>(
             };
             match tokio::time::timeout(START_CONFIRM_TIMEOUT, wf.wait_for_seq(seq)).await {
                 Ok(Ok(())) => {}
-                // Timed out, or the materializer stopped: the guard is
-                // dropped on the way out, which releases the claim.
-                Ok(Err(_)) | Err(_) => return Err(StepError::StartUnconfirmed { seq }),
+                // Timed out, or the materializer stopped. The `start` is
+                // still queued and would make the task `Running` with no
+                // claim once applied, so park the task behind it first:
+                // the chain applies in order, and the `wait` lands last.
+                // Then the guard is dropped on the way out, which
+                // releases the claim.
+                Ok(Err(_)) | Err(_) => {
+                    let park = wf.wait(task).err();
+                    return Err(StepError::StartUnconfirmed { seq, park });
+                }
             }
             if wf.get(task).map(|t| t.status) == Some(TaskStatus::Running) {
                 Ok(Acquired::Running(guard))
@@ -570,6 +589,8 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         let Some(proposal) = self.proposal_for(claim) else {
             return Ok(false);
         };
+        // A renewal short of a majority withdraws the ballot from the
+        // replicas that did ack it, inside `renew_through_quorum`.
         let renewed = crate::adapter::net::behavior::gang::renew_through_quorum(
             self.quorum.as_ref(),
             &self.replica_set,
@@ -594,7 +615,12 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             claim.acquisition,
         )?;
         if outcome != ClaimOutcome::Won {
+            // The replicas just re-acked a claim the fold no longer
+            // holds: withdraw it, so they do not block the island for a
+            // lease on this owner's behalf.
             self.live.remove(&claim.island);
+            self.quorum
+                .withdraw(self.replica_set.members(), &proposal.ballot);
         }
         Ok(outcome == ClaimOutcome::Won)
     }
@@ -610,7 +636,11 @@ pub enum ClaimedStep<T> {
     /// A renewal found the claim gone. The step was dropped at that
     /// renewal, so it ran no further on the resource. A successor may
     /// already hold the island, so the guard releases nothing. The
-    /// worker parks or fails the task.
+    /// worker parks or fails the task, and clears the claim from
+    /// whatever recorded it, as it does after a release: for the
+    /// scheduler bridge that is `SchedulerBridgeDriver::on_released`. A
+    /// claim left in the bridge's registry would let a late `Started`
+    /// restart the parked task with no claim (GANG-08).
     Lost,
 }
 
@@ -1006,6 +1036,80 @@ mod tests {
         drop(acquired);
         assert_eq!(pipeline.releases, 1, "its claim was released");
         assert!(wf.get(1).is_none());
+    }
+
+    /// A `start` the workflow fold never confirms is parked behind it
+    /// before the claim goes back. The `start` stays queued in the chain,
+    /// and before the fix releasing the claim left it to apply later and
+    /// make the task `Running` with no claim. Now a `wait` follows it, so
+    /// the task ends parked whenever the fold catches up.
+    ///
+    /// The fold is stalled by holding its state lock from another thread
+    /// past [`START_CONFIRM_TIMEOUT`] (so this test takes that long),
+    /// then let go, and the task's settled state is read once the fold
+    /// has applied everything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unconfirmed_start_is_parked_before_its_claim_is_released() {
+        /// Grants the claim after stalling the fold: a thread takes the
+        /// workflow state's write lock (after `acquire_step`'s pre-check
+        /// has read it) and keeps it until told to resume.
+        struct StallingPipeline {
+            state: std::sync::Arc<parking_lot::RwLock<super::super::state::WorkflowState>>,
+            staller: Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>)>,
+            releases: u32,
+        }
+        impl ClaimPipeline for StallingPipeline {
+            type Error = std::convert::Infallible;
+            async fn claim(
+                &mut self,
+                _req: &CapabilityRequirement,
+            ) -> Result<ClaimResult, Self::Error> {
+                let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+                let state = self.state.clone();
+                let handle = std::thread::spawn(move || {
+                    let _held = state.write();
+                    locked_tx.send(()).unwrap();
+                    let _ = resume_rx.recv();
+                });
+                locked_rx.recv().unwrap();
+                self.staller = Some((handle, resume_tx));
+                Ok(ClaimResult::Active(ActiveClaim::new(0xA0, 1)))
+            }
+            fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
+                self.releases += 1;
+                Ok(())
+            }
+        }
+
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F4).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let mut pipeline = StallingPipeline {
+            state: wf.state(),
+            staller: None,
+            releases: 0,
+        };
+
+        let outcome = acquire_step(&wf, &mut pipeline, 1, &requirement()).await;
+        let seq = match &outcome {
+            Err(StepError::StartUnconfirmed { seq, park: None }) => *seq,
+            other => panic!("the fold was stalled past the timeout: {other:?}"),
+        };
+        drop(outcome);
+        assert_eq!(pipeline.releases, 1, "the claim was released");
+
+        // Let the fold catch up: the queued start applies, and so does
+        // the `wait` appended right behind it.
+        let (staller, resume) = pipeline.staller.take().unwrap();
+        resume.send(()).unwrap();
+        staller.join().unwrap();
+        wf.wait_for_seq(seq + 1).await.unwrap();
+        assert_eq!(
+            wf.get(1).unwrap().status,
+            TaskStatus::Waiting,
+            "the late start must not leave the task Running without its claim"
+        );
     }
 
     /// An unknown task is not startable, and no claim is taken for it.
@@ -1837,6 +1941,48 @@ mod tests {
         assert!(
             stopped < ACTIVE_LEASE,
             "the owner stopped before the successor started"
+        );
+    }
+
+    /// A renewal that reaches only a minority withdraws the ballot from
+    /// the replicas that did ack it. The owner stops on that renewal, so
+    /// before the fix those partial acks held the island for a whole
+    /// lease on behalf of nobody.
+    #[tokio::test]
+    async fn a_renewal_short_of_a_majority_withdraws_its_partial_acks() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        let view = new_fold::<ReservationFold>();
+        let a = EntityKeypair::generate();
+        let mut owner = pipeline_on(&caps, &topo, &view, &a, &cohort);
+
+        let claim = match owner.claim(&requirement()).await.unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("three replicas commit the claim"),
+        };
+        for replica in [1, 2, 3] {
+            assert!(cohort.lock().held(replica, 0xA0).is_some());
+        }
+
+        owner.reachability().set(vec![1]);
+        assert!(
+            !owner.renew(&claim).await.unwrap(),
+            "one replica of three is no majority"
+        );
+        assert_eq!(
+            cohort.lock().held(1, 0xA0),
+            None,
+            "the replica that acked the failed renewal was told to drop it"
+        );
+        assert!(
+            cohort.lock().held(2, 0xA0).is_some(),
+            "an unreached replica keeps the lease until it runs out"
         );
     }
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-**Planned, 2026-12-13: a draft for review, not started.** This is the successor plan that [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) defers to under *Not in scope*. That plan took every High through Phases A–F. What remains is in [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md): the Mediums, the Lows, and the qualified entries whose severity or intent the audit left open. The decisions under *The design* need answers before Phase A.
+**In progress, 2026-12-13: a draft for review. Phase F1 has landed (the guard plan); no other phase has started.** This is the successor plan that [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) defers to under *Not in scope*. That plan took every High through Phases A–F. What remains is in [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md): the Mediums, the Lows, and the qualified entries whose severity or intent the audit left open. The decisions under *The design* need answers before Phase A.
 
 Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 ([`SUBP05_MIGRATION_HANDOFF_DESIGN.md`](SUBP05_MIGRATION_HANDOFF_DESIGN.md), PR #1583), NHS-02 and ANCHOR-01, which still need a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md). The SUBP-05 note is on branch `subp-05-design` until #1583 merges. Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
 

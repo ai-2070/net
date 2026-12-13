@@ -8,8 +8,10 @@
 //! answers `Answer` with the same correlation id. A renewal is the same
 //! `Propose` again. `Withdraw` tells a replica the proposer dropped a
 //! ballot (a failed commit, or a release). Every frame rides the mesh's
-//! authenticated session, and a replica only answers a proposal whose
-//! proposer is the session peer.
+//! authenticated session. A replica answers `Refuse` to a proposal whose
+//! proposer is not the session peer, and sends no `Answer` at all while
+//! it abstains after a restart or does not serve votes; the proposer
+//! counts a missing answer as no vote.
 //!
 //! Encoding: one version byte, then the postcard encoding of
 //! [`QuorumMsg`]. A frame with another version, or that does not

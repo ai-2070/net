@@ -12,8 +12,9 @@
 //! the others.
 
 use crate::adapter::net::behavior::fold::{
-    holder_of, ApplyOutcome, EnvelopeMeta, Fold, FoldError, FoldKind, IslandId, JobId, NodeId,
-    ReservationAnnouncement, ReservationFold, ReservationState, SignedAnnouncement, WireError,
+    holder_of, reservation_ttl_secs, ApplyOutcome, EnvelopeMeta, Fold, FoldError, FoldKind,
+    IslandId, JobId, NodeId, ReservationAnnouncement, ReservationFold, ReservationState,
+    SignedAnnouncement, WireError,
 };
 use crate::adapter::net::identity::EntityKeypair;
 
@@ -102,20 +103,6 @@ pub fn reserve_announcement(
 /// [`ReservationFold::DEFAULT_TTL`], so a renewal lost to a slow tick
 /// does not let the entry lapse.
 pub const ACTIVE_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The fold retention a `Reserved` entry needs to outlive its own
-/// deadline (GANG-01). The fold's default TTL is 30 s, independent of
-/// `until_unix_us`, so a 60 s reservation used to vanish at 30 s and a
-/// second claimant could take an island still reserved.
-pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
-    let now_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0);
-    let remaining_secs = until_unix_us.saturating_sub(now_us).div_ceil(1_000_000) + 1;
-    (remaining_secs > ReservationFold::DEFAULT_TTL.as_secs())
-        .then(|| u32::try_from(remaining_secs).unwrap_or(u32::MAX))
-}
 
 /// Build a signed `Activated` transition for one island — the holder
 /// running `job_id` against it under `acquisition` (GANG-06). Legal
@@ -313,16 +300,9 @@ pub fn release_acquisition(
     island: IslandId,
     acquisition: u64,
 ) -> Result<ClaimOutcome, ClaimError> {
-    let held = reservations.with_state_query(|state| {
-        state.entries.get(&island).is_some_and(|entry| {
-            matches!(
-                entry.payload.state,
-                ReservationState::Activated { holder, acquisition: held, .. }
-                    if holder == node_id && held == acquisition
-            )
-        })
-    });
-    if !held {
+    // Live, as for a renewal: an entry past its expiry has lapsed even
+    // before the sweeper removes it, and its owner releases nothing.
+    if !holds_live_acquisition(reservations, node_id, island, acquisition) {
         return Ok(ClaimOutcome::Lost);
     }
     let ann = sign_state(
@@ -675,5 +655,40 @@ mod tests {
             renew_active_island(&fold, &kp, node, 5, 0x20, 7, 2).unwrap(),
             ClaimOutcome::Lost
         );
+    }
+
+    /// GANG-06 follow-up: an acquisition whose entry has lapsed, but that
+    /// the sweeper has not removed yet, is not released. Before the fix
+    /// the release preflight skipped the expiry check, so a lapsed owner
+    /// signed a release and was told `Won`.
+    #[test]
+    fn a_lapsed_acquisition_is_not_released() {
+        let fold = new_reservations();
+        let kp = EntityKeypair::generate();
+        let node = kp.entity_id().node_id();
+        // Retained for zero seconds: lapsed the moment it lands.
+        let lapsed = sign_state(
+            &kp,
+            node,
+            1,
+            0x10,
+            ReservationState::Activated {
+                holder: node,
+                job_id: 7,
+                acquisition: 1,
+            },
+            Some(0),
+        )
+        .unwrap();
+        fold.apply(lapsed).unwrap();
+        let generation = || fold.with_state_query(|s| s.entries.get(&0x10).map(|e| e.generation));
+        assert_eq!(generation(), Some(1), "the lapsed entry is still stored");
+
+        assert_eq!(
+            release_acquisition(&fold, &kp, node, 2, 0x10, 1).unwrap(),
+            ClaimOutcome::Lost,
+            "a lapsed owner releases nothing"
+        );
+        assert_eq!(generation(), Some(1), "and signs nothing over the entry");
     }
 }

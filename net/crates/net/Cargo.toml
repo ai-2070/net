@@ -566,6 +566,13 @@ required-features = ["net"]
 name = "stream_send_admission"
 required-features = ["net", "fixtures"]
 
+# The live gang quorum (tests/gang_quorum_rpc.rs) ends each fresh replica's
+# restart abstention with `GangReplica::end_abstention`, which exists only
+# behind `fixtures`: in production the abstention is a safety property.
+[[test]]
+name = "gang_quorum_rpc"
+required-features = ["net", "cortex", "fixtures"]
+
 [[bench]]
 name = "stream_admission"
 harness = false

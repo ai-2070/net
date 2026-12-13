@@ -139,12 +139,9 @@ fn requirement() -> CapabilityRequirement {
 }
 
 /// A pipeline proposing from `node` to `replicas` over the live
-/// subprotocol.
-fn pipeline(node: &Arc<MeshNode>, replicas: &[u64]) -> GangClaimPipeline<'static> {
-    // The pipeline borrows the node's folds and identity for its whole
-    // life; leaking one Arc per pipeline keeps the test free of
-    // self-referential plumbing.
-    let node: &'static Arc<MeshNode> = Box::leak(Box::new(node.clone()));
+/// subprotocol. It borrows the node's folds and identity, so it lives no
+/// longer than the node.
+fn pipeline<'n>(node: &'n Arc<MeshNode>, replicas: &[u64]) -> GangClaimPipeline<'n> {
     let quorum: Arc<dyn QuorumTransport> = node.clone();
     GangClaimPipeline::with_quorum(
         GangClaimContext {
@@ -196,16 +193,22 @@ async fn a_claim_commits_renews_and_releases_through_real_votes() {
     );
 
     owner.release(&claim).unwrap();
-    // The withdraw is fire-and-forget; give it a moment on loopback.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The withdraw is fire-and-forget, so retry the next claim until it
+    // lands, well inside the 30 s lease the replicas would otherwise
+    // hold: committing before the lease is over proves the withdraw
+    // reached them.
     let mut next = pipeline(&b, &replicas);
-    assert!(
-        matches!(
-            next.claim(&requirement()).await.unwrap(),
-            ClaimResult::Active(_)
-        ),
-        "a released island is open to another node at once"
-    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let ClaimResult::Active(_) = next.claim(&requirement()).await.unwrap() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a released island is open to another node long before its lease ends"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The gang plan's brutal test #3 over the live subprotocol. Five nodes:

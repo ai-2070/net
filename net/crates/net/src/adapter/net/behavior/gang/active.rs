@@ -198,6 +198,13 @@ impl ReplicaCohort {
             .unwrap_or(0)
     }
 
+    /// The proposal one replica holds for `island`, as `(holder,
+    /// acquisition)`, whether or not it has lapsed. Test-only.
+    #[cfg(test)]
+    pub(crate) fn held(&self, replica: NodeId, island: IslandId) -> Option<(NodeId, u64)> {
+        self.fences.get(&replica).and_then(|f| f.held(island))
+    }
+
     /// Advance one replica's fence for `island` to `epoch`, holding no
     /// proposal. Test-only.
     #[cfg(test)]
@@ -319,8 +326,14 @@ impl GangReplica {
         self.fence.lock().highest_witnessed(island)
     }
 
-    /// End the restart abstention now. Test and operator hook: a replica
-    /// that knows it holds no lease (a fresh cluster) may vote at once.
+    /// End the restart abstention now. Test hook: a replica in a fresh
+    /// test cluster holds no lease and may vote at once.
+    ///
+    /// Only compiled for tests and the `fixtures` feature. In production
+    /// the abstention is what keeps a restarted replica from voting for a
+    /// successor while the previous owner's lease is still live, so
+    /// nothing outside a test may end it early.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn end_abstention(&self) {
         *self.abstain_until.lock() = tokio::time::Instant::now().into_std();
     }
@@ -467,22 +480,31 @@ pub async fn commit_active(
     }
 
     // Quorum reached → apply the Active (epoch rides the generation).
-    let ann = activate_announcement(
+    let applied = activate_announcement(
         claimant.keypair,
         claimant.node_id,
         epoch,
         island,
         job_id,
         epoch,
-    )?;
-    match claimant.reservations.apply(ann)? {
-        ApplyOutcome::Inserted | ApplyOutcome::Replaced => Ok(ActiveCommitOutcome::Committed),
+    )
+    .map_err(ClaimError::from)
+    .and_then(|ann| Ok(claimant.reservations.apply(ann)?));
+    match applied {
+        Ok(ApplyOutcome::Inserted | ApplyOutcome::Replaced) => Ok(ActiveCommitOutcome::Committed),
         // We gathered a quorum but no longer hold the Reserved — a
         // takeover landed first. No compute starts, and the replicas
         // drop the proposal they acked.
-        ApplyOutcome::Rejected => {
+        Ok(ApplyOutcome::Rejected) => {
             quorum.withdraw(&acked, &proposal.ballot);
             Ok(ActiveCommitOutcome::LostReservation)
+        }
+        // Signing or applying the Active failed: nothing was committed,
+        // so the replicas that acked must not hold the island for a
+        // lease either.
+        Err(err) => {
+            quorum.withdraw(&acked, &proposal.ballot);
+            Err(err)
         }
     }
 }
@@ -499,6 +521,10 @@ pub async fn commit_active(
 /// without re-proving authority; one that does not must be shown the
 /// original authority again.
 ///
+/// A renewal short of a majority withdraws the ballot from the replicas
+/// that acked it: the owner stops on `false`, so those partial leases
+/// would otherwise block a successor for a lease on behalf of nobody.
+///
 /// [`ACTIVE_LEASE`]: super::quorum::ACTIVE_LEASE
 pub async fn renew_through_quorum(
     quorum: &dyn QuorumTransport,
@@ -508,12 +534,17 @@ pub async fn renew_through_quorum(
     view: &Fold<ReservationFold>,
 ) -> bool {
     let mut witness = QuorumWitness::new(set);
+    let mut acked = Vec::new();
     for (replica, vote) in quorum.solicit(reachable, proposal, view).await {
-        if vote == Vote::Ack {
-            witness.record_ack(replica);
+        if vote == Vote::Ack && witness.record_ack(replica) {
+            acked.push(replica);
         }
     }
-    witness.has_quorum()
+    if witness.has_quorum() {
+        return true;
+    }
+    quorum.withdraw(&acked, &proposal.ballot);
+    false
 }
 
 #[cfg(test)]

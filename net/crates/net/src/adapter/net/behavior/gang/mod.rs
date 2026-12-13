@@ -1144,8 +1144,10 @@ mod tests {
             release_acquisition(&reservations, &kp, node, 3, island, 2).unwrap(),
             ClaimOutcome::Won,
         );
-        assert!(reservations.query(ReservationQuery::State(island))[0]
-            .1
-            .is_free());
+        assert_eq!(
+            reservations.query(ReservationQuery::State(island))[0].1,
+            ReservationState::Released { acquisition: 2 },
+            "the release names the acquisition it frees"
+        );
     }
 }

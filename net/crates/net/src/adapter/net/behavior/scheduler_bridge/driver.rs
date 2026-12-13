@@ -215,8 +215,10 @@ impl SchedulerBridgeDriver {
         self.bridge.lock().on_running(task, claim);
     }
 
-    /// Release a claim — call when the claim's `ClaimGuard` releases it. Returns the released
-    /// claim, if any.
+    /// Clear a claim — call when its `ClaimGuard` releases it, and also
+    /// when `ClaimGuard::run` returns `ClaimedStep::Lost` (see
+    /// [`SchedulerBridge::on_released`]). Returns the cleared claim, if
+    /// any.
     pub fn on_released(&self, task: TaskId) -> Option<ActiveClaim> {
         self.bridge.lock().on_released(task)
     }

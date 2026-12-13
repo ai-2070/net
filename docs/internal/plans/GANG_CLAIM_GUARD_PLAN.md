@@ -132,13 +132,13 @@ A proposal is `{ island, epoch, holder, acquisition, authority }`. `authority` i
 2. **One proposal per term (GANG-10).** No proposal is accepted for the island, or the accepted one has expired, or the incoming one is the same proposal (`holder` and `acquisition` equal: a retry or a renewal). A different proposal at an equal epoch is refused, which is GANG-10's double commit. A higher epoch from a different holder is refused while the accepted lease is live: only expiry or a matching `Released` clears it.
 3. **Monotonic epoch.** `epoch` is not below the highest the replica has witnessed for the island.
 
-A refusal carries the replica's highest witnessed epoch. A proposer with valid authority retries once at `max(highest) + 1`. That is the recovery path GANG-07 asks for, and it replaces the per-pipeline epoch seed (`with_generation`), which never worked across leaders (review #4). A replica that sees a matching `Released` in its fold clears the accepted proposal early, so the next owner need not wait out the lease.
+A refusal carries the replica's highest witnessed epoch. A proposer with valid authority retries once at `max(highest) + 1`. That is the recovery path GANG-07 asks for, and it replaces the per-pipeline epoch seed (`with_generation`) as the fence's recovery, which never worked across leaders (review #4). The constructor itself stays, for the generation seed (G6). A replica that sees a matching `Released` in its fold clears the accepted proposal early, so the next owner need not wait out the lease.
 
 ### Renewal is execution fencing
 
 `ClaimGuard::run` renews through the same vote: the same proposal, re-acked. On a majority ack, the owner applies the renewal to its fold, as today. If the majority refuses, or no majority answers within the ack timeout, the result is `Lost`, and the step is dropped. A replica's acceptance expires `ACTIVE_LEASE` after the last ack it gave.
 
-No overlap needs no synchronized clocks, only bounded clock drift. Let `t` be the owner's last successful renewal. The owner stops by `t + ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT`. Every acking replica acked after the owner sent the renewal, so it will not accept a successor before `t + ACTIVE_LEASE`. The plan requires `ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT` well below `ACTIVE_LEASE`: 10 s plus 2 s against 30 s, with the margin covering clock-rate drift. A witness checks the arithmetic (slice G6).
+No overlap needs no synchronized clocks, only bounded clock drift. Let `t` be the time the owner sent its last renewal that a majority acked. The owner stops by `t + ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT`: its next renewal is due one interval after `t`, and it gives up on it one ack timeout later. Every acking replica acked after `t`, since the ack answers that send, and holds the lease `ACTIVE_LEASE` from its own ack, so it will not accept a successor before `t + ACTIVE_LEASE`. The plan requires `ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT` well below `ACTIVE_LEASE`: 10 s plus 2 s against 30 s, with the margin covering clock-rate drift. A witness checks the arithmetic (slice G6).
 
 ### The live quorum-ack RPC
 
@@ -153,11 +153,11 @@ No overlap needs no synchronized clocks, only bounded clock drift. Let `t` be th
 
 ### `TaskLease` retention
 
-`TaskLease::apply` signs with the TTL that covers `until_unix_us`, through the same `reservation_ttl_secs` helper (made `pub(crate)` in `gang/claim.rs`). The default still applies to a shorter lease.
+`TaskLease::apply` signs with the TTL that covers `until_unix_us`, through the same `reservation_ttl_secs` helper, which lives beside `ReservationFold` in `fold/reservation.rs` so the task lease never imports the gang module. The default still applies to a shorter lease.
 
 ### Compatibility (breaking, decision 1)
 
-- **Rust API.** Removed: `drive_capability_step`, `StepGate`, `release_step` and `run_claimed_step`. `ClaimPipeline::claim` and `renew` become `async`. `release` takes the acquisition. `ActiveClaim`'s field becomes private. `GangClaimPipeline::with_generation` goes, because recovery replaces it. New: `ClaimGuard`, `acquire_step`, `Acquired`, `QuorumTransport`. `run_claimed_step` lands in #1582 and is removed here before it ships in a release, so nobody has to migrate off it.
+- **Rust API.** Removed: `drive_capability_step`, `StepGate`, `release_step` and `run_claimed_step`. `ClaimPipeline::claim` and `renew` become `async`. `release` takes the acquisition. `ActiveClaim`'s field becomes private. `GangClaimPipeline::with_generation` stays (see G6 above): recovery above a reported term fixes the fence side, but a restarted node still needs a seeded generation for the fold's anti-reorder. New: `ClaimGuard`, `acquire_step`, `Acquired`, `QuorumTransport`. `run_claimed_step` lands in #1582 and is removed here before it ships in a release, so nobody has to migrate off it.
 - **Wire.** Two new `ReservationState` variants and a new subprotocol. Mixed versions fail closed, as described above. There are no golden vectors for the reservation payload; slice G4 adds them to `tests/cross_lang_*`, since the payload is signed and other languages may verify it.
 - **Bindings.** None expose these functions.
 - **Behaviour.** Claims need a reachable majority of live replicas running this version. A dropped guard frees its island at once. A `Started` without a claim no longer starts anything. All three go in the release notes, with the upgrade order: every replica of an island before its proposers.

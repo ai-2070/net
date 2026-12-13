@@ -282,8 +282,11 @@ impl FenceLedger {
             .map(|held| (held.holder, held.acquisition))
     }
 
-    /// Drop whatever proposal is held for `island`: the replica's own
-    /// view shows the island free, so nobody holds it.
+    /// Drop whatever proposal is held for `island`. The caller has seen
+    /// the held acquisition end in the replica's own view: its holder
+    /// released it, freed the island, or reserved or committed it again
+    /// (`replica_vote`). An island merely shown free or held by another
+    /// node is not enough, because views diverge.
     pub fn clear(&mut self, island: IslandId) {
         self.accepted.remove(&island);
     }

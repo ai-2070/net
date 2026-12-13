@@ -39,7 +39,7 @@ pub enum LifecycleTransition {
     /// The daemon crashed / exited abnormally — fail the task's step.
     /// Applying this (`wf.fail`) drives the task to `Failed`, firing the
     /// `AfterTerminal` trigger the failure policy consumes; the worker's
-    /// the `ClaimGuard` releases the held claim as part of step cleanup.
+    /// `ClaimGuard` releases the held claim as part of step cleanup.
     FailStep(TaskId),
 }
 

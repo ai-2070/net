@@ -157,7 +157,7 @@ impl<'a> TaskLease<'a> {
         // owner can take it (GANG-01's cause, in this helper).
         let ttl_secs = match state {
             ReservationState::Reserved { until_unix_us, .. } => {
-                crate::adapter::net::behavior::gang::claim::reservation_ttl_secs(until_unix_us)
+                crate::adapter::net::behavior::fold::reservation_ttl_secs(until_unix_us)
             }
             _ => None,
         };
