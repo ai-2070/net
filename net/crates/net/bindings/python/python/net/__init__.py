@@ -132,6 +132,16 @@ else:
         ]
     )
 
+# Declarative views. A separate try block, for the same reason as the
+# nRPC block below: a wheel built with cortex but before the view
+# landed still exposes the rest of the cortex surface.
+try:
+    from ._net import ViewAdapter, ViewWatchIter
+except ImportError:
+    pass
+else:
+    __all__.extend(["ViewAdapter", "ViewWatchIter"])
+
 # nRPC surface (Phase B3). Separate try block from the broader
 # cortex import above so a wheel built with cortex but BEFORE the
 # B3 surface landed (e.g. an upgrade-in-progress install) still

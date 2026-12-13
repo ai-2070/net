@@ -53,6 +53,8 @@ typedef struct net_shard_group_s     net_shard_group_t;
 typedef struct net_trigger_engine_s  net_trigger_engine_t;
 typedef struct net_memories_adapter_s net_memories_adapter_t;
 typedef struct net_memories_watch_s  net_memories_watch_t;
+typedef struct net_view_adapter_s    net_view_adapter_t;
+typedef struct net_view_watch_s      net_view_watch_t;
 
 /* ---- Redex manager ---- */
 net_redex_t* net_redex_new(const char* persistent_dir);
@@ -313,6 +315,91 @@ int  net_memories_snapshot_and_watch(net_memories_adapter_t* handle,
 int  net_memories_watch_next(net_memories_watch_t* cursor, uint32_t timeout_ms,
                              char** out_json, size_t* out_len);
 void net_memories_watch_free(net_memories_watch_t* cursor);
+
+/* ---- Views: a keyed read model described as data ----
+ *
+ * A view folds a channel of JSON events into one row per key. It is
+ * described by `config_json` (a key plus named reducers; see the docs)
+ * and folded in Rust: no caller code runs inside it.
+ *
+ * Row keys cross this ABI as `key_json`: a JSON array of strings, one
+ * per key component, or NULL for a view declared without a key. Rows
+ * come back as JSON objects; a row that does not exist is the JSON text
+ * `null`. Every `char** out_json` is freed with net_free_string.
+ *
+ * Open returns 0; -3 (NET_ERR_INVALID_JSON) when the config is rejected;
+ * -103 (NET_ERR_REDEX) for a bad channel name; -101
+ * (NET_ERR_CORTEX_FOLD) if the open failed, which includes a snapshot
+ * taken under a different config. `out_error` may be NULL; when it is
+ * not, it receives a message for those failures (free with
+ * net_free_string) and NULL otherwise. */
+int  net_view_adapter_open(net_redex_t* redex, const char* channel,
+                           uint64_t origin_hash, const char* config_json,
+                           int persistent, net_view_adapter_t** out_handle,
+                           char** out_error);
+/* `state_bytes` / `state_len` / `last_seq` / `has_last_seq` are what
+ * net_view_snapshot returned for the SAME channel and config. */
+int  net_view_adapter_open_from_snapshot(net_redex_t* redex, const char* channel,
+                                         uint64_t origin_hash,
+                                         const char* config_json, int persistent,
+                                         const uint8_t* state_bytes,
+                                         size_t state_len, uint64_t last_seq,
+                                         int has_last_seq,
+                                         net_view_adapter_t** out_handle,
+                                         char** out_error);
+int  net_view_adapter_close(net_view_adapter_t* handle);
+void net_view_adapter_free(net_view_adapter_t* handle);
+int  net_view_channel_hash(net_view_adapter_t* handle, uint64_t* out_hash);
+/* 1 while the fold runs; 0 once it has stopped (after a close, or after
+ * "on_error": "stop" halted it); negative on error. */
+int  net_view_is_running(net_view_adapter_t* handle);
+/* Append one event given as JSON text. -3 (NET_ERR_INVALID_JSON) if the
+ * text is not JSON; -100 (NET_ERR_CORTEX_CLOSED) after a close; -101
+ * (NET_ERR_CORTEX_FOLD) for any other failure. After "on_error": "stop"
+ * halted the fold, the append still succeeds (0) but is never folded:
+ * check net_view_is_running, or wait with net_view_wait_for_seq (-106). */
+int  net_view_ingest(net_view_adapter_t* handle, const char* payload_json,
+                     uint64_t* out_seq);
+int  net_view_get(net_view_adapter_t* handle, const char* key_json,
+                  char** out_json, size_t* out_len);
+/* Rows in key order as [{"key":[...],"row":{...}}, ...]. `options_json`
+ * is NULL for every row, or {"prefix":[...],"after":[...],"limit":N}
+ * with any of the three; an unknown member is -3. */
+int  net_view_list(net_view_adapter_t* handle, const char* options_json,
+                   char** out_json, size_t* out_len);
+int  net_view_count(net_view_adapter_t* handle, uint64_t* out_count);
+/* {"applied":N,"payload_errors":N,"key_errors":N,"type_errors":N,
+ *  "overflow_errors":N,"cap_drops":N,"last_error_seq":N|null} */
+int  net_view_stats(net_view_adapter_t* handle, char** out_json, size_t* out_len);
+/* The config in canonical form: defaults filled in, keys sorted. */
+int  net_view_config_json(net_view_adapter_t* handle, char** out_json,
+                          size_t* out_len);
+/* State plus the log position it reflects. Free the bytes with
+ * net_view_free_snapshot, passing the same (bytes, len).
+ * *out_has_last_seq is 0 when no event had been folded. */
+int  net_view_snapshot(net_view_adapter_t* handle, uint8_t** out_bytes,
+                       size_t* out_len, uint64_t* out_last_seq,
+                       int* out_has_last_seq);
+void net_view_free_snapshot(uint8_t* bytes, size_t len);
+/* timeout_ms 0 waits indefinitely. 0, 1 (NET_ERR_TIMEOUT) or -106
+ * (NET_ERR_FOLD_STOPPED). */
+int  net_view_wait_for_seq(net_view_adapter_t* handle, uint64_t seq,
+                           uint32_t timeout_ms);
+/* Read-your-writes; timeout_ms 0 POLLS once. Return codes as for
+ * net_tasks_wait_for_token. */
+int  net_view_wait_for_token(net_view_adapter_t* handle, uint64_t origin_hash,
+                             uint64_t channel_hash, uint64_t seq,
+                             uint32_t timeout_ms);
+/* Follow one row. The first net_view_watch_next returns the row as it
+ * is now; later calls return it each time it changes. timeout_ms 0
+ * waits indefinitely. 0, 1 (NET_ERR_TIMEOUT), or 2
+ * (NET_ERR_STREAM_ENDED) once the view's fold has stopped (after a
+ * close, or "on_error": "stop"). Free the cursor with net_view_watch_free. */
+int  net_view_watch(net_view_adapter_t* handle, const char* key_json,
+                    net_view_watch_t** out_cursor);
+int  net_view_watch_next(net_view_watch_t* cursor, uint32_t timeout_ms,
+                         char** out_json, size_t* out_len);
+void net_view_watch_free(net_view_watch_t* cursor);
 
 /* ---- NetDb (cross-adapter bundle) ----
  *

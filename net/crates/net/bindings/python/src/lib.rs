@@ -4535,6 +4535,8 @@ fn _net(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<cortex::PyAsyncMemoryWatchIter>()?;
         #[cfg(feature = "tool")]
         m.add_class::<cortex::PyAsyncToolWatchIter>()?;
+        m.add_class::<cortex::PyViewAdapter>()?;
+        m.add_class::<cortex::PyViewWatchIter>()?;
         m.add_class::<cortex::PyNetDb>()?;
         m.add("CortexError", m.py().get_type::<cortex::CortexError>())?;
         m.add("NetDbError", m.py().get_type::<cortex::NetDbError>())?;

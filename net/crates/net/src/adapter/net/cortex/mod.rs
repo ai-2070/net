@@ -37,6 +37,8 @@ pub mod memories;
 #[cfg(feature = "cortex")]
 pub mod tasks;
 #[cfg(feature = "cortex")]
+pub mod view;
+#[cfg(feature = "cortex")]
 pub mod workflow;
 
 #[cfg(feature = "tool")]

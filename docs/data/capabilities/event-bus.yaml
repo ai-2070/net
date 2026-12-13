@@ -557,6 +557,37 @@ operations:
       evidence:
       - net/crates/net/examples/c/aggregator.c
       gap: 'The fold-query and registry clients are client-side only, and serving them is the aggregator daemon''s job, which no C program can stand up. aggregator.c checks their error contract against a peer that serves neither; a successful query is not exercised from C.'
+- operation: CortEX views — a keyed read model described as data
+  bindings:
+    Rust:
+      status: supported
+      anchor: ViewAdapter
+    Node / TS:
+      status: supported
+      anchor: ViewAdapter
+    Python:
+      status: supported
+      anchor: ViewAdapter
+    Go:
+      status: supported
+      anchor: OpenView
+    C:
+      status: partial
+      anchor: net_view_adapter_open
+      gap: 'The 19 net_view_* entry points are driven end to end by Rust tests through the C ABI and by the Go binding''s tests, but no C program calls them yet.'
+- operation: CortEX custom folds — your own fold code
+  bindings:
+    Rust:
+      status: supported
+      anchor: RedexFold
+    Node / TS:
+      status: not exposed
+    Python:
+      status: not exposed
+    Go:
+      status: not exposed
+    C:
+      status: not exposed
 - operation: MeshDB — federated queries
   bindings:
     Rust:

@@ -2,7 +2,7 @@
 
 CortEX takes a RedEX tail and folds each event into an **in-memory state struct**. The state lives in your process; queries are direct memory access (sub-microsecond on M1-class hardware), not a network round-trip. It's what you reach for when "I want SQLite-shaped queries over the event stream" or "I want to subscribe to changes to a derived state" — the substrate's answer to materialized views, but local.
 
-Two adapters ship in-tree: **`TasksAdapter`** (id + title + status + created/updated timestamps) and **`MemoriesAdapter`** (id + content + tags + source + pinned flag). Every binding has both. A custom adapter is Rust-only: `CortexAdapter::open(&redex, &channel, redex_config, adapter_config, fold, initial_state)` with your own `State` and a `RedexFold<State>` impl. The TypeScript, Python, Go and C bindings do not expose `CortexAdapter`.
+Two adapters ship in-tree: **`TasksAdapter`** (id + title + status + created/updated timestamps) and **`MemoriesAdapter`** (id + content + tags + source + pinned flag). Every binding has both, and every binding has **`ViewAdapter`**, a keyed read model over JSON events that you describe as data instead of writing a fold (see **Views** below). A custom adapter with your own fold code is Rust-only: `CortexAdapter::open(&redex, &channel, redex_config, adapter_config, fold, initial_state)` with your own `State` and a `RedexFold<State>` impl. The TypeScript, Python, Go and C bindings do not expose `CortexAdapter`.
 
 If you want both models under one handle, see **NetDB** at the end.
 
@@ -24,6 +24,7 @@ If you want both models under one handle, see **NetDB** at the end.
 
 | Need | Use |
 |---|---|
+| "One row per key, built from JSON events" (counters, latest status, totals, recent history) | `ViewAdapter` with a config — every binding, no fold to write |
 | "I want SQLite-shaped queries on the event stream" | `CortexAdapter<MyState>` with a custom fold + indexed state (Rust) |
 | "I want to react to changes in derived state" | `snapshot_and_watch` on a typed adapter, or `as_cortex().changes()` / `changes_with_lag()` (Rust) |
 | "Tasks list / memories list with status filters" | `TasksAdapter` / `MemoriesAdapter` directly |
@@ -226,6 +227,50 @@ net_redex_free(redex);
 
 ---
 
+## Views — a read model described as data
+
+`ViewAdapter` folds a channel of **JSON** events into one row per key. You give it a config; the fold runs in the Rust core and no caller code runs inside it, which is why TypeScript, Python, Go and C all have it.
+
+```json
+{
+  "key": "/order",
+  "fields": {
+    "status":  { "op": "last", "path": "/status" },
+    "events":  { "op": "count" },
+    "total":   { "op": "sum", "path": "/amount" },
+    "history": { "op": "append", "path": "/status", "cap": 50 }
+  },
+  "delete_when": { "path": "/status", "equals": "deleted" }
+}
+```
+
+| Binding | Open | Write | Read |
+|---|---|---|---|
+| Rust (`net_sdk::cortex`) | `ViewAdapter::open(&redex, &channel, origin, ViewConfig::from_json(text)?).await` | `ingest(&value)` / `ingest_json(text)` | `get(&["o1"])`, `list(&ViewListOptions { .. })`, `watch(&key)`, `stats()` |
+| TypeScript (`@net-mesh/sdk`) | `await ViewAdapter.open(redex, channel, originHash, config)` | `ingest(event)` | `get(key)`, `list({ prefix, after, limit })`, `await watch(key)`, `stats()` |
+| Python (`net`) | `ViewAdapter.open(redex, channel, origin_hash, config)`; `net_sdk.cortex.view_cm` closes on exit | `ingest(obj)` / `ingest_json(text)` | `get(key)`, `list(prefix=, after=, limit=)`, `watch(key)`, `stats()` |
+| Go | `net.OpenView(redex, channel, originHash, config, persistent)` | `Ingest(v)` / `IngestJSON(text)` | `Get(key...)`, `GetInto(&dst, key...)`, `List(&net.ViewListOptions{..})`, `Watch(ctx, key...)`, `Stats()` |
+| C (`net_cortex.h`) | `net_view_adapter_open(redex, channel, origin, config_json, persistent, &view, &err)` | `net_view_ingest(view, json, &seq)` | `net_view_get` / `net_view_list` / `net_view_watch` + `net_view_watch_next` + `net_view_watch_free` / `net_view_stats`; keys are a JSON array of strings, rows are JSON text, a missing row is `null` |
+
+Read-your-writes is the same as the other adapters: every ingest returns a seq, and `wait_for_token(view.token(seq), deadline)` waits until it is visible.
+
+**Config.** `path` is a JSON Pointer (`/status`, `""` for the whole event) or `$seq` / `$origin` / `$dispatch`. `key` is one path or an array (composite key); omit it for a single row. Reducers (`op`): `last`, `first`, `count` (no path), `sum` (integer; `"as": "float"` to accept any number), `min`, `max`, `append` and `set` (both need `cap`). `when` (view-level or per field) and `delete_when` take a predicate: `{path, equals}`, `{path, in: [..]}`, `{path, exists: bool}`, `{not: p}`, `{all: [..]}`, `{any: [..]}`. The config is parsed strictly: an unknown member or `op` fails the open with a message.
+
+**Key facts:**
+- **Bad events are skipped and counted, not fatal.** Non-JSON payloads and unresolvable keys skip the event; a wrong-typed or overflowing field skips only that field. `stats()` is the only trace (`payload_errors`, `key_errors`, `type_errors`, `overflow_errors`, `cap_drops`, `last_error_seq`) — monitor it. `"on_error": "stop"` halts on the first one instead.
+- **Keys are strings.** `1` and `"1"` are the same row; a float, bool, null, object or array as a key component is a key error.
+- **`sum` is integer-only by default** (exact `i64`, overflow is an error). A float is a type error unless `"as": "float"`. There is no decimal type: keep money in minor units.
+- **A delete wins.** The deleting event's fields do not run; a later event for that key starts a fresh row. No tombstones.
+- **`"envelope": "raw"`** folds a channel written with a plain RedEX `append` of JSON. The default (`"cortex"`) expects events written through the view's own `ingest` (or another CortEX ingest).
+- **A snapshot restores only under the config and the origin it was taken with**, and only onto the log it was taken from (it resumes at `last_seq + 1`).
+- **Not in NetDB.** A view opens standalone; `NetDb` bundles only tasks and memories.
+- **TypeScript rows are plain JS values**, so any integer in a row (from any field) past `Number.MAX_SAFE_INTEGER` loses precision on the way out; carry 64-bit ids as strings. Python has no async variant yet.
+- **Predicate numbers compare by value** (`1` matches `1.0`); a `set` compares by JSON text.
+- **Watches end when the fold stops** (after `close`, or a halt under `"on_error": "stop"`).
+- **What a view cannot say:** arithmetic between fields, joins across keys, computed keys, non-JSON events. Those need a Rust fold.
+
+---
+
 ## NetDB — unified query façade
 
 When you want Tasks + Memories under one handle, use NetDB. It bundles the enabled adapters behind per-model accessors and gives one snapshot/restore call for both. It takes only these two models; a custom `CortexAdapter` stays a separate handle.
@@ -275,7 +320,7 @@ let db = NetDb::builder(Redex::new()).origin(origin_hash).with_tasks().with_memo
 - **The fold loop runs on a tokio task you don't see.** If you're embedding in a non-tokio runtime, you need a tokio runtime alive in the process — the substrate uses `tokio::spawn` under the hood.
 - **Two restore semantics.** `CortexAdapter::open_from_snapshot` resumes the fold at `last_seq + 1`. The typed adapters' `open_from_snapshot` treat the snapshot as another store's: `last_seq` claims nothing about the destination log, so every event in that log folds on top of the restored state.
 - **Memory cost is `O(state_size)`, not `O(events)`.** Retention trim on the underlying RedEX file doesn't shrink the in-memory state — that's the fold's job (e.g., deleting a task removes it from state).
-- **`TasksAdapter` and `MemoriesAdapter` are concrete examples, not the whole CortEX surface.** Custom adapters (Rust only) land via `CortexAdapter::open` with your own `State` struct + `RedexFold<State>` impl. The tasks / memories source is the reference template.
+- **`TasksAdapter` and `MemoriesAdapter` are concrete examples, not the whole CortEX surface.** For keyed rows over JSON events use `ViewAdapter` (every binding). Custom adapters with your own fold code (Rust only) land via `CortexAdapter::open` with your own `State` struct + `RedexFold<State>` impl. The tasks / memories source is the reference template.
 
 ---
 

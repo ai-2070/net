@@ -12,19 +12,291 @@ that says how each event updates the state, and an adapter that wires the two
 together against a RedEX file. The application still owns event validity,
 external effects, and any recovery beyond rebuilding the fold.
 
+There are three ways to get folded state, in rising order of effort:
+
+- **The built-in adapters**, [tasks and memories](#the-two-domain-models-that-ship),
+  when one of them already is your domain.
+- **A view**, when your events are JSON and the state you want is one row per
+  key. You describe it; you do not write a fold. Every binding has it.
+- **A fold of your own**, for anything else. This is Rust-only.
+
+## Views: a read model without writing a fold
+
+Most custom read models over JSON events are the same shape: pick a key, keep
+one row per key, and accumulate a few values in it. A **view** is that shape,
+described as data. You give `ViewAdapter` a config naming the key and the
+fields; the fold runs in the Rust core and none of your code runs inside it.
+That is why every binding has it, where a hand-written fold is Rust-only.
+
+```json
+{
+  "key": "/order",
+  "fields": {
+    "status":  { "op": "last", "path": "/status" },
+    "events":  { "op": "count" },
+    "total":   { "op": "sum", "path": "/amount" },
+    "history": { "op": "append", "path": "/status", "cap": 50 }
+  },
+  "delete_when": { "path": "/status", "equals": "deleted" }
+}
+```
+
+Open a view on a channel, append events, and read rows:
+
+```rust
+use net_sdk::cortex::{ChannelName, ViewAdapter, ViewConfig};
+use std::time::Duration;
+
+let config = ViewConfig::from_json(
+    r#"{"key":"/order","fields":{
+        "status":{"op":"last","path":"/status"},
+        "total":{"op":"sum","path":"/amount"}}}"#,
+)?;
+let channel = ChannelName::new("app/orders")?;
+let orders = ViewAdapter::open(&redex, &channel, origin_hash, config).await?;
+
+let seq = orders.ingest_json(
+    r#"{"order":"o1","status":"placed","amount":40}"#,
+)?;
+orders
+    .wait_for_token(orders.token(seq), Duration::from_secs(1))
+    .await?;
+let row = orders.get(&["o1"]); // Some({"status":"placed","total":40})
+```
+
+```typescript
+import { ViewAdapter } from '@net-mesh/sdk';
+
+const orders = await ViewAdapter.open(redex, 'app/orders', originHash, {
+  key: '/order',
+  fields: {
+    status: { op: 'last', path: '/status' },
+    total: { op: 'sum', path: '/amount' },
+  },
+});
+
+const seq = orders.ingest({ order: 'o1', status: 'placed', amount: 40 });
+await orders.waitForToken(orders.token(seq), 1000);
+const row = orders.get('o1'); // { status: 'placed', total: 40 }
+```
+
+```python
+from net import ViewAdapter
+
+orders = ViewAdapter.open(redex, "app/orders", origin_hash, {
+    "key": "/order",
+    "fields": {
+        "status": {"op": "last", "path": "/status"},
+        "total": {"op": "sum", "path": "/amount"},
+    },
+})
+
+seq = orders.ingest({"order": "o1", "status": "placed", "amount": 40})
+orders.wait_for_token(orders.token(seq))
+row = orders.get("o1")  # {'status': 'placed', 'total': 40}
+```
+
+```go
+orders, err := net.OpenView(redex, "app/orders", originHash, map[string]any{
+    "key": "/order",
+    "fields": map[string]any{
+        "status": map[string]any{"op": "last", "path": "/status"},
+        "total":  map[string]any{"op": "sum", "path": "/amount"},
+    },
+}, false)
+if err != nil {
+    return err
+}
+defer orders.Close()
+
+seq, err := orders.Ingest(map[string]any{
+    "order": "o1", "status": "placed", "amount": 40,
+})
+if err != nil {
+    return err
+}
+if err := orders.WaitForToken(orders.Token(seq), time.Second); err != nil {
+    return err
+}
+row, ok, err := orders.Get("o1") // {"status":"placed","total":40}
+```
+
+`open` replays what is already in the channel and returns caught up. The config
+is validated strictly: an unknown member, an unknown `op` or a missing `cap`
+fails the open with a message saying which.
+
+### What a config can say
+
+A **path** is a JSON Pointer into the event (`/status`, `/items/0/sku`, or the
+empty string for the whole event), or one of three reserved names for the event
+itself: `$seq` (its log sequence), `$origin` (the producer's origin hash, as a
+decimal string) and `$dispatch` (the event's dispatch byte). There is no
+timestamp: a producer that wants one writes it into the event.
+
+**`key`** is one path or an array of paths. Each component becomes a string, so
+the number `1` and the string `"1"` name the same row. Leave `key` out for a
+view with a single row.
+
+**`fields`** names what each row holds:
+
+| `op` | The field holds | Notes |
+| --- | --- | --- |
+| `last` | The most recent value at the path | Any JSON value. |
+| `first` | The first value seen | Never overwritten. |
+| `count` | How many events matched | Takes no path. |
+| `sum` | A running total | Integers only, exact to 64 bits; add `"as": "float"` to total any number. |
+| `min`, `max` | The smallest / largest | All numbers, or all strings. |
+| `append` | The last `cap` values, oldest first | `cap` is required. |
+| `set` | The distinct values, up to `cap` | `cap` is required. |
+
+**`when`**, on the view or on one field, restricts it to matching events. It is
+how one view reads a channel carrying several kinds of event:
+
+```json
+{ "path": "/type", "equals": "paid" }
+{ "path": "/type", "in": ["placed", "paid"] }
+{ "path": "/refund", "exists": true }
+{ "not": { "path": "/test", "equals": true } }
+{ "all": [ { "path": "/type", "equals": "paid" },
+           { "any": [ { "path": "/vip", "exists": true },
+                      { "path": "/amount", "equals": 0 } ] } ] }
+```
+
+**`delete_when`** removes the row. The deleting event's fields do not run, and a
+later event for the same key starts a fresh row with counts from zero.
+
+Deliberately missing: arithmetic between fields, joins across keys, and computed
+keys. A read model that needs those is a program, and that is what a Rust fold
+is for.
+
+### Bad events are skipped and counted
+
+A view does not stop because one producer sent something it cannot use. An event
+that is not JSON, or whose key does not resolve, is skipped. A field whose value
+has the wrong type (a `sum` over a string) or would overflow is skipped on its
+own, and the event's other fields still apply. Each of these is counted, and the
+counters are the only trace they leave, so watch them:
+
+```rust
+let stats = orders.stats();
+if stats.errors() > 0 {
+    warn!(?stats, "the orders view skipped events");
+}
+```
+
+```typescript
+const stats = orders.stats();
+if (stats.typeErrors > 0n || stats.keyErrors > 0n) {
+  console.warn('the orders view skipped events', stats);
+}
+```
+
+```python
+stats = orders.stats()
+if stats["type_errors"] or stats["key_errors"]:
+    log.warning("the orders view skipped events: %s", stats)
+```
+
+```go
+stats, err := orders.Stats()
+if err != nil {
+    return err
+}
+if stats.TypeErrors > 0 || stats.KeyErrors > 0 {
+    log.Printf("the orders view skipped events: %+v", stats)
+}
+```
+
+Set `"on_error": "stop"` to halt the view on the first such event instead. A
+halted view keeps answering reads from the state it had, and waits on it fail.
+
+### Listing, watching and snapshots
+
+Rows are ordered by key, so a composite key lists by its leading components:
+
+```rust
+use net_sdk::cortex::ViewListOptions;
+
+let page = orders.list(&ViewListOptions {
+    prefix: vec!["tenant-a".into()],
+    limit: Some(100),
+    ..Default::default()
+});
+```
+
+```typescript
+const page = orders.list({ prefix: 'tenant-a', limit: 100 });
+```
+
+```python
+page = orders.list(prefix="tenant-a", limit=100)
+```
+
+```go
+page, err := orders.List(&net.ViewListOptions{
+    Prefix: []string{"tenant-a"},
+    Limit:  100,
+})
+```
+
+Pass the last key of a page as `after` to get the next one.
+
+`watch` follows one row: it yields the row as it is now, then again each time it
+changes, and yields nothing-there (`None`, `null`, `nil`) when the row is absent
+or deleted.
+
+A snapshot captures the rows together with the log position they reflect, and a
+restore replays only what came after it. A snapshot opens only under the config
+it was taken with, and only under the origin that took it; anything else is
+refused, because the saved rows would mean something else or the restored view
+could reuse that origin's event numbers.
+
+A watch ends once the view's fold stops: after `close`, or when
+`"on_error": "stop"` halts it.
+
+### Reading a log that was not written for the view
+
+By default a view expects events written through its own `ingest` or another
+CortEX ingest, which prefix each event with a small header. To fold a channel
+written with a plain RedEX `append` of JSON, declare it:
+
+```json
+{ "envelope": "raw", "key": "/id", "fields": { "n": { "op": "count" } } }
+```
+
+`$origin` and `$dispatch` are not available under a raw envelope, since there is
+no header to read them from.
+
+### Limits worth knowing
+
+- Events must be JSON. A view cannot read a channel of binary payloads.
+- A snapshot resumes the log it was taken from. It is not a way to copy a view
+  to another store.
+- In TypeScript a row arrives as plain JavaScript values, so any integer in it
+  (a total, a `last` value, an id in a `set`) beyond `Number.MAX_SAFE_INTEGER`
+  loses precision on the way out. The view itself stays exact. Carry 64-bit
+  identifiers as strings.
+- Numbers in `equals` and `in` compare by value, so `1` matches `1.0`. A
+  `set` compares values by their JSON text, so it keeps `1` and `1.0` apart.
+- Python has the synchronous `ViewAdapter` only; there is no async variant yet.
+- A view is rebuilt from its log like any fold, so `count`, `sum`, `append` and
+  `set` reflect every event in it. Retention that drops old events changes what
+  a rebuilt view sees.
+
 ## The fold
 
-Writing your own fold is Rust-only. The TypeScript, Python and Go bindings expose
-the two built-in adapters described [below](#the-two-domain-models-that-ship), not
-the fold trait or the generic adapter, so this section and
-[The adapter](#the-adapter) are Rust. In Rust the fold API lives in the core crate
-(`net-mesh`, imported as `net`); `net_sdk::cortex` re-exports only the built-in
-adapters.
+Writing your own fold is Rust-only: the TypeScript, Python and Go bindings have
+the built-in adapters and [views](#views-a-read-model-without-writing-a-fold), not
+the fold trait or the generic adapter. So this section and
+[The adapter](#the-adapter) are Rust. Reach for a fold when a view cannot say what
+you need: state that is not keyed rows, events that are not JSON, or logic between
+fields. The types are re-exported from `net_sdk::cortex`, so the SDK is the only
+dependency you need.
 
 A fold is a Rust trait with one required method. Take an event, take the current state, produce the new state:
 
 ```rust
-use net::adapter::net::redex::{RedexFold, RedexEvent, RedexError};
+use net_sdk::cortex::{RedexError, RedexEvent, RedexFold};
 use serde::{Deserialize, Serialize};
 
 // Serialize + Deserialize are only needed for snapshots (see below).
@@ -62,9 +334,9 @@ The fold mutates the state in place. It's pure in spirit — the same sequence o
 `CortexAdapter` is what owns the state, drives the fold, and exposes the query surface. You construct it against a RedEX file and a fold:
 
 ```rust
-use net::adapter::net::cortex::{CortexAdapter, CortexAdapterConfig};
-use net::adapter::net::redex::RedexFileConfig;
-use net::adapter::net::channel::ChannelName;
+use net_sdk::cortex::{
+    ChannelName, CortexAdapter, CortexAdapterConfig, RedexFileConfig,
+};
 
 let adapter = CortexAdapter::open(
     &redex,
@@ -244,7 +516,8 @@ if err := <-errs; err != nil {
 A long-lived fold over a long log gets expensive to replay from genesis.
 Snapshots let you checkpoint the state and resume from the checkpoint plus the
 events that came after. For a custom adapter this is Rust-only, like the adapter
-itself:
+itself (a view snapshots in every binding; see
+[above](#listing-watching-and-snapshots)):
 
 ```rust
 let (state_bytes, last_seq) = adapter.snapshot()?;
@@ -319,13 +592,15 @@ You don't have to use them. They live alongside any folds you write yourself; Co
 ### The adapter types, by binding
 
 Both models ship as adapters you can open standalone against a `Redex`, or
-reach through a `NetDb` that composes them.
+reach through a `NetDb` that composes them. A view opens standalone only; a
+`NetDb` does not bundle it.
 
 |                         | Rust                                                  | TypeScript                                  | Python                                      | Go                                           |
 | ----------------------- | ----------------------------------------------------- | ------------------------------------------- | ------------------------------------------- | -------------------------------------------- |
 | Log manager             | `cortex::Redex::new()`, `.with_persistent_dir(path)`  | `new Redex(opts)`                           | `Redex(persistent_dir=None)`                | `NewRedex(dir)`                              |
 | Open tasks              | `cortex::TasksAdapter::open(&redex, origin)`          | `TasksAdapter.open(redex, originHash)`      | `TasksAdapter.open(redex, origin_hash)`     | `OpenTasks(redex, originHash, persistent)`   |
 | Open memories           | `cortex::MemoriesAdapter::open(&redex, origin)`       | `MemoriesAdapter.open(redex, originHash)`   | `MemoriesAdapter.open(redex, origin_hash)`  | `OpenMemories(redex, originHash, persistent)` |
+| Open a view             | `cortex::ViewAdapter::open(&redex, &channel, origin, config)` | `ViewAdapter.open(redex, channel, originHash, config)` | `ViewAdapter.open(redex, channel, origin_hash, config)` | `OpenView(redex, channel, originHash, config, persistent)` |
 | Compose both            | `cortex::NetDb::builder(redex)`                       | `NetDb.open(config)`                        | `NetDb.open(origin_hash=..., ...)`          | `OpenNetDb(redex, cfg)`                      |
 | Typed handles           | `db.tasks()` / `db.memories()`                        | `db.tasks` / `db.memories` (getters)        | `db.tasks` / `db.memories` (properties)     | `db.Tasks()` / `db.Memories()`               |
 | Initial result + deltas | `adapter.snapshot_and_watch(watcher)`                 | `snapshotAndWatch(filter)`                  | `snapshot_and_watch_tasks` / `..._memories` | `SnapshotAndWatch(ctx, filter)`              |
@@ -355,7 +630,8 @@ Folds can fail. An event with a bad payload, a logic bug in the fold, an underfl
 on a counter — all of these manifest as an `Err` from `apply()`. The runtime's
 response is configurable on `CortexAdapterConfig` when you open a custom adapter,
 so the choice is Rust-only; the built-in adapters run with `Stop` in every
-binding:
+binding. (A view has its own rule, which is to
+[skip and count](#bad-events-are-skipped-and-counted).)
 
 | `FoldErrorPolicy` | Behavior on `apply()` error                                                                          |
 | ----------------- | ---------------------------------------------------------------------------------------------------- |

@@ -387,6 +387,33 @@ impl<State> CortexAdapter<State> {
         }
     }
 
+    /// A future that resolves once the fold task has stopped: after
+    /// [`Self::close`], or after a fold error halted it under
+    /// `FoldErrorPolicy::Stop`. Already stopped resolves at once.
+    ///
+    /// For watchers built on [`Self::changes`]: that stream stays open
+    /// for as long as any adapter handle is alive, so it alone cannot
+    /// tell a watcher the fold has stopped.
+    pub(crate) fn stopped(&self) -> impl std::future::Future<Output = ()> + Send + 'static
+    where
+        State: Send + Sync + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        async move {
+            loop {
+                let notified = inner.notify.notified();
+                tokio::pin!(notified);
+                // Register before checking, so a stop between the check
+                // and the await is not missed.
+                notified.as_mut().enable();
+                if !inner.running.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
     /// Close the adapter. Stops the fold task (after it finishes any
     /// in-progress apply), leaves the RedEX file open so other
     /// adapters / callers can continue using it, and leaves the

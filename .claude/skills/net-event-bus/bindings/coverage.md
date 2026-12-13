@@ -108,6 +108,8 @@ A mode is written after the status: `supported · core-only`.
 | Dataforts — blobs | supported | supported | supported | supported | supported |
 | RedEX — durable log | supported | supported | supported | supported | supported |
 | CortEX folds / NetDB | supported | supported | supported | supported | partial |
+| CortEX views — a keyed read model described as data | supported | supported | supported | supported | partial |
+| CortEX custom folds — your own fold code | supported | not exposed | not exposed | not exposed | not exposed |
 | MeshDB — federated queries | supported | supported | supported | supported | supported |
 | Compute / groups / daemons | supported | supported | supported | supported | supported |
 | Deck — operator surface | supported | supported | supported | supported | partial |
@@ -153,6 +155,8 @@ should not infer one binding's API from another's.
 | Dataforts — blobs | `fetch_blob` | `fetchBlob` | `fetch_blob` | `NewMeshBlobAdapter` | `net_fetch_blob` |
 | RedEX — durable log | `redex` | `RedexFile` | `redex` | `NewRedex` | `net_redex_file_append` |
 | CortEX folds / NetDB | `cortex` | `cortex` | `netdb` | `OpenNetDb` | `net_fold_query_client_query_latest` |
+| CortEX views — a keyed read model described as data | `ViewAdapter` | `ViewAdapter` | `ViewAdapter` | `OpenView` | `net_view_adapter_open` |
+| CortEX custom folds — your own fold code | `RedexFold` | — | — | — | — |
 | MeshDB — federated queries | `meshdb` | `meshdb` | `meshdb` | `MeshDB` | `net_meshdb_decode_payload_json` |
 | Compute / groups / daemons | `groups` | `groups` | `daemon_count` | `Groups` | `net_compute_fork_group_fork_count` |
 | Deck — operator surface | `deck` | `deck` | `deck` | `Deck` | `net_deck_admin_cordon` |
@@ -191,6 +195,7 @@ per-function record behind this is `net/crates/net/tests/c_abi/SURFACE.md`.
 | Dataforts — blobs | supported | `transfer.c`, `objectstore.c` | — |
 | RedEX — durable log | supported | `eventlog.c`, `jobqueue.c` | — |
 | CortEX folds / NetDB | partial | `aggregator.c` | The fold-query and registry clients are client-side only, and serving them is the aggregator daemon's job, which no C program can stand up. aggregator.c checks their error contract against a peer that serves neither; a successful query is not exercised from C. |
+| CortEX views — a keyed read model described as data | partial | — | The 19 net_view_* entry points are driven end to end by Rust tests through the C ABI and by the Go binding's tests, but no C program calls them yet. |
 | MeshDB — federated queries | supported | `meshdb.c` | — |
 | Compute / groups / daemons | supported | `compute.c` | — |
 | Deck — operator surface | partial | `deck.c` | A C deck client attaches no operator registry (net_deck_client_new takes none), so a signed ICE commit takes the unsigned admin path: it is neither verified nor attributed to its signers. |
