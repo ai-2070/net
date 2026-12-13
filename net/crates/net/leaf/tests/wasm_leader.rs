@@ -1072,26 +1072,33 @@ async fn the_stored_identity_is_stable_and_encrypted_under_a_non_extractable_key
 #[wasm_bindgen_test]
 async fn the_generation_counter_is_monotonic_and_fences_a_stale_holder() {
     let db = unique("generation-db");
+    let scope = unique("generation-scope");
     let vault = IdentityVault::open(&db).await.expect("open");
 
     assert_eq!(
-        vault.current_generation().await.expect("read"),
+        vault.current_generation(&scope).await.expect("read"),
         0,
         "no leader has ever held the lock"
     );
     for expected in 1..=3u64 {
-        assert_eq!(vault.next_generation().await.expect("bump"), expected);
-        assert_eq!(vault.current_generation().await.expect("read"), expected);
+        assert_eq!(vault.next_generation(&scope).await.expect("bump"), expected);
+        assert_eq!(
+            vault.current_generation(&scope).await.expect("read"),
+            expected
+        );
     }
 
     // A fresh handle on the same database — a reloaded page, or the
     // successor tab.
     let successor = IdentityVault::open(&db).await.expect("reopen");
-    assert_eq!(successor.next_generation().await.expect("bump"), 4);
+    assert_eq!(successor.next_generation(&scope).await.expect("bump"), 4);
 
-    vault.fence(4).await.expect("the current generation passes");
+    vault
+        .fence(&scope, 4)
+        .await
+        .expect("the current generation passes");
     let refused = vault
-        .fence(3)
+        .fence(&scope, 3)
         .await
         .expect_err("a superseded generation must be refused by storage");
     assert_eq!(
@@ -1105,7 +1112,7 @@ async fn the_generation_counter_is_monotonic_and_fences_a_stale_holder() {
     );
     assert_eq!(
         vault
-            .fence(5)
+            .fence(&scope, 5)
             .await
             .expect_err("nor a generation from the future"),
         LeafError::NotLeader {
@@ -1420,7 +1427,10 @@ async fn a_superseded_session_is_refused_by_the_leader_and_by_storage() {
     // stands it down and hands the lock on.
     let vault = IdentityVault::open(&db).await.expect("open");
     assert_eq!(
-        vault.next_generation().await.expect("the store moved"),
+        vault
+            .next_generation(&scope)
+            .await
+            .expect("the store moved"),
         2,
         "the store's generation moves without this tab hearing anything"
     );
@@ -1437,7 +1447,7 @@ async fn a_superseded_session_is_refused_by_the_leader_and_by_storage() {
         "the store's own move plus the successor's acquisition"
     );
     let refused = vault
-        .fence(stale)
+        .fence(&scope, stale)
         .await
         .expect_err("the resumed tab's generation must be refused");
     assert_eq!(
@@ -1448,7 +1458,7 @@ async fn a_superseded_session_is_refused_by_the_leader_and_by_storage() {
         }
     );
     vault
-        .fence(successor.generation())
+        .fence(&scope, successor.generation())
         .await
         .expect("the successor's generation is the one in force");
 
@@ -1944,7 +1954,7 @@ async fn a_leader_revalidates_its_generation_against_the_store_and_stands_down()
     // acquisition is recorded only here.
     let elsewhere = IdentityVault::open(&db).await.expect("open");
     assert_eq!(
-        elsewhere.next_generation().await.expect("bump"),
+        elsewhere.next_generation(&scope).await.expect("bump"),
         2,
         "the successor's acquisition is what the store records"
     );
@@ -1985,6 +1995,116 @@ async fn a_leader_revalidates_its_generation_against_the_store_and_stands_down()
     );
 
     leader.close();
+    settle().await;
+}
+
+/// BUG_AUDIT_2026_11_14 LEAF-01: each lock scope has its own
+/// generation, so one scope's acquisition never moves another scope's
+/// fence. Before the fix one database-wide record served every scope:
+/// scope B's acquisition moved it to 2, and scope A's leader, holding
+/// 1, failed its next revalidation.
+#[wasm_bindgen_test]
+async fn one_scopes_acquisition_does_not_move_another_scopes_fence() {
+    let db = unique("scoped-gen-db");
+    let a = unique("scoped-gen-a");
+    let b = unique("scoped-gen-b");
+    let vault = IdentityVault::open(&db).await.expect("open");
+
+    assert_eq!(vault.next_generation(&a).await.expect("a"), 1);
+    assert_eq!(
+        vault.next_generation(&b).await.expect("b"),
+        2,
+        "a scope's first generation starts above every one issued in the database"
+    );
+    assert_eq!(vault.next_generation(&a).await.expect("a again"), 3);
+
+    vault
+        .fence(&b, 2)
+        .await
+        .expect("scope A's acquisition must not move scope B's fence");
+    assert_eq!(vault.current_generation(&b).await.expect("read b"), 2);
+    vault.fence(&a, 3).await.expect("scope A's own fence");
+    assert_eq!(
+        vault
+            .fence(&a, 1)
+            .await
+            .expect_err("A's superseded generation"),
+        LeafError::NotLeader {
+            presented: 1,
+            current: Some(3)
+        },
+        "within one scope the fence still refuses a superseded holder"
+    );
+}
+
+/// LEAF-01, the upgrade: a database written before generations were
+/// scoped holds one shared record. A scope's first generation starts
+/// above it, so nothing issued before the upgrade can pass the new
+/// fence.
+#[wasm_bindgen_test]
+async fn a_scopes_first_generation_starts_above_the_pre_scoping_record() {
+    let db = unique("legacy-gen-db");
+    let scope = unique("legacy-gen-scope");
+    // Opening creates the stores; the shared record is then written as
+    // the older code wrote it.
+    let vault = IdentityVault::open(&db).await.expect("open");
+    write_shared_generation(&db, "5").await;
+
+    assert_eq!(vault.current_generation(&scope).await.expect("read"), 0);
+    assert_eq!(
+        vault.next_generation(&scope).await.expect("bump"),
+        6,
+        "the scope must start above the generation issued before scoping"
+    );
+    assert_eq!(
+        vault
+            .next_generation(&unique("legacy-gen-other"))
+            .await
+            .expect("other"),
+        7,
+        "and the shared record moves with it, which keeps an older tab fenced"
+    );
+}
+
+/// LEAF-01 end to end: two identities' leaders on one origin and
+/// database, each under its own lock, both stay leaders through a
+/// revalidation. Before the fix the second acquisition retired the
+/// first leader at its next revalidation.
+#[wasm_bindgen_test]
+async fn two_scopes_leaders_on_one_database_both_survive_revalidation() {
+    let db = unique("two-scopes-db");
+    let first = Lifecycle::open(
+        opts(&db, &unique("two-scopes-a"), &[], &[]),
+        factory(0x1111, Rc::new(RefCell::new(Log::default())), false),
+    )
+    .await
+    .expect("first leader");
+    settle().await;
+    let second = Lifecycle::open(
+        opts(&db, &unique("two-scopes-b"), &[], &[]),
+        factory(0x2222, Rc::new(RefCell::new(Log::default())), false),
+    )
+    .await
+    .expect("second leader");
+    settle().await;
+    assert_eq!(first.role(), Role::Leader);
+    assert_eq!(second.role(), Role::Leader);
+    assert_eq!(first.generation(), 1);
+    assert_eq!(second.generation(), 2);
+
+    // One revalidation interval, plus slack for the transaction.
+    wait_ms(1_600).await;
+    settle().await;
+
+    assert_eq!(
+        first.role(),
+        Role::Leader,
+        "another scope's acquisition must not retire this leader"
+    );
+    assert_eq!(second.role(), Role::Leader);
+
+    first.close();
+    second.close();
     settle().await;
 }
 
@@ -3401,17 +3521,18 @@ async fn a_follower_call_without_a_timeout_expires_on_the_leafs_default_deadline
 #[wasm_bindgen_test]
 async fn an_aborted_generation_transaction_is_a_typed_failure_and_moves_nothing() {
     let db = unique("commit-db");
+    let scope = unique("commit-scope");
     let vault = IdentityVault::open(&db).await.expect("open");
 
-    assert_eq!(vault.next_generation().await.expect("first"), 1);
-    assert_eq!(vault.current_generation().await.expect("read"), 1);
+    assert_eq!(vault.next_generation(&scope).await.expect("first"), 1);
+    assert_eq!(vault.current_generation(&scope).await.expect("read"), 1);
 
     // The production path with an abort landed in the one window that
     // matters: after the put's success, before the commit. This is
     // where a quota failure, an eviction or a foreign `abort()` lands
     // on a real page.
     let aborted = vault
-        .next_generation_observed(|tx| {
+        .next_generation_observed(&scope, |tx| {
             tx.abort().expect("abort the live transaction");
         })
         .await
@@ -3427,14 +3548,14 @@ async fn an_aborted_generation_transaction_is_a_typed_failure_and_moves_nothing(
     );
 
     assert_eq!(
-        vault.current_generation().await.expect("reread"),
+        vault.current_generation(&scope).await.expect("reread"),
         1,
         "a rolled-back generation must not be observable; if it were, the next \
          acquisition would hand out the same number twice"
     );
     // And the counter still works afterwards: the failure is a
     // refusal, not a wedged store.
-    assert_eq!(vault.next_generation().await.expect("again"), 2);
+    assert_eq!(vault.next_generation(&scope).await.expect("again"), 2);
 }
 
 /// Two first-run creations racing on one database converge on one
@@ -3656,7 +3777,36 @@ async fn create_db_without_the_generation_store(db_name: &str) {
     database.close();
 }
 
-/// Await one raw `IDBRequest`, for the tamper helper only.
+/// Write the database-wide `"generation"` record raw, as the code
+/// before LEAF-01's scoping did. The database must already exist.
+async fn write_shared_generation(db_name: &str, value: &str) {
+    let factory = web_sys::window()
+        .expect("window")
+        .indexed_db()
+        .expect("indexedDB")
+        .expect("indexedDB is available");
+    let open = factory.open_with_u32(db_name, 1).expect("open");
+    await_request(&open).await;
+    let database: web_sys::IdbDatabase = open
+        .result()
+        .expect("result")
+        .dyn_into()
+        .expect("a database");
+    let tx = database
+        .transaction_with_str_and_mode("leader", web_sys::IdbTransactionMode::Readwrite)
+        .expect("readwrite on leader");
+    let put = tx
+        .object_store("leader")
+        .expect("leader store")
+        .put_with_key(&JsValue::from_str(value), &JsValue::from_str("generation"))
+        .expect("put");
+    await_request(&put).await;
+    // Closing lets the transaction commit, and IndexedDB orders it
+    // before any later readwrite transaction on the same store.
+    database.close();
+}
+
+/// Await one raw `IDBRequest`, for the tamper helpers only.
 async fn await_request(request: &web_sys::IdbRequest) {
     let (settled, waiting) = oneshot::channel::<()>();
     let slot = Rc::new(RefCell::new(Some(settled)));

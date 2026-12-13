@@ -1226,7 +1226,8 @@ async fn take_leadership(shared: &Rc<Shared>, previous: Option<u64>) -> Result<(
     if shared.state.borrow().closed {
         return Ok(());
     }
-    let generation = match shared.vault.next_generation().await {
+    let scope = shared.state.borrow().scope.clone();
+    let generation = match shared.vault.next_generation(&scope).await {
         Ok(generation) => generation,
         Err(error) => {
             // R13 made a transaction that could not commit an honest
@@ -1384,7 +1385,8 @@ async fn guard_lease(shared: Weak<Shared>, lease: GenerationLease) {
         if shared.state.borrow().closed {
             return;
         }
-        match shared.vault.fence(lease.generation()).await {
+        let scope = shared.state.borrow().scope.clone();
+        match shared.vault.fence(&scope, lease.generation()).await {
             Ok(()) => {}
             Err(LeafError::NotLeader { current, .. }) => {
                 if !lease.is_live() {
