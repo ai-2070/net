@@ -49,6 +49,14 @@ the README on why it is a sibling package rather than a sub-path.
   (`stats().inputFloorRaises`), and holds its first inputs until the
   host's first snapshot. JSON snapshots carry the host instance (`h`), so
   a re-created JSON host is not frozen out by its reset tick counter.
+- **Two identities on one origin keep their own leaders** (`net-mesh-leaf`).
+  Each leader lock now has its own generation record, so opening a second
+  identity's session on the same database no longer makes the first
+  identity's leader stand down at its next revalidation. Nothing changes
+  for a page; the IndexedDB `leader` store gains one record per lock scope.
+- **`close()` fails every pending call** (`net-mesh-leaf`), including calls
+  to a peer reached directly, with `SessionLost`. Before, only the anchor's
+  calls failed, and a call to a direct peer never settled.
 
 ## 0.45.1 — a closed stream keeps hearing its peer
 

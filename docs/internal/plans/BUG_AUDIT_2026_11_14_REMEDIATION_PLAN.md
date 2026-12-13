@@ -2,7 +2,7 @@
 
 ## Status
 
-In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500; **C1–C5 done 2026-12-02** on branch `fixes-2`, see "Phase C as landed". **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (since fixed on branch `repl-07`, 2026-12-02: detection and quarantine; automatic rebuild left open), LEAF-01/02 (deferred: they need the leaf workspace's browser test runner), and two partial fixes: GANG-01 (nothing renews a running claim automatically) and SUBP-05 (the source still retires its copy before the target confirms the final replay). See "Phase E as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
+In progress. **Phases A and B done 2026-11-28**, merged via PR #1488 (review follow-ups via #1491). A: six fixes, A5 already fixed. B: all 23 findings (21 High + PERSIST-08 and TSDK-07 riding along), see "Phase B as landed". **Phase D done 2026-11-29** on branch `audit-phase-d`: all nine findings, see "Phase D as landed". **Phase C:** the C0 design merged via #1500; **C1–C5 done 2026-12-02** on branch `fixes-2`, see "Phase C as landed". **Phase E done 2026-11-29** on branch `audit-phase-e` (PR #1503), except REPL-07 (since fixed on branch `repl-07`, 2026-12-02: detection and quarantine; automatic rebuild left open), LEAF-01/02 and GANG-01 (since fixed on branch `fixes-3`, 2026-12-13), and SUBP-05, partly fixed: the source still retires its copy before the target confirms the final replay, and events delivered to the source after its snapshot never reach the target (a design note comes first). See "Phase E as landed" and "Phase E residuals as landed". **Phase F done 2026-11-30** on branch `audit-phase-f` (stacked on E), see "Phase F as landed". No release target yet; each phase can ship on its own.
 
 ## The gap
 
@@ -224,6 +224,15 @@ Every finding below was re-checked at the head of its slice and still present. E
   - BLOB-05 and BLOB-06 `ea11f9bfa`, one commit because one critical section fixes both: eviction closes only the files greedy created, detaches the evicted buckets before any await, and fences announcements.
   - **LEAF-01 and LEAF-02 are not fixed.** Both live in the leaf crate's browser-only code (IndexedDB, Web Locks, the wasm node). The test that can witness them runs under `wasm-bindgen-test-runner` with a browser (`leaf/tests/wasm_leader.rs`), and this workstation had neither the wasm target nor the disk to build it. Planned fix for LEAF-01: scope the generation record by the lock scope, seeded from the legacy record.
 - **Also:** `abeb0cd1a` rejoined four Phase E messages whose line continuations had been lost.
+
+#### Phase E residuals as landed (2026-12-13, branch `fixes-3`)
+
+Re-checked at `7e269fb19`; all three were still present.
+
+- GANG-01 `d54417f0d`: `run_claimed_step` owns a running claim. It renews the claim every `ACTIVE_RENEW_INTERVAL` while the step runs, and drops the step the moment a renewal finds the claim lost or errors. The RED check disabled the renewal in the helper.
+- LEAF-01 `e35a9c60e`: the generation record is keyed by the lock scope (`"generation:<scope>"`), starts above the database-wide record and writes it too, so tabs running the older code stay fenced. The witnesses are browser tests (`wasm_leader`, floor 41); CI is their first run.
+- LEAF-02 `e8c95ea2f`: `close()` drops every session and fails every pending call `SessionLost`, not only the anchor's. Native witness; the RED check emulated the anchor-only close.
+- **SUBP-05 is still open,** and bigger than its residual. Re-checking it found that nothing feeds the source's migration buffer: `DaemonRuntime::deliver` reaches the source daemon directly, so events delivered after the snapshot are applied on the source and lost when it unregisters. The replay path cannot carry them as it stands, because the target keys replay by each event's own `link.sequence`. The maintainer chose a design note before code (2026-12-13); it covers the delivery gap and SUBP-05's acknowledgement together.
 
 ### Phase F: decisions and housekeeping
 
