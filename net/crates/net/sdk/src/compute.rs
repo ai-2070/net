@@ -1504,6 +1504,7 @@ impl DaemonRuntime {
             target_node,
             runtime: self.clone(),
             opts,
+            retrying: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -2074,6 +2075,12 @@ pub struct MigrationHandle {
     /// policy on `NotReady` + the identity-transport flag for
     /// re-initiated attempts.
     opts: MigrationOpts,
+    /// Shared by every clone of this handle: set while the waiter that
+    /// claimed a retriable failure owns its re-initiation (MIG-02).
+    /// Written and read only under `recent_failures`' lock, so it is
+    /// atomic with the claim; a clone that finds the record gone and this
+    /// set keeps waiting instead of reading the absence as success.
+    retrying: Arc<AtomicBool>,
 }
 
 impl MigrationHandle {
@@ -2140,14 +2147,24 @@ impl MigrationHandle {
                         // the NotReady verbatim.
                         return Err(DaemonError::MigrationFailed(reason));
                     };
+                    // This waiter claimed the failure and owns the retry
+                    // (MIG-02). The claim is settled on every way out, so
+                    // the other clones, which wait while it is held, see
+                    // the outcome; dropped unsettled (this future cancelled
+                    // mid-backoff), it hands the failure back for another
+                    // waiter to claim.
+                    let claim = RetryClaim {
+                        handle: &self,
+                        reason: Some(reason),
+                    };
                     let now = tokio::time::Instant::now();
                     let overall_exhausted = overall_deadline.map(|d| now >= d).unwrap_or(false);
                     if now >= retry_d || overall_exhausted {
                         // Budget exhausted. `NotReadyTimeout` carries
                         // the attempt count for operator diagnosis.
-                        return Err(DaemonError::MigrationFailed(
-                            MigrationFailureReason::NotReadyTimeout { attempts },
-                        ));
+                        let reason = MigrationFailureReason::NotReadyTimeout { attempts };
+                        claim.settle(Some(reason.clone()));
+                        return Err(DaemonError::MigrationFailed(reason));
                     }
                     // Back off and re-initiate, never past either budget
                     // (MIG-04): the full backoff (up to 16 s) used to run
@@ -2162,9 +2179,9 @@ impl MigrationHandle {
                     tokio::time::sleep_until(wake).await;
                     let now = tokio::time::Instant::now();
                     if now >= retry_d || overall_deadline.is_some_and(|d| now >= d) {
-                        return Err(DaemonError::MigrationFailed(
-                            MigrationFailureReason::NotReadyTimeout { attempts },
-                        ));
+                        let reason = MigrationFailureReason::NotReadyTimeout { attempts };
+                        claim.settle(Some(reason.clone()));
+                        return Err(DaemonError::MigrationFailed(reason));
                     }
                     attempts = attempts.saturating_add(1);
                     // Re-initiate the migration by calling the
@@ -2172,7 +2189,17 @@ impl MigrationHandle {
                     // been cleaned up by the dispatcher's
                     // MigrationFailed handler, so this starts a new
                     // attempt from phase 0.
-                    self.reinitiate_attempt().await?;
+                    match self.reinitiate_attempt().await {
+                        // The new attempt's record exists: release the
+                        // claim and poll it like everyone else.
+                        Ok(()) => claim.settle(None),
+                        Err(e) => {
+                            claim.settle(Some(MigrationFailureReason::StateFailed(format!(
+                                "NotReady retry failed: {e}"
+                            ))));
+                            return Err(e);
+                        }
+                    }
                     // Loop; poll this new attempt's outcome.
                 }
                 Err(e) => return Err(e),
@@ -2209,10 +2236,7 @@ impl MigrationHandle {
                     // the orchestrator removes the record, so
                     // status=None + recorded-reason unambiguously
                     // means abort.
-                    if let Some(reason) = self.take_recent_failure() {
-                        return Err(DaemonError::MigrationFailed(reason));
-                    }
-                    // No recorded failure. The orchestrator removes
+                    // With no recorded failure: the orchestrator removes
                     // records via two paths:
                     //   1. `on_activate_ack` — success.
                     //   2. `abort_migration_with_reason` — failure,
@@ -2227,16 +2251,24 @@ impl MigrationHandle {
                     // (Cutover → Complete → ActivateAck) entirely
                     // between two 50 ms polls — we may never observe
                     // `Complete` explicitly.
+                    // Unless a clone owns a retry of a retriable
+                    // failure it claimed (MIG-02): then the record is
+                    // gone only until it re-initiates.
                     //
                     // Synchronous abort paths that bypass the
                     // dispatcher record their failure under the
                     // `recent_failures` lock in the same critical
                     // section as the abort (`cancel()`, and this
                     // loop's own timeout below, MIG-03), so a clone
-                    // waiting on the same operation catches it above.
+                    // waiting on the same operation catches it.
                     // `start_migration_with`'s send-failure path
                     // returns `Err` before any handle exists.
-                    return Ok(());
+                    match self.take_recent_failure() {
+                        Gone::Failed(reason) => return Err(DaemonError::MigrationFailed(reason)),
+                        Gone::Completed => return Ok(()),
+                        // Another clone owns a retry (MIG-02): keep polling.
+                        Gone::RetryPending => {}
+                    }
                 }
             }
             if let Some(d) = overall_deadline {
@@ -2269,7 +2301,14 @@ impl MigrationHandle {
                             format!("migration timed out in phase {:?}", current_phase),
                         )));
                     }
-                    continue;
+                    if self.retrying.load(Ordering::Acquire) {
+                        // Nothing to abort: a clone owns a retry and this
+                        // waiter's own deadline has passed.
+                        return Err(DaemonError::Migration(MigrationError::StateFailed(
+                            "migration timed out while a retry was pending".into(),
+                        )));
+                    }
+                    // The record is gone: the next poll reports the outcome.
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2351,24 +2390,60 @@ impl MigrationHandle {
             .abort_migration(self.origin_hash, reason.into());
     }
 
-    /// The most recent `MigrationFailureReason` the dispatcher observed
-    /// for this migration (if any).
+    /// What the record's absence means, decided under `recent_failures`'
+    /// lock.
     ///
     /// A TERMINAL reason is left in place: every clone of the handle that
     /// waits must see it. Consuming it made only the first waiter observe
     /// the failure — the rest read "record gone + no failure" as success
     /// (cubic review of PR #1228). The next `start_migration_with` for this
-    /// origin clears it. A RETRIABLE reason is consumed, so exactly one
-    /// waiter re-initiates the attempt (and a stale retriable reason never
-    /// fails the attempt that replaces it).
-    fn take_recent_failure(&self) -> Option<MigrationFailureReason> {
+    /// origin clears it.
+    ///
+    /// A RETRIABLE reason, when retry is enabled, is consumed by exactly one
+    /// waiter, which then owns the re-initiation: the claim sets `retrying`
+    /// in the same critical section, so every other clone reports
+    /// [`Gone::RetryPending`] and keeps waiting rather than reading the
+    /// absence as success (MIG-02). With retry disabled nobody retries, so
+    /// the reason stays for every waiter to report.
+    ///
+    /// The record is re-read under the lock before reporting completion: an
+    /// owner clears `retrying` only after its new attempt's record exists.
+    fn take_recent_failure(&self) -> Gone {
         let mut failures = self.runtime.inner.recent_failures.lock();
-        let retriable = failures.get(&self.origin_hash)?.is_retriable();
-        if retriable {
-            failures.remove(&self.origin_hash)
-        } else {
-            failures.get(&self.origin_hash).cloned()
+        match failures.get(&self.origin_hash) {
+            Some(reason) if reason.is_retriable() && self.opts.retry_not_ready.is_some() => {
+                match failures.remove(&self.origin_hash) {
+                    Some(reason) => {
+                        self.retrying.store(true, Ordering::Release);
+                        Gone::Failed(reason)
+                    }
+                    None => Gone::RetryPending,
+                }
+            }
+            Some(reason) => Gone::Failed(reason.clone()),
+            None if self.retrying.load(Ordering::Acquire) => Gone::RetryPending,
+            None if self
+                .runtime
+                .inner
+                .orchestrator
+                .status(self.origin_hash)
+                .is_some() =>
+            {
+                // A retry re-created the record since the caller looked.
+                Gone::RetryPending
+            }
+            None => Gone::Completed,
         }
+    }
+
+    /// Settle a retry this waiter claimed (MIG-02): publish `terminal`, if
+    /// any, for every other clone, and release the claim.
+    fn settle_retry(&self, terminal: Option<MigrationFailureReason>) {
+        let mut failures = self.runtime.inner.recent_failures.lock();
+        if let Some(reason) = terminal {
+            failures.entry(self.origin_hash).or_insert(reason);
+        }
+        self.retrying.store(false, Ordering::Release);
     }
 
     /// Request abort. The orchestrator emits a `MigrationFailed`
@@ -2428,6 +2503,42 @@ impl std::fmt::Debug for MigrationHandle {
             .field("target_node", &format_args!("{:#x}", self.target_node))
             .field("phase", &self.phase())
             .finish()
+    }
+}
+
+/// What a waiter makes of its migration's record being gone.
+enum Gone {
+    /// A recorded failure: terminal, or a retriable one this waiter just
+    /// claimed (and now owns the retry of).
+    Failed(MigrationFailureReason),
+    /// A clone owns a retry, or one has just re-created the record: keep
+    /// waiting (MIG-02).
+    RetryPending,
+    /// Removed with no failure recorded: the migration completed.
+    Completed,
+}
+
+/// A retriable failure one waiter claimed, owning its re-initiation
+/// (MIG-02). Settle it on every way out; dropped unsettled, it hands the
+/// failure back so another waiter can claim it instead of every clone
+/// waiting on a retry nobody will make.
+struct RetryClaim<'a> {
+    handle: &'a MigrationHandle,
+    reason: Option<MigrationFailureReason>,
+}
+
+impl RetryClaim<'_> {
+    fn settle(mut self, terminal: Option<MigrationFailureReason>) {
+        self.reason = None;
+        self.handle.settle_retry(terminal);
+    }
+}
+
+impl Drop for RetryClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(reason) = self.reason.take() {
+            self.handle.settle_retry(Some(reason));
+        }
     }
 }
 

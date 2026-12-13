@@ -1807,3 +1807,74 @@ async fn a_retry_never_starts_after_its_budget() {
         "gave up at the budget, not after a full backoff: {elapsed:?}"
     );
 }
+
+/// MIG-02: a retriable NotReady failure was consumed by the first waiter to
+/// see it, so that one waiter would own the retry. Every other clone then
+/// found "record gone + no recorded failure" during the owner's backoff and
+/// returned `Ok` for a migration that had failed and not yet been retried.
+/// Against a target that never becomes ready, every clone fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clone_waits_out_another_clones_retry() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    target_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+    target_rt.simulate_not_ready(true);
+
+    let identity = Identity::generate();
+    let origin_hash = identity.keypair().origin_hash();
+    let _handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .expect_migration("counter", origin_hash, DaemonHostConfig::default())
+        .expect("expect_migration");
+
+    let mig = source_rt
+        .start_migration_with(
+            origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+            MigrationOpts {
+                retry_not_ready: Some(Duration::from_millis(1_200)),
+                ..MigrationOpts::default()
+            },
+        )
+        .await
+        .expect("start_migration_with");
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let mig = mig.clone();
+            tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(10), mig.wait())
+                    .await
+                    .expect("wait returns")
+            })
+        })
+        .collect();
+    for (i, waiter) in waiters.into_iter().enumerate() {
+        let outcome = waiter.await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(DaemonError::MigrationFailed(
+                    MigrationFailureReason::NotReadyTimeout { .. }
+                ))
+            ),
+            "waiter #{i} must see the retry exhausted, not success: {outcome:?}"
+        );
+    }
+}
