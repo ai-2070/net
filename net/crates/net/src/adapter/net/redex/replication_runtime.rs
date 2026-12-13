@@ -2062,6 +2062,14 @@ async fn on_inbound(
                     // cycle instead of looping on the stale leader
                     // belief until 3 missed heartbeats trip.
                     clear_leader_belief_and_tokens(tracker, outstanding);
+                    // And re-arm the leader wait (REPL-09): clearing the
+                    // belief also disarms it, so without a replacement
+                    // heartbeat (a leader that relinquished gracefully)
+                    // the replica neither re-requested nor timed out into
+                    // an election, and stayed Replica for good.
+                    tracker
+                        .lock()
+                        .arm_leader_wait(tokio::time::Instant::now().into_std());
                     tracing::trace!(
                         from = from,
                         "replication: NACK NotLeader — cleared believed leader"
@@ -4186,6 +4194,13 @@ mod tests {
         assert!(
             tracker.lock().believed_leader().is_none(),
             "NACK NotLeader must clear the cached believed leader"
+        );
+        // REPL-09: and with no replacement heartbeat, the cleared belief
+        // times out into leader discovery rather than waiting forever.
+        let past_threshold = Instant::now() + Duration::from_millis(400);
+        assert!(
+            tracker.lock().is_leader_silent(past_threshold),
+            "a NotLeader with no successor must re-arm leader discovery"
         );
     }
 
