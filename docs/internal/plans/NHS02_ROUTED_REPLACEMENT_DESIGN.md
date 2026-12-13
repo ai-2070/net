@@ -2,7 +2,7 @@
 
 ## Status
 
-**Decided 2026-12-13; implementation on branch `nhs-02`.** Written for NHS-02 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md). Decision 7 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) asks for a design before code. Re-checked at `10e9f2205` (master, 2026-12-13): still present. A local probe confirmed the gate half: two distinct initiators both record an all-zero `remote_static_pub` at the responder, and a brand-new incumbent is replaced (`AcceptRotation`), not refused.
+**Decided 2026-12-13; N2a–N2c implemented on branch `nhs-02` (PR #1588).** Written for NHS-02 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md). Decision 7 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) asks for a design before code. Re-checked at `10e9f2205` (master, 2026-12-13): still present. A local probe confirmed the gate half: two distinct initiators both record an all-zero `remote_static_pub` at the responder, and a brand-new incumbent is replaced (`AcceptRotation`), not refused.
 
 ## The defect
 
@@ -50,7 +50,9 @@ Every handshake message this version sends carries one flags byte after its exis
 - `0x02 PROOF`: msg1 only; the proof follows.
 - Other bits are reserved and ignored.
 
-Every receiver today discards the payload past what it reads (`read_message`'s result is unused for msg2 and direct msg1, and the routed responder reads 8 bytes), so the byte is invisible to an old peer. The node records the peer's `ANSWERS_PROBE` bit on `PeerInfo` at install, from whichever message the peer sent. A peer that sent no flags byte is an old peer and does not answer probes.
+Every receiver today discards the payload past what it reads (`read_message`'s result is unused for msg2 and direct msg1, and the routed responder reads 8 bytes), so the byte is invisible to an old peer. The node records the peer's `ANSWERS_PROBE` bit at install, from whichever message the peer sent. A peer that sent no flags byte is an old peer and does not answer probes.
+
+*As built:* the bit lives on the `NetSession` (`set_peer_answers_probe`, set right after install, matched by session id), not on `PeerInfo`. It describes the handshake that made that session, and no struct literal changes. Every handshake records it: routed (both ends), direct `connect`/`accept`, and RTC.
 
 ### Incumbency probe
 
@@ -68,7 +70,7 @@ With an incumbent for `peer_node_id`:
 0. **The msg1 that installed the incumbent** (same initiator ephemeral): drop it as a replay, proven or not.
 1. **Valid proof for the incumbent:** the same peer. Today's same-peer rules: defer while live and busy, otherwise rotate.
 2. **No proof, or a wrong one, and the incumbent timed out** (`session_timeout`): replace.
-3. **No proof, and the incumbent's peer answers probes:** probe it, however recently it was heard. The responder holds the new handshake's reply instead of sending it, sends `Probe` three times across the probe window (`session_probe_timeout`, 1.5 s by default, kept below `handshake_timeout`), and decides when the window closes:
+3. **No proof, and the incumbent's peer answers probes:** probe it, however recently it was heard. The responder holds the new handshake's reply instead of sending it, sends `Probe` three times across the probe window (1.5 s, capped at the liveness window and at half of `handshake_timeout`), and decides when the window closes:
    - answered: refuse, and drop the held reply;
    - unanswered, and the incumbent is still the one probed: install the new session and send the held msg2 then.
    The initiator is still inside its `handshake_timeout` (5 s) waiting for msg2, so a restarted peer gets back in within the probe window, on its first attempt.
@@ -83,10 +85,17 @@ With an incumbent for `peer_node_id`:
 Bounds on what a stranger can make the responder do:
 
 - **One held reply and one probe round per peer at a time.** A newer unproven msg1 for the same peer replaces the held reply; it does not start a second round.
-- **A global cap on held replies** (`max_pending_probe_replacements`, 64 by default). Past it, an unproven msg1 takes rule 4.
+- **A global cap on held replies** (`MAX_PENDING_PROBE_REPLACEMENTS`, 64). Past it, an unproven msg1 takes rule 4.
 - **No held reply outlives its window.** The decision runs once, under the same `peers.entry` guard and peer transition as today's install, against the incumbent session id that was probed. If anything replaced it meanwhile, the held reply is dropped.
 
-### What this does not cover
+#### As built in N2c
+
+- The window and the cap are constants (`SESSION_PROBE_WINDOW`, `PROBES_PER_ROUND`, `MAX_PENDING_PROBE_REPLACEMENTS`), not configuration. The window is capped at the liveness window because probing longer than rule 4's silence would buy nothing.
+- No reply tracking: "answered" means the incumbent carried any authenticated inbound packet after the round started. The `Ack` is one; so is any other traffic. The responder therefore needs no nonce table.
+- `handle_routed_handshake` is split. Verification stays there; `install_routed_msg1` runs the gate and the install, either at once or at the end of a probe round (`probed_rotation_outcome`).
+- **msg2's next hop is read after the install, not before.** Read before, a replacement found the displaced session's route, which for a peer that restarted on a new port pointed at the old one. msg2 then went nowhere and the peer got in only on its next attempt, 5 s later. This predates NHS-02 (any routed rotation did it), but it defeated the first-attempt recovery the probe exists for.
+
+## What this does not cover
 
 - **A first session.** With no incumbent, a PSK holder can still claim any node id. That is NK's anonymous-initiator property; binding node ids to entity keys is the identity-proof subprotocol's job (the audit notes it remains required).
 - **A peer whose incumbent is really dead.** A timeout, an unanswered probe, or rule 4's silence admits whoever asks first, the genuine restarted peer or a stranger. That is the first-session case again.
@@ -104,9 +113,9 @@ Bounds on what a stranger can make the responder do:
 
 | Slice | Content | Proof |
 |---|---|---|
-| N2a ✅ | `rotation_key` on `NetSession` (from its route-hop keys, in byte order), the proof's encode, decode and verification, and the corrected crypto comment. | Both ends of a handshake derive the same key; the tag verifies only for the same ephemeral, ids and session. |
-| N2b | The proof on msg1 (with its flags byte) when the initiator holds a session with the destination, and gate rules 0, 1, 2 and 4: every unproven msg1 takes rule 4 for now. This slice closes the hole. | A distinct PSK holder claiming a live peer's id is refused (the probe, as a regression test); the incumbent's own re-handshake still rotates; a silent incumbent is replaced without a proof; an old-format msg1 still installs a first session. |
-| N2c | The flags byte on msg2 and direct handshakes, `PeerInfo`'s probe bit from whichever message the peer sent, `LOCAL_FLAGS` gaining `ANSWERS_PROBE`, the `0x0A03` probe and rule 3: the held reply, the probe round, the decision at the window's end, and the caps. | A restarted peer (no keys) against a live-looking incumbent gets in within the probe window, on its first attempt; a stranger against a peer that answers is refused; a held reply whose incumbent changed is dropped; the caps hold. |
+| N2a ✅ `7cb8a005e`, `6f3a321cb` | `rotation_key` on `NetSession` (from its route-hop keys, in byte order), the proof's encode, decode and verification, and the corrected crypto comment. | Both ends of a handshake derive the same key; the tag verifies only for the same ephemeral, ids and session. |
+| N2b ✅ `fdcc3cc6c` | The proof on msg1 (with its flags byte) when the initiator holds a session with the destination, and gate rules 0, 1, 2 and 4: every unproven msg1 takes rule 4 for now. This slice closes the hole. | A distinct PSK holder claiming a live peer's id is refused (the probe, as a regression test); the incumbent's own re-handshake still rotates; a silent incumbent is replaced without a proof; an old-format msg1 still installs a first session. |
+| N2c ✅ | The flags byte on msg2 and direct handshakes, `PeerInfo`'s probe bit from whichever message the peer sent, `LOCAL_FLAGS` gaining `ANSWERS_PROBE`, the `0x0A03` probe and rule 3: the held reply, the probe round, the decision at the window's end, and the caps. | A restarted peer (no keys) against a live-looking incumbent gets in within the probe window, on its first attempt; a stranger against a peer that answers is refused; a held reply whose incumbent changed is dropped; the caps hold. |
 
 ## Decisions (maintainer, 2026-12-13)
 

@@ -280,6 +280,9 @@ pub struct NetSession {
     /// The incumbency-proof key (NHS-02), derived once from the two
     /// route-hop keys. See [`crate::crypto::rotation_key`].
     rotation_key: [u8; 32],
+    /// The peer said, in the handshake that created this session, that it
+    /// answers incumbency probes (NHS-02). Set once, right after install.
+    peer_answers_probe: AtomicBool,
     /// Sliding replay window over inbound hop sequences.
     ///
     /// Lock-free single-writer state, not a mutex: the production
@@ -361,6 +364,7 @@ impl NetSession {
                 &keys.route_hop_tx_key,
                 &keys.route_hop_rx_key,
             ),
+            peer_answers_probe: AtomicBool::new(false),
             route_hop_tx_key: keys.route_hop_tx_key,
             route_hop_rx_key: keys.route_hop_rx_key,
             route_hop_tx_seq: AtomicU64::new(0),
@@ -702,6 +706,18 @@ impl NetSession {
         }
         let expected = self.rotation_tag(initiator_node_id, responder_node_id);
         tag.len() == expected.len() && bool::from(subtle::ConstantTimeEq::ct_eq(&expected[..], tag))
+    }
+
+    /// Record that the peer answers incumbency probes (NHS-02): its
+    /// handshake for this session said so.
+    pub fn set_peer_answers_probe(&self) {
+        self.peer_answers_probe.store(true, Ordering::Release);
+    }
+
+    /// Does the peer answer incumbency probes on this session (NHS-02)?
+    /// `false` for an older peer, which never says it does.
+    pub fn peer_answers_probe(&self) -> bool {
+        self.peer_answers_probe.load(Ordering::Acquire)
     }
 
     /// Get the peer address

@@ -17,10 +17,6 @@
 //!
 //! See `docs/internal/plans/NHS02_ROUTED_REPLACEMENT_DESIGN.md`.
 
-// N2c records the flags from msg2 and direct handshakes, and answers
-// probes.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::crypto::ROTATION_TAG_SIZE;
 
 /// This node answers incumbency probes (`0x0A03`).
@@ -28,9 +24,49 @@ pub(super) const FLAG_ANSWERS_PROBE: u8 = 0x01;
 /// A routed msg1 only: a proof of incumbency follows the flags.
 pub(super) const FLAG_PROOF: u8 = 0x02;
 
-/// The flags this node sends. N2c sets [`FLAG_ANSWERS_PROBE`] once the
-/// node answers probes; until then it must not claim to.
-pub(super) const LOCAL_FLAGS: u8 = 0;
+/// The flags this node sends: it answers incumbency probes.
+pub(super) const LOCAL_FLAGS: u8 = FLAG_ANSWERS_PROBE;
+
+/// The incumbency-probe subprotocol (NHS-02). Its messages ride an
+/// existing session, so only that session's holders can produce or read
+/// them: a [`ProbeKind::Probe`] from a node deciding whether an unproven
+/// handshake may replace the session, and the holder's
+/// [`ProbeKind::Ack`].
+pub(crate) const SUBPROTOCOL_SESSION_PROBE: u16 = 0x0A03;
+
+/// Encoded size of a probe message: kind (1) and nonce (8).
+pub(super) const PROBE_MESSAGE_SIZE: usize = 9;
+
+/// The two incumbency-probe messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeKind {
+    /// "Do you still hold this session?"
+    Probe = 0,
+    /// "Yes." Any authenticated packet on the session answers too; this
+    /// one exists so an idle holder has something to send.
+    Ack = 1,
+}
+
+/// Encode a probe message.
+pub(super) fn encode_probe(kind: ProbeKind, nonce: u64) -> [u8; PROBE_MESSAGE_SIZE] {
+    let mut out = [0u8; PROBE_MESSAGE_SIZE];
+    out[0] = kind as u8;
+    out[1..].copy_from_slice(&nonce.to_le_bytes());
+    out
+}
+
+/// Decode a probe message; `None` for an unknown kind or a short one.
+/// Bytes past the nonce are ignored, for later fields.
+pub(super) fn decode_probe(payload: &[u8]) -> Option<(ProbeKind, u64)> {
+    let (&kind, rest) = payload.split_first()?;
+    let kind = match kind {
+        0 => ProbeKind::Probe,
+        1 => ProbeKind::Ack,
+        _ => return None,
+    };
+    let (nonce, _) = rest.split_first_chunk::<8>()?;
+    Some((kind, u64::from_le_bytes(*nonce)))
+}
 
 /// Encoded size of an [`IncumbencyProof`].
 pub(super) const PROOF_SIZE: usize = 8 + ROTATION_TAG_SIZE;
@@ -211,6 +247,34 @@ mod tests {
         let mut q = encode_routed_msg1(1, None);
         q.push(9);
         assert_eq!(decode_routed_msg1(&q).unwrap().proof, None);
+    }
+
+    #[test]
+    fn a_probe_message_round_trips_and_rejects_garbage() {
+        for kind in [ProbeKind::Probe, ProbeKind::Ack] {
+            assert_eq!(
+                decode_probe(&encode_probe(kind, 0xDEAD)),
+                Some((kind, 0xDEAD))
+            );
+        }
+        assert_eq!(decode_probe(&[]), None);
+        assert_eq!(decode_probe(&[0, 1, 2]), None);
+        let mut unknown = encode_probe(ProbeKind::Probe, 1);
+        unknown[0] = 7;
+        assert_eq!(decode_probe(&unknown), None);
+        let mut longer = encode_probe(ProbeKind::Ack, 5).to_vec();
+        longer.push(9);
+        assert_eq!(decode_probe(&longer), Some((ProbeKind::Ack, 5)));
+    }
+
+    /// This node answers probes, and says so in every handshake.
+    #[test]
+    fn this_node_advertises_that_it_answers_probes() {
+        assert!(answers_probe(Some(LOCAL_FLAGS)));
+        assert!(answers_probe(decode_flags(&encode_flags())));
+        assert!(decode_routed_msg1(&encode_routed_msg1(1, None))
+            .unwrap()
+            .answers_probe());
     }
 
     #[test]
