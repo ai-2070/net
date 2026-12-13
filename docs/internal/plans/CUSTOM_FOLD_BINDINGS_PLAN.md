@@ -330,10 +330,20 @@ green.
    `a_declarative_view_is_usable_from_the_sdk_alone`. Not built: integration
    with the restore-checkpoint files the tasks and memories adapters use, so a
    view snapshot resumes the log it was taken from and nothing else.
-3. **TypeScript**, as the tracer binding, with vitest coverage. Judge the config
-   shape and the query surface here before writing two more.
-4. **Python**, then **Go and C**. The C-ABI step carries headers, the Go mirror,
-   both export baselines and an ABI test in one commit.
+3. **TypeScript** and **Python**. **Done.** Both forward a config and query
+   calls; rows cross the boundary as JSON text.
+   - TypeScript: `ViewAdapter` in `@net-mesh/sdk` over a napi class, with
+     `ViewConfig` / `ViewField` / `ViewPredicate` types. `watch` is an async
+     iterable of `row | null`. Tests: `sdk-ts/test/view.test.ts`.
+   - Python: `net.ViewAdapter` (config and events as dicts or JSON text, rows as
+     dicts through `json.loads`, so an i64 total stays exact), a sync
+     `ViewWatchIter`, and `net_sdk.cortex.view_cm`. Tests:
+     `bindings/python/tests/test_view.py`. No `AsyncViewAdapter` yet.
+   - A JavaScript number cannot hold every i64, so a TypeScript row loses
+     precision on an integer `sum` beyond `Number.MAX_SAFE_INTEGER`. The view's
+     own total stays exact.
+4. **Go and C.** The C-ABI step carries headers, the Go mirror, both export
+   baselines and an ABI test in one commit.
 5. **Docs.** `guides/cortex-folds` gains the view in every language; the
    capability record splits "declarative view" and "custom fold" from "built-in
    folds".
