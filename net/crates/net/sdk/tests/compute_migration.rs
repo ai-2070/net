@@ -1742,3 +1742,68 @@ async fn a_timed_out_wait_fails_every_clone() {
         "a clone must not report the timed-out migration as completed: {outcome:?}"
     );
 }
+
+/// MIG-04: the NotReady retry loop checked its budget, then slept the
+/// whole backoff (500 ms, doubling to 16 s) and re-initiated without
+/// checking again, so a retry began after its budget had expired. With a
+/// 300 ms budget the first backoff alone outlasts it: the loop gives up at
+/// the budget, having launched no second attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_never_starts_after_its_budget() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    target_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+    target_rt.simulate_not_ready(true);
+
+    let identity = Identity::generate();
+    let origin_hash = identity.keypair().origin_hash();
+    let _handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .expect_migration("counter", origin_hash, DaemonHostConfig::default())
+        .expect("expect_migration");
+
+    let start = tokio::time::Instant::now();
+    let mig = source_rt
+        .start_migration_with(
+            origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+            MigrationOpts {
+                retry_not_ready: Some(Duration::from_millis(300)),
+                ..MigrationOpts::default()
+            },
+        )
+        .await
+        .expect("start_migration_with");
+    let err = mig
+        .wait_with_timeout(Duration::from_secs(5))
+        .await
+        .expect_err("must give up");
+    let elapsed = start.elapsed();
+    match err {
+        DaemonError::MigrationFailed(MigrationFailureReason::NotReadyTimeout { attempts }) => {
+            assert_eq!(attempts, 1, "no attempt may start after the budget");
+        }
+        other => panic!("expected NotReadyTimeout, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "gave up at the budget, not after a full backoff: {elapsed:?}"
+    );
+}

@@ -2149,9 +2149,23 @@ impl MigrationHandle {
                             MigrationFailureReason::NotReadyTimeout { attempts },
                         ));
                     }
-                    // Back off and re-initiate.
-                    let backoff = not_ready_backoff(attempts);
-                    tokio::time::sleep(backoff).await;
+                    // Back off and re-initiate, never past either budget
+                    // (MIG-04): the full backoff (up to 16 s) used to run
+                    // past both deadlines, and the retry then launched
+                    // after its budget had expired. Sleep only to the
+                    // nearer deadline, and re-check before starting.
+                    let mut wake = now + not_ready_backoff(attempts);
+                    wake = wake.min(retry_d);
+                    if let Some(d) = overall_deadline {
+                        wake = wake.min(d);
+                    }
+                    tokio::time::sleep_until(wake).await;
+                    let now = tokio::time::Instant::now();
+                    if now >= retry_d || overall_deadline.is_some_and(|d| now >= d) {
+                        return Err(DaemonError::MigrationFailed(
+                            MigrationFailureReason::NotReadyTimeout { attempts },
+                        ));
+                    }
                     attempts = attempts.saturating_add(1);
                     // Re-initiate the migration by calling the
                     // orchestrator fresh. The previous record has
