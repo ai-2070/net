@@ -1017,6 +1017,247 @@ async fn a_crashed_in_flight_claim_is_reclaimable_after_the_ttl() {
 }
 
 // ---------------------------------------------------------------------
+// a stale owner cannot touch its successor's claim (PAY-02)
+// ---------------------------------------------------------------------
+
+/// A facilitator the test steps through. Call `i` of `verify` (or
+/// `settle`) signals `entered[i]`, waits for `gate[i]`, and answers; the
+/// first verify answers invalid when `first_verify_invalid` is set. Each
+/// settle reports its own transaction, `tx-<i>`.
+struct SteppedFacilitator {
+    first_verify_invalid: bool,
+    hold_first_verify: bool,
+    verifies: std::sync::atomic::AtomicUsize,
+    settles: std::sync::atomic::AtomicUsize,
+    verify_gate: tokio::sync::Notify,
+    settle_entered: [tokio::sync::Notify; 2],
+    settle_gate: [tokio::sync::Notify; 2],
+}
+
+impl SteppedFacilitator {
+    fn new(first_verify_invalid: bool, hold_first_verify: bool) -> Self {
+        Self {
+            first_verify_invalid,
+            hold_first_verify,
+            verifies: Default::default(),
+            settles: Default::default(),
+            verify_gate: Default::default(),
+            settle_entered: Default::default(),
+            settle_gate: Default::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Facilitator for SteppedFacilitator {
+    fn reference(&self) -> net_payments::core::verification::VerifierRef {
+        net_payments::core::verification::VerifierRef {
+            identity: None,
+            endpoint: "test-stepped".into(),
+        }
+    }
+    async fn verify(
+        &self,
+        _payload: &X402Carry<PaymentPayload>,
+        _requirements: &X402Carry<PaymentRequirements>,
+    ) -> Result<VerifyOutcome, FacilitatorError> {
+        let i = self
+            .verifies
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if i == 0 && self.hold_first_verify {
+            self.verify_gate.notified().await;
+        }
+        let valid = !(i == 0 && self.first_verify_invalid);
+        Ok(VerifyOutcome {
+            response: X402Carry::author(&net_payments::x402::settlement::VerifyResponse {
+                is_valid: valid,
+                invalid_reason: (!valid).then(|| "signature".to_string()),
+                payer: None,
+                extra: None,
+            })
+            .map_err(|e| FacilitatorError::protocol(e.to_string()))?,
+        })
+    }
+    async fn settle(
+        &self,
+        _payload: &X402Carry<PaymentPayload>,
+        requirements: &X402Carry<PaymentRequirements>,
+    ) -> Result<SettleOutcome, FacilitatorError> {
+        let i = self
+            .settles
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.settle_entered[i].notify_one();
+        self.settle_gate[i].notified().await;
+        Ok(SettleOutcome {
+            response: X402Carry::author(&SettlementResponse {
+                success: true,
+                error_reason: None,
+                payer: None,
+                transaction: format!("tx-{i}"),
+                network: requirements.view().network.clone(),
+                amount: Some(requirements.view().amount.clone()),
+                extensions: None,
+            })
+            .map_err(|e| FacilitatorError::protocol(e.to_string()))?,
+        })
+    }
+}
+
+fn stepped_engine(
+    facilitator: Arc<SteppedFacilitator>,
+) -> (Arc<PaymentEngine>, EntityKeypair, tempfile::TempDir) {
+    let provider = Arc::new(EntityKeypair::generate());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = PaymentEngine::new(
+        provider.clone(),
+        facilitator,
+        Arc::new(AdmitAll),
+        default_mock_registry(provider.entity_id().clone()),
+        dir.path().join("engine.json"),
+    )
+    .unwrap()
+    .with_require_invocation_binding(false)
+    // Longer quote validity than claim TTL: the supported setting that
+    // lets a live predecessor be taken over.
+    .with_in_flight_ttl_ns(1000);
+    (Arc::new(engine), EntityKeypair::generate(), dir)
+}
+
+/// PAY-02, the audit's schedule: attempt A claims the quote and waits on
+/// a slow facilitator past the claim TTL; B takes the claim over and
+/// starts settling; A then fails verification and releases. The release
+/// removed the record B was settling, so B moved funds into "record
+/// vanished mid-settle". A's release must leave B's claim alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_superseded_attempts_release_leaves_its_successors_claim() {
+    let facilitator = Arc::new(SteppedFacilitator::new(true, true));
+    let (engine, caller, _dir) = stepped_engine(facilitator.clone());
+    let quote = engine
+        .issue_quote(
+            caller.entity_id().clone(),
+            CAPABILITY,
+            requirements("2500"),
+            None,
+            NOW,
+            TTL,
+        )
+        .unwrap();
+    let payload = payload_for(&quote, "payer-1");
+
+    let a = {
+        let (engine, quote, payload) = (engine.clone(), quote.clone(), payload.clone());
+        tokio::spawn(async move {
+            engine
+                .accept_payment(&quote, &payload, VerificationTier::Observed, NOW + 1)
+                .await
+        })
+    };
+    while engine.status(&quote.quote_id).await.unwrap().is_none() {
+        tokio::task::yield_now().await;
+    }
+
+    // Past the TTL, B takes the claim over and reaches settlement.
+    let b = {
+        let (engine, quote, payload) = (engine.clone(), quote.clone(), payload.clone());
+        tokio::spawn(async move {
+            engine
+                .accept_payment(&quote, &payload, VerificationTier::Observed, NOW + 5000)
+                .await
+        })
+    };
+    facilitator.settle_entered[0].notified().await;
+
+    // A comes back invalid and releases.
+    facilitator.verify_gate.notify_one();
+    let a = a.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            a,
+            PaymentDecision::Rejected {
+                reason: RejectReason::VerifyRejected(_)
+            }
+        ),
+        "{a:?}"
+    );
+
+    // B finishes settling onto its own, still present, claim.
+    facilitator.settle_gate[0].notify_one();
+    let b = b
+        .await
+        .unwrap()
+        .expect("B's record must survive A's release");
+    assert!(matches!(b, PaymentDecision::Served { .. }), "{b:?}");
+}
+
+/// PAY-02, completion: A is at settlement past the TTL when B takes the
+/// claim over with a different authorization. A's settlement then lands.
+/// It completed B's record as if it were B's (billing it), and B's own
+/// settlement billed it again. Two payments for one quote must serve
+/// neither: the quote freezes, naming both transactions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_superseded_attempts_settlement_freezes_the_quote_instead_of_completing_it() {
+    let facilitator = Arc::new(SteppedFacilitator::new(false, false));
+    let (engine, caller, _dir) = stepped_engine(facilitator.clone());
+    let quote = engine
+        .issue_quote(
+            caller.entity_id().clone(),
+            CAPABILITY,
+            requirements("2500"),
+            None,
+            NOW,
+            TTL,
+        )
+        .unwrap();
+
+    let a = {
+        let (engine, quote) = (engine.clone(), quote.clone());
+        let payload = payload_for(&quote, "payer-a");
+        tokio::spawn(async move {
+            engine
+                .accept_payment(&quote, &payload, VerificationTier::Observed, NOW + 1)
+                .await
+        })
+    };
+    facilitator.settle_entered[0].notified().await;
+
+    let b = {
+        let (engine, quote) = (engine.clone(), quote.clone());
+        let payload = payload_for(&quote, "payer-b");
+        tokio::spawn(async move {
+            engine
+                .accept_payment(&quote, &payload, VerificationTier::Observed, NOW + 5000)
+                .await
+        })
+    };
+    facilitator.settle_entered[1].notified().await;
+
+    facilitator.settle_gate[0].notify_one();
+    let a = a.await.unwrap().unwrap();
+    facilitator.settle_gate[1].notify_one();
+    let b = b.await.unwrap().unwrap();
+
+    for (who, decision) in [("A", &a), ("B", &b)] {
+        assert!(
+            matches!(
+                decision,
+                PaymentDecision::Rejected {
+                    reason: RejectReason::QuoteFrozen(_)
+                }
+            ),
+            "{who}: {decision:?}"
+        );
+    }
+    let status = engine.status(&quote.quote_id).await.unwrap().unwrap();
+    assert!(!status.served);
+    assert!(status.billing_event_id.is_none());
+    let frozen = status.frozen.expect("frozen");
+    assert!(
+        frozen.contains("tx-0") && frozen.contains("tx-1"),
+        "{frozen}"
+    );
+}
+
+// ---------------------------------------------------------------------
 // billing durability: a lost log append is recovered on retry (M4)
 // ---------------------------------------------------------------------
 
