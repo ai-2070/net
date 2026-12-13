@@ -1436,14 +1436,16 @@ there reads as history. They are tracked here until built or declined.
 - **CI does not execute the Go snippets of four families.** The typed
   streaming, tool, org and gang-scheduler snippets on the converted pages are
   checked against signatures only (`check-spine-symbols.py`, source-match). That
-  is a gap in the docs' evidence, not in the bindings' tests: the APIs under
-  three of them already have Go tests that run — `go/org_test.go` drives live
-  org streaming calls (`TestLiveGrantedStreamingFromAGeneratedScenario` and its
-  five siblings), `go/tool_test.go` covers the tool surface, and
-  `go/mesh_rpc_*_test.go` the RPC streaming calls. The gang-scheduler island calls
-  (`ReserveIsland` and kin) have no Go test (`grep -l Island go/*_test.go` finds
-  none). Moving the snippets into an example CI executes raises them from "the
-  name exists" to "it runs".
+  is mostly a gap in the docs' evidence, not in the bindings' tests:
+  `go/org_test.go` drives live org streaming calls
+  (`TestLiveGrantedStreamingFromAGeneratedScenario` and its five siblings) and
+  `go/mesh_rpc_*_test.go` the RPC streaming calls. Tools are covered only in
+  part: `go/tool_test.go` tests the surface without a mesh, and its header defers
+  the live `RegisterTool` / `CallTool` round-trip, so the documented live tool
+  calls have no Go test. The gang-scheduler island calls (`ReserveIsland` and
+  kin) have none at all (`grep -l Island go/*_test.go` finds none). Moving the
+  snippets into an example CI executes raises them from "the name exists" to "it
+  runs".
 - **A Go stream does not map the caller's own cancel.** Unary calls return
   `ctx.Err()`; `RpcStream.Recv` returns the `cancelled` kind. The page documents
   the difference; making `Recv` consistent is a binding change.

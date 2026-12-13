@@ -287,7 +287,7 @@ while let Some(_seq) = changes.next().await {
 }
 ```
 
-The stream emits nothing on subscribe; it emits once per processed event after that, applied or skipped. A subscriber that falls more than 64 events behind misses the intermediate notifications, but the state it re-reads already includes those events. Use `changes_with_lag()` if you need to observe that lag.
+The stream emits nothing on subscribe; it emits once per processed event after that, applied or skipped. A subscriber that falls more than 64 events behind misses the intermediate notifications, but the state it re-reads already reflects every event the fold applied in the meantime (a skipped event never reaches the state). Use `changes_with_lag()` if you need to observe that lag.
 
 For consumers that want the current state plus updates (the common UI pattern), subscribe before the first read, so no change can land between the read and the subscription. (The built-in tasks and memories adapters wrap this in `snapshot_and_watch`; the generic adapter does not have it.)
 

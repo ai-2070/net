@@ -378,7 +378,10 @@ if env["status"] == "ok":
 The TypeScript and Python verbs return JSON strings with a `status` field.
 Check that the prepare envelope's status is `ok` before extracting `prepared`:
 `rejected`, `busy`, `retired` and `conflict` carry no usable document. Of
-those, only `busy` is worth retrying. A purchase that answers `unknown` lost
+those, retry `busy`, and a `conflict` whose envelope says `retryable: true`
+(the purchase store failed transiently while reading the quote back). A plain
+`conflict` means the task id already stands for something else, and retrying
+cannot change that. A purchase that answers `unknown` lost
 its reply, so call `purchaseTask` / `purchase_task` again: it re-sends the
 stored payload and cannot buy twice. An attempt that stays `unknown` (the
 provider is gone or has purged the quote) waits in `a2aAttempts` /

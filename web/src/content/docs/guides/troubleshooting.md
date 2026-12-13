@@ -135,10 +135,14 @@ modifies router state.
 
 ## Ingest succeeds but events are dropped
 
-Check the dropped counter: `stats().events_dropped` in Rust and Python,
-`eventsDropped` in TypeScript, `EventsDropped` in Go. When a shard's ring buffer
-fills, the backpressure mode decides what happens, and only the default drops
-an event while the ingest call still succeeds:
+When a shard's ring buffer fills, the backpressure mode decides what happens,
+and only the default drops an event while the ingest call still succeeds. The
+dropped counter (`stats().events_dropped` in Rust and Python, `eventsDropped` in
+TypeScript, `EventsDropped` in Go) counts **refusals**, so it does not see that
+case: under `DropOldest` it stays at zero while events are lost. The eviction is
+counted only per shard, in the Rust core's `EventBus::shard_stats()`, which no
+SDK or binding exposes. Elsewhere, compare what you ingested with what the
+consumer received.
 
 - `DropOldest` (default) — evicts the oldest buffered event and accepts the new
   one, so the call succeeds and nothing tells the producer;

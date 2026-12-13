@@ -22,8 +22,11 @@ straight to a native constructor is a `TypeError` — that is what the factories
 are for. `create_async_capability_gateway` returns an `AsyncCapabilityGateway`
 for the awaitable `search` / `describe` / `invoke` surface only (no paid A2A).
 
-`net_sdk` also re-exports `set_a2a_org_caller`, the classes `PaymentProvider`,
-`CapabilityGateway`, `AsyncCapabilityGateway`, and the errors `PaymentRefused`
+`net_sdk` also exports `set_a2a_org_caller`, always: a wrapper function, not a
+re-export, that takes a `MeshNode`, `AsyncMeshNode`, raw `NetMesh` or sync
+`CapabilityGateway` and sets that object's slot (it refuses an
+`AsyncCapabilityGateway`). It re-exports the classes `PaymentProvider`,
+`CapabilityGateway`, `AsyncCapabilityGateway` and the errors `PaymentRefused`
 and `JournalOwnedElsewhere`, each present only if the wheel was built with its
 feature. It does **not** carry `build_pricing_terms`, `PaymentHttpClient` or
 `AsyncPaymentHttpClient` — import those from `net`:

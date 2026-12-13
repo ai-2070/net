@@ -21,8 +21,9 @@ hand out — the factories resolve it and map **named options**
 `{ address, sign }`) onto the positional constructor arguments below. Nothing is
 re-implemented: every method, document and refusal is the native one.
 
-`@net-mesh/sdk` also re-exports `setA2aOrgCaller`, the `CapabilityGateway`
-class, `a2aDocument` / `a2aU64`, and `classifyError` with `PaymentRefusedError`,
+`@net-mesh/sdk` also exports `setA2aOrgCaller`, a wrapper function that picks the
+native slot by target type (an SDK mesh, a raw mesh or a gateway), and
+re-exports the `CapabilityGateway` class, `a2aDocument` / `a2aU64`, and `classifyError` with `PaymentRefusedError`,
 `JournalOwnedElsewhereError` and `A2aInvalidArgumentError`. It does **not**
 export the `PaymentProvider` class, `buildPricingTerms` or `PaymentHttpClient` —
 import those from `@net-mesh/core`:
