@@ -398,6 +398,13 @@ pub enum ClaimedStep<T> {
 /// The step must yield. A future that blocks its thread for longer than
 /// the reservation TTL starves the timer and can outlive its claim; run
 /// blocking work on `spawn_blocking` and await it here.
+///
+/// Release stays with the worker, as for any step. The claim is
+/// borrowed, not owned: dropping this future (the step cancelled, or the
+/// worker's task aborted) stops the step and the renewals and leaves the
+/// claim held, and the worker releases it with [`release_step`] on that
+/// exit like any other abnormal one. Releasing here as well would release
+/// twice on the paths the worker already covers.
 pub async fn run_claimed_step<P, F>(
     pipeline: &mut P,
     claim: &ActiveClaim,

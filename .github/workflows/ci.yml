@@ -7760,14 +7760,15 @@ jobs:
           # unpinned since their slices landed; all 36 tests of the
           # suite are name-pinned and the floor is the real count. The
           # §23 audit added the concurrent-consumer LEAF-1 witness and the
-          # unresolved-accept settlement witness: 38.)
+          # unresolved-accept settlement witness: 38. LEAF-01, 2026-12-13,
+          # added the three per-scope generation witnesses: 41.)
           for witness in $LEADER_WITNESSES; do
             grep -q "^test $witness \.\.\. ok$" /tmp/wasm_leader.log || {
               echo "::error::the leader lifecycle witness $witness did not run and pass inside wasm"
               exit 1
             }
           done
-          echo "leader lifecycle: 38 witnesses executed in headless Chromium"
+          echo "leader lifecycle: 41 witnesses executed in headless Chromium"
 
       # Exit criterion: the shipped bundle stays under 1.5 MB gzipped.
       - name: Bundle size

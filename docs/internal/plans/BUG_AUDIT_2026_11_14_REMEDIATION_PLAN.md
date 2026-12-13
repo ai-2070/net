@@ -185,10 +185,10 @@ All nine findings were still present at `1c2e2c663`. Each fix has a regression t
 |---|---|---|
 | E0 ✅ | **MDB-02, REPL-01, SUBP-04** (each sends more than the transport can carry unfragmented) | One test per producer, sized just over the ceiling: it is chunked, or refused with a typed error. |
 | E1 ✅ | **CGRP-01/02/03/04/05/07/08** (CGRP-06 rides along), after the failover design note | Consecutive promotions across two standbys lose no input and report the real result. |
-| E2 ✅ (GANG-01 partly open) | **GANG-01/02/03, MCP-01** | A claim outlives a running job; crash handling applies the failure before releasing placement; failover respects at-most-once. |
+| E2 ✅ | **GANG-01/02/03, MCP-01** | A claim outlives a running job; crash handling applies the failure before releasing placement; failover respects at-most-once. |
 | E3 ✅ (SUBP-05 partly open) | **WORLD-01/03/04/07, NC-01/03/05, SUBP-05/06.** WORLD-05 rides along. | One test per finding, using the existing world and netcode harnesses. |
 | E4 ✅ (REPL-07 detection and quarantine; rebuild open) | **REPL-07/08, PART-01, MDB-01/03** | Divergent log prefixes are detected and quarantined (rebuild open); a failed sync never advances progress; join call IDs are unique per input; inbox overflow is an error, not a truncated result. |
-| E5 (LEAF-01/02 open) | **BLOB-01/04/05/06, LEAF-01/02, CLI-01, TLS-03** | One test per finding; TLS-03 gets a stalled-I/O test that hits the deadline. |
+| E5 ✅ | **BLOB-01/04/05/06, LEAF-01/02, CLI-01, TLS-03** | One test per finding; TLS-03 gets a stalled-I/O test that hits the deadline. |
 
 #### Phase E as landed (2026-11-29)
 
@@ -229,8 +229,8 @@ Every finding below was re-checked at the head of its slice and still present. E
 
 Re-checked at `7e269fb19`; all three were still present.
 
-- GANG-01 `d54417f0d`: `run_claimed_step` owns a running claim. It renews the claim every `ACTIVE_RENEW_INTERVAL` while the step runs, and drops the step the moment a renewal finds the claim lost or errors. The RED check disabled the renewal in the helper.
-- LEAF-01 `e35a9c60e`: the generation record is keyed by the lock scope (`"generation:<scope>"`), starts above the database-wide record and writes it too, so tabs running the older code stay fenced. The witnesses are browser tests (`wasm_leader`, floor 41); CI is their first run.
+- GANG-01 `d54417f0d`: `run_claimed_step` owns a running claim. It renews the claim every `ACTIVE_RENEW_INTERVAL` while the step runs, and drops the step the moment a renewal finds the claim lost or errors. The RED check disabled the renewal in the helper. It is opt-in: no executor in the crate runs steps, so a worker that does not call it renews nothing, as before.
+- LEAF-01 `e35a9c60e`: the generation record is keyed by the lock scope (`"generation:<scope>"`), starts above the database-wide record and writes it too, so tabs running the older code stay fenced. The witnesses are browser tests (`wasm_leader`, floor 41); they passed on their first CI run.
 - LEAF-02 `e8c95ea2f`: `close()` drops every session and fails every pending call `SessionLost`, not only the anchor's. Native witness; the RED check emulated the anchor-only close.
 - **SUBP-05 is still open,** and bigger than its residual. Re-checking it found that nothing feeds the source's migration buffer: `DaemonRuntime::deliver` reaches the source daemon directly, so events delivered after the snapshot are applied on the source and lost when it unregisters. The replay path cannot carry them as it stands, because the target keys replay by each event's own `link.sequence`. The maintainer chose a design note before code (2026-12-13); it covers the delivery gap and SUBP-05's acknowledgement together.
 

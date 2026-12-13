@@ -55,7 +55,9 @@ the README on why it is a sibling package rather than a sub-path.
   identity's leader stand down at its next revalidation. Nothing changes
   for a page; the IndexedDB `leader` store gains one record per lock scope.
 - **`close()` fails every pending call** (`net-mesh-leaf`), including calls
-  to a peer reached directly, with `SessionLost`. Before, only the anchor's
+  to a peer reached directly: an ordinary call with an `RpcError` of kind
+  `session-lost`, an organization-scoped call or serve with
+  `OrgSessionLostError` (`org-session-lost`). Before, only the anchor's
   calls failed, and a call to a direct peer never settled.
 
 ## 0.45.1 — a closed stream keeps hearing its peer
