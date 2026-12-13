@@ -2045,16 +2045,17 @@ mod tests {
         started_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("executor started");
-        let held = reg.inner.lock();
-        go.notify_one();
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("executor ran");
-        // The completion is now past its own work and waiting on the lock.
-        std::thread::sleep(Duration::from_millis(100));
-        let entry = held.get(&key).expect("entry");
-        assert!(!entry.state.is_terminal(), "still in flight");
-        entry.cancel.cancel(); // what `cancel` does, and it would return true
-        drop(held);
+        {
+            let held = reg.inner.lock();
+            go.notify_one();
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("executor ran");
+            // The completion is now past its own work and waiting on the lock.
+            std::thread::sleep(Duration::from_millis(100));
+            let entry = held.get(&key).expect("entry");
+            assert!(!entry.state.is_terminal(), "still in flight");
+            entry.cancel.cancel(); // what `cancel` does, and it would return true
+        }
 
         assert_eq!(wait_terminal(&reg, &id).await, TaskState::Cancelled);
     }

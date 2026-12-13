@@ -585,6 +585,7 @@ impl GameRegistry {
     }
 
     /// The open game for `(origin, game)`, created if there is room.
+    #[cfg(test)]
     fn open_game(&self, origin: &str, game: &str, now: u64) -> Result<Arc<Game>, GameAnchorError> {
         self.open_game_tracked(origin, game, now)
             .map(|(game, _)| game)

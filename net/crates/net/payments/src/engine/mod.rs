@@ -1691,6 +1691,9 @@ impl PaymentEngine {
         let settle_payer = settle.response.view().payer.clone();
 
         let quote_id = quote.quote_id.clone();
+        // Lives for one completion and is consumed at once: boxing the large
+        // arm would allocate on every payment to save stack nothing holds.
+        #[allow(clippy::large_enum_variant)]
         enum Completed {
             Decided(PaymentDecision, Option<BillingEvent>),
             /// Another attempt on this same authorization recorded the

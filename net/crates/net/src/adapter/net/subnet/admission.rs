@@ -397,7 +397,7 @@ mod tests {
         store.install(node, context(&authority, 1, 1));
 
         // A floor raised the auth epoch to 2: the epoch-1 context is stale.
-        let sampled = store.sample(|c| &c.authority == &authority && c.subnet_auth_epoch < 2);
+        let sampled = store.sample(|c| c.authority == authority && c.subnet_auth_epoch < 2);
         assert_eq!(sampled.len(), 1);
 
         // The peer re-admits under the new epoch before the removal runs.
