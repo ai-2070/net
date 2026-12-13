@@ -1171,7 +1171,7 @@ pub const ROTATION_TAG_SIZE: usize = 32;
 /// messages always start with [`crate::route_hop::ROUTE_HOP_MAC_DOMAIN`];
 /// the KDF's extract step MACs `net-kdf-v1` under them, so the two uses
 /// never share a message.
-pub fn rotation_key(route_hop_tx_key: &[u8; 32], route_hop_rx_key: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn rotation_key(route_hop_tx_key: &[u8; 32], route_hop_rx_key: &[u8; 32]) -> [u8; 32] {
     let (lo, hi) = if route_hop_tx_key <= route_hop_rx_key {
         (route_hop_tx_key, route_hop_rx_key)
     } else {
@@ -1194,7 +1194,7 @@ pub fn rotation_key(route_hop_tx_key: &[u8; 32], route_hop_rx_key: &[u8; 32]) ->
 /// DH), so no one else ever sees it; and the msg1's ephemeral does not
 /// exist until the payload is written. A replayed msg1 is the same
 /// message either way.
-pub fn rotation_tag(
+pub(crate) fn rotation_tag(
     key: &[u8; 32],
     initiator_node_id: u64,
     responder_node_id: u64,

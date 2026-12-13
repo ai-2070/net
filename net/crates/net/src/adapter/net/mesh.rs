@@ -55124,7 +55124,11 @@ impl MeshNode {
     ///
     /// Retries up to [`MeshNodeConfig::handshake_retries`] (default
     /// 3) — a single UDP drop on msg1 or msg2 should not surface
-    /// as a typed error.
+    /// as a typed error — and beyond that until one attempt has started
+    /// after [`Self::session_rotation_defer_window`], so a node
+    /// re-attaching after a restart outlasts a responder's silence
+    /// window (NHS-02). With the defaults a destination that never
+    /// answers fails after about 20 s rather than 15 s.
     pub async fn connect_via(
         &self,
         relay_addr: SocketAddr,
@@ -55160,15 +55164,29 @@ impl MeshNode {
         // later attempt still gets a reply. The direct responder is
         // `accept()`, which stops listening after its first success, so
         // there a fresh `msg1` asks a question nobody will answer.
+        //
+        // NHS-02: past `handshake_retries`, keep going until one attempt
+        // has STARTED after the liveness window. A responder that holds a
+        // live session for this node id from an older peer (one that does
+        // not answer incumbency probes, e.g. this node before a restart
+        // into this version) refuses an unproven handshake until that
+        // session has been silent for the window, and says nothing while
+        // it refuses. The default three 5 s attempts all land inside a
+        // 15 s window, so without this a restarted node gave up just
+        // before it would have been let in. The window is this node's
+        // own; the far side's is assumed to match.
+        let begun = std::time::Instant::now();
+        let window = self.session_rotation_defer_window();
         let mut attempt = 0;
         let (keys, handshake_hash, hops, peer_flags) = loop {
             attempt += 1;
+            let started = begun.elapsed();
             match self
                 .try_connect_via_once(via, dest_pubkey, dest_node_id)
                 .await
             {
                 Ok(established) => break established,
-                Err(e) if attempt < self.config.handshake_retries => {
+                Err(e) if attempt < self.config.handshake_retries || started < window => {
                     tracing::warn!(
                         attempt,
                         error = %e,
@@ -63209,6 +63227,41 @@ mod routed_replacement_tests {
         send_msg1(&b, &ctx, a.node_id(), &claim);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(session_of(&b, a.node_id()), Some(genuine));
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    /// Review (cubic, PR #1588): a node re-attaching while its responder
+    /// still holds an older peer's live session for its id — one that
+    /// does not answer probes, so the responder refuses until the session
+    /// has been silent for the liveness window — keeps retrying past
+    /// `handshake_retries` until an attempt starts after the window,
+    /// instead of giving up inside it.
+    ///
+    /// Inverse: retry only `handshake_retries` times — the connect fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_connect_outlasts_an_older_incumbents_silence_window() {
+        // Both ends: liveness window 3 × 400 ms = 1.2 s. The initiator's
+        // own two 200 ms attempts would be over in about half a second.
+        let hb = Duration::from_millis(400);
+        let identity = EntityKeypair::generate();
+        let a_id = identity.node_id();
+        let b = started(EntityKeypair::generate(), Some(hb)).await;
+        // An older peer's session for that id, live as of now.
+        send_msg1(&b, &b.dispatch_ctx(), a_id, &a_id.to_le_bytes());
+        assert!(session_of(&b, a_id).is_some());
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let config = MeshNodeConfig::new(addr, PSK)
+            .with_heartbeat_interval(hb)
+            .with_handshake(2, Duration::from_millis(200));
+        let a = Arc::new(MeshNode::new(identity, config).await.unwrap());
+        a.start();
+        let begun = std::time::Instant::now();
+        a.connect_via(b.local_addr(), b.public_key(), b.node_id())
+            .await
+            .expect("let in once the old session is silent");
+        assert!(begun.elapsed() >= Duration::from_millis(1000), "it waited");
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
     }

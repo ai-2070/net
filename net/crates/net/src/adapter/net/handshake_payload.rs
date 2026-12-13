@@ -229,7 +229,8 @@ mod tests {
             Err(Msg1PayloadError::TooShort(3))
         );
         let full = encode_routed_msg1(1, Some(&proof()));
-        for cut in 10..full.len() {
+        // From 9: the flags byte alone, proof flag set, proof absent.
+        for cut in 9..full.len() {
             assert_eq!(
                 decode_routed_msg1(&full[..cut]),
                 Err(Msg1PayloadError::TruncatedProof(cut)),
