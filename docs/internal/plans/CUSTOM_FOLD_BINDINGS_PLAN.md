@@ -437,8 +437,9 @@ green.
    - Part 2's `skip` left the snapshot position behind (see Part 2).
    - Second round: a `close()` racing an in-flight read could leave the stream
      alive (Node and Python view iterators); every Node iterator (tail, tasks,
-     memories, view) now drops an idle stream on close and clears it after a
-     read that saw the shutdown. The Go and Python watch-close tests now fail on
+     memories, view) and every Python one, sync and async (tail, tasks,
+     memories, tools, view), now drops an idle stream on close and clears it
+     after a read that saw the shutdown. The Go and Python watch-close tests now fail on
      an early close or error and time out instead of hanging. The C header says
      an append after a `stop` halt succeeds but is never folded. Declined: count
      a queued `set` drop when a later field halts the event, since the halting
