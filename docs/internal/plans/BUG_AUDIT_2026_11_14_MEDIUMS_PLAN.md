@@ -69,16 +69,18 @@ Each phase lists its slices. A slice is a few findings in the same code, landed 
 
 ### Phase A: policy, payments and authority (22)
 
-These come first because each one bears on who may do what, or on money.
+These come first because each one bears on who may do what, or on money. ✅ All 22 landed on branch `mediums-a`; the audit's round *Follow-up round — 2026-12-13, Mediums Phase A* lists the commits, witnesses and behaviour changes.
 
 | Slice | Findings | Proof |
 |---|---|---|
-| A1 | **POL-02/03/04/05** (kill switch and audit) | Automatic kill reset and concurrent kill checks finish under writer contention. Configuration and runtime state agree after an update, and an updated audit setting reaches the active log. |
-| A2 | **POL-06/07/11** | A declared execution-time limit stops the request. A quota rollback subtracts from the window it acquired in. The strict inference default reads the right tag key. |
-| A3 | **PAY-02, PAY-06** | A stale settlement owner cannot touch its successor's claim. A billing retry after a torn record repairs the tail before it appends. |
-| A4 | **DECK-01/02/03/04** | With an admin verifier installed, the client signs its commits. Confirmation applies the preview the operator approved. Local maintenance shows one local node and current state. |
-| A5 | **A2A-01/02/03/05** | An acknowledged cancel wins over a late result. Admission sees the cancel. Failed hold cleanup returns its capacity. A durable read error is reported as an error, not as absence. |
-| A6 | **CPOL-03, ENR-02, ANCHOR-05, OLB-01, SUBNET-06** | The channel packet-rate limit is enforced. Issuance timestamps survive a clock rollback through the writer's own decoder. A rate-limited request creates no game. A retained identity pin is not treated as live reachability. An invalidation snapshot spares a newer replacement context. |
+| A1 ✅ | **POL-02/03/04/05** (kill switch and audit) | Automatic kill reset and concurrent kill checks finish under writer contention. Configuration and runtime state agree after an update, and an updated audit setting reaches the active log. |
+| A2 ✅ | **POL-06/07/11** | A declared execution-time limit stops the request. A quota rollback subtracts from the window it acquired in. The strict inference default reads the right tag key. |
+| A3 ✅ | **PAY-02, PAY-06** | A stale settlement owner cannot touch its successor's claim. A billing retry after a torn record repairs the tail before it appends. |
+| A4 ✅ | **DECK-01/02/03/04** | With an admin verifier installed, the client signs its commits. Confirmation applies the preview the operator approved. Local maintenance shows one local node and current state. |
+| A5 ✅ | **A2A-01/02/03/05** | An acknowledged cancel wins over a late result. Admission sees the cancel. Failed hold cleanup returns its capacity. A durable read error is reported as an error, not as absence. |
+| A6 ✅ | **CPOL-03, ENR-02, ANCHOR-05, OLB-01, SUBNET-06** | The channel packet-rate limit is enforced. Issuance timestamps survive a clock rollback through the writer's own decoder. A rate-limited request creates no game. A retained identity pin is not treated as live reachability. An invalidation snapshot spares a newer replacement context. |
+
+As landed, where it departs from the proof column: POL-06 refuses a claim that declares more than the limit, and nothing stops a request that overruns what it declared (the field's doc now says so). DECK-02 covers all seven ICE confirmations, not only force-restart. OLB-01 requires a live session of any transport rather than a direct (unrelayed) one, so relayed providers behave as before. PAY-06 also fixed a Windows billing-log handle that wrote at its own offset.
 
 ### Phase B: durable state, logs and replication (25)
 
