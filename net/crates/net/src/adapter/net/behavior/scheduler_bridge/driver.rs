@@ -210,12 +210,12 @@ impl SchedulerBridgeDriver {
         }
     }
 
-    /// Record a claim — call on `StepGate::Running(claim)`.
+    /// Record a claim — call on `Acquired::Running(guard)` (with `guard.claim()`).
     pub fn on_running(&self, task: TaskId, claim: ActiveClaim) {
         self.bridge.lock().on_running(task, claim);
     }
 
-    /// Release a claim — call on `release_step`. Returns the released
+    /// Release a claim — call when the claim's `ClaimGuard` releases it. Returns the released
     /// claim, if any.
     pub fn on_released(&self, task: TaskId) -> Option<ActiveClaim> {
         self.bridge.lock().on_released(task)

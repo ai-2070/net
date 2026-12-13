@@ -129,7 +129,7 @@ These come first because each one bears on who may do what, or on money.
 
 | Slice | Findings | Proof |
 |---|---|---|
-| F1 | **GANG-04/05/06/07/08** | [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md): G2 (GANG-04/05), G3 (GANG-08), G4 (GANG-06) and G5 (GANG-07). The same plan takes the qualified GANG-10 (G5–G7), so it leaves Phase Q. |
+| F1 ✅ | **GANG-04/05/06/07/08** (landed 2026-12-13, branch `gang-claim-guard`) | [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md): G2 (GANG-04/05), G3 (GANG-08), G4 (GANG-06) and G5 (GANG-07). The same plan takes the qualified GANG-10 (G5–G7), so it leaves Phase Q. |
 | F2 | **GANG-11** | Process errors reach the lifecycle observer (GANG-11 also needs a decision on which errors are terminal). |
 | F3 | **MOS-02/04/05/06/11** | Clean shutdown delivers accepted deferred actions. Suppression commits after delivery. The SDK dispatcher passes backpressure transitions. The maintenance deadline is enforced. Failure sequence allocation and publication are ordered. |
 | F4 | **MOS-07/08/09/10** | Reconciliation keeps maintenance draining. A rejected transition leaves the public mirror alone. An empty fallback name is not another daemon. Deferred actions are revalidated against changed intent. |

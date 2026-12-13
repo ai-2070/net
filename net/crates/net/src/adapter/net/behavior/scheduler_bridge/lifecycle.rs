@@ -7,7 +7,7 @@
 //! which — applied via `WorkflowAdapter::fail` — drives the task to
 //! `Failed`, firing the already-landed `Trigger::AfterTerminal` so the
 //! failure-policy code retries the shard / cancels siblings / fails the
-//! parent, and the worker's `release_step` returns the held claim.
+//! parent, and the worker's `ClaimGuard` releases the held claim.
 //!
 //! Two pure pieces here, no I/O and no call back into `meshos` /
 //! `workflow` (plan LD 5):
@@ -39,7 +39,7 @@ pub enum LifecycleTransition {
     /// The daemon crashed / exited abnormally — fail the task's step.
     /// Applying this (`wf.fail`) drives the task to `Failed`, firing the
     /// `AfterTerminal` trigger the failure policy consumes; the worker's
-    /// `release_step` returns the held claim as part of step cleanup.
+    /// the `ClaimGuard` releases the held claim as part of step cleanup.
     FailStep(TaskId),
 }
 

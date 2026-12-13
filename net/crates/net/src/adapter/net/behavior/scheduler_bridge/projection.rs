@@ -308,7 +308,7 @@ mod tests {
     }
 
     /// A claim still held against a task that is NOT `Running` (e.g. the
-    /// task failed before `release_step` cleared the registry) must merge
+    /// task failed before the claim's release cleared the registry) must merge
     /// to a `Stop` pinned to the host — never a spurious `Run`. The pin
     /// sets only the node; Projection 1 owns the Run/Stop call. (Regression
     /// for the old `Run`-pinned overlay, which let a stale claim resurrect

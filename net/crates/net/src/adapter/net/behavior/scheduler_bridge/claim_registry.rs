@@ -1,7 +1,7 @@
 //! `ClaimRegistry` — which daemon currently holds which exclusive claim.
 //!
-//! The step-driver records a claim here on `StepGate::Running(claim)`
-//! and clears it on `release_step`; the bridge projections only *read*
+//! The step-driver records a claim here on `Acquired::Running(guard)` (with `guard.claim()`)
+//! and clears it when the claim's `ClaimGuard` releases it; the bridge projections only *read*
 //! it. Keyed by `DaemonRef` (not `TaskId`) because the consumers ask a
 //! daemon-keyed question: Projection 2 folds over `(daemon, claim)` to
 //! pin placement, and the Projection-5 migration veto asks
@@ -30,13 +30,13 @@ impl ClaimRegistry {
     }
 
     /// Record that `daemon` now holds `claim` — call on
-    /// `StepGate::Running(claim)`. Replaces any prior claim for the
+    /// `Acquired::Running(guard)` (with `guard.claim()`). Replaces any prior claim for the
     /// same daemon (a re-claim after release reuses the same ref).
     pub fn insert(&mut self, daemon: DaemonRef, claim: ActiveClaim) {
         self.held.insert(daemon, claim);
     }
 
-    /// Drop `daemon`'s claim — call on `release_step`. Returns the
+    /// Drop `daemon`'s claim — call when the claim's `ClaimGuard` releases it. Returns the
     /// released claim, if any. Idempotent: releasing a daemon that
     /// holds nothing is a no-op returning `None`.
     pub fn remove(&mut self, daemon: &DaemonRef) -> Option<ActiveClaim> {

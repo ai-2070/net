@@ -2,7 +2,7 @@
 
 ## Status
 
-**Planned, 2026-12-13: decisions taken, not started.** It follows GANG-01's second round (PR #1582, branch `fixes-3`), which added `run_claimed_step` and left renewal opt-in: no executor in the crate runs workflow steps, so nothing makes a worker call it (see the audit's 2026-12-13 round, *Left open*). This plan makes the claim handle own its claim, carries one acquisition identity from the handle through the reservation fold to the replicas that vote on it, and wires those votes to a live RPC. Along the way it fixes GANG-04, -05, -06, -07, -08 and -10 of [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md).
+**Done, 2026-12-13, on branch `gang-claim-guard`** (stacked on `fixes-3`, PR #1582). Planned the same day; see *As landed* below for the commits and for where the work departed from this plan. It follows GANG-01's second round (PR #1582, branch `fixes-3`), which added `run_claimed_step` and left renewal opt-in: no executor in the crate runs workflow steps, so nothing makes a worker call it (see the audit's 2026-12-13 round, *Left open*). This plan makes the claim handle own its claim, carries one acquisition identity from the handle through the reservation fold to the replicas that vote on it, and wires those votes to a live RPC. Along the way it fixes GANG-04, -05, -06, -07, -08 and -10 of [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md).
 
 The maintainer's decisions, 2026-12-13:
 
@@ -12,6 +12,37 @@ The maintainer's decisions, 2026-12-13:
 4. GANG-08 is folded in.
 
 GANG-07 came in with decision 3, because GANG-10's fix makes a replica validate the proposer's authority before it votes, and that validation is GANG-07's repair. Two smaller decisions remain under *The design*.
+
+### As landed (2026-12-13, branch `gang-claim-guard`)
+
+Every slice was re-checked against the code first, and each witness was checked to fail with its fix reverted or disabled (the RED check, named in each commit).
+
+| Slice | Commit | Witnesses |
+|---|---|---|
+| G0 | `d38f069bb` | `a_lease_is_retained_until_its_deadline` |
+| G1 | `bbd06232d` | `dropping_a_held_guard_frees_the_island_at_once`, `cancelling_a_running_step_frees_the_island` |
+| G2 | `1d71525c0` | `a_failed_start_releases_the_claim` (GANG-04), `a_task_deleted_during_the_claim_is_not_started` (GANG-05), `an_unknown_task_takes_no_claim` |
+| G3 | `853d2b722` | `a_started_signal_cannot_start_a_parked_task_without_a_claim` (GANG-08) |
+| G4 | `b136815c7` | `only_a_release_naming_the_current_acquisition_frees_it`, `a_release_left_over_from_an_earlier_acquisition_cannot_free_a_later_one` (GANG-06), `existing_reservation_states_keep_their_wire_indices` |
+| G5 | `af7f3bdd0` | `diverged_views_cannot_both_commit_one_island` (GANG-10), `a_non_holders_proposal_moves_no_fence` (GANG-07), `a_holder_refused_for_a_stale_term_recovers_above_the_reported_one`, loom `diverged_proposers_at_one_epoch_never_both_reach_a_majority` |
+| G6 | `2f12193cf` | `an_owner_cut_off_from_its_majority_stops_before_a_successor_starts`, `a_release_opens_the_island_to_a_successor_at_once`, `the_renewal_budget_fits_well_inside_the_lease` |
+| G7a | `7c71c4bde` | none new: the seam (`QuorumTransport`, async `ClaimPipeline`), behaviour unchanged |
+| G7b | `368cf269c` | `tests/gang_quorum_rpc.rs`: real votes across loopback nodes, brutal test #3 with a real partition, restart abstention, fail-closed mixed set |
+| G8 | this commit | docs |
+
+Departures from the plan as written, and why:
+
+- **G3, narrower rule.** The plan said the bridge confirms `Running` only for a task holding a claim. That would have broken tasks that need no exclusive resource, which reach `Running` through their daemon's `Started`. The rule that landed refuses a `Started` only for a task parked `Waiting` or `Blocked` without a claim, which is GANG-08's case. The refusals are counted (`SchedulerBridge::refused_starts`); there is no `started_without_claim` metric.
+- **G4, legacy `Active`.** The fold still accepts a legacy `Active`. Only an older node emits one, and from G7 an older node cannot commit anything, because it has no vote to ask with. No node on this version emits it. The wire check is a Rust test of the postcard variant indices, not a `cross_lang` fixture: no other language decodes this payload.
+- **G5, when a replica drops a held proposal early.** Only on the holder's own word: an entry the holder signed past that acquisition without running it. A first version also cleared on a view showing the island free or held by someone else. The GANG-10 witness caught it: views diverge, so one proposer's view could release another's acquisition. A failed commit withdraws the acks it did collect, so it blocks nobody for a lease. *Correction to the G5 commit message:* it says the GANG-06 pipeline witness caught the loose rule. In fact that witness caught the opposite gap (a released acquisition still held at the replicas), and the GANG-10 witness caught the loose rule.
+- **G6, `with_generation` stays.** Recovery above a reported term fixes the fence side of review #4, but the fold's per-publisher anti-reorder still refuses a restarted pipeline's low generations, so a node that restarts still needs a seeded counter. `GangClaimPipeline` gained a shared cohort and a live `Reachability` handle for the in-process transport.
+- **G7, split in two.** G7a introduced `QuorumTransport` and made `ClaimPipeline::claim` and `renew` async (release stays synchronous, so `Drop` still releases). G7b added the subprotocol. `commit_active` takes a `CommitRequest`.
+- **Release notes.** Not written here. The behaviour changes are listed in the audit's round for this branch, which feeds the next release notes.
+
+Left open:
+
+- **The pipeline does not gossip its reservation.** `GangClaimPipeline` applies its `Reserved` and `Activated` to the proposer's own fold only. A replica's check that its view shows no other live holder is therefore only as good as the gossip that reaches it by other paths (`MeshNode::reserve_island` broadcasts; the pipeline does not). The vote rule does not depend on it: binding and the signed authority hold without it. But broadcasting from the pipeline would make the view check do work. It is a follow-up.
+- **The `webrtc` admission-gate line** in the new dispatch branch was not compiled locally: it copies the subnet-admission branch's line, and CI builds that feature.
 
 ## The gap
 

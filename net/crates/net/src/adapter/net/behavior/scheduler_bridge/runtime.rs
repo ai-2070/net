@@ -4,8 +4,8 @@
 //! projections share — the [`ClaimRegistry`] — and composes all five
 //! projections behind a single surface the driver loop drives:
 //!   - **claim lifecycle:** [`on_running`](SchedulerBridge::on_running)
-//!     (`StepGate::Running`) / [`on_released`](SchedulerBridge::on_released)
-//!     (`release_step`) maintain the registry;
+//!     (`Acquired::Running`) / [`on_released`](SchedulerBridge::on_released)
+//!     (the `ClaimGuard` release) maintain the registry;
 //!   - **desired-down:** [`desired_intents`](SchedulerBridge::desired_intents)
 //!     merges Projection 1 + 2 into the `DaemonIntentUpdate`s to publish;
 //!   - **observed-up:**
@@ -115,12 +115,12 @@ impl SchedulerBridge {
     }
 
     /// Record that `task`'s step is now `Running` holding `claim` — call
-    /// when `drive_capability_step` returns `StepGate::Running(claim)`.
+    /// when `acquire_step` returns `Acquired::Running(guard)` (with `guard.claim()`).
     pub fn on_running(&mut self, task: TaskId, claim: ActiveClaim) {
         self.claims.insert(daemon_ref(task), claim);
     }
 
-    /// Clear `task`'s claim — call on `release_step`. Returns the
+    /// Clear `task`'s claim — call when the claim's `ClaimGuard` releases it. Returns the
     /// released claim, if any. Idempotent.
     ///
     /// A pending crash failure is NOT cleared here: only
