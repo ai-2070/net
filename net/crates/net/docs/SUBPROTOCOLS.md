@@ -31,6 +31,10 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0D02` | RTC signalling (`RtcSignalMsg`: Offer / Answer / Candidate / Reject) — `webrtc` feature |
 | `0x0D03` | *Reserved* — port-mapping metadata (not allocated) |
 | `0x0E00` | RedEX Distributed replication |
+| `0x0F00` | MeshDB federated query |
+| `0x1000` | Fold announcements (capability, island topology, reservation) |
+| `0x1100` | Blob transfer |
+| `0x1200` | Gang quorum votes (`SUBPROTOCOL_GANG_QUORUM`): Propose / Withdraw / Answer on an island's `→ Active` commit and its renewals |
 | `0x1000..0xEFFF` | Vendor / third-party |
 | `0xF000..0xFFFF` | Experimental / ephemeral |
 

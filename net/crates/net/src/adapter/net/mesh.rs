@@ -2089,7 +2089,7 @@ enum RoutedRotationOutcome {
 const CONTROL_SUBPROTOCOL_STREAM_IDS: &[u16] = &[
     0x0400, 0x0401, 0x0500, 0x0600, 0x0700, 0x0701, 0x0702, 0x0800, 0x0801, 0x0900, 0x0A00, 0x0A01,
     0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0D00, 0x0D01, 0x0D02, 0x0E00, 0x0F00,
-    0x1000, 0x1100,
+    0x1000, 0x1100, 0x1200,
 ];
 
 fn is_control_stream_id(stream_id: u64) -> bool {
@@ -14426,6 +14426,15 @@ pub struct MeshNode {
     /// announcements flow through the same `SUBPROTOCOL_FOLD`
     /// dispatch as capability announcements.
     reservation_fold: Arc<super::behavior::fold::Fold<super::behavior::fold::ReservationFold>>,
+    /// This node's replica side of the gang quorum (`0x1200`;
+    /// BUG_AUDIT_2026_11_14 GANG-10): its fences, voted on against
+    /// [`Self::reservation_fold`].
+    gang_replica: Arc<super::behavior::gang::GangReplica>,
+    /// Gang-quorum votes this node asked for and is waiting on, keyed by
+    /// `(replica, correlation id)`.
+    pending_gang_votes: Arc<DashMap<(u64, u64), oneshot::Sender<super::behavior::gang::Vote>>>,
+    /// Next gang-quorum correlation id.
+    gang_vote_corr: Arc<AtomicU64>,
     /// Island-topology fold (Thunderdome gang-claim scheduler).
     /// Folds each host's self-announced GPU-island record — gpu set,
     /// host, warm models, and the live load / p50-latency axes —
@@ -16535,6 +16544,9 @@ impl MeshNode {
             #[cfg(feature = "dataforts")]
             capability_set_cache,
             reservation_fold,
+            gang_replica: Arc::new(super::behavior::gang::GangReplica::new()),
+            pending_gang_votes: Arc::new(DashMap::new()),
+            gang_vote_corr: Arc::new(AtomicU64::new(1)),
             island_fold,
             liveness_down: Arc::new(arc_swap::ArcSwap::from_pointee(
                 std::collections::HashSet::new(),
@@ -34180,6 +34192,27 @@ impl MeshNode {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
                 Self::handle_subnet_admission_message(&payload, from_node, ctx);
+            }
+            return;
+        }
+
+        // Gang quorum (`0x1200`; BUG_AUDIT_2026_11_14 GANG-10): votes on an
+        // island's `→ Active` commit. `from_node` is the AEAD-resolved peer,
+        // which a replica requires to be the proposer. Same §12 gate as
+        // subnet admission: an unadmitted provisional session gets no vote.
+        if parsed.header.subprotocol_id == super::behavior::gang::SUBPROTOCOL_GANG_QUORUM {
+            #[cfg(feature = "webrtc")]
+            if !Self::admission_gate_deliver_source(&parsed.source, ctx) {
+                return;
+            }
+            if from_node == 0 {
+                return;
+            }
+            let Some(node) = ctx.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+                return;
+            };
+            for payload in EventFrame::read_events(decrypted, parsed.header.event_count) {
+                node.handle_gang_quorum_frame(from_node, &payload);
             }
             return;
         }
@@ -53087,6 +53120,106 @@ impl MeshNode {
         &self,
     ) -> &Arc<super::behavior::fold::Fold<super::behavior::fold::ReservationFold>> {
         &self.reservation_fold
+    }
+
+    /// This node's replica side of the gang quorum (BUG_AUDIT_2026_11_14
+    /// GANG-10): its fences and restart abstention. A pipeline proposes to
+    /// replicas through the node itself, which is a
+    /// [`QuorumTransport`](super::behavior::gang::QuorumTransport).
+    pub fn gang_replica(&self) -> &super::behavior::gang::GangReplica {
+        &self.gang_replica
+    }
+
+    /// One gang-quorum frame from `from_node`, the authenticated session
+    /// peer. A `Propose` is voted on against this node's fence and
+    /// reservation fold and answered; a `Withdraw` drops the sender's own
+    /// ballot; an `Answer` completes the vote this node is waiting on. A
+    /// replica that abstains or does not serve votes answers nothing.
+    fn handle_gang_quorum_frame(self: &Arc<Self>, from_node: u64, payload: &[u8]) {
+        use super::behavior::gang::{Proposal, QuorumMsg, SUBPROTOCOL_GANG_QUORUM};
+        let Some(msg) = QuorumMsg::decode(payload) else {
+            tracing::debug!(
+                from = format!("{from_node:#x}"),
+                "gang quorum: undecodable frame"
+            );
+            return;
+        };
+        match msg {
+            QuorumMsg::Propose {
+                corr,
+                ballot,
+                proposer,
+                authority,
+            } => {
+                let proposal = Proposal {
+                    ballot,
+                    authority,
+                    proposer: EntityId::from_bytes(proposer),
+                };
+                let pinned = self.peer_entity_id(from_node);
+                let Some(vote) = self.gang_replica.vote(
+                    &proposal,
+                    from_node,
+                    pinned.as_ref(),
+                    &self.reservation_fold,
+                    tokio::time::Instant::now().into_std(),
+                ) else {
+                    return;
+                };
+                let answer = QuorumMsg::Answer { corr, vote }.encode();
+                let node = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = node
+                        .send_subprotocol_to_node(from_node, SUBPROTOCOL_GANG_QUORUM, &answer)
+                        .await
+                    {
+                        tracing::debug!(error = %e, "gang quorum: answer not sent");
+                    }
+                });
+            }
+            QuorumMsg::Withdraw { ballot } => self.gang_replica.withdraw(&ballot, from_node),
+            QuorumMsg::Answer { corr, vote } => {
+                if let Some((_, tx)) = self.pending_gang_votes.remove(&(from_node, corr)) {
+                    let _ = tx.send(vote);
+                }
+            }
+        }
+    }
+
+    /// Ask `replica` for its vote on `proposal`, waiting up to
+    /// [`ACK_TIMEOUT`](super::behavior::gang::ACK_TIMEOUT). `None` if it
+    /// did not answer in time or could not be reached.
+    async fn request_gang_vote(
+        &self,
+        replica: u64,
+        proposal: &super::behavior::gang::Proposal,
+    ) -> Option<super::behavior::gang::Vote> {
+        use super::behavior::gang::{QuorumMsg, ACK_TIMEOUT, SUBPROTOCOL_GANG_QUORUM};
+        let corr = self
+            .gang_vote_corr
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        // Installed before the send, so a fast answer still finds it.
+        self.pending_gang_votes.insert((replica, corr), tx);
+        let frame = QuorumMsg::Propose {
+            corr,
+            ballot: proposal.ballot,
+            proposer: *proposal.proposer.as_bytes(),
+            authority: proposal.authority.clone(),
+        }
+        .encode();
+        let answered = match self
+            .send_subprotocol_to_node(replica, SUBPROTOCOL_GANG_QUORUM, &frame)
+            .await
+        {
+            Ok(()) => tokio::time::timeout(ACK_TIMEOUT, rx)
+                .await
+                .ok()
+                .and_then(Result::ok),
+            Err(_) => None,
+        };
+        self.pending_gang_votes.remove(&(replica, corr));
+        answered
     }
 
     /// Shared reference to the island-topology fold (Thunderdome
@@ -73248,5 +73381,64 @@ mod org_leader_tests {
             "the session publication woke the reconciler"
         );
         stop_reconciler(reconciler).await;
+    }
+}
+
+/// A mesh node proposes to an island's replicas over the gang-quorum
+/// subprotocol (`0x1200`; BUG_AUDIT_2026_11_14 GANG-10,
+/// `GANG_CLAIM_GUARD_PLAN.md` slice G7). Each replica votes against its
+/// own fence and its own reservation fold, so `view` is used only for this
+/// node's own vote when it is one of the replicas.
+impl super::behavior::gang::QuorumTransport for MeshNode {
+    fn solicit<'a>(
+        &'a self,
+        replicas: &'a [u64],
+        proposal: &'a super::behavior::gang::Proposal,
+        _view: &'a super::behavior::fold::Fold<super::behavior::fold::ReservationFold>,
+    ) -> super::behavior::gang::VoteFuture<'a> {
+        Box::pin(async move {
+            let local = self.node_id;
+            let votes = replicas.iter().map(|&replica| async move {
+                let vote = if replica == local {
+                    self.gang_replica.vote(
+                        proposal,
+                        local,
+                        None,
+                        &self.reservation_fold,
+                        tokio::time::Instant::now().into_std(),
+                    )
+                } else {
+                    self.request_gang_vote(replica, proposal).await
+                };
+                vote.map(|vote| (replica, vote))
+            });
+            futures::future::join_all(votes)
+                .await
+                .into_iter()
+                .flatten()
+                .collect()
+        })
+    }
+
+    fn withdraw(&self, replicas: &[u64], ballot: &super::behavior::gang::Ballot) {
+        use super::behavior::gang::{QuorumMsg, SUBPROTOCOL_GANG_QUORUM};
+        let local = self.node_id;
+        let remote: Vec<u64> = replicas.iter().copied().filter(|&r| r != local).collect();
+        if remote.len() < replicas.len() {
+            self.gang_replica.withdraw(ballot, local);
+        }
+        // Best effort: a replica that misses it drops the ballot when its
+        // lease runs out.
+        let Some(node) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let frame = QuorumMsg::Withdraw { ballot: *ballot }.encode();
+        tokio::spawn(async move {
+            for replica in remote {
+                let _ = node
+                    .send_subprotocol_to_node(replica, SUBPROTOCOL_GANG_QUORUM, &frame)
+                    .await;
+            }
+        });
     }
 }

@@ -49,6 +49,7 @@ pub mod multi;
 #[cfg(feature = "redex")]
 pub mod placement;
 pub mod quorum;
+pub mod quorum_wire;
 pub mod schedule;
 
 #[cfg(test)]
@@ -56,7 +57,7 @@ mod proptest;
 
 pub use active::{
     commit_active, proposal_has_authority, renew_through_quorum, replica_vote, ActiveCommitOutcome,
-    CommitRequest, Proposal, QuorumTransport, ReplicaCohort, VoteFuture,
+    CommitRequest, GangReplica, Proposal, QuorumTransport, ReplicaCohort, VoteFuture,
 };
 pub use claim::{
     activate_announcement, activate_island, release_acquisition, release_announcement,
@@ -74,6 +75,7 @@ pub use placement::{colocated_island_config, pinned_island_replicas, COLOCATE_WI
 pub use quorum::{
     Ballot, Epoch, FenceLedger, QuorumWitness, ReplicaSet, Vote, ACK_TIMEOUT, ACTIVE_LEASE,
 };
+pub use quorum_wire::{QuorumMsg, SUBPROTOCOL_GANG_QUORUM};
 pub use schedule::{
     schedule_gang, schedule_single, GangRequest, GangScheduler, ScheduleError, Scheduled,
 };

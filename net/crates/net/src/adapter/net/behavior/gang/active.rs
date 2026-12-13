@@ -240,6 +240,99 @@ pub fn replica_vote(
     fence.accept(&proposal.ballot, now)
 }
 
+/// A mesh node's replica side of the gang quorum: one fence for every
+/// island this node replicates, voted on by the gang-quorum
+/// subprotocol (`GANG_CLAIM_GUARD_PLAN.md`, slice G7).
+///
+/// **Restart abstention.** Fences live in memory. A freshly started
+/// replica abstains from every vote (sends no answer) for one
+/// [`ACTIVE_LEASE`](super::quorum::ACTIVE_LEASE): any lease it might have
+/// acked before it restarted has expired by then at the owner's side, so
+/// it cannot vote a successor in over a live owner it forgot.
+#[derive(Debug)]
+pub struct GangReplica {
+    fence: parking_lot::Mutex<FenceLedger>,
+    abstain_until: parking_lot::Mutex<Instant>,
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+impl Default for GangReplica {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GangReplica {
+    /// A replica that abstains for one lease from now.
+    pub fn new() -> Self {
+        let now = tokio::time::Instant::now().into_std();
+        Self {
+            fence: parking_lot::Mutex::new(FenceLedger::new()),
+            abstain_until: parking_lot::Mutex::new(now + super::quorum::ACTIVE_LEASE),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    /// This replica's vote on `proposal`, which arrived from
+    /// `session_peer` (the authenticated peer of the session that carried
+    /// it, or this node itself for a local vote), whose pinned identity
+    /// is `pinned` if the node has one. `None` means no answer: the
+    /// replica abstains, or does not serve votes.
+    ///
+    /// The proposer must be the session peer: its identity hashes to the
+    /// peer's node id, and matches the peer's pinned identity when one is
+    /// pinned. Otherwise the vote is a refusal.
+    pub fn vote(
+        &self,
+        proposal: &Proposal,
+        session_peer: NodeId,
+        pinned: Option<&EntityId>,
+        view: &Fold<ReservationFold>,
+        now: Instant,
+    ) -> Option<Vote> {
+        if !self.enabled.load(std::sync::atomic::Ordering::Acquire)
+            || now < *self.abstain_until.lock()
+        {
+            return None;
+        }
+        let mut fence = self.fence.lock();
+        if proposal.proposer.node_id() != session_peer
+            || pinned.is_some_and(|pinned| *pinned != proposal.proposer)
+        {
+            return Some(Vote::Refuse {
+                highest: fence.highest_witnessed(proposal.ballot.island),
+            });
+        }
+        Some(replica_vote(&mut fence, proposal, view, now))
+    }
+
+    /// Drop `ballot` if this replica holds it and `session_peer` is its
+    /// holder: only the proposer withdraws its own ballot.
+    pub fn withdraw(&self, ballot: &Ballot, session_peer: NodeId) {
+        if ballot.holder == session_peer {
+            self.fence.lock().withdraw(ballot);
+        }
+    }
+
+    /// Highest epoch this replica has witnessed for `island`.
+    pub fn highest_witnessed(&self, island: IslandId) -> Epoch {
+        self.fence.lock().highest_witnessed(island)
+    }
+
+    /// End the restart abstention now. Test and operator hook: a replica
+    /// that knows it holds no lease (a fresh cluster) may vote at once.
+    pub fn end_abstention(&self) {
+        *self.abstain_until.lock() = tokio::time::Instant::now().into_std();
+    }
+
+    /// Serve votes or not. A replica that does not serve them answers
+    /// nothing, as a node without this subprotocol does.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// A boxed future of the votes a [`QuorumTransport`] gathered.
 pub type VoteFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Vec<(NodeId, Vote)>> + Send + 'a>>;

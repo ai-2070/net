@@ -154,7 +154,7 @@ pub const ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// the acquisition and holder it would commit (BUG_AUDIT_2026_11_14
 /// GANG-10). Two ballots are the *same proposal* when holder and
 /// acquisition match: a retry or a renewal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ballot {
     /// The island proposed.
     pub island: IslandId,
@@ -168,7 +168,7 @@ pub struct Ballot {
 }
 
 /// A replica's answer to a ballot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Vote {
     /// Accepted: the replica now holds this proposal for
     /// [`ACTIVE_LEASE`].
