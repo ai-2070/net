@@ -457,7 +457,7 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let bridge = Arc::new(Mutex::new(SchedulerBridge::new()));
-        bridge.lock().on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.lock().on_running(1, ActiveClaim::new(0xA0, 1));
         let observer = BridgeLifecycleObserver {
             bridge: bridge.clone(),
             workflow: wf.clone(),

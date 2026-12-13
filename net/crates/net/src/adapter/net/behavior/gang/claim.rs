@@ -117,24 +117,27 @@ pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
         .then(|| u32::try_from(remaining_secs).unwrap_or(u32::MAX))
 }
 
-/// Build a signed `Active` transition for one island — the holder
-/// starting `job_id` against it. Legal only from `Reserved{self}` or
-/// `Free` per the reservation state machine.
+/// Build a signed `Activated` transition for one island — the holder
+/// running `job_id` against it under `acquisition` (GANG-06). Legal
+/// from `Reserved{self}` or `Free` to commit an acquisition, and from
+/// `Activated{self, acquisition}` to renew it.
 pub fn activate_announcement(
     keypair: &EntityKeypair,
     node_id: NodeId,
     generation: u64,
     island: IslandId,
     job_id: JobId,
+    acquisition: u64,
 ) -> Result<SignedAnnouncement<ReservationAnnouncement>, WireError> {
     sign_state(
         keypair,
         node_id,
         generation,
         island,
-        ReservationState::Active {
+        ReservationState::Activated {
             holder: node_id,
             job_id,
+            acquisition,
         },
         None,
     )
@@ -200,9 +203,10 @@ pub fn single_island_claim(
     Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
 }
 
-/// Transition a held island `Reserved{self} → Active{self}` to start
-/// `job_id`. [`ClaimOutcome::Lost`] if we no longer hold it (e.g. a
-/// TTL takeover landed between reserve and activate).
+/// Transition a held island `Reserved{self} → Activated{self}` to start
+/// `job_id`, as a new acquisition numbered `generation`.
+/// [`ClaimOutcome::Lost`] if we no longer hold it (e.g. a TTL takeover
+/// landed between reserve and activate).
 pub fn activate_island(
     reservations: &Fold<ReservationFold>,
     keypair: &EntityKeypair,
@@ -211,11 +215,11 @@ pub fn activate_island(
     island: IslandId,
     job_id: JobId,
 ) -> Result<ClaimOutcome, ClaimError> {
-    let ann = activate_announcement(keypair, node_id, generation, island, job_id)?;
+    let ann = activate_announcement(keypair, node_id, generation, island, job_id, generation)?;
     Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
 }
 
-/// Renew a running job's `Active{self}` reservation (a heartbeat at
+/// Renew a running job's `Activated{self, acquisition}` reservation (a heartbeat at
 /// `generation`), restarting its fold retention.
 ///
 /// BUG_AUDIT_2026_11_14 GANG-01: an `Active` entry lives
@@ -237,15 +241,76 @@ pub fn renew_active_island(
     generation: u64,
     island: IslandId,
     job_id: JobId,
+    acquisition: u64,
 ) -> Result<ClaimOutcome, ClaimError> {
-    // Live holder: an Active entry past its expiry is gone, whether or
-    // not the sweeper has removed it yet.
-    if crate::adapter::net::behavior::fold::reservation::live_holder_of(reservations, island)
-        != Some(node_id)
-    {
+    // Live holder of this very acquisition: an entry past its expiry is
+    // gone, whether or not the sweeper has removed it yet, and a later
+    // acquisition of the same island is not ours to renew (GANG-06).
+    if !holds_live_acquisition(reservations, node_id, island, acquisition) {
         return Ok(ClaimOutcome::Lost);
     }
-    activate_island(reservations, keypair, node_id, generation, island, job_id)
+    let ann = activate_announcement(keypair, node_id, generation, island, job_id, acquisition)?;
+    Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
+}
+
+/// Whether `node_id` holds `island` live, under `acquisition`.
+fn holds_live_acquisition(
+    reservations: &Fold<ReservationFold>,
+    node_id: NodeId,
+    island: IslandId,
+    acquisition: u64,
+) -> bool {
+    let now = std::time::Instant::now();
+    reservations.with_state_query(|state| {
+        state
+            .entries
+            .get(&island)
+            .filter(|entry| entry.expires_at > now)
+            .is_some_and(|entry| {
+                matches!(
+                    entry.payload.state,
+                    ReservationState::Activated { holder, acquisition: held, .. }
+                        if holder == node_id && held == acquisition
+                )
+            })
+    })
+}
+
+/// Release one acquisition of a running island: `Activated{self,
+/// acquisition}` → `Released{acquisition}` (GANG-06).
+/// [`ClaimOutcome::Lost`] if this node does not hold that acquisition:
+/// it was released already, it lapsed, or the island now runs a later
+/// acquisition, which a release left over from this one must not free.
+/// Nothing is signed then.
+pub fn release_acquisition(
+    reservations: &Fold<ReservationFold>,
+    keypair: &EntityKeypair,
+    node_id: NodeId,
+    generation: u64,
+    island: IslandId,
+    acquisition: u64,
+) -> Result<ClaimOutcome, ClaimError> {
+    let held = reservations.with_state_query(|state| {
+        state.entries.get(&island).is_some_and(|entry| {
+            matches!(
+                entry.payload.state,
+                ReservationState::Activated { holder, acquisition: held, .. }
+                    if holder == node_id && held == acquisition
+            )
+        })
+    });
+    if !held {
+        return Ok(ClaimOutcome::Lost);
+    }
+    let ann = sign_state(
+        keypair,
+        node_id,
+        generation,
+        island,
+        ReservationState::Released { acquisition },
+        None,
+    )?;
+    Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
 }
 
 /// Release a held island back to `Free`. [`ClaimOutcome::Lost`] if we
@@ -418,16 +483,17 @@ mod tests {
         );
         assert!(matches!(
             fold.query(ReservationQuery::State(0x10))[0].1,
-            ReservationState::Active { job_id: 0x7B, .. }
+            ReservationState::Activated {
+                job_id: 0x7B,
+                acquisition: 2,
+                ..
+            }
         ));
         assert_eq!(
-            release_island(&fold, &kp, node, 3, 0x10).unwrap(),
+            release_acquisition(&fold, &kp, node, 3, 0x10, 2).unwrap(),
             ClaimOutcome::Won,
         );
-        assert_eq!(
-            fold.query(ReservationQuery::State(0x10))[0].1,
-            ReservationState::Free,
-        );
+        assert!(fold.query(ReservationQuery::State(0x10))[0].1.is_free());
     }
 
     #[test]
@@ -556,14 +622,14 @@ mod tests {
             ClaimOutcome::Won
         );
         assert_eq!(
-            renew_active_island(&fold, &kp, node, 3, 0x10, 7).unwrap(),
+            renew_active_island(&fold, &kp, node, 3, 0x10, 7, 2).unwrap(),
             ClaimOutcome::Won,
             "the holder renews"
         );
 
         // An island nobody holds (lapsed or never claimed) is not re-taken.
         assert_eq!(
-            renew_active_island(&fold, &kp, node, 4, 0x99, 7).unwrap(),
+            renew_active_island(&fold, &kp, node, 4, 0x99, 7, 2).unwrap(),
             ClaimOutcome::Lost
         );
         assert!(fold.query(ReservationQuery::State(0x99)).is_empty());
@@ -576,7 +642,7 @@ mod tests {
             ClaimOutcome::Won
         );
         assert_eq!(
-            renew_active_island(&fold, &kp, node, 5, 0x20, 7).unwrap(),
+            renew_active_island(&fold, &kp, node, 5, 0x20, 7, 2).unwrap(),
             ClaimOutcome::Lost
         );
     }

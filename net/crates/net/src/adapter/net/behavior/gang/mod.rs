@@ -56,8 +56,8 @@ mod proptest;
 
 pub use active::{commit_active, ActiveCommitOutcome, ReplicaCohort};
 pub use claim::{
-    activate_announcement, activate_island, release_announcement, release_island,
-    reserve_announcement, single_island_claim, ClaimError, ClaimOutcome, Claimant,
+    activate_announcement, activate_island, release_acquisition, release_announcement,
+    release_island, reserve_announcement, single_island_claim, ClaimError, ClaimOutcome, Claimant,
 };
 pub use contention::claim_first_available;
 pub use filter::{
@@ -1130,15 +1130,14 @@ mod tests {
         );
         assert!(matches!(
             reservations.query(ReservationQuery::State(island))[0].1,
-            ReservationState::Active { job_id: 0x42, .. }
+            ReservationState::Activated { job_id: 0x42, .. }
         ));
         assert_eq!(
-            release_island(&reservations, &kp, node, 3, island).unwrap(),
+            release_acquisition(&reservations, &kp, node, 3, island, 2).unwrap(),
             ClaimOutcome::Won,
         );
-        assert_eq!(
-            reservations.query(ReservationQuery::State(island))[0].1,
-            ReservationState::Free,
-        );
+        assert!(reservations.query(ReservationQuery::State(island))[0]
+            .1
+            .is_free());
     }
 }

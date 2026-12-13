@@ -88,7 +88,9 @@ where
 {
     let mut out: Vec<(DaemonRef, NodeId)> = claims
         .iter()
-        .filter_map(|(daemon, claim)| resolve_host(claim.island).map(|host| (daemon.clone(), host)))
+        .filter_map(|(daemon, claim)| {
+            resolve_host(claim.island()).map(|host| (daemon.clone(), host))
+        })
         .collect();
     out.sort_by_key(|(daemon, _)| daemon.id);
     out
@@ -173,8 +175,8 @@ mod tests {
         use crate::adapter::net::cortex::workflow::ActiveClaim;
 
         let mut claims = ClaimRegistry::new();
-        claims.insert(daemon_ref(1), ActiveClaim { island: 0xA0 });
-        claims.insert(daemon_ref(2), ActiveClaim { island: 0xB0 });
+        claims.insert(daemon_ref(1), ActiveClaim::new(0xA0, 1));
+        claims.insert(daemon_ref(2), ActiveClaim::new(0xB0, 1));
         // island 0xA0 lives on node 7; 0xB0 on node 9.
         let resolve = |island| match island {
             0xA0 => Some(7),
@@ -196,7 +198,7 @@ mod tests {
         use crate::adapter::net::cortex::workflow::ActiveClaim;
 
         let mut claims = ClaimRegistry::new();
-        claims.insert(daemon_ref(1), ActiveClaim { island: 0xDEAD });
+        claims.insert(daemon_ref(1), ActiveClaim::new(0xDEAD, 1));
         // The host died and the island aged out of the topology.
         let placements = project_forced_placements(&claims, |_| None);
         assert!(
@@ -224,7 +226,7 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let mut claims = ClaimRegistry::new();
-        claims.insert(daemon_ref(1), ActiveClaim { island: 0xA0 });
+        claims.insert(daemon_ref(1), ActiveClaim::new(0xA0, 1));
         let resolve = |island| if island == 0xA0 { Some(7) } else { None };
 
         // The canonical composition: the in-process merge applied to a
@@ -266,7 +268,7 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let mut claims = ClaimRegistry::new();
-        claims.insert(daemon_ref(1), ActiveClaim { island: 0xA0 });
+        claims.insert(daemon_ref(1), ActiveClaim::new(0xA0, 1));
 
         // Merge both projections into one DesiredState (the canonical path).
         let mut desired = DesiredState::default();
@@ -325,7 +327,7 @@ mod tests {
 
         // The registry still holds task 1's claim (release lagged).
         let mut claims = ClaimRegistry::new();
-        claims.insert(daemon_ref(1), ActiveClaim { island: 0xA0 });
+        claims.insert(daemon_ref(1), ActiveClaim::new(0xA0, 1));
         let resolve = |island| (island == 0xA0).then_some(7);
 
         let intents = desired_daemon_intents(&wf.state().read(), &claims, resolve);

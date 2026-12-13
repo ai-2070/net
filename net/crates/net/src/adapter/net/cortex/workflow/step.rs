@@ -30,12 +30,39 @@ use crate::adapter::net::identity::EntityKeypair;
 use super::adapter::WorkflowAdapter;
 use super::types::{TaskId, TaskStatus};
 
-/// A held `Active` claim handle — proof a step may start its
-/// irreversible work on an exclusively-held capability (one island).
+/// A descriptor of a held `Active` claim: the island and the
+/// acquisition it was committed under (BUG_AUDIT_2026_11_14 GANG-06).
+///
+/// A descriptor grants nothing on its own. The claim is owned by its
+/// [`ClaimGuard`], the only thing that releases it, and the reservation
+/// fold frees an island only for a release naming its current
+/// acquisition, so a copy kept past its release cannot free a later
+/// acquisition of the same island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveClaim {
-    /// The island (exclusive resource) held in `Active`.
-    pub island: IslandId,
+    island: IslandId,
+    acquisition: u64,
+}
+
+impl ActiveClaim {
+    /// A descriptor for `island` under `acquisition` (the epoch the
+    /// claim was committed at).
+    pub fn new(island: IslandId, acquisition: u64) -> Self {
+        Self {
+            island,
+            acquisition,
+        }
+    }
+
+    /// The island (exclusive resource) held.
+    pub fn island(&self) -> IslandId {
+        self.island
+    }
+
+    /// The acquisition the claim was committed under.
+    pub fn acquisition(&self) -> u64 {
+        self.acquisition
+    }
 }
 
 /// The exclusive-capability requirement of a step. Per locked decision
@@ -367,7 +394,9 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             self.job,
             epoch,
         )? {
-            ActiveCommitOutcome::Committed => Ok(ClaimResult::Active(ActiveClaim { island })),
+            ActiveCommitOutcome::Committed => {
+                Ok(ClaimResult::Active(ActiveClaim::new(island, epoch)))
+            }
             // No quorum (minority partition) or a takeover stole the
             // reserve: no Active, so the step is rejected and re-
             // requests. Release the reserve we still hold now rather
@@ -391,17 +420,19 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
     }
 
     fn release(&mut self, claim: &ActiveClaim) -> Result<(), ClaimError> {
-        // CAS the island back to Free — the matching release for the
+        // Release this acquisition — the matching release for the
         // Active commit. Signed at the next generation so it can't be
-        // reordered behind the claim. A no-op at the fold if we no
-        // longer hold it (idempotent).
+        // reordered behind the claim. A no-op if we no longer hold this
+        // acquisition (idempotent), and never a release of a later one
+        // (GANG-06).
         let gen = self.next_gen();
-        release_island(
+        crate::adapter::net::behavior::gang::release_acquisition(
             self.ctx.reservations,
             self.ctx.keypair,
             self.ctx.node_id,
             gen,
-            claim.island,
+            claim.island(),
+            claim.acquisition,
         )?;
         Ok(())
     }
@@ -414,8 +445,9 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             self.ctx.keypair,
             self.ctx.node_id,
             gen,
-            claim.island,
+            claim.island(),
             self.job,
+            claim.acquisition,
         )?;
         Ok(outcome == ClaimOutcome::Won)
     }
@@ -583,7 +615,7 @@ impl<P: ClaimPipeline> Drop for ClaimGuard<'_, P> {
         // cannot return its error; the reservation TTL is the backstop.
         if self.pipeline.release(&self.claim).is_err() {
             tracing::warn!(
-                island = self.claim.island,
+                island = self.claim.island(),
                 "a dropped claim guard could not release its island; it lapses with its reservation TTL"
             );
         }
@@ -714,7 +746,7 @@ mod tests {
         submitted_task(&wf, 1).await;
 
         let mut pipeline = ForcedPipeline {
-            result: ClaimResult::Active(ActiveClaim { island: 0xA0 }),
+            result: ClaimResult::Active(ActiveClaim::new(0xA0, 1)),
             calls: 0,
             releases: 0,
         };
@@ -730,7 +762,7 @@ mod tests {
             let Acquired::Running(guard) = gate else {
                 panic!("expected the forced claim to run");
             };
-            assert_eq!(guard.claim(), ActiveClaim { island: 0xA0 });
+            assert_eq!(guard.claim(), ActiveClaim::new(0xA0, 1));
             guard.release().unwrap();
             wf.fail(1).unwrap();
         }
@@ -754,7 +786,7 @@ mod tests {
         fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
             self.calls += 1;
             (self.effect)(self.wf);
-            Ok(ClaimResult::Active(ActiveClaim { island: 0xA0 }))
+            Ok(ClaimResult::Active(ActiveClaim::new(0xA0, 1)))
         }
         fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
             self.releases += 1;
@@ -954,7 +986,7 @@ mod tests {
             .unwrap();
 
         match &gate {
-            Acquired::Running(guard) => assert_eq!(guard.claim(), ActiveClaim { island: 0xA0 }),
+            Acquired::Running(guard) => assert_eq!(guard.claim().island(), 0xA0),
             _ => panic!("expected the claim to commit Active"),
         }
         assert_eq!(wf.get(1).unwrap().status, TaskStatus::Running);
@@ -962,7 +994,7 @@ mod tests {
         // Thunderdome, the only path that touched the reservation fold.
         assert!(matches!(
             res.query(ReservationQuery::State(0xA0))[0].1,
-            ReservationState::Active { holder, .. } if holder == ln
+            ReservationState::Activated { holder, .. } if holder == ln
         ));
     }
 
@@ -1009,14 +1041,13 @@ mod tests {
         // Held in Active.
         assert!(matches!(
             res.query(ReservationQuery::State(0xA0))[0].1,
-            ReservationState::Active { .. }
+            ReservationState::Activated { .. }
         ));
 
         // Abnormal exit → release through the guard → island Free.
         guard.release().unwrap();
-        assert_eq!(
-            res.query(ReservationQuery::State(0xA0))[0].1,
-            ReservationState::Free,
+        assert!(
+            res.query(ReservationQuery::State(0xA0))[0].1.is_free(),
             "released island returns to the pool",
         );
     }
@@ -1108,7 +1139,7 @@ mod tests {
         // on this island while the step is parked Waiting (review #14).
         let state = res.query(ReservationQuery::State(0xA0));
         assert!(
-            state.is_empty() || matches!(state[0].1, ReservationState::Free),
+            state.is_empty() || state[0].1.is_free(),
             "minority reserve released (Free), never left Reserved or leaked Active: {state:?}",
         );
     }
@@ -1242,7 +1273,7 @@ mod tests {
         use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
 
         let mut pipeline = RenewScript::new([]);
-        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim { island: 0xA0 });
+        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim::new(0xA0, 1));
         let started = tokio::time::Instant::now();
         let outcome = guard
             .run(async {
@@ -1274,7 +1305,7 @@ mod tests {
         let dropped = DropFlag::default();
         let started = tokio::time::Instant::now();
 
-        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim { island: 0xA0 });
+        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim::new(0xA0, 1));
         let outcome = guard.run(endless_step(&progress, &dropped)).await.unwrap();
 
         assert_eq!(outcome, ClaimedStep::Lost);
@@ -1312,7 +1343,7 @@ mod tests {
         let progress = std::sync::atomic::AtomicU32::new(0);
         let dropped = DropFlag::default();
 
-        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim { island: 0xA0 });
+        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim::new(0xA0, 1));
         let err = guard
             .run(endless_step(&progress, &dropped))
             .await
@@ -1348,7 +1379,8 @@ mod tests {
             Acquired::Running(g) => g,
             _ => panic!("expected the claim to commit Active"),
         };
-        let island = guard.claim().island;
+        let island = guard.claim().island();
+        let acquisition = guard.claim().acquisition();
 
         let started = tokio::time::Instant::now();
         let dropped = DropFlag::default();
@@ -1358,8 +1390,13 @@ mod tests {
                 // Renewed once while still held (t = 10 s).
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 // The island leaves this holder (as a lapse would).
-                crate::adapter::net::behavior::gang::release_island(
-                    &res, &leader, ln, 1_000, island,
+                crate::adapter::net::behavior::gang::release_acquisition(
+                    &res,
+                    &leader,
+                    ln,
+                    1_000,
+                    island,
+                    acquisition,
                 )
                 .unwrap();
                 std::future::pending::<()>().await
@@ -1375,7 +1412,7 @@ mod tests {
     /// Whether `island` is free (or was never claimed) in `res`.
     fn is_free(res: &Fold<ReservationFold>, island: IslandId) -> bool {
         let state = res.query(ReservationQuery::State(island));
-        state.is_empty() || matches!(state[0].1, ReservationState::Free)
+        state.is_empty() || state[0].1.is_free()
     }
 
     /// The guard plan's slice G1: dropping a held guard frees its island
@@ -1447,5 +1484,60 @@ mod tests {
             is_free(&res, 0xA0),
             "the cancelled worker's guard released the island"
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-06 over the real gang pipeline: acquire
+    /// A, release A, acquire B on the same island, then run a delayed or
+    /// duplicate release of a copy of A, through the same pipeline and
+    /// through a second one on the same node. B stays held. Before the
+    /// fix the release named only the island, so it freed B while B's
+    /// step ran.
+    #[tokio::test]
+    async fn a_release_left_over_from_an_earlier_acquisition_cannot_free_a_later_one() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let leader = EntityKeypair::generate();
+        let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
+        let claim = |p: &mut GangClaimPipeline<'_>| match p.claim(&requirement()).unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("expected the claim to commit Active"),
+        };
+
+        let a = claim(&mut pipeline);
+        pipeline.release(&a).unwrap();
+        assert!(is_free(&res, 0xA0));
+        let b = claim(&mut pipeline);
+        assert_eq!(a.island(), b.island());
+        assert_ne!(a.acquisition(), b.acquisition());
+
+        pipeline.release(&a).unwrap();
+        assert!(!is_free(&res, 0xA0), "a stale release of A must not free B");
+
+        let mut second = GangClaimPipeline::with_generation(
+            GangClaimContext {
+                capability: &caps,
+                topology: &topo,
+                reservations: &res,
+                keypair: &leader,
+                node_id: leader.entity_id().node_id(),
+            },
+            ReplicaSet::new([1, 2, 3]),
+            vec![1, 2, 3],
+            42,
+            1_000,
+        );
+        second.release(&a).unwrap();
+        assert!(
+            !is_free(&res, 0xA0),
+            "nor through a second pipeline on the same node"
+        );
+
+        pipeline.release(&b).unwrap();
+        assert!(is_free(&res, 0xA0), "B's own release frees it");
     }
 }

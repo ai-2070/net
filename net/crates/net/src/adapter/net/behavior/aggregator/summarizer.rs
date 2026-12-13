@@ -172,9 +172,11 @@ impl Summarizer for ReservationFoldSummarizer {
             let mut active = 0u64;
             for entry in state.entries.values() {
                 match entry.payload.state {
-                    ReservationState::Free => free += 1,
+                    ReservationState::Free | ReservationState::Released { .. } => free += 1,
                     ReservationState::Reserved { .. } => reserved += 1,
-                    ReservationState::Active { .. } => active += 1,
+                    ReservationState::Active { .. } | ReservationState::Activated { .. } => {
+                        active += 1
+                    }
                 }
             }
             (free, reserved, active)

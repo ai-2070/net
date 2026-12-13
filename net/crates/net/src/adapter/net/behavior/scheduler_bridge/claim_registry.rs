@@ -89,13 +89,13 @@ mod tests {
         assert!(!reg.holds_exclusive(&d));
         assert!(reg.is_empty());
 
-        reg.insert(d.clone(), ActiveClaim { island: 0xA0 });
+        reg.insert(d.clone(), ActiveClaim::new(0xA0, 1));
         assert!(reg.holds_exclusive(&d), "veto sees the claim once held");
-        assert_eq!(reg.get(&d).map(|c| c.island), Some(0xA0));
+        assert_eq!(reg.get(&d).map(|c| c.island()), Some(0xA0));
         assert_eq!(reg.len(), 1);
 
         let released = reg.remove(&d);
-        assert_eq!(released.map(|c| c.island), Some(0xA0));
+        assert_eq!(released.map(|c| c.island()), Some(0xA0));
         assert!(
             !reg.holds_exclusive(&d),
             "veto sees no claim after release — daemon becomes migratable",
@@ -106,10 +106,10 @@ mod tests {
     #[test]
     fn distinct_daemons_hold_independent_claims() {
         let mut reg = ClaimRegistry::new();
-        reg.insert(dref(1), ActiveClaim { island: 0xA0 });
-        reg.insert(dref(2), ActiveClaim { island: 0xB0 });
-        assert_eq!(reg.get(&dref(1)).map(|c| c.island), Some(0xA0));
-        assert_eq!(reg.get(&dref(2)).map(|c| c.island), Some(0xB0));
+        reg.insert(dref(1), ActiveClaim::new(0xA0, 1));
+        reg.insert(dref(2), ActiveClaim::new(0xB0, 1));
+        assert_eq!(reg.get(&dref(1)).map(|c| c.island()), Some(0xA0));
+        assert_eq!(reg.get(&dref(2)).map(|c| c.island()), Some(0xB0));
         // Releasing one leaves the other untouched.
         reg.remove(&dref(1));
         assert!(!reg.holds_exclusive(&dref(1)));

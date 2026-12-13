@@ -130,7 +130,7 @@ mod tests {
     fn a_claim_holder_is_vetoed() {
         let mut claims = ClaimRegistry::new();
         let d = dref(1);
-        claims.insert(d.clone(), ActiveClaim { island: 0xA0 });
+        claims.insert(d.clone(), ActiveClaim::new(0xA0, 1));
         let err =
             MigrationEligible::check(d.clone(), &claims).expect_err("claim-holder must be vetoed");
         assert_eq!(err, ClaimHeld(d));
@@ -143,7 +143,7 @@ mod tests {
         // is then acquired by an ordinary re-claim, never double-held).
         let mut claims = ClaimRegistry::new();
         let d = dref(1);
-        claims.insert(d.clone(), ActiveClaim { island: 0xA0 });
+        claims.insert(d.clone(), ActiveClaim::new(0xA0, 1));
         assert!(MigrationEligible::check(d.clone(), &claims).is_err());
 
         claims.remove(&d);
@@ -159,7 +159,7 @@ mod tests {
         let mut claims = ClaimRegistry::new();
         let held = dref(1);
         let free = dref(2);
-        claims.insert(held.clone(), ActiveClaim { island: 0xA0 });
+        claims.insert(held.clone(), ActiveClaim::new(0xA0, 1));
         assert!(MigrationEligible::check(held, &claims).is_err());
         assert!(MigrationEligible::check(free, &claims).is_ok());
     }

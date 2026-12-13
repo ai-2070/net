@@ -331,12 +331,12 @@ mod tests {
         assert!(bridge.check_migration(d1.clone()).is_ok());
 
         // Running with a claim → vetoed.
-        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         assert!(bridge.check_migration(d1.clone()).is_err());
-        assert_eq!(bridge.claims().get(&d1).map(|c| c.island), Some(0xA0));
+        assert_eq!(bridge.claims().get(&d1).map(|c| c.island()), Some(0xA0));
 
         // Released → migratable again.
-        assert_eq!(bridge.on_released(1).map(|c| c.island), Some(0xA0));
+        assert_eq!(bridge.on_released(1).map(|c| c.island()), Some(0xA0));
         assert!(bridge.check_migration(d1).is_ok());
     }
 
@@ -351,7 +351,7 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let mut bridge = SchedulerBridge::new();
-        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         let resolve = |island| (island == 0xA0).then_some(7);
 
         let intents = bridge.desired_intents(&wf.state().read(), resolve);
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(bridge.refused_starts(), 1);
 
         // Holding a claim, the same start is confirmed.
-        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         assert_eq!(
             bridge.lifecycle_transition(&started, &daemon_ref(1), &wf.state().read()),
             Some(LifecycleTransition::ConfirmRunning(1)),
@@ -480,7 +480,7 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let mut bridge = SchedulerBridge::new();
-        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         bridge.on_fail_requested(1, false); // the append failed
         bridge.on_released(1);
         assert_eq!(

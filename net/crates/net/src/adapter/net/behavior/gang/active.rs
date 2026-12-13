@@ -126,7 +126,14 @@ pub fn commit_active(
     }
 
     // Quorum reached → apply the Active (epoch rides the generation).
-    let ann = activate_announcement(claimant.keypair, claimant.node_id, epoch, island, job_id)?;
+    let ann = activate_announcement(
+        claimant.keypair,
+        claimant.node_id,
+        epoch,
+        island,
+        job_id,
+        epoch,
+    )?;
     match claimant.reservations.apply(ann)? {
         ApplyOutcome::Inserted | ApplyOutcome::Replaced => Ok(ActiveCommitOutcome::Committed),
         // We gathered a quorum but no longer hold the Reserved — a
@@ -185,7 +192,7 @@ mod tests {
         assert_eq!(out, ActiveCommitOutcome::Committed);
         assert!(matches!(
             state_of(&fold, 0xA0),
-            ReservationState::Active { job_id: 7, holder } if holder == ln
+            ReservationState::Activated { job_id: 7, holder, .. } if holder == ln
         ));
     }
 
@@ -224,7 +231,7 @@ mod tests {
         // After heal: exactly one Active exists, held by A.
         assert!(matches!(
             state_of(&fold, 0xA0),
-            ReservationState::Active { holder, .. } if holder == an
+            ReservationState::Activated { holder, .. } if holder == an
         ));
     }
 
@@ -268,7 +275,7 @@ mod tests {
         // The fold's Active is still N's, untouched.
         assert!(matches!(
             state_of(&fold, 0xA0),
-            ReservationState::Active { holder, .. } if holder == nn
+            ReservationState::Activated { holder, .. } if holder == nn
         ));
     }
 
