@@ -164,6 +164,25 @@ impl BillingLog {
                 handle.insert(tokio::fs::File::from_std(opened))
             }
         };
+        // A previous append may have stopped partway (disk full, a crash
+        // mid-write), leaving an unterminated record at the end. Appending
+        // after it would join the two into one malformed line that every
+        // read rejects for good (PAY-06). Repaired here, under the lock.
+        let repair = {
+            let probe = file
+                .try_clone()
+                .await
+                .map_err(|e| BillingError::io(&self.path, e))?
+                .into_std()
+                .await;
+            tokio::task::spawn_blocking(move || repair_torn_tail(&probe))
+                .await
+                .map_err(|e| BillingError::io(&self.path, e))?
+                .map_err(|e| BillingError::io(&self.path, e))?
+        };
+        if repair == TailRepair::Terminate {
+            line.insert(0, b'\n');
+        }
         file.write_all(&line)
             .await
             .map_err(|e| BillingError::io(&self.path, e))?;
@@ -231,6 +250,71 @@ impl BillingLog {
     }
 }
 
+/// What [`repair_torn_tail`] did to the end of the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailRepair {
+    /// The log is empty or ends with a newline: nothing to repair.
+    Clean,
+    /// The last record is whole but lost its newline: the append writes
+    /// one before its own record.
+    Terminate,
+    /// The last record was incomplete and has been cut off.
+    Truncated,
+}
+
+/// Repair an unterminated last record, through a second handle onto the
+/// log's own open file (never its name).
+///
+/// Every record is written as one canonical line with its newline in the
+/// same write, so unterminated trailing bytes are an append that stopped
+/// partway. If they parse as a whole signed event, only the newline was
+/// lost, and the record stays. Anything else is provably incomplete: a
+/// prefix of a canonical JSON object is not a JSON object. Those bytes are
+/// cut off. Only the unterminated tail is ever touched: a complete line
+/// that fails to verify is corruption, and stays a loud error on read.
+fn repair_torn_tail(file: &std::fs::File) -> std::io::Result<TailRepair> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut rw = crate::policy::file_mode::reopen_for_repair(file)?;
+    let len = rw.metadata()?.len();
+    if len == 0 {
+        return Ok(TailRepair::Clean);
+    }
+    let mut last = [0u8; 1];
+    rw.seek(SeekFrom::Start(len - 1))?;
+    rw.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(TailRepair::Clean);
+    }
+
+    // Find where the unterminated record starts: just past the last
+    // newline, scanning back a chunk at a time.
+    const CHUNK: u64 = 4096;
+    let mut start = 0u64;
+    let mut end = len;
+    'scan: while end > 0 {
+        let from = end.saturating_sub(CHUNK);
+        let mut buf = vec![0u8; (end - from) as usize];
+        rw.seek(SeekFrom::Start(from))?;
+        rw.read_exact(&mut buf)?;
+        if let Some(i) = buf.iter().rposition(|b| *b == b'\n') {
+            start = from + i as u64 + 1;
+            break 'scan;
+        }
+        end = from;
+    }
+
+    let mut tail = vec![0u8; (len - start) as usize];
+    rw.seek(SeekFrom::Start(start))?;
+    rw.read_exact(&mut tail)?;
+    if BillingEvent::from_json_bytes(&tail).is_ok() {
+        return Ok(TailRepair::Terminate);
+    }
+    rw.set_len(start)?;
+    rw.sync_all()?;
+    Ok(TailRepair::Truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +370,76 @@ mod tests {
         let events = log.read_all().await.unwrap();
         assert_eq!(events.len(), 1, "one charge per billing_event_id");
         assert_eq!(events[0].billing_event_id, ev.billing_event_id);
+    }
+
+    /// Write raw bytes to the end of the log, as an append that stopped
+    /// partway would have left them.
+    fn tear(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    /// PAY-06: an append that stopped partway left an unterminated prefix,
+    /// and the retry appended its whole record straight after it. The
+    /// joined line failed every later read, permanently. The retry must cut
+    /// the torn prefix off first.
+    #[tokio::test]
+    async fn a_retry_after_a_torn_append_leaves_a_readable_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.jsonl");
+        let log = BillingLog::new(path.clone());
+        let kp = EntityKeypair::generate();
+        let first = signed_event(&kp, "q1");
+        let second = signed_event(&kp, "q2");
+        log.append(&first).await.unwrap();
+
+        let whole = canonical_bytes(&second).unwrap();
+        tear(&path, &whole[..whole.len() / 2]);
+
+        log.append(&second).await.unwrap();
+        let ids: Vec<_> = log
+            .read_all()
+            .await
+            .expect("the retry must leave a readable log")
+            .into_iter()
+            .map(|e| e.billing_event_id)
+            .collect();
+        assert_eq!(ids, vec![first.billing_event_id, second.billing_event_id]);
+    }
+
+    /// The other half: a record written whole whose newline was lost is a
+    /// record, and is kept, terminated, rather than cut off.
+    #[tokio::test]
+    async fn a_whole_record_missing_only_its_newline_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.jsonl");
+        let log = BillingLog::new(path.clone());
+        let kp = EntityKeypair::generate();
+        let (first, second, third) = (
+            signed_event(&kp, "q1"),
+            signed_event(&kp, "q2"),
+            signed_event(&kp, "q3"),
+        );
+        log.append(&first).await.unwrap();
+        tear(&path, &canonical_bytes(&second).unwrap());
+
+        log.append(&third).await.unwrap();
+        let ids: Vec<_> = log
+            .read_all()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.billing_event_id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                first.billing_event_id,
+                second.billing_event_id,
+                third.billing_event_id
+            ]
+        );
     }
 
     /// The append writes through the handle `file_mode` secured, so a
