@@ -868,6 +868,7 @@ func (c *OrgClient) CallStreaming(ctx context.Context, service string, req []byt
 		return nil, orgStreamConstructError(ctx, err)
 	}
 	stream := newRpcStreamFromOrg(unsafe.Pointer(outStream))
+	stream.ctx = ctx
 	stream.cancel, stream.watcherDone = spawnCtxCancelWatcher(ctx, stream.guard)
 	return stream, nil
 }

@@ -1423,14 +1423,13 @@ there reads as history. They are tracked here until built or declined.
   gang-scheduler calls on the converted pages are verified against signatures
   only. Moving them into an example CI executes raises them from "the name
   exists" to "it runs".
-- **A Go stream does not map the caller's own cancel.** Unary calls return
-  `ctx.Err()`; `RpcStream.Recv` returns the `cancelled` kind. The page documents
-  the difference; making `Recv` consistent is a binding change.
-- **`BatchesDispathed`** is a misspelled public field in `go/net.go`. Renaming it
-  breaks the Go API.
 
 Closed: the retention sweep outside Rust, and its silent success on a failed
-compaction (see the execution log).
+compaction (see the execution log). `RpcStream.Recv` now returns the caller's
+context error for the caller's own cancel, as unary calls do
+(`TestMeshRpc_CtxCancelWakesAParkedStreamRecv`). The misspelled Go stats field
+`BatchesDispathed` is a deprecated alias of the new `BatchesDispatched`
+(`TestStatsCarriesBothSpellingsOfBatchesDispatched`).
 
 ### Two things worth watching, not blocking
 

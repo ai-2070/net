@@ -164,8 +164,25 @@ func TestMeshRpc_CtxCancelWakesAParkedStreamRecv(t *testing.T) {
 				if err == nil {
 					t.Fatal("Recv returned a chunk from a silent server")
 				}
+				// The caller's own cancel is the caller's ctx error, as on
+				// the unary path — never the mesh-side `cancelled` kind, and
+				// never a clean end. Close leaves ctx live, so it does not
+				// get that error.
+				if got := errors.Is(err, context.Canceled); got != !viaClose {
+					t.Fatalf("Recv err = %v; is context.Canceled = %v, want %v", err, got, !viaClose)
+				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("parked Recv was not woken by teardown")
+			}
+			// A Recv after the teardown: a cancelled stream was truncated,
+			// so it must not read as ErrStreamDone; a closed one does.
+			_, again := stream.Recv()
+			if viaClose {
+				if !errors.Is(again, ErrStreamDone) {
+					t.Fatalf("Recv after Close = %v, want ErrStreamDone", again)
+				}
+			} else if !errors.Is(again, context.Canceled) {
+				t.Fatalf("Recv after ctx cancel = %v, want context.Canceled", again)
 			}
 			stream.Close()
 		})

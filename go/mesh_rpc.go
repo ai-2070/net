@@ -1269,6 +1269,20 @@ type RpcStream struct {
 	// *RpcStream reference immediately after Close (or rely on
 	// SetFinalizer-free heap reuse).
 	watcherDone chan struct{}
+	// ctx is the context the stream was opened with, kept only so Recv can
+	// tell the caller's own cancellation from a mesh-side one (see
+	// streamRecvError). Nil for a stream opened without one.
+	ctx context.Context
+}
+
+// streamRecvError classifies a failed Recv on a stream opened with ctx. A
+// cancellation while the caller's ctx is done is that ctx firing: surface
+// ctx.Err() so `errors.Is(err, context.Canceled)` works, exactly as the
+// unary paths (readCancellableResult) and stream construction
+// (streamConstructError) do. A cancellation ctx did not cause stays
+// RpcKindCancelled.
+func streamRecvError(ctx context.Context, err error) error {
+	return streamConstructError(ctx, err)
 }
 
 // CallStreaming opens a streaming RPC. The returned RpcStream
@@ -1328,6 +1342,7 @@ func (r *MeshRpc) CallStreaming(
 		handle: outStream,
 		callID: uint64(C.net_rpc_stream_call_id(outStream)),
 		guard:  guard,
+		ctx:    ctx,
 	}
 	runtime.SetFinalizer(stream, (*RpcStream).finalize)
 
@@ -1395,6 +1410,7 @@ func (r *MeshRpc) CallServiceStreaming(
 		handle: outStream,
 		callID: uint64(C.net_rpc_stream_call_id(outStream)),
 		guard:  guard,
+		ctx:    ctx,
 	}
 	runtime.SetFinalizer(stream, (*RpcStream).finalize)
 
@@ -1411,12 +1427,23 @@ func (s *RpcStream) CallID() uint64 { return s.callID }
 // mid-stream protocol error returns a typed `*RpcError`. After
 // any non-nil error EXCEPT `ErrStreamDone`, the stream is closed
 // implicitly and further Recv returns `ErrStreamDone`.
+//
+// When the context the stream was opened with is done, Recv returns
+// that context's error (`context.Canceled` /
+// `context.DeadlineExceeded`), both for the Recv the cancellation woke
+// and for every Recv after it. It never reports `ErrStreamDone` for a
+// stream the caller's own context tore down: a cancelled stream is
+// truncated, and reading that as a clean end would hide the loss.
 func (s *RpcStream) Recv() ([]byte, error) {
 	// enter()/leave() bracket the (blocking) cgo call WITHOUT holding
 	// a lock across it, so Close / the watcher can request teardown
 	// without wedging behind this Recv (#1). The free runs only once
 	// this op has left, so s.handle stays valid for the whole call.
 	if !s.guard.enter() {
+		// Torn down. If the caller's ctx did it, say so.
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return nil, s.ctx.Err()
+		}
 		return nil, ErrStreamDone
 	}
 	defer s.guard.leave()
@@ -1438,7 +1465,7 @@ func (s *RpcStream) Recv() ([]byte, error) {
 		return nil, ErrStreamDone
 	case -2: // NET_RPC_ERR_CALL_FAILED — mid-stream error
 		msg := readCError(outErr)
-		return nil, parseStreamError(s.orgErrors, msg)
+		return nil, streamRecvError(s.ctx, parseStreamError(s.orgErrors, msg))
 	default:
 		msg := readCError(outErr)
 		return nil, fmt.Errorf("net_rpc_stream_next returned %d: %s", int(code), msg)
