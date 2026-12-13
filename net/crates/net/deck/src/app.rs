@@ -1446,6 +1446,11 @@ impl App {
             disk_total_bytes: local.disk_total_bytes,
             capability_set: caps,
             software_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            // Already current when a focus page opens: the NODES row
+            // shows this chip from the same state (DECK-04).
+            maintenance: Some(crate::tabs::nodes::local_maintenance_mirror(
+                &self.snapshot.local_maintenance,
+            )),
             ..Default::default()
         }
     }
@@ -1576,21 +1581,11 @@ impl App {
         };
         self.daemon_focus = None;
         if entry.is_local {
-            let mut caps = std::collections::BTreeSet::new();
-            for c in &entry.capabilities {
-                caps.insert(c.clone());
-            }
-            let peer = net_sdk::deck::PeerSnapshot {
-                health: Some(net_sdk::deck::PeerHealthSnapshot::Healthy),
-                cpu_load_1m: entry.cpu_load_1m,
-                mem_used_bytes: entry.mem_used_bytes,
-                mem_total_bytes: entry.mem_total_bytes,
-                disk_used_bytes: entry.disk_used_bytes,
-                disk_total_bytes: entry.disk_total_bytes,
-                capability_set: caps,
-                software_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                ..Default::default()
-            };
+            // The one local synthesis (`local_peer_snapshot` builds from
+            // the same `local_datafort` this entry is), so this page
+            // carries what the NODE page does, maintenance included
+            // (DECK-04).
+            let peer = self.local_peer_snapshot();
             self.node_focus = Some(crate::tabs::node_page::NodeFocusEntry {
                 id: entry.id,
                 label: entry.label.clone(),
@@ -4457,5 +4452,46 @@ mod ice_confirmation_tests {
             &committed.blast_hash(),
         );
         committed.commit(&[sig]).await.expect("commit");
+    }
+}
+
+#[cfg(test)]
+mod local_focus_tests {
+    use super::*;
+    use net_sdk::deck::{MaintenanceMirrorSnapshot, MaintenanceStateSnapshot};
+
+    /// DECK-04: both local focus constructors left `maintenance` at its
+    /// default, while the NODES row derives its chip from
+    /// `local_maintenance`. A NODE page opened on the local node during
+    /// maintenance left out what the deck already knew.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_focus_page_carries_the_current_maintenance_state() {
+        let harness = crate::runtime::spawn().await.expect("harness");
+        let tails = crate::streams::Tails {
+            logs: crate::streams::LogsTail::new(16),
+            audit: crate::streams::AuditTail::new(16),
+            failures: crate::streams::FailuresTail::new(16),
+            blobs: crate::streams::BlobsTail::new(),
+            nrpc: crate::streams::NrpcTail::new(16),
+        };
+        let mut app = App::new(
+            harness.deck(),
+            tails,
+            Vec::new(),
+            crate::bookmarks::BookmarkStore::empty(),
+            harness.this_node(),
+        );
+        let mut snapshot = (*app.snapshot).clone();
+        snapshot.local_maintenance = MaintenanceStateSnapshot::Maintenance { since_ms: 1 };
+        app.snapshot = Arc::new(snapshot);
+
+        app.focus_host(app.this_node, None);
+        let shown = app.node_focus.as_ref().map(|f| f.peer.maintenance);
+        assert_eq!(shown, Some(Some(MaintenanceMirrorSnapshot::Maintenance)));
+
+        app.node_focus = None;
+        app.focus_datafort(0);
+        let shown = app.node_focus.as_ref().map(|f| f.peer.maintenance);
+        assert_eq!(shown, Some(Some(MaintenanceMirrorSnapshot::Maintenance)));
     }
 }
