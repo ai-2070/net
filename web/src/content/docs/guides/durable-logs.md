@@ -65,7 +65,7 @@ file, err := redex.OpenFile("sensors/lidar/front", &net.RedexFileConfig{
 
 `Redex` is the top-level manager: it owns the open files, handles the on-disk layout, and exposes per-channel handles. Opening a file (`open_file`, `openFile`, `OpenFile`) either opens an existing log or creates a fresh one; the config is honored only on the first open of a name. The same call shape applies whether the channel is in-memory or disk-backed; the difference is the persistent flag and a base directory configured on the `Redex` manager. Opening a persistent file on a manager that has no base directory fails. In Rust the `redex` types are also re-exported from `net_sdk::cortex`.
 
-A persistent log is a small set of on-disk files under `<dir>/<channel>/`: an index file (20-byte records, one per event, fixed-size), a data file (variable-size, packed), and a timestamp file that age-based retention reads. Recovery on reopen is bounded — the manager truncates any partial write at the tail of the data file and rebuilds the in-memory sequence map from the index — so a crash mid-write costs you nothing structural.
+A persistent log lives in a channel directory, `<dir>/<channel>/` (each `/`-separated segment of the channel name is one directory level). That directory holds a small `manifest` file and one or more generation directories, `v0000000001/`, `v0000000002/` and so on. The manifest names the live generation, and the live generation directory holds the log itself: `idx`, the index file (20-byte records, one per event, fixed-size), `dat`, the data file (variable-size, packed), and `ts`, the timestamp file that age-based retention reads. A persistent retention sweep writes the surviving events into the next generation directory and then atomically swaps the manifest to point at it, so a crash mid-compaction leaves either the old generation or the new one live, never a mix. Recovery on reopen is bounded — the manager truncates any partial write at the tail of the live data file and rebuilds the in-memory sequence map from the index — so a crash mid-write costs you nothing structural.
 
 ## Appending
 
@@ -317,11 +317,13 @@ if err := redex.SweepRetention(); err != nil { // every open file
 }
 ```
 
+The Python calls above block the calling thread while a persistent file compacts; in asyncio code, `await net.AsyncRedexFile(file).sweep_retention()` runs the sweep on a worker thread instead of the event loop.
+
 A sweep evicts events past the retention horizon from the in-memory index and, for a persistent file, compacts the on-disk files in the same step. If you configure more than one cap, the sweep applies whichever cuts deepest. A file with no cap configured is left untouched. A cap you configure and never sweep is not enforced. Replication does not change that: a replicated channel is swept by its runtime only under disk pressure with the evict-oldest policy, so it needs the same periodic sweep.
 
 A sweep can fail only on a persistent file, when compacting the on-disk files fails. The call then reports an error (TypeScript rejects, Python raises `RedexError`, Go returns `ErrRedex`, C returns `NET_ERR_REDEX`) and evicts nothing, in memory or on disk, so the cap is still unapplied and the next sweep retries. The manager call sweeps every file even when one fails and reports the first failure. Rust also keeps `sweep_retention()`, which logs a failure and returns nothing, for a heartbeat that has nowhere to report to.
 
-Retention only affects the head of the log: a sweep drops the oldest events and never reorders or rewrites the ones that remain. A range read or a new tail that starts below the lowest retained sequence gets only what is left.
+Retention only affects the head of the log: a sweep drops the oldest events and never reorders or rewrites the ones that remain. A range read that starts below the lowest retained sequence gets only what is left; evicted sequences are skipped without an error. A new tail that starts there gets nothing at all: its first and only item is the lagged-history error (`RedexError::Lagged` in Rust; the TypeScript iteration rejects, Python raises `RedexError`, Go sends the error on the error channel, C's `net_redex_tail_next` returns a negative code). A consumer resuming from a checkpoint must handle that error rather than treat the ended stream as complete: it means the events between its checkpoint and the retained head are gone. Decide whether that gap is acceptable, read what is left with a range read, and tail again from one past the last sequence you read. In Rust, `file.lowest_retained_seq()` gives the lowest `from_seq` that will not lag.
 
 ## Replication
 

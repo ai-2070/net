@@ -365,9 +365,10 @@ impl RedexHandle {
 
 /// Apply retention to every file this manager currently has open. See
 /// [`net_redex_file_sweep_retention`] for what one sweep does. Every file
-/// is swept even when one fails. Returns `0` when all of them succeeded
-/// and `NET_ERR_REDEX` when at least one persistent file could not be
-/// compacted.
+/// is swept even when one fails. Returns `0` when all of them succeeded,
+/// `-1` (`NullPointer`) for a NULL handle, `-8` (`ShuttingDown`) while the
+/// manager is being freed, and `NET_ERR_REDEX` (`-103`) when at least one
+/// persistent file could not be compacted.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_redex_sweep_retention(handle: *mut RedexHandle) -> c_int {
     if handle.is_null() {
@@ -1483,8 +1484,10 @@ pub unsafe extern "C" fn net_redex_file_sync(handle: *mut RedexFileHandle) -> c_
 /// channel too: its runtime sweeps only under disk pressure with the
 /// evict-oldest policy. Call it from a periodic task.
 ///
-/// Returns `0` on success and `NET_ERR_REDEX` when a persistent file's
-/// on-disk compaction failed. In that case nothing was evicted, in memory
+/// Returns `0` on success, `-1` (`NullPointer`) for a NULL handle, `-8`
+/// (`ShuttingDown`) while the handle is being freed, and `NET_ERR_REDEX`
+/// (`-103`) when a persistent file's on-disk compaction failed. In that
+/// case nothing was evicted, in memory
 /// or on disk, so the cap is still unapplied and the next sweep retries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_redex_file_sweep_retention(handle: *mut RedexFileHandle) -> c_int {

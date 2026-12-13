@@ -76,6 +76,12 @@ TREES = {
     "python": (["net/crates/net/sdk-py/src", "net/crates/net/bindings/python"],
                (".py", ".pyi", ".rs")),
     "go": (["go"], (".go",)),
+    # The C reader's surface is the shipped headers, not the Rust that
+    # implements them: a name in `src/ffi` that no header declares is not
+    # something a C program can call. C has no spine fragments (it is a
+    # boundary surface, not a fifth lens — see `LENSES` in docs-language.ts),
+    # so this tree serves `inline:` rows only; `run` refuses it under `pages:`.
+    "c": (["net/crates/net/include"], (".h",)),
 }
 
 # Fence tokens per lens. Mirrors FENCE_LANGUAGE in web/src/lib/docs-language.ts,
@@ -85,6 +91,7 @@ FENCE_TOKENS = {
     "typescript": ("typescript", "ts"),
     "python": ("python", "py"),
     "go": ("go",),
+    "c": ("c",),
 }
 
 # Leading whitespace is allowed: a fence inside a list item is indented.
@@ -104,23 +111,53 @@ def _indent(line: str) -> int:
     return len(flat) - len(flat.lstrip(" "))
 
 
+def _item_holds(lines: list[str], item_at: int, at: int, content: int) -> bool:
+    """Does the list item on line `item_at` still hold line `at`?
+
+    Every non-blank line between them has to belong to the item: indented to
+    its content column, or a LAZY continuation — a paragraph line run straight
+    on from the item with no blank line in between, which markdown lets sit at
+    any indent. Anything else (prose after a blank line, a shallower item) ends
+    the item before `at`.
+    """
+    lazy = True  # still in the item's first paragraph, unbroken
+    for line in lines[item_at + 1:at]:
+        if not line.strip():
+            lazy = False
+            continue
+        flat = line.expandtabs(4)
+        if _indent(flat) >= content:
+            continue
+        if lazy and not LIST_ITEM.match(flat):
+            continue
+        return False
+    return True
+
+
 def _opens_fence(lines: list[str], at: int) -> bool:
-    """Is the backtick run on line `at` a fence opener in its container?"""
+    """Is the backtick run on line `at` a fence opener in its container?
+
+    Found by walking back to the nearest list item whose content column the
+    line sits at or past, then checking that item really does still hold it.
+    The walk does NOT stop at a shallow non-item line: inside an item that is
+    a continuation line (`- step` then `  more text`), and stopping there read
+    a fence under it as an indented code block. Whether such a line instead
+    ended the item is `_item_holds`'s question, asked once a candidate is found.
+    """
     indent = _indent(lines[at])
     if indent <= 3:
         return True
-    for prev in reversed(lines[:at]):
-        if not prev.strip():
+    for j in range(at - 1, -1, -1):
+        flat = lines[j].expandtabs(4)
+        item = LIST_ITEM.match(flat) if flat.strip() else None
+        if not item:
             continue
-        flat = prev.expandtabs(4)
-        item = LIST_ITEM.match(flat)
-        if item:
-            content = len(item.group(0))  # column where the item's text starts
-            if content <= indent:
-                return indent - content <= 3
+        content = len(item.group(0))  # column where the item's text starts
+        if content > indent:
             continue  # a deeper item; it cannot contain this line
-        if _indent(flat) <= 3:
-            return False  # reached top-level prose: no list item holds it
+        if _item_holds(lines, j, at, content):
+            return indent - content <= 3
+        # This item ended before the line; an outer one may still hold it.
     return False
 
 
@@ -150,13 +187,21 @@ def has(symbol: str, text: str, idents: set[str] | None = None) -> bool:
 
     Substring matching let `Free` pass on `net_redex_free`'s neighbours and
     `name` pass on `ChannelName`: a row could "prove" an API that is not there.
+
+    A qualified spelling (`A::b`, `node.rpc`) gets the same boundaries at each
+    end that is a name character, so `CallOptions::default` does not pass on
+    `CallOptions::default_timeout`. An end that is punctuation (`.rpc`, `f()`)
+    needs no boundary: the punctuation is the boundary.
     """
-    if IDENT.fullmatch(symbol):
-        if idents is not None:
-            return symbol in idents
-        return re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
-                         % re.escape(symbol), text) is not None
-    return symbol in text  # a path or `A::b` spelling: compared as written
+    if IDENT.fullmatch(symbol) and idents is not None:
+        return symbol in idents
+    word = re.compile(r"[A-Za-z0-9_]")
+    pattern = re.escape(symbol)
+    if word.match(symbol[:1]):
+        pattern = r"(?<![A-Za-z0-9_])" + pattern
+    if word.match(symbol[-1:]):
+        pattern += r"(?![A-Za-z0-9_])"
+    return re.search(pattern, text) is not None
 
 
 # Names an inline row may not carry: each is a real method somewhere in every
@@ -231,6 +276,11 @@ def run(manifest_path: str, docs_dir: str) -> int:
             if lens not in TREES:
                 print(f"  {RED}✗{OFF} {page}/{lens}: unknown lens "
                       f"(closed set: {', '.join(sorted(TREES))})")
+                fail += 1
+                continue
+            if noun == "fragment" and lens == "c":
+                print(f"  {RED}✗{OFF} {page}/c: C has no spine fragment — it "
+                      f"is a boundary surface; list C symbols under inline:")
                 fail += 1
                 continue
             # A fragment must exist for the symbols to be claimed FROM. A
@@ -316,6 +366,35 @@ def self_test() -> int:
         ("a symbol that is only part of a longer name", "resolves nowhere",
          lambda d: d["inline"]["guides/durable-logs"]["python"].append(
              "sweep_retentio")),
+        # Qualified spellings get the same whole-name rule. The Rust tree says
+        # `Duration::from_secs` all over; `Duration::from_sec` is only its
+        # prefix, and must not resolve on the strength of it.
+        ("a qualified symbol that is only the prefix of a longer one",
+         "resolves nowhere",
+         lambda d: d["pages"]["announce"]["rust"].append(
+             "Duration::from_sec")),
+        # C is a lens the checker knows, on inline pages only. The protected-
+        # streaming guide has a ```c block, but nothing in the headers is
+        # called this.
+        ("a C symbol that resolves nowhere", "resolves nowhere",
+         lambda d: d["inline"].update({"guides/protected-streaming": {
+             "c": ["net_org_serve_streaming", "net_totally_invented"]}})),
+        # A real header symbol the page names only in prose and in its binding
+        # table — never in the ```c block. The C rule is the inline rule.
+        ("a C symbol only the page's prose names", "in no c code block",
+         lambda d: d["inline"].update({"guides/protected-streaming": {
+             "c": ["net_org_call_streaming"]}})),
+        ("a C row under pages:", "C has no spine fragment",
+         lambda d: d["pages"]["announce"].update(
+             {"c": ["net_org_serve_streaming"]})),
+    ]
+
+    # Rows that are RIGHT and must pass: a planted-defect suite alone cannot
+    # tell "reports the defect" from "reports everything".
+    passing = [
+        ("a C symbol in the page's C block and in the headers",
+         lambda d: d["inline"].update({"guides/protected-streaming": {
+             "c": ["net_org_serve_streaming", "net_org_caller_t"]}})),
     ]
 
     failures = 0
@@ -333,6 +412,23 @@ def self_test() -> int:
          f"Prose.\n\n    {tick}go\n    net.New()\n    {tick}\n", False),
         ("a block indented too far for its list item",
          f"- a\n\n        {tick}go\n        net.New()\n        {tick}\n", False),
+        # A list item's own continuation line sits at 0-3 columns, and the walk
+        # back used to stop at it as if it were top-level prose — dropping the
+        # fence under it as an indented code block.
+        ("a fence under a list item's continuation line",
+         f"- Step one\n  continues here\n\n    {tick}go\n    net.New()\n"
+         f"    {tick}\n", True),
+        ("a fence under a lazy continuation line",
+         f"- Step one\ncontinues lazily\n\n    {tick}go\n    net.New()\n"
+         f"    {tick}\n", True),
+        # The other side of that: prose after a blank line DOES end the item,
+        # so the list item above it holds nothing below it.
+        ("an indented block after prose that ended the list",
+         f"- a\n\nProse.\n\n    {tick}go\n    net.New()\n    {tick}\n", False),
+        # An inner item that has ended, inside an outer one that has not.
+        ("a fence in an outer item after its inner item ended",
+         f"- outer\n  - inner\n\n  more outer\n\n    {tick}go\n    net.New()\n"
+         f"    {tick}\n", True),
     ]
     for label, markdown, is_go in shapes:
         if ("net.New()" in fenced(markdown, "go")) == is_go:
@@ -359,6 +455,26 @@ def self_test() -> int:
             print(f"  {GREEN}✓{OFF} reported {label}")
         else:
             print(f"  {RED}✗{OFF} did NOT report {label}")
+            failures += 1
+
+    for label, mutate in passing:
+        import copy
+        import io
+        import contextlib
+        scratch = copy.deepcopy(src)
+        mutate(scratch)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "spine-symbols.yaml")
+            with open(path, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(scratch, fh, sort_keys=False, allow_unicode=True)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = run(path, docs)
+        if code == 0:
+            print(f"  {GREEN}✓{OFF} accepted {label}")
+        else:
+            print(f"  {RED}✗{OFF} REJECTED {label}")
+            print(buf.getvalue())
             failures += 1
 
     # And the unmodified manifest still passes, so the cases above are testing

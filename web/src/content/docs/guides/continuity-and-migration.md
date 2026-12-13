@@ -90,7 +90,9 @@ if err != nil {
 }
 defer migration.Close()
 fmt.Println(migration.Phase())
-err = migration.WaitWithTimeout(30 * time.Second)
+if err := migration.WaitWithTimeout(30 * time.Second); err != nil {
+    return err // timed out or aborted: the daemon has not moved
+}
 ```
 
 | Handle            | What it gives you                                                                                                                    |

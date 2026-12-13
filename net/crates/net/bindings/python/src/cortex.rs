@@ -1200,14 +1200,16 @@ enum TailNext {
 // AsyncRedexFile: constructor from sync PyRedexFile (cheap
 // Arc::clone). Pass-through append / append_batch / read_range /
 // len / sync / close stay sync. `tail` returns an awaitable
-// resolving to AsyncRedexTailIter.
+// resolving to AsyncRedexTailIter; `sweep_retention` returns an
+// awaitable that runs the (possibly long) persistent compaction on
+// tokio's blocking pool, off the event-loop thread.
 // =========================================================================
 
 /// Async sibling of [`PyRedexFile`]. Wraps the same `Arc<RedexFile>`
 /// as the sync sibling; appends are visible across both. Pass-
 /// through writes / reads stay sync (no awaiting needed on the
 /// in-process write path); `tail` returns an awaitable yielding an
-/// `AsyncRedexTailIter`.
+/// `AsyncRedexTailIter`, and `sweep_retention` returns an awaitable.
 ///
 /// Sync equivalent: :class:`RedexFile`.
 #[pyclass(name = "AsyncRedexFile", module = "_net")]
@@ -1258,11 +1260,21 @@ impl PyAsyncRedexFile {
             .map_err(|e| RedexError::new_err(format!("sync: {}", e)))
     }
 
-    /// See `RedexFile.sweep_retention`.
-    fn sweep_retention(&self, py: Python<'_>) -> PyResult<()> {
+    /// See `RedexFile.sweep_retention` for what one sweep does. Returns an
+    /// awaitable: compacting a persistent file is disk I/O, so the sweep
+    /// runs on tokio's blocking pool instead of the event-loop thread.
+    /// The awaitable raises `RedexError` when the compaction failed.
+    fn sweep_retention<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        py.detach(move || inner.try_sweep_retention())
-            .map_err(|e| RedexError::new_err(format!("sweep_retention: {}", e)))
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            tokio::task::spawn_blocking(move || inner.try_sweep_retention())
+                .await
+                .map_err(|e| RedexError::new_err(format!("sweep_retention join: {}", e)))?
+                .map_err(|e| RedexError::new_err(format!("sweep_retention: {}", e)))?;
+            // `Option<()>`, not `()`: a bare `()` resolves the awaitable
+            // to an empty tuple, where `-> None` promises `None`.
+            Ok(None::<()>)
+        })
     }
 
     fn close(&self) -> PyResult<()> {

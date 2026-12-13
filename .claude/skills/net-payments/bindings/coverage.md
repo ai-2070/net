@@ -27,14 +27,17 @@ and `net-mesh-mcp`, and payments is not in that list. So there is no
 or git dependency). If an agent reads `crates:net-payments` → *not found* as
 "payments does not exist", that is the wrong conclusion; see `source-access.md`.
 
-**In Node and Python the wrapper carries two factories and nothing else.**
-`createPaymentProvider` / `createCapabilityGateway` in `@net-mesh/sdk`
+**In Node and Python the wrapper's payment code is factories that adapt
+handles.** `createPaymentProvider` / `createCapabilityGateway` in `@net-mesh/sdk`
 (`net/crates/net/sdk-ts/src/payments.ts`) and `create_payment_provider` /
 `create_capability_gateway` in `net_sdk` (`net/crates/net/sdk-py/src/net_sdk/payments.py`) take an SDK
 `MeshNode` and return the **native** provider and gateway. Every operation you
 reach through those two objects is therefore available from the wrapper, and its
-cell carries no mode. What is still `core-only` is what neither object gives
-you: the x402 envelope and carry helpers and the facilitator client. Publishing
+cell carries no mode. The same modules re-export a few native names (the A2A
+org-caller setter, the gateway class, the paid-A2A errors and helpers;
+`bindings.md` lists them) but implement no payment logic. What is still
+`core-only` is what neither object gives you: the x402 envelope and carry
+helpers (`PaymentHttpClient`) and the facilitator verify/settle row. Publishing
 a paid capability is not on that list: `publishPaidTools` / `publish_paid_tools`
 is a method of the provider the factory returns. There is no `PaymentEngine` class in either wrapper, and no
 separate `@net-mesh/payments` package, despite the name appearing in older
@@ -126,7 +129,7 @@ closed. That is all — it does not prove `supported`, and it deliberately does
 not infer absence from a missing symbol.
 
 The negative cells are the load-bearing content in this file, and they are
-editorial. They were established by reading: both wrapper trees grepped for
-payments and found empty, the C header set enumerated, and the Go module's only
+editorial. They were established by reading: both wrappers' `payments` modules
+read for what they adapt and re-export, the C header set enumerated, and the Go module's only
 payments file read in full. If you add a Go or C payments surface, this file is
 wrong until someone changes it — no check will notice.

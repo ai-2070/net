@@ -17,7 +17,11 @@ Example::
     r = redex.Redex(persistent_dir="/var/lib/net/redex")
     with redex.open_file_cm(r, "orders/audit", persistent=True) as f:
         seq = f.append(b"hello")
-        events = list(f.read_range(0, len(f)))
+        # `read_range` is half-open, so `seq + 1` includes the append.
+        # Not `len(f)`: that is the retained-event count, which falls
+        # below the next sequence once retention evicts the head (or a
+        # reopened file was already pruned).
+        events = list(f.read_range(0, seq + 1))
 """
 
 from __future__ import annotations

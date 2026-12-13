@@ -74,8 +74,11 @@ node.publish(channel, payload)
   are looking at. Never fill the gap with a translation of another binding's
   code.
 - Every SDK symbol a group names goes in `docs/data/spine-symbols.yaml` under
-  `inline:`. `.github/scripts/check-spine-symbols.py` then requires it to exist
-  in that binding's source and to appear in a fence of that language.
+  `inline:`, keyed by lens: `rust`, `typescript`, `python`, `go` or `c`.
+  `.github/scripts/check-spine-symbols.py` then requires it to exist in that
+  binding's source and to appear in a fence of that language. A `c` row resolves
+  against the shipped headers (`net/crates/net/include/*.h`), not the Rust behind
+  them, and is accepted under `inline:` only: C has no spine fragments.
 
 Use this for a guide whose snippets are woven through its prose. A page whose
 language-specific part is a single block (an install step, one helper) can

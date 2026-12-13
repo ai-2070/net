@@ -117,7 +117,7 @@ A few of the knobs are worth understanding:
 
 ## Ingestion
 
-Ingestion is non-blocking: `bus.ingest()` in Rust, `emit` in TypeScript and Python, `Ingest` in Go. It hashes the event onto a shard, pushes onto the ring buffer, and returns. The hot path doesn't allocate, doesn't take a lock, and doesn't make a system call.
+Ingestion is non-blocking: `bus.ingest()` in Rust, `emit` in TypeScript and Python, `Ingest` in Go. It hashes the event onto a shard, pushes onto the ring buffer, and returns. In Rust the hot path doesn't allocate, doesn't take a lock, and doesn't make a system call. The other bindings first serialize the event (to JSON, unless you hand over a raw JSON string or buffer) and copy it across their native boundary, synchronously, on the calling thread; the enqueue that follows is the same non-blocking ring-buffer push.
 
 ```rust
 let event = Event::from_str(r#"{"token": "hello", "index": 0}"#)?;

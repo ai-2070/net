@@ -173,8 +173,10 @@ and the page have drifted.
 ## Getting more signal
 
 - The bus's `stats()` — in Rust: ingested, dropped, dispatched, batches, and the
-  lossy-shutdown flag, all atomic and lock-free. TypeScript's `Stats` type
-  carries ingested and dropped; Python and Go add a batches-dispatched count.
+  lossy-shutdown flag, all atomic and lock-free. TypeScript, Python and Go
+  carry ingested, dropped and a batches-dispatched count. Under the default
+  `DropOldest` mode the dropped count never moves, so batches-dispatched is the
+  counter that shows the bus making progress.
 - The `has_more`, `failed_shards`, and `stalled_shards` fields on a Rust
   `ConsumeResponse` surface adapter-health conditions worth alerting on. The
   other bindings' poll responses carry only `has_more`.

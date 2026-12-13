@@ -33,9 +33,27 @@ export type CodeGroupPanel = {
  * reader handed Rust under a neutral header will try to translate it, and the
  * usual reason a language is missing is that the API is not there to translate
  * to.
+ *
+ * ON A PAGE WHOSE URL NAMES A LANGUAGE, THAT LANGUAGE WINS — `pageLanguage`,
+ * passed down from the server. The store cannot stand in for it there: it starts
+ * on the default so the server HTML matches first paint, resolves the stored
+ * preference after mount, and only then does `RenditionLinks` adopt the URL's
+ * lens. Reading the store alone, `/…/python` painted the Rust panel, then
+ * possibly the stored preference, and only then Python. The URL is known at
+ * render time, so the right panel is in the server HTML. A tab click there still
+ * goes through `usePickLanguage`, which navigates, so the URL stays the truth.
  */
-export function CodeGroup({ panels }: { panels: CodeGroupPanel[] }) {
-  const language = useLanguageStore((s) => s.language);
+export function CodeGroup({
+  panels,
+  pageLanguage,
+}: {
+  panels: CodeGroupPanel[];
+  /** The language this page's URL is — a rendition lens or the C boundary.
+   *  Absent on pages with one reading for everyone. */
+  pageLanguage?: Language;
+}) {
+  const stored = useLanguageStore((s) => s.language);
+  const language = pageLanguage ?? stored;
   const pick = usePickLanguage();
   const root = useRef<HTMLDivElement>(null);
   // Where this group sat in the viewport when the reader clicked one of its

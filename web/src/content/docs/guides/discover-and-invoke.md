@@ -271,9 +271,15 @@ for _, t := range baseline {
 }
 for {
     select {
-    case c := <-changes:                        // pushed on fold mutation
+    case c, ok := <-changes:                    // pushed on fold mutation
+        if !ok {
+            return // the watch ended; both channels close together
+        }
         fmt.Println(c)
-    case err := <-errs:
+    case err, ok := <-errs:
+        if !ok {
+            return
+        }
         log.Println("watch:", err)
     case <-ctx.Done():
         return

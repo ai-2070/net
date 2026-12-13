@@ -88,6 +88,9 @@ use std::collections::HashMap;
 #[derive(Default, Serialize, Deserialize)]
 struct OrderBook {
     orders: HashMap<u64, Order>,
+    /// Sequence of the last event this state reflects. Makes the fold
+    /// idempotent on replay; see "Snapshots and restart".
+    applied_through: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -128,6 +131,12 @@ impl RedexFold<OrderBook> for OrderFold {
         let parsed: OrderEvent = serde_json::from_slice(tail)
             .map_err(|e| RedexError::Decode(e.to_string()))?;
 
+        // Already reflected in this state (a replay after restore): skip it.
+        let seq = ev.entry.seq;
+        if state.applied_through.is_some_and(|done| seq <= done) {
+            return Ok(());
+        }
+
         match parsed {
             OrderEvent::Placed { order_id, customer, items, total_cents, placed_at } => {
                 state.orders.insert(order_id, Order {
@@ -166,6 +175,7 @@ impl RedexFold<OrderBook> for OrderFold {
                 }
             }
         }
+        state.applied_through = Some(seq);
         Ok(())
     }
 }
@@ -175,6 +185,7 @@ Some things to note about how the fold is written:
 
 - **It's pure.** Same sequence of events in, same state out. No randomness, no clock reads, no external lookups. This is what makes replay-from-genesis correct.
 - **It's defensive.** If an `OrderEvent::Confirmed` arrives for an order that doesn't exist, the fold ignores it. The discipline is on the producer to emit events in valid sequences; the fold doesn't try to enforce ordering rules. A payload that does not decode returns `RedexError::Decode`, which the adapter treats as recoverable: it skips that event instead of stopping the fold.
+- **It's idempotent on replay.** `applied_through` records the sequence of the last event the state reflects, and the fold skips anything at or below it. Normal folding never trips the check; it matters after a restore from a snapshot taken past a skipped event, which re-delivers events the state already holds (see "Snapshots and restart").
 - **History is in-band.** The `history` vector inside each order is built by the fold from the events it sees. The log is the source of truth; the state is the derived view.
 
 ## Opening the stack
@@ -264,7 +275,7 @@ For more structured access, define helper methods on the state itself. The fold 
 
 ## Watching
 
-UIs and dashboards want change notifications. The CortEX adapter exposes a stream that yields the RedEX sequence number of each event the fold applies; on each one, re-read the state:
+UIs and dashboards want change notifications. The CortEX adapter exposes a stream that yields the RedEX sequence number of each event the fold processes; on each one, re-read the state. Processed is not the same as applied: an event the fold skipped because it did not decode also produces a notification, so a sequence on this stream does not prove the state changed.
 
 ```rust
 use futures::StreamExt;
@@ -276,7 +287,7 @@ while let Some(_seq) = changes.next().await {
 }
 ```
 
-The stream emits nothing on subscribe; it emits once per applied event after that. A subscriber that falls more than 64 events behind misses the intermediate notifications, but the state it re-reads already includes those events. Use `changes_with_lag()` if you need to observe that lag.
+The stream emits nothing on subscribe; it emits once per processed event after that, applied or skipped. A subscriber that falls more than 64 events behind misses the intermediate notifications, but the state it re-reads already includes those events. Use `changes_with_lag()` if you need to observe that lag.
 
 For consumers that want the current state plus updates (the common UI pattern), subscribe before the first read, so no change can land between the read and the subscription. (The built-in tasks and memories adapters wrap this in `snapshot_and_watch`; the generic adapter does not have it.)
 
@@ -317,7 +328,7 @@ let orders = CortexAdapter::<OrderBook>::open_from_snapshot(
 )?;
 ```
 
-Pre-snapshot events never re-fold. `last_seq` marks the end of the unbroken run of applied events, so if the fold skipped an undecodable event, restore re-applies everything after the skip. That is harmless only for an idempotent fold, and the fold above is not one: re-applying `Confirmed`, `Shipped`, `Delivered` or `Cancelled` pushes a second `history` entry. Guard each push (skip it when the order is already in that status) before you rely on this path. The cost of a restart is bounded by "snapshot size + post-snapshot event count," which is typically a tiny fraction of the full log.
+`last_seq` marks the end of the unbroken run of applied events, not the last event the state reflects. If the fold skipped an undecodable event, `last_seq` stops just before it, and a restore re-delivers every event after the skip, including the ones the snapshotted state already holds. A fold that is not idempotent breaks here: without its `applied_through` check, the order fold above would re-apply `Confirmed`, `Shipped`, `Delivered` or `Cancelled`, pushing a second `history` entry and, for an order that had moved further on, setting its status back. A guard on the order's current status ("skip when the order is already in that status") does not prevent this: a replayed `Confirmed` meets an order that is now `Delivered`, passes the check, and regresses it. What does work is comparing sequence numbers, which is why the fold keeps `applied_through` in the state it snapshots and skips every event at or below it. A per-order last-applied sequence works the same way. Without such a guard, do not restore from a snapshot taken after a skip; replay from the start of the log instead. When no event was skipped, `last_seq` is the last event folded, nothing at or before it re-folds, and the cost of a restart is bounded by "snapshot size + post-snapshot event count," which is typically a tiny fraction of the full log.
 
 ## Composing with NetDB
 

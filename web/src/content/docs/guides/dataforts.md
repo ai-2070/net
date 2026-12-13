@@ -352,7 +352,7 @@ if let Some(hash) = blob_ref.small_hash() {
 }
 ```
 
-A pinned blob is exempt from that node's eviction and gravity sweeps until you `unpin` it. (`pin` is keyed on a chunk hash; a multi-chunk manifest blob is pinned by pinning each of its chunk hashes.) `pin` and `unpin` are Rust-only: the TypeScript, Python and Go adapters do not expose them. From those languages, pin through the `net-blob` CLI described under [Operator surface](#operator-surface).
+A pinned blob is exempt from that node's eviction and gravity sweeps until you `unpin` it. (`pin` is keyed on a chunk hash; a multi-chunk manifest blob is pinned by pinning each of its chunk hashes.) A pin lives in the adapter's in-memory refcount table, not on disk: it lasts as long as that adapter, so a long-running node re-pins on startup. `pin` and `unpin` are Rust-only: the TypeScript, Python and Go adapters do not expose them, and there is no substitute for them in those languages. The `net-blob` CLI's `pin` is not one: each CLI run builds its own adapter, so its pin disappears when the command exits and never reaches a running node (see [Operator surface](#operator-surface)). A pin is honored only by the adapter that holds it, so pinning content on a node requires that node's blob adapter to live in a Rust process.
 
 ## Durability
 
@@ -419,6 +419,8 @@ net-blob ls
 net-blob pin <hash>
 net-blob gc --retention 30d
 ```
+
+Each `net-blob` run is its own process with its own adapter. Chunk bytes persist on disk, so `put` in one run and `get` in another round-trips. The refcount table, pins and metrics do not: they are rebuilt empty on every run, so `pin` and `unpin` only affect work within that same invocation, and `ls` and `metrics` show only what that run did. The CLI does not talk to a running node either; it is meant for a store whose daemon is offline, or a side-by-side copy.
 
 ## When Dataforts is the right tool
 

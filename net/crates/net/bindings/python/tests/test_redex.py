@@ -5,6 +5,8 @@ sync `RedexTailIter` lifecycle. Mirrors the vitest and Rust SDK
 redex suites.
 """
 
+import asyncio
+import inspect
 import threading
 import time
 
@@ -209,6 +211,45 @@ def test_sweep_retention_leaves_an_uncapped_file_untouched() -> None:
         file.append(b"x")
     file.sweep_retention()
     assert len(_retained(file)) == 5
+
+
+def test_len_is_the_retained_count_not_the_next_seq() -> None:
+    # `len(f)` counts retained events. After a sweep it falls below the
+    # next sequence, so `read_range(0, len(f))` misses the newest events;
+    # the appended seq (`read_range` is half-open, so `seq + 1`) is the
+    # bound that reads through the latest append.
+    file = Redex().open_file("test/len-vs-seq", retention_max_events=2)
+    for i in range(4):
+        file.append(f"e{i}".encode())
+    file.sweep_retention()
+    seq = file.append(b"e4")
+    assert seq == 4
+    assert len(file) == 3
+    assert [e.seq for e in file.read_range(0, len(file))] == [2]
+    assert [e.seq for e in file.read_range(0, seq + 1)] == [2, 3, 4]
+
+
+def test_async_sweep_retention_is_awaitable_and_enforces_the_cap(tmp_path) -> None:
+    # The async sibling must not run the sweep on the event-loop thread:
+    # compacting a persistent file is disk I/O. It returns an awaitable
+    # (the sweep runs on a worker thread), so calling it without `await`
+    # sweeps nothing. A persistent file exercises the compaction path.
+    from net import AsyncRedexFile
+
+    redex = Redex(persistent_dir=str(tmp_path))
+    file = redex.open_file("test/sweep/async", persistent=True, retention_max_events=2)
+    for i in range(5):
+        file.append(f"e{i}".encode())
+    af = AsyncRedexFile(file)
+
+    async def _run() -> None:
+        pending = af.sweep_retention()
+        assert inspect.isawaitable(pending)
+        assert await pending is None
+
+    asyncio.run(_run())
+    assert _retained(file) == [3, 4]
+    file.close()
 
 
 def test_replicated_open_file_runs_on_the_mesh_runtime():

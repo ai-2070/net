@@ -326,7 +326,13 @@ let brief = TaskBrief::new("the filings")
     .with_task_id("filing-42")
     .with_service("summarize", "r1");
 let prepared = flow.prepare_task(provider_node, &offer, &brief).await?;
-if let A2aPurchase::Paid { .. } = flow.purchase_task(provider_node, "filing-42").await {
+let mut bought = flow.purchase_task(provider_node, "filing-42").await;
+for _ in 0..3 {
+    let A2aPurchase::Unknown { .. } = bought else { break };
+    // A lost reply: this re-sends the stored payload, it never buys twice.
+    bought = flow.purchase_task(provider_node, "filing-42").await;
+}
+if let A2aPurchase::Paid { .. } = bought {
     let submitted = flow.submit_task(provider_node, "filing-42").await;  // A2aSubmit
 }
 ```
@@ -338,9 +344,15 @@ const gateway = createCapabilityGateway(caller, {
   a2aPurchasePath: 'state/a2a-purchases.json',
 });
 const env = await gateway.prepareTask(providerNodeId, 'summarize', 'the filings');
-const prepared = a2aDocument(env, '/prepared');   // never JSON.parse + JSON.stringify
-const bought = JSON.parse(await gateway.purchaseTask(prepared));
-if (bought.status === 'paid') await gateway.submitTask(prepared);
+if (JSON.parse(env).status === 'ok') {             // a status is safe to JSON.parse
+  const prepared = a2aDocument(env, '/prepared');  // the document is not
+  let bought = JSON.parse(await gateway.purchaseTask(prepared));
+  for (let i = 0; bought.status === 'unknown' && i < 3; i++) {
+    // A lost reply: this re-sends the stored payload, it never buys twice.
+    bought = JSON.parse(await gateway.purchaseTask(prepared));
+  }
+  if (bought.status === 'paid') await gateway.submitTask(prepared);
+}
 ```
 
 ```python
@@ -351,14 +363,26 @@ gateway = create_capability_gateway(
     a2a_purchase_path="state/a2a-purchases.json",
 )
 env = json.loads(gateway.prepare_task(provider_node_id, "summarize", "the filings"))
-prepared = json.dumps(env["prepared"])
-bought = json.loads(gateway.purchase_task(prepared))
-if bought["status"] == "paid":
-    gateway.submit_task(prepared)
+if env["status"] == "ok":
+    prepared = json.dumps(env["prepared"])
+    bought = json.loads(gateway.purchase_task(prepared))
+    for _ in range(3):
+        if bought["status"] != "unknown":
+            break
+        # A lost reply: this re-sends the stored payload, it never buys twice.
+        bought = json.loads(gateway.purchase_task(prepared))
+    if bought["status"] == "paid":
+        gateway.submit_task(prepared)
 ```
 
-The TypeScript and Python verbs return JSON envelopes with a `status` field,
-so check `env.status` is `ok` before using `prepared`, and retry only `busy`.
+The TypeScript and Python verbs return JSON strings with a `status` field.
+Check that the prepare envelope's status is `ok` before extracting `prepared`:
+`rejected`, `busy`, `retired` and `conflict` carry no usable document. Of
+those, only `busy` is worth retrying. A purchase that answers `unknown` lost
+its reply, so call `purchaseTask` / `purchase_task` again: it re-sends the
+stored payload and cannot buy twice. An attempt that stays `unknown` (the
+provider is gone or has purged the quote) waits in `a2aAttempts` /
+`a2a_attempts` for an operator's `a2aResolveAttempt` / `a2a_resolve_attempt`.
 The Python gateway is synchronous; from asyncio, run each verb with
 `asyncio.to_thread`.
 

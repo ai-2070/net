@@ -57,8 +57,10 @@ in `allowed_networks`.
 Editing limits is a Rust call. TypeScript and Python have no `configure`: they
 enforce whatever limits are already in the store. They name the same store and
 profile when they construct the capability gateway, with the profile as the
-string `production` (the default) or `dev_test`. Any other string is a
-construction error, and so is a profile without a store path.
+string `production` (the default) or `dev_test` (`dev-test` and `devtest` are
+accepted aliases). Both bindings parse it with `SpendProfile::parse`, so any
+string it rejects is a construction error rather than a silent fallback, and so
+is a profile without a store path.
 
 ```typescript
 import { createCapabilityGateway } from '@net-mesh/sdk';

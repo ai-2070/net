@@ -89,6 +89,7 @@ describe('stats counters', () => {
       // TypeError at runtime while still type-checking.
       expect(typeof stats.eventsIngested).toBe('bigint');
       expect(typeof stats.eventsDropped).toBe('bigint');
+      expect(typeof stats.batchesDispatched).toBe('bigint');
     } finally {
       await node.shutdown();
     }

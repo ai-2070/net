@@ -28,7 +28,7 @@ If you want both models under one handle, see **NetDB** at the end.
 | "I want to react to changes in derived state" | `snapshot_and_watch` on a typed adapter, or `as_cortex().changes()` / `changes_with_lag()` (Rust) |
 | "Tasks list / memories list with status filters" | `TasksAdapter` / `MemoriesAdapter` directly |
 | "Fast restart with hot state" | `adapter.snapshot()` → persist `(state_bytes, last_seq)`; `open_from_snapshot` on startup |
-| "Read my own write deterministically" | `tasks.create(...)` returns the RedEX **seq**; `tasks.wait_for_seq(seq)` — or `tasks.token(seq)` for `wait_for_token(token, deadline)` (see `dataforts.md` § Read-your-writes) |
+| "Read my own write deterministically" | Every write (`create`, `complete`, …) returns the RedEX **seq**; take it from the last write you need and `wait_for_token(tasks.token(seq), deadline)`, which waits until it is applied (see `dataforts.md` § Read-your-writes). `wait_for_seq(seq)` only waits until it is folded, which includes a skipped event |
 
 ---
 
@@ -51,13 +51,17 @@ let tasks = TasksAdapter::open_with_config(
 // `now_ns` is a wall-clock nanosecond stamp you supply.
 let now_ns = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
-let seq = tasks.create(1, "first", now_ns)?;
-let _ = tasks.complete(1, now_ns)?;
+tasks.create(1, "first", now_ns)?;
+let seq = tasks.complete(1, now_ns)?;   // the LAST write you need to see
 
-// Wait for the fold to apply your write (read-your-writes). Err(folded)
-// means the fold stopped first. For a deadline or the channel-bound
-// WriteToken (`tasks.token(seq)`), see `dataforts.md` § Read-your-writes.
-let _ = tasks.wait_for_seq(seq).await;
+// Read-your-writes: wait until the fold has APPLIED that write. The token
+// watermark is a strict prefix of applied events, so this also covers the
+// earlier `create`. Not `wait_for_seq`: it also counts events the fold
+// skipped, so it can return while the write never reached state. See
+// `dataforts.md` § Read-your-writes.
+tasks
+    .wait_for_token(tasks.token(seq), std::time::Duration::from_millis(250))
+    .await?;
 
 // Read the in-memory state
 {
@@ -98,12 +102,12 @@ from net_sdk.redex import Redex
 redex = Redex(persistent_dir="/var/lib/net/redex")
 tasks = TasksAdapter.open(redex, 0xDEAD_BEEF, persistent=True)  # channel is fixed
 
-seq = tasks.create(1, "first", time.time_ns())
-tasks.complete(1, time.time_ns())
+tasks.create(1, "first", time.time_ns())
+seq = tasks.complete(1, time.time_ns())  # the LAST write you need to see
 
-# RYW — block until the fold has applied your write
-tasks.wait_for_seq(seq)
-# With a deadline: tasks.wait_for_token(tasks.token(seq), deadline_ms=250)
+# RYW — block until the fold has APPLIED that write (and so every earlier
+# one). wait_for_seq is weaker: it also counts events the fold skipped.
+tasks.wait_for_token(tasks.token(seq), deadline_ms=250)
 # (deadline_ms=0 is a non-blocking poll — raises CortexError if not yet applied)
 
 pending = tasks.list_tasks(status="pending", order_by="created_desc")
@@ -134,10 +138,11 @@ const redex = new Redex({ persistentDir: '/var/lib/net/redex' });
 const tasks = await TasksAdapter.open(redex, 0xDEAD_BEEFn, { persistent: true });
 
 const nowNs = () => BigInt(Date.now()) * 1_000_000n;
-const seq = tasks.create(1n, 'first', nowNs());
-tasks.complete(1n, nowNs());
+tasks.create(1n, 'first', nowNs());
+const seq = tasks.complete(1n, nowNs());  // the LAST write you need to see
 
-await tasks.waitForToken(tasks.token(seq), 250);  // deadlineMs; or await tasks.waitForSeq(seq)
+// Applied, not just folded: waitForSeq would also count a skipped event.
+await tasks.waitForToken(tasks.token(seq), 250);  // deadlineMs
 
 const pending = tasks.listTasks({
   status: TaskStatus.Pending,

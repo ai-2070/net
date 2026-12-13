@@ -260,7 +260,10 @@ that test has been run:
 - `netdb_cm` takes `NetDb.open`'s keyword-only arguments.
   `test_netdb_cm_closes_underlying_db` now stubs the binding's real signature and
   `test_netdb_cm_takes_no_positional_manager` is new, both in
-  `sdk-py/tests/test_wrapper_modules.py`. Run: 12 passed.
+  `sdk-py/tests/test_wrapper_modules.py`. Run: 12 passed, from
+  `net/crates/net/sdk-py` with
+  `PYTHONPATH=src python -m pytest tests/test_wrapper_modules.py -q` (the conftest
+  stubs the native module, so no wheel is needed).
 - The retention sweep is exposed per file and per manager in Node, Python, Go
   and C, so a configured cap can be enforced outside Rust. Run and passing: the
   C-ABI unit `sweep_retention_enforces_the_configured_cap`, Go's
@@ -287,13 +290,24 @@ checked against source before it was changed:
   report success with the cap unapplied. Held by
   `sweep_retention_keeps_in_memory_state_when_disk_compact_fails`, which now
   asserts the error from the file and from the manager and that the retry
-  applies the cap. Run: the 542 Redex and sweep units pass.
+  applies the cap. Re-run at review time from `net/crates/net`:
+  `cargo nextest run --lib --features "$UNIT_FEATURES" --no-tests=fail --retries 0
+  -E 'test(/redex::/) | test(/sweep_retention/)'` (`UNIT_FEATURES` as in
+  ci.yml) — 524 passed.
 - **The symbol checker is stricter in three ways.** It reads fences by
   container, so a four-column indented block no longer counts as a fence; it
   matches whole names, not substrings; and it refuses a bare common word
   (`close`, `start`, `Free`) on an `inline` row. 210 such names came off the
   manifest. `--self-test` gained five fence shapes and two planted defects, and
   passes.
+- **And in three more, from the second review.** A list item's continuation
+  line no longer ends the walk back to the item, so a fence under one is read
+  as a fence; qualified names (`A::b`) get the whole-name rule too; and `c` is a
+  lens on `inline:` rows, resolved against `net/crates/net/include/*.h` (refused
+  under `pages:`, where C has no fragments). Each change has a self-test case
+  that fails against the previous checker; `--self-test` also gained its first
+  must-pass row. Both `check-spine-symbols.py` and
+  `check-spine-symbols.py --self-test` pass.
 - **Docs corrected against source:** resource scoring is on by default
   (`StandardPlacement`); a migration without identity transport FAILS on a target
   that only called `expect_migration`; a re-placed standby is not promotable
@@ -1425,7 +1439,12 @@ compaction (see the execution log). `RpcStream.Recv` now returns the caller's
 context error for the caller's own cancel, as unary calls do
 (`TestMeshRpc_CtxCancelWakesAParkedStreamRecv`). The misspelled Go stats field
 `BatchesDispathed` is a deprecated alias of the new `BatchesDispatched`
-(`TestStatsCarriesBothSpellingsOfBatchesDispatched`).
+(`TestStatsCarriesBothSpellingsOfBatchesDispatched`), and keeps it through
+`Stats`'s own JSON round-trip. After review: `Recv` reports the context error only
+when the context tore the stream down, not for a cancel after `Close` or a clean
+end (`TestMeshRpc_StreamRecvAfterCleanEndIgnoresALaterCtxCancel`), and org
+streams wake a parked op on `Close` or a context cancel through
+`net_org_cancel_call` (`TestLiveOrgStreamTeardownWakesAParkedRecv`).
 
 Also closed: the Go snippets for typed nRPC, tools, org typed serving, the gang
 scheduler and task fan-out now have live tests behind them (`TestTypedRpcLive_*`,
