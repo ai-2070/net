@@ -174,6 +174,53 @@ impl JetStreamAdapter {
         ))
     }
 
+    /// Accept a stream that already existed only if its configuration keeps
+    /// the guarantees this adapter's configuration asks for (BACK-08).
+    ///
+    /// Settings apply only when the adapter creates a stream, so an existing
+    /// one used to be accepted whatever it said: a two-minute duplicate
+    /// window stayed two minutes under a configured hour (retries inside the
+    /// advertised window duplicated), fewer replicas than requested went
+    /// unnoticed, and a stream without direct get took writes but failed
+    /// every poll. The adapter does not rewrite a stream it did not create
+    /// (it may be managed elsewhere); it refuses one that contradicts the
+    /// configuration, naming the setting, so the operator updates the stream
+    /// or the configuration.
+    fn check_existing_stream(&self, stream: Stream) -> Result<Stream, AdapterError> {
+        let have = &stream.cached_info().config;
+        let mut conflicts = Vec::new();
+        if !have.allow_direct {
+            conflicts.push("allow_direct is off (polling reads with direct get)".to_string());
+        }
+        if have.retention != jetstream::stream::RetentionPolicy::Limits {
+            conflicts.push(format!(
+                "retention is {:?}, not Limits (events would be removed under consumers)",
+                have.retention
+            ));
+        }
+        if have.duplicate_window < self.config.dedup_window {
+            conflicts.push(format!(
+                "duplicate window {:?} is shorter than the configured {:?}",
+                have.duplicate_window, self.config.dedup_window
+            ));
+        }
+        if have.num_replicas < self.config.replicas {
+            conflicts.push(format!(
+                "{} replica(s), fewer than the configured {}",
+                have.num_replicas, self.config.replicas
+            ));
+        }
+        if conflicts.is_empty() {
+            Ok(stream)
+        } else {
+            Err(AdapterError::Fatal(format!(
+                "existing JetStream stream '{}' contradicts the adapter configuration: {}",
+                have.name,
+                conflicts.join("; ")
+            )))
+        }
+    }
+
     /// Get or create a stream for a shard.
     ///
     /// Cold-start single-flight: only one `get_stream`/`create_stream`
@@ -205,7 +252,7 @@ impl JetStreamAdapter {
                 // mapped to `Connection`, which the bus does not retry: a
                 // brief outage on a cold shard's first batch dropped it.
                 match js.get_stream(&stream_name).await {
-                    Ok(stream) => Ok(stream),
+                    Ok(stream) => self.check_existing_stream(stream),
                     Err(e) => {
                         if let Some(err) = get_stream_failure(&e) {
                             return Err(err);
@@ -245,10 +292,11 @@ impl JetStreamAdapter {
                                 if jetstream_code(&e)
                                     == Some(jetstream::ErrorCode::STREAM_NAME_EXIST) =>
                             {
-                                js.get_stream(&stream_name).await.map_err(|e| {
+                                let stream = js.get_stream(&stream_name).await.map_err(|e| {
                                     get_stream_failure(&e)
                                         .unwrap_or_else(|| AdapterError::Connection(e.to_string()))
-                                })
+                                })?;
+                                self.check_existing_stream(stream)
                             }
                             Err(e) => Err(create_stream_failure(&e)),
                         }

@@ -475,3 +475,64 @@ async fn a_corrupt_record_at_the_head_of_a_poll_surfaces_its_error() {
     }
     adapter.shutdown().await.expect("shutdown");
 }
+
+/// BACK-08: settings apply only when the adapter creates a stream, so an
+/// existing one was accepted whatever it said. A stream left with NATS's
+/// two-minute duplicate window stayed two minutes under a configured hour,
+/// and retries inside the advertised window duplicated. Such a stream is
+/// refused, naming the setting; a compatible one is used as before.
+#[tokio::test]
+#[ignore] // Requires running NATS with JetStream
+async fn an_existing_stream_that_contradicts_the_configuration_is_refused() {
+    use net::adapter::{Adapter, JetStreamAdapter};
+    let client = async_nats::connect(&jetstream_url())
+        .await
+        .expect("connect");
+    let js = jetstream::new(client);
+    let precreate = |prefix: &str, window: Duration| {
+        let js = js.clone();
+        let prefix = prefix.to_string();
+        async move {
+            js.create_stream(jetstream::stream::Config {
+                name: format!("{prefix}_shard_0"),
+                subjects: vec![format!("{prefix}.shard.0")],
+                allow_direct: true,
+                duplicate_window: window,
+                ..Default::default()
+            })
+            .await
+            .expect("pre-create the stream");
+        }
+    };
+    let open = |prefix: &str| {
+        JetStreamAdapter::new(
+            JetStreamAdapterConfig::new(jetstream_url())
+                .with_prefix(prefix)
+                .with_dedup_window(Duration::from_secs(3600)),
+        )
+        .expect("adapter")
+    };
+
+    let short = unique_prefix();
+    precreate(&short, Duration::from_secs(120)).await;
+    let mut adapter = open(&short);
+    adapter.init().await.expect("init");
+    match adapter.poll_shard(0, None, 10).await {
+        Err(e) => assert!(
+            e.to_string().contains("duplicate window"),
+            "the refusal names the setting: {e}"
+        ),
+        Ok(_) => panic!("a two-minute window under a configured hour was accepted"),
+    }
+    adapter.shutdown().await.expect("shutdown");
+
+    let ample = unique_prefix();
+    precreate(&ample, Duration::from_secs(7200)).await;
+    let mut adapter = open(&ample);
+    adapter.init().await.expect("init");
+    adapter
+        .poll_shard(0, None, 10)
+        .await
+        .expect("a compatible existing stream is used");
+    adapter.shutdown().await.expect("shutdown");
+}
