@@ -2,7 +2,7 @@
 
 ## Status
 
-**Draft for review, 2026-12-02.** Written for NHS-02 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md). Decision 7 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) asks for a design before code. Re-checked at `39bcaad1d`: still present. A local probe confirmed the gate half: two distinct initiators both record an all-zero `remote_static_pub` at the responder, and a brand-new incumbent is replaced (`AcceptRotation`), not refused.
+**Decided 2026-12-13; implementation on branch `nhs-02`.** Written for NHS-02 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md). Decision 7 of [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) asks for a design before code. Re-checked at `10e9f2205` (master, 2026-12-13): still present. A local probe confirmed the gate half: two distinct initiators both record an all-zero `remote_static_pub` at the responder, and a brand-new incumbent is replaced (`AcceptRotation`), not refused.
 
 ## The defect
 
@@ -29,47 +29,80 @@ The initiator appends a proof to the msg1 payload when it already holds a sessio
 
 ```
 msg1 payload = node_id (u64 LE)
-             ‖ [ incumbent_session_id (u64 LE) ‖ tag (32 bytes) ]   // optional
+             ‖ flags (u8)                                             // new; see "Capability flags"
+             ‖ [ incumbent_session_id (u64 LE) ‖ tag (32 bytes) ]     // present iff flags.PROOF
 tag = BLAKE2s-MAC(key = rotation_key(incumbent),
                   "net-routed-rotation-v1" ‖ initiator_ephemeral ‖ node_id ‖ dest_node_id ‖ incumbent_session_id)
 rotation_key = HKDF(i2r_key ‖ r2i_key, "net-rotation-key-v1")
 ```
 
-- The payload is Noise-encrypted, and the responder's current code reads only the first 8 bytes, so an old responder ignores the proof.
-- `i2r_key`/`r2i_key` are the incumbent session's Noise Split keys. Since NHS-01 they come from the DH chaining key, which a PSK-holding observer cannot reconstruct. The handshake hash (the session binding) can be reconstructed, so it must not be the MAC key.
+- The payload is Noise-encrypted, and the current responder reads only the first 8 bytes, so an old responder ignores everything after the node id.
+- `i2r_key`/`r2i_key` are the incumbent session's Noise Split keys, ordered by direction, so both ends derive the same key whichever side initiated the incumbent. Since NHS-01 they come from the DH chaining key, which a PSK-holding observer cannot reconstruct. The handshake hash (the session binding) can be reconstructed, so it must not be the MAC key.
 - The tag binds the new ephemeral (it cannot be lifted onto another msg1) and the incumbent session id (it cannot be used against a later incumbent).
+
+### Capability flags
+
+Every handshake message this version sends carries one flags byte after its existing payload: msg1 after the node id (routed) or as the whole payload (direct), msg2 as its whole payload.
+
+- `0x01 ANSWERS_PROBE`: this node answers incumbency probes (below).
+- `0x02 PROOF`: msg1 only; the proof follows.
+- Other bits are reserved and ignored.
+
+Every receiver today discards the payload past what it reads (`read_message`'s result is unused for msg2 and direct msg1, and the routed responder reads 8 bytes), so the byte is invisible to an old peer. The node records the peer's `ANSWERS_PROBE` bit on `PeerInfo` at install, from whichever message the peer sent. A peer that sent no flags byte is an old peer and does not answer probes.
+
+### Incumbency probe
+
+A new control subprotocol, `0x0A03` (`SUBPROTOCOL_SESSION_PROBE`), with two messages carried on an existing session and so encrypted under its keys:
+
+- `Probe { nonce: u64 }`, sent by a responder that is deciding an unproven replacement.
+- `ProbeAck { nonce: u64 }`, the holder's reply, sent at once on the same session.
+
+Only a party holding the incumbent session's keys can produce a `ProbeAck` that authenticates. A peer that restarted lost those keys and cannot answer; a stranger never had them. Any authenticated inbound packet on the incumbent after the first `Probe` was sent also counts as an answer, so a peer streaming data is never mistaken for a dead one. `0x0A03` is added to `CONTROL_SUBPROTOCOL_STREAM_IDS`: a probe does not make a session busy.
 
 ### The responder's gate
 
 With an incumbent for `peer_node_id`:
 
-1. **Valid proof for the incumbent:** the same peer. Keep today's same-peer rules: drop an exact replay, defer while live and busy, otherwise rotate.
-2. **No proof, or a wrong one:** an unauthenticated party. Replace the incumbent only once it has gone silent: no authenticated inbound for the liveness window (`session_rotation_defer_window`, 3 heartbeats, 15 s by default), or timed out. Otherwise refuse.
+1. **Valid proof for the incumbent:** the same peer. Today's same-peer rules: drop an exact replay, defer while live and busy, otherwise rotate.
+2. **No proof, or a wrong one, and the incumbent is already silent** (no authenticated inbound for the liveness window, `session_rotation_defer_window`, 3 heartbeats, 15 s by default) **or timed out:** replace.
+3. **No proof, the incumbent is live, and its peer answers probes:** probe it. The responder holds the new handshake's reply instead of sending it, sends `Probe` three times across the probe window (`session_probe_timeout`, 1.5 s by default, kept below `handshake_timeout`), and decides when the window closes:
+   - answered: refuse, and drop the held reply;
+   - unanswered, and the incumbent is still the one probed: install the new session and send the held msg2 then.
+   The initiator is still inside its `handshake_timeout` (5 s) waiting for msg2, so a restarted peer gets back in within the probe window, on its first attempt.
+4. **No proof, the incumbent is live, and its peer does not answer probes** (an older node): refuse. Rule 2 lets it in once the incumbent falls silent, so 15 s is the upper bound.
 
 `remote_static_pub` no longer enters the decision: under NK it carries no identity at the responder. The crypto comment is corrected.
 
-Rule 2 is what lets a genuinely restarted peer back in. It lost its keys, so it cannot prove incumbency, but its old session falls silent at once. A stranger can then only displace a peer that has stopped sending heartbeats.
+Bounds on what a stranger can make the responder do:
+
+- **One held reply and one probe round per peer at a time.** A newer unproven msg1 for the same peer replaces the held reply; it does not start a second round.
+- **A global cap on held replies** (`max_pending_probe_replacements`, 64 by default). Past it, an unproven msg1 against a live incumbent is refused as in rule 4.
+- **No held reply outlives its window.** The decision runs once, under the same `peers.entry` guard and peer transition as today's install, against the incumbent session id that was probed. If anything replaced it meanwhile, the held reply is dropped.
 
 ### What this does not cover
 
 - **A first session.** With no incumbent, a PSK holder can still claim any node id. That is NK's anonymous-initiator property; binding node ids to entity keys is the identity-proof subprotocol's job (the audit notes it remains required).
-- **Replay of an earlier valid msg1.** This is the "latest-only routed replay memory" root in the audit. Once the incumbent goes silent, rule 2 admits a replay too. Freshness needs state the responder doesn't keep; out of scope.
+- **A peer whose incumbent is really dead.** Rule 2 and an unanswered probe admit whoever asks first, the genuine restarted peer or a stranger. That is the first-session case again.
+- **Replay of an earlier valid msg1.** This is the "latest-only routed replay memory" root in the audit. Once the incumbent is silent or fails a probe, a replay is admitted too. Freshness needs state the responder doesn't keep; out of scope.
+- **An on-path relay that drops the probe answers.** It can make a live incumbent look dead within the probe window. It can already blackhole the session and win rule 2 after 15 s, so the probe does not widen what an on-path relay can do; it shortens the wait.
 
 ## Compatibility
 
-- **Old initiator, new responder:** no proof, so a live direct-path upgrade from an older node is refused until the relayed session goes silent. The upgrade retries and the relayed session keeps working, so nothing fails, but the upgrade waits.
-- **New initiator, old responder:** the proof is ignored; old behaviour.
-- No golden-vector change: the routed handshake payload has no cross-language vectors. The browser leaf does not do routed handshakes.
+- **Old initiator, new responder:** no proof and no `ANSWERS_PROBE`. A live direct-path upgrade from an older node is refused until the relayed session goes silent (rule 4, then rule 2). The upgrade retries and the relayed session keeps working, so nothing fails, but the upgrade waits up to the liveness window.
+- **New initiator, old responder:** the flags, proof and probe are ignored; old behaviour.
+- **New node, old peer's incumbent:** that peer never answers probes, so its session is protected by rule 4 (refuse while live) rather than probed.
+- No golden-vector change: the routed handshake payload has no cross-language vectors. The browser leaf does not do routed handshakes. `SUBPROTOCOLS.md` gains `0x0A03`.
 
 ## Slices
 
 | Slice | Content | Proof |
 |---|---|---|
 | N2a | `rotation_key` on `NetSession` (from its Split keys, role-aware), the proof's encode, decode and verification, and the corrected crypto comment. | Both ends of a handshake derive the same key; the tag verifies only for the same ephemeral, ids and session. |
-| N2b | The initiator appends the proof when it holds a session with the destination; the responder gate uses it. | A distinct PSK holder claiming a live peer's id is refused (the probe, as a regression test); the incumbent's own re-handshake still rotates; a silent incumbent is replaced without a proof. |
+| N2b | The flags byte on every handshake message, `PeerInfo`'s probe bit, the proof on msg1 when the initiator holds a session with the destination, and gate rules 1, 2 and 4 (rule 3 refuses for now). This slice closes the hole. | A distinct PSK holder claiming a live peer's id is refused (the probe, as a regression test); the incumbent's own re-handshake still rotates; a silent incumbent is replaced without a proof; an old-format msg1 still installs a first session. |
+| N2c | The `0x0A03` probe and rule 3: the held reply, the probe round, the decision at the window's end, and the caps. | A restarted peer (no keys) against a live-looking incumbent gets in within the probe window, on its first attempt; a stranger against a peer that answers is refused; a held reply whose incumbent changed is dropped; the caps hold. |
 
-## Decisions for the maintainer
+## Decisions (maintainer, 2026-12-13)
 
-1. **Proof key:** the incumbent session's Split keys (recommended: no new key material, works for every peer), or an entity-key (ed25519) signature, which needs the peer's entity key pinned first and so does not cover peers without one.
-2. **Unauthenticated replacement:** after the liveness window, 15 s by default (recommended: the same window the busy gate uses, so a restarted peer recovers quickly), or only after `session_timeout` (30 s).
-3. **Old initiators:** accept that their live direct-path upgrade waits for the relayed session to fall silent (recommended), or add an opt-in compatibility flag for one release.
+1. **Proof key:** the incumbent session's Split keys. No new key material, and it works for every peer, with or without an entity key.
+2. **Unauthenticated replacement:** probe the incumbent and decide within the probe window (1.5 s by default); 15 s of silence remains the upper bound, for peers that don't answer probes.
+3. **Old initiators:** no compatibility flag. Their live direct-path upgrade waits for the relayed session to fall silent.
