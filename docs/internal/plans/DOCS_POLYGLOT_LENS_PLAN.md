@@ -1419,10 +1419,6 @@ there reads as history. They are tracked here until built or declined.
   FFI boundary, so this needs a design (callback model, threading, error policy)
   before an implementation. It is why two tutorials and half of `cortex-folds` are
   Rust-only.
-- **No Go test behind four snippet families.** Typed streaming, tool, org and
-  gang-scheduler calls on the converted pages are verified against signatures
-  only. Moving them into an example CI executes raises them from "the name
-  exists" to "it runs".
 
 Closed: the retention sweep outside Rust, and its silent success on a failed
 compaction (see the execution log). `RpcStream.Recv` now returns the caller's
@@ -1430,6 +1426,16 @@ context error for the caller's own cancel, as unary calls do
 (`TestMeshRpc_CtxCancelWakesAParkedStreamRecv`). The misspelled Go stats field
 `BatchesDispathed` is a deprecated alias of the new `BatchesDispatched`
 (`TestStatsCarriesBothSpellingsOfBatchesDispatched`).
+
+Also closed: the Go snippets for typed nRPC, tools, org typed serving, the gang
+scheduler and task fan-out now have live tests behind them (`TestTypedRpcLive_*`,
+`TestToolLive_*`, `TestLiveTyped*`, `TestGang_*`, `TestShardGroup_*`), run three
+times in a row against a library built from the tree. Writing them found two
+things signature-reading could not: `WatchTools` aborted any Go process that
+called it (the FFI entry spawned a task without entering its runtime; fixed,
+held by `TestToolLive_WatchToolsPushesAddedTool`), and the documented Go
+tool announcement, with `Tags` alone, left the tool callable and absent from a
+peer's `ListTools` (the pages now pass a `Tools` entry too).
 
 ### Two things worth watching, not blocking
 
