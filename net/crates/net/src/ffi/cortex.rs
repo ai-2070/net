@@ -364,8 +364,10 @@ impl RedexHandle {
 }
 
 /// Apply retention to every file this manager currently has open. See
-/// [`net_redex_file_sweep_retention`] for what one sweep does. Returns `0`
-/// on success.
+/// [`net_redex_file_sweep_retention`] for what one sweep does. Every file
+/// is swept even when one fails. Returns `0` when all of them succeeded
+/// and `NET_ERR_REDEX` when at least one persistent file could not be
+/// compacted.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_redex_sweep_retention(handle: *mut RedexHandle) -> c_int {
     if handle.is_null() {
@@ -376,8 +378,10 @@ pub unsafe extern "C" fn net_redex_sweep_retention(handle: *mut RedexHandle) -> 
         Some(op) => op,
         None => return NetError::ShuttingDown.into(),
     };
-    redex.inner.sweep_retention();
-    0
+    match redex.inner.try_sweep_retention() {
+        Ok(()) => 0,
+        Err(_) => NET_ERR_REDEX,
+    }
 }
 
 /// Create a new Redex manager. `persistent_dir` may be NULL for
@@ -1473,10 +1477,15 @@ pub unsafe extern "C" fn net_redex_file_sync(handle: *mut RedexFileHandle) -> c_
 /// compact its on-disk segments in the same step. A file with no cap
 /// configured is left untouched.
 ///
-/// Retention is NOT applied on append, so without this call (or
-/// [`net_redex_sweep_retention`]) a cap set through the open-file config
-/// is never enforced on a channel that is not replicated. Call it from a
-/// periodic task. Returns `0` on success.
+/// Retention is NOT applied on append, so a cap set through the open-file
+/// config is not enforced until this call (or
+/// [`net_redex_sweep_retention`]) runs. That holds for a replicated
+/// channel too: its runtime sweeps only under disk pressure with the
+/// evict-oldest policy. Call it from a periodic task.
+///
+/// Returns `0` on success and `NET_ERR_REDEX` when a persistent file's
+/// on-disk compaction failed. In that case nothing was evicted, in memory
+/// or on disk, so the cap is still unapplied and the next sweep retries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn net_redex_file_sweep_retention(handle: *mut RedexFileHandle) -> c_int {
     if handle.is_null() {
@@ -1487,8 +1496,10 @@ pub unsafe extern "C" fn net_redex_file_sweep_retention(handle: *mut RedexFileHa
         Some(op) => op,
         None => return NetError::ShuttingDown.into(),
     };
-    file.inner.sweep_retention();
-    0
+    match file.inner.try_sweep_retention() {
+        Ok(()) => 0,
+        Err(_) => NET_ERR_REDEX,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -4739,8 +4750,7 @@ mod tests {
     /// A retention cap is not applied on append: five appends against a
     /// two-event cap leave five events. One sweep, per file or through the
     /// manager, evicts down to the cap. Without these two symbols a C or Go
-    /// caller could configure a cap and had no way to make it take effect
-    /// on an unreplicated channel.
+    /// caller could configure a cap and had no way to make it take effect.
     #[test]
     fn sweep_retention_enforces_the_configured_cap() {
         fn retained(file: *mut RedexFileHandle) -> usize {

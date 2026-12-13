@@ -113,10 +113,14 @@ int  net_redex_file_read_range(net_redex_file_t* handle,
                                char** out_json, size_t* out_len);
 int  net_redex_file_sync(net_redex_file_t* handle);
 /* Apply the file's retention caps now (and compact a persistent file).
- * Retention does NOT run on append: without a sweep a configured cap is
- * never enforced on an unreplicated channel. Call from a periodic task. */
+ * Retention does NOT run on append: a configured cap is not enforced until
+ * a sweep runs, on a replicated channel as much as any other. Call from a
+ * periodic task. Returns 0, or NET_ERR_REDEX when a persistent file's
+ * on-disk compaction failed; nothing is evicted then, so the cap is still
+ * unapplied and the next sweep retries. */
 int  net_redex_file_sweep_retention(net_redex_file_t* handle);
-/* The same, for every file the manager has open. */
+/* The same, for every file the manager has open. Every file is swept even
+ * when one fails; NET_ERR_REDEX means at least one did. */
 int  net_redex_sweep_retention(net_redex_t* handle);
 int  net_redex_file_close(net_redex_file_t* handle);
 

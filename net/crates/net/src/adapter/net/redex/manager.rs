@@ -1083,11 +1083,33 @@ impl Redex {
     }
 
     /// Run retention on every open file. Typically called on a
-    /// heartbeat tick by the owning runtime.
+    /// heartbeat tick by the owning runtime. A file whose disk
+    /// compaction fails is logged and skipped; use
+    /// [`Self::try_sweep_retention`] to learn about it.
     pub fn sweep_retention(&self) {
         for entry in self.files.iter() {
             entry.value().sweep_retention();
         }
+    }
+
+    /// Run retention on every open file and report failure. Every file
+    /// is swept even when an earlier one fails; the first error is
+    /// returned, and each failure is logged with its channel so a
+    /// second one is not lost. See [`RedexFile::try_sweep_retention`].
+    pub fn try_sweep_retention(&self) -> Result<(), RedexError> {
+        let mut first: Option<RedexError> = None;
+        for entry in self.files.iter() {
+            if let Err(e) = entry.value().try_sweep_retention() {
+                tracing::warn!(
+                    channel = %entry.key().as_str(),
+                    error = %e,
+                    "redex try_sweep_retention: disk compaction failed; \
+                     the file's retention cap is still unapplied"
+                );
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 

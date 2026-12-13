@@ -266,7 +266,9 @@ class Redex:
     """
     def __init__(self, persistent_dir: Optional[str] = None) -> None: ...
     def sweep_retention(self) -> None:
-        """Apply retention to every file this manager has open."""
+        """Apply retention to every file this manager has open. Every
+        file is swept even when one fails; the first failure raises
+        `RedexError`."""
         ...
     def open_file(
         self,
@@ -393,9 +395,11 @@ class RedexFile:
         ...
     def sweep_retention(self) -> None:
         """Apply this file's retention caps now, compacting a persistent
-        file in the same step. Retention does not run on append: without
-        a sweep, a configured cap is never enforced on a channel that is
-        not replicated."""
+        file in the same step. Retention does not run on append: a
+        configured cap is not enforced until a sweep runs, on a
+        replicated channel as much as any other. Raises `RedexError` if
+        a persistent file's on-disk compaction fails; nothing is evicted
+        then, so the cap is still unapplied."""
         ...
     def close(self) -> None:
         """Close the file. Outstanding tail iterators stop on their

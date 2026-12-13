@@ -295,10 +295,12 @@ impl PyRedex {
 #[pymethods]
 impl PyRedex {
     /// Apply retention to every file this manager currently has open.
-    /// See `RedexFile.sweep_retention` for what one sweep does.
-    fn sweep_retention(&self, py: Python<'_>) {
+    /// See `RedexFile.sweep_retention` for what one sweep does. Every
+    /// file is swept even when one fails; the first failure raises.
+    fn sweep_retention(&self, py: Python<'_>) -> PyResult<()> {
         let inner = self.inner.clone();
-        py.detach(move || inner.sweep_retention());
+        py.detach(move || inner.try_sweep_retention())
+            .map_err(|e| RedexError::new_err(format!("sweep_retention: {}", e)))
     }
 
     #[new]
@@ -1066,12 +1068,18 @@ impl PyRedexFile {
     /// compact its on-disk segments in the same step. A file with no cap
     /// configured is left untouched.
     ///
-    /// Retention does not run on append, so without a sweep a cap is
-    /// never enforced on a channel that is not replicated. Releases the
-    /// GIL: compacting a persistent file is disk I/O.
-    fn sweep_retention(&self, py: Python<'_>) {
+    /// Retention does not run on append, so a cap is not enforced until
+    /// a sweep runs. That holds for a replicated channel too, which is
+    /// swept only under disk pressure with the evict-oldest policy.
+    /// Releases the GIL: compacting a persistent file is disk I/O.
+    ///
+    /// Raises `RedexError` when a persistent file's on-disk compaction
+    /// fails; nothing is evicted in that case, so the cap is still
+    /// unapplied.
+    fn sweep_retention(&self, py: Python<'_>) -> PyResult<()> {
         let inner = self.inner.clone();
-        py.detach(move || inner.sweep_retention());
+        py.detach(move || inner.try_sweep_retention())
+            .map_err(|e| RedexError::new_err(format!("sweep_retention: {}", e)))
     }
 
     /// Close the file. Outstanding tail iterators terminate on their
@@ -1251,9 +1259,10 @@ impl PyAsyncRedexFile {
     }
 
     /// See `RedexFile.sweep_retention`.
-    fn sweep_retention(&self, py: Python<'_>) {
+    fn sweep_retention(&self, py: Python<'_>) -> PyResult<()> {
         let inner = self.inner.clone();
-        py.detach(move || inner.sweep_retention());
+        py.detach(move || inner.try_sweep_retention())
+            .map_err(|e| RedexError::new_err(format!("sweep_retention: {}", e)))
     }
 
     fn close(&self) -> PyResult<()> {

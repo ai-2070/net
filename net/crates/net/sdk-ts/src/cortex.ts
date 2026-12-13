@@ -208,7 +208,8 @@ export class Redex {
   }
 
   /** Apply retention to every file this manager currently has open.
-   *  See {@link RedexFile.sweepRetention} for what one sweep does. */
+   *  See {@link RedexFile.sweepRetention} for what one sweep does. Every
+   *  file is swept even when one fails; the first failure rejects. */
   async sweepRetention(): Promise<void> {
     try {
       await this.napi.sweepRetention();
@@ -487,10 +488,15 @@ export class RedexFile {
    *  compact its on-disk segments in the same step. A file with no cap
    *  configured is left untouched.
    *
-   *  Retention does not run on append. Without a sweep, a cap set in
-   *  {@link RedexFileConfig} is never enforced on a channel that is not
-   *  replicated, so call this (or {@link Redex.sweepRetention}) from a
-   *  timer. */
+   *  Retention does not run on append: a cap set in
+   *  {@link RedexFileConfig} is not enforced until a sweep runs, so call
+   *  this (or {@link Redex.sweepRetention}) from a timer. That holds for a
+   *  replicated channel too, which is swept only under disk pressure with
+   *  the evict-oldest policy.
+   *
+   *  Rejects with a {@link RedexError} when a persistent file's on-disk
+   *  compaction fails. Nothing is evicted in that case, so the cap is
+   *  still unapplied and the next sweep retries. */
   async sweepRetention(): Promise<void> {
     try {
       await this.napi.sweepRetention();
