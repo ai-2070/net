@@ -1,9 +1,9 @@
 # Custom folds in TypeScript, Python and Go
 
-**Status: direction agreed (2026-12-13): a declarative fold executed in Rust
-first, the pull cursor second as the escape hatch, JSON payloads only for the
-declarative form. Step 1 (Rust SDK re-exports) is done. The view's spec in
-Part 1 was reviewed and agreed the same day; step 2 builds against it.**
+**Status: Part 1 (the declarative view) is built in the core, the Rust SDK,
+TypeScript, Python, Go and C, and documented: steps 1 to 5 below are done.
+Part 2 (the pull cursor, for folds a view cannot express) is designed here and
+not started; whether it is still wanted is an open question.**
 
 ## The gap
 
@@ -358,9 +358,13 @@ green.
      ABI's "timeout 0 polls" contract needs.
    - No C example program calls the view yet, so the C column of the capability
      record can only say `partial`.
-5. **Docs.** `guides/cortex-folds` gains the view in every language; the
-   capability record splits "declarative view" and "custom fold" from "built-in
-   folds".
+5. **Docs.** **Done.** `guides/cortex-folds` opens with the three ways to get
+   folded state and a "Views" section in Rust, TypeScript, Python and Go; its
+   Rust snippets now import from `net_sdk::cortex`. The capability record gains
+   two rows, "CortEX views" (supported in four bindings, `partial` in C) and
+   "CortEX custom folds" (Rust only). The skill's `cortex.md` has a Views
+   section, and the two Rust-only tutorials and `guides/durable-logs` point at
+   views where they used to say the bindings had only the built-in adapters.
 6. **Part 2, if still wanted**: core `FoldCursor`, then a tracer binding.
 
 ## Decisions
