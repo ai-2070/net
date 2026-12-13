@@ -1116,9 +1116,40 @@ where
     where
         F: RedexFold<State> + Send + 'static,
     {
-        let initial_state: State = postcard::from_bytes(state_bytes).map_err(|e| {
+        let initial_state = Self::decode_snapshot_state(state_bytes)?;
+        Self::open_from_state(
+            redex,
+            name,
+            redex_config,
+            adapter_config,
+            fold,
+            initial_state,
+            last_seq,
+        )
+    }
+
+    /// Decode a snapshot's embedded state: the check a restore runs
+    /// before it publishes anything durable (CTX-04).
+    pub(crate) fn decode_snapshot_state(state_bytes: &[u8]) -> Result<State, CortexAdapterError> {
+        postcard::from_bytes(state_bytes).map_err(|e| {
             CortexAdapterError::Redex(RedexError::Encode(format!("deserialize snapshot: {}", e)))
-        })?;
+        })
+    }
+
+    /// [`Self::open_from_snapshot`] with the state already decoded.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_from_state<F>(
+        redex: &Redex,
+        name: &ChannelName,
+        redex_config: RedexFileConfig,
+        adapter_config: CortexAdapterConfig,
+        fold: F,
+        initial_state: State,
+        last_seq: Option<u64>,
+    ) -> Result<Self, CortexAdapterError>
+    where
+        F: RedexFold<State> + Send + 'static,
+    {
         let start = match last_seq {
             Some(n) => {
                 let next = n.checked_add(1).ok_or_else(|| {
