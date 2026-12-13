@@ -14961,6 +14961,10 @@ pub struct MeshNode {
     /// `TokenCache`, so a delegated publisher isn't fail-closed.
     /// Local to the publish path; not threaded into `DispatchCtx`.
     published_chains: Arc<DashMap<ChannelHash, TokenChain>>,
+    /// This node's publish-rate buckets, one per concrete channel whose
+    /// config sets [`ChannelConfig::max_rate_pps`](crate::adapter::net::ChannelConfig::max_rate_pps): `(last refill, tokens)`.
+    /// Debited by [`MeshNode::publish_many`] (CPOL-03).
+    channel_publish_rate: DashMap<ChannelHash, (std::time::Instant, f64)>,
     /// Per-packet authorization fast path. Populated when a
     /// subscribe clears `authorize_subscribe`; consulted on every
     /// publish fan-out via `check_fast`. The bloom filter + verified
@@ -16603,6 +16607,7 @@ impl MeshNode {
             token_cache: None,
             subscriber_chains,
             published_chains: Arc::new(DashMap::new()),
+            channel_publish_rate: DashMap::new(),
             auth_guard: Arc::new(AuthGuard::new()),
             unregistered_warned: Arc::new(AtomicBool::new(false)),
             auth_failures: Arc::new(DashMap::new()),
@@ -48304,12 +48309,60 @@ impl MeshNode {
         ChannelPublisher::new(channel, config)
     }
 
+    /// Admit `events` packets against `channel`'s configured
+    /// [`ChannelConfig::max_rate_pps`](crate::adapter::net::ChannelConfig::max_rate_pps) (CPOL-03), or refuse the whole batch.
+    ///
+    /// The scope is this node's own publications to that concrete channel:
+    /// every event published counts one packet, however many subscribers it
+    /// fans out to. A token bucket holding at most `pps` packets refills at
+    /// `pps` per second, so a burst of up to one second's allowance passes at
+    /// once. A batch is admitted whole or not at all: one the bucket cannot
+    /// cover now is refused [`AdapterError::Backpressure`] (retry later), and
+    /// one larger than a whole second's allowance, which no wait can admit,
+    /// is refused [`AdapterError::Connection`]. `pps == 0` refuses every
+    /// publish.
+    fn admit_channel_rate(
+        &self,
+        channel: ChannelHash,
+        pps: u32,
+        events: usize,
+    ) -> Result<(), AdapterError> {
+        if events == 0 {
+            return Ok(());
+        }
+        let capacity = f64::from(pps);
+        if events as f64 > capacity {
+            return Err(AdapterError::Connection(format!(
+                "channel: a batch of {events} exceeds the channel's rate limit of {pps} \
+                 packets per second"
+            )));
+        }
+        let now = std::time::Instant::now();
+        let mut bucket = self
+            .channel_publish_rate
+            .entry(channel)
+            .or_insert((now, capacity));
+        let (last, tokens) = *bucket;
+        let refilled =
+            (tokens + now.saturating_duration_since(last).as_secs_f64() * capacity).min(capacity);
+        if refilled < events as f64 {
+            *bucket = (now, refilled);
+            return Err(AdapterError::Backpressure);
+        }
+        *bucket = (now, refilled - events as f64);
+        Ok(())
+    }
+
     /// Fan `payload` out to every subscriber of the publisher's channel.
     ///
     /// One per-peer unicast per subscriber — no multicast primitive, no
     /// group crypto. Per-peer concurrency is bounded by
     /// `PublishConfig::max_inflight`. The failure policy controls whether
     /// per-peer errors short-circuit the fan-out (see [`OnFailure`]).
+    ///
+    /// A channel config that sets [`ChannelConfig::max_rate_pps`](crate::adapter::net::ChannelConfig::max_rate_pps) rate-limits
+    /// this node's publications to it; see `admit_channel_rate` for the
+    /// scope and refusals.
     pub async fn publish(
         &self,
         publisher: &ChannelPublisher,
@@ -48453,6 +48506,12 @@ impl MeshNode {
                     ));
                 }
             }
+        }
+
+        // Channel packet-rate admission (CPOL-03), after the ACL so a denied
+        // publisher draws nothing down.
+        if let Some(pps) = cfg_snapshot.as_ref().and_then(|c| c.max_rate_pps) {
+            self.admit_channel_rate(publisher.channel().hash(), pps, events.len())?;
         }
 
         // Snapshot subscribers at call time; late subscribers won't see
@@ -58892,6 +58951,64 @@ mod fold_publisher_helpers_tests {
             .await
             .expect("held delegated chain must authorize publish");
         assert_eq!(report.attempted, 0);
+    }
+
+    /// CPOL-03: `ChannelConfig::max_rate_pps` parsed, was documented, and
+    /// reached nothing: an otherwise open channel limited to two packets a
+    /// second published as fast as the caller sent. The limit now admits a
+    /// second's allowance and refuses the rest, a whole batch at a time, on
+    /// that channel only.
+    #[tokio::test]
+    async fn a_channel_rate_limit_refuses_publications_over_it() {
+        use crate::adapter::net::{ChannelConfig, ChannelConfigRegistry, ChannelId, ChannelName};
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]);
+        let mut node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let limited = ChannelName::new("rate/limited").unwrap();
+        let open = ChannelName::new("rate/open").unwrap();
+        let registry = ChannelConfigRegistry::new();
+        registry.insert(ChannelConfig::new(ChannelId::new(limited.clone())).with_rate_limit(2));
+        registry.insert(ChannelConfig::new(ChannelId::new(open.clone())));
+        node.set_channel_configs(Arc::new(registry));
+
+        let one = [Bytes::from_static(b"x")];
+        let publisher = node.channel_publisher(limited.clone(), PublishConfig::default());
+        for _ in 0..2 {
+            node.publish_many(&publisher, &one)
+                .await
+                .expect("within the allowance");
+        }
+        assert!(matches!(
+            node.publish_many(&publisher, &one).await,
+            Err(AdapterError::Backpressure)
+        ));
+        let three = [
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"c"),
+        ];
+        assert!(
+            matches!(
+                node.publish_many(&publisher, &three).await,
+                Err(AdapterError::Connection(_))
+            ),
+            "a batch over a whole second's allowance can never be admitted"
+        );
+
+        // Another channel is not on this channel's budget.
+        let unlimited = node.channel_publisher(open, PublishConfig::default());
+        for _ in 0..10 {
+            node.publish_many(&unlimited, &one).await.expect("no limit");
+        }
+
+        // The allowance refills.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        node.publish_many(&publisher, &one)
+            .await
+            .expect("half a second refills one packet");
     }
 
     #[cfg(feature = "cortex")]
