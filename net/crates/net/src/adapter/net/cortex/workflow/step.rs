@@ -23,7 +23,8 @@ use crate::adapter::net::behavior::fold::{
 };
 use crate::adapter::net::behavior::gang::{
     commit_active, match_islands, release_island, ActiveCommitOutcome, Ballot, ClaimError,
-    ClaimOutcome, Claimant, Epoch, MatchCriteria, Proposal, ReplicaCohort, ReplicaSet,
+    ClaimOutcome, Claimant, CommitRequest, Epoch, MatchCriteria, Proposal, QuorumTransport,
+    ReplicaCohort, ReplicaSet,
 };
 use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityKeypair;
@@ -103,11 +104,15 @@ pub enum ClaimResult {
 pub trait ClaimPipeline {
     /// Error type for a claim attempt (sign/apply-level failures,
     /// distinct from a clean [`ClaimResult::Rejected`]).
-    type Error;
+    type Error: Send;
 
     /// Hand `req` to Thunderdome's match→claim pipeline and report
-    /// whether an `Active` handle is now held.
-    fn claim(&mut self, req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error>;
+    /// whether an `Active` handle is now held. Asynchronous: the commit
+    /// waits for the island's replicas to vote.
+    fn claim(
+        &mut self,
+        req: &CapabilityRequirement,
+    ) -> impl std::future::Future<Output = Result<ClaimResult, Self::Error>> + Send;
 
     /// Release a previously-held [`ActiveClaim`], returning its island
     /// to the pool. The substrate *can* compensate here — unlike an
@@ -125,9 +130,12 @@ pub trait ClaimPipeline {
     ///
     /// The default holds forever, for pipelines whose claims do not
     /// expire.
-    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, Self::Error> {
+    fn renew(
+        &mut self,
+        claim: &ActiveClaim,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
         let _ = claim;
-        Ok(true)
+        std::future::ready(Ok(true))
     }
 }
 
@@ -217,7 +225,7 @@ pub async fn acquire_step<'p, P: ClaimPipeline>(
     if !wf.get(task).is_some_and(|t| !t.status.is_terminal()) {
         return Ok(Acquired::NotStartable);
     }
-    match pipeline.claim(req).map_err(StepError::Pipeline)? {
+    match pipeline.claim(req).await.map_err(StepError::Pipeline)? {
         ClaimResult::Active(claim) => {
             let guard = ClaimGuard::new(pipeline, claim);
             let seq = match wf.start(task) {
@@ -282,9 +290,9 @@ pub struct GangClaimPipeline<'a> {
     /// counter plus a throwaway `Claimant` that was rebuilt (and reset
     /// to 1) on every commit (review #11).
     claimant: Claimant<'a>,
-    /// The island's replicas, shareable between pipelines (several
-    /// proposers of one island vote at the same replicas).
-    cohort: SharedCohort,
+    /// How this pipeline reaches the island's replicas: an in-process
+    /// cohort, or the live gang-quorum subprotocol on a mesh node.
+    quorum: std::sync::Arc<dyn QuorumTransport>,
     replica_set: ReplicaSet,
     reachable: Reachability,
     job: JobId,
@@ -295,7 +303,7 @@ pub struct GangClaimPipeline<'a> {
 }
 
 /// An island's in-process replica fences, shared by the pipelines that
-/// propose to them.
+/// propose to them. It is a [`QuorumTransport`].
 pub type SharedCohort = std::sync::Arc<parking_lot::Mutex<ReplicaCohort>>;
 
 /// The replicas of an island's set this node can reach right now: all of
@@ -356,10 +364,10 @@ impl<'a> GangClaimPipeline<'a> {
         job: JobId,
         start_generation: u64,
     ) -> Self {
-        let cohort = std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(
-            replica_set.members(),
-        )));
-        Self::with_cohort(
+        let cohort: SharedCohort = std::sync::Arc::new(parking_lot::Mutex::new(
+            ReplicaCohort::new(replica_set.members()),
+        ));
+        Self::with_quorum(
             ctx,
             replica_set,
             Reachability::new(reachable),
@@ -369,14 +377,15 @@ impl<'a> GangClaimPipeline<'a> {
         )
     }
 
-    /// Like [`with_generation`](Self::with_generation), proposing to
-    /// `cohort`, which other pipelines may share, with `reachable` as the
-    /// live reachability handle.
-    pub fn with_cohort(
+    /// Like [`with_generation`](Self::with_generation), proposing through
+    /// `quorum`: a [`SharedCohort`] other pipelines may share, or a mesh
+    /// node's live gang-quorum subprotocol. `reachable` is the live
+    /// reachability handle.
+    pub fn with_quorum(
         ctx: GangClaimContext<'a>,
         replica_set: ReplicaSet,
         reachable: Reachability,
-        cohort: SharedCohort,
+        quorum: std::sync::Arc<dyn QuorumTransport>,
         job: JobId,
         start_generation: u64,
     ) -> Self {
@@ -385,7 +394,7 @@ impl<'a> GangClaimPipeline<'a> {
         Self {
             ctx,
             claimant,
-            cohort,
+            quorum,
             replica_set,
             reachable,
             job,
@@ -422,7 +431,7 @@ impl<'a> GangClaimPipeline<'a> {
 impl ClaimPipeline for GangClaimPipeline<'_> {
     type Error = ClaimError;
 
-    fn claim(&mut self, req: &CapabilityRequirement) -> Result<ClaimResult, ClaimError> {
+    async fn claim(&mut self, req: &CapabilityRequirement) -> Result<ClaimResult, ClaimError> {
         // [1] Match — read-only over capability + topology. The
         //     lifecycle stated the requirement; Thunderdome evaluates
         //     placement.
@@ -468,14 +477,17 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         let mut epoch: Epoch = self.next_gen();
         let mut outcome = commit_active(
             &self.claimant,
-            &mut self.cohort.lock(),
+            self.quorum.as_ref(),
             &self.replica_set,
             &self.reachable.get(),
-            island,
-            self.job,
-            epoch,
-            &authority,
-        )?;
+            CommitRequest {
+                island,
+                job_id: self.job,
+                epoch,
+                authority: &authority,
+            },
+        )
+        .await?;
         // GANG-07's recovery path: replicas that witnessed a later term
         // refused this one and reported it. Holding the reserve, retry
         // once above the highest reported term.
@@ -485,14 +497,17 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
                 epoch = self.next_gen();
                 outcome = commit_active(
                     &self.claimant,
-                    &mut self.cohort.lock(),
+                    self.quorum.as_ref(),
                     &self.replica_set,
                     &self.reachable.get(),
-                    island,
-                    self.job,
-                    epoch,
-                    &authority,
-                )?;
+                    CommitRequest {
+                        island,
+                        job_id: self.job,
+                        epoch,
+                        authority: &authority,
+                    },
+                )
+                .await?;
             }
         }
         match outcome {
@@ -541,14 +556,13 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         // proposer at once instead of after the lease.
         if let Some(proposal) = self.proposal_for(claim) {
             self.live.remove(&claim.island);
-            self.cohort
-                .lock()
+            self.quorum
                 .withdraw(self.replica_set.members(), &proposal.ballot);
         }
         Ok(())
     }
 
-    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, ClaimError> {
+    async fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, ClaimError> {
         // The renewal goes through the replicas first: the same proposal,
         // re-acked by a majority (the execution fence). An owner cut off
         // from its majority loses here, before any successor can be
@@ -557,12 +571,13 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             return Ok(false);
         };
         let renewed = crate::adapter::net::behavior::gang::renew_through_quorum(
-            &mut self.cohort.lock(),
+            self.quorum.as_ref(),
             &self.replica_set,
             &self.reachable.get(),
             &proposal,
             self.ctx.reservations,
-        );
+        )
+        .await;
         if !renewed {
             self.live.remove(&claim.island);
             return Ok(false);
@@ -717,7 +732,7 @@ impl<'p, P: ClaimPipeline> ClaimGuard<'p, P> {
                 biased;
                 out = &mut step => return Ok(ClaimedStep::Completed(out)),
                 _ = renewals.tick() => {
-                    if !self.pipeline.renew(&self.claim)? {
+                    if !self.pipeline.renew(&self.claim).await? {
                         self.state = GuardState::Lost;
                         return Ok(ClaimedStep::Lost);
                     }
@@ -811,7 +826,10 @@ mod tests {
     }
     impl ClaimPipeline for ForcedPipeline {
         type Error = std::convert::Infallible;
-        fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
+        async fn claim(
+            &mut self,
+            _req: &CapabilityRequirement,
+        ) -> Result<ClaimResult, Self::Error> {
             self.calls += 1;
             Ok(self.result)
         }
@@ -915,7 +933,10 @@ mod tests {
     }
     impl ClaimPipeline for InterleavedPipeline<'_> {
         type Error = std::convert::Infallible;
-        fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
+        async fn claim(
+            &mut self,
+            _req: &CapabilityRequirement,
+        ) -> Result<ClaimResult, Self::Error> {
             self.calls += 1;
             (self.effect)(self.wf);
             Ok(ClaimResult::Active(ActiveClaim::new(0xA0, 1)))
@@ -1302,14 +1323,14 @@ mod tests {
             vec![1, 2, 3],
             42,
         );
-        let claim = match pipeline.claim(&requirement()).unwrap() {
+        let claim = match pipeline.claim(&requirement()).await.unwrap() {
             ClaimResult::Active(c) => c,
             ClaimResult::Rejected => panic!("expected the claim to commit Active"),
         };
-        assert!(pipeline.renew(&claim).unwrap(), "a held claim renews");
+        assert!(pipeline.renew(&claim).await.unwrap(), "a held claim renews");
         pipeline.release(&claim).unwrap();
         assert!(
-            !pipeline.renew(&claim).unwrap(),
+            !pipeline.renew(&claim).await.unwrap(),
             "a released claim cannot be renewed"
         );
     }
@@ -1334,14 +1355,17 @@ mod tests {
     }
     impl ClaimPipeline for RenewScript {
         type Error = &'static str;
-        fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
+        async fn claim(
+            &mut self,
+            _req: &CapabilityRequirement,
+        ) -> Result<ClaimResult, Self::Error> {
             unreachable!("the step already holds its claim")
         }
         fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
             self.releases += 1;
             Ok(())
         }
-        fn renew(&mut self, _claim: &ActiveClaim) -> Result<bool, Self::Error> {
+        async fn renew(&mut self, _claim: &ActiveClaim) -> Result<bool, Self::Error> {
             self.renewals += 1;
             self.script.pop_front().unwrap_or(Ok(true))
         }
@@ -1635,15 +1659,17 @@ mod tests {
         announce_island(&topo, &gpu, gn, 0xA0);
         let leader = EntityKeypair::generate();
         let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
-        let claim = |p: &mut GangClaimPipeline<'_>| match p.claim(&requirement()).unwrap() {
-            ClaimResult::Active(c) => c,
-            ClaimResult::Rejected => panic!("expected the claim to commit Active"),
-        };
+        async fn claim(p: &mut GangClaimPipeline<'_>) -> ActiveClaim {
+            match p.claim(&requirement()).await.unwrap() {
+                ClaimResult::Active(c) => c,
+                ClaimResult::Rejected => panic!("expected the claim to commit Active"),
+            }
+        }
 
-        let a = claim(&mut pipeline);
+        let a = claim(&mut pipeline).await;
         pipeline.release(&a).unwrap();
         assert!(is_free(&res, 0xA0));
-        let b = claim(&mut pipeline);
+        let b = claim(&mut pipeline).await;
         assert_eq!(a.island(), b.island());
         assert_ne!(a.acquisition(), b.acquisition());
 
@@ -1688,12 +1714,14 @@ mod tests {
         announce_capability(&caps, &gpu, gn);
         announce_island(&topo, &gpu, gn, 0xA0);
         let leader = EntityKeypair::generate();
-        let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
         for replica in [1, 2, 3] {
-            pipeline.cohort.lock().witness(replica, 0xA0, 50);
+            cohort.lock().witness(replica, 0xA0, 50);
         }
+        let mut pipeline = pipeline_on(&caps, &topo, &res, &leader, &cohort);
 
-        let claim = match pipeline.claim(&requirement()).unwrap() {
+        let claim = match pipeline.claim(&requirement()).await.unwrap() {
             ClaimResult::Active(c) => c,
             ClaimResult::Rejected => panic!("the holder must recover above the reported term"),
         };
@@ -1727,7 +1755,7 @@ mod tests {
         leader: &'a EntityKeypair,
         cohort: &SharedCohort,
     ) -> GangClaimPipeline<'a> {
-        GangClaimPipeline::with_cohort(
+        GangClaimPipeline::with_quorum(
             GangClaimContext {
                 capability: caps,
                 topology: topo,
@@ -1770,7 +1798,7 @@ mod tests {
         let reach = owner.reachability();
 
         let t0 = tokio::time::Instant::now();
-        let claim = match owner.claim(&requirement()).unwrap() {
+        let claim = match owner.claim(&requirement()).await.unwrap() {
             ClaimResult::Active(c) => c,
             ClaimResult::Rejected => panic!("the owner commits first"),
         };
@@ -1793,7 +1821,7 @@ mod tests {
 
         assert!(
             matches!(
-                successor.claim(&requirement()).unwrap(),
+                successor.claim(&requirement()).await.unwrap(),
                 ClaimResult::Rejected
             ),
             "inside the owner's lease the replicas refuse a successor"
@@ -1801,7 +1829,7 @@ mod tests {
         tokio::time::sleep_until(t0 + ACTIVE_LEASE + std::time::Duration::from_secs(1)).await;
         assert!(
             matches!(
-                successor.claim(&requirement()).unwrap(),
+                successor.claim(&requirement()).await.unwrap(),
                 ClaimResult::Active(_)
             ),
             "after the lease the successor is accepted"
@@ -1830,14 +1858,14 @@ mod tests {
         let mut owner = pipeline_on(&caps, &topo, &view_a, &a, &cohort);
         let mut successor = pipeline_on(&caps, &topo, &view_b, &b, &cohort);
 
-        let claim = match owner.claim(&requirement()).unwrap() {
+        let claim = match owner.claim(&requirement()).await.unwrap() {
             ClaimResult::Active(c) => c,
             ClaimResult::Rejected => panic!("the owner commits first"),
         };
         ClaimGuard::new(&mut owner, claim).release().unwrap();
         assert!(
             matches!(
-                successor.claim(&requirement()).unwrap(),
+                successor.claim(&requirement()).await.unwrap(),
                 ClaimResult::Active(_)
             ),
             "the released island is open to the next proposer at once"

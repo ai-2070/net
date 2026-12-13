@@ -55,8 +55,8 @@ pub mod schedule;
 mod proptest;
 
 pub use active::{
-    commit_active, proposal_has_authority, renew_through_quorum, ActiveCommitOutcome, Proposal,
-    ReplicaCohort,
+    commit_active, proposal_has_authority, renew_through_quorum, replica_vote, ActiveCommitOutcome,
+    CommitRequest, Proposal, QuorumTransport, ReplicaCohort, VoteFuture,
 };
 pub use claim::{
     activate_announcement, activate_island, release_acquisition, release_announcement,

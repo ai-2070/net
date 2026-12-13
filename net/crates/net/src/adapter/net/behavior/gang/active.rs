@@ -173,26 +173,10 @@ impl ReplicaCohort {
         view: &Fold<ReservationFold>,
         now: Instant,
     ) -> Vote {
-        let Some(fence) = self.fences.get_mut(&replica) else {
-            return Vote::Refuse { highest: 0 };
-        };
-        let island = proposal.ballot.island;
-        if let Some((holder, acquisition)) = fence.held(island) {
-            if acquisition_is_over(view, island, holder, acquisition) {
-                fence.clear(island);
-            }
+        match self.fences.get_mut(&replica) {
+            Some(fence) => replica_vote(fence, proposal, view, now),
+            None => Vote::Refuse { highest: 0 },
         }
-        // A replica already holding this very proposal, unexpired, is
-        // renewing it: its authority was checked when it was accepted, and
-        // the reservation it rested on may since have passed its deadline.
-        // Anyone else proves authority first.
-        let renewing = fence.holds_live(&proposal.ballot, now);
-        if !renewing && !proposal_has_authority(proposal, view, current_timestamp_micros()) {
-            return Vote::Refuse {
-                highest: fence.highest_witnessed(island),
-            };
-        }
-        fence.accept(&proposal.ballot, now)
     }
 
     /// The proposer withdraws `ballot` at the replicas it reached: its
@@ -224,39 +208,133 @@ impl ReplicaCohort {
     }
 }
 
+/// One replica's vote on `proposal`, against `fence` (the replica's
+/// ledger) and `view` (the replica's view of the reservation fold), as
+/// of `now`.
+///
+/// A replica whose view shows the acquisition it holds is over first
+/// drops it (only on the holder's own later entry). A replica already holding this
+/// very proposal, unexpired, is renewing it: its authority was checked
+/// when it was accepted, and the reservation it rested on may since have
+/// passed its deadline. Anyone else proves authority
+/// ([`proposal_has_authority`]) before the fence is consulted, so a
+/// refused proposal moves nothing (GANG-07).
+pub fn replica_vote(
+    fence: &mut FenceLedger,
+    proposal: &Proposal,
+    view: &Fold<ReservationFold>,
+    now: Instant,
+) -> Vote {
+    let island = proposal.ballot.island;
+    if let Some((holder, acquisition)) = fence.held(island) {
+        if acquisition_is_over(view, island, holder, acquisition) {
+            fence.clear(island);
+        }
+    }
+    let renewing = fence.holds_live(&proposal.ballot, now);
+    if !renewing && !proposal_has_authority(proposal, view, current_timestamp_micros()) {
+        return Vote::Refuse {
+            highest: fence.highest_witnessed(island),
+        };
+    }
+    fence.accept(&proposal.ballot, now)
+}
+
+/// A boxed future of the votes a [`QuorumTransport`] gathered.
+pub type VoteFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Vec<(NodeId, Vote)>> + Send + 'a>>;
+
+/// How a proposer reaches an island's replicas.
+///
+/// Two carriers implement it with one vote rule ([`replica_vote`]): the
+/// in-process [`ReplicaCohort`] (behind a mutex), which the partition
+/// tests and loom models drive deterministically, and the live
+/// gang-quorum subprotocol on a mesh node, where each replica is its own
+/// node voting against its own reservation fold.
+pub trait QuorumTransport: Send + Sync {
+    /// Ask each of `replicas` to vote on `proposal`, and return the
+    /// answers that arrived within
+    /// [`ACK_TIMEOUT`](super::quorum::ACK_TIMEOUT). A replica that did
+    /// not answer is absent from the result. `view` is the proposer's
+    /// view of the reservation fold: an in-process cohort votes against
+    /// it, a remote replica against its own.
+    fn solicit<'a>(
+        &'a self,
+        replicas: &'a [NodeId],
+        proposal: &'a Proposal,
+        view: &'a Fold<ReservationFold>,
+    ) -> VoteFuture<'a>;
+
+    /// Tell `replicas` the proposer withdrew `ballot`: its commit failed
+    /// after some acks, or it released the acquisition. Best effort.
+    fn withdraw(&self, replicas: &[NodeId], ballot: &Ballot);
+}
+
+impl QuorumTransport for parking_lot::Mutex<ReplicaCohort> {
+    fn solicit<'a>(
+        &'a self,
+        replicas: &'a [NodeId],
+        proposal: &'a Proposal,
+        view: &'a Fold<ReservationFold>,
+    ) -> VoteFuture<'a> {
+        // Tokio's clock, so a paused-time test drives the leases.
+        let now = tokio::time::Instant::now().into_std();
+        let mut cohort = self.lock();
+        let votes = replicas
+            .iter()
+            .map(|&replica| (replica, cohort.vote(replica, proposal, view, now)))
+            .collect();
+        Box::pin(std::future::ready(votes))
+    }
+
+    fn withdraw(&self, replicas: &[NodeId], ballot: &Ballot) {
+        self.lock().withdraw(replicas, ballot);
+    }
+}
+
+/// What a proposer commits: the island and job, the epoch, and the
+/// signed reserve that is its authority to propose.
+#[derive(Debug, Clone, Copy)]
+pub struct CommitRequest<'a> {
+    /// The island to commit.
+    pub island: IslandId,
+    /// The job it will run.
+    pub job_id: JobId,
+    /// The proposed epoch, which becomes the acquisition.
+    pub epoch: Epoch,
+    /// The proposer's signed `Reserved` for the island.
+    pub authority: &'a SignedAnnouncement<ReservationAnnouncement>,
+}
+
 /// Attempt the partition-safe `→ Active` commit for one island.
 ///
 /// `reachable` is the subset of `set` the proposer can currently
 /// solicit (the proposer's side of a partition; pass all of `set`
-/// when fully connected). Each reachable replica fence-checks `epoch`
-/// and acks iff it accepts; on a strict-majority quorum the `Active`
-/// is applied to `reservations` and [`ActiveCommitOutcome::Committed`]
-/// is returned. Otherwise nothing is applied and the island stays
-/// `Reserved`.
+/// when fully connected). Each reachable replica votes on the proposal
+/// ([`replica_vote`]); on a strict-majority quorum the `Active` is
+/// applied to the claimant's reservation fold and
+/// [`ActiveCommitOutcome::Committed`] is returned. Otherwise nothing is
+/// applied, the island stays `Reserved`, and the replicas that did ack
+/// are told to drop the proposal.
 ///
 /// The epoch **rides the reservation `generation`** (locked decision
 /// 3): the `Active` announcement is signed at `generation = epoch`,
 /// so a leadership term and the fold's anti-reorder counter are one
 /// and the same number. The proposer must therefore have reserved the
 /// island at a generation strictly below `epoch`.
-/// `claimant` carries the proposing leader's identity + reservation
-/// fold; the `Active` is signed at `generation = epoch` (not the
-/// claimant's counter), so the leader must have reserved the island
-/// at a generation strictly below `epoch`.
-// The proposal's parts (island, job, epoch, authority) plus the replica
-// side (cohort, set, reachable). Slice G7 moves the replica side behind
-// a quorum transport.
-#[allow(clippy::too_many_arguments)]
-pub fn commit_active(
-    claimant: &Claimant,
-    cohort: &mut ReplicaCohort,
+pub async fn commit_active(
+    claimant: &Claimant<'_>,
+    quorum: &dyn QuorumTransport,
     set: &ReplicaSet,
     reachable: &[NodeId],
-    island: IslandId,
-    job_id: JobId,
-    epoch: Epoch,
-    authority: &SignedAnnouncement<ReservationAnnouncement>,
+    request: CommitRequest<'_>,
 ) -> Result<ActiveCommitOutcome, ClaimError> {
+    let CommitRequest {
+        island,
+        job_id,
+        epoch,
+        authority,
+    } = request;
     // The acquisition is the epoch it is first committed at.
     let proposal = Proposal {
         ballot: Ballot {
@@ -268,17 +346,18 @@ pub fn commit_active(
         authority: authority.clone(),
         proposer: claimant.keypair.entity_id().clone(),
     };
-    // Gather acks from the reachable replicas only. Tokio's clock, so a
-    // paused-time test drives the replicas' leases.
-    let now = tokio::time::Instant::now().into_std();
     let mut witness = QuorumWitness::new(set);
     let mut acked = Vec::new();
     let mut highest = 0;
-    for &replica in reachable {
-        match cohort.vote(replica, &proposal, claimant.reservations, now) {
+    for (replica, vote) in quorum
+        .solicit(reachable, &proposal, claimant.reservations)
+        .await
+    {
+        match vote {
             Vote::Ack => {
-                witness.record_ack(replica);
-                acked.push(replica);
+                if witness.record_ack(replica) {
+                    acked.push(replica);
+                }
             }
             Vote::Refuse { highest: h } => highest = highest.max(h),
         }
@@ -286,7 +365,7 @@ pub fn commit_active(
     if !witness.has_quorum() {
         // The replicas that did ack hold this proposal; release them so
         // a failed commit blocks nobody for a lease.
-        cohort.withdraw(&acked, &proposal.ballot);
+        quorum.withdraw(&acked, &proposal.ballot);
         return Ok(ActiveCommitOutcome::NoQuorum {
             acks: witness.ack_count(),
             needed: set.quorum_threshold(),
@@ -309,7 +388,7 @@ pub fn commit_active(
         // takeover landed first. No compute starts, and the replicas
         // drop the proposal they acked.
         ApplyOutcome::Rejected => {
-            cohort.withdraw(&acked, &proposal.ballot);
+            quorum.withdraw(&acked, &proposal.ballot);
             Ok(ActiveCommitOutcome::LostReservation)
         }
     }
@@ -328,17 +407,16 @@ pub fn commit_active(
 /// original authority again.
 ///
 /// [`ACTIVE_LEASE`]: super::quorum::ACTIVE_LEASE
-pub fn renew_through_quorum(
-    cohort: &mut ReplicaCohort,
+pub async fn renew_through_quorum(
+    quorum: &dyn QuorumTransport,
     set: &ReplicaSet,
     reachable: &[NodeId],
     proposal: &Proposal,
     view: &Fold<ReservationFold>,
 ) -> bool {
-    let now = tokio::time::Instant::now().into_std();
     let mut witness = QuorumWitness::new(set);
-    for &replica in reachable {
-        if cohort.vote(replica, proposal, view, now) == Vote::Ack {
+    for (replica, vote) in quorum.solicit(reachable, proposal, view).await {
+        if vote == Vote::Ack {
             witness.record_ack(replica);
         }
     }
@@ -365,6 +443,40 @@ mod tests {
 
     fn state_of(fold: &Fold<ReservationFold>, island: IslandId) -> ReservationState {
         fold.query(ReservationQuery::State(island))[0].1.clone()
+    }
+
+    /// The pre-transport call shape, over an in-process cohort: the votes
+    /// of a [`ReplicaCohort`] are ready at once, so the commit completes
+    /// on its first poll.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_active(
+        claimant: &Claimant<'_>,
+        cohort: &mut ReplicaCohort,
+        set: &ReplicaSet,
+        reachable: &[NodeId],
+        island: IslandId,
+        job_id: JobId,
+        epoch: Epoch,
+        authority: &SignedAnnouncement<ReservationAnnouncement>,
+    ) -> Result<ActiveCommitOutcome, ClaimError> {
+        use futures::FutureExt;
+        let quorum = parking_lot::Mutex::new(std::mem::replace(cohort, ReplicaCohort::new(&[])));
+        let outcome = super::commit_active(
+            claimant,
+            &quorum,
+            set,
+            reachable,
+            CommitRequest {
+                island,
+                job_id,
+                epoch,
+                authority,
+            },
+        )
+        .now_or_never()
+        .expect("in-process votes are ready at once");
+        *cohort = quorum.into_inner();
+        outcome
     }
 
     /// Reserve `island` for `kp` at `generation` in `fold`, returning
