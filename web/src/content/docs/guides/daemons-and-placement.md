@@ -200,10 +200,10 @@ Where a daemon ends up running is decided by the placement scheduler. The schedu
 - **Proximity.** A ceiling on the measured round-trip time to the node.
 - **Intent.** The node must hold the capabilities registered for the artifact's declared intent.
 - **Colocation.** Prefer, or require, a node that already hosts the chain the artifact asks to sit beside.
-- **Resource.** Score against one resource pool; compute is the default.
+- **Resource.** Score against one resource pool. This axis is always on, and compute is its default pool.
 - **Anti-affinity penalty.** Mark down a node that already leads many chains, so replicas spread out.
 
-Every axis is off until you configure it: a default `StandardPlacement` scores every node that passes the capability check at 1.0. The axes are not weighted against each other. Their scores multiply, so an axis that returns nothing vetoes the candidate outright, and the highest product wins.
+Scope, proximity, intent, colocation and anti-affinity are off until you configure them. Resource scoring is not: it defaults to the compute pool, so a node that advertises CPU, memory or VRAM figures can score below 1.0 with no configuration at all, and a node that advertises none of them scores 1.0. The axes are not weighted against each other. Their scores multiply, so an axis that returns nothing vetoes the candidate outright, and the highest product wins.
 
 ### Custom placement filters
 

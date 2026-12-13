@@ -317,7 +317,7 @@ let orders = CortexAdapter::<OrderBook>::open_from_snapshot(
 )?;
 ```
 
-Pre-snapshot events never re-fold. `last_seq` marks the end of the unbroken run of applied events, so if the fold skipped an undecodable event, restore re-applies everything after the skip; keep the fold idempotent and that is harmless. The cost of a restart is bounded by "snapshot size + post-snapshot event count," which is typically a tiny fraction of the full log.
+Pre-snapshot events never re-fold. `last_seq` marks the end of the unbroken run of applied events, so if the fold skipped an undecodable event, restore re-applies everything after the skip. That is harmless only for an idempotent fold, and the fold above is not one: re-applying `Confirmed`, `Shipped`, `Delivered` or `Cancelled` pushes a second `history` entry. Guard each push (skip it when the order is already in that status) before you rely on this path. The cost of a restart is bounded by "snapshot size + post-snapshot event count," which is typically a tiny fraction of the full log.
 
 ## Composing with NetDB
 

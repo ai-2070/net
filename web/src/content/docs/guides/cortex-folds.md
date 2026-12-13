@@ -359,7 +359,7 @@ binding:
 
 | `FoldErrorPolicy` | Behavior on `apply()` error                                                                          |
 | ----------------- | ---------------------------------------------------------------------------------------------------- |
-| `Stop` (default)  | Fold task exits. Waits for a seq it never reached return an error instead of waiting. Fail loudly.   |
+| `Stop` (default)  | Fold task exits. A pending wait for a seq it never reached returns an error; it does not hang.        |
 | `LogAndContinue`  | Event is skipped; state keeps advancing. Useful for survivable bad-data cases.                       |
 
 `Stop` is the right default for code that should be correct. `LogAndContinue` is for production cases where one bad event shouldn't take down the whole fold; pair it with a metric so you can see how often it fires.

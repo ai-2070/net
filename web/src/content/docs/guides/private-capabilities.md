@@ -532,7 +532,10 @@ if err != nil {
 	return err
 }
 defer upload.Close()
-err = upload.Send(firstChunk) // the signed opening rides the first item
+// The signed opening rides the first item.
+if err := upload.Send(firstChunk); err != nil {
+	return err
+}
 accepted, err := upload.Finish()
 
 call, err := client.CallDuplex(ctx, "session.open")

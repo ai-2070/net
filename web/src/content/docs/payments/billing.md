@@ -120,8 +120,10 @@ copies verified lines.
 `readBilling()` and `read_billing()` run that same verified read and return
 each event as a `net.billing.event@1` JSON string, oldest first. They fail if
 the provider was built without a billing log path. There is no separate verify
-call in those bindings. In JavaScript, `amount` is a decimal string and safe to
-parse, but `occurred_at_ns` is a 64-bit integer that `JSON.parse` rounds.
+call in those bindings. In JavaScript, `amount` is a decimal string, so
+`JSON.parse` returns it exactly; it is a 128-bit atomic amount, so do arithmetic
+on it with `BigInt`, never `Number`. `occurred_at_ns` is a bare 64-bit integer,
+and `JSON.parse` rounds it.
 
 The caller gets its own copy without reading the provider's log at all: the
 `proof` on `CallerDecision::Paid` carries the signed event, so both sides

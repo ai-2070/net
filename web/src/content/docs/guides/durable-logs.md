@@ -294,8 +294,8 @@ Pass the config when you open the file: as the second argument in Rust, TypeScri
 Retention does not run on append. It runs when something sweeps the file, and on a channel that is not replicated that something is you: call the sweep from a periodic background task, for one file or for every file the manager has open.
 
 ```rust
-file.sweep_retention();   // this file
-redex.sweep_retention();  // every open file
+file.try_sweep_retention()?;   // this file
+redex.try_sweep_retention()?;  // every open file
 ```
 
 ```typescript
@@ -309,11 +309,17 @@ redex.sweep_retention()  # every open file
 ```
 
 ```go
-err := file.SweepRetention() // this file
-err = redex.SweepRetention() // every open file
+if err := file.SweepRetention(); err != nil { // this file
+    return err
+}
+if err := redex.SweepRetention(); err != nil { // every open file
+    return err
+}
 ```
 
-A sweep evicts events past the retention horizon from the in-memory index and, for a persistent file, compacts the on-disk files in the same step. If you configure more than one cap, the sweep applies whichever cuts deepest. A file with no cap configured is left untouched. A cap you configure and never sweep is not enforced; the one exception is a replicated channel, whose runtime sweeps under the evict-oldest disk-pressure policy.
+A sweep evicts events past the retention horizon from the in-memory index and, for a persistent file, compacts the on-disk files in the same step. If you configure more than one cap, the sweep applies whichever cuts deepest. A file with no cap configured is left untouched. A cap you configure and never sweep is not enforced. Replication does not change that: a replicated channel is swept by its runtime only under disk pressure with the evict-oldest policy, so it needs the same periodic sweep.
+
+A sweep can fail only on a persistent file, when compacting the on-disk files fails. The call then reports an error (TypeScript rejects, Python raises `RedexError`, Go returns `ErrRedex`, C returns `NET_ERR_REDEX`) and evicts nothing, in memory or on disk, so the cap is still unapplied and the next sweep retries. The manager call sweeps every file even when one fails and reports the first failure. Rust also keeps `sweep_retention()`, which logs a failure and returns nothing, for a heartbeat that has nowhere to report to.
 
 Retention only affects the head of the log: a sweep drops the oldest events and never reorders or rewrites the ones that remain. A range read or a new tail that starts below the lowest retained sequence gets only what is left.
 

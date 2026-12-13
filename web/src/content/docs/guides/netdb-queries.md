@@ -235,7 +235,8 @@ Errors carry a machine-readable kind. Rust returns `MeshError`, whose `kind()`
 names it. Python raises `MeshDbError` with a `kind` attribute. In TypeScript the
 error message carries the kind, and `parseMeshDbErrorKind` splits it out. Go wraps
 `ErrMeshDb` (test with `errors.Is`); `ErrMeshDbEnd` marks the end of an iterator
-and is not a failure.
+and is not a failure. `ErrMeshDbEnd` itself wraps `ErrMeshDb`, so test for the
+end first: `errors.Is(err, ErrMeshDb)` is also true at the end of a stream.
 
 ## Snapshots
 

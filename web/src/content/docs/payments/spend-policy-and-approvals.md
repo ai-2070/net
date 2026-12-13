@@ -101,6 +101,8 @@ const approved: boolean = res.status === 'ok' && res.changed;
 ```
 
 ```python
+import json
+
 # `gateway` is built with payment_policy_path, as above.
 res = json.loads(gateway.approve_payment(quote_id))
 approved = res["status"] == "ok" and res["changed"]
@@ -186,6 +188,8 @@ const removed: boolean = JSON.parse(await gateway.rejectPayment(quoteId)).change
 ```
 
 ```python
+import json
+
 waiting = json.loads(gateway.pending_payments())["pending"]
 removed = json.loads(gateway.reject_payment(quote_id))["changed"]
 ```

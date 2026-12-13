@@ -100,9 +100,15 @@ if err := mesh.ServeBlobTransfer(adapter); err != nil {
 
 // Put: store the bytes; returns the encoded BlobRef.
 ref, err := adapter.Publish("mesh://artifact", data)
+if err != nil {
+    return err
+}
 
 // Get: the transport fetch addresses the content by its 32-byte hash.
 hash, err := net.BlobRefHash(ref)
+if err != nil {
+    return err
+}
 got, err := mesh.FetchBlobDiscovered(hash[:])
 ```
 

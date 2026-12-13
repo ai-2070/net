@@ -71,10 +71,10 @@ file.close()?;  // final fsync; outstanding tails see Closed
 - `Redex::new()` is in-memory. `Redex::new().with_persistent_dir(path)` is disk-backed but still requires `RedexFileConfig::with_persistent(true)` per file. `open_file` takes a `&ChannelName` (`ChannelName::new("orders/audit")?`); there is no `FromStr`.
 - `append(&[u8])` returns `Result<u64, RedexError>` — the allocated seq. `append_batch(&[Bytes])` is per-batch atomic and returns the first seq (`None` for an empty batch).
 - `append_postcard(&value)` serializes a `serde::Serialize` value with postcard. `append_inline(&[u8; 8])` stores an exactly-8-byte payload inside the 20-byte index entry (no heap segment).
-- `tail(from_seq)` is synchronous and returns a `Stream<Item = Result<RedexEvent, RedexError>>`: it backfills every retained event with `seq >= from_seq`, then follows live appends, with no gap between the two. Each subscriber gets its own buffer of `tail_buffer_size` (default 1024). If the backfill is larger than that, or retention already dropped events at or above `from_seq`, the first item is `Err(RedexError::Lagged)`; a live subscriber that falls that far behind is disconnected the same way.
+- `tail(from_seq)` is synchronous and returns a `Stream<Item = Result<RedexEvent, RedexError>>`: it backfills every retained event with `seq >= from_seq`, then follows live appends, with no gap between the two. Each subscriber gets its own buffer of `tail_buffer_size` (default 1024). If the backfill is larger than that, or retention already dropped events at or above `from_seq`, the first item is `Err(RedexError::Lagged)`. A live subscriber that falls that far behind is disconnected, and the `Lagged` error is sent best-effort into its already-full buffer: under sustained saturation it can be dropped, and the stream then ends with no error at all. Treat a tail that ends while the file is still open as a lag, and re-tail from the last seq you handled.
 - `read_range(start, end)` returns the retained events in `[start, end)` from memory; evicted seqs are silently skipped. A `RedexEvent` is `{ entry, payload }`, so the seq is `event.entry.seq`. `len()` counts retained events; `next_seq()` is the next seq to assign — use it, not `len()`, as the end bound.
 - `sync()` is a manual flush. `FsyncPolicy` is **`Never` by default** — appends don't fsync (`close()` still syncs); lowest latency, fine for telemetry / best-effort logs. Tighter bounds opt in: `EveryN(u64)` fsyncs after every N appends (off the hot path), `Interval(Duration)` fsyncs on a timer, and `IntervalOrBytes { period, max_bytes }` fsyncs when either the interval elapses **or** that many bytes accumulate. There is no `Periodic` or `Always` variant.
-- `sweep_retention()` is the manual retention-trim call; call on a cadence (a tokio task in your application) when you want trim to run.
+- `sweep_retention()` is the manual retention-trim call; call on a cadence (a tokio task in your application) when you want trim to run. It logs a failed disk compaction and returns nothing. `try_sweep_retention()` returns that failure, and a failed sweep evicts nothing, so the cap is still unapplied. The TypeScript, Python, Go and C sweeps all report it (reject, `RedexError`, `ErrRedex`, `NET_ERR_REDEX`).
 - `append_and_fold(&value, &mut state, |value, state| …)` postcard-serializes `value`, appends it, then runs your closure on `state` — the in-line fold path for updating local state in the same call. (The `RedexFold<State>` trait is what `CortexAdapter` takes; see `cortex.md`.)
 
 ## Python
@@ -99,7 +99,7 @@ for event in file.read_range(0, last + 1):
 # Tail: backfill from seq 0, then follow live; blocks between events
 tail = file.tail(from_seq=0)
 for event in tail:
-    handle(event.seq, event.payload)  # call tail.close() to stop
+    print(event.seq, event.payload)  # call tail.close() to stop
 
 file.sync()
 file.close()
@@ -164,7 +164,8 @@ if err != nil { /* … */ }
 defer file.Close()
 
 if _, err := file.Append([]byte("event-1")); err != nil { /* … */ }
-last, _ := file.Append([]byte("event-2"))
+last, err := file.Append([]byte("event-2"))
+if err != nil { /* … */ }
 
 events, _ := file.ReadRange(0, last+1)
 for _, event := range events {

@@ -340,6 +340,11 @@ the active was on that node, and re-places any standby that was. Go's
 `StandbyGroup` has no `OnNodeFailure`; call `Promote` when the active's node
 fails.
 
+A re-placed standby does not restore failover capacity by itself. It starts
+empty, and the group will not promote it until a `sync_standbys` has copied the
+active's state onto it, so sync after a re-placement and not only on your usual
+cadence.
+
 Promotion is three steps:
 
 1. **Start from the last snapshot.** The promoting standby already holds the state from the last sync; nothing is fetched at promotion time.

@@ -330,7 +330,8 @@ node = NetNode(
 ```go
 // Both sides share a pre-shared key; the responder owns a static keypair
 // and the initiator must already know its public half.
-psk := strings.Repeat("42", 32) // 64 hex characters = 32 bytes
+// 64 hex characters = 32 bytes
+psk := "4242424242424242424242424242424242424242424242424242424242424242"
 responder, err := net.GenerateNetKeypair()
 if err != nil {
     log.Fatal(err)
