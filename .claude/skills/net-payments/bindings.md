@@ -32,13 +32,15 @@ surface only. Each takes an SDK `MeshNode` and returns the **native** object, so
 every provider and gateway verb is the binding's own, reached through the
 wrapper.
 
-Beside the factories, each wrapper re-exports a handful of native names so a
-paid-A2A program never imports the low-level package:
+Beside the factories, each wrapper exports the A2A org-caller setter — its own
+function, which picks the native slot by target type, present unconditionally —
+and re-exports a handful of native names, so a paid-A2A program never imports
+the low-level package:
 
 | Wrapper | Also exports |
 |---|---|
 | `@net-mesh/sdk` | `setA2aOrgCaller`; the `CapabilityGateway` class; `a2aDocument`, `a2aU64`; `classifyError`, `PaymentRefusedError`, `JournalOwnedElsewhereError`, `A2aInvalidArgumentError`; the option types `PaymentProviderOptions`, `CapabilityGatewayOptions`, `PaymentSignerOptions` |
-| `net_sdk` | `set_a2a_org_caller`; the classes `PaymentProvider`, `CapabilityGateway`, `AsyncCapabilityGateway`; the errors `PaymentRefused`, `JournalOwnedElsewhere` — each present only if the wheel was built with its feature |
+| `net_sdk` | `set_a2a_org_caller` (always); the classes `PaymentProvider`, `CapabilityGateway`, `AsyncCapabilityGateway` and the errors `PaymentRefused`, `JournalOwnedElsewhere` — each of these present only if the wheel was built with its feature |
 
 What the wrapper does **not** carry is the free pricing function and the
 outbound HTTP-402 client: `buildPricingTerms` / `build_pricing_terms` and

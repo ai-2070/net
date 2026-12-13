@@ -190,16 +190,31 @@ def self_test() -> int:
         def unlisted_pending(doc):
             doc["pages"]["concepts/channels"] = "adaptive_pending"
 
+        def converted_page(doc):
+            # A page that is not pending, taken from the manifest rather than
+            # named: a hardcoded page goes stale the moment it changes state,
+            # and the mutation silently becomes a no-op.
+            return next(p for p, st in sorted(doc["pages"].items())
+                        if st != "adaptive_pending")
+
         def stale_allowlist(doc):
-            # Take a page from the committed allowlist rather than naming one:
-            # this probe hardcoded `start/install`, and the moment that page was
-            # converted the mutation became a no-op and the case silently stopped
-            # testing anything.
-            first = doc["adaptive_pending"]["pages"][0]
-            doc["pages"][first] = "adaptive"
+            # Allowlist a page that is not pending. The committed allowlist can
+            # be empty (it is, once every page has converted), so this plants
+            # the stale entry instead of converting an allowlisted page — the
+            # earlier form indexed [0] and crashed on an empty list.
+            pending = doc["adaptive_pending"]
+            pending["pages"] = list(pending.get("pages") or []) + [
+                converted_page(doc)]
+            pending["max"] = len(pending["pages"])
 
         def over_max(doc):
-            doc["adaptive_pending"]["max"] = 3
+            # One more pending page than the committed max allows, allowlisted
+            # so the only rule it breaks is the max.
+            pending = doc["adaptive_pending"]
+            page = converted_page(doc)
+            doc["pages"][page] = "adaptive_pending"
+            pending["pages"] = list(pending.get("pages") or []) + [page]
+            pending["max"] = len(pending["pages"]) - 1
 
         for (label, needle), mutate in zip(cases, [
             drop_a_page, phantom, bad_state, unlisted_pending, stale_allowlist,

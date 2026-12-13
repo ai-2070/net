@@ -471,10 +471,10 @@ pub struct Stats {
     pub events_ingested: BigInt,
     /// Events dropped due to backpressure
     pub events_dropped: BigInt,
-    /// Batches handed to the adapter. The direct observer for
-    /// dispatch progress, and the only counter that moves under the
-    /// default `drop_oldest` mode — where the producer always
-    /// succeeds and `eventsDropped` never increments.
+    /// Batches handed to the adapter: the only counter of dispatch
+    /// progress. `eventsIngested` counts what the bus accepted, not
+    /// what reached the adapter, and under the default `drop_oldest`
+    /// mode `eventsDropped` does not see evictions.
     pub batches_dispatched: BigInt,
 }
 

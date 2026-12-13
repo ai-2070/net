@@ -91,7 +91,10 @@ if err != nil {
 defer migration.Close()
 fmt.Println(migration.Phase())
 if err := migration.WaitWithTimeout(30 * time.Second); err != nil {
-    return err // timed out or aborted: the daemon has not moved
+    // Timed out (which aborts the orchestrator's record) or failed. A stall
+    // after cutover cannot be rolled back, so the daemon may already run on
+    // the target: find where it lives before you retry.
+    return err
 }
 ```
 

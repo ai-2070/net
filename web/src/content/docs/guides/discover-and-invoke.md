@@ -269,16 +269,21 @@ if err != nil {
 for _, t := range baseline {
     fmt.Println(t.ToolID, t.Tags)
 }
-for {
+// When the watch ends it closes both channels, errs first, and either can
+// still hold a buffered value: stop reading a channel once it closes, and
+// stop the loop once both have.
+for changes != nil || errs != nil {
     select {
     case c, ok := <-changes:                    // pushed on fold mutation
         if !ok {
-            return // the watch ended; both channels close together
+            changes = nil
+            continue
         }
         fmt.Println(c)
     case err, ok := <-errs:
         if !ok {
-            return
+            errs = nil
+            continue
         }
         log.Println("watch:", err)
     case <-ctx.Done():

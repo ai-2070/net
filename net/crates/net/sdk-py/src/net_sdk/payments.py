@@ -38,8 +38,18 @@ Example::
     if env["status"] == "ok":  # `busy` / `rejected` carry no document
         prepared = json.dumps(env["prepared"])
         bought = json.loads(gateway.purchase_task(prepared))
+        for _ in range(3):
+            if bought["status"] != "unknown":
+                break
+            # A lost reply: this re-sends the stored payload, never buys twice.
+            bought = json.loads(gateway.purchase_task(prepared))
         if bought["status"] == "paid":
-            gateway.submit_task(prepared)
+            sent = json.loads(gateway.submit_task(prepared))
+            for _ in range(3):
+                if sent["status"] != "retry":
+                    break
+                # The purchase stays good: re-submit, never re-purchase.
+                sent = json.loads(gateway.submit_task(prepared))
 """
 
 from __future__ import annotations

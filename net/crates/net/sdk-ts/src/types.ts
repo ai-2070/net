@@ -143,9 +143,10 @@ export interface Stats {
   eventsIngested: bigint;
   /** Events dropped due to backpressure. */
   eventsDropped: bigint;
-  /** Batches handed to the adapter. The direct observer for dispatch
-   *  progress, and the only counter that moves under the default
-   *  `drop_oldest` mode, where `eventsDropped` never increments. */
+  /** Batches handed to the adapter: the only counter of dispatch
+   *  progress. `eventsIngested` counts what the bus accepted, not what
+   *  reached the adapter, and under the default `drop_oldest` mode
+   *  `eventsDropped` does not see evictions. */
   batchesDispatched: bigint;
 }
 
