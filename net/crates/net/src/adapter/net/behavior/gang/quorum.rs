@@ -142,6 +142,14 @@ impl<'a> QuorumWitness<'a> {
 /// to a successor while the owner's entry can still be live.
 pub const ACTIVE_LEASE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a proposer waits for a replica's vote before counting it
+/// absent. With the renewal cadence it bounds how long an owner cut off
+/// from its majority keeps running: it stops by its last good renewal plus
+/// [`ACTIVE_RENEW_INTERVAL`](super::claim::ACTIVE_RENEW_INTERVAL) plus
+/// this, which must stay well inside [`ACTIVE_LEASE`] so no replica can
+/// have accepted a successor by then.
+pub const ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One proposal's identity for one island: the term it proposes, and
 /// the acquisition and holder it would commit (BUG_AUDIT_2026_11_14
 /// GANG-10). Two ballots are the *same proposal* when holder and
@@ -254,6 +262,16 @@ impl FenceLedger {
                 self.accepted.remove(&ballot.island);
             }
         }
+    }
+
+    /// Whether this ledger holds `ballot`'s proposal, unexpired at `now`:
+    /// a renewal of a live claim.
+    pub fn holds_live(&self, ballot: &Ballot, now: Instant) -> bool {
+        self.accepted.get(&ballot.island).is_some_and(|held| {
+            now < held.expires_at
+                && held.holder == ballot.holder
+                && held.acquisition == ballot.acquisition
+        })
     }
 
     /// The proposal held for `island`, as `(holder, acquisition)`,

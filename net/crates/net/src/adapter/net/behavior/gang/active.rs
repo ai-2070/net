@@ -182,7 +182,12 @@ impl ReplicaCohort {
                 fence.clear(island);
             }
         }
-        if !proposal_has_authority(proposal, view, current_timestamp_micros()) {
+        // A replica already holding this very proposal, unexpired, is
+        // renewing it: its authority was checked when it was accepted, and
+        // the reservation it rested on may since have passed its deadline.
+        // Anyone else proves authority first.
+        let renewing = fence.holds_live(&proposal.ballot, now);
+        if !renewing && !proposal_has_authority(proposal, view, current_timestamp_micros()) {
             return Vote::Refuse {
                 highest: fence.highest_witnessed(island),
             };
@@ -263,8 +268,9 @@ pub fn commit_active(
         authority: authority.clone(),
         proposer: claimant.keypair.entity_id().clone(),
     };
-    // Gather acks from the reachable replicas only.
-    let now = Instant::now();
+    // Gather acks from the reachable replicas only. Tokio's clock, so a
+    // paused-time test drives the replicas' leases.
+    let now = tokio::time::Instant::now().into_std();
     let mut witness = QuorumWitness::new(set);
     let mut acked = Vec::new();
     let mut highest = 0;
@@ -307,6 +313,36 @@ pub fn commit_active(
             Ok(ActiveCommitOutcome::LostReservation)
         }
     }
+}
+
+/// Renew a committed acquisition through its replicas: the same proposal,
+/// re-acked. Returns whether a strict majority of `set` acked within this
+/// round.
+///
+/// This is the execution fence of the plan's *Renewal is execution
+/// fencing*: an owner that can no longer reach a majority gets `false` at
+/// its next renewal and stops its step, while every replica that acked its
+/// last good renewal keeps refusing a successor until [`ACTIVE_LEASE`]
+/// after that ack. A replica that still holds the proposal renews it
+/// without re-proving authority; one that does not must be shown the
+/// original authority again.
+///
+/// [`ACTIVE_LEASE`]: super::quorum::ACTIVE_LEASE
+pub fn renew_through_quorum(
+    cohort: &mut ReplicaCohort,
+    set: &ReplicaSet,
+    reachable: &[NodeId],
+    proposal: &Proposal,
+    view: &Fold<ReservationFold>,
+) -> bool {
+    let now = tokio::time::Instant::now().into_std();
+    let mut witness = QuorumWitness::new(set);
+    for &replica in reachable {
+        if cohort.vote(replica, proposal, view, now) == Vote::Ack {
+            witness.record_ack(replica);
+        }
+    }
+    witness.has_quorum()
 }
 
 #[cfg(test)]

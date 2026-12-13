@@ -55,7 +55,8 @@ pub mod schedule;
 mod proptest;
 
 pub use active::{
-    commit_active, proposal_has_authority, ActiveCommitOutcome, Proposal, ReplicaCohort,
+    commit_active, proposal_has_authority, renew_through_quorum, ActiveCommitOutcome, Proposal,
+    ReplicaCohort,
 };
 pub use claim::{
     activate_announcement, activate_island, release_acquisition, release_announcement,
@@ -70,7 +71,9 @@ pub use filter::{
 pub use multi::{acquire_gang, try_acquire_gang, AcquireAttempt, GangClaim, GangOutcome};
 #[cfg(feature = "redex")]
 pub use placement::{colocated_island_config, pinned_island_replicas, COLOCATE_WITH_STRICT_KEY};
-pub use quorum::{Ballot, Epoch, FenceLedger, QuorumWitness, ReplicaSet, Vote, ACTIVE_LEASE};
+pub use quorum::{
+    Ballot, Epoch, FenceLedger, QuorumWitness, ReplicaSet, Vote, ACK_TIMEOUT, ACTIVE_LEASE,
+};
 pub use schedule::{
     schedule_gang, schedule_single, GangRequest, GangScheduler, ScheduleError, Scheduled,
 };

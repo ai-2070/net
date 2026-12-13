@@ -18,11 +18,12 @@
 //! quorum-`Active`).
 
 use crate::adapter::net::behavior::fold::{
-    CapabilityFold, Fold, IslandId, IslandTopologyFold, JobId, NodeId, ReservationFold,
+    CapabilityFold, Fold, IslandId, IslandTopologyFold, JobId, NodeId, ReservationAnnouncement,
+    ReservationFold, SignedAnnouncement,
 };
 use crate::adapter::net::behavior::gang::{
-    commit_active, match_islands, release_island, ActiveCommitOutcome, ClaimError, ClaimOutcome,
-    Claimant, Epoch, MatchCriteria, ReplicaCohort, ReplicaSet,
+    commit_active, match_islands, release_island, ActiveCommitOutcome, Ballot, ClaimError,
+    ClaimOutcome, Claimant, Epoch, MatchCriteria, Proposal, ReplicaCohort, ReplicaSet,
 };
 use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityKeypair;
@@ -281,10 +282,44 @@ pub struct GangClaimPipeline<'a> {
     /// counter plus a throwaway `Claimant` that was rebuilt (and reset
     /// to 1) on every commit (review #11).
     claimant: Claimant<'a>,
-    cohort: ReplicaCohort,
+    /// The island's replicas, shareable between pipelines (several
+    /// proposers of one island vote at the same replicas).
+    cohort: SharedCohort,
     replica_set: ReplicaSet,
-    reachable: Vec<NodeId>,
+    reachable: Reachability,
     job: JobId,
+    /// Each committed acquisition still held: its epoch and the signed
+    /// reserve it was proposed on, so a renewal can be re-proposed to
+    /// a replica that no longer holds it.
+    live: std::collections::HashMap<IslandId, (Epoch, SignedAnnouncement<ReservationAnnouncement>)>,
+}
+
+/// An island's in-process replica fences, shared by the pipelines that
+/// propose to them.
+pub type SharedCohort = std::sync::Arc<parking_lot::Mutex<ReplicaCohort>>;
+
+/// The replicas of an island's set this node can reach right now: all of
+/// them when healthy, a subset in a partition. A cloneable handle, so
+/// whatever observes reachability can update it while a step runs and the
+/// next renewal sees the change.
+#[derive(Debug, Clone)]
+pub struct Reachability(std::sync::Arc<parking_lot::RwLock<Vec<NodeId>>>);
+
+impl Reachability {
+    /// Start with `reachable`.
+    pub fn new(reachable: Vec<NodeId>) -> Self {
+        Self(std::sync::Arc::new(parking_lot::RwLock::new(reachable)))
+    }
+
+    /// Replace the reachable set.
+    pub fn set(&self, reachable: Vec<NodeId>) {
+        *self.0.write() = reachable;
+    }
+
+    /// The reachable set now.
+    pub fn get(&self) -> Vec<NodeId> {
+        self.0.read().clone()
+    }
 }
 
 impl<'a> GangClaimPipeline<'a> {
@@ -321,7 +356,30 @@ impl<'a> GangClaimPipeline<'a> {
         job: JobId,
         start_generation: u64,
     ) -> Self {
-        let cohort = ReplicaCohort::new(replica_set.members());
+        let cohort = std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(
+            replica_set.members(),
+        )));
+        Self::with_cohort(
+            ctx,
+            replica_set,
+            Reachability::new(reachable),
+            cohort,
+            job,
+            start_generation,
+        )
+    }
+
+    /// Like [`with_generation`](Self::with_generation), proposing to
+    /// `cohort`, which other pipelines may share, with `reachable` as the
+    /// live reachability handle.
+    pub fn with_cohort(
+        ctx: GangClaimContext<'a>,
+        replica_set: ReplicaSet,
+        reachable: Reachability,
+        cohort: SharedCohort,
+        job: JobId,
+        start_generation: u64,
+    ) -> Self {
         let claimant =
             Claimant::with_generation(ctx.reservations, ctx.keypair, ctx.node_id, start_generation);
         Self {
@@ -331,7 +389,29 @@ impl<'a> GangClaimPipeline<'a> {
             replica_set,
             reachable,
             job,
+            live: std::collections::HashMap::new(),
         }
+    }
+
+    /// The live reachability handle this pipeline proposes through.
+    pub fn reachability(&self) -> Reachability {
+        self.reachable.clone()
+    }
+
+    /// The proposal for the held acquisition `claim`, if this pipeline
+    /// still holds it.
+    fn proposal_for(&self, claim: &ActiveClaim) -> Option<Proposal> {
+        let (epoch, authority) = self.live.get(&claim.island)?;
+        (*epoch == claim.acquisition).then(|| Proposal {
+            ballot: Ballot {
+                island: claim.island,
+                epoch: *epoch,
+                holder: self.ctx.node_id,
+                acquisition: *epoch,
+            },
+            authority: authority.clone(),
+            proposer: self.ctx.keypair.entity_id().clone(),
+        })
     }
 
     fn next_gen(&mut self) -> u64 {
@@ -388,9 +468,9 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         let mut epoch: Epoch = self.next_gen();
         let mut outcome = commit_active(
             &self.claimant,
-            &mut self.cohort,
+            &mut self.cohort.lock(),
             &self.replica_set,
-            &self.reachable,
+            &self.reachable.get(),
             island,
             self.job,
             epoch,
@@ -405,9 +485,9 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
                 epoch = self.next_gen();
                 outcome = commit_active(
                     &self.claimant,
-                    &mut self.cohort,
+                    &mut self.cohort.lock(),
                     &self.replica_set,
-                    &self.reachable,
+                    &self.reachable.get(),
                     island,
                     self.job,
                     epoch,
@@ -417,6 +497,7 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         }
         match outcome {
             ActiveCommitOutcome::Committed => {
+                self.live.insert(island, (epoch, authority));
                 Ok(ClaimResult::Active(ActiveClaim::new(island, epoch)))
             }
             // No quorum (minority partition) or a takeover stole the
@@ -456,11 +537,37 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             claim.island(),
             claim.acquisition,
         )?;
+        // And tell the replicas, so the island is open to the next
+        // proposer at once instead of after the lease.
+        if let Some(proposal) = self.proposal_for(claim) {
+            self.live.remove(&claim.island);
+            self.cohort
+                .lock()
+                .withdraw(self.replica_set.members(), &proposal.ballot);
+        }
         Ok(())
     }
 
     fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, ClaimError> {
-        // Heartbeat the Active entry at the next generation (GANG-01).
+        // The renewal goes through the replicas first: the same proposal,
+        // re-acked by a majority (the execution fence). An owner cut off
+        // from its majority loses here, before any successor can be
+        // accepted.
+        let Some(proposal) = self.proposal_for(claim) else {
+            return Ok(false);
+        };
+        let renewed = crate::adapter::net::behavior::gang::renew_through_quorum(
+            &mut self.cohort.lock(),
+            &self.replica_set,
+            &self.reachable.get(),
+            &proposal,
+            self.ctx.reservations,
+        );
+        if !renewed {
+            self.live.remove(&claim.island);
+            return Ok(false);
+        }
+        // Then heartbeat the Active entry at the next generation (GANG-01).
         let gen = self.next_gen();
         let outcome = crate::adapter::net::behavior::gang::claim::renew_active_island(
             self.ctx.reservations,
@@ -471,6 +578,9 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             self.job,
             claim.acquisition,
         )?;
+        if outcome != ClaimOutcome::Won {
+            self.live.remove(&claim.island);
+        }
         Ok(outcome == ClaimOutcome::Won)
     }
 }
@@ -1580,7 +1690,7 @@ mod tests {
         let leader = EntityKeypair::generate();
         let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
         for replica in [1, 2, 3] {
-            pipeline.cohort.witness(replica, 0xA0, 50);
+            pipeline.cohort.lock().witness(replica, 0xA0, 50);
         }
 
         let claim = match pipeline.claim(&requirement()).unwrap() {
@@ -1589,5 +1699,148 @@ mod tests {
         };
         assert!(claim.acquisition() > 50, "{claim:?}");
         assert!(!is_free(&res, 0xA0));
+    }
+
+    // --- G6: renewal through the quorum is the execution fence ---
+
+    /// The plan's no-overlap bound: an owner cut off from its majority
+    /// stops by its last good renewal plus the renewal interval plus the
+    /// ack timeout, which must stay well inside the lease a replica gives
+    /// that last renewal.
+    #[test]
+    fn the_renewal_budget_fits_well_inside_the_lease() {
+        use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+        use crate::adapter::net::behavior::gang::{ACK_TIMEOUT, ACTIVE_LEASE};
+        assert!(
+            (ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT) * 2 <= ACTIVE_LEASE,
+            "renew interval {ACTIVE_RENEW_INTERVAL:?} + ack timeout {ACK_TIMEOUT:?} must stay \
+             well inside the lease {ACTIVE_LEASE:?}"
+        );
+    }
+
+    /// A pipeline for `leader` over its own view `res` of the reservation
+    /// fold, proposing to the shared `cohort`.
+    fn pipeline_on<'a>(
+        caps: &'a Fold<CapabilityFold>,
+        topo: &'a Fold<IslandTopologyFold>,
+        res: &'a Fold<ReservationFold>,
+        leader: &'a EntityKeypair,
+        cohort: &SharedCohort,
+    ) -> GangClaimPipeline<'a> {
+        GangClaimPipeline::with_cohort(
+            GangClaimContext {
+                capability: caps,
+                topology: topo,
+                reservations: res,
+                keypair: leader,
+                node_id: leader.entity_id().node_id(),
+            },
+            ReplicaSet::new([1, 2, 3]),
+            Reachability::new(vec![1, 2, 3]),
+            cohort.clone(),
+            42,
+            1,
+        )
+    }
+
+    /// The guard plan's slice G6: an owner cut off from its replicas'
+    /// majority loses its claim at its next renewal and drops its step,
+    /// and a successor proposing to that majority is accepted only once
+    /// the lease from the owner's last ack has run out, so the two never
+    /// run at once. Before, a renewal only heartbeated the owner's own
+    /// fold entry: a node cut off from the replicas renewed forever.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_cut_off_from_its_majority_stops_before_a_successor_starts() {
+        use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+        use crate::adapter::net::behavior::gang::{ACK_TIMEOUT, ACTIVE_LEASE};
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        // Two owners whose views of the reservation fold diverged: only
+        // the replicas arbitrate between them.
+        let (view_a, view_b) = (new_fold::<ReservationFold>(), new_fold::<ReservationFold>());
+        let (a, b) = (EntityKeypair::generate(), EntityKeypair::generate());
+        let mut owner = pipeline_on(&caps, &topo, &view_a, &a, &cohort);
+        let mut successor = pipeline_on(&caps, &topo, &view_b, &b, &cohort);
+        let reach = owner.reachability();
+
+        let t0 = tokio::time::Instant::now();
+        let claim = match owner.claim(&requirement()).unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("the owner commits first"),
+        };
+        let mut guard = ClaimGuard::new(&mut owner, claim);
+        let outcome = guard
+            .run(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                reach.set(vec![]); // partitioned away from every replica
+                std::future::pending::<()>().await
+            })
+            .await
+            .unwrap();
+        let stopped = t0.elapsed();
+        assert_eq!(outcome, ClaimedStep::Lost);
+        assert!(
+            stopped <= ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT,
+            "the cut-off owner stopped at {stopped:?}"
+        );
+        drop(guard);
+
+        assert!(
+            matches!(
+                successor.claim(&requirement()).unwrap(),
+                ClaimResult::Rejected
+            ),
+            "inside the owner's lease the replicas refuse a successor"
+        );
+        tokio::time::sleep_until(t0 + ACTIVE_LEASE + std::time::Duration::from_secs(1)).await;
+        assert!(
+            matches!(
+                successor.claim(&requirement()).unwrap(),
+                ClaimResult::Active(_)
+            ),
+            "after the lease the successor is accepted"
+        );
+        assert!(
+            stopped < ACTIVE_LEASE,
+            "the owner stopped before the successor started"
+        );
+    }
+
+    /// The guard plan's slice G6: a released acquisition is withdrawn at
+    /// the replicas, so a successor is accepted at once rather than after
+    /// the lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_opens_the_island_to_a_successor_at_once() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        let (view_a, view_b) = (new_fold::<ReservationFold>(), new_fold::<ReservationFold>());
+        let (a, b) = (EntityKeypair::generate(), EntityKeypair::generate());
+        let mut owner = pipeline_on(&caps, &topo, &view_a, &a, &cohort);
+        let mut successor = pipeline_on(&caps, &topo, &view_b, &b, &cohort);
+
+        let claim = match owner.claim(&requirement()).unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("the owner commits first"),
+        };
+        ClaimGuard::new(&mut owner, claim).release().unwrap();
+        assert!(
+            matches!(
+                successor.claim(&requirement()).unwrap(),
+                ClaimResult::Active(_)
+            ),
+            "the released island is open to the next proposer at once"
+        );
     }
 }
