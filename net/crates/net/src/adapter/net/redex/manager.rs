@@ -735,33 +735,35 @@ impl Redex {
             }
             Entry::Vacant(e) => {
                 let file = self.build_file(name, config)?;
+                // Register the replication runtime BEFORE the file is
+                // published, still inside this entry's window
+                // (REPL-06). A concurrent identical first open that saw
+                // the file before its runtime used to read the missing
+                // registration as "opened without replication" and
+                // refuse. Holding the wiring's read lock through the
+                // registration keeps a racing `disable_replication`
+                // from taking the wiring between the check and the
+                // router insert (the runtime would register on a router
+                // nobody shuts down). Lock order is the reopen path's:
+                // this entry, then the wiring.
+                if let Some(rep_cfg) = replication_cfg {
+                    let guard = self.replication.read();
+                    let Some(wiring) = guard.as_ref() else {
+                        let _ = file.close();
+                        return Err(RedexError::Channel(
+                            "replication wiring removed between precheck and spawn".into(),
+                        ));
+                    };
+                    self.spawn_replication_for(name, &file, rep_cfg, wiring);
+                }
                 e.insert(file).clone()
             }
         };
 
-        // Spawn the per-channel replication runtime AFTER the file
-        // landed in the map — on the unlikely chance the spawn
-        // fails, the file is still discoverable and a follow-up
-        // open / `enable_replication` sequence can recover. We
-        // assert `replication.read().is_some()` above, so the
-        // wiring is guaranteed live here.
-        if let Some(rep_cfg) = replication_cfg {
-            // Re-check the wiring under the read lock — a racing
-            // call that disables replication after the precheck
-            // surfaces a clean error rather than panicking on
-            // unwrap. Hold the lock through registration: with only
-            // a cloned `Arc`, a concurrent `disable_replication` could
-            // take the wiring between the check and the router insert,
-            // and the new runtime would register on a router nobody
-            // shuts down (`spawn_replication_for` is synchronous and
-            // doesn't touch `self.replication`).
-            let guard = self.replication.read();
-            let Some(wiring) = guard.as_ref() else {
-                return Err(RedexError::Channel(
-                    "replication wiring removed between precheck and spawn".into(),
-                ));
-            };
-            self.spawn_replication_for(name, &file, rep_cfg, wiring);
+        // The instant the file is visible to every other opener.
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PUBLISH.with(|h| h.borrow_mut().take()) {
+            hook(self, name);
         }
 
         Ok((file, true))
@@ -1128,6 +1130,14 @@ impl Redex {
 ///   structurally `PartialEq`
 ///
 /// Every other shape is rejected with a typed channel error.
+#[cfg(test)]
+thread_local! {
+    /// Test seam (REPL-06): run once, on this thread, at the instant a
+    /// first open has published its file.
+    static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Redex, &ChannelName)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn ensure_reopen_replication_matches(
     redex: &Redex,
     name: &ChannelName,
@@ -1661,6 +1671,42 @@ mod tests {
             ),
             other => panic!("expected Channel error, got {other:?}"),
         }
+    }
+
+    /// REPL-06: a first open published its file and only then registered
+    /// its replication runtime. A concurrent identical first open that
+    /// found the file in between read the missing registration as "opened
+    /// without replication" and refused, though both asked for the same
+    /// config. The hook runs that opener's check at the instant the file
+    /// becomes visible.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_published_replicated_file_already_has_its_runtime() {
+        let mesh = build_mesh_for_test().await;
+        let r = Redex::new();
+        r.enable_replication(mesh);
+        let name = cn("repl/publish-race");
+        let cfg = RedexFileConfig::default()
+            .with_replication(Some(ReplicationConfig::new().with_heartbeat_ms(60_000)));
+        let requested = cfg.replication.clone();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let seen = seen.clone();
+            AFTER_PUBLISH.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |redex, name| {
+                    *seen.borrow_mut() = Some(ensure_reopen_replication_matches(
+                        redex,
+                        name,
+                        requested.as_ref(),
+                    ));
+                }));
+            });
+        }
+        r.open_file(&name, cfg).expect("first open");
+        let concurrent = seen.borrow_mut().take().expect("the hook ran");
+        assert!(
+            concurrent.is_ok(),
+            "an identical concurrent open was refused: {concurrent:?}"
+        );
     }
 
     #[test]
