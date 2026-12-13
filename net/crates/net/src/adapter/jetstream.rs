@@ -199,10 +199,17 @@ impl JetStreamAdapter {
                 let stream_name = self.stream_name(shard_id);
                 let js = self.jetstream.as_ref().ok_or(AdapterError::Shutdown)?;
 
-                // Try to get existing stream first; only create if missing.
+                // Try to get existing stream first; create it only when
+                // the server says it is missing (BACK-05). Any other
+                // failure used to fall through to a create whose error was
+                // mapped to `Connection`, which the bus does not retry: a
+                // brief outage on a cold shard's first batch dropped it.
                 match js.get_stream(&stream_name).await {
                     Ok(stream) => Ok(stream),
-                    Err(_) => {
+                    Err(e) => {
+                        if let Some(err) = get_stream_failure(&e) {
+                            return Err(err);
+                        }
                         let mut stream_config = jetstream::stream::Config {
                             name: stream_name.clone(),
                             subjects: vec![self.subject(shard_id)],
@@ -231,15 +238,69 @@ impl JetStreamAdapter {
                             stream_config.max_age = max_age;
                         }
 
-                        js.create_stream(stream_config)
-                            .await
-                            .map_err(|e| AdapterError::Connection(e.to_string()))
+                        match js.create_stream(stream_config).await {
+                            Ok(stream) => Ok(stream),
+                            // Another node created it first: use that one.
+                            Err(e)
+                                if jetstream_code(&e)
+                                    == Some(jetstream::ErrorCode::STREAM_NAME_EXIST) =>
+                            {
+                                js.get_stream(&stream_name).await.map_err(|e| {
+                                    get_stream_failure(&e)
+                                        .unwrap_or_else(|| AdapterError::Connection(e.to_string()))
+                                })
+                            }
+                            Err(e) => Err(create_stream_failure(&e)),
+                        }
                     }
                 }
             })
             .await?;
 
         Ok(stream.clone())
+    }
+}
+
+/// What a failed `get_stream` means for provisioning (BACK-05): `None` when
+/// the server says the stream does not exist (create it), otherwise the
+/// error to return, retryable when the request itself failed or the server
+/// is temporarily unavailable.
+fn get_stream_failure(e: &jetstream::context::GetStreamError) -> Option<AdapterError> {
+    use jetstream::context::GetStreamErrorKind;
+    match e.kind() {
+        GetStreamErrorKind::JetStream(err)
+            if err.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND =>
+        {
+            None
+        }
+        GetStreamErrorKind::Request => Some(AdapterError::Transient(format!("get stream: {e}"))),
+        GetStreamErrorKind::JetStream(err) if err.code() == 503 => {
+            Some(AdapterError::Transient(format!("get stream: {e}")))
+        }
+        _ => Some(AdapterError::Connection(format!("get stream: {e}"))),
+    }
+}
+
+/// The adapter error for a failed `create_stream` (BACK-05): retryable for a
+/// timeout or a temporarily unavailable server, `Connection` otherwise.
+fn create_stream_failure(e: &jetstream::context::CreateStreamError) -> AdapterError {
+    use jetstream::context::CreateStreamErrorKind;
+    match e.kind() {
+        CreateStreamErrorKind::TimedOut | CreateStreamErrorKind::JetStreamUnavailable => {
+            AdapterError::Transient(format!("create stream: {e}"))
+        }
+        CreateStreamErrorKind::JetStream(err) if err.code() == 503 => {
+            AdapterError::Transient(format!("create stream: {e}"))
+        }
+        _ => AdapterError::Connection(format!("create stream: {e}")),
+    }
+}
+
+/// The JetStream API error code a failed `create_stream` carries, if any.
+fn jetstream_code(e: &jetstream::context::CreateStreamError) -> Option<jetstream::ErrorCode> {
+    match e.kind() {
+        jetstream::context::CreateStreamErrorKind::JetStream(err) => Some(err.error_code()),
+        _ => None,
     }
 }
 
@@ -905,6 +966,54 @@ mod tests {
     /// % 65 536), routing the event under the wrong shard at
     /// consume time. Post-fix it surfaces as `AdapterError::Fatal`
     /// so the corruption is observable at parse time.
+    /// BACK-05: any failed `get_stream` fell through to a create, whose
+    /// error was mapped to `Connection`, which the bus does not retry, so a
+    /// brief outage on a cold shard's first batch dropped the batch. Only a
+    /// missing stream leads to a create; a failed request or a temporarily
+    /// unavailable server stays retryable.
+    #[test]
+    fn a_transient_stream_lookup_failure_stays_retryable() {
+        use async_nats::jetstream::context::{
+            CreateStreamError, CreateStreamErrorKind, GetStreamError, GetStreamErrorKind,
+        };
+        let api = |code: u64, err_code: u64| -> jetstream::Error {
+            serde_json::from_value(json!({"code": code, "err_code": err_code, "description": "x"}))
+                .unwrap()
+        };
+        let lookup = get_stream_failure(&GetStreamError::new(GetStreamErrorKind::Request));
+        assert!(
+            lookup.as_ref().is_some_and(AdapterError::is_retryable),
+            "a failed lookup request is retryable: {lookup:?}"
+        );
+        assert!(
+            get_stream_failure(&GetStreamError::new(GetStreamErrorKind::JetStream(api(
+                404, 10059
+            ))))
+            .is_none(),
+            "only a missing stream is created"
+        );
+        assert!(
+            get_stream_failure(&GetStreamError::new(GetStreamErrorKind::JetStream(api(
+                503, 10008
+            ))))
+            .is_some_and(|e| e.is_retryable())
+        );
+        assert!(
+            get_stream_failure(&GetStreamError::new(GetStreamErrorKind::JetStream(api(
+                400, 10052
+            ))))
+            .is_some_and(|e| !e.is_retryable())
+        );
+        assert!(
+            create_stream_failure(&CreateStreamError::new(CreateStreamErrorKind::TimedOut))
+                .is_retryable()
+        );
+        assert!(!create_stream_failure(&CreateStreamError::new(
+            CreateStreamErrorKind::InvalidStreamName
+        ))
+        .is_retryable());
+    }
+
     #[test]
     fn deserialize_event_rejects_shard_id_outside_u16_range() {
         let data = br#"{"r":{"token":"x"},"t":1,"s":100000}"#;
