@@ -194,15 +194,16 @@ In Python the MeshOS SDK hands `process` a dict with a `payload` key, where the 
 
 ## Placement
 
-Where a daemon ends up running is decided by the placement scheduler. The scheduler reads the daemon's `requirements()`, queries the mesh's capability fold for matching nodes, and scores each candidate. The default scorer combines five axes:
+Where a daemon ends up running is decided by the placement scheduler. The scheduler reads the daemon's `requirements()`, queries the mesh's capability fold for matching nodes, and scores each candidate. A node that does not satisfy the daemon's required capabilities is removed before any scoring. The reference scorer, `StandardPlacement`, then applies five axes and one penalty:
 
-- **Capability match.** Does the node satisfy the filter? Hard veto if not.
-- **Load.** How many other daemons is the node running, and how much spare capacity does it have?
-- **Anti-affinity.** Avoid placing replicas of the same daemon on the same node.
-- **Resource fit.** Prefer nodes with closer-matching resource availability — don't waste a GPU node on a CPU-bound daemon if a CPU node is available.
-- **Proximity.** Prefer nodes physically near the daemon's input traffic.
+- **Scope.** The node must carry one of a set of scope labels.
+- **Proximity.** A ceiling on the measured round-trip time to the node.
+- **Intent.** The node must hold the capabilities registered for the artifact's declared intent.
+- **Colocation.** Prefer, or require, a node that already hosts the chain the artifact asks to sit beside.
+- **Resource.** Score against one resource pool; compute is the default.
+- **Anti-affinity penalty.** Mark down a node that already leads many chains, so replicas spread out.
 
-Each axis is weighted; the highest-scoring candidate wins.
+Every axis is off until you configure it: a default `StandardPlacement` scores every node that passes the capability check at 1.0. The axes are not weighted against each other. Their scores multiply, so an axis that returns nothing vetoes the candidate outright, and the highest product wins.
 
 ### Custom placement filters
 
