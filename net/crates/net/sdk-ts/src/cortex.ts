@@ -998,7 +998,7 @@ export interface ViewConfig {
 
 /** What a view has counted about events it could not apply. */
 export interface ViewStats {
-  /** Events that matched the view and reached a row. */
+  /** Events that matched the view and resolved a key, whether or not they changed a field. A delete counts. */
   applied: bigint;
   /** Events whose payload was not JSON, or failed its checksum. */
   payloadErrors: bigint;
@@ -1050,9 +1050,11 @@ function viewConfigJson(config: ViewConfig | string): string {
  * orders.get('o1'); // { status: 'placed', total: 40 }
  * ```
  *
- * Rows are plain JSON. An integer `sum` is exact in the view but arrives
- * as a JS number, so a total beyond `Number.MAX_SAFE_INTEGER` loses
- * precision on the way out.
+ * Rows come back through `JSON.parse`, so every integer in a row (from any
+ * field: `sum`, `last`, `first`, `min`, `max`, `append`, `set`) arrives
+ * as a JS number, and one beyond `Number.MAX_SAFE_INTEGER` loses precision on
+ * the way out. The view itself stays exact. Carry 64-bit identifiers as
+ * strings in your events.
  */
 export class ViewAdapter<R = Record<string, unknown>> {
   /** @internal */

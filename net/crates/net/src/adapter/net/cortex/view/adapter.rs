@@ -37,6 +37,10 @@ struct ViewSnapshotPayload {
     format: u8,
     semantics: u32,
     config_hash: u64,
+    /// The origin `app_seq` counts for. A restore under another origin
+    /// is refused: its own earlier events may sit in the prefix the
+    /// restore skips, so the counter could not be trusted.
+    origin_hash: u64,
     /// Next per-origin event counter at snapshot time.
     app_seq: u64,
     /// The `CortexAdapter::snapshot` blob (postcard of `ViewState`).
@@ -173,6 +177,14 @@ impl ViewAdapter {
             )
             .into());
         }
+        if payload.origin_hash != origin_hash {
+            return Err(RedexError::Decode(format!(
+                "view snapshot was taken by origin {:#x}; restore it under that origin \
+                 (opening with {origin_hash:#x} could reuse that origin's event numbers)",
+                payload.origin_hash
+            ))
+            .into());
+        }
         let config = Arc::new(config);
         let app_seq = Arc::new(AtomicU64::new(payload.app_seq));
         let inner = CortexAdapter::open_from_snapshot(
@@ -307,7 +319,8 @@ impl ViewAdapter {
     ///
     /// The backing channel holds one value: a slow consumer misses
     /// intermediate rows but always ends on the latest. The stream
-    /// ends when the adapter closes.
+    /// ends once the fold stops: after [`Self::close`], or after
+    /// `"on_error": "stop"` halted it.
     pub fn watch<S: AsRef<str>>(
         &self,
         key: &[S],
@@ -316,6 +329,7 @@ impl ViewAdapter {
         let state = self.inner.state();
         let config = self.config.clone();
         let mut changes = self.inner.changes().boxed();
+        let stopped = self.inner.stopped();
         let read = move || state.read().get(&config, &key);
 
         let initial = read();
@@ -323,9 +337,21 @@ impl ViewAdapter {
         tokio::spawn(async move {
             use futures::future::FutureExt;
             let mut last = initial;
+            tokio::pin!(stopped);
             loop {
                 tokio::select! {
                     _ = tx.closed() => return,
+                    // The change stream outlives the fold (it ends only
+                    // when every adapter handle is dropped), so the stop
+                    // is watched separately. Deliver the final row, then
+                    // drop the sender, which ends the stream.
+                    () = &mut stopped => {
+                        let current = read();
+                        if current != last {
+                            let _ = tx.send(current);
+                        }
+                        return;
+                    }
                     tick = changes.next() => {
                         if tick.is_none() {
                             return;
@@ -423,6 +449,7 @@ impl ViewAdapter {
             format: SNAPSHOT_FORMAT,
             semantics: VIEW_SEMANTICS_VERSION,
             config_hash: self.config.config_hash(),
+            origin_hash: self.origin_hash,
             app_seq: self.app_seq.load(Ordering::Acquire),
             inner,
         };
@@ -763,6 +790,86 @@ mod tests {
         assert_eq!(rows.next().await, Some(None), "the delete is reported");
 
         view.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_ends_when_the_view_closes_or_stops() {
+        let redex = Redex::new();
+        let view = ViewAdapter::open(&redex, &channel("view/watch-close"), ORIGIN, orders())
+            .await
+            .unwrap();
+        let mut rows = Box::pin(view.watch(&["a", "1"]));
+        assert_eq!(rows.next().await, Some(None));
+        view.close().unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), rows.next())
+            .await
+            .expect("the watch stream must end after close, not hang");
+        assert_eq!(end, None);
+        // A watch opened after the stop ends straight away too.
+        let mut late = Box::pin(view.watch(&["a", "1"]));
+        assert_eq!(late.next().await, Some(None));
+        let end = tokio::time::timeout(Duration::from_secs(5), late.next())
+            .await
+            .expect("a watch on a stopped view must end");
+        assert_eq!(end, None);
+
+        // A view halted by "on_error": "stop" ends its watchers as well.
+        let cfg = ViewConfig::from_json(
+            r#"{"on_error":"stop","key":"/id","fields":{"t":{"op":"sum","path":"/x"}}}"#,
+        )
+        .unwrap();
+        let halted = ViewAdapter::open(&redex, &channel("view/watch-stop"), ORIGIN, cfg)
+            .await
+            .unwrap();
+        let mut rows = Box::pin(halted.watch(&["a"]));
+        assert_eq!(rows.next().await, Some(None));
+        halted.ingest(&json!({"id":"a","x":"oops"})).unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), rows.next())
+            .await
+            .expect("the watch stream must end once the fold halts");
+        assert_eq!(end, None);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_refused_under_another_origin() {
+        let redex = Redex::new();
+        let name = channel("view/origin");
+        let view = ViewAdapter::open(&redex, &name, ORIGIN, orders())
+            .await
+            .unwrap();
+        let seq = view
+            .ingest(&json!({"tenant":"a","order":1,"status":"x","amount":1}))
+            .unwrap();
+        settle(&view, seq).await;
+        let (bytes, last_seq) = view.snapshot().unwrap();
+        view.close().unwrap();
+
+        let err = ViewAdapter::open_from_snapshot(
+            &redex,
+            &name,
+            ORIGIN + 1,
+            orders(),
+            RedexFileConfig::default(),
+            &bytes,
+            last_seq,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("taken by origin"), "{err}");
+
+        let same = ViewAdapter::open_from_snapshot(
+            &redex,
+            &name,
+            ORIGIN,
+            orders(),
+            RedexFileConfig::default(),
+            &bytes,
+            last_seq,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same.count(), 1);
+        same.close().unwrap();
     }
 
     #[tokio::test]

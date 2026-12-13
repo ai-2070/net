@@ -7,7 +7,9 @@
 //! [`ViewConfig::from_json`].
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -265,8 +267,10 @@ impl ViewPredicate {
 
     pub(super) fn eval(&self, ctx: &EventCtx<'_>) -> bool {
         match self {
-            Self::Equals { path, value } => path.resolve(ctx).is_some_and(|v| *v == *value),
-            Self::In { path, values } => path.resolve(ctx).is_some_and(|v| values.contains(&*v)),
+            Self::Equals { path, value } => path.resolve(ctx).is_some_and(|v| json_eq(&v, value)),
+            Self::In { path, values } => path
+                .resolve(ctx)
+                .is_some_and(|v| values.iter().any(|c| json_eq(&v, c))),
             Self::Exists { path, expect } => path.resolve(ctx).is_some() == *expect,
             Self::Not(inner) => !inner.eval(ctx),
             Self::All(items) => items.iter().all(|p| p.eval(ctx)),
@@ -381,8 +385,11 @@ fn only_keys(obj: &Map<String, Value>, allowed: &[&str], at: &str) -> Result<(),
 
 impl ViewConfig {
     /// Parse a config from its JSON text.
+    ///
+    /// A key repeated inside one JSON object is rejected: a plain JSON
+    /// parse keeps the last one, which would silently drop a field.
     pub fn from_json(text: &str) -> Result<Self, ViewConfigError> {
-        let v: Value = serde_json::from_str(text)
+        let NoDuplicateKeys(v) = serde_json::from_str(text)
             .map_err(|e| ViewConfigError(format!("not valid JSON: {e}")))?;
         Self::from_value(&v)
     }
@@ -512,14 +519,18 @@ impl ViewConfig {
             }
             .into(),
         );
-        m.insert(
-            "key".into(),
-            self.key
-                .iter()
-                .map(|p| Value::from(p.as_config_str()))
-                .collect::<Vec<_>>()
-                .into(),
-        );
+        // A view without a key omits it: `[]` is not a valid key, and
+        // the canonical form must parse back.
+        if !self.key.is_empty() {
+            m.insert(
+                "key".into(),
+                self.key
+                    .iter()
+                    .map(|p| Value::from(p.as_config_str()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
         if let Some(p) = &self.when {
             m.insert("when".into(), p.to_value());
         }
@@ -639,6 +650,148 @@ fn field_to_value(f: &ViewField) -> Value {
         m.insert("when".into(), p.to_value());
     }
     Value::Object(m)
+}
+
+/// JSON equality with numbers compared by value: `1`, `1.0` and
+/// `1e0` are equal, as they are in every language that reads them
+/// as a number. `serde_json`'s own equality compares the parsed
+/// representation, so an integer never equals a float.
+pub(super) fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => cmp_numbers(x, y) == Some(Ordering::Equal),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, p)| y.get(k).is_some_and(|q| json_eq(p, q)))
+        }
+        _ => a == b,
+    }
+}
+
+/// An exact number: integers keep every bit, floats stay floats.
+#[derive(Clone, Copy)]
+pub(super) enum Num {
+    Int(i128),
+    Float(f64),
+}
+
+impl Num {
+    pub(super) fn of(n: &serde_json::Number) -> Option<Self> {
+        if let Some(i) = n.as_i64() {
+            Some(Self::Int(i128::from(i)))
+        } else if let Some(u) = n.as_u64() {
+            Some(Self::Int(i128::from(u)))
+        } else {
+            n.as_f64().map(Self::Float)
+        }
+    }
+}
+
+fn cmp_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Option<Ordering> {
+    cmp_num(Num::of(a)?, Num::of(b)?)
+}
+
+/// Exact ordering of two numbers. An integer and a float are compared
+/// without converting the integer to `f64`, which would round any
+/// integer above 2^53.
+pub(super) fn cmp_num(a: Num, b: Num) -> Option<Ordering> {
+    match (a, b) {
+        (Num::Int(x), Num::Int(y)) => Some(x.cmp(&y)),
+        (Num::Float(x), Num::Float(y)) => x.partial_cmp(&y),
+        (Num::Int(i), Num::Float(f)) => cmp_int_float(i, f),
+        (Num::Float(f), Num::Int(i)) => cmp_int_float(i, f).map(Ordering::reverse),
+    }
+}
+
+/// How the integer `i` (at most 64 bits) orders against `f`.
+fn cmp_int_float(i: i128, f: f64) -> Option<Ordering> {
+    // 2^64: beyond every u64 and every i64 in magnitude.
+    const LIMIT: f64 = 18_446_744_073_709_551_616.0;
+    if f.is_nan() {
+        return None;
+    }
+    if f >= LIMIT {
+        return Some(Ordering::Less);
+    }
+    if f <= -LIMIT {
+        return Some(Ordering::Greater);
+    }
+    let whole = f.trunc();
+    // Exact: `whole` is an integer of magnitude below 2^64.
+    match i.cmp(&(whole as i128)) {
+        Ordering::Equal if f > whole => Some(Ordering::Less),
+        Ordering::Equal if f < whole => Some(Ordering::Greater),
+        other => Some(other),
+    }
+}
+
+/// A JSON value parsed with every object's keys required to be
+/// distinct.
+struct NoDuplicateKeys(Value);
+
+impl<'de> serde::Deserialize<'de> for NoDuplicateKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NoDuplicateKeysVisitor)
+            .map(NoDuplicateKeys)
+    }
+}
+
+struct NoDuplicateKeysVisitor;
+
+impl<'de> serde::de::Visitor<'de> for NoDuplicateKeysVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        serde::Deserialize::deserialize(d).map(|NoDuplicateKeys(v)| v)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(NoDuplicateKeys(v)) = seq.next_element()? {
+            items.push(v);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!("duplicate key \"{key}\"")));
+            }
+            let NoDuplicateKeys(v) = map.next_value()?;
+            out.insert(key, v);
+        }
+        Ok(Value::Object(out))
+    }
 }
 
 /// Compact JSON with object keys sorted, independent of how
@@ -813,6 +966,88 @@ mod tests {
         )
         .unwrap();
         assert_ne!(a.config_hash(), c.config_hash());
+    }
+
+    #[test]
+    fn a_duplicate_key_is_rejected_at_any_depth() {
+        assert!(
+            err(r#"{"fields":{"n":{"op":"count"}},"fields":{"m":{"op":"count"}}}"#)
+                .contains("duplicate key \"fields\"")
+        );
+        assert!(
+            err(r#"{"fields":{"n":{"op":"count"},"n":{"op":"last","path":"/x"}}}"#)
+                .contains("duplicate key \"n\"")
+        );
+        assert!(
+            err(r#"{"fields":{"n":{"op":"sum","path":"/a","path":"/b"}}}"#)
+                .contains("duplicate key \"path\"")
+        );
+        assert!(err(r#"{"fields":{"n":{"op":"count"}},
+                        "when":{"all":[{"path":"/a","equals":1,"equals":2}]}}"#)
+        .contains("duplicate key \"equals\""));
+    }
+
+    #[test]
+    fn the_canonical_form_parses_back_to_the_same_config() {
+        for text in [
+            r#"{"fields":{"n":{"op":"count"}}}"#,
+            r#"{"key":["/t","/id"],"envelope":"raw","on_error":"stop",
+                "when":{"not":{"path":"/x","in":[1,"a",null]}},
+                "delete_when":{"any":[{"path":"/gone","exists":true}]},
+                "fields":{"a":{"op":"append","path":"/v","cap":3,
+                               "when":{"path":"$seq","exists":true}},
+                          "s":{"op":"sum","path":"/n","as":"float"}}}"#,
+        ] {
+            let cfg = ViewConfig::from_json(text).unwrap();
+            let canonical = cfg.canonical_json();
+            let again = ViewConfig::from_json(&canonical)
+                .unwrap_or_else(|e| panic!("canonical form {canonical} rejected: {e}"));
+            assert_eq!(again, cfg);
+            assert_eq!(again.canonical_json(), canonical);
+        }
+        let keyless = ViewConfig::from_json(r#"{"fields":{"n":{"op":"count"}}}"#).unwrap();
+        assert!(!keyless.canonical_json().contains("\"key\""));
+    }
+
+    #[test]
+    fn numbers_are_equal_by_value_and_ordered_exactly() {
+        let eq = |a: &str, b: &str| {
+            json_eq(
+                &serde_json::from_str(a).unwrap(),
+                &serde_json::from_str(b).unwrap(),
+            )
+        };
+        assert!(eq("1", "1.0"));
+        assert!(eq("1e2", "100"));
+        assert!(eq("-0.0", "0"));
+        assert!(eq("[1, {\"a\": 2.0}]", "[1.0, {\"a\": 2}]"));
+        assert!(!eq("1", "1.5"));
+        assert!(!eq("1", "\"1\""));
+        assert!(!eq("{\"a\":1}", "{\"a\":1,\"b\":2}"));
+
+        // 2^53 + 1 has no f64; it must not compare equal to 2^53 as a float.
+        let big = Num::Int(9_007_199_254_740_993);
+        assert_eq!(
+            cmp_num(big, Num::Float(9_007_199_254_740_992.0)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp_num(Num::Int(-2), Num::Float(-1.5)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_num(Num::Float(-1.5), Num::Int(-1)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_num(Num::Int(i128::from(u64::MAX)), Num::Float(1e30)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_num(Num::Int(i128::from(i64::MIN)), Num::Float(-1e30)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(cmp_num(Num::Int(3), Num::Float(f64::NAN)), None);
     }
 
     #[test]

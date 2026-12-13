@@ -2980,7 +2980,8 @@ pub struct ViewRowJs {
 /// What a view has counted about events it could not apply.
 #[napi(object)]
 pub struct ViewStatsJs {
-    /// Events that matched the view and reached a row.
+    /// Events that matched the view and resolved a key, whether or not
+    /// they changed a field. A delete counts.
     pub applied: BigInt,
     /// Events whose payload was not JSON, or failed its checksum.
     pub payload_errors: BigInt,
@@ -3061,6 +3062,13 @@ impl ViewWatchIter {
     pub fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no `next` in flight nothing would observe the shutdown,
+        // and a retained iterator would keep the stream (and the core
+        // task behind it) alive. Drop it now; a pending `next` holds
+        // the lock and drops it itself when the shutdown wakes it.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 }
 

@@ -353,7 +353,9 @@ int  net_view_channel_hash(net_view_adapter_t* handle, uint64_t* out_hash);
 /* 1 while the fold runs; 0 once it has stopped (after a close, or after
  * "on_error": "stop" halted it); negative on error. */
 int  net_view_is_running(net_view_adapter_t* handle);
-/* Append one event given as JSON text. -3 if the text is not JSON. */
+/* Append one event given as JSON text. -3 (NET_ERR_INVALID_JSON) if the
+ * text is not JSON; -100 (NET_ERR_CORTEX_CLOSED) after a close; -101
+ * (NET_ERR_CORTEX_FOLD) for any other failure. */
 int  net_view_ingest(net_view_adapter_t* handle, const char* payload_json,
                      uint64_t* out_seq);
 int  net_view_get(net_view_adapter_t* handle, const char* key_json,
@@ -389,7 +391,8 @@ int  net_view_wait_for_token(net_view_adapter_t* handle, uint64_t origin_hash,
 /* Follow one row. The first net_view_watch_next returns the row as it
  * is now; later calls return it each time it changes. timeout_ms 0
  * waits indefinitely. 0, 1 (NET_ERR_TIMEOUT), or 2
- * (NET_ERR_STREAM_ENDED) once the view has closed. */
+ * (NET_ERR_STREAM_ENDED) once the view's fold has stopped (after a
+ * close, or "on_error": "stop"). Free the cursor with net_view_watch_free. */
 int  net_view_watch(net_view_adapter_t* handle, const char* key_json,
                     net_view_watch_t** out_cursor);
 int  net_view_watch_next(net_view_watch_t* cursor, uint32_t timeout_ms,

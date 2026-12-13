@@ -4498,14 +4498,18 @@ unsafe fn view_open_args(
     out_handle: *mut *mut ViewAdapterHandle,
     out_error: *mut *mut c_char,
 ) -> Result<(ChannelName, InnerViewConfig), c_int> {
-    if redex.is_null() || channel.is_null() || config_json.is_null() || out_handle.is_null() {
-        return Err(NetError::NullPointer.into());
-    }
+    // Clear every writable output first, so no failure (a NULL input
+    // included) leaves a caller reading a previous call's values.
     unsafe {
-        *out_handle = ptr::null_mut();
+        if !out_handle.is_null() {
+            *out_handle = ptr::null_mut();
+        }
         if !out_error.is_null() {
             *out_error = ptr::null_mut();
         }
+    }
+    if redex.is_null() || channel.is_null() || config_json.is_null() || out_handle.is_null() {
+        return Err(NetError::NullPointer.into());
     }
     let (Some(channel), Some(config)) = (unsafe { c_str_to_owned(channel) }, unsafe {
         c_str_to_owned(config_json)
@@ -5433,6 +5437,48 @@ mod tests {
             net_view_free_snapshot(state, state_len);
             net_redex_free(r);
         }
+    }
+
+    /// A NULL input still clears the outputs, so stale values from an
+    /// earlier call cannot be mistaken for this one's.
+    #[test]
+    fn view_open_clears_outputs_on_a_null_input() {
+        let config = CString::new(r#"{"fields":{"n":{"op":"count"}}}"#).unwrap();
+        let stale_handle = ptr::NonNull::<ViewAdapterHandle>::dangling().as_ptr();
+        let stale_error = ptr::NonNull::<c_char>::dangling().as_ptr();
+        let (mut handle, mut error) = (stale_handle, stale_error);
+        let rc = unsafe {
+            net_view_adapter_open(
+                ptr::null_mut(),
+                ptr::null(),
+                7,
+                config.as_ptr(),
+                0,
+                &mut handle,
+                &mut error,
+            )
+        };
+        assert_eq!(rc, c_int::from(NetError::NullPointer));
+        assert!(handle.is_null() && error.is_null());
+
+        let (mut handle, mut error) = (stale_handle, stale_error);
+        let rc = unsafe {
+            net_view_adapter_open_from_snapshot(
+                ptr::null_mut(),
+                ptr::null(),
+                7,
+                config.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                0,
+                0,
+                &mut handle,
+                &mut error,
+            )
+        };
+        assert_eq!(rc, c_int::from(NetError::NullPointer));
+        assert!(handle.is_null() && error.is_null());
     }
 
     /// A rejected config says why, and leaves no handle behind.

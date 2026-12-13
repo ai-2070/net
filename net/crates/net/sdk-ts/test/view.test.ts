@@ -127,10 +127,34 @@ describe('ViewAdapter', () => {
     expect(JSON.parse(view.configJson())).toEqual({
       envelope: 'cortex',
       on_error: 'skip',
-      key: [],
       fields: { n: { op: 'count' } },
     });
+    // The canonical form is itself a valid config that opens the same view.
+    const again = await ViewAdapter.open(new Redex(), channel(), ORIGIN, view.configJson());
+    expect(again.configJson()).toBe(view.configJson());
+    again.close();
     view.close();
+  });
+
+  it('close ends a pending watch and releases an idle one', async () => {
+    const view = await ViewAdapter.open(new Redex(), channel(), ORIGIN, ORDERS);
+    const rows = await view.watch(['a', '1']);
+    const it = rows[Symbol.asyncIterator]();
+    expect((await it.next()).value).toBeNull();
+    // Closing the view stops the fold, which ends the watch rather than
+    // leaving the next read hanging.
+    const pending = it.next();
+    view.close();
+    expect((await pending).done).toBe(true);
+
+    // Closing an idle iterator ends it at once.
+    const view2 = await ViewAdapter.open(new Redex(), channel(), ORIGIN, ORDERS);
+    const idle = await view2.watch(['a', '1']);
+    const it2 = idle[Symbol.asyncIterator]();
+    expect((await it2.next()).value).toBeNull();
+    idle.close();
+    expect((await it2.next()).done).toBe(true);
+    view2.close();
   });
 
   it('refuses an event that cannot be serialized', async () => {

@@ -881,19 +881,37 @@ func TestABIStabilityViewSurfaceMatchesRust(t *testing.T) {
 		if got := strings.Count(params, ",") + 1; got != arity {
 			t.Errorf("%s: header declares %d parameters, want %d", name, got, arity)
 		}
-		def := regexp.MustCompile(`pub unsafe extern "C" fn ` + name + `\(([^)]*)\)`).FindStringSubmatch(string(src))
+		def := regexp.MustCompile(`pub unsafe extern "C" fn ` + name + `\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{`).FindStringSubmatch(string(src))
 		if def == nil {
 			t.Errorf("%s is not defined in src/ffi/cortex.rs", name)
 			continue
 		}
-		got := 0
+		var rustTypes []string
 		for _, p := range strings.Split(def[1], ",") {
-			if strings.TrimSpace(p) != "" {
-				got++
+			if p = strings.TrimSpace(p); p != "" {
+				colon := strings.Index(p, ":")
+				rustTypes = append(rustTypes, viewRustTypeToC(t, name, strings.TrimSpace(p[colon+1:])))
 			}
 		}
-		if got != arity {
-			t.Errorf("%s: Rust definition takes %d parameters, want %d", name, got, arity)
+		if len(rustTypes) != arity {
+			t.Errorf("%s: Rust definition takes %d parameters, want %d", name, len(rustTypes), arity)
+		}
+		// Types, not just counts: cgo reads the header, so a width or
+		// pointer-depth change on either side links and then misreads.
+		var headerTypes []string
+		for _, p := range strings.Split(params, ",") {
+			headerTypes = append(headerTypes, viewHeaderParamType(p))
+		}
+		if strings.Join(rustTypes, ", ") != strings.Join(headerTypes, ", ") {
+			t.Errorf("%s parameter types differ:\n  rust:   (%s)\n  header: (%s)",
+				name, strings.Join(rustTypes, ", "), strings.Join(headerTypes, ", "))
+		}
+		rustRet := "void"
+		if r := strings.TrimSpace(def[2]); r != "" {
+			rustRet = viewRustTypeToC(t, name, r)
+		}
+		if headerRet := strings.Join(strings.Fields(h.rets[name]), " "); headerRet != rustRet {
+			t.Errorf("%s return type differs: rust %q, header %q", name, rustRet, headerRet)
 		}
 		for file, text := range baselines {
 			if !strings.Contains(text, "\n"+name+"\n") {
@@ -901,6 +919,55 @@ func TestABIStabilityViewSurfaceMatchesRust(t *testing.T) {
 			}
 		}
 	}
+}
+
+// viewRustTypeToC spells a Rust FFI parameter or return type the way
+// net_cortex.h does, for the view surface's types.
+func viewRustTypeToC(t *testing.T, fn, rust string) string {
+	t.Helper()
+	base := map[string]string{
+		"u8": "uint8_t", "u32": "uint32_t", "u64": "uint64_t", "usize": "size_t",
+		"c_int": "int", "c_char": "char",
+		"RedexHandle":       "net_redex_t",
+		"ViewAdapterHandle": "net_view_adapter_t",
+		"ViewWatchHandle":   "net_view_watch_t",
+	}
+	stars, innerConst := 0, false
+	for {
+		switch {
+		case strings.HasPrefix(rust, "*mut "):
+			rust, stars, innerConst = strings.TrimSpace(rust[5:]), stars+1, false
+			continue
+		case strings.HasPrefix(rust, "*const "):
+			rust, stars, innerConst = strings.TrimSpace(rust[7:]), stars+1, true
+			continue
+		}
+		break
+	}
+	c, ok := base[rust]
+	if !ok {
+		t.Fatalf("%s: no C spelling for Rust type %q; add it to viewRustTypeToC", fn, rust)
+	}
+	if innerConst {
+		c = "const " + c
+	}
+	return c + strings.Repeat("*", stars)
+}
+
+// viewHeaderParamType drops the parameter name from one header
+// parameter ("const char* channel" -> "const char*").
+func viewHeaderParamType(param string) string {
+	fields := strings.Fields(strings.TrimSpace(param))
+	if len(fields) < 2 {
+		return strings.Join(fields, " ")
+	}
+	typ := strings.Join(fields[:len(fields)-1], " ")
+	name := fields[len(fields)-1]
+	// "char **out" style: stars written against the name belong to the type.
+	for strings.HasPrefix(name, "*") {
+		typ, name = typ+"*", name[1:]
+	}
+	return strings.ReplaceAll(typ, " *", "*")
 }
 
 func TestABIStabilityAggregatorPreambleMatchesCanonicalHeader(t *testing.T) {

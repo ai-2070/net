@@ -4321,6 +4321,13 @@ impl PyViewWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no `next` in flight nothing would observe the shutdown,
+        // and a retained iterator would keep the stream (and the core
+        // task behind it) alive. Drop it now; a pending `next` holds
+        // the lock and drops it itself when the shutdown wakes it.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 }
 
@@ -4499,7 +4506,8 @@ impl PyViewAdapter {
         self.inner.count()
     }
 
-    /// The view's error counters, as a dict: `applied`,
+    /// The view's error counters, as a dict: `applied` (events that
+    /// matched and resolved a key, whether or not they changed a field),
     /// `payload_errors`, `key_errors`, `type_errors`,
     /// `overflow_errors`, `cap_drops`, `last_error_seq`.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {

@@ -186,9 +186,14 @@ func TestViewKeyShapesAndConfigForms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"envelope":"cortex","fields":{"n":{"op":"count"}},"key":[],"on_error":"skip"}`
+	const want = `{"envelope":"cortex","fields":{"n":{"op":"count"}},"on_error":"skip"}`
 	if canonical != want {
 		t.Fatalf("ConfigJSON = %s\nwant %s", canonical, want)
+	}
+	// The canonical form is itself a valid config.
+	again := openTestView(t, r, viewChannel(), canonical)
+	if got, err := again.ConfigJSON(); err != nil || got != canonical {
+		t.Fatalf("reopened ConfigJSON = %s, %v", got, err)
 	}
 }
 
@@ -269,6 +274,39 @@ func TestViewWatchYieldsCurrentRowChangesAndDelete(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("watch channel not closed after cancel")
+	}
+}
+
+func TestViewWatchEndsWhenTheViewCloses(t *testing.T) {
+	r := NewRedex("")
+	defer r.Free()
+	v, err := OpenView(r, viewChannel(), testOrigin, ordersView, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err := v.Watch(context.Background(), "a", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case row := <-rows:
+		if row != nil {
+			t.Fatalf("first value = %s, want nil", row)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no first watch value")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// No context cancel: closing the view alone must close the channel.
+	select {
+	case _, ok := <-rows:
+		if ok {
+			t.Fatal("a value arrived after close; want the channel closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watch channel did not close after the view closed")
 	}
 }
 

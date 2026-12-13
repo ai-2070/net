@@ -25,7 +25,8 @@ use super::super::meta::{
     compute_checksum, compute_checksum_with_meta, EventMeta, EVENT_META_SIZE,
 };
 use super::config::{
-    canonical_json, EventCtx, ViewConfig, ViewEnvelope, ViewField, ViewOnError, ViewOp,
+    canonical_json, cmp_num, EventCtx, Num, ViewConfig, ViewEnvelope, ViewField, ViewOnError,
+    ViewOp,
 };
 use super::state::{Cell, Scalar, ViewState};
 
@@ -170,14 +171,14 @@ fn compare(a: &Scalar, b: &Scalar) -> Option<CmpOrdering> {
     match (a, b) {
         (Scalar::Str(x), Scalar::Str(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
         (Scalar::Str(_), _) | (_, Scalar::Str(_)) => None,
-        (Scalar::Int(x), Scalar::Int(y)) => Some(x.cmp(y)),
         (x, y) => {
-            let f = |s: &Scalar| match s {
-                Scalar::Int(i) => *i as f64,
-                Scalar::Float(f) => *f,
-                Scalar::Str(_) => f64::NAN,
+            // Exact, including an integer above 2^53 against a float.
+            let num = |s: &Scalar| match s {
+                Scalar::Int(i) => Num::Int(i128::from(*i)),
+                Scalar::Float(f) => Num::Float(*f),
+                Scalar::Str(_) => Num::Float(f64::NAN),
             };
-            f(x).partial_cmp(&f(y))
+            cmp_num(num(x), num(y))
         }
     }
 }
@@ -380,7 +381,10 @@ impl RedexFold<ViewState> for ViewFold {
             match prepare(field, old, &ctx) {
                 Ok(Some(u)) => updates.push((i, u)),
                 Ok(None) => {}
-                Err(f) if cfg.on_error == ViewOnError::Stop => {
+                // A full `set` drops the value and counts it; that is
+                // the reducer's documented behaviour, not a fault, so it
+                // does not halt a view under `"on_error": "stop"`.
+                Err(f) if cfg.on_error == ViewOnError::Stop && f.fault != Fault::Cap => {
                     return self.absorb(state, f, seq);
                 }
                 Err(f) => faults.push(f.fault),
@@ -750,6 +754,48 @@ mod tests {
             .framed(EventMeta::new(0x80, 0, ORIGIN, 9, 0), b"nope")
             .is_err());
         assert_eq!(h.state, before);
+    }
+
+    #[test]
+    fn predicates_compare_numbers_by_value() {
+        let mut h = Harness::new(
+            r#"{"key":"/id","when":{"path":"/v","in":[1,2]},
+                "fields":{"n":{"op":"count"},
+                          "ones":{"op":"count","when":{"path":"/v","equals":1.0}}}}"#,
+        );
+        h.ev(json!({"id":"a","v":1.0})).unwrap();
+        h.ev(json!({"id":"a","v":1})).unwrap();
+        h.ev(json!({"id":"a","v":2.0})).unwrap();
+        h.ev(json!({"id":"a","v":"1"})).unwrap();
+        assert_eq!(h.row(&["a"]), Some(json!({"n":3,"ones":2})));
+    }
+
+    #[test]
+    fn min_and_max_are_exact_for_big_integers_against_floats() {
+        let mut h = Harness::new(
+            r#"{"key":"/id","fields":{"lo":{"op":"min","path":"/v"},
+                                      "hi":{"op":"max","path":"/v"}}}"#,
+        );
+        // As f64 both of these are 2^53; exactly, the integer is larger.
+        h.ev(json!({"id":"a","v":9007199254740993i64})).unwrap();
+        h.ev(json!({"id":"a","v":9007199254740992.0})).unwrap();
+        assert_eq!(
+            h.row(&["a"]),
+            Some(json!({"lo":9007199254740992.0,"hi":9007199254740993i64}))
+        );
+    }
+
+    #[test]
+    fn a_full_set_does_not_halt_a_stop_view() {
+        let mut h = Harness::new(
+            r#"{"on_error":"stop","key":"/id",
+                "fields":{"s":{"op":"set","path":"/v","cap":1},"n":{"op":"count"}}}"#,
+        );
+        h.ev(json!({"id":"a","v":1})).unwrap();
+        h.ev(json!({"id":"a","v":2})).unwrap();
+        assert_eq!(h.row(&["a"]), Some(json!({"s":[1],"n":2})));
+        assert_eq!(h.state.stats().cap_drops, 1);
+        assert_eq!(h.state.stats().last_error_seq, Some(1));
     }
 
     #[test]

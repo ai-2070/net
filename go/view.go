@@ -36,7 +36,8 @@ import (
 // apply. Under the default `"on_error": "skip"` these counters are the
 // only trace a bad event leaves.
 type ViewStats struct {
-	// Applied counts events that matched the view and reached a row.
+	// Applied counts events that matched the view and resolved a key,
+	// whether or not they changed a field. A delete counts.
 	Applied uint64 `json:"applied"`
 	// PayloadErrors counts events whose payload was not JSON, or failed
 	// its checksum.
@@ -495,7 +496,10 @@ func (v *ViewAdapter) waitForToken(tok WriteToken, ms C.uint32_t) error {
 // value means the row is absent or was deleted. A slow reader misses
 // intermediate rows but always ends on the latest.
 //
-// Both channels close when ctx is done or the view closes.
+// Both channels close when ctx is done, or once the view's fold stops
+// (Close, or "on_error": "stop") and the consumer has taken any value
+// already queued. A consumer that stops reading early must cancel ctx,
+// or the goroutine waits on its next send.
 func (v *ViewAdapter) Watch(ctx context.Context, key ...string) (<-chan json.RawMessage, <-chan error, error) {
 	cKey, err := viewKeyJSON(key)
 	if err != nil {

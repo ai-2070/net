@@ -44,8 +44,9 @@ pub(super) struct Row {
 /// bad event leaves, so a monitor should watch them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ViewStats {
-    /// Events that matched the view and reached a row (a delete
-    /// counts).
+    /// Events that matched the view's `when` and resolved a key. A
+    /// delete counts, and so does an event that changed no field (a
+    /// `first` already set, a path that did not resolve).
     pub applied: u64,
     /// Events whose payload was not JSON, was too short for its
     /// header, or failed its checksum.

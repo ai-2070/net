@@ -132,9 +132,12 @@ def test_config_is_a_dict_or_json_text_and_is_validated() -> None:
         assert json.loads(view.config_json()) == {
             "envelope": "cortex",
             "on_error": "skip",
-            "key": [],
             "fields": {"n": {"op": "count"}},
         }
+        # The canonical form is itself a valid config.
+        again = ViewAdapter.open(Redex(), channel(), ORIGIN, view.config_json())
+        assert again.config_json() == view.config_json()
+        again.close()
         view.close()
 
     def open_(config: object) -> ViewAdapter:
@@ -179,6 +182,24 @@ def test_watch_yields_current_row_changes_and_a_delete_as_none() -> None:
     with pytest.raises(StopIteration):
         next(rows)
     view.close()
+
+
+def test_watch_ends_when_the_view_closes() -> None:
+    view = ViewAdapter.open(Redex(), channel(), ORIGIN, ORDERS)
+    rows = view.watch(["a", "1"])
+    assert next(rows) is None
+    view.close()
+    # The fold stopped, so the iterator ends instead of blocking forever.
+    with pytest.raises(StopIteration):
+        next(rows)
+
+    view2 = ViewAdapter.open(Redex(), channel(), ORIGIN, ORDERS)
+    idle = view2.watch(["a", "1"])
+    assert next(idle) is None
+    idle.close()
+    with pytest.raises(StopIteration):
+        next(idle)
+    view2.close()
 
 
 def test_snapshot_restore_resumes_without_double_counting() -> None:
