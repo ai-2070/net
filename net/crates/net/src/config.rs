@@ -125,9 +125,20 @@ impl EventBusConfig {
         match &self.adapter {
             AdapterConfig::Noop => {}
             #[cfg(feature = "redis")]
-            AdapterConfig::Redis(c) => c
-                .validate()
-                .map_err(|e| ConfigError::InvalidValue(format!("redis adapter: {}", e)))?,
+            AdapterConfig::Redis(c) => {
+                c.validate()
+                    .map_err(|e| ConfigError::InvalidValue(format!("redis adapter: {}", e)))?;
+                // A batch is one atomic pipeline and is never split, so the
+                // pipeline bound is honoured by bounding batches (BACK-07).
+                if self.batch.max_size > c.pipeline_size {
+                    return Err(ConfigError::InvalidValue(format!(
+                        "redis adapter: batch.max_size {} exceeds pipeline_size {}; a batch is \
+                         written as one atomic MULTI/EXEC pipeline, so lower batch.max_size \
+                         to bound pipelines",
+                        self.batch.max_size, c.pipeline_size
+                    )));
+                }
+            }
             #[cfg(feature = "jetstream")]
             AdapterConfig::JetStream(c) => c
                 .validate()
@@ -422,18 +433,27 @@ pub struct RedisAdapterConfig {
     pub prefix: String,
 
     /// Maximum commands per pipeline.
-    /// Default: 1000.
+    ///
+    /// A batch is written as ONE atomic MULTI/EXEC pipeline (all of its
+    /// XADDs land or none do), so a batch is never split to fit this.
+    /// Instead the bus configuration is refused when `batch.max_size`
+    /// exceeds it (BACK-07): lower `batch.max_size` to bound pipelines.
+    /// Default: [`BatchConfig::MAX_BATCH_SIZE_LIMIT`] (no tighter than any
+    /// batch). The documented default of 1000 was never applied: batches of
+    /// up to `batch.max_size` were always written as one pipeline.
     pub pipeline_size: usize,
 
-    /// Connection pool size.
-    /// Default: number of shards.
+    /// Number of Redis connections. Each shard always uses the same one,
+    /// so a shard's writes stay in order.
+    /// Default: one connection shared by every shard.
     pub pool_size: Option<usize>,
 
-    /// Connection timeout.
+    /// Connection timeout, for each connection attempt.
     /// Default: 5 seconds.
     pub connect_timeout: Duration,
 
-    /// Command timeout.
+    /// Command timeout: bounds each batch write and poll, and each
+    /// command's response on the connection.
     /// Default: 1 second.
     pub command_timeout: Duration,
 
@@ -449,7 +469,7 @@ impl RedisAdapterConfig {
         Self {
             url: url.into(),
             prefix: "net".into(),
-            pipeline_size: 1000,
+            pipeline_size: BatchConfig::MAX_BATCH_SIZE_LIMIT,
             pool_size: None,
             connect_timeout: Duration::from_secs(5),
             command_timeout: Duration::from_secs(1),
@@ -505,6 +525,11 @@ impl RedisAdapterConfig {
         if self.pipeline_size == 0 {
             return Err(ConfigError::InvalidValue(
                 "redis pipeline_size must be > 0".into(),
+            ));
+        }
+        if self.pool_size == Some(0) {
+            return Err(ConfigError::InvalidValue(
+                "redis pool_size must be > 0".into(),
             ));
         }
         if self.connect_timeout.is_zero() {
@@ -1281,6 +1306,42 @@ mod tests {
             .adapter(AdapterConfig::Redis(redis))
             .build();
         assert!(result.is_err(), "redis pipeline_size == 0 must reject");
+    }
+
+    /// BACK-07: `pipeline_size` was accepted and never applied: every batch,
+    /// up to `batch.max_size`, was written as one atomic pipeline. A batch is
+    /// never split (it would lose its all-or-none write), so the bound is
+    /// honoured by refusing a batch ceiling above it; the defaults validate.
+    #[cfg(feature = "redis")]
+    #[test]
+    fn a_batch_ceiling_above_the_redis_pipeline_size_is_refused() {
+        let bounded = |pipeline: usize, max_size: usize| {
+            EventBusConfig::builder()
+                .batch(BatchConfig {
+                    max_size,
+                    min_size: max_size.min(BatchConfig::default().min_size),
+                    ..BatchConfig::default()
+                })
+                .adapter(AdapterConfig::Redis(
+                    RedisAdapterConfig::new("redis://localhost:6379").with_pipeline_size(pipeline),
+                ))
+                .build()
+        };
+        let refused = bounded(1_000, 10_000).expect_err("a batch may exceed the pipeline");
+        assert!(refused.to_string().contains("pipeline_size"), "{refused}");
+        bounded(10_000, 10_000).expect("a batch within the pipeline");
+        EventBusConfig::builder()
+            .adapter(AdapterConfig::Redis(RedisAdapterConfig::new(
+                "redis://localhost:6379",
+            )))
+            .build()
+            .expect("the defaults validate");
+        let mut zero_pool = RedisAdapterConfig::new("redis://localhost:6379");
+        zero_pool.pool_size = Some(0);
+        assert!(EventBusConfig::builder()
+            .adapter(AdapterConfig::Redis(zero_pool))
+            .build()
+            .is_err());
     }
 
     /// Regression: BUG_REPORT.md #3 — `JetStreamAdapterConfig` had

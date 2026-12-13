@@ -199,9 +199,11 @@ pub struct RedisOptions {
     pub url: String,
     /// Stream key prefix (default: "net")
     pub prefix: Option<String>,
-    /// Maximum commands per pipeline (default: 1000)
+    /// Maximum commands per pipeline. A batch is one atomic pipeline and is
+    /// never split: a batch max size above this is refused at configuration.
+    /// Unbounded by default.
     pub pipeline_size: Option<u32>,
-    /// Connection pool size (default: num_shards)
+    /// Number of Redis connections; each shard keeps to one (default: 1)
     pub pool_size: Option<u32>,
     /// Connection timeout in milliseconds (default: 5000)
     pub connect_timeout_ms: Option<u32>,

@@ -303,3 +303,36 @@ async fn test_redis_persistence_across_instances() {
         bus.shutdown().await.expect("Failed to shutdown");
     }
 }
+
+/// BACK-07: `pool_size` was accepted and never applied: the adapter opened
+/// one shared connection manager whatever it said. Each connection it now
+/// opens shows up on the server; a private database index in the URL tells
+/// this adapter's connections from every other test's.
+#[tokio::test]
+#[ignore] // Requires running Redis
+async fn the_configured_pool_opens_that_many_connections() {
+    use net::adapter::{Adapter, RedisAdapter};
+    let base = redis_url();
+    let url = format!("{}/9", base.trim_end_matches('/'));
+    let mut adapter = RedisAdapter::new(
+        net::RedisAdapterConfig::new(&url)
+            .with_prefix(format!("pool_{}", std::process::id()))
+            .with_pool_size(3),
+    )
+    .expect("adapter");
+    adapter.init().await.expect("init");
+
+    let client = redis::Client::open(base.as_str()).expect("client");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(&mut conn)
+        .await
+        .expect("CLIENT LIST");
+    let on_db9 = list.lines().filter(|l| l.contains(" db=9 ")).count();
+    assert_eq!(on_db9, 3, "pool_size 3 opens three connections:\n{list}");
+    adapter.shutdown().await.expect("shutdown");
+}

@@ -67,7 +67,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use redis::aio::ConnectionManager;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{Client, RedisError, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,8 +82,10 @@ use crate::event::{Batch, InternalEvent, StoredEvent};
 pub struct RedisAdapter {
     /// Redis client.
     client: Client,
-    /// Connection manager (pooled connections).
-    conn: Option<ConnectionManager>,
+    /// The connection pool: `pool_size` managers, each its own connection
+    /// (BACK-07). A shard always uses the same one, so its writes stay in
+    /// order. Empty until `init`.
+    conns: Vec<ConnectionManager>,
     /// Configuration.
     config: RedisAdapterConfig,
     /// Whether the adapter has been initialized.
@@ -103,7 +105,7 @@ impl RedisAdapter {
 
         Ok(Self {
             client,
-            conn: None,
+            conns: Vec::new(),
             config,
             initialized: AtomicBool::new(false),
             stream_keys: parking_lot::RwLock::new(HashMap::new()),
@@ -202,7 +204,7 @@ impl RedisAdapter {
     /// post-shutdown `on_batch` / `poll_shard` would happily write
     /// to Redis after the operator believes the adapter is gone.
     /// Consult `initialized` first to refuse cleanly.
-    async fn get_conn(&self) -> Result<ConnectionManager, AdapterError> {
+    async fn get_conn(&self, shard_id: u16) -> Result<ConnectionManager, AdapterError> {
         if !self.initialized.load(Ordering::Acquire) {
             return Err(AdapterError::Shutdown);
         }
@@ -214,9 +216,22 @@ impl RedisAdapter {
         // means the adapter is gone, but here it's actually mid-
         // (re)initialization and the next call moments later will
         // succeed once the new conn lands.
-        self.conn
-            .clone()
-            .ok_or_else(|| AdapterError::Transient("redis: re-init race; conn not yet set".into()))
+        if self.conns.is_empty() {
+            return Err(AdapterError::Transient(
+                "redis: re-init race; conn not yet set".into(),
+            ));
+        }
+        Ok(self.conns[usize::from(shard_id) % self.conns.len()].clone())
+    }
+
+    /// The connection-manager settings the configuration asks for
+    /// (BACK-07). The default manager ignored `connect_timeout`, and its
+    /// own 500 ms response timeout failed commands well inside a longer
+    /// configured `command_timeout`.
+    fn manager_config(&self) -> ConnectionManagerConfig {
+        ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(self.config.connect_timeout))
+            .set_response_timeout(Some(self.config.command_timeout))
     }
 
     /// Parse an XRANGE response into a `ShardPollResult`.
@@ -376,20 +391,25 @@ impl Adapter for RedisAdapter {
             return Ok(());
         }
 
-        let conn = self
-            .client
-            .get_connection_manager()
-            .await
-            .map_err(|e| AdapterError::Connection(e.to_string()))?;
+        // `pool_size` connections, each tested (BACK-07): one shared
+        // manager used to be opened whatever `pool_size` said.
+        let pool = self.config.pool_size.unwrap_or(1).max(1);
+        let mut conns = Vec::with_capacity(pool);
+        for _ in 0..pool {
+            let conn = self
+                .client
+                .get_connection_manager_with_config(self.manager_config())
+                .await
+                .map_err(|e| AdapterError::Connection(e.to_string()))?;
+            let mut test_conn = conn.clone();
+            redis::cmd("PING")
+                .query_async::<String>(&mut test_conn)
+                .await
+                .map_err(|e| AdapterError::Connection(e.to_string()))?;
+            conns.push(conn);
+        }
 
-        // Test the connection
-        let mut test_conn = conn.clone();
-        redis::cmd("PING")
-            .query_async::<String>(&mut test_conn)
-            .await
-            .map_err(|e| AdapterError::Connection(e.to_string()))?;
-
-        self.conn = Some(conn);
+        self.conns = conns;
         self.initialized.store(true, Ordering::Release);
 
         tracing::info!(
@@ -435,7 +455,7 @@ impl Adapter for RedisAdapter {
             return Ok(());
         }
 
-        let mut conn = self.get_conn().await?;
+        let mut conn = self.get_conn(batch.shard_id).await?;
         let stream_key = self.stream_key(batch.shard_id);
 
         // Build pipeline with serialized events
@@ -548,7 +568,7 @@ impl Adapter for RedisAdapter {
         from_id: Option<&str>,
         limit: usize,
     ) -> Result<ShardPollResult, AdapterError> {
-        let mut conn = self.get_conn().await?;
+        let mut conn = self.get_conn(shard_id).await?;
         let stream_key = self.stream_key(shard_id);
 
         // Use exclusive range start to avoid re-reading the last event
@@ -626,7 +646,9 @@ impl Adapter for RedisAdapter {
         // unhealthy backend always returns `false` within a
         // predictable window (orchestrator liveness probes need
         // a deterministic cap).
-        let Some(conn) = &self.conn else { return false };
+        let Some(conn) = self.conns.first() else {
+            return false;
+        };
         let mut conn = conn.clone();
         let cmd = redis::cmd("PING");
         let fut = cmd.query_async::<String>(&mut conn);
@@ -695,6 +717,28 @@ fn is_transient_error(e: &RedisError) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// BACK-07: the adapter opened the default connection manager, which
+    /// ignored `connect_timeout` and failed commands at its own 500 ms
+    /// response timeout, well inside a longer `command_timeout`.
+    #[test]
+    fn the_configured_timeouts_reach_the_connection_manager() {
+        let adapter = RedisAdapter::new(
+            RedisAdapterConfig::new("redis://localhost:6379")
+                .with_connect_timeout(std::time::Duration::from_secs(9))
+                .with_command_timeout(std::time::Duration::from_secs(4)),
+        )
+        .unwrap();
+        let config = adapter.manager_config();
+        assert_eq!(
+            config.connection_timeout(),
+            Some(std::time::Duration::from_secs(9))
+        );
+        assert_eq!(
+            config.response_timeout(),
+            Some(std::time::Duration::from_secs(4))
+        );
+    }
 
     #[test]
     fn test_serialize_event() {
