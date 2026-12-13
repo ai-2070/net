@@ -32,14 +32,15 @@ msg1 payload = node_id (u64 LE)
              ‖ flags (u8)                                             // new; see "Capability flags"
              ‖ [ incumbent_session_id (u64 LE) ‖ tag (32 bytes) ]     // present iff flags.PROOF
 tag = BLAKE2s-MAC(key = rotation_key(incumbent),
-                  "net-routed-rotation-v1" ‖ initiator_ephemeral ‖ node_id ‖ dest_node_id ‖ incumbent_session_id)
+                  "net-routed-rotation-v1" ‖ node_id ‖ dest_node_id ‖ incumbent_session_id)
 rotation_key = KDF(ikm = lo, info = "net-rotation-key-v1" ‖ hi)    // lo, hi = the session's two route-hop keys in byte order
 ```
 
 - The payload is Noise-encrypted, and the current responder reads only the first 8 bytes, so an old responder ignores everything after the node id.
 - The route-hop keys are expanded from the incumbent session's Noise Split outputs. Since NHS-01 those come from the DH chaining key, which a PSK-holding observer cannot reconstruct. The handshake hash (the session binding) can be reconstructed, so it must not be the MAC key.
 - Both ends hold both route-hop keys (each end's tx key is the other's rx key). Taking them in byte order rather than by role gives both ends the same key whichever side initiated the incumbent. A session keeps its route-hop keys (it keeps no packet tx key), so `SessionKeys`, a public struct of `net-mesh-wire`, is unchanged. Route-hop MACs always start with `net.subnet.route-hop.v1`, and the KDF's extract step MACs `net-kdf-v1`, so the keys' two uses never share a message.
-- The tag binds the new ephemeral (it cannot be lifted onto another msg1) and the incumbent session id (it cannot be used against a later incumbent).
+- The tag binds the incumbent session id, so it is worthless once that session is replaced.
+- *As built, the tag does not bind the msg1's ephemeral* (the first draft did). The ephemeral does not exist until snow writes the msg1, by which time the payload is fixed; snow's only way to set it in advance is a testing-only builder call. The binding would add nothing: the payload is encrypted to the responder alone (NK's `es` DH), so no one else sees the tag, and the responder holds the incumbent's keys anyway. A replayed msg1 carries its own ephemeral either way, so replay stays out of scope as below.
 
 ### Capability flags
 

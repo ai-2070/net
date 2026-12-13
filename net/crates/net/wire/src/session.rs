@@ -671,18 +671,15 @@ impl NetSession {
 
     /// The tag proving this session's holder is the one asking to
     /// replace it (NHS-02), for a new handshake from
-    /// `initiator_node_id` to `responder_node_id` whose msg1 carries
-    /// `initiator_ephemeral`. Only the two ends of this session can
-    /// compute it.
+    /// `initiator_node_id` to `responder_node_id`. Only the two ends of
+    /// this session can compute it.
     pub fn rotation_tag(
         &self,
-        initiator_ephemeral: &[u8; 32],
         initiator_node_id: u64,
         responder_node_id: u64,
     ) -> [u8; crate::crypto::ROTATION_TAG_SIZE] {
         crate::crypto::rotation_tag(
             &self.rotation_key,
-            initiator_ephemeral,
             initiator_node_id,
             responder_node_id,
             self.session_id,
@@ -695,7 +692,6 @@ impl NetSession {
     /// key. Constant-time in the tag.
     pub fn verify_rotation_tag(
         &self,
-        initiator_ephemeral: &[u8; 32],
         initiator_node_id: u64,
         responder_node_id: u64,
         claimed_session_id: u64,
@@ -704,7 +700,7 @@ impl NetSession {
         if claimed_session_id != self.session_id {
             return false;
         }
-        let expected = self.rotation_tag(initiator_ephemeral, initiator_node_id, responder_node_id);
+        let expected = self.rotation_tag(initiator_node_id, responder_node_id);
         tag.len() == expected.len() && bool::from(subtle::ConstantTimeEq::ct_eq(&expected[..], tag))
     }
 
@@ -7500,40 +7496,36 @@ mod tests {
     fn both_ends_of_a_session_agree_on_its_incumbency_tag() {
         let (init, resp) = session_pair();
         assert_eq!(init.session_id(), resp.session_id());
-        let eph = [7u8; 32];
-        let tag = init.rotation_tag(&eph, 0xA, 0xB);
-        assert_eq!(tag, resp.rotation_tag(&eph, 0xA, 0xB));
-        assert!(resp.verify_rotation_tag(&eph, 0xA, 0xB, init.session_id(), &tag));
+        let tag = init.rotation_tag(0xA, 0xB);
+        assert_eq!(tag, resp.rotation_tag(0xA, 0xB));
+        assert!(resp.verify_rotation_tag(0xA, 0xB, init.session_id(), &tag));
         // The responder of the incumbent may be the one re-initiating.
-        let back = resp.rotation_tag(&eph, 0xB, 0xA);
-        assert!(init.verify_rotation_tag(&eph, 0xB, 0xA, resp.session_id(), &back));
+        let back = resp.rotation_tag(0xB, 0xA);
+        assert!(init.verify_rotation_tag(0xB, 0xA, resp.session_id(), &back));
     }
 
-    /// NHS-02: a tag proves incumbency only for the msg1, the ids and
-    /// the session it was made for, and only under that session's keys.
+    /// NHS-02: a tag proves incumbency only for the ids and the session
+    /// it was made for, and only under that session's keys.
     #[test]
     fn an_incumbency_tag_verifies_only_for_what_it_was_made_for() {
         let (init, resp) = session_pair();
         let (other, _) = session_pair();
         let sid = init.session_id();
-        let eph = [7u8; 32];
-        let tag = init.rotation_tag(&eph, 0xA, 0xB);
-        assert!(resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &tag));
-        // Another msg1 (ephemeral).
-        assert!(!resp.verify_rotation_tag(&[8u8; 32], 0xA, 0xB, sid, &tag));
+        let tag = init.rotation_tag(0xA, 0xB);
+        assert!(resp.verify_rotation_tag(0xA, 0xB, sid, &tag));
         // Another claimed initiator or responder.
-        assert!(!resp.verify_rotation_tag(&eph, 0xC, 0xB, sid, &tag));
-        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xC, sid, &tag));
+        assert!(!resp.verify_rotation_tag(0xC, 0xB, sid, &tag));
+        assert!(!resp.verify_rotation_tag(0xA, 0xC, sid, &tag));
         // Another incumbent session named.
-        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid ^ 1, &tag));
+        assert!(!resp.verify_rotation_tag(0xA, 0xB, sid ^ 1, &tag));
         // A tag made under another session's keys, even when it names
         // this session.
-        let forged = other.rotation_tag(&eph, 0xA, 0xB);
+        let forged = other.rotation_tag(0xA, 0xB);
         assert_ne!(forged, tag);
-        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &forged));
+        assert!(!resp.verify_rotation_tag(0xA, 0xB, sid, &forged));
         // Truncated or empty.
-        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &tag[..31]));
-        assert!(!resp.verify_rotation_tag(&eph, 0xA, 0xB, sid, &[]));
+        assert!(!resp.verify_rotation_tag(0xA, 0xB, sid, &tag[..31]));
+        assert!(!resp.verify_rotation_tag(0xA, 0xB, sid, &[]));
     }
 
     /// NHS-02: the incumbency key is not one of the session's other

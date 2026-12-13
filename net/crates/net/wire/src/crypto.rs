@@ -1186,12 +1186,16 @@ pub fn rotation_key(route_hop_tx_key: &[u8; 32], route_hop_rx_key: &[u8; 32]) ->
 }
 
 /// An incumbency-proof tag (NHS-02): BLAKE2s-MAC under a session's
-/// [`rotation_key`] over the new handshake's initiator ephemeral, both
-/// node ids and the incumbent session's id. The ephemeral ties the tag to
-/// one msg1, and the session id to one incumbent.
+/// [`rotation_key`] over both node ids and the incumbent session's id.
+///
+/// The session id ties the tag to one incumbent, so it is worthless once
+/// that session is replaced. It is not tied to one msg1: it rides inside
+/// the msg1 payload, which NK encrypts to the responder alone (the `es`
+/// DH), so no one else ever sees it; and the msg1's ephemeral does not
+/// exist until the payload is written. A replayed msg1 is the same
+/// message either way.
 pub fn rotation_tag(
     key: &[u8; 32],
-    initiator_ephemeral: &[u8; 32],
     initiator_node_id: u64,
     responder_node_id: u64,
     incumbent_session_id: u64,
@@ -1207,7 +1211,6 @@ pub fn rotation_tag(
     let mut mac =
         <Blake2sMac<U32> as KeyInit>::new_from_slice(key).expect("BLAKE2s accepts 32-byte key");
     Mac::update(&mut mac, ROTATION_TAG_DOMAIN);
-    Mac::update(&mut mac, initiator_ephemeral);
     Mac::update(&mut mac, &initiator_node_id.to_le_bytes());
     Mac::update(&mut mac, &responder_node_id.to_le_bytes());
     Mac::update(&mut mac, &incumbent_session_id.to_le_bytes());
