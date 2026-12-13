@@ -1156,7 +1156,7 @@ impl RedexTailIter {
             return Ok(None);
         }
 
-        tokio::select! {
+        let out = tokio::select! {
             biased;
             _ = shutdown_fut => {
                 *guard = None;
@@ -1180,7 +1180,13 @@ impl RedexTailIter {
                     Ok(None)
                 }
             }
+        };
+        // A `close()` that raced this read could not take the lock to
+        // drop the stream; do it here, or a retained iterator keeps it.
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            *guard = None;
         }
+        out
     }
 
     /// Terminate the iterator. Idempotent.
@@ -1188,6 +1194,13 @@ impl RedexTailIter {
     pub fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core task behind
+        // it) alive. Drop it now; a read in flight holds the lock and drops
+        // it itself when it returns.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 }
 
@@ -1687,7 +1700,7 @@ async fn task_watch_next(inner: &Arc<TaskWatchIterInner>) -> Option<Vec<Task>> {
         return None;
     }
 
-    tokio::select! {
+    let out = tokio::select! {
         biased;
         _ = shutdown_fut => {
             *guard = None;
@@ -1700,12 +1713,25 @@ async fn task_watch_next(inner: &Arc<TaskWatchIterInner>) -> Option<Vec<Task>> {
                 None
             }
         }
+    };
+    // A `close()` that raced this read could not take the lock to
+    // drop the stream; do it here, or a retained iterator keeps it.
+    if inner.is_shutdown.load(Ordering::Acquire) {
+        *guard = None;
     }
+    out
 }
 
 fn task_watch_close(inner: &Arc<TaskWatchIterInner>) {
     inner.is_shutdown.store(true, Ordering::Release);
     inner.shutdown.notify_waiters();
+    // With no read in flight nothing would observe the shutdown, and a
+    // retained iterator would keep the stream (and the core task behind
+    // it) alive. Drop it now; a read in flight holds the lock and drops
+    // it itself when it returns.
+    if let Ok(mut stream) = inner.stream.try_lock() {
+        *stream = None;
+    }
 }
 
 // =========================================================================
@@ -1851,7 +1877,7 @@ async fn memory_watch_next(inner: &Arc<MemoryWatchIterInner>) -> Option<Vec<Memo
         return None;
     }
 
-    tokio::select! {
+    let out = tokio::select! {
         biased;
         _ = shutdown_fut => {
             *guard = None;
@@ -1864,12 +1890,25 @@ async fn memory_watch_next(inner: &Arc<MemoryWatchIterInner>) -> Option<Vec<Memo
                 None
             }
         }
+    };
+    // A `close()` that raced this read could not take the lock to
+    // drop the stream; do it here, or a retained iterator keeps it.
+    if inner.is_shutdown.load(Ordering::Acquire) {
+        *guard = None;
     }
+    out
 }
 
 fn memory_watch_close(inner: &Arc<MemoryWatchIterInner>) {
     inner.is_shutdown.store(true, Ordering::Release);
     inner.shutdown.notify_waiters();
+    // With no read in flight nothing would observe the shutdown, and a
+    // retained iterator would keep the stream (and the core task behind
+    // it) alive. Drop it now; a read in flight holds the lock and drops
+    // it itself when it returns.
+    if let Ok(mut stream) = inner.stream.try_lock() {
+        *stream = None;
+    }
 }
 
 /// Typed memories adapter handle.
@@ -3041,7 +3080,7 @@ impl ViewWatchIter {
             return None;
         }
 
-        tokio::select! {
+        let out = tokio::select! {
             biased;
             _ = shutdown_fut => {
                 *guard = None;
@@ -3054,7 +3093,13 @@ impl ViewWatchIter {
                     None
                 }
             }
+        };
+        // A `close()` that raced this read could not take the lock to
+        // drop the stream; do it here, or a retained iterator keeps it.
+        if inner.is_shutdown.load(Ordering::Acquire) {
+            *guard = None;
         }
+        out
     }
 
     /// Terminate the iterator early. Idempotent.

@@ -383,7 +383,11 @@ impl RedexFold<ViewState> for ViewFold {
                 Ok(None) => {}
                 // A full `set` drops the value and counts it; that is
                 // the reducer's documented behaviour, not a fault, so it
-                // does not halt a view under `"on_error": "stop"`.
+                // does not halt a view under `"on_error": "stop"`. A
+                // drop queued before a field that does halt is NOT
+                // recorded: the halting event is not applied at all, so
+                // nothing was dropped by the cap, and counting it would
+                // depend on whether the set field sorts before the bad one.
                 Err(f) if cfg.on_error == ViewOnError::Stop && f.fault != Fault::Cap => {
                     return self.absorb(state, f, seq);
                 }
@@ -796,6 +800,25 @@ mod tests {
         assert_eq!(h.row(&["a"]), Some(json!({"s":[1],"n":2})));
         assert_eq!(h.state.stats().cap_drops, 1);
         assert_eq!(h.state.stats().last_error_seq, Some(1));
+    }
+
+    #[test]
+    fn a_halting_event_records_nothing_even_after_a_queued_cap_drop() {
+        // Fields sort as "a" then "b": the set's drop is queued before
+        // the sum halts the view.
+        let mut h = Harness::new(
+            r#"{"on_error":"stop","key":"/id",
+                "fields":{"a":{"op":"set","path":"/v","cap":1},
+                          "b":{"op":"sum","path":"/x"}}}"#,
+        );
+        h.ev(json!({"id":"k","v":1,"x":1})).unwrap();
+        let before = h.state.clone();
+        assert!(h.ev(json!({"id":"k","v":2,"x":"oops"})).is_err());
+        assert_eq!(
+            h.state, before,
+            "no state and no stats from the halting event"
+        );
+        assert_eq!(h.state.stats().cap_drops, 0);
     }
 
     #[test]

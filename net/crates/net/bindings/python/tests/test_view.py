@@ -8,6 +8,7 @@ snapshot round-trip, and error mapping.
 """
 
 import json
+import threading
 
 import pytest
 
@@ -184,21 +185,38 @@ def test_watch_yields_current_row_changes_and_a_delete_as_none() -> None:
     view.close()
 
 
+def next_within(it, seconds: float = 5.0):
+    """``next(it)`` on a worker thread, so a watch that never ends fails
+    the test instead of hanging the run. Returns the value, or the
+    ``StopIteration`` instance when the iterator ended."""
+    box: list = []
+
+    def run() -> None:
+        try:
+            box.append(next(it))
+        except StopIteration as stop:
+            box.append(stop)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), f"next() did not return within {seconds}s"
+    return box[0]
+
+
 def test_watch_ends_when_the_view_closes() -> None:
     view = ViewAdapter.open(Redex(), channel(), ORIGIN, ORDERS)
     rows = view.watch(["a", "1"])
-    assert next(rows) is None
+    assert next_within(rows) is None
     view.close()
     # The fold stopped, so the iterator ends instead of blocking forever.
-    with pytest.raises(StopIteration):
-        next(rows)
+    assert isinstance(next_within(rows), StopIteration)
 
     view2 = ViewAdapter.open(Redex(), channel(), ORIGIN, ORDERS)
     idle = view2.watch(["a", "1"])
-    assert next(idle) is None
+    assert next_within(idle) is None
     idle.close()
-    with pytest.raises(StopIteration):
-        next(idle)
+    assert isinstance(next_within(idle), StopIteration)
     view2.close()
 
 

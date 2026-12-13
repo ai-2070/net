@@ -372,7 +372,9 @@ int  net_view_channel_hash(net_view_adapter_t* handle, uint64_t* out_hash);
 int  net_view_is_running(net_view_adapter_t* handle);
 /* Append one event given as JSON text. -3 (NET_ERR_INVALID_JSON) if the
  * text is not JSON; -100 (NET_ERR_CORTEX_CLOSED) after a close; -101
- * (NET_ERR_CORTEX_FOLD) for any other failure. */
+ * (NET_ERR_CORTEX_FOLD) for any other failure. After "on_error": "stop"
+ * halted the fold, the append still succeeds (0) but is never folded:
+ * check net_view_is_running, or wait with net_view_wait_for_seq (-106). */
 int  net_view_ingest(net_view_adapter_t* handle, const char* payload_json,
                      uint64_t* out_seq);
 int  net_view_get(net_view_adapter_t* handle, const char* key_json,

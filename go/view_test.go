@@ -284,22 +284,28 @@ func TestViewWatchEndsWhenTheViewCloses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, _, err := v.Watch(context.Background(), "a", "1")
+	rows, errs, err := v.Watch(context.Background(), "a", "1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case row := <-rows:
+	case row, ok := <-rows:
+		if !ok {
+			t.Fatal("watch channel closed before the view did")
+		}
 		if row != nil {
 			t.Fatalf("first value = %s, want nil", row)
 		}
+	case err := <-errs:
+		t.Fatalf("watch error before close: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("no first watch value")
 	}
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// No context cancel: closing the view alone must close the channel.
+	// No context cancel: closing the view alone must close the channel,
+	// as a clean end (no error).
 	select {
 	case _, ok := <-rows:
 		if ok {
@@ -307,6 +313,9 @@ func TestViewWatchEndsWhenTheViewCloses(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the watch channel did not close after the view closed")
+	}
+	if err, ok := <-errs; ok && err != nil {
+		t.Fatalf("watch ended with an error: %v", err)
 	}
 }
 

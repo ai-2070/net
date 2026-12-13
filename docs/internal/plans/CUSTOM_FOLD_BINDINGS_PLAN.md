@@ -1,7 +1,8 @@
 # Custom folds in TypeScript, Python and Go
 
 **Status: Part 1 (the declarative view) is built in the core, the Rust SDK,
-TypeScript, Python, Go and C, and documented: steps 1 to 5 below are done.
+TypeScript, Python, Go and C, and documented; two cubic review rounds on
+PR #1589 are fixed. Steps 1 to 6 below are done.
 Part 2 (the pull cursor, for folds a view cannot express) is designed here and
 not started; whether it is still wanted is an open question.**
 
@@ -434,6 +435,14 @@ green.
      types against the Rust definitions (a planted `u32` to `u64` change and a
      planted return-type change both fail it).
    - Part 2's `skip` left the snapshot position behind (see Part 2).
+   - Second round: a `close()` racing an in-flight read could leave the stream
+     alive (Node and Python view iterators); every Node iterator (tail, tasks,
+     memories, view) now drops an idle stream on close and clears it after a
+     read that saw the shutdown. The Go and Python watch-close tests now fail on
+     an early close or error and time out instead of hanging. The C header says
+     an append after a `stop` halt succeeds but is never folded. Declined: count
+     a queued `set` drop when a later field halts the event, since the halting
+     event is not applied (`a_halting_event_records_nothing_even_after_a_queued_cap_drop`).
 7. **Part 2, if still wanted**: core `FoldCursor`, then a tracer binding.
 
 ## Risks

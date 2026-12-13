@@ -4294,7 +4294,7 @@ impl PyViewWatchIter {
                     return None;
                 }
 
-                tokio::select! {
+                let out = tokio::select! {
                     biased;
                     _ = shutdown_fut => {
                         *guard = None;
@@ -4306,7 +4306,13 @@ impl PyViewWatchIter {
                         }
                         msg
                     }
+                };
+                // A `close()` that raced this read could not take the lock to
+                // drop the stream; do it here, or a retained iterator keeps it.
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    *guard = None;
                 }
+                out
             })
         });
         match result {
