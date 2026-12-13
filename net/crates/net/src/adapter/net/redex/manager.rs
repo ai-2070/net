@@ -117,13 +117,11 @@ pub struct ReplicationChannelStatus {
 
 impl Drop for ReplicationWiring {
     fn drop(&mut self) {
-        // Best-effort uninstall — `set_replication_inbound_router(None)`
-        // is infallible and idempotent. Even if the mesh has already
-        // been shut down or the slot was reassigned by a racing
-        // `enable_replication` (which `Redex::enable_replication`
-        // refuses on idempotency, so this would only happen if a
-        // caller bypassed the wrapper), the call is a safe no-op.
-        self.mesh.set_replication_inbound_router(None);
+        // Remove exactly this manager's router: another replicated
+        // `Redex` sharing the mesh keeps its own (REPL-04). Clearing the
+        // whole slot used to break the survivor's inbound routing.
+        let router = self.router.clone() as Arc<dyn super::ReplicationInboundRouter>;
+        self.mesh.remove_replication_inbound_router(&router);
     }
 }
 
@@ -317,9 +315,11 @@ impl Redex {
         }
         let router = Arc::new(RedexReplicationRouter::new());
         let metrics = Arc::new(ReplicationMetricsRegistry::new());
-        mesh.set_replication_inbound_router(Some(
+        // Beside any other manager's router on this mesh, never in place
+        // of it (REPL-04).
+        mesh.add_replication_inbound_router(
             router.clone() as Arc<dyn super::ReplicationInboundRouter>
-        ));
+        );
         *slot = Some(Arc::new(ReplicationWiring {
             mesh,
             router,
@@ -1115,6 +1115,14 @@ impl Redex {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam (REPL-06): run once, on this thread, at the instant a
+    /// first open has published its file.
+    static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Redex, &ChannelName)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Reject reopen calls whose replication config diverges from the
 /// original. Same channel name + a different `Some(ReplicationConfig)`
 /// would otherwise silently reuse the live coordinator's config — an
@@ -1130,14 +1138,6 @@ impl Redex {
 ///   structurally `PartialEq`
 ///
 /// Every other shape is rejected with a typed channel error.
-#[cfg(test)]
-thread_local! {
-    /// Test seam (REPL-06): run once, on this thread, at the instant a
-    /// first open has published its file.
-    static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Redex, &ChannelName)>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 fn ensure_reopen_replication_matches(
     redex: &Redex,
     name: &ChannelName,
@@ -1566,6 +1566,60 @@ mod tests {
         assert_eq!(r.replication_runtime_count(), 1);
         r.close_file(&name).unwrap();
         assert_eq!(r.replication_runtime_count(), 0);
+    }
+
+    /// REPL-04: each replicated `Redex` installed its router in the mesh's
+    /// single slot, so a second manager on the same mesh replaced the
+    /// first's (whose channels were then refused inbound), and dropping
+    /// either cleared the slot under the survivor. Each manager's router
+    /// now sits beside the others and leaves alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replicated_managers_sharing_a_mesh_keep_their_own_routes() {
+        use super::super::replication::{SyncNack, SyncNackError};
+        use super::super::Inbound;
+        let mesh = build_mesh_for_test().await;
+        let cfg = || {
+            RedexFileConfig::default()
+                .with_replication(Some(ReplicationConfig::new().with_heartbeat_ms(60_000)))
+        };
+        let nack = |channel_id| Inbound::SyncNack {
+            from: 7,
+            msg: SyncNack {
+                channel_id,
+                since_seq: 0,
+                error_code: SyncNackError::NotLeader,
+                leader_first_retained_seq: 0,
+                detail: String::new(),
+                request_id: 0,
+            },
+        };
+        let a = Redex::new();
+        a.enable_replication(mesh.clone());
+        let a_name = cn("repl/manager-a");
+        let _a_file = a.open_file(&a_name, cfg()).unwrap();
+        let a_id = ChannelId::from_name(&a_name);
+
+        let b = Redex::new();
+        b.enable_replication(mesh.clone());
+        let b_name = cn("repl/manager-b");
+        let _b_file = b.open_file(&b_name, cfg()).unwrap();
+        let b_id = ChannelId::from_name(&b_name);
+
+        assert!(
+            mesh.test_route_replication(a_id, nack(a_id)).is_ok(),
+            "A still routes"
+        );
+        assert!(
+            mesh.test_route_replication(b_id, nack(b_id)).is_ok(),
+            "B routes"
+        );
+
+        b.disable_replication();
+        assert!(
+            mesh.test_route_replication(a_id, nack(a_id)).is_ok(),
+            "A survives B leaving"
+        );
+        assert!(mesh.test_route_replication(b_id, nack(b_id)).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

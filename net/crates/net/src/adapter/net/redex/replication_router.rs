@@ -14,9 +14,10 @@
 //! Lifecycle:
 //!
 //! - `Redex::enable_replication(mesh)` constructs one router per
-//!   `Redex` and installs it on the `MeshNode` via
-//!   `set_replication_inbound_router`. Idempotent — the second
-//!   call to `enable_replication` is a no-op.
+//!   `Redex` and adds it to the `MeshNode` via
+//!   `add_replication_inbound_router`, beside any other replicated
+//!   `Redex` on the same mesh (each removes only its own on drop).
+//!   Idempotent — the second call to `enable_replication` is a no-op.
 //! - `Redex::open_file` with `RedexFileConfig::replication.is_some()`
 //!   spawns a `ReplicationRuntime` and registers its handle
 //!   under the channel's [`ChannelId`].

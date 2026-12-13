@@ -2613,7 +2613,7 @@ struct DispatchCtx {
     /// field doc on `MeshNode`.
     #[cfg(feature = "redex")]
     replication_inbound_router:
-        Arc<parking_lot::RwLock<Option<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
+        Arc<parking_lot::RwLock<Vec<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
     /// Optional MeshDB inbound router. See the matching field doc
     /// on `MeshNode`. Same `parking_lot::RwLock<Option<Arc<dyn ...>>>`
     /// shape as the replication router; the hot path takes a
@@ -14732,7 +14732,7 @@ pub struct MeshNode {
     /// + uncontended reads keep this in single-digit-nanoseconds.
     #[cfg(feature = "redex")]
     replication_inbound_router:
-        Arc<parking_lot::RwLock<Option<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
+        Arc<parking_lot::RwLock<Vec<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
     /// Optional MeshDB inbound router. The MeshDB transport
     /// installs one of these via [`Self::set_meshdb_inbound_router`]
     /// to receive `SUBPROTOCOL_MESHDB` frames (both inbound
@@ -16567,7 +16567,7 @@ impl MeshNode {
             local_emission: Arc::new(ArcSwapOption::empty()),
             user_caps: Arc::new(parking_lot::RwLock::new(None)),
             #[cfg(feature = "redex")]
-            replication_inbound_router: Arc::new(parking_lot::RwLock::new(None)),
+            replication_inbound_router: Arc::new(parking_lot::RwLock::new(Vec::new())),
             #[cfg(feature = "meshdb")]
             meshdb_inbound_router: Arc::new(parking_lot::RwLock::new(None)),
             fold_router,
@@ -34417,11 +34417,14 @@ impl MeshNode {
             if events.is_empty() {
                 return;
             }
-            let router_guard = ctx.replication_inbound_router.read();
-            let Some(router) = router_guard.as_ref() else {
+            let routers = ctx.replication_inbound_router.read();
+            if routers.is_empty() {
                 // No replicated channels — drop silently.
                 return;
-            };
+            }
+            // One router per replicated `Redex` on this mesh (REPL-04);
+            // each refuses the channels it does not own.
+            let router = ReplicationRouterSet(&routers);
             // R-25: reject sentinel-zero from_node — `NodeId == 0`
             // is a valid id (MeshNodeConfig::new accepts the
             // [0u8; 32] PSK), so a caller that defaulted to `0`
@@ -34431,7 +34434,7 @@ impl MeshNode {
                 return;
             }
             for payload in events {
-                Self::dispatch_replication_payload(&payload, from_node, router.as_ref());
+                Self::dispatch_replication_payload(&payload, from_node, &router);
             }
             return;
         }
@@ -51935,21 +51938,57 @@ impl MeshNode {
 
 #[cfg(feature = "net")]
 impl MeshNode {
-    /// Install (or replace) the `SUBPROTOCOL_REDEX` inbound
-    /// router. Used by `Redex` to register a per-node router
-    /// that owns the per-channel runtime registry; the mesh
-    /// dispatch hot-path consults this router on every inbound
-    /// `SUBPROTOCOL_REDEX` frame.
-    ///
-    /// Passing `None` un-installs the router — every subsequent
-    /// inbound replication frame is dropped silently until a new
-    /// router is installed.
+    /// Replace every `SUBPROTOCOL_REDEX` inbound router with `router`
+    /// (or none). Prefer [`Self::add_replication_inbound_router`]: two
+    /// replicated managers sharing this mesh each own their channels, and
+    /// a replace drops the other's (REPL-04).
     #[cfg(feature = "redex")]
     pub fn set_replication_inbound_router(
         &self,
         router: Option<Arc<dyn super::redex::ReplicationInboundRouter>>,
     ) {
-        *self.replication_inbound_router.write() = router;
+        *self.replication_inbound_router.write() = router.into_iter().collect();
+    }
+
+    /// Add a `SUBPROTOCOL_REDEX` inbound router beside any already
+    /// installed (REPL-04). Each inbound frame is offered to the routers
+    /// in turn until one accepts it; a router refuses the channels it does
+    /// not own. Adding the same router twice is a no-op.
+    #[cfg(feature = "redex")]
+    pub fn add_replication_inbound_router(
+        &self,
+        router: Arc<dyn super::redex::ReplicationInboundRouter>,
+    ) {
+        let mut routers = self.replication_inbound_router.write();
+        if !routers.iter().any(|r| same_router(r, &router)) {
+            routers.push(router);
+        }
+    }
+
+    /// Test seam (REPL-04): offer one inbound replication event to the
+    /// installed routers exactly as the dispatch path does.
+    #[cfg(all(test, feature = "redex"))]
+    pub(crate) fn test_route_replication(
+        &self,
+        channel_id: super::redex::ChannelId,
+        inbound: super::redex::Inbound,
+    ) -> Result<(), super::redex::Inbound> {
+        use super::redex::ReplicationInboundRouter as _;
+        let routers = self.replication_inbound_router.read();
+        ReplicationRouterSet(&routers).try_route(channel_id, inbound)
+    }
+
+    /// Remove exactly `router` (by identity), leaving every other router
+    /// installed. Returns whether it was installed.
+    #[cfg(feature = "redex")]
+    pub fn remove_replication_inbound_router(
+        &self,
+        router: &Arc<dyn super::redex::ReplicationInboundRouter>,
+    ) -> bool {
+        let mut routers = self.replication_inbound_router.write();
+        let before = routers.len();
+        routers.retain(|r| !same_router(r, router));
+        routers.len() != before
     }
 
     /// Install (or replace) the `SUBPROTOCOL_MESHDB` inbound
@@ -73440,5 +73479,36 @@ impl super::behavior::gang::QuorumTransport for MeshNode {
                     .await;
             }
         });
+    }
+}
+
+/// Router identity: the same allocation, whatever vtable the `Arc` carries.
+#[cfg(feature = "redex")]
+fn same_router(
+    a: &Arc<dyn super::redex::ReplicationInboundRouter>,
+    b: &Arc<dyn super::redex::ReplicationInboundRouter>,
+) -> bool {
+    std::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
+}
+
+/// Every replication router installed on a mesh, offered an inbound
+/// frame in turn until one accepts it (REPL-04).
+#[cfg(feature = "redex")]
+struct ReplicationRouterSet<'a>(&'a [Arc<dyn super::redex::ReplicationInboundRouter>]);
+
+#[cfg(feature = "redex")]
+impl super::redex::ReplicationInboundRouter for ReplicationRouterSet<'_> {
+    fn try_route(
+        &self,
+        channel_id: super::redex::ChannelId,
+        mut inbound: super::redex::Inbound,
+    ) -> Result<(), super::redex::Inbound> {
+        for router in self.0 {
+            match router.try_route(channel_id, inbound) {
+                Ok(()) => return Ok(()),
+                Err(back) => inbound = back,
+            }
+        }
+        Err(inbound)
     }
 }
