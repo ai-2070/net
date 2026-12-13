@@ -42,9 +42,8 @@ pub use shard::{
 };
 pub use state::{StatusCounts, WorkflowState};
 pub use step::{
-    drive_capability_step, release_step, run_claimed_step, ActiveClaim, CapabilityRequirement,
-    ClaimPipeline, ClaimResult, ClaimedStep, GangClaimContext, GangClaimPipeline, StepError,
-    StepGate, StepKind,
+    drive_capability_step, ActiveClaim, CapabilityRequirement, ClaimGuard, ClaimPipeline,
+    ClaimResult, ClaimedStep, GangClaimContext, GangClaimPipeline, StepError, StepGate, StepKind,
 };
 pub use trigger::{Action, Trigger, TriggerEngine, TriggerWorld};
 pub use types::{TaskId, TaskState, TaskStatus};
