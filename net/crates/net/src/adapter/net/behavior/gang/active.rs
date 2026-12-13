@@ -19,11 +19,17 @@
 //! is identical, which is why it is tested in-process here.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
-use crate::adapter::net::behavior::fold::{ApplyOutcome, IslandId, JobId, NodeId};
+use crate::adapter::net::behavior::fold::{
+    ApplyOutcome, Fold, IslandId, JobId, NodeId, ReservationAnnouncement, ReservationFold,
+    ReservationState, SignedAnnouncement,
+};
+use crate::adapter::net::current_timestamp_micros;
+use crate::adapter::net::identity::EntityId;
 
 use super::claim::{activate_announcement, ClaimError, Claimant};
-use super::quorum::{Epoch, FenceLedger, QuorumWitness, ReplicaSet};
+use super::quorum::{Ballot, Epoch, FenceLedger, QuorumWitness, ReplicaSet, Vote};
 
 /// Outcome of a partition-safe `→ Active` commit attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,20 +37,112 @@ pub enum ActiveCommitOutcome {
     /// A strict majority acked and the `Active` was applied to the
     /// reservation fold — the job may start compute.
     Committed,
-    /// Not enough fence-accepting replicas were reachable (minority
-    /// partition, or the epoch was fenced as stale). The island stays
+    /// Not enough replicas acked (minority partition, a stale epoch,
+    /// another live proposal, or no authority). The island stays
     /// `Reserved`; NO compute started — the whole point of the gate.
     NoQuorum {
-        /// Distinct fence-accepting acks gathered.
+        /// Distinct acks gathered.
         acks: usize,
         /// Acks a strict majority would have needed.
         needed: usize,
+        /// The highest epoch any refusing replica reported for the
+        /// island. A proposer that holds the island retries above it
+        /// (GANG-07's recovery path).
+        highest: Epoch,
     },
     /// Quorum was reached but the reservation fold refused the
     /// `Active` — the proposer no longer holds the island's
     /// `Reserved` (a takeover landed between reserve and commit). No
-    /// compute started.
+    /// compute started, and the acked proposal was withdrawn.
     LostReservation,
+}
+
+/// A proposal to commit one island `Active`: the [`Ballot`] the
+/// replicas vote on, plus the proposer's proof that it may propose.
+#[derive(Debug, Clone)]
+pub struct Proposal {
+    /// What is proposed.
+    pub ballot: Ballot,
+    /// The proposer's own signed `Reserved` announcement for the
+    /// island: its authority to propose (GANG-07).
+    pub authority: SignedAnnouncement<ReservationAnnouncement>,
+    /// The proposer's identity, which `authority` verifies under. Its
+    /// node id must be the ballot's holder.
+    pub proposer: EntityId,
+}
+
+/// Whether `proposal` carries authority to propose, as `view` (the
+/// replica's own reservation fold) sees it at `now_us`
+/// (BUG_AUDIT_2026_11_14 GANG-07).
+///
+/// The authority is the proposer's own signed `Reserved` for the island:
+/// it must verify under the proposer's identity, name the ballot's
+/// holder and island, still be unexpired, and have been signed at a
+/// generation below the proposed epoch. And the replica's view must not
+/// show a different live holder. This runs before the fence is
+/// consulted, so a proposal without authority moves no fence: a
+/// non-holder can no longer push every replica's fence up and lock the
+/// rightful holder out.
+pub fn proposal_has_authority(
+    proposal: &Proposal,
+    view: &Fold<ReservationFold>,
+    now_us: u64,
+) -> bool {
+    let ballot = &proposal.ballot;
+    let authority = &proposal.authority;
+    if proposal.proposer.node_id() != ballot.holder
+        || authority.node_id != ballot.holder
+        || authority.payload.resource_id != ballot.island
+        || authority.generation >= ballot.epoch
+        || authority.verify(&proposal.proposer).is_err()
+    {
+        return false;
+    }
+    let ReservationState::Reserved {
+        holder,
+        until_unix_us,
+    } = authority.payload.state
+    else {
+        return false;
+    };
+    if holder != ballot.holder || until_unix_us <= now_us {
+        return false;
+    }
+    crate::adapter::net::behavior::fold::reservation::live_holder_of(view, ballot.island)
+        .is_none_or(|live| live == ballot.holder)
+}
+
+/// Whether the acquisition a replica holds for `island` (`holder`,
+/// `acquisition`) is over, as `view` shows it.
+///
+/// Only the holder's own word counts: an entry the holder signed at a
+/// generation past the acquisition that is not that acquisition running
+/// (it released it, freed the island, or reserved or committed it
+/// again). An island the view shows held by someone else, or does not
+/// show at all, proves nothing, because views diverge: clearing on that
+/// would let one proposer's view release another's acquisition, which
+/// is GANG-10's double commit. The lease covers those cases. Between the
+/// votes and the `Active` apply, the view shows the proposer's `Reserved`
+/// at a generation below the acquisition, which is not over.
+fn acquisition_is_over(
+    view: &Fold<ReservationFold>,
+    island: IslandId,
+    holder: NodeId,
+    acquisition: u64,
+) -> bool {
+    view.with_state_query(|state| {
+        let Some(entry) = state.entries.get(&island) else {
+            return false;
+        };
+        if entry.node_id != holder {
+            return false;
+        }
+        let running_it = matches!(
+            &entry.payload.state,
+            ReservationState::Activated { acquisition: a, .. } if *a == acquisition
+        );
+        !running_it && entry.generation > acquisition
+    })
 }
 
 /// The fence ledgers of an island's replica set, co-located for
@@ -63,13 +161,42 @@ impl ReplicaCohort {
         }
     }
 
-    /// One replica's vote on a proposal: fence-check `(island,
-    /// epoch)` and, on acceptance, witness it. Returns whether the
-    /// replica acked. An unknown replica never acks.
-    fn vote(&mut self, replica: NodeId, island: IslandId, epoch: Epoch) -> bool {
-        match self.fences.get_mut(&replica) {
-            Some(fence) => fence.accept_active(island, epoch),
-            None => false,
+    /// One replica's vote on `proposal`, with `view` as the replica's
+    /// view of the reservation fold. A replica whose view shows the acquisition it
+    /// holds is over (released, lost, or followed by a later one) first
+    /// drops it. Then the authority is checked, and only then the
+    /// fence. An unknown replica refuses.
+    pub fn vote(
+        &mut self,
+        replica: NodeId,
+        proposal: &Proposal,
+        view: &Fold<ReservationFold>,
+        now: Instant,
+    ) -> Vote {
+        let Some(fence) = self.fences.get_mut(&replica) else {
+            return Vote::Refuse { highest: 0 };
+        };
+        let island = proposal.ballot.island;
+        if let Some((holder, acquisition)) = fence.held(island) {
+            if acquisition_is_over(view, island, holder, acquisition) {
+                fence.clear(island);
+            }
+        }
+        if !proposal_has_authority(proposal, view, current_timestamp_micros()) {
+            return Vote::Refuse {
+                highest: fence.highest_witnessed(island),
+            };
+        }
+        fence.accept(&proposal.ballot, now)
+    }
+
+    /// The proposer withdraws `ballot` at the replicas it reached: its
+    /// commit was refused after the votes.
+    pub fn withdraw(&mut self, replicas: &[NodeId], ballot: &Ballot) {
+        for replica in replicas {
+            if let Some(fence) = self.fences.get_mut(replica) {
+                fence.withdraw(ballot);
+            }
         }
     }
 
@@ -80,6 +207,15 @@ impl ReplicaCohort {
             .get(&replica)
             .map(|f| f.highest_witnessed(island))
             .unwrap_or(0)
+    }
+
+    /// Advance one replica's fence for `island` to `epoch`, holding no
+    /// proposal. Test-only.
+    #[cfg(test)]
+    pub(crate) fn witness(&mut self, replica: NodeId, island: IslandId, epoch: Epoch) {
+        if let Some(fence) = self.fences.get_mut(&replica) {
+            fence.witness(island, epoch);
+        }
     }
 }
 
@@ -102,6 +238,10 @@ impl ReplicaCohort {
 /// fold; the `Active` is signed at `generation = epoch` (not the
 /// claimant's counter), so the leader must have reserved the island
 /// at a generation strictly below `epoch`.
+// The proposal's parts (island, job, epoch, authority) plus the replica
+// side (cohort, set, reachable). Slice G7 moves the replica side behind
+// a quorum transport.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_active(
     claimant: &Claimant,
     cohort: &mut ReplicaCohort,
@@ -110,18 +250,41 @@ pub fn commit_active(
     island: IslandId,
     job_id: JobId,
     epoch: Epoch,
+    authority: &SignedAnnouncement<ReservationAnnouncement>,
 ) -> Result<ActiveCommitOutcome, ClaimError> {
-    // Gather fence-accepting acks from the reachable replicas only.
+    // The acquisition is the epoch it is first committed at.
+    let proposal = Proposal {
+        ballot: Ballot {
+            island,
+            epoch,
+            holder: claimant.node_id,
+            acquisition: epoch,
+        },
+        authority: authority.clone(),
+        proposer: claimant.keypair.entity_id().clone(),
+    };
+    // Gather acks from the reachable replicas only.
+    let now = Instant::now();
     let mut witness = QuorumWitness::new(set);
+    let mut acked = Vec::new();
+    let mut highest = 0;
     for &replica in reachable {
-        if cohort.vote(replica, island, epoch) {
-            witness.record_ack(replica);
+        match cohort.vote(replica, &proposal, claimant.reservations, now) {
+            Vote::Ack => {
+                witness.record_ack(replica);
+                acked.push(replica);
+            }
+            Vote::Refuse { highest: h } => highest = highest.max(h),
         }
     }
     if !witness.has_quorum() {
+        // The replicas that did ack hold this proposal; release them so
+        // a failed commit blocks nobody for a lease.
+        cohort.withdraw(&acked, &proposal.ballot);
         return Ok(ActiveCommitOutcome::NoQuorum {
             acks: witness.ack_count(),
             needed: set.quorum_threshold(),
+            highest,
         });
     }
 
@@ -137,8 +300,12 @@ pub fn commit_active(
     match claimant.reservations.apply(ann)? {
         ApplyOutcome::Inserted | ApplyOutcome::Replaced => Ok(ActiveCommitOutcome::Committed),
         // We gathered a quorum but no longer hold the Reserved — a
-        // takeover landed first. No compute starts.
-        ApplyOutcome::Rejected => Ok(ActiveCommitOutcome::LostReservation),
+        // takeover landed first. No compute starts, and the replicas
+        // drop the proposal they acked.
+        ApplyOutcome::Rejected => {
+            cohort.withdraw(&acked, &proposal.ballot);
+            Ok(ActiveCommitOutcome::LostReservation)
+        }
     }
 }
 
@@ -147,11 +314,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::adapter::net::behavior::fold::{
-        Fold, ReservationFold, ReservationQuery, ReservationState,
-    };
-    use crate::adapter::net::behavior::gang::single_island_claim;
-    use crate::adapter::net::current_timestamp_micros;
+    use crate::adapter::net::behavior::fold::ReservationQuery;
+    use crate::adapter::net::behavior::gang::claim::reserve_announcement;
+    use crate::adapter::net::behavior::gang::reserve_island_signed;
     use crate::adapter::net::identity::EntityKeypair;
 
     fn new_reservations() -> Fold<ReservationFold> {
@@ -166,6 +331,31 @@ mod tests {
         fold.query(ReservationQuery::State(island))[0].1.clone()
     }
 
+    /// Reserve `island` for `kp` at `generation` in `fold`, returning
+    /// the signed reserve: the authority a proposal carries.
+    fn reserve(
+        fold: &Fold<ReservationFold>,
+        kp: &EntityKeypair,
+        generation: u64,
+        island: IslandId,
+    ) -> SignedAnnouncement<ReservationAnnouncement> {
+        let node = kp.entity_id().node_id();
+        let (outcome, authority) =
+            reserve_island_signed(fold, kp, node, generation, island, fresh()).unwrap();
+        assert_eq!(outcome, super::super::ClaimOutcome::Won);
+        authority
+    }
+
+    /// A signed reserve that was never applied anywhere: what a node
+    /// that does not hold the island can still sign.
+    fn unapplied_reserve(
+        kp: &EntityKeypair,
+        generation: u64,
+        island: IslandId,
+    ) -> SignedAnnouncement<ReservationAnnouncement> {
+        reserve_announcement(kp, kp.entity_id().node_id(), generation, island, fresh()).unwrap()
+    }
+
     /// Quorum side: a leader holding the Reserved commits Active when
     /// a strict majority is reachable.
     #[test]
@@ -177,7 +367,7 @@ mod tests {
         let ln = leader.entity_id().node_id();
 
         // Leader reserves at gen 1, then commits Active at epoch 2.
-        single_island_claim(&fold, &leader, ln, 1, 0xA0, fresh()).unwrap();
+        let authority = reserve(&fold, &leader, 1, 0xA0);
         let claimant = Claimant::new(&fold, &leader, ln);
         let out = commit_active(
             &claimant,
@@ -187,12 +377,13 @@ mod tests {
             0xA0,
             7, // job
             2, // epoch (> reserve gen 1)
+            &authority,
         )
         .unwrap();
         assert_eq!(out, ActiveCommitOutcome::Committed);
         assert!(matches!(
             state_of(&fold, 0xA0),
-            ReservationState::Activated { job_id: 7, holder, .. } if holder == ln
+            ReservationState::Activated { job_id: 7, holder, acquisition: 2 } if holder == ln
         ));
     }
 
@@ -208,12 +399,21 @@ mod tests {
         // Leader A holds the Reserved (it won the gang claim).
         let a = EntityKeypair::generate();
         let an = a.entity_id().node_id();
-        single_island_claim(&fold, &a, an, 1, 0xA0, fresh()).unwrap();
+        let authority_a = reserve(&fold, &a, 1, 0xA0);
         let claimant_a = Claimant::new(&fold, &a, an);
 
         // Split 3 | 2. A is on the majority side {1,2,3}.
-        let majority =
-            commit_active(&claimant_a, &mut cohort, &set, &[1, 2, 3], 0xA0, 7, 2).unwrap();
+        let majority = commit_active(
+            &claimant_a,
+            &mut cohort,
+            &set,
+            &[1, 2, 3],
+            0xA0,
+            7,
+            2,
+            &authority_a,
+        )
+        .unwrap();
         assert_eq!(majority, ActiveCommitOutcome::Committed);
 
         // A would-be competing leader B on the minority side {4,5}
@@ -221,11 +421,20 @@ mod tests {
         let b = EntityKeypair::generate();
         let bn = b.entity_id().node_id();
         let claimant_b = Claimant::new(&fold, &b, bn);
-        let minority = commit_active(&claimant_b, &mut cohort, &set, &[4, 5], 0xA0, 9, 3).unwrap();
-        assert_eq!(
-            minority,
-            ActiveCommitOutcome::NoQuorum { acks: 2, needed: 3 },
-            "minority side must never reach Active",
+        let minority = commit_active(
+            &claimant_b,
+            &mut cohort,
+            &set,
+            &[4, 5],
+            0xA0,
+            9,
+            3,
+            &unapplied_reserve(&b, 1, 0xA0),
+        )
+        .unwrap();
+        assert!(
+            matches!(minority, ActiveCommitOutcome::NoQuorum { needed: 3, .. }),
+            "minority side must never reach Active: {minority:?}",
         );
 
         // After heal: exactly one Active exists, held by A.
@@ -245,64 +454,253 @@ mod tests {
         let set = ReplicaSet::new([1, 2, 3]);
         let mut cohort = ReplicaCohort::new(set.members());
 
-        // New leader N reserves + commits at epoch 5 over the whole
-        // (healthy) replica set.
         let n = EntityKeypair::generate();
         let nn = n.entity_id().node_id();
-        single_island_claim(&fold, &n, nn, 1, 0xA0, fresh()).unwrap();
+        let authority_n = reserve(&fold, &n, 1, 0xA0);
         let claimant_n = Claimant::new(&fold, &n, nn);
         assert_eq!(
-            commit_active(&claimant_n, &mut cohort, &set, &[1, 2, 3], 0xA0, 1, 5).unwrap(),
+            commit_active(
+                &claimant_n,
+                &mut cohort,
+                &set,
+                &[1, 2, 3],
+                0xA0,
+                1,
+                5,
+                &authority_n
+            )
+            .unwrap(),
             ActiveCommitOutcome::Committed,
         );
-        // Every replica now fenced at epoch 5.
         for r in [1, 2, 3] {
             assert_eq!(cohort.highest_witnessed(r, 0xA0), 5);
         }
 
-        // Stale ex-leader O proposes at epoch 4, full majority
-        // reachable — but every replica fences it → zero acks → no
-        // quorum. O never commits.
         let o = EntityKeypair::generate();
         let on = o.entity_id().node_id();
         let claimant_o = Claimant::new(&fold, &o, on);
-        let stale = commit_active(&claimant_o, &mut cohort, &set, &[1, 2, 3], 0xA0, 2, 4).unwrap();
+        let stale = commit_active(
+            &claimant_o,
+            &mut cohort,
+            &set,
+            &[1, 2, 3],
+            0xA0,
+            2,
+            4,
+            &unapplied_reserve(&o, 1, 0xA0),
+        )
+        .unwrap();
         assert_eq!(
             stale,
-            ActiveCommitOutcome::NoQuorum { acks: 0, needed: 2 },
-            "stale ex-leader's epoch-4 Active fenced at every replica",
+            ActiveCommitOutcome::NoQuorum {
+                acks: 0,
+                needed: 2,
+                highest: 5
+            },
+            "stale ex-leader's epoch-4 Active refused at every replica",
         );
-        // The fold's Active is still N's, untouched.
         assert!(matches!(
             state_of(&fold, 0xA0),
             ReservationState::Activated { holder, .. } if holder == nn
         ));
     }
 
-    /// Quorum reached but the proposer lost the reservation to a
-    /// takeover before committing → `LostReservation`, no Active.
+    /// Quorum reached but the fold refuses the `Active` (here, the
+    /// holder's reservation moved past the generation the proposal was
+    /// signed for) → `LostReservation`, no Active, and the replicas
+    /// drop the proposal they acked rather than blocking the island for
+    /// a lease.
     #[test]
-    fn quorum_but_lost_reservation_does_not_commit() {
+    fn quorum_but_lost_reservation_withdraws_the_proposal() {
         let fold = new_reservations();
         let set = ReplicaSet::new([1, 2, 3]);
         let mut cohort = ReplicaCohort::new(set.members());
-
-        // A holds nothing on this island (never reserved it); B holds
-        // it. A reaches a quorum of acks but the fold rejects A's
-        // Active because A isn't the holder.
         let a = EntityKeypair::generate();
         let an = a.entity_id().node_id();
-        let b = EntityKeypair::generate();
-        let bn = b.entity_id().node_id();
-        single_island_claim(&fold, &b, bn, 1, 0xA0, fresh()).unwrap();
+        let authority = reserve(&fold, &a, 1, 0xA0);
+        // A extends its reservation at generation 10.
+        reserve(&fold, &a, 10, 0xA0);
 
         let claimant_a = Claimant::new(&fold, &a, an);
-        let out = commit_active(&claimant_a, &mut cohort, &set, &[1, 2, 3], 0xA0, 7, 2).unwrap();
+        let out = commit_active(
+            &claimant_a,
+            &mut cohort,
+            &set,
+            &[1, 2, 3],
+            0xA0,
+            7,
+            5,
+            &authority,
+        )
+        .unwrap();
         assert_eq!(out, ActiveCommitOutcome::LostReservation);
-        // B still holds it, Reserved (no Active leaked).
         assert!(matches!(
             state_of(&fold, 0xA0),
-            ReservationState::Reserved { holder, .. } if holder == bn
+            ReservationState::Reserved { holder, .. } if holder == an
         ));
+
+        // The withdrawn proposal blocks nobody: A's next proposal, a
+        // different acquisition, is acked at once.
+        let authority = reserve(&fold, &a, 11, 0xA0);
+        assert_eq!(
+            commit_active(
+                &claimant_a,
+                &mut cohort,
+                &set,
+                &[1, 2, 3],
+                0xA0,
+                7,
+                12,
+                &authority
+            )
+            .unwrap(),
+            ActiveCommitOutcome::Committed
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-10: two nodes whose views of the
+    /// reservation fold diverged each hold `Reserved` for one island and
+    /// propose it to the same replicas. At most one commits, at an
+    /// equal epoch and at a higher one. Before the fix the replicas
+    /// voted on `(island, epoch)` alone, and both committed.
+    #[test]
+    fn diverged_views_cannot_both_commit_one_island() {
+        let view_a = new_reservations();
+        let view_b = new_reservations();
+        let set = ReplicaSet::new([1, 2, 3]);
+        let mut cohort = ReplicaCohort::new(set.members());
+        let a = EntityKeypair::generate();
+        let b = EntityKeypair::generate();
+        let authority_a = reserve(&view_a, &a, 1, 0xA0);
+        let authority_b = reserve(&view_b, &b, 1, 0xA0);
+        let claimant_a = Claimant::new(&view_a, &a, a.entity_id().node_id());
+        let claimant_b = Claimant::new(&view_b, &b, b.entity_id().node_id());
+
+        assert_eq!(
+            commit_active(
+                &claimant_a,
+                &mut cohort,
+                &set,
+                &[1, 2, 3],
+                0xA0,
+                7,
+                2,
+                &authority_a
+            )
+            .unwrap(),
+            ActiveCommitOutcome::Committed
+        );
+        for epoch in [2, 3] {
+            let out = commit_active(
+                &claimant_b,
+                &mut cohort,
+                &set,
+                &[1, 2, 3],
+                0xA0,
+                9,
+                epoch,
+                &authority_b,
+            )
+            .unwrap();
+            assert!(
+                matches!(out, ActiveCommitOutcome::NoQuorum { acks: 0, .. }),
+                "a second proposal at epoch {epoch} must not commit: {out:?}"
+            );
+        }
+        assert!(view_b
+            .query(ReservationQuery::State(0xA0))
+            .first()
+            .is_some_and(|(_, s)| matches!(s, ReservationState::Reserved { .. })));
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-07: a non-holder's very high proposal
+    /// is refused before any fence moves, so the rightful holder then
+    /// commits at its ordinary epoch. Before the fix the non-holder's
+    /// votes advanced every fence to its epoch before the fold refused
+    /// it, and the holder's next commit got `NoQuorum`.
+    #[test]
+    fn a_non_holders_proposal_moves_no_fence() {
+        let fold = new_reservations();
+        let set = ReplicaSet::new([1, 2, 3]);
+        let mut cohort = ReplicaCohort::new(set.members());
+        let a = EntityKeypair::generate();
+        let b = EntityKeypair::generate();
+        let authority_a = reserve(&fold, &a, 1, 0xA0);
+
+        let claimant_b = Claimant::new(&fold, &b, b.entity_id().node_id());
+        let out = commit_active(
+            &claimant_b,
+            &mut cohort,
+            &set,
+            &[1, 2, 3],
+            0xA0,
+            9,
+            1_000_000,
+            &unapplied_reserve(&b, 1, 0xA0),
+        )
+        .unwrap();
+        assert!(matches!(out, ActiveCommitOutcome::NoQuorum { acks: 0, .. }));
+        for r in [1, 2, 3] {
+            assert_eq!(cohort.highest_witnessed(r, 0xA0), 0, "no fence moved");
+        }
+
+        let claimant_a = Claimant::new(&fold, &a, a.entity_id().node_id());
+        assert_eq!(
+            commit_active(
+                &claimant_a,
+                &mut cohort,
+                &set,
+                &[1, 2, 3],
+                0xA0,
+                7,
+                2,
+                &authority_a
+            )
+            .unwrap(),
+            ActiveCommitOutcome::Committed,
+            "the holder commits at its ordinary epoch"
+        );
+    }
+
+    /// A proposal whose authority is forged (signed by someone other
+    /// than its claimed holder), expired, or signed at the proposed
+    /// epoch or later carries no authority.
+    #[test]
+    fn a_proposal_without_valid_authority_is_refused() {
+        let fold = new_reservations();
+        let a = EntityKeypair::generate();
+        let an = a.entity_id().node_id();
+        let authority = reserve(&fold, &a, 1, 0xA0);
+        let proposal = |authority: SignedAnnouncement<ReservationAnnouncement>,
+                        proposer: &EntityKeypair,
+                        epoch: Epoch| Proposal {
+            ballot: Ballot {
+                island: 0xA0,
+                epoch,
+                holder: an,
+                acquisition: epoch,
+            },
+            authority,
+            proposer: proposer.entity_id().clone(),
+        };
+        let now = current_timestamp_micros();
+        assert!(proposal_has_authority(
+            &proposal(authority.clone(), &a, 2),
+            &fold,
+            now
+        ));
+        let other = EntityKeypair::generate();
+        assert!(
+            !proposal_has_authority(&proposal(authority.clone(), &other, 2), &fold, now),
+            "another identity cannot propose for the holder"
+        );
+        assert!(
+            !proposal_has_authority(&proposal(authority.clone(), &a, 1), &fold, now),
+            "the epoch must be above the authority's generation"
+        );
+        assert!(
+            !proposal_has_authority(&proposal(authority, &a, 2), &fold, fresh() + 1),
+            "an expired reserve is no authority"
+        );
     }
 }

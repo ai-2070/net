@@ -21,8 +21,8 @@ use crate::adapter::net::behavior::fold::{
     CapabilityFold, Fold, IslandId, IslandTopologyFold, JobId, NodeId, ReservationFold,
 };
 use crate::adapter::net::behavior::gang::{
-    commit_active, match_islands, release_island, single_island_claim, ActiveCommitOutcome,
-    ClaimError, ClaimOutcome, Claimant, Epoch, MatchCriteria, ReplicaCohort, ReplicaSet,
+    commit_active, match_islands, release_island, ActiveCommitOutcome, ClaimError, ClaimOutcome,
+    Claimant, Epoch, MatchCriteria, ReplicaCohort, ReplicaSet,
 };
 use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityKeypair;
@@ -364,28 +364,29 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         let mut reserved = None;
         for island in islands {
             let gen = self.next_gen();
-            if single_island_claim(
+            let (outcome, authority) = crate::adapter::net::behavior::gang::reserve_island_signed(
                 self.ctx.reservations,
                 self.ctx.keypair,
                 self.ctx.node_id,
                 gen,
                 island,
                 until,
-            )? == ClaimOutcome::Won
-            {
-                reserved = Some(island);
+            )?;
+            if outcome == ClaimOutcome::Won {
+                reserved = Some((island, authority));
                 break;
             }
         }
-        let Some(island) = reserved else {
+        let Some((island, authority)) = reserved else {
             return Ok(ClaimResult::Rejected);
         };
 
-        // [3] Quorum-commit Active (the one CP edge). The epoch rides
-        //     the generation: take the next counter value, which is
-        //     strictly above the reserve's generation.
-        let epoch: Epoch = self.next_gen();
-        match commit_active(
+        // [3] Quorum-commit Active (the one CP edge), with the signed
+        //     reserve as the authority to propose. The epoch rides the
+        //     generation: take the next counter value, which is strictly
+        //     above the reserve's generation.
+        let mut epoch: Epoch = self.next_gen();
+        let mut outcome = commit_active(
             &self.claimant,
             &mut self.cohort,
             &self.replica_set,
@@ -393,7 +394,28 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             island,
             self.job,
             epoch,
-        )? {
+            &authority,
+        )?;
+        // GANG-07's recovery path: replicas that witnessed a later term
+        // refused this one and reported it. Holding the reserve, retry
+        // once above the highest reported term.
+        if let ActiveCommitOutcome::NoQuorum { highest, .. } = outcome {
+            if highest >= epoch {
+                self.claimant.advance_past(highest);
+                epoch = self.next_gen();
+                outcome = commit_active(
+                    &self.claimant,
+                    &mut self.cohort,
+                    &self.replica_set,
+                    &self.reachable,
+                    island,
+                    self.job,
+                    epoch,
+                    &authority,
+                )?;
+            }
+        }
+        match outcome {
             ActiveCommitOutcome::Committed => {
                 Ok(ClaimResult::Active(ActiveClaim::new(island, epoch)))
             }
@@ -1539,5 +1561,33 @@ mod tests {
 
         pipeline.release(&b).unwrap();
         assert!(is_free(&res, 0xA0), "B's own release frees it");
+    }
+
+    /// GANG-07's recovery path over the real gang pipeline: replicas that
+    /// witnessed a later term refuse the holder's ordinary epoch and
+    /// report that term; the pipeline, holding the reserve, retries once
+    /// above it and commits. Before, the per-pipeline epoch counter was
+    /// simply below every fence, and the claim was refused for good.
+    #[tokio::test]
+    async fn a_holder_refused_for_a_stale_term_recovers_above_the_reported_one() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let leader = EntityKeypair::generate();
+        let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
+        for replica in [1, 2, 3] {
+            pipeline.cohort.witness(replica, 0xA0, 50);
+        }
+
+        let claim = match pipeline.claim(&requirement()).unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("the holder must recover above the reported term"),
+        };
+        assert!(claim.acquisition() > 50, "{claim:?}");
+        assert!(!is_free(&res, 0xA0));
     }
 }

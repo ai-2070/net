@@ -199,8 +199,31 @@ pub fn single_island_claim(
     island: IslandId,
     until_unix_us: u64,
 ) -> Result<ClaimOutcome, ClaimError> {
+    Ok(reserve_island_signed(
+        reservations,
+        keypair,
+        node_id,
+        generation,
+        island,
+        until_unix_us,
+    )?
+    .0)
+}
+
+/// [`single_island_claim`], also returning the signed `Reserved`
+/// announcement it applied: the proposer's authority when it then
+/// proposes the island `Active` (GANG-07).
+pub fn reserve_island_signed(
+    reservations: &Fold<ReservationFold>,
+    keypair: &EntityKeypair,
+    node_id: NodeId,
+    generation: u64,
+    island: IslandId,
+    until_unix_us: u64,
+) -> Result<(ClaimOutcome, SignedAnnouncement<ReservationAnnouncement>), ClaimError> {
     let ann = reserve_announcement(keypair, node_id, generation, island, until_unix_us)?;
-    Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
+    let outcome = ClaimOutcome::from_apply(reservations.apply(ann.clone())?);
+    Ok((outcome, ann))
 }
 
 /// Transition a held island `Reserved{self} → Activated{self}` to start
@@ -413,6 +436,13 @@ impl<'a> Claimant<'a> {
         let g = self.generation;
         self.generation = self.generation.saturating_add(1);
         g
+    }
+
+    /// Move the counter above `floor`, so the next generation (and
+    /// the next epoch) is higher than a term a replica reported
+    /// witnessing (GANG-07's recovery path). Never moves it back.
+    pub(crate) fn advance_past(&mut self, floor: u64) {
+        self.generation = self.generation.max(floor.saturating_add(1));
     }
 }
 
