@@ -127,17 +127,21 @@ and nil for every other kind. The body
 arrives inside `Message`, so a Go caller that needs to branch on it has to parse
 the string. Rust preserves the structured shape.
 
-A cancellation you caused does not arrive as an `RpcError` from a unary call or
-from opening a stream. When the call's own context is done it surfaces as Go's
-`context.Canceled` or `context.DeadlineExceeded` — so check the context error
-first and `errors.As` into `*RpcError` second. The `cancelled` kind is what is
-left: a call cancelled from the mesh side, or torn down, while your context was
-still live.
+A cancellation you caused does not arrive as an `RpcError`. When your context's
+cancel is what ends the call, it surfaces as Go's `context.Canceled` or
+`context.DeadlineExceeded` — so check the context error first and `errors.As`
+into `*RpcError` second. Cancellation is best-effort: a response or a native
+timeout that lands before the cancel takes effect still wins, so a call can
+return a result or a `timeout` kind after your context is done. The
+`cancelled` kind is what is left: a call cancelled from the mesh side, or torn
+down, while your context was still live.
 
-A stream already open is the exception. `RpcStream.Recv` does not consult the
-context, so cancelling it mid-stream can surface from `Recv` as an `*RpcError`
-with `Kind == "cancelled"`. In a receive loop, check `ctx.Err()` yourself
-before treating that kind as a mesh-side cancel.
+That holds for a unary call, for opening a stream, and for `RpcStream.Recv` on a
+server stream already open: a `Recv` your cancel wakes returns the context's
+error, and so does every `Recv` after it. It does not return `ErrStreamDone`,
+because a cancelled stream was cut short and is not a clean end. The reverse
+also holds: a context cancelled only after you `Close` the stream, or after it
+ended, cut nothing short, and `Recv` keeps returning `ErrStreamDone`.
 
 `TypedServe` already does this for you on a request that will not unmarshal: the
 caller gets `Application(NrpcTypedBadRequest)` with

@@ -800,18 +800,25 @@ if err != nil {
     return err
 }
 
-// Registering does not announce. Go can announce the discovery tags only:
+// Registering does not list the tool. Announce its discovery tags, and a
+// Tools entry: that entry is what a peer's ListTools reads.
 wire := net.AddToolCapabilitiesToAnnounce(
     net.CapabilitySetWire{}, []net.ToolDescriptor{desc},
 )
-err = node.AnnounceCapabilities(net.CapabilitySet{Tags: wire.Tags})
+err = node.AnnounceCapabilities(net.CapabilitySet{
+    Tags: wire.Tags,
+    Tools: []net.ToolCaps{{
+        ToolID: desc.ToolID, Name: desc.Name, Version: desc.Version,
+        Stateless: true,
+    }},
+})
 ```
 
 Only the Rust macro derives the JSON Schemas from the argument and reply types. The other bindings take them as explicit `inputSchema` / `input_schema` / `InputSchema` and matching output fields on the tool options; the snippets above omit them.
 
 In Rust, the `serve_tool` registration behind `web_search_register` is atomic: the descriptor insert into the capability fold, the `nrpc:web_search` service registration, the `ai-tool:web_search` discovery tag, and the lazily auto-installed `tool.metadata.fetch` RPC for fetching oversized JSON Schemas all succeed together or none do. Dropping the returned handle reverses the descriptor insert and the handler registration in the same way.
 
-The other bindings split that step in two. `serveTool`, `serve_tool` and `RegisterTool` register the handler and the `tool.metadata.fetch` service, and the handle's `close()` reverses that. They do not announce the tool: until you merge the descriptor into the node's capability announcement, the handler is served and no peer can discover it. Go's announcement currently carries the `ai-tool:` tag without the schema metadata; see [Announce a capability](/docs/sdk/go/announce).
+The other bindings split that step in two. `serveTool`, `serve_tool` and `RegisterTool` register the handler and the `tool.metadata.fetch` service, and the handle's `close()` reverses that. They do not announce the tool as a tool. Registering the handler already advertises its `nrpc:` service tag, so a peer that knows the name can call it; what is missing until you merge the descriptor into the node's capability announcement is the `ai-tool:` tag and the listing, so no peer can discover it. Go's announcement carries the `ai-tool:` tag and a `Tools` entry without the schema metadata; see [Announce a capability](/docs/sdk/go/announce).
 
 **Discovering tools.** Listing tools walks the capability fold in-memory and returns `ToolDescriptor`s. There's no RPC fan-out, no central registry — the fold already aggregates every node's capabilities, so tool discovery just reads it:
 
@@ -960,7 +967,7 @@ handle, err := net.RegisterStreamingTool[SummarizeArgs](rpc, desc,
 )
 ```
 
-A streaming handler must emit exactly one terminal result or error event (`ToolEvent::Result` / `ToolEvent::Error` in Rust, `type: "result"` / `type: "error"` elsewhere); if it ends without one, the SDK synthesizes an error event with code `missing_terminal` so callers can rely on every stream ending with a terminal envelope. On the caller side, the streaming call yields the envelopes as they arrive:
+A streaming handler must emit exactly one terminal result or error event (`ToolEvent::Result` / `ToolEvent::Error` in Rust, `type: "result"` / `type: "error"` elsewhere), as its last event. If it ends without one, the SDK synthesizes an error event with code `missing_terminal`, so a caller can rely on seeing a terminal envelope. The "exactly one, last" half is the handler's job, not enforced: Rust's server stops reading the handler at its first terminal event, but the TypeScript, Python and Go wrappers forward whatever the handler sends after it, on both the serving and the calling side. Stop reading at the first terminal envelope. On the caller side, the streaming call yields the envelopes as they arrive:
 
 ```rust
 use futures::StreamExt;

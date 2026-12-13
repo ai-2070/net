@@ -1433,27 +1433,28 @@ there reads as history. They are tracked here until built or declined.
   FFI boundary, so this needs a design (callback model, threading, error policy)
   before an implementation. It is why two tutorials and half of `cortex-folds` are
   Rust-only.
-- **CI does not execute the Go snippets of four families.** The typed
-  streaming, tool, org and gang-scheduler snippets on the converted pages are
-  checked against signatures only (`check-spine-symbols.py`, source-match). That
-  is mostly a gap in the docs' evidence, not in the bindings' tests:
-  `go/org_test.go` drives live org streaming calls
-  (`TestLiveGrantedStreamingFromAGeneratedScenario` and its five siblings) and
-  `go/mesh_rpc_*_test.go` the RPC streaming calls. Tools are covered only in
-  part: `go/tool_test.go` tests the surface without a mesh, and its header defers
-  the live `RegisterTool` / `CallTool` round-trip, so the documented live tool
-  calls have no Go test. The gang-scheduler island calls (`ReserveIsland` and
-  kin) have none at all (`grep -l Island go/*_test.go` finds none). Moving the
-  snippets into an example CI executes raises them from "the name exists" to "it
-  runs".
-- **A Go stream does not map the caller's own cancel.** Unary calls return
-  `ctx.Err()`; `RpcStream.Recv` returns the `cancelled` kind. The page documents
-  the difference; making `Recv` consistent is a binding change.
-- **`BatchesDispathed`** is a misspelled public field in `go/net.go`. Renaming it
-  breaks the Go API.
 
 Closed: the retention sweep outside Rust, and its silent success on a failed
-compaction (see the execution log).
+compaction (see the execution log). `RpcStream.Recv` now returns the caller's
+context error for the caller's own cancel, as unary calls do
+(`TestMeshRpc_CtxCancelWakesAParkedStreamRecv`). The misspelled Go stats field
+`BatchesDispathed` is a deprecated alias of the new `BatchesDispatched`
+(`TestStatsCarriesBothSpellingsOfBatchesDispatched`), and keeps it through
+`Stats`'s own JSON round-trip. After review: `Recv` reports the context error only
+when the context tore the stream down, not for a cancel after `Close` or a clean
+end (`TestMeshRpc_StreamRecvAfterCleanEndIgnoresALaterCtxCancel`), and org
+streams wake a parked op on `Close` or a context cancel through
+`net_org_cancel_call` (`TestLiveOrgStreamTeardownWakesAParkedRecv`).
+
+Also closed: the Go snippets for typed nRPC, tools, org typed serving, the gang
+scheduler and task fan-out now have live tests behind them (`TestTypedRpcLive_*`,
+`TestToolLive_*`, `TestLiveTyped*`, `TestGang_*`, `TestShardGroup_*`), run three
+times in a row against a library built from the tree. Writing them found two
+things signature-reading could not: `WatchTools` aborted any Go process that
+called it (the FFI entry spawned a task without entering its runtime; fixed,
+held by `TestToolLive_WatchToolsPushesAddedTool`), and the documented Go
+tool announcement, with `Tags` alone, left the tool callable and absent from a
+peer's `ListTools` (the pages now pass a `Tools` entry too).
 
 ### Two things worth watching, not blocking
 

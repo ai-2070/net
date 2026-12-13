@@ -46,7 +46,7 @@ where they differ most:
 | `observe.rs` | `FailProducer` is the one mode that returns a structured error instead of dropping quietly |
 | `observe.ts` | counters are `bigint` — compare against `0n`; no batch counter exists |
 | `observe.py` | `events_ingested` / `events_dropped` only; no batch counter |
-| `observe.go` | Go-cased fields, and `BatchesDispathed` is misspelled in the shipped module |
+| `observe.go` | Go-cased fields; `BatchesDispatched`, whose misspelled predecessor `BatchesDispathed` is a deprecated alias |
 | `observe.c` | `net_stats_ex`, and why `net.h` cannot be combined with `net.go.h` |
 
 **`a2a_paid.*` — prepare · unpaid submit refused · purchase · submit.** Not an
