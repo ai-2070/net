@@ -173,13 +173,21 @@ half — it can neither sell agent work nor buy it.
 | ----------------- | -------------------------------------- | ------------------------------------------------------------------ |
 | Rust              | `Mesh::serve_a2a_configured`           | `A2aCallerFlow::prepare_task` / `purchase_task` / `submit_task`    |
 | Python            | `PaymentProvider.serve_a2a_configured` | `CapabilityGateway.prepare_task` / `purchase_task` / `submit_task` |
-| Node / TypeScript | **none**                               | **none**                                                           |
+| Node / TypeScript | `PaymentProvider.serveA2aConfigured`   | `CapabilityGateway.prepareTask` / `purchaseTask` / `submitTask`    |
 | Go                | **none**                               | **none**                                                           |
 | C                 | **none**                               | **none**                                                           |
 
-Node's `submitTask` is the **free** A2A verb and is unchanged by any of this:
-there is no `serveA2aConfigured`, no prepare/purchase pair, and no paid submit.
-Go and C have no A2A surface at all, paid or free.
+Node's paid verbs ship in its default build (the `a2a` feature). The mesh node's
+`submitTask` is a different verb: the **free** A2A requester, unchanged by any of
+this. The paid `submitTask` lives on `CapabilityGateway`. Go and C have no A2A
+surface at all, paid or free.
+
+In Node the caller verbs need `paymentPolicyPath` and `a2aPurchasePath` at
+construction. Each returns a JSON string: read the `prepared` document out of a
+`prepareTask` envelope with `a2aDocument(envelope, '/prepared')`, not
+`JSON.parse`, because it carries u64 fields. The operator queues are
+`CapabilityGateway.a2aAttempts` / `a2aResolveAttempt` and
+`PaymentProvider.a2aUnresolved` / `a2aResolve`.
 
 In Python the caller verbs live on the synchronous `CapabilityGateway`,
 constructed with `a2a_purchase_path` (the durable purchase store) beside

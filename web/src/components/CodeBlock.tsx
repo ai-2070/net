@@ -3,7 +3,7 @@ import { CopyButton } from "@/components/CopyButton";
 
 // Recursively pull plain text out of MDX-rendered children so the copy
 // button can copy raw code (without the colored token spans).
-function extractText(node: ReactNode): string {
+export function extractText(node: ReactNode): string {
   if (node == null || typeof node === "boolean") return "";
   if (typeof node === "string") return node;
   if (typeof node === "number") return String(node);

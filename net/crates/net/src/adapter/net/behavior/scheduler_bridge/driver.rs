@@ -210,15 +210,17 @@ impl SchedulerBridgeDriver {
         }
     }
 
-    /// Record a claim — call on `StepGate::Running(claim)`.
+    /// Record a claim — call on `Acquired::Running(guard)` (with `guard.claim()`).
     pub fn on_running(&self, task: TaskId, claim: ActiveClaim) {
         self.bridge.lock().on_running(task, claim);
     }
 
-    /// Release a claim — call on `release_step`. Returns the released
-    /// claim, if any.
-    pub fn on_released(&self, task: TaskId) -> Option<ActiveClaim> {
-        self.bridge.lock().on_released(task)
+    /// Clear a claim — call when its `ClaimGuard` releases it, and also
+    /// when `ClaimGuard::run` returns `ClaimedStep::Lost` (see
+    /// [`SchedulerBridge::on_released`]). Clears only `claim`: a late release of an earlier acquisition
+    /// leaves a later one recorded. Returns whether it was cleared.
+    pub fn on_released(&self, task: TaskId, claim: &ActiveClaim) -> bool {
+        self.bridge.lock().on_released(task, claim)
     }
 
     /// One driver pass: apply liveness from the snapshot, then publish the
@@ -457,7 +459,7 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let bridge = Arc::new(Mutex::new(SchedulerBridge::new()));
-        bridge.lock().on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.lock().on_running(1, ActiveClaim::new(0xA0, 1));
         let observer = BridgeLifecycleObserver {
             bridge: bridge.clone(),
             workflow: wf.clone(),

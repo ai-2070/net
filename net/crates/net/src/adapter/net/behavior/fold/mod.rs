@@ -58,6 +58,7 @@ pub use island::{
     IslandId, IslandQuery, IslandRecord, IslandRow, IslandTopologyFold, UnitId, UnitSet,
 };
 pub use metrics::{FoldMetrics, FoldStats};
+pub(crate) use reservation::reservation_ttl_secs;
 pub use reservation::{
     holder_of, JobId, ReservationAnnouncement, ReservationFold, ReservationQuery, ReservationRow,
     ReservationState, ResourceId,

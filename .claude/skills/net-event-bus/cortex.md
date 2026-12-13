@@ -2,21 +2,21 @@
 
 CortEX takes a RedEX tail and folds each event into an **in-memory state struct**. The state lives in your process; queries are direct memory access (sub-microsecond on M1-class hardware), not a network round-trip. It's what you reach for when "I want SQLite-shaped queries over the event stream" or "I want to subscribe to changes to a derived state" — the substrate's answer to materialized views, but local.
 
-Two adapters ship in-tree: **Tasks** (id + name + status timestamps) and **Memories** (id + content + tags). They're concrete examples; you write your own adapter the same way (`open(redex, channel, fold_fn) → CortexAdapter<MyState>`).
+Two adapters ship in-tree: **`TasksAdapter`** (id + title + status + created/updated timestamps) and **`MemoriesAdapter`** (id + content + tags + source + pinned flag). Every binding has both. A custom adapter is Rust-only: `CortexAdapter::open(&redex, &channel, redex_config, adapter_config, fold, initial_state)` with your own `State` and a `RedexFold<State>` impl. The TypeScript, Python, Go and C bindings do not expose `CortexAdapter`.
 
-If you want to query across multiple CortEX adapters as one handle, see **NetDB** at the end.
+If you want both models under one handle, see **NetDB** at the end.
 
 ---
 
 ## Mental model
 
-- **A `CortexAdapter<State>` owns one RedEX file** and runs a fold loop over its tail. State is `Arc<RwLock<State>>`; queries read-lock, fold-step writes.
-- **`State` is yours.** `Tasks` and `Memories` are concrete examples (`TasksState`, `MemoriesState`); your own adapter can hold anything — `HashMap`, `Vec`, a custom indexed structure.
-- **The fold runs on a tokio task.** `applied_through_seq()` tracks how far the fold has applied; the read-your-writes machinery hangs off this watermark. The seq is locally monotonic per-RedEX-file.
-- **State changes ride `changes()` / `changes_with_lag()`.** Hot subscribers see `u64` (or `ChangeEvent::Seq(u64)`) per applied seq — pair with `state.read()` to materialize the change.
-- **Snapshots are first-class.** `adapter.snapshot()` returns `(bytes, applied_seq)`; `open_from_snapshot(bytes)` restores both the state and the applied watermark in one call. Pair with retention to avoid replaying every event on restart.
-- **Watchers are cheap.** `tasks.watch()` returns a `TasksWatcher` that yields on every change; many concurrent watchers fan out from the same fold task.
-- **No cross-adapter consistency.** Each adapter folds its own RedEX file; there's no global transaction across adapters. NetDB exposes them under one handle for query convenience, not for cross-adapter atomicity.
+- **A `CortexAdapter<State>` owns one RedEX file** and runs a fold loop over its tail. State is `Arc<RwLock<State>>`; queries read-lock, fold-step writes. The typed adapters use fixed channels: `cortex/tasks` and `cortex/memories`.
+- **`State` is yours.** `TasksState` and `MemoriesState` are the shipped examples; your own adapter can hold anything — `HashMap`, `Vec`, a custom indexed structure.
+- **The fold runs on a tokio task.** Two watermarks track it: `folded_through_seq()` (every event the fold processed, including skipped ones) and `applied_through_seq()` (a strict prefix of events that actually applied). `wait_for_seq` waits on the first; `wait_for_token` waits on the second. Seqs are per RedEX file.
+- **State changes ride `changes()` / `changes_with_lag()`** on `CortexAdapter` (reach it from a typed adapter with `as_cortex()`). Subscribers see one `u64` (or `ChangeEvent::Seq(u64)`) per fold step — pair with `state().read()` to materialize the change.
+- **Snapshots are first-class.** `adapter.snapshot()` returns `(state_bytes, last_seq)` (postcard state, `Option<u64>` seq); `CortexAdapter::open_from_snapshot(.., &state_bytes, last_seq)` restores the state and resumes the fold at `last_seq + 1`. Pair with retention to avoid replaying every event on restart.
+- **Watchers are cheap.** `tasks.watch()` returns a `TasksWatcher` builder; its `.stream()` yields the current filter result, then the new result each time it changes. Many concurrent watchers fan out from the same fold task.
+- **No cross-adapter consistency.** Each adapter folds its own RedEX file; there's no global transaction across adapters. NetDB exposes them under one handle for convenience, not for cross-adapter atomicity.
 
 ---
 
@@ -24,141 +24,144 @@ If you want to query across multiple CortEX adapters as one handle, see **NetDB*
 
 | Need | Use |
 |---|---|
-| "I want SQLite-shaped queries on the event stream" | `CortexAdapter<MyState>` with a custom fold + indexed state |
-| "I want to react to changes in derived state" | `adapter.changes()` (`u64` per applied seq) or `changes_with_lag()` |
-| "Tasks list / memories list with status filters" | `Tasks` / `Memories` adapters directly |
-| "Fast restart with hot state" | `adapter.snapshot()` → persist bytes; `CortexAdapter::open_from_snapshot(bytes)` on startup |
-| "Read my own write deterministically" | `tasks.create(...)` returns the RedEX **seq**; `tasks.wait_for_seq(seq)` — or `tasks.token(seq)` for `wait_for_token(token, deadline)` (see `dataforts.md` § Read-your-writes) |
+| "I want SQLite-shaped queries on the event stream" | `CortexAdapter<MyState>` with a custom fold + indexed state (Rust) |
+| "I want to react to changes in derived state" | `snapshot_and_watch` on a typed adapter, or `as_cortex().changes()` / `changes_with_lag()` (Rust) |
+| "Tasks list / memories list with status filters" | `TasksAdapter` / `MemoriesAdapter` directly |
+| "Fast restart with hot state" | `adapter.snapshot()` → persist `(state_bytes, last_seq)`; `open_from_snapshot` on startup |
+| "Read my own write deterministically" | Every write (`create`, `complete`, …) returns the RedEX **seq**; take it from the last write you need and `wait_for_token(tasks.token(seq), deadline)`, which waits until it is applied (see `dataforts.md` § Read-your-writes). `wait_for_seq(seq)` only waits until it is folded, which includes a skipped event |
 
 ---
 
 ## Rust
 
 ```rust
-use net::adapter::net::{Redex, RedexFileConfig};
-use net::adapter::net::cortex::tasks::{Tasks, TasksState, TaskStatus};
-use std::sync::Arc;
+use futures::StreamExt;
+use net::adapter::net::cortex::tasks::{TaskStatus, TasksAdapter, TasksFilter};
+use net::adapter::net::redex::{Redex, RedexFileConfig};
 
-let redex = Arc::new(Redex::with_persistent_dir("/var/lib/net/redex"));
-let tasks = Tasks::open(
-    redex.clone(),
-    "app/tasks".parse()?,
+let redex = Redex::new().with_persistent_dir("/var/lib/net/redex");
+let tasks = TasksAdapter::open_with_config(
+    &redex,
     0xDEAD_BEEF_u64,                 // origin_hash; binds WriteTokens
     RedexFileConfig::new().with_persistent(true),
-)?;
+)
+.await?;                             // channel is fixed: "cortex/tasks"
 
 // Ingest — the fold runs asynchronously; `create` returns the RedEX seq.
 // `now_ns` is a wall-clock nanosecond stamp you supply.
 let now_ns = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
-let seq = tasks.create(1, "first", now_ns)?;
-let _ = tasks.complete(1, now_ns)?;
+tasks.create(1, "first", now_ns)?;
+let seq = tasks.complete(1, now_ns)?;   // the LAST write you need to see
+
+// Read-your-writes: wait until the fold has APPLIED that write. The token
+// watermark is a strict prefix of applied events, so this also covers the
+// earlier `create`. Not `wait_for_seq`: it also counts events the fold
+// skipped, so it can return while the write never reached state. See
+// `dataforts.md` § Read-your-writes.
+tasks
+    .wait_for_token(tasks.token(seq), std::time::Duration::from_millis(250))
+    .await?;
 
 // Read the in-memory state
 {
     let state = tasks.state();
     let s = state.read();
-    let pending: Vec<_> = s.find_many(&TasksFilter {
+    let pending = s.find_many(&TasksFilter {
         status: Some(TaskStatus::Pending),
         ..Default::default()
     });
     println!("{} pending", pending.len());
 }
 
-// Wait for the fold to apply your write deterministically (read-your-writes).
-// Simplest is to wait on the seq `create` returned. For a deadline or the
-// channel-bound WriteToken primitive (`tasks.token(seq)`), see `dataforts.md` § Read-your-writes.
-let _ = tasks.wait_for_seq(seq).await;
-
-// React to changes
-let mut changes = tasks.as_cortex().changes();
-while let Some(seq) = changes.next().await {
-    let snapshot = tasks.state().read().clone();
-    // …
+// React to changes: the current result first, then one per change
+let mut pending = Box::pin(tasks.watch().where_status(TaskStatus::Pending).stream());
+while let Some(current) = pending.next().await {
+    // current: Vec<Task>
 }
 
 tasks.close()?;
 ```
 
 **Key facts:**
-- `Tasks::open` / `Memories::open` take `(redex, channel, origin_hash, RedexFileConfig)`. A `WriteToken` is `(origin_hash, channel_hash, seq)` — `wait_for_token` rejects a token from a different origin (`WrongOrigin`) or a different channel (`WrongChannel`).
-- The fold loop runs on a tokio task; `tasks.is_running()` reports liveness. `tasks.close()` joins the task cleanly.
-- `state()` returns `Arc<RwLock<TasksState>>`. Queries take `state.read()` and use methods like `find_unique` / `find_many(&filter)` / `count_where`. Writes go through `tasks.create / .complete / .delete / .rename` — never mutate `state.write()` directly (you'd diverge from the RedEX log).
-- `changes()` returns a `Stream<Item = u64>`; `changes_with_lag()` returns `Stream<Item = ChangeEvent>`. `ChangeEvent` has exactly two **tuple** variants — `Seq(u64)` per applied seq, and `Lagged(u64)` carrying how many notifications were dropped when the broadcast buffer overflowed. Match with parens, not braces. Use the latter when you can't tolerate dropped change notifications. Note that by the time you see `Lagged`, `state()` already reflects past those events — the value is observability, not a gap you have to replay.
-- `applied_through_seq()` vs. `folded_through_seq()`: the former is what RYW waits on (events that actually applied to state); the latter is what the fold task observed (including skipped-via-`FoldErrorPolicy` events).
-- `snapshot_and_watch_*` is the atomic "give me the current state + a watcher that won't miss the next change" primitive. Avoid the `list_tasks() + watch_tasks()` pattern — a mutation between the two reads is silently lost.
+- `TasksAdapter::open(&redex, origin_hash)` / `open_with_config(&redex, origin_hash, RedexFileConfig)` are **async**: they wait for the fold to catch up on existing events before returning. `MemoriesAdapter` has the same pair. There is no channel argument. A `WriteToken` is `(origin_hash, channel_hash, seq)` — `wait_for_token` rejects a token from a different origin (`WrongOrigin`) or a different channel (`WrongChannel`).
+- The fold loop runs on a tokio task; `tasks.is_running()` reports liveness. `tasks.close()` stops it.
+- `state()` returns `Arc<RwLock<TasksState>>`. Queries take `state.read()` and use `find_unique(id)` / `find_many(&filter)` / `count_where(&filter)`, or the builder `state.read().query().where_status(..).order_by(..).limit(..).collect()`. Writes go through `create / rename / complete / delete` — never mutate `state.write()` directly (you'd diverge from the RedEX log).
+- `changes()` returns a `Stream<Item = u64>`; `changes_with_lag()` returns `Stream<Item = ChangeEvent>`. `ChangeEvent` has exactly two **tuple** variants — `Seq(u64)` per fold step, and `Lagged(u64)` carrying how many notifications were dropped when the broadcast buffer (64) overflowed. Match with parens, not braces. Use the latter when you can't tolerate silently dropped notifications. By the time you see `Lagged`, `state()` already reflects past those events — the value is observability, not a gap you have to replay.
+- `applied_through_seq()` vs. `folded_through_seq()`: the former is what `wait_for_token` waits on (events that actually applied to state); the latter is what `wait_for_seq` waits on and includes events the fold skipped (an undecodable event, or any error under `FoldErrorPolicy::LogAndContinue`).
+- `snapshot_and_watch(watcher)` is the atomic "give me the current result + a stream of later changes" primitive; it returns `(Vec<Task>, stream)`. Avoid reading the state and then calling `watch()` separately — a mutation between the two is easy to mishandle.
 
 ## Python
 
 ```python
-from net import Redex, Tasks, TaskStatus
+import time
 
-redex = Redex(persistent_dir='/var/lib/net/redex')
-tasks = Tasks.open(
-    redex,
-    channel='app/tasks',
-    origin_hash=0xDEAD_BEEF,
-    persistent=True,
-)
+from net_sdk.cortex import CortexError, TasksAdapter
+from net_sdk.redex import Redex
 
-seq = tasks.create(1, 'first', now_ns())
-tasks.complete(1, now_ns())
+redex = Redex(persistent_dir="/var/lib/net/redex")
+tasks = TasksAdapter.open(redex, 0xDEAD_BEEF, persistent=True)  # channel is fixed
 
-state = tasks.state()  # snapshot dict view
-pending = state.find_many(status=TaskStatus.PENDING)
-print(len(pending), 'pending')
+tasks.create(1, "first", time.time_ns())
+seq = tasks.complete(1, time.time_ns())  # the LAST write you need to see
 
-# RYW — block until the fold has applied your write
-tasks.wait_for_seq(seq)
-# For a deadline / the WriteToken primitive: tasks.wait_for_token(tasks.token(seq), deadline_ms=250)
+# RYW — block until the fold has APPLIED that write (and so every earlier
+# one). wait_for_seq is weaker: it also counts events the fold skipped.
+tasks.wait_for_token(tasks.token(seq), deadline_ms=250)
 # (deadline_ms=0 is a non-blocking poll — raises CortexError if not yet applied)
 
-# Changes
-for seq in tasks.watch():
-    snap = tasks.state()
-    # …
+pending = tasks.list_tasks(status="pending", order_by="created_desc")
+print(len(pending), "pending")
+
+# Current result plus every later change, captured atomically
+snapshot, updates = tasks.snapshot_and_watch_tasks(status="pending")
+for batch in updates:  # blocks; each batch is the whole filtered list
+    ...                # call updates.close() to stop
 
 tasks.close()
 ```
 
 **Key facts:**
-- `Tasks.open(redex, channel=..., origin_hash=..., persistent=..., retention_max_age_secs=...)`. Kwargs mirror the Rust `RedexFileConfig` shape.
-- `tasks.state()` returns a snapshot (an immutable view into the current state). For change-aware queries pair with `tasks.watch()` / `tasks.snapshot_and_watch()`.
-- `watch()` supports `for seq in watch():` (sync) and `async for seq in watch():` (asyncio). Sync inside `asyncio.to_thread(...)` is the recommended shape for asyncio apps — the FFI poll is per-step blocking and a direct `async for` on the same instance still calls the blocking poll per step.
-- `wait_for_token(token, deadline_ms=0)` is a non-blocking poll (synchronous applied-vs-token check; raises `CortexError` if not applied yet).
-- `CortexError` is the catchable for adapter-boundary failures (fold halted, RedEX I/O, decode failures).
+- `TasksAdapter.open(redex, origin_hash, persistent=False)` takes no other options: the channel is fixed (`cortex/tasks`) and there are no retention arguments. `MemoriesAdapter.open` is the same. `net_sdk.cortex.tasks_cm` / `memories_cm` open an adapter and close it on scope exit.
+- There is no `state()` in Python. Query with `list_tasks(...)`, whose keyword-only filters are `status` (`"pending"` / `"completed"`), `title_contains`, `created_after_ns`, `created_before_ns`, `updated_after_ns`, `updated_before_ns`, `order_by` (`"id_asc"` … `"updated_desc"`) and `limit`. It returns `Task` objects (`id`, `title`, `status`, `created_ns`, `updated_ns`). `count()` is the unfiltered total.
+- `watch_tasks(...)` takes the same filters and returns a blocking iterator: the current result first, then the new result on each change; `close()` stops it. `snapshot_and_watch_tasks(...)` returns `(snapshot, iterator)` in one call — prefer it to `list_tasks` + `watch_tasks`, which race.
+- The iterators are sync only. For asyncio, wrap the adapter in `net.AsyncTasksAdapter(tasks)`, whose `wait_for_seq`, `wait_for_token`, `watch_tasks` and `snapshot_and_watch_tasks` are awaitable and yield async iterators.
+- `wait_for_token(token, deadline_ms=1000)`; `deadline_ms=0` is a non-blocking poll (synchronous applied-vs-token check; raises `CortexError` if not applied yet).
+- `CortexError` is the catchable for adapter-boundary failures (fold stopped, RedEX I/O, a rejected token).
 
 ## Node
 
 ```ts
-import { Redex, Tasks, TaskStatus } from '@net-mesh/core';
+import { Redex, TasksAdapter, TaskStatus, TasksOrderBy } from '@net-mesh/sdk';
 
 const redex = new Redex({ persistentDir: '/var/lib/net/redex' });
-const tasks = await Tasks.open(redex, {
-  channel: 'app/tasks',
-  originHash: 0xDEAD_BEEFn,
-  persistent: true,
+const tasks = await TasksAdapter.open(redex, 0xDEAD_BEEFn, { persistent: true });
+
+const nowNs = () => BigInt(Date.now()) * 1_000_000n;
+tasks.create(1n, 'first', nowNs());
+const seq = tasks.complete(1n, nowNs());  // the LAST write you need to see
+
+// Applied, not just folded: waitForSeq would also count a skipped event.
+await tasks.waitForToken(tasks.token(seq), 250);  // deadlineMs
+
+const pending = tasks.listTasks({
+  status: TaskStatus.Pending,
+  orderBy: TasksOrderBy.CreatedDesc,
 });
 
-const seq = tasks.create(1n, 'first', BigInt(Date.now()) * 1_000_000n);
-tasks.complete(1n, BigInt(Date.now()) * 1_000_000n);
-
-const state = tasks.state();
-const pending = state.findMany({ status: TaskStatus.PENDING });
-
-await tasks.waitForToken(tasks.token(seq), 250);  // deadlineMs; 0 = non-blocking poll
-
-for await (const seq of tasks.watch()) {
-  // tasks.state().findMany(...)
+const { snapshot, updates } = await tasks.snapshotAndWatch({ status: TaskStatus.Pending });
+for await (const batch of updates) {
+  // batch: Task[] — the whole filtered list after a change
 }
 
-await tasks.close();
+tasks.close();
 ```
 
 **Key facts:**
-- `BigInt` everywhere ids / origin_hashes / timestamps live — JS `Number` loses precision past 2^53.
-- `watch()` returns an async iterable; cancelling the for-await loop drops the subscription cleanly.
-- `waitForToken(token, deadlineMs)` rejects with `CortexError` on timeout / fold-stopped / a token from another origin or channel; `deadlineMs === 0` is a non-blocking poll. Tokens come from `tasks.token(seq)` (or `WriteToken.fromString`); `WriteToken` has no public constructor.
+- `BigInt` everywhere ids / origin hashes / timestamps / seqs live — JS `Number` loses precision past 2^53. `limit` and `deadlineMs` are plain numbers.
+- `TasksAdapter.open(redex, originHash, { persistent })` and `MemoriesAdapter.open` are async; `create` / `complete` / `listTasks` / `close` are sync.
+- `watch(filter)` and `snapshotAndWatch(filter)` return promises; `await` them, then `for await` the iterable. Breaking out of the loop closes the native iterator.
+- `waitForToken(token, deadlineMs)` rejects with `CortexError` on timeout / fold-stopped / a token from another origin or channel; with `deadlineMs` `0` it resolves only if the write is already applied. Tokens come from `tasks.token(seq)` (or `WriteToken.fromString`); `WriteToken` has no public constructor.
 
 ## Go
 
@@ -192,14 +195,16 @@ all, _ := tasks.List(nil) // includes task 1 once its token was applied
 - `WaitForTokenContext(ctx, token)` checks `ctx` before every native wait and waits in slices of at most 50 ms, so cancellation is noticed within one slice, and a context that is already done returns its error even for an applied token.
 - The origin check is on the **origin hash**, not the adapter object: another adapter opened with the same origin **on the same channel** accepts the token, but only once its own fold has applied that seq. A different origin is `ErrWrongOrigin`.
 - **A token is `(origin, channel, seq)`.** Sequence numbers are per channel, so `Token(seq)` stamps the adapter's channel (`ChannelHash()`), and an adapter refuses a token from another channel with `ErrWrongChannel` — a `Tasks` token waited on through a `Memories` adapter with the same origin fails at once instead of comparing against Memories' unrelated numbering.
+- Go has no standalone watch stream: `SnapshotAndWatch(ctx, filter)` returns `(snapshot, updates, errs, err)`, and cancelling `ctx` ends it.
 
 ## C
 
 ```c
 #include "net_cortex.h"
 
+net_redex_t* redex = net_redex_new(NULL);  /* NULL = heap-only */
 net_tasks_adapter_t* tasks;
-net_tasks_adapter_open(redex, /*origin_hash*/ 0xDEADBEEFULL, /*persistent*/ 1, &tasks);
+net_tasks_adapter_open(redex, /*origin_hash*/ 0xDEADBEEFULL, /*persistent*/ 0, &tasks);
 
 uint64_t seq, channel;
 net_tasks_create(tasks, /*id*/ 1, "first", /*now_ns*/ 0, &seq);
@@ -211,28 +216,33 @@ int rc = net_tasks_wait_for_token(tasks, 0xDEADBEEFULL, channel, seq, /*timeout_
 
 net_tasks_adapter_close(tasks);
 net_tasks_adapter_free(tasks);
+net_redex_free(redex);
 ```
 
 **Key facts:**
-- The FFI wraps every `block_on` body in `std::panic::catch_unwind`; panics surface as `NET_ERR_PANIC` rather than unwinding across `extern "C"`.
-- `timeout_ms == 0` is a non-blocking poll.
+- `net_tasks_wait_for_token` / `net_memories_wait_for_token` run the wait inside `std::panic::catch_unwind`; a panic there surfaces as `NET_ERR_PANIC` (-108) rather than unwinding across `extern "C"`.
+- `timeout_ms == 0` is a non-blocking poll for the token wait; for `net_tasks_wait_for_seq` it waits indefinitely.
+- Lists and watch emissions come back as JSON strings (`net_tasks_list`, `net_tasks_snapshot_and_watch`, `net_tasks_watch_next`); free them with `net_free_string`.
 
 ---
 
 ## NetDB — unified query façade
 
-When you want to query across Tasks + Memories (or your own adapters) under one handle, use NetDB. It bundles enabled adapters behind per-model accessors and exposes a Prisma-ish surface on each.
+When you want Tasks + Memories under one handle, use NetDB. It bundles the enabled adapters behind per-model accessors and gives one snapshot/restore call for both. It takes only these two models; a custom `CortexAdapter` stays a separate handle.
 
 ```rust
-use net::adapter::net::{NetDb, Redex, TasksFilter, TaskStatus};
+use net::adapter::net::cortex::tasks::TaskStatus;
+use net::adapter::net::redex::Redex;
+use net::adapter::net::{NetDb, NetDbSnapshot, TasksFilter};
 
 let db = NetDb::builder(Redex::new())
     .origin(origin_hash)
     .with_tasks()
     .with_memories()
-    .build()?;
+    .build()
+    .await?;
 
-db.tasks().create(1, "write plan", net::now_ns())?;
+db.tasks().create(1, "write plan", now_ns)?;
 let pending = db.tasks().state().read().find_many(&TasksFilter {
     status: Some(TaskStatus::Pending),
     limit: Some(10),
@@ -240,31 +250,32 @@ let pending = db.tasks().state().read().find_many(&TasksFilter {
 });
 
 // Whole-db snapshot
-let bundle = db.snapshot()?;
-let bytes = bundle.encode();
+let bytes = db.snapshot()?.encode()?;
 // later …
 let bundle = NetDbSnapshot::decode(&bytes)?;
 let db = NetDb::builder(Redex::new()).origin(origin_hash).with_tasks().with_memories()
-    .build_from_snapshot(&bundle)?;
+    .build_from_snapshot(&bundle)
+    .await?;
 ```
 
 **Key facts:**
-- `NetDbBuilder::build` is failure-atomic: if the second adapter open fails after the first succeeded, the first is closed before the error propagates so no orphan fold task outlives the failed build.
+- `NetDbBuilder::build` / `build_from_snapshot` are async. `build` is failure-atomic: if the second adapter open fails after the first succeeded, the first is closed before the error propagates so no orphan fold task outlives the failed build. A build with no model enabled fails with `NoModelsEnabled`.
+- `db.tasks()` / `db.memories()` panic for a model that wasn't enabled; `try_tasks()` / `try_memories()` return `Option`.
 - `db.snapshot()` walks every enabled model under its own state lock (consistent **per-model**; no cross-model consistency guarantee — each model backs a separate RedEX file).
-- `NetDbSnapshot::encode()` produces a single postcard blob; `decode()` round-trips; `build_from_snapshot(&bundle)` restores every enabled model in one call. Models enabled via `with_*()` whose bundle entry is `None` are opened from scratch.
-- Same surface on Rust, Node (`@net-mesh/core` napi), and Python (`net._net` PyO3). Postcard is stable across the FFI boundary.
+- `NetDbSnapshot::encode()` produces a single postcard blob (fallible, like `decode()`); `build_from_snapshot(&bundle)` restores every enabled model in one call. Models enabled via `with_*()` whose bundle entry is `None` are opened from scratch.
+- Other bindings: TypeScript `await NetDb.open({ originHash, withTasks, withMemories })` and Python `NetDb.open(origin_hash=..., with_tasks=True, ...)` (from `net_sdk.netdb`) build their own `Redex` from `persistentDir` / `persistent_dir`; `db.tasks` / `db.memories` are properties that are `null` / `None` for a model not enabled. Go is `net.OpenNetDb(redex, net.NetDbConfig{...})` with `db.Tasks()` returning `(adapter, error)`. `snapshot()` returns `{ stateBytes }` in TypeScript and `bytes` / `[]byte` in Python and Go; restore with `NetDb.openFromSnapshot(config, bundle)`, `NetDb.open_from_snapshot(bundle, origin_hash=..., ...)` or `net.OpenNetDbFromSnapshot(redex, cfg, bundle)`. The blob is the same in every binding.
 
 ---
 
 ## Common gotchas
 
-- **`tasks.state()` returns an `Arc<RwLock<State>>` (Rust) / a snapshot dict (Python) / a JS object (Node).** Don't write through it; writes diverge from the RedEX log. Use the adapter's mutating methods (`tasks.create / .complete / .delete / .rename`) — they go through `ingest_with_token`.
-- **`applied_through_seq` ≠ `folded_through_seq`.** RYW waits on applied (events that ran through the fold); folded includes events the fold task observed but skipped under `FoldErrorPolicy::LogAndContinue`.
-- **`FoldStopped` is a real error.** The fold task can crash under `FoldErrorPolicy::Stop`; `wait_for_token` surfaces `WaitForTokenError::FoldStopped` rather than a silent `Ok(())`.
+- **Only Rust exposes `state()`.** It returns an `Arc<RwLock<State>>`; don't write through it — writes would diverge from the RedEX log. The other bindings query through `list_tasks` / `listTasks` / `List` and have no state handle. Mutate only through the adapter's methods (`create / rename / complete / delete`), which append to the log.
+- **`applied_through_seq` ≠ `folded_through_seq`.** `wait_for_token` waits on applied (events that ran through the fold); `wait_for_seq` waits on folded, which includes events the fold skipped (an undecodable event, or any error under `FoldErrorPolicy::LogAndContinue`).
+- **`FoldStopped` is a real error.** The fold task stops on a non-decode error under `FoldErrorPolicy::Stop`; `wait_for_token` surfaces `WaitForTokenError::FoldStopped` and `wait_for_seq` returns `Err(folded)` rather than a silent `Ok(())`.
 - **The fold loop runs on a tokio task you don't see.** If you're embedding in a non-tokio runtime, you need a tokio runtime alive in the process — the substrate uses `tokio::spawn` under the hood.
-- **`open_from_snapshot` restores the applied watermark.** Subsequent events fold from there, not from seq 0. The applied watermark is the canonical "where am I in the log" pointer.
-- **Memory cost is `O(state_size)`, not `O(events)`.** Retention trim on the underlying RedEX file doesn't shrink the in-memory state — that's the fold's job (e.g., delete a Task removes it from state).
-- **`Tasks` and `Memories` are concrete examples, not the whole CortEX surface.** Custom adapters land via `CortexAdapter::open(redex, channel, fold_fn)` with your own `State` struct + `RedexFold<State>` impl. The Tasks / Memories source is the reference template.
+- **Two restore semantics.** `CortexAdapter::open_from_snapshot` resumes the fold at `last_seq + 1`. The typed adapters' `open_from_snapshot` treat the snapshot as another store's: `last_seq` claims nothing about the destination log, so every event in that log folds on top of the restored state.
+- **Memory cost is `O(state_size)`, not `O(events)`.** Retention trim on the underlying RedEX file doesn't shrink the in-memory state — that's the fold's job (e.g., deleting a task removes it from state).
+- **`TasksAdapter` and `MemoriesAdapter` are concrete examples, not the whole CortEX surface.** Custom adapters (Rust only) land via `CortexAdapter::open` with your own `State` struct + `RedexFold<State>` impl. The tasks / memories source is the reference template.
 
 ---
 
@@ -273,7 +284,7 @@ let db = NetDb::builder(Redex::new()).origin(origin_hash).with_tasks().with_memo
 - **For the underlying log mechanics** (retention, replication, tail subscription) — see `redex.md`. CortEX sits on top.
 - **For read-your-writes details** (WriteToken construction, `applied_through_seq` vs. `folded_through_seq`, FoldStopped semantics, non-blocking poll) — see `dataforts.md` § Read-your-writes.
 - **For custom adapter authoring** — point at `net/crates/net/src/adapter/net/cortex/tasks/` and `cortex/memories/` as templates. The `CortexAdapter::open` + `RedexFold<State>` pair is the contract.
-- **For NetDB cross-binding semantics** — see `README.md` § NetDB.
+- **For NetDB, snapshots and restart behaviour** — see `net/crates/net/docs/STORAGE_AND_CORTEX.md`.
 
 ## Further reading
 

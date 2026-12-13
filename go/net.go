@@ -208,9 +208,48 @@ type PollResponse struct {
 
 // Stats contains event bus statistics.
 type Stats struct {
-	EventsIngested   uint64 `json:"events_ingested"`
-	EventsDropped    uint64 `json:"events_dropped"`
-	BatchesDispathed uint64 `json:"batches_dispatched"`
+	EventsIngested    uint64 `json:"events_ingested"`
+	EventsDropped     uint64 `json:"events_dropped"`
+	BatchesDispatched uint64 `json:"batches_dispatched"`
+
+	// BatchesDispathed is the original, misspelled name of
+	// BatchesDispatched. Net.Stats and Stats.UnmarshalJSON set both to the
+	// same value, and Stats.MarshalJSON writes it under
+	// `batches_dispatched` when BatchesDispatched is zero, so JSON read or
+	// written through the old name still carries the counter.
+	//
+	// Deprecated: use BatchesDispatched.
+	BatchesDispathed uint64 `json:"-"`
+}
+
+// statsWire is Stats without its JSON methods, so they can delegate to the
+// default encoding without recursing.
+type statsWire Stats
+
+// MarshalJSON encodes the batch counter under `batches_dispatched`, taken
+// from BatchesDispatched or, when that is zero, from the deprecated
+// BatchesDispathed. A Stats filled in through the old name therefore
+// encodes as it did before the rename. When both are set,
+// BatchesDispatched wins.
+func (s Stats) MarshalJSON() ([]byte, error) {
+	w := statsWire(s)
+	if w.BatchesDispatched == 0 {
+		w.BatchesDispatched = w.BatchesDispathed
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON decodes the stats and copies `batches_dispatched` into both
+// BatchesDispatched and the deprecated BatchesDispathed, so code that
+// unmarshals into Stats and reads the old name sees the real value.
+func (s *Stats) UnmarshalJSON(data []byte) error {
+	w := statsWire(*s)
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	w.BatchesDispathed = w.BatchesDispatched
+	*s = Stats(w)
+	return nil
 }
 
 // Net is a high-performance event bus handle.
@@ -638,11 +677,17 @@ func (bs *Net) Stats() (*Stats, error) {
 		return nil, errorFromCode(result)
 	}
 
+	return parseStats(buffer[:result])
+}
+
+// parseStats decodes the stats JSON. Stats.UnmarshalJSON fills the
+// deprecated alias, so code written against the misspelled field keeps
+// reading the real value.
+func parseStats(raw []byte) (*Stats, error) {
 	var stats Stats
-	if err := json.Unmarshal(buffer[:result], &stats); err != nil {
+	if err := json.Unmarshal(raw, &stats); err != nil {
 		return nil, fmt.Errorf("failed to parse stats: %w", err)
 	}
-
 	return &stats, nil
 }
 

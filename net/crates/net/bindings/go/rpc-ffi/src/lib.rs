@@ -3934,6 +3934,14 @@ pub extern "C" fn net_rpc_watch_tools(
         } else {
             Some(std::time::Duration::from_millis(interval_ms))
         };
+        // `watch_tools` spawns the substrate diff task, so it must run
+        // inside a tokio runtime context. The calling thread is a Go
+        // thread, not a tokio worker: without this the spawn panics with
+        // "there is no reactor running", which `panic = "abort"` turns
+        // into the death of the host process. The guard only scopes the
+        // spawn; the task then lives on the runtime's workers.
+        let runtime = runtime();
+        let _enter = runtime.enter();
         let watch = h.node.watch_tools(None, interval);
         let cancel = watch.cancel_handle();
         let boxed = Box::new(ToolWatchHandleC {

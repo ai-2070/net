@@ -2,15 +2,38 @@
 
 Read `../bindings.md` first. This page is only what is TypeScript-specific.
 
-## Package and import — `@net-mesh/core`, not the wrapper
+## Package and import — the factories, or the low-level classes
+
+The classes are implemented in `@net-mesh/core`. `@net-mesh/sdk` adds two
+**factories** that take an SDK `MeshNode` and return those same native objects
+(`net/crates/net/sdk-ts/src/payments.ts`):
+
+```ts
+import { createCapabilityGateway, createPaymentProvider } from '@net-mesh/sdk'
+
+const provider = createPaymentProvider(node, { statePath, unsafeDevMockFacilitator: true })
+const gw = createCapabilityGateway(node, { paymentPolicyPath, paymentProfile: 'production' })
+```
+
+A native constructor takes a native `NetMesh`, which an SDK `MeshNode` does not
+hand out — the factories resolve it and map **named options**
+(`PaymentProviderOptions`, `CapabilityGatewayOptions`; a signer is
+`{ address, sign }`) onto the positional constructor arguments below. Nothing is
+re-implemented: every method, document and refusal is the native one.
+
+`@net-mesh/sdk` also exports `setA2aOrgCaller`, a wrapper function that picks the
+native slot by target type (an SDK mesh, a raw mesh or a gateway), and
+re-exports the `CapabilityGateway` class, `a2aDocument` / `a2aU64`, and `classifyError` with `PaymentRefusedError`,
+`JournalOwnedElsewhereError` and `A2aInvalidArgumentError`. It does **not**
+export the `PaymentProvider` class, `buildPricingTerms` or `PaymentHttpClient` —
+import those from `@net-mesh/core`:
 
 ```ts
 import { CapabilityGateway, PaymentProvider, PaymentHttpClient, buildPricingTerms } from '@net-mesh/core'
 ```
 
-**`@net-mesh/sdk` contains no payments code.** `net/crates/net/sdk-ts/src/` has
-none of it. There is also no `@net-mesh/payments` package — the name is
-reserved and unpublished, and everything ships inside `@net-mesh/core`.
+There is no `@net-mesh/payments` package — the name is reserved and
+unpublished, and everything ships inside `@net-mesh/core`.
 
 Behind `payments`, `publish` and `payments-http` — all three in the
 default build. `payments-http` carries `HttpFacilitator`, so without it the
@@ -28,6 +51,7 @@ const gw = new CapabilityGateway(
   paymentSignerAddress, paymentSigner,                 // eip155: async (typedDataJson) => "0x..." (65-byte sig)
   paymentSignerSvmAddress, paymentSignerSvm,           // solana: async (intentJson) => base64 tx
   paymentSignerXrplAddress, paymentSignerXrpl,         // xrpl:   async (intentJson) => hex Payment blob
+  a2aPurchasePath,                                     // durable paid-A2A purchase store; needs paymentPolicyPath
 )
 await gw.search(query)                    // JSON string; capabilities[] each with requires_approval
 await gw.describe(capId)                  // JSON string; includes pricing_terms (null = free)

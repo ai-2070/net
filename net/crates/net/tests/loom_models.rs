@@ -811,7 +811,7 @@ fn gang_ordered_acquire_is_deadlock_free_and_all_or_none() {
 // composes TWO distinct mechanisms (review #3 corrected this model,
 // which previously conflated them into a single "higher epoch wins"
 // CAS — a displacement production does NOT perform):
-//   1. the FENCE (`FenceLedger::accept_active`) gates *ack-gathering*:
+//   1. the FENCE (`FenceLedger::accept`) gates *ack-gathering*:
 //      a replica acks iff `epoch >= highest_witnessed` (EQUAL allowed),
 //      then witnesses it — so a strictly-lower stale epoch can't reach
 //      quorum; and
@@ -849,7 +849,7 @@ fn pack(epoch: u64, leader: u64) -> u64 {
 /// mechanisms faithfully (review #3):
 ///
 /// 1. **Fence (the ack-gathering gate).** A replica acks iff `epoch >=
-///    highest_witnessed`, then witnesses it — `FenceLedger::accept_active`
+///    highest_witnessed`, then witnesses it — `FenceLedger::accept`
 ///    (equal epoch allowed; only a *strictly-lower* stale epoch is
 ///    refused). The single `fence` cell stands for the quorum's
 ///    collective fence; failing it means no quorum, so no commit.
@@ -1016,4 +1016,89 @@ fn boundary_claimed_after_allocation_can_exclude_an_earlier_reliable_send() {
 #[test]
 fn boundary_claimed_under_the_admission_lock_is_the_lowest_reliable_sequence() {
     boundary_model(SendHalf::admit);
+}
+
+// ─────────────────────────────────────────────────────────────
+// Model: one proposal per term at the replicas (GANG-10)
+//
+// Mirrors `FenceLedger::accept` in
+// `src/adapter/net/behavior/gang/quorum.rs`. The model above leans on
+// ONE shared reservation cell to stop a double-run; GANG-10 is the case
+// where that cell does not exist, because the two proposers' views of
+// the reservation fold diverged and each admitted itself. Then only the
+// replicas arbitrate. Each replica holds one proposal per island, and a
+// proposal is identified as production identifies it: by its holder AND
+// its acquisition (`FenceLedger::accept` compares both), packed
+// `(acquisition << 32) | holder`, 0 = none. A replica acks a ballot only
+// if it holds nothing or already holds that same proposal. Before the fix
+// a replica compared epochs alone, so at an EQUAL epoch both proposers
+// were acked by every replica.
+//
+// Invariants under every interleaving, over three replicas:
+// - two holders at one acquisition (the commit epoch): at most one
+//   collects a majority (2);
+// - ONE holder under two acquisitions (two pipelines on one node, or a
+//   stale proposal racing a fresh one): likewise at most one, so the
+//   holder alone never makes two proposals the same.
+// ─────────────────────────────────────────────────────────────
+
+/// A replica's accept: ack iff it holds no proposal, or holds this one.
+fn replica_accept(held: &AtomicU64, ballot: u64) -> bool {
+    match held.compare_exchange(FREE, ballot, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => true,
+        Err(current) => current == ballot,
+    }
+}
+
+/// Solicit every replica with `holder`'s proposal under `acquisition`;
+/// true iff a strict majority acked.
+fn propose(replicas: &[Arc<AtomicU64>], holder: u64, acquisition: u64) -> bool {
+    let ballot = pack(acquisition, holder);
+    let acks = replicas
+        .iter()
+        .filter(|held| replica_accept(held, ballot))
+        .count();
+    acks * 2 > replicas.len()
+}
+
+#[test]
+fn diverged_proposers_at_one_epoch_never_both_reach_a_majority() {
+    loom::model(|| {
+        let replicas: Vec<Arc<AtomicU64>> =
+            (0..3).map(|_| Arc::new(AtomicU64::new(FREE))).collect();
+        let a = {
+            let r = replicas.clone();
+            thread::spawn(move || propose(&r, 0xA, 2))
+        };
+        let b = {
+            let r = replicas.clone();
+            thread::spawn(move || propose(&r, 0xB, 2))
+        };
+        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        assert!(
+            !(a && b),
+            "two proposals at one epoch must never both reach a majority"
+        );
+    });
+}
+
+#[test]
+fn one_holder_under_two_acquisitions_never_reaches_two_majorities() {
+    loom::model(|| {
+        let replicas: Vec<Arc<AtomicU64>> =
+            (0..3).map(|_| Arc::new(AtomicU64::new(FREE))).collect();
+        let first = {
+            let r = replicas.clone();
+            thread::spawn(move || propose(&r, 0xA, 2))
+        };
+        let second = {
+            let r = replicas.clone();
+            thread::spawn(move || propose(&r, 0xA, 3))
+        };
+        let (first, second) = (first.join().unwrap(), second.join().unwrap());
+        assert!(
+            !(first && second),
+            "one holder's two acquisitions are two proposals: never both a majority"
+        );
+    });
 }

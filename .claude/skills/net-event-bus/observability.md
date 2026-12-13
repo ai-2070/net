@@ -65,7 +65,7 @@ in *content*, but the struct is Go-cased and one field is misspelled:
 |---|---|
 | `EventsIngested` | — |
 | `EventsDropped` | — |
-| `BatchesDispathed` | **sic** — missing the second `c`. `stats.BatchesDispatched` does not compile. |
+| `BatchesDispatched` | First shipped misspelled as `BatchesDispathed`. That name remains as a deprecated alias with the same value; a release from before the fix has only the misspelling. |
 
 The `json:` tags do carry the snake_case names, so a JSON round-trip looks like
 the C header; direct field access does not. `Stats()` also returns

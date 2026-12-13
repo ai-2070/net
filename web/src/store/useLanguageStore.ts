@@ -26,7 +26,25 @@ export interface LanguageState {
   language: Language;
   /** Null on a page with one reading for everyone. */
   renditions: RenditionLinks | null;
+  /** Publish (or, with null, withdraw) the current page's links. Also the
+   *  moment a `pending` language takes effect — see below. */
   setRenditions: (r: RenditionLinks | null) => void;
+  /** A language the reader chose by navigating away from a rendition page,
+   *  applied when that page's links are withdrawn or replaced.
+   *
+   *  Why it waits. Written immediately, the page being left would overrule it:
+   *  `RenditionLinks` re-adopts the URL's lens whenever the store disagrees, so
+   *  the new language would snap back before the navigation landed. Left to the
+   *  destination instead, it is lost whenever the destination does not adopt a
+   *  language — and the C pill on a projected spine page goes to a REGULAR page
+   *  in the `sdk/c` annex, which mounts no `RenditionLinks`. The reader then sat
+   *  on a C page with the dock still saying Python.
+   *
+   *  Applying it when the source page's links go away covers both: the old page
+   *  can no longer overrule it, and it no longer depends on the destination
+   *  doing anything. Not persisted — it means nothing outside one navigation. */
+  pending: Language | null;
+  setPending: (l: Language | null) => void;
   /** True once the client has resolved the real preference from URL /
    * localStorage. Gate first-paint-sensitive render on this so the server
    * and the client's first paint agree on DEFAULT_LANGUAGE. */
@@ -47,8 +65,15 @@ export const useLanguageStore = create<LanguageState>()(
       // (persist runs with skipHydration, so nothing loads before then).
       language: DEFAULT_LANGUAGE,
       renditions: null,
+      pending: null,
       hydrated: false,
-      setRenditions: (r: RenditionLinks | null) => set({ renditions: r }),
+      setRenditions: (r: RenditionLinks | null) =>
+        set((s) =>
+          s.pending === null
+            ? { renditions: r }
+            : { renditions: r, language: s.pending, pending: null },
+        ),
+      setPending: (l: Language | null) => set({ pending: l }),
       // persist auto-writes the new language to superjson storage on change.
       setLanguage: (l: Language) => set({ language: l }),
       hydrate: async () => {

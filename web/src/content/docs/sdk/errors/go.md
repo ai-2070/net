@@ -134,9 +134,10 @@ errors where they land.
 
 ### Recover a call
 
-Retry, hedge and circuit-breaker strategies apply as in the other bindings, and
-calling by tool or service name lets the mesh pick a provider so a substitutable
-capability fails over. The end-to-end patterns are in
+Go has no retry, hedge or circuit-breaker helper; write the loop yourself, and
+retry only the kinds that are safe to repeat. Calling by tool or service name
+still lets the mesh pick a provider, so a substitutable capability fails over.
+The patterns, and the other bindings' helpers, are in
 [Recover a Failed Workflow](/docs/guides/recover-failed-workflow).
 
 Next: back to [the SDK index](/docs/sdk/go).

@@ -4,8 +4,8 @@
 //! projections share — the [`ClaimRegistry`] — and composes all five
 //! projections behind a single surface the driver loop drives:
 //!   - **claim lifecycle:** [`on_running`](SchedulerBridge::on_running)
-//!     (`StepGate::Running`) / [`on_released`](SchedulerBridge::on_released)
-//!     (`release_step`) maintain the registry;
+//!     (`Acquired::Running`) / [`on_released`](SchedulerBridge::on_released)
+//!     (the `ClaimGuard` release) maintain the registry;
 //!   - **desired-down:** [`desired_intents`](SchedulerBridge::desired_intents)
 //!     merges Projection 1 + 2 into the `DaemonIntentUpdate`s to publish;
 //!   - **observed-up:**
@@ -103,6 +103,9 @@ pub struct SchedulerBridge {
     /// desired intents are now normalized through this binding.
     bindings: HashMap<TaskId, DaemonRef>,
     bound: HashMap<DaemonRef, TaskId>,
+    /// `Started` signals refused because their task was parked with no
+    /// claim (GANG-08).
+    refused_starts: u64,
 }
 
 impl SchedulerBridge {
@@ -112,20 +115,24 @@ impl SchedulerBridge {
     }
 
     /// Record that `task`'s step is now `Running` holding `claim` — call
-    /// when `drive_capability_step` returns `StepGate::Running(claim)`.
+    /// when `acquire_step` returns `Acquired::Running(guard)` (with `guard.claim()`).
     pub fn on_running(&mut self, task: TaskId, claim: ActiveClaim) {
         self.claims.insert(daemon_ref(task), claim);
     }
 
-    /// Clear `task`'s claim — call on `release_step`. Returns the
-    /// released claim, if any. Idempotent.
+    /// Clear `task`'s claim `claim` — call when its `ClaimGuard` releases
+    /// it, and also when `ClaimGuard::run` returns `ClaimedStep::Lost`: a
+    /// lost claim left here would let a late `Started` restart the parked
+    /// task with no claim (GANG-08). Returns whether it was cleared.
+    /// Idempotent, and only `claim` is cleared: a release reported late
+    /// for an earlier acquisition leaves a later one recorded (GANG-06).
     ///
     /// A pending crash failure is NOT cleared here: only
     /// [`Self::settle_failures`] does, once the failure is folded. A
     /// release arriving first would otherwise drop the failure while the
     /// task still read `Running`, losing its retry (GANG-03).
-    pub fn on_released(&mut self, task: TaskId) -> Option<ActiveClaim> {
-        self.claims.remove(&daemon_ref(task))
+    pub fn on_released(&mut self, task: TaskId, claim: &ActiveClaim) -> bool {
+        self.claims.release(&daemon_ref(task), claim)
     }
 
     /// A crashed task's failure was requested; `appended` says whether
@@ -154,7 +161,7 @@ impl SchedulerBridge {
         }
         for task in settled {
             self.failing.remove(&task);
-            self.on_released(task);
+            self.claims.remove(&daemon_ref(task));
         }
         retry.sort_unstable();
         retry
@@ -231,7 +238,14 @@ impl SchedulerBridge {
     }
 
     /// Map a daemon lifecycle signal to the workflow transition to apply
-    /// (Projection 3), or `None` for a system daemon / no-op signal. A
+    /// (Projection 3), or `None` for a system daemon, a no-op signal, or a
+    /// refused `Started` (one for a task parked `Waiting` or `Blocked` that
+    /// holds no claim; GANG-08, counted by
+    /// [`refused_starts`](Self::refused_starts)). A `Started` for a
+    /// `Submitted` task is confirmed with or without a claim, because the
+    /// bridge cannot tell which tasks need an exclusive resource: that
+    /// case is a known gap, and only `acquire_step` authorizes the step
+    /// itself. A
     /// signal that can't imply a transition (health / saturation reports,
     /// graceful exit) returns *before* the daemon→task map is built, so the
     /// common high-frequency signals cost nothing. For a transition-bearing
@@ -265,11 +279,44 @@ impl SchedulerBridge {
         if !signal_implies_transition(signal) {
             return None;
         }
-        if let Some(&task) = self.bound.get(daemon) {
+        let transition = if let Some(&task) = self.bound.get(daemon) {
             let map = HashMap::from([(daemon.clone(), task)]);
-            return apply_lifecycle(signal, daemon, &map);
+            apply_lifecycle(signal, daemon, &map)
+        } else {
+            apply_lifecycle(signal, daemon, &build_daemon_task_map(workflow))
+        };
+        // BUG_AUDIT_2026_11_14 GANG-08: a `Started` is an observation, not
+        // an authorization. A late or replayed one for a task parked
+        // `Waiting` (its acquisition failed) or `Blocked` (a dependency is
+        // unmet) used to make it `Running`, and the projection then asked
+        // for execution with no claim. Such a start is confirmed only while
+        // the task holds a claim. A task that is not parked (submitted, or
+        // already running) is confirmed as before: a task that needs no
+        // exclusive resource reaches `Running` this way. Known gap: the
+        // bridge cannot tell an exclusive task from one that is not, so a
+        // `Started` for a `Submitted` exclusive task is confirmed too,
+        // before `acquire_step` has taken its claim. Execution is still
+        // gated by the claim: only `acquire_step` hands out the guard.
+        if let Some(LifecycleTransition::ConfirmRunning(task)) = transition {
+            let parked = workflow
+                .get(task)
+                .is_some_and(|t| matches!(t.status, TaskStatus::Waiting | TaskStatus::Blocked));
+            if parked && self.claims.get(&daemon_ref(task)).is_none() {
+                self.refused_starts += 1;
+                tracing::debug!(
+                    task,
+                    "scheduler bridge: refused a start for a parked task holding no claim"
+                );
+                return None;
+            }
         }
-        apply_lifecycle(signal, daemon, &build_daemon_task_map(workflow))
+        transition
+    }
+
+    /// How many `Started` signals were refused because their task was
+    /// parked (`Waiting` or `Blocked`) and held no claim (GANG-08).
+    pub fn refused_starts(&self) -> u64 {
+        self.refused_starts
     }
 
     /// Gate a migration on the claim registry (Projection 5). `Ok` is the
@@ -299,12 +346,17 @@ mod tests {
         assert!(bridge.check_migration(d1.clone()).is_ok());
 
         // Running with a claim → vetoed.
-        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         assert!(bridge.check_migration(d1.clone()).is_err());
-        assert_eq!(bridge.claims().get(&d1).map(|c| c.island), Some(0xA0));
+        assert_eq!(bridge.claims().get(&d1).map(|c| c.island()), Some(0xA0));
 
         // Released → migratable again.
-        assert_eq!(bridge.on_released(1).map(|c| c.island), Some(0xA0));
+        assert!(
+            !bridge.on_released(1, &ActiveClaim::new(0xA0, 0)),
+            "a release of another acquisition clears nothing"
+        );
+        assert!(bridge.check_migration(d1.clone()).is_err());
+        assert!(bridge.on_released(1, &ActiveClaim::new(0xA0, 1)));
         assert!(bridge.check_migration(d1).is_ok());
     }
 
@@ -319,7 +371,7 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let mut bridge = SchedulerBridge::new();
-        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         let resolve = |island| (island == 0xA0).then_some(7);
 
         let intents = bridge.desired_intents(&wf.state().read(), resolve);
@@ -329,6 +381,46 @@ mod tests {
         assert_eq!(intents.len(), 2);
         assert_eq!(by_name["task/1"].node, Some(7));
         assert!(by_name["task/2"].node.is_none());
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-08: a late or replayed `Started` for a
+    /// task parked `Waiting` after a failed acquisition does not make it
+    /// `Running` while it holds no claim. Before the fix every `Started`
+    /// for a known task became `ConfirmRunning`.
+    #[tokio::test]
+    async fn a_started_signal_cannot_start_a_parked_task_without_a_claim() {
+        use std::time::Instant;
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x5C4E_DB31).await.unwrap();
+        wf.submit(1).unwrap();
+        let seq = wf.wait(1).unwrap(); // parked: its acquisition failed
+        wf.wait_for_seq(seq).await.unwrap();
+
+        let mut bridge = SchedulerBridge::new();
+        let started = DaemonLifecycleSignal::Started { at: Instant::now() };
+        assert_eq!(
+            bridge.lifecycle_transition(&started, &daemon_ref(1), &wf.state().read()),
+            None,
+            "a parked task without a claim is not started by an observation"
+        );
+        assert_eq!(bridge.refused_starts(), 1);
+
+        // Holding a claim, the same start is confirmed.
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
+        assert_eq!(
+            bridge.lifecycle_transition(&started, &daemon_ref(1), &wf.state().read()),
+            Some(LifecycleTransition::ConfirmRunning(1)),
+        );
+
+        // A task that is not parked (one needing no exclusive resource)
+        // still reaches Running through its daemon's start.
+        let seq = wf.submit(2).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+        assert_eq!(
+            bridge.lifecycle_transition(&started, &daemon_ref(2), &wf.state().read()),
+            Some(LifecycleTransition::ConfirmRunning(2)),
+        );
+        assert_eq!(bridge.refused_starts(), 1);
     }
 
     #[tokio::test]
@@ -408,9 +500,9 @@ mod tests {
         wf.wait_for_seq(seq).await.unwrap();
 
         let mut bridge = SchedulerBridge::new();
-        bridge.on_running(1, ActiveClaim { island: 0xA0 });
+        bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         bridge.on_fail_requested(1, false); // the append failed
-        bridge.on_released(1);
+        bridge.on_released(1, &ActiveClaim::new(0xA0, 1));
         assert_eq!(
             bridge.settle_failures(&wf.state().read()),
             vec![1],

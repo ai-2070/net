@@ -51,7 +51,7 @@ async fn driver_tick_publishes_and_a_crash_fails_the_task() {
     wf.wait_for_seq(seq).await.unwrap();
 
     let driver = SchedulerBridgeDriver::new(wf.clone(), mesh.clone(), handle.clone(), reader);
-    driver.on_running(1, ActiveClaim { island: 0xA0 });
+    driver.on_running(1, ActiveClaim::new(0xA0, 1));
 
     // tick(): one live task → one published intent; no peers → none down.
     let report = driver.tick();
@@ -93,7 +93,7 @@ async fn driver_tick_publishes_and_a_crash_fails_the_task() {
     // pin) until the failure is applied; the next tick then releases it.
     driver.tick();
     assert!(
-        driver.on_released(1).is_none(),
+        !driver.on_released(1, &ActiveClaim::new(0xA0, 1)),
         "the tick after the applied failure released the claim",
     );
 }
@@ -116,7 +116,7 @@ async fn tick_republishes_only_changed_intents() {
     wf.wait_for_seq(seq).await.unwrap();
 
     let driver = SchedulerBridgeDriver::new(wf.clone(), mesh, handle, reader);
-    driver.on_running(1, ActiveClaim { island: 0xA0 });
+    driver.on_running(1, ActiveClaim::new(0xA0, 1));
 
     // First tick publishes the one Running task's intent.
     assert_eq!(
@@ -161,7 +161,7 @@ async fn deleting_a_task_tears_down_its_daemon_then_goes_quiet() {
     wf.wait_for_seq(seq).await.unwrap();
 
     let driver = SchedulerBridgeDriver::new(wf.clone(), mesh, handle, reader);
-    driver.on_running(1, ActiveClaim { island: 0xA0 });
+    driver.on_running(1, ActiveClaim::new(0xA0, 1));
     assert_eq!(driver.tick().published, 1, "Run is published once");
 
     // Delete task 1 → next tick tears its orphaned daemon down with a Stop.
@@ -197,7 +197,7 @@ async fn spawn_loop_runs_until_shutdown_then_stops_cleanly() {
     wf.wait_for_seq(seq).await.unwrap();
 
     let driver = Arc::new(SchedulerBridgeDriver::new(wf.clone(), mesh, handle, reader));
-    driver.on_running(1, ActiveClaim { island: 0xA0 });
+    driver.on_running(1, ActiveClaim::new(0xA0, 1));
 
     // The loop keeps ticking on its own clock until shutdown.
     let loop_handle = driver.clone().spawn(Duration::from_millis(5));

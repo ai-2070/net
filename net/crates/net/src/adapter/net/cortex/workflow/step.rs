@@ -10,7 +10,7 @@
 //! *filter*, not a claim — a hint is never a hold).
 //!
 //! That contract is made **structural** here, not conventional:
-//! [`drive_capability_step`] takes only a [`WorkflowAdapter`] and a
+//! [`acquire_step`] takes only a [`WorkflowAdapter`] and a
 //! [`ClaimPipeline`] — it has no fold to touch, so a step *cannot*
 //! bypass Thunderdome by construction. The production pipeline
 //! ([`GangClaimPipeline`]) is the only thing wired to the reservation
@@ -18,24 +18,53 @@
 //! quorum-`Active`).
 
 use crate::adapter::net::behavior::fold::{
-    CapabilityFold, Fold, IslandId, IslandTopologyFold, JobId, NodeId, ReservationFold,
+    CapabilityFold, Fold, IslandId, IslandTopologyFold, JobId, NodeId, ReservationAnnouncement,
+    ReservationFold, SignedAnnouncement,
 };
 use crate::adapter::net::behavior::gang::{
-    commit_active, match_islands, release_island, single_island_claim, ActiveCommitOutcome,
-    ClaimError, ClaimOutcome, Claimant, Epoch, MatchCriteria, ReplicaCohort, ReplicaSet,
+    commit_active, match_islands, release_island, ActiveCommitOutcome, Ballot, ClaimError,
+    ClaimOutcome, Claimant, CommitRequest, Epoch, MatchCriteria, Proposal, QuorumTransport,
+    ReplicaCohort, ReplicaSet,
 };
 use crate::adapter::net::current_timestamp_micros;
 use crate::adapter::net::identity::EntityKeypair;
 
 use super::adapter::WorkflowAdapter;
-use super::types::TaskId;
+use super::types::{TaskId, TaskStatus};
 
-/// A held `Active` claim handle — proof a step may start its
-/// irreversible work on an exclusively-held capability (one island).
+/// A descriptor of a held `Active` claim: the island and the
+/// acquisition it was committed under (BUG_AUDIT_2026_11_14 GANG-06).
+///
+/// A descriptor grants nothing on its own. The claim is owned by its
+/// [`ClaimGuard`], the only thing that releases it, and the reservation
+/// fold frees an island only for a release naming its current
+/// acquisition, so a copy kept past its release cannot free a later
+/// acquisition of the same island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveClaim {
-    /// The island (exclusive resource) held in `Active`.
-    pub island: IslandId,
+    island: IslandId,
+    acquisition: u64,
+}
+
+impl ActiveClaim {
+    /// A descriptor for `island` under `acquisition` (the epoch the
+    /// claim was committed at).
+    pub fn new(island: IslandId, acquisition: u64) -> Self {
+        Self {
+            island,
+            acquisition,
+        }
+    }
+
+    /// The island (exclusive resource) held.
+    pub fn island(&self) -> IslandId {
+        self.island
+    }
+
+    /// The acquisition the claim was committed under.
+    pub fn acquisition(&self) -> u64 {
+        self.acquisition
+    }
 }
 
 /// The exclusive-capability requirement of a step. Per locked decision
@@ -75,11 +104,15 @@ pub enum ClaimResult {
 pub trait ClaimPipeline {
     /// Error type for a claim attempt (sign/apply-level failures,
     /// distinct from a clean [`ClaimResult::Rejected`]).
-    type Error;
+    type Error: Send;
 
     /// Hand `req` to Thunderdome's match→claim pipeline and report
-    /// whether an `Active` handle is now held.
-    fn claim(&mut self, req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error>;
+    /// whether an `Active` handle is now held. Asynchronous: the commit
+    /// waits for the island's replicas to vote.
+    fn claim(
+        &mut self,
+        req: &CapabilityRequirement,
+    ) -> impl std::future::Future<Output = Result<ClaimResult, Self::Error>> + Send;
 
     /// Release a previously-held [`ActiveClaim`], returning its island
     /// to the pool. The substrate *can* compensate here — unlike an
@@ -93,59 +126,152 @@ pub trait ClaimPipeline {
     /// [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL);
     /// on `Ok(false)` the exclusion is gone and the step must stop
     /// before anything else runs on the resource (GANG-01).
-    /// [`run_claimed_step`] does both.
+    /// [`ClaimGuard::run`] does both.
     ///
     /// The default holds forever, for pipelines whose claims do not
     /// expire.
-    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, Self::Error> {
+    fn renew(
+        &mut self,
+        claim: &ActiveClaim,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
         let _ = claim;
-        Ok(true)
+        std::future::ready(Ok(true))
     }
 }
 
-/// What [`drive_capability_step`] did with the task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepGate {
-    /// The capability is held; the task is now `Running` and may
-    /// execute its step. Carries the `Active` handle.
-    Running(ActiveClaim),
+/// What [`acquire_step`] did with the task.
+pub enum Acquired<'p, P: ClaimPipeline> {
+    /// The capability is held and the task is confirmed `Running`: the
+    /// step may execute. Carries the guard that owns the claim.
+    Running(ClaimGuard<'p, P>),
     /// The claim was rejected; the task is parked `Waiting` and will
     /// re-request on a later drive.
     Waiting,
+    /// The task was unknown or already settled, before or after the
+    /// claim. Nothing is held: a claim taken for it was released.
+    NotStartable,
 }
 
-/// Error from driving a capability-bearing step.
+impl<P: ClaimPipeline> std::fmt::Debug for Acquired<'_, P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Acquired::Running(guard) => f.debug_tuple("Running").field(guard).finish(),
+            Acquired::Waiting => f.write_str("Waiting"),
+            Acquired::NotStartable => f.write_str("NotStartable"),
+        }
+    }
+}
+
+/// How long [`acquire_step`] waits for the workflow fold to apply the
+/// task's `start` before it gives up, releases the claim and reports
+/// [`StepError::StartUnconfirmed`].
+pub const START_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Error from acquiring a capability-bearing step.
 #[derive(Debug)]
 pub enum StepError<E> {
     /// The claim pipeline errored.
     Pipeline(E),
     /// Writing the resulting task transition to the workflow chain
-    /// failed.
+    /// failed. Any claim taken for it was released.
     Workflow(super::super::error::CortexAdapterError),
+    /// Writing the task's `start` failed, and so did releasing the claim
+    /// taken for it. Both failures are kept: the claim lapses with its
+    /// reservation TTL.
+    Compensation {
+        /// Why the `start` append failed.
+        workflow: super::super::error::CortexAdapterError,
+        /// Why the release failed.
+        release: E,
+    },
+    /// The workflow fold did not apply the task's `start` (sequence
+    /// `seq`) within [`START_CONFIRM_TIMEOUT`], or its materializer
+    /// stopped. The claim was released.
+    ///
+    /// The `start` is already in the chain and applies whenever the
+    /// materializer catches up, so before the release a `wait` was
+    /// appended behind it: the chain applies in order, so the task ends
+    /// parked `Waiting`, not `Running` with no claim. `park` is that
+    /// append's failure, if it failed: the task may then still reach
+    /// `Running`, and the worker must park or fail it.
+    StartUnconfirmed {
+        /// The `start` append's sequence.
+        seq: u64,
+        /// Why the compensating `wait` append failed, if it did.
+        park: Option<super::super::error::CortexAdapterError>,
+    },
 }
 
-/// Drive a capability-bearing step: hand its requirement to `pipeline`
-/// and transition `task` accordingly — `Active` → `Running` (the step
-/// may execute), `Rejected` → `Waiting` (re-request later).
+/// Acquire a capability-bearing step: hand its requirement to
+/// `pipeline`, and move `task` to `Running` only once the claim is held
+/// and the start has really applied.
+///
+/// - **Pre-check.** An unknown or settled task is
+///   [`Acquired::NotStartable`] without a claim.
+/// - **Claim.** `Rejected` parks the task `Waiting`.
+/// - **Start, compensated (BUG_AUDIT_2026_11_14 GANG-04).** On `Active`
+///   the claim goes into its [`ClaimGuard`] first, then the `start` is
+///   appended. If the append fails, the claim is released before the
+///   error is returned; a failed release is returned with it
+///   ([`StepError::Compensation`]).
+/// - **Confirm (GANG-05).** An append that succeeded proves nothing on
+///   its own: the workflow fold ignores a transition for an unknown or
+///   settled task. The task is read back once the fold has applied the
+///   start, and only `Running` returns [`Acquired::Running`]. A task
+///   deleted or settled while the claim was taken gets its claim
+///   released and is `NotStartable`. A start not applied within
+///   [`START_CONFIRM_TIMEOUT`] is followed by a `wait`, so it can never
+///   leave the task `Running` once its claim is released
+///   ([`StepError::StartUnconfirmed`]).
 ///
 /// The task **never** touches a reservation fold here: this function
 /// has none to touch. The only path to an exclusive resource is
 /// through `pipeline`, so "a step can't bypass Thunderdome" is a
 /// property of the signature, not a discipline.
-pub fn drive_capability_step<P: ClaimPipeline>(
+pub async fn acquire_step<'p, P: ClaimPipeline>(
     wf: &WorkflowAdapter,
-    pipeline: &mut P,
+    pipeline: &'p mut P,
     task: TaskId,
     req: &CapabilityRequirement,
-) -> Result<StepGate, StepError<P::Error>> {
-    match pipeline.claim(req).map_err(StepError::Pipeline)? {
+) -> Result<Acquired<'p, P>, StepError<P::Error>> {
+    if !wf.get(task).is_some_and(|t| !t.status.is_terminal()) {
+        return Ok(Acquired::NotStartable);
+    }
+    match pipeline.claim(req).await.map_err(StepError::Pipeline)? {
         ClaimResult::Active(claim) => {
-            wf.start(task).map_err(StepError::Workflow)?;
-            Ok(StepGate::Running(claim))
+            let guard = ClaimGuard::new(pipeline, claim);
+            let seq = match wf.start(task) {
+                Ok(seq) => seq,
+                Err(workflow) => {
+                    return Err(match guard.release() {
+                        Ok(()) => StepError::Workflow(workflow),
+                        Err(release) => StepError::Compensation { workflow, release },
+                    });
+                }
+            };
+            match tokio::time::timeout(START_CONFIRM_TIMEOUT, wf.wait_for_seq(seq)).await {
+                Ok(Ok(())) => {}
+                // Timed out, or the materializer stopped. The `start` is
+                // still queued and would make the task `Running` with no
+                // claim once applied, so park the task behind it first:
+                // the chain applies in order, and the `wait` lands last.
+                // Then the guard is dropped on the way out, which
+                // releases the claim.
+                Ok(Err(_)) | Err(_) => {
+                    let park = wf.wait(task).err();
+                    return Err(StepError::StartUnconfirmed { seq, park });
+                }
+            }
+            if wf.get(task).map(|t| t.status) == Some(TaskStatus::Running) {
+                Ok(Acquired::Running(guard))
+            } else {
+                drop(guard);
+                Ok(Acquired::NotStartable)
+            }
         }
         ClaimResult::Rejected => {
             wf.wait(task).map_err(StepError::Workflow)?;
-            Ok(StepGate::Waiting)
+            Ok(Acquired::Waiting)
         }
     }
 }
@@ -183,68 +309,188 @@ pub struct GangClaimPipeline<'a> {
     /// counter plus a throwaway `Claimant` that was rebuilt (and reset
     /// to 1) on every commit (review #11).
     claimant: Claimant<'a>,
-    cohort: ReplicaCohort,
+    /// How this pipeline reaches the island's replicas: an in-process
+    /// cohort, or the live gang-quorum subprotocol on a mesh node.
+    quorum: std::sync::Arc<dyn QuorumTransport>,
     replica_set: ReplicaSet,
-    reachable: Vec<NodeId>,
+    reachable: Reachability,
     job: JobId,
+    /// Each committed acquisition still held: its epoch and the signed
+    /// reserve it was proposed on, so a renewal can be re-proposed to
+    /// a replica that no longer holds it.
+    live: std::collections::HashMap<IslandId, (Epoch, SignedAnnouncement<ReservationAnnouncement>)>,
+}
+
+/// An island's in-process replica fences, shared by the pipelines that
+/// propose to them. It is a [`QuorumTransport`].
+pub type SharedCohort = std::sync::Arc<parking_lot::Mutex<ReplicaCohort>>;
+
+/// The replicas of an island's set this node can reach right now: all of
+/// them when healthy, a subset in a partition. A cloneable handle, so
+/// whatever observes reachability can update it while a step runs and the
+/// next renewal sees the change.
+#[derive(Debug, Clone)]
+pub struct Reachability(std::sync::Arc<parking_lot::RwLock<Vec<NodeId>>>);
+
+impl Reachability {
+    /// Start with `reachable`.
+    pub fn new(reachable: Vec<NodeId>) -> Self {
+        Self(std::sync::Arc::new(parking_lot::RwLock::new(reachable)))
+    }
+
+    /// Replace the reachable set.
+    pub fn set(&self, reachable: Vec<NodeId>) {
+        *self.0.write() = reachable;
+    }
+
+    /// The reachable set now.
+    pub fn get(&self) -> Vec<NodeId> {
+        self.0.read().clone()
+    }
+}
+
+/// How many generations each [`fresh_start_generation`] block spans per
+/// microsecond of wall clock.
+const GENERATION_BLOCK: u64 = 1 << 10;
+
+/// A starting generation for a new [`GangClaimPipeline`]: the wall clock
+/// in microseconds times a block of 1024 generations, and at least one block
+/// above the last start handed out in this process.
+///
+/// Successive starts are therefore a block or more apart within a
+/// process, and a restarted process starts above every earlier one as
+/// long as the wall clock has moved forward across the restart. A
+/// pipeline signs a handful of generations per claim and one per
+/// renewal, far under a block per microsecond, so no pipeline's
+/// generations reach a later pipeline's start. Generations are
+/// acquisition numbers, so this keeps acquisitions unique per node
+/// without a durable counter. The product stays inside `u64` until the
+/// wall clock passes the year 2500.
+pub fn fresh_start_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let clock = current_timestamp_micros().saturating_mul(GENERATION_BLOCK);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let start = clock.max(last.saturating_add(GENERATION_BLOCK));
+        match LAST.compare_exchange_weak(last, start, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return start,
+            Err(seen) => last = seen,
+        }
+    }
 }
 
 impl<'a> GangClaimPipeline<'a> {
-    /// Build a pipeline for `job`, claiming over `ctx`, committing
-    /// `Active` against the island's `replica_set` (with `reachable`
-    /// the subset currently reachable — all of `set` when healthy; a
-    /// strict subset models a partition).
+    /// Build a pipeline for `job`, claiming over `ctx` and committing
+    /// `Active` against the island's `replica_set` through `quorum` (a
+    /// mesh node's live gang-quorum subprotocol in production: pass the
+    /// `MeshNode`). `reachable` is the live set of replicas this node can
+    /// solicit, all of `replica_set` when healthy.
+    ///
+    /// The starting generation comes from [`fresh_start_generation`]: a
+    /// block above every generation an earlier pipeline of this node can
+    /// have signed, in this process or a previous one. The acquisition is
+    /// a generation, so a new pipeline never reuses an earlier
+    /// acquisition number, and a delayed `Withdraw` or `Propose` of an
+    /// old claim cannot be mistaken for the new one at the replicas.
     pub fn new(
         ctx: GangClaimContext<'a>,
         replica_set: ReplicaSet,
-        reachable: Vec<NodeId>,
+        reachable: Reachability,
+        quorum: std::sync::Arc<dyn QuorumTransport>,
         job: JobId,
     ) -> Self {
-        Self::with_generation(ctx, replica_set, reachable, job, 1)
+        Self::with_quorum(
+            ctx,
+            replica_set,
+            reachable,
+            quorum,
+            job,
+            fresh_start_generation(),
+        )
     }
 
-    /// Like [`new`](Self::new) but seeds the starting generation/epoch.
+    /// Like [`new`](Self::new) with an explicit starting generation, for
+    /// a caller that keeps a durable per-island counter. The seed must be
+    /// above every generation this node has signed for the island, or
+    /// the fold's per-publisher anti-reorder refuses the pipeline's
+    /// reserves and acquisition numbers can repeat (review #4).
     ///
-    /// **Durability limitation (review #4):** the epoch rides the
-    /// reservation generation (locked decision 3), and the fence lives
-    /// in `cohort`, which [`new`](Self::new) builds fresh per pipeline.
-    /// So with the default seed of 1 the `→ Active` fence is only
-    /// self-consistent *within one pipeline's lifetime*: a restarted or
-    /// successor leader that builds a new pipeline restarts epochs at 1,
-    /// below what a prior leader drove the fence to, and (once the
-    /// cohort is durable/shared) would be fenced out — livelock. The
-    /// live Phase-D wiring must seed `start_generation` from a durable
-    /// per-island counter **and** share the cohort across leaders; this
-    /// constructor is the seam for the former.
-    pub fn with_generation(
+    /// `quorum` may also be a [`SharedCohort`]: in-process fences, which
+    /// arbitrate nothing between nodes and are only for tests and
+    /// simulation.
+    pub fn with_quorum(
         ctx: GangClaimContext<'a>,
         replica_set: ReplicaSet,
-        reachable: Vec<NodeId>,
+        reachable: Reachability,
+        quorum: std::sync::Arc<dyn QuorumTransport>,
         job: JobId,
         start_generation: u64,
     ) -> Self {
-        let cohort = ReplicaCohort::new(replica_set.members());
         let claimant =
             Claimant::with_generation(ctx.reservations, ctx.keypair, ctx.node_id, start_generation);
         Self {
             ctx,
             claimant,
-            cohort,
+            quorum,
             replica_set,
             reachable,
             job,
+            live: std::collections::HashMap::new(),
         }
+    }
+
+    /// The live reachability handle this pipeline proposes through.
+    pub fn reachability(&self) -> Reachability {
+        self.reachable.clone()
+    }
+
+    /// The proposal for the held acquisition `claim`, if this pipeline
+    /// still holds it.
+    fn proposal_for(&self, claim: &ActiveClaim) -> Option<Proposal> {
+        let (epoch, authority) = self.live.get(&claim.island)?;
+        (*epoch == claim.acquisition).then(|| Proposal {
+            ballot: Ballot {
+                island: claim.island,
+                epoch: *epoch,
+                holder: self.ctx.node_id,
+                acquisition: *epoch,
+            },
+            authority: authority.clone(),
+            proposer: self.ctx.keypair.entity_id().clone(),
+        })
     }
 
     fn next_gen(&mut self) -> u64 {
         self.claimant.next_gen()
+    }
+
+    /// Give back the `Reserved` this pipeline holds on `island`.
+    /// Best-effort: a no-op (`Lost`) if a takeover already stole it, and
+    /// a failed release lapses with the reservation TTL.
+    fn release_reserve(&mut self, island: IslandId) {
+        let gen = self.next_gen();
+        let _ = release_island(
+            self.ctx.reservations,
+            self.ctx.keypair,
+            self.ctx.node_id,
+            gen,
+            island,
+        );
+    }
+
+    /// [`release_reserve`](Self::release_reserve), then hand `err` back
+    /// for the caller to return.
+    fn abandon_reserve(&mut self, island: IslandId, err: ClaimError) -> ClaimError {
+        self.release_reserve(island);
+        err
     }
 }
 
 impl ClaimPipeline for GangClaimPipeline<'_> {
     type Error = ClaimError;
 
-    fn claim(&mut self, req: &CapabilityRequirement) -> Result<ClaimResult, ClaimError> {
+    async fn claim(&mut self, req: &CapabilityRequirement) -> Result<ClaimResult, ClaimError> {
         // [1] Match — read-only over capability + topology. The
         //     lifecycle stated the requirement; Thunderdome evaluates
         //     placement.
@@ -266,37 +512,79 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         let mut reserved = None;
         for island in islands {
             let gen = self.next_gen();
-            if single_island_claim(
+            let (outcome, authority) = crate::adapter::net::behavior::gang::reserve_island_signed(
                 self.ctx.reservations,
                 self.ctx.keypair,
                 self.ctx.node_id,
                 gen,
                 island,
                 until,
-            )? == ClaimOutcome::Won
-            {
-                reserved = Some(island);
+            )?;
+            if outcome == ClaimOutcome::Won {
+                reserved = Some((island, authority));
                 break;
             }
         }
-        let Some(island) = reserved else {
+        let Some((island, authority)) = reserved else {
             return Ok(ClaimResult::Rejected);
         };
 
-        // [3] Quorum-commit Active (the one CP edge). The epoch rides
-        //     the generation: take the next counter value, which is
-        //     strictly above the reserve's generation.
-        let epoch: Epoch = self.next_gen();
-        match commit_active(
+        // [3] Quorum-commit Active (the one CP edge), with the signed
+        //     reserve as the authority to propose. The epoch rides the
+        //     generation: take the next counter value, which is strictly
+        //     above the reserve's generation.
+        // A commit that errors (signing or applying the `Active`) gives
+        // the reserve back before the error returns, as a commit without
+        // quorum does: otherwise it blocks the island for its whole TTL.
+        let mut epoch: Epoch = self.next_gen();
+        let first = commit_active(
             &self.claimant,
-            &mut self.cohort,
+            self.quorum.as_ref(),
             &self.replica_set,
-            &self.reachable,
-            island,
-            self.job,
-            epoch,
-        )? {
-            ActiveCommitOutcome::Committed => Ok(ClaimResult::Active(ActiveClaim { island })),
+            &self.reachable.get(),
+            CommitRequest {
+                island,
+                job_id: self.job,
+                epoch,
+                authority: &authority,
+            },
+        )
+        .await;
+        let mut outcome = match first {
+            Ok(outcome) => outcome,
+            Err(err) => return Err(self.abandon_reserve(island, err)),
+        };
+        // GANG-07's recovery path: replicas that witnessed a later term
+        // refused this one and reported it. Holding the reserve, retry
+        // once above the highest reported term.
+        if let ActiveCommitOutcome::NoQuorum { highest, .. } = outcome {
+            if highest >= epoch {
+                self.claimant.advance_past(highest);
+                epoch = self.next_gen();
+                let retried = commit_active(
+                    &self.claimant,
+                    self.quorum.as_ref(),
+                    &self.replica_set,
+                    &self.reachable.get(),
+                    CommitRequest {
+                        island,
+                        job_id: self.job,
+                        epoch,
+                        authority: &authority,
+                    },
+                )
+                .await;
+                outcome = match retried {
+                    Ok(outcome) => outcome,
+                    Err(err) => return Err(self.abandon_reserve(island, err)),
+                };
+            }
+        }
+        match outcome {
+            ActiveCommitOutcome::Committed => {
+                self.live.insert(island, (epoch, authority));
+                Ok(ClaimResult::Active(ActiveClaim::new(island, epoch)))
+            }
             // No quorum (minority partition) or a takeover stole the
             // reserve: no Active, so the step is rejected and re-
             // requests. Release the reserve we still hold now rather
@@ -306,133 +594,257 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             // no-op (Lost) if a takeover already stole it, as on
             // LostReservation (review #14).
             ActiveCommitOutcome::NoQuorum { .. } | ActiveCommitOutcome::LostReservation => {
-                let gen = self.next_gen();
-                let _ = release_island(
-                    self.ctx.reservations,
-                    self.ctx.keypair,
-                    self.ctx.node_id,
-                    gen,
-                    island,
-                );
+                self.release_reserve(island);
                 Ok(ClaimResult::Rejected)
             }
         }
     }
 
     fn release(&mut self, claim: &ActiveClaim) -> Result<(), ClaimError> {
-        // CAS the island back to Free — the matching release for the
+        // Release this acquisition — the matching release for the
         // Active commit. Signed at the next generation so it can't be
-        // reordered behind the claim. A no-op at the fold if we no
-        // longer hold it (idempotent).
+        // reordered behind the claim. A no-op if we no longer hold this
+        // acquisition (idempotent), and never a release of a later one
+        // (GANG-06).
         let gen = self.next_gen();
-        release_island(
+        crate::adapter::net::behavior::gang::release_acquisition(
             self.ctx.reservations,
             self.ctx.keypair,
             self.ctx.node_id,
             gen,
-            claim.island,
+            claim.island(),
+            claim.acquisition,
         )?;
+        // And tell the replicas, so the island is open to the next
+        // proposer at once instead of after the lease.
+        if let Some(proposal) = self.proposal_for(claim) {
+            self.live.remove(&claim.island);
+            self.quorum
+                .withdraw(self.replica_set.members(), &proposal.ballot);
+        }
         Ok(())
     }
 
-    fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, ClaimError> {
-        // Heartbeat the Active entry at the next generation (GANG-01).
+    async fn renew(&mut self, claim: &ActiveClaim) -> Result<bool, ClaimError> {
+        // The renewal goes through the replicas first: the same proposal,
+        // re-acked by a majority (the execution fence). An owner cut off
+        // from its majority loses here, before any successor can be
+        // accepted.
+        let Some(proposal) = self.proposal_for(claim) else {
+            return Ok(false);
+        };
+        // A renewal short of a majority withdraws the ballot from the
+        // replicas that did ack it, inside `renew_through_quorum`.
+        let renewed = crate::adapter::net::behavior::gang::renew_through_quorum(
+            self.quorum.as_ref(),
+            &self.replica_set,
+            &self.reachable.get(),
+            &proposal,
+            self.ctx.reservations,
+        )
+        .await;
+        if !renewed {
+            self.live.remove(&claim.island);
+            return Ok(false);
+        }
+        // Then heartbeat the Active entry at the next generation (GANG-01).
         let gen = self.next_gen();
         let outcome = crate::adapter::net::behavior::gang::claim::renew_active_island(
             self.ctx.reservations,
             self.ctx.keypair,
             self.ctx.node_id,
             gen,
-            claim.island,
+            claim.island(),
             self.job,
+            claim.acquisition,
         )?;
+        if outcome != ClaimOutcome::Won {
+            // The replicas just re-acked a claim the fold no longer
+            // holds: withdraw it, so they do not block the island for a
+            // lease on this owner's behalf.
+            self.live.remove(&claim.island);
+            self.quorum
+                .withdraw(self.replica_set.members(), &proposal.ballot);
+        }
         Ok(outcome == ClaimOutcome::Won)
     }
 }
 
-/// Release a step's held `Active` claim — the matching *release* for
-/// [`drive_capability_step`]'s acquire. The worker MUST call this on
-/// every abnormal exit of a step that holds an island (`Failed`,
-/// cancelled, deleted, rewound past the acquiring step): the island is
-/// the substrate's to revoke, and an un-released claim is a stranded
-/// GPU (the audit's cross-cutting rule). Idempotent at the Thunderdome
-/// layer. Like [`drive_capability_step`] it touches no fold directly —
-/// the only path back to the resource is through `pipeline`.
-pub fn release_step<P: ClaimPipeline>(
-    pipeline: &mut P,
-    claim: &ActiveClaim,
-) -> Result<(), P::Error> {
-    pipeline.release(claim)
-}
-
-/// How [`run_claimed_step`] ended.
+/// How [`ClaimGuard::run`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimedStep<T> {
-    /// The step finished while the claim was still held. The worker
-    /// completes the task and releases the claim as usual.
+    /// The step finished while the claim was still held. The guard
+    /// still holds the claim: the worker completes the task and lets the
+    /// guard release it.
     Completed(T),
     /// A renewal found the claim gone. The step was dropped at that
     /// renewal, so it ran no further on the resource. A successor may
-    /// already hold the island: do not release it. The worker parks or
-    /// fails the task.
+    /// already hold the island, so the guard releases nothing. The
+    /// worker parks or fails the task, and clears the claim from
+    /// whatever recorded it, as it does after a release: for the
+    /// scheduler bridge that is `SchedulerBridgeDriver::on_released`. A
+    /// claim left in the bridge's registry would let a late `Started`
+    /// restart the parked task with no claim (GANG-08).
     Lost,
 }
 
-/// Run a step that holds `claim`, renewing the claim every
-/// [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL)
-/// until the step finishes (BUG_AUDIT_2026_11_14 GANG-01).
-///
-/// An `Active` reservation lapses
-/// [`ReservationFold::DEFAULT_TTL`](crate::adapter::net::behavior::fold::ReservationFold)
-/// after its last renewal, whatever the job's length. This is the
-/// component that owns a running claim and keeps it alive, so a worker
-/// does not have to drive [`ClaimPipeline::renew`] by hand.
-///
-/// The step is polled on the caller's task, beside the renewal timer.
-/// When a renewal reports the claim lost, the step future is dropped
-/// before anything else happens and [`ClaimedStep::Lost`] is returned.
-/// A renewal error drops the step too and is returned: the claim can
-/// no longer be confirmed, and running on without it is the overlap
-/// GANG-01 describes.
-///
-/// The step must yield. A future that blocks its thread for longer than
-/// the reservation TTL starves the timer and can outlive its claim; run
-/// blocking work on `spawn_blocking` and await it here.
-///
-/// Release stays with the worker, as for any step. The claim is
-/// borrowed, not owned: dropping this future (the step cancelled, or the
-/// worker's task aborted) stops the step and the renewals and leaves the
-/// claim held, and the worker releases it with [`release_step`] on that
-/// exit like any other abnormal one. Releasing here as well would release
-/// twice on the paths the worker already covers.
-pub async fn run_claimed_step<P, F>(
-    pipeline: &mut P,
-    claim: &ActiveClaim,
-    step: F,
-) -> Result<ClaimedStep<F::Output>, P::Error>
-where
-    P: ClaimPipeline,
-    F: std::future::Future,
-{
-    use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+/// Where a [`ClaimGuard`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardState {
+    /// The claim is held; dropping the guard releases it.
+    Held,
+    /// A renewal found the claim gone; there is nothing to release.
+    Lost,
+    /// [`ClaimGuard::release`] ran.
+    Released,
+}
 
-    let mut step = std::pin::pin!(step);
-    // The claim was just committed, so the first renewal is due one
-    // interval from now, not at once.
-    let mut renewals = tokio::time::interval_at(
-        tokio::time::Instant::now() + ACTIVE_RENEW_INTERVAL,
-        ACTIVE_RENEW_INTERVAL,
-    );
-    renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            out = &mut step => return Ok(ClaimedStep::Completed(out)),
-            _ = renewals.tick() => {
-                if !pipeline.renew(claim)? {
-                    return Ok(ClaimedStep::Lost);
+/// The one owner of a held exclusive claim (BUG_AUDIT_2026_11_14
+/// GANG-01; `GANG_CLAIM_GUARD_PLAN.md`).
+///
+/// A capability-bearing step used to be held together by a `Copy`
+/// [`ActiveClaim`] that nothing owned: renewing it was the worker's
+/// job, and so was releasing it on every exit. The guard owns the claim
+/// instead:
+///
+/// - [`run`](Self::run) runs a step while renewing the claim every
+///   [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL),
+///   and drops the step the moment a renewal finds the claim lost.
+/// - [`release`](Self::release) releases it and consumes the guard.
+/// - **Dropping a held guard releases the claim.** A cancelled step or
+///   an aborted worker task gives the island back at once instead of
+///   stranding it until the reservation TTL. A guard whose claim was
+///   lost releases nothing, because a successor may hold the island.
+///
+/// It is neither `Clone` nor `Copy`, and only the step driver makes
+/// one, so there is one guard per acquisition. A claim that spans steps
+/// lives as long as its guard: keep the guard and call `run` once per
+/// step.
+///
+/// The guard borrows the pipeline mutably, so the pipeline does nothing
+/// else while it holds a claim. [`GangClaimPipeline`] is built per job;
+/// several claims at once take several pipelines.
+#[must_use = "dropping a ClaimGuard releases the claim"]
+pub struct ClaimGuard<'p, P: ClaimPipeline> {
+    pipeline: &'p mut P,
+    claim: ActiveClaim,
+    state: GuardState,
+}
+
+impl<P: ClaimPipeline> std::fmt::Debug for ClaimGuard<'_, P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimGuard")
+            .field("claim", &self.claim)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'p, P: ClaimPipeline> ClaimGuard<'p, P> {
+    /// Take ownership of `claim`, just committed through `pipeline`.
+    fn new(pipeline: &'p mut P, claim: ActiveClaim) -> Self {
+        Self {
+            pipeline,
+            claim,
+            state: GuardState::Held,
+        }
+    }
+
+    /// The claim this guard holds, as a plain descriptor for readers
+    /// that only need the island (the scheduler bridge's registry and
+    /// projections). Releasing goes through the guard alone.
+    pub fn claim(&self) -> ActiveClaim {
+        self.claim
+    }
+
+    /// Whether the guard still counts the claim as held: no renewal has
+    /// found it lost and it has not been released.
+    ///
+    /// This is the guard's own record, not a check of the claim. Only
+    /// [`run`](Self::run) renews, so between `run` calls nothing does, and
+    /// a guard left idle for longer than the reservation TTL can report
+    /// `true` for a claim that has lapsed. The next `run` finds out at its
+    /// first renewal.
+    pub fn is_held(&self) -> bool {
+        self.state == GuardState::Held
+    }
+
+    /// Run `step` on the held resource, renewing the claim every
+    /// [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL)
+    /// until it finishes.
+    ///
+    /// An `Active` reservation lapses
+    /// [`ReservationFold::DEFAULT_TTL`](crate::adapter::net::behavior::fold::ReservationFold)
+    /// after its last renewal, whatever the job's length, so the step is
+    /// polled on the caller's task beside the renewal timer. When a
+    /// renewal reports the claim lost, the step future is dropped before
+    /// anything else happens, the guard is marked lost, and
+    /// [`ClaimedStep::Lost`] is returned. A renewal error drops the step
+    /// too and is returned: the claim can no longer be confirmed, and
+    /// running on without it is the overlap GANG-01 describes. The guard
+    /// still counts the claim as held after an error, so dropping it
+    /// releases the claim if it is still this node's.
+    ///
+    /// A guard that no longer holds its claim does not run the step.
+    ///
+    /// The step must yield. A future that blocks its thread for longer
+    /// than the reservation TTL starves the timer and can outlive its
+    /// claim; run blocking work on `spawn_blocking` and await it here.
+    pub async fn run<F>(&mut self, step: F) -> Result<ClaimedStep<F::Output>, P::Error>
+    where
+        F: std::future::Future,
+    {
+        use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+
+        if self.state != GuardState::Held {
+            return Ok(ClaimedStep::Lost);
+        }
+        let mut step = std::pin::pin!(step);
+        // The claim was committed or last renewed no longer ago than one
+        // interval, so the first renewal is due one interval from now.
+        let mut renewals = tokio::time::interval_at(
+            tokio::time::Instant::now() + ACTIVE_RENEW_INTERVAL,
+            ACTIVE_RENEW_INTERVAL,
+        );
+        renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut step => return Ok(ClaimedStep::Completed(out)),
+                _ = renewals.tick() => {
+                    if !self.pipeline.renew(&self.claim).await? {
+                        self.state = GuardState::Lost;
+                        return Ok(ClaimedStep::Lost);
+                    }
                 }
             }
+        }
+    }
+
+    /// Release the claim and consume the guard. A no-op for a claim
+    /// already lost.
+    pub fn release(mut self) -> Result<(), P::Error> {
+        if self.state != GuardState::Held {
+            return Ok(());
+        }
+        self.state = GuardState::Released;
+        self.pipeline.release(&self.claim)
+    }
+}
+
+impl<P: ClaimPipeline> Drop for ClaimGuard<'_, P> {
+    fn drop(&mut self) {
+        if self.state != GuardState::Held {
+            return;
+        }
+        self.state = GuardState::Released;
+        // A release is a local fold apply, so it can run here. `Drop`
+        // cannot return its error; the reservation TTL is the backstop.
+        if self.pipeline.release(&self.claim).is_err() {
+            tracing::warn!(
+                island = self.claim.island(),
+                "a dropped claim guard could not release its island; it lapses with its reservation TTL"
+            );
         }
     }
 }
@@ -494,7 +906,10 @@ mod tests {
     }
     impl ClaimPipeline for ForcedPipeline {
         type Error = std::convert::Infallible;
-        fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
+        async fn claim(
+            &mut self,
+            _req: &CapabilityRequirement,
+        ) -> Result<ClaimResult, Self::Error> {
             self.calls += 1;
             Ok(self.result)
         }
@@ -538,11 +953,14 @@ mod tests {
             calls: 0,
             releases: 0,
         };
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
         let seq = wf.wait(1).unwrap(); // flush + read
         wf.wait_for_seq(seq).await.unwrap();
 
-        assert_eq!(gate, StepGate::Waiting);
+        assert!(matches!(gate, Acquired::Waiting));
+        drop(gate);
         assert_eq!(
             pipeline.calls, 1,
             "the requirement is handed to the pipeline"
@@ -558,27 +976,211 @@ mod tests {
         submitted_task(&wf, 1).await;
 
         let mut pipeline = ForcedPipeline {
-            result: ClaimResult::Active(ActiveClaim { island: 0xA0 }),
+            result: ClaimResult::Active(ActiveClaim::new(0xA0, 1)),
             calls: 0,
             releases: 0,
         };
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
-        let seq = wf.start(1).unwrap();
-        wf.wait_for_seq(seq).await.unwrap();
+        {
+            let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+                .await
+                .unwrap();
 
-        assert_eq!(gate, StepGate::Running(ActiveClaim { island: 0xA0 }));
-        assert_eq!(wf.get(1).unwrap().status, TaskStatus::Running);
+            assert_eq!(wf.get(1).unwrap().status, TaskStatus::Running);
 
-        // Abnormal exit: the worker fails the step and MUST release the
-        // claim through the same seam (corrections cross-cutting rule).
-        if let StepGate::Running(claim) = gate {
-            release_step(&mut pipeline, &claim).unwrap();
+            // Abnormal exit: the worker fails the step and releases the
+            // claim through the guard (corrections cross-cutting rule).
+            let Acquired::Running(guard) = gate else {
+                panic!("expected the forced claim to run");
+            };
+            assert_eq!(guard.claim(), ActiveClaim::new(0xA0, 1));
+            guard.release().unwrap();
             wf.fail(1).unwrap();
         }
         assert_eq!(
             pipeline.releases, 1,
             "the held claim is released on abnormal exit"
         );
+    }
+
+    /// A pipeline that commits `Active` on 0xA0 and, while doing so, runs
+    /// `effect` against the workflow: the interleaving a real claim (a
+    /// quorum round trip) leaves room for.
+    struct InterleavedPipeline<'a> {
+        wf: &'a WorkflowAdapter,
+        effect: fn(&WorkflowAdapter),
+        calls: u32,
+        releases: u32,
+    }
+    impl ClaimPipeline for InterleavedPipeline<'_> {
+        type Error = std::convert::Infallible;
+        async fn claim(
+            &mut self,
+            _req: &CapabilityRequirement,
+        ) -> Result<ClaimResult, Self::Error> {
+            self.calls += 1;
+            (self.effect)(self.wf);
+            Ok(ClaimResult::Active(ActiveClaim::new(0xA0, 1)))
+        }
+        fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
+            self.releases += 1;
+            Ok(())
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-04: a `start` append that fails after
+    /// the claim committed releases the claim before the error returns.
+    /// Before the fix the error carried no claim and the island stayed
+    /// held until its TTL.
+    #[tokio::test]
+    async fn a_failed_start_releases_the_claim() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F1).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let mut pipeline = InterleavedPipeline {
+            wf: &wf,
+            effect: |wf| wf.close_for_test().unwrap(),
+            calls: 0,
+            releases: 0,
+        };
+
+        let result = acquire_step(&wf, &mut pipeline, 1, &requirement()).await;
+
+        assert!(
+            matches!(result, Err(StepError::Workflow(_))),
+            "the start append failed: {result:?}"
+        );
+        drop(result);
+        assert_eq!(pipeline.calls, 1);
+        assert_eq!(
+            pipeline.releases, 1,
+            "the claim taken for the failed start was released"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-05: a task deleted while its claim was
+    /// being taken is not started, and the claim goes back. Before the
+    /// fix the `start` append succeeded, the fold ignored it for the
+    /// unknown task, and the step was authorized anyway.
+    #[tokio::test]
+    async fn a_task_deleted_during_the_claim_is_not_started() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F2).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let mut pipeline = InterleavedPipeline {
+            wf: &wf,
+            effect: |wf| {
+                wf.delete(1).unwrap();
+            },
+            calls: 0,
+            releases: 0,
+        };
+
+        let acquired = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(acquired, Acquired::NotStartable),
+            "a deleted task must not be authorized: {acquired:?}"
+        );
+        drop(acquired);
+        assert_eq!(pipeline.releases, 1, "its claim was released");
+        assert!(wf.get(1).is_none());
+    }
+
+    /// A `start` the workflow fold never confirms is parked behind it
+    /// before the claim goes back. The `start` stays queued in the chain,
+    /// and before the fix releasing the claim left it to apply later and
+    /// make the task `Running` with no claim. Now a `wait` follows it, so
+    /// the task ends parked whenever the fold catches up.
+    ///
+    /// The fold is stalled by holding its state lock from another thread
+    /// past [`START_CONFIRM_TIMEOUT`] (so this test takes that long),
+    /// then let go, and the task's settled state is read once the fold
+    /// has applied everything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unconfirmed_start_is_parked_before_its_claim_is_released() {
+        /// Grants the claim after stalling the fold: a thread takes the
+        /// workflow state's write lock (after `acquire_step`'s pre-check
+        /// has read it) and keeps it until told to resume.
+        struct StallingPipeline {
+            state: std::sync::Arc<parking_lot::RwLock<super::super::state::WorkflowState>>,
+            staller: Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>)>,
+            releases: u32,
+        }
+        impl ClaimPipeline for StallingPipeline {
+            type Error = std::convert::Infallible;
+            async fn claim(
+                &mut self,
+                _req: &CapabilityRequirement,
+            ) -> Result<ClaimResult, Self::Error> {
+                let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+                let state = self.state.clone();
+                let handle = std::thread::spawn(move || {
+                    let _held = state.write();
+                    locked_tx.send(()).unwrap();
+                    let _ = resume_rx.recv();
+                });
+                locked_rx.recv().unwrap();
+                self.staller = Some((handle, resume_tx));
+                Ok(ClaimResult::Active(ActiveClaim::new(0xA0, 1)))
+            }
+            fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
+                self.releases += 1;
+                Ok(())
+            }
+        }
+
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F4).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let mut pipeline = StallingPipeline {
+            state: wf.state(),
+            staller: None,
+            releases: 0,
+        };
+
+        let outcome = acquire_step(&wf, &mut pipeline, 1, &requirement()).await;
+        let seq = match &outcome {
+            Err(StepError::StartUnconfirmed { seq, park: None }) => *seq,
+            other => panic!("the fold was stalled past the timeout: {other:?}"),
+        };
+        drop(outcome);
+        assert_eq!(pipeline.releases, 1, "the claim was released");
+
+        // Let the fold catch up: the queued start applies, and so does
+        // the `wait` appended right behind it.
+        let (staller, resume) = pipeline.staller.take().unwrap();
+        resume.send(()).unwrap();
+        staller.join().unwrap();
+        wf.wait_for_seq(seq + 1).await.unwrap();
+        assert_eq!(
+            wf.get(1).unwrap().status,
+            TaskStatus::Waiting,
+            "the late start must not leave the task Running without its claim"
+        );
+    }
+
+    /// An unknown task is not startable, and no claim is taken for it.
+    #[tokio::test]
+    async fn an_unknown_task_takes_no_claim() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00F3).await.unwrap();
+        let mut pipeline = InterleavedPipeline {
+            wf: &wf,
+            effect: |_| {},
+            calls: 0,
+            releases: 0,
+        };
+
+        let acquired = acquire_step(&wf, &mut pipeline, 9, &requirement())
+            .await
+            .unwrap();
+
+        assert!(matches!(acquired, Acquired::NotStartable));
+        drop(acquired);
+        assert_eq!(pipeline.calls, 0, "no claim for a task that is not there");
     }
 
     #[test]
@@ -594,6 +1196,117 @@ mod tests {
     }
 
     // --- production pipeline over real Thunderdome folds ---
+
+    /// A pipeline over a fresh in-process cohort of `set`'s replicas,
+    /// starting at generation 1.
+    fn in_process<'a>(
+        ctx: GangClaimContext<'a>,
+        set: ReplicaSet,
+        reachable: Vec<NodeId>,
+        job: JobId,
+    ) -> GangClaimPipeline<'a> {
+        in_process_at(ctx, set, reachable, job, 1)
+    }
+
+    /// [`in_process`] starting at `start_generation`.
+    fn in_process_at<'a>(
+        ctx: GangClaimContext<'a>,
+        set: ReplicaSet,
+        reachable: Vec<NodeId>,
+        job: JobId,
+        start_generation: u64,
+    ) -> GangClaimPipeline<'a> {
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(set.members())));
+        GangClaimPipeline::with_quorum(
+            ctx,
+            set,
+            Reachability::new(reachable),
+            cohort,
+            job,
+            start_generation,
+        )
+    }
+
+    /// Successive starting generations are a block apart, even when the
+    /// wall clock has not moved between them.
+    #[test]
+    fn fresh_start_generations_are_a_block_apart() {
+        let first = fresh_start_generation();
+        let second = fresh_start_generation();
+        assert!(second >= first + GENERATION_BLOCK, "{first} then {second}");
+    }
+
+    /// A pipeline built after another on the same node never reuses its
+    /// acquisition number, so a delayed `Withdraw` of the earlier claim
+    /// cannot clear the later one at the replicas. Before the fix every
+    /// pipeline built with `new` started at generation 1, so the two
+    /// claims could carry the same `(holder, acquisition)` and the stale
+    /// withdraw dropped the live lease.
+    #[tokio::test]
+    async fn a_later_pipeline_never_reuses_an_acquisition() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        let leader = EntityKeypair::generate();
+        let ln = leader.entity_id().node_id();
+        let pipeline = || {
+            GangClaimPipeline::new(
+                GangClaimContext {
+                    capability: &caps,
+                    topology: &topo,
+                    reservations: &res,
+                    keypair: &leader,
+                    node_id: ln,
+                },
+                ReplicaSet::new([1, 2, 3]),
+                Reachability::new(vec![1, 2, 3]),
+                cohort.clone(),
+                42,
+            )
+        };
+        async fn claim(p: &mut GangClaimPipeline<'_>) -> ActiveClaim {
+            match p.claim(&requirement()).await.unwrap() {
+                ClaimResult::Active(c) => c,
+                ClaimResult::Rejected => panic!("three replicas commit the claim"),
+            }
+        }
+
+        let mut earlier = pipeline();
+        let first = claim(&mut earlier).await;
+        earlier.release(&first).unwrap();
+        drop(earlier);
+        let mut later = pipeline();
+        let second = claim(&mut later).await;
+        assert!(
+            second.acquisition() > first.acquisition(),
+            "acquisitions {} then {}",
+            first.acquisition(),
+            second.acquisition()
+        );
+
+        // A Withdraw of the earlier claim, delayed until now.
+        let stale = Ballot {
+            island: 0xA0,
+            epoch: first.acquisition(),
+            holder: ln,
+            acquisition: first.acquisition(),
+        };
+        cohort.lock().withdraw(&[1, 2, 3], &stale);
+        for replica in [1, 2, 3] {
+            assert_eq!(
+                cohort.lock().held(replica, 0xA0),
+                Some((ln, second.acquisition())),
+                "the later claim's lease survives the stale withdraw"
+            );
+        }
+    }
 
     fn new_fold<K: FoldKind>() -> Fold<K> {
         Fold::with_sweep_interval(Duration::ZERO)
@@ -669,7 +1382,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -686,23 +1399,26 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D3).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
-        let seq = wf.start(1).unwrap();
-        wf.wait_for_seq(seq).await.unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
 
-        assert_eq!(gate, StepGate::Running(ActiveClaim { island: 0xA0 }));
+        match &gate {
+            Acquired::Running(guard) => assert_eq!(guard.claim().island(), 0xA0),
+            _ => panic!("expected the claim to commit Active"),
+        }
         assert_eq!(wf.get(1).unwrap().status, TaskStatus::Running);
         // The island is held in Active by the leader — through
         // Thunderdome, the only path that touched the reservation fold.
         assert!(matches!(
             res.query(ReservationQuery::State(0xA0))[0].1,
-            ReservationState::Active { holder, .. } if holder == ln
+            ReservationState::Activated { holder, .. } if holder == ln
         ));
     }
 
     /// Cross-cutting rule, end-to-end over real Thunderdome folds: a
     /// step acquires an island in `Active`, then on an abnormal exit
-    /// `release_step` returns it to `Free` — the held GPU goes back to
+    /// releasing the guard returns it to `Free` — the held GPU goes back to
     /// the pool (no stranded hardware).
     #[tokio::test]
     async fn gang_pipeline_release_returns_the_island_to_free() {
@@ -716,7 +1432,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -733,22 +1449,23 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D6).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
-        let claim = match gate {
-            StepGate::Running(c) => c,
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
+        let guard = match gate {
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
         };
         // Held in Active.
         assert!(matches!(
             res.query(ReservationQuery::State(0xA0))[0].1,
-            ReservationState::Active { .. }
+            ReservationState::Activated { .. }
         ));
 
-        // Abnormal exit → release through the seam → island Free.
-        release_step(&mut pipeline, &claim).unwrap();
-        assert_eq!(
-            res.query(ReservationQuery::State(0xA0))[0].1,
-            ReservationState::Free,
+        // Abnormal exit → release through the guard → island Free.
+        guard.release().unwrap();
+        assert!(
+            res.query(ReservationQuery::State(0xA0))[0].1.is_free(),
             "released island returns to the pool",
         );
     }
@@ -765,7 +1482,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -782,11 +1499,13 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D4).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
         let seq = wf.wait(1).unwrap();
         wf.wait_for_seq(seq).await.unwrap();
 
-        assert_eq!(gate, StepGate::Waiting);
+        assert!(matches!(gate, Acquired::Waiting));
         assert_eq!(wf.get(1).unwrap().status, TaskStatus::Waiting);
         // A rejected step leaves NOTHING reserved — no leaked hold.
         assert!(res.query(ReservationQuery::State(0xA0)).is_empty());
@@ -808,7 +1527,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -825,10 +1544,11 @@ mod tests {
         let wf = WorkflowAdapter::open(&redex, 0x0F10_00D5).await.unwrap();
         submitted_task(&wf, 1).await;
 
-        let gate = drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap();
-        assert_eq!(
-            gate,
-            StepGate::Waiting,
+        let gate = acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap();
+        assert!(
+            matches!(gate, Acquired::Waiting),
             "minority side can't reach Active → step waits"
         );
         // Never Active — no compute starts (the Thunderdome guarantee).
@@ -837,7 +1557,7 @@ mod tests {
         // on this island while the step is parked Waiting (review #14).
         let state = res.query(ReservationQuery::State(0xA0));
         assert!(
-            state.is_empty() || matches!(state[0].1, ReservationState::Free),
+            state.is_empty() || state[0].1.is_free(),
             "minority reserve released (Free), never left Reserved or leaked Active: {state:?}",
         );
     }
@@ -856,7 +1576,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -868,46 +1588,49 @@ mod tests {
             vec![1, 2, 3],
             42,
         );
-        let redex = Redex::new();
-        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E1).await.unwrap();
-        submitted_task(&wf, 1).await;
-        let claim = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap() {
-            StepGate::Running(c) => c,
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        let claim = match pipeline.claim(&requirement()).await.unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("expected the claim to commit Active"),
         };
-        assert!(pipeline.renew(&claim).unwrap(), "a held claim renews");
-        release_step(&mut pipeline, &claim).unwrap();
+        assert!(pipeline.renew(&claim).await.unwrap(), "a held claim renews");
+        pipeline.release(&claim).unwrap();
         assert!(
-            !pipeline.renew(&claim).unwrap(),
+            !pipeline.renew(&claim).await.unwrap(),
             "a released claim cannot be renewed"
         );
     }
 
-    // --- GANG-01: run_claimed_step owns the running claim ---
+    // --- GANG-01: the claim guard owns the running claim ---
 
     /// Renewal double: answers each `renew` from `script` in turn (then
-    /// `Ok(true)` forever) and counts the calls.
+    /// `Ok(true)` forever) and counts renewals and releases.
     struct RenewScript {
         script: std::collections::VecDeque<Result<bool, &'static str>>,
         renewals: u32,
+        releases: u32,
     }
     impl RenewScript {
         fn new(script: impl IntoIterator<Item = Result<bool, &'static str>>) -> Self {
             Self {
                 script: script.into_iter().collect(),
                 renewals: 0,
+                releases: 0,
             }
         }
     }
     impl ClaimPipeline for RenewScript {
         type Error = &'static str;
-        fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
+        async fn claim(
+            &mut self,
+            _req: &CapabilityRequirement,
+        ) -> Result<ClaimResult, Self::Error> {
             unreachable!("the step already holds its claim")
         }
         fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
-            unreachable!("run_claimed_step never releases")
+            self.releases += 1;
+            Ok(())
         }
-        fn renew(&mut self, _claim: &ActiveClaim) -> Result<bool, Self::Error> {
+        async fn renew(&mut self, _claim: &ActiveClaim) -> Result<bool, Self::Error> {
             self.renewals += 1;
             self.script.pop_front().unwrap_or(Ok(true))
         }
@@ -940,6 +1663,28 @@ mod tests {
         }
     }
 
+    /// A pipeline over real Thunderdome folds, for `leader`, holding
+    /// nothing yet.
+    fn gang_pipeline<'a>(
+        caps: &'a Fold<CapabilityFold>,
+        topo: &'a Fold<IslandTopologyFold>,
+        res: &'a Fold<ReservationFold>,
+        leader: &'a EntityKeypair,
+    ) -> GangClaimPipeline<'a> {
+        in_process(
+            GangClaimContext {
+                capability: caps,
+                topology: topo,
+                reservations: res,
+                keypair: leader,
+                node_id: leader.entity_id().node_id(),
+            },
+            ReplicaSet::new([1, 2, 3]),
+            vec![1, 2, 3],
+            42,
+        )
+    }
+
     /// GANG-01: a step that runs past the reservation TTL is renewed
     /// every interval for as long as it runs. Before the fix nothing in
     /// the shipped code renewed a running claim, so its exclusion lapsed
@@ -949,40 +1694,43 @@ mod tests {
         use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
 
         let mut pipeline = RenewScript::new([]);
-        let claim = ActiveClaim { island: 0xA0 };
+        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim::new(0xA0, 1));
         let started = tokio::time::Instant::now();
-        let outcome = run_claimed_step(&mut pipeline, &claim, async {
-            tokio::time::sleep(Duration::from_secs(35)).await;
-            7
-        })
-        .await
-        .unwrap();
+        let outcome = guard
+            .run(async {
+                tokio::time::sleep(Duration::from_secs(35)).await;
+                7
+            })
+            .await
+            .unwrap();
 
         assert_eq!(outcome, ClaimedStep::Completed(7));
+        assert!(guard.is_held(), "a completed step keeps its claim");
         assert_eq!(started.elapsed(), Duration::from_secs(35));
+        guard.release().unwrap();
         assert_eq!(
             pipeline.renewals,
             (35 / ACTIVE_RENEW_INTERVAL.as_secs()) as u32,
             "one renewal per elapsed interval, none at the start"
         );
+        assert_eq!(pipeline.releases, 1);
     }
 
     /// GANG-01: when a renewal finds the claim gone, the step stops at
-    /// that renewal and makes no further progress.
+    /// that renewal and makes no further progress. The guard then
+    /// releases nothing, because a successor may hold the island.
     #[tokio::test(start_paused = true)]
     async fn a_lost_claim_stops_the_step_at_once() {
         let mut pipeline = RenewScript::new([Ok(true), Ok(false)]);
-        let claim = ActiveClaim { island: 0xA0 };
         let progress = std::sync::atomic::AtomicU32::new(0);
         let dropped = DropFlag::default();
         let started = tokio::time::Instant::now();
 
-        let outcome = run_claimed_step(&mut pipeline, &claim, endless_step(&progress, &dropped))
-            .await
-            .unwrap();
+        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim::new(0xA0, 1));
+        let outcome = guard.run(endless_step(&progress, &dropped)).await.unwrap();
 
         assert_eq!(outcome, ClaimedStep::Lost);
-        assert_eq!(pipeline.renewals, 2);
+        assert!(!guard.is_held());
         assert_eq!(started.elapsed(), Duration::from_secs(20));
         assert!(
             dropped.is_set(),
@@ -995,6 +1743,17 @@ mod tests {
             at_loss,
             "the step runs no further once its claim is lost"
         );
+        assert_eq!(
+            guard.run(async { 1 }).await.unwrap(),
+            ClaimedStep::Lost,
+            "a guard that lost its claim runs nothing"
+        );
+        drop(guard);
+        assert_eq!(pipeline.renewals, 2);
+        assert_eq!(
+            pipeline.releases, 0,
+            "dropping a guard whose claim was lost signs no release"
+        );
     }
 
     /// GANG-01: a renewal that errors cannot confirm the claim, so the
@@ -1002,11 +1761,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_renewal_error_stops_the_step() {
         let mut pipeline = RenewScript::new([Err("sign failed")]);
-        let claim = ActiveClaim { island: 0xA0 };
         let progress = std::sync::atomic::AtomicU32::new(0);
         let dropped = DropFlag::default();
 
-        let err = run_claimed_step(&mut pipeline, &claim, endless_step(&progress, &dropped))
+        let mut guard = ClaimGuard::new(&mut pipeline, ActiveClaim::new(0xA0, 1));
+        let err = guard
+            .run(endless_step(&progress, &dropped))
             .await
             .unwrap_err();
 
@@ -1029,48 +1789,393 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E2).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let mut guard = match acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap()
+        {
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
+        };
+        let island = guard.claim().island();
+        let acquisition = guard.claim().acquisition();
+
+        let started = tokio::time::Instant::now();
+        let dropped = DropFlag::default();
+        let outcome = guard
+            .run(async {
+                let _guard = dropped.guard();
+                // Renewed once while still held (t = 10 s).
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                // The island leaves this holder (as a lapse would).
+                crate::adapter::net::behavior::gang::release_acquisition(
+                    &res,
+                    &leader,
+                    ln,
+                    1_000,
+                    island,
+                    acquisition,
+                )
+                .unwrap();
+                std::future::pending::<()>().await
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, ClaimedStep::Lost);
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+        assert!(dropped.is_set());
+    }
+
+    /// Whether `island` is free (or was never claimed) in `res`.
+    fn is_free(res: &Fold<ReservationFold>, island: IslandId) -> bool {
+        let state = res.query(ReservationQuery::State(island));
+        state.is_empty() || state[0].1.is_free()
+    }
+
+    /// The guard plan's slice G1: dropping a held guard frees its island
+    /// at once. Before the guard, an `ActiveClaim` that went out of scope
+    /// released nothing, and the island stayed held until its
+    /// reservation TTL.
+    #[tokio::test]
+    async fn dropping_a_held_guard_frees_the_island_at_once() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let leader = EntityKeypair::generate();
+        let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E3).await.unwrap();
+        submitted_task(&wf, 1).await;
+
+        let guard = match acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap()
+        {
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
+        };
+        assert!(!is_free(&res, 0xA0), "held while the guard lives");
+        drop(guard);
+        assert!(is_free(&res, 0xA0), "the dropped guard released the island");
+    }
+
+    /// The guard plan's slice G1: cancelling a running step (here, a
+    /// deadline dropping the future that owns the guard, as an aborted
+    /// worker task would) frees the island at once.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_running_step_frees_the_island() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let leader = EntityKeypair::generate();
+        let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E4).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let guard = match acquire_step(&wf, &mut pipeline, 1, &requirement())
+            .await
+            .unwrap()
+        {
+            Acquired::Running(g) => g,
+            _ => panic!("expected the claim to commit Active"),
+        };
+
+        let progress = std::sync::atomic::AtomicU32::new(0);
+        let dropped = DropFlag::default();
+        let worker = async move {
+            let mut guard = guard;
+            guard.run(endless_step(&progress, &dropped)).await
+        };
+        let timed_out = tokio::time::timeout(Duration::from_secs(25), worker).await;
+
+        assert!(timed_out.is_err(), "the step never finishes on its own");
+        assert!(
+            is_free(&res, 0xA0),
+            "the cancelled worker's guard released the island"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-06 over the real gang pipeline: acquire
+    /// A, release A, acquire B on the same island, then run a delayed or
+    /// duplicate release of a copy of A, through the same pipeline and
+    /// through a second one on the same node. B stays held. Before the
+    /// fix the release named only the island, so it freed B while B's
+    /// step ran.
+    #[tokio::test]
+    async fn a_release_left_over_from_an_earlier_acquisition_cannot_free_a_later_one() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let leader = EntityKeypair::generate();
+        let mut pipeline = gang_pipeline(&caps, &topo, &res, &leader);
+        async fn claim(p: &mut GangClaimPipeline<'_>) -> ActiveClaim {
+            match p.claim(&requirement()).await.unwrap() {
+                ClaimResult::Active(c) => c,
+                ClaimResult::Rejected => panic!("expected the claim to commit Active"),
+            }
+        }
+
+        let a = claim(&mut pipeline).await;
+        pipeline.release(&a).unwrap();
+        assert!(is_free(&res, 0xA0));
+        let b = claim(&mut pipeline).await;
+        assert_eq!(a.island(), b.island());
+        assert_ne!(a.acquisition(), b.acquisition());
+
+        pipeline.release(&a).unwrap();
+        assert!(!is_free(&res, 0xA0), "a stale release of A must not free B");
+
+        let mut second = in_process_at(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
                 reservations: &res,
                 keypair: &leader,
-                node_id: ln,
+                node_id: leader.entity_id().node_id(),
             },
             ReplicaSet::new([1, 2, 3]),
             vec![1, 2, 3],
             42,
+            1_000,
         );
-        let redex = Redex::new();
-        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E2).await.unwrap();
-        submitted_task(&wf, 1).await;
-        let claim = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap() {
-            StepGate::Running(c) => c,
-            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        second.release(&a).unwrap();
+        assert!(
+            !is_free(&res, 0xA0),
+            "nor through a second pipeline on the same node"
+        );
+
+        pipeline.release(&b).unwrap();
+        assert!(is_free(&res, 0xA0), "B's own release frees it");
+    }
+
+    /// GANG-07's recovery path over the real gang pipeline: replicas that
+    /// witnessed a later term refuse the holder's ordinary epoch and
+    /// report that term; the pipeline, holding the reserve, retries once
+    /// above it and commits. Before, the per-pipeline epoch counter was
+    /// simply below every fence, and the claim was refused for good.
+    #[tokio::test]
+    async fn a_holder_refused_for_a_stale_term_recovers_above_the_reported_one() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let leader = EntityKeypair::generate();
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        for replica in [1, 2, 3] {
+            cohort.lock().witness(replica, 0xA0, 50);
+        }
+        let mut pipeline = pipeline_on(&caps, &topo, &res, &leader, &cohort);
+
+        let claim = match pipeline.claim(&requirement()).await.unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("the holder must recover above the reported term"),
         };
+        assert!(claim.acquisition() > 50, "{claim:?}");
+        assert!(!is_free(&res, 0xA0));
+    }
 
-        let started = tokio::time::Instant::now();
-        let dropped = DropFlag::default();
-        let outcome = run_claimed_step(&mut pipeline, &claim, async {
-            let _guard = dropped.guard();
-            // Renewed once while still held (t = 10 s).
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            // The island leaves this holder (as a lapse would).
-            crate::adapter::net::behavior::gang::release_island(
-                &res,
-                &leader,
-                ln,
-                1_000,
-                claim.island,
-            )
+    // --- G6: renewal through the quorum is the execution fence ---
+
+    /// The plan's no-overlap bound: an owner cut off from its majority
+    /// stops by its last good renewal plus the renewal interval plus the
+    /// ack timeout, which must stay well inside the lease a replica gives
+    /// that last renewal.
+    #[test]
+    fn the_renewal_budget_fits_well_inside_the_lease() {
+        use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+        use crate::adapter::net::behavior::gang::{ACK_TIMEOUT, ACTIVE_LEASE};
+        assert!(
+            (ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT) * 2 <= ACTIVE_LEASE,
+            "renew interval {ACTIVE_RENEW_INTERVAL:?} + ack timeout {ACK_TIMEOUT:?} must stay \
+             well inside the lease {ACTIVE_LEASE:?}"
+        );
+    }
+
+    /// A pipeline for `leader` over its own view `res` of the reservation
+    /// fold, proposing to the shared `cohort`.
+    fn pipeline_on<'a>(
+        caps: &'a Fold<CapabilityFold>,
+        topo: &'a Fold<IslandTopologyFold>,
+        res: &'a Fold<ReservationFold>,
+        leader: &'a EntityKeypair,
+        cohort: &SharedCohort,
+    ) -> GangClaimPipeline<'a> {
+        GangClaimPipeline::with_quorum(
+            GangClaimContext {
+                capability: caps,
+                topology: topo,
+                reservations: res,
+                keypair: leader,
+                node_id: leader.entity_id().node_id(),
+            },
+            ReplicaSet::new([1, 2, 3]),
+            Reachability::new(vec![1, 2, 3]),
+            cohort.clone(),
+            42,
+            1,
+        )
+    }
+
+    /// The guard plan's slice G6: an owner cut off from its replicas'
+    /// majority loses its claim at its next renewal and drops its step,
+    /// and a successor proposing to that majority is accepted only once
+    /// the lease from the owner's last ack has run out, so the two never
+    /// run at once. Before, a renewal only heartbeated the owner's own
+    /// fold entry: a node cut off from the replicas renewed forever.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_cut_off_from_its_majority_stops_before_a_successor_starts() {
+        use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+        use crate::adapter::net::behavior::gang::{ACK_TIMEOUT, ACTIVE_LEASE};
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        // Two owners whose views of the reservation fold diverged: only
+        // the replicas arbitrate between them.
+        let (view_a, view_b) = (new_fold::<ReservationFold>(), new_fold::<ReservationFold>());
+        let (a, b) = (EntityKeypair::generate(), EntityKeypair::generate());
+        let mut owner = pipeline_on(&caps, &topo, &view_a, &a, &cohort);
+        let mut successor = pipeline_on(&caps, &topo, &view_b, &b, &cohort);
+        let reach = owner.reachability();
+
+        let t0 = tokio::time::Instant::now();
+        let claim = match owner.claim(&requirement()).await.unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("the owner commits first"),
+        };
+        let mut guard = ClaimGuard::new(&mut owner, claim);
+        let outcome = guard
+            .run(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                reach.set(vec![]); // partitioned away from every replica
+                std::future::pending::<()>().await
+            })
+            .await
             .unwrap();
-            std::future::pending::<()>().await
-        })
-        .await
-        .unwrap();
-
+        let stopped = t0.elapsed();
         assert_eq!(outcome, ClaimedStep::Lost);
-        assert_eq!(started.elapsed(), Duration::from_secs(20));
-        assert!(dropped.is_set());
+        assert!(
+            stopped <= ACTIVE_RENEW_INTERVAL + ACK_TIMEOUT,
+            "the cut-off owner stopped at {stopped:?}"
+        );
+        drop(guard);
+
+        assert!(
+            matches!(
+                successor.claim(&requirement()).await.unwrap(),
+                ClaimResult::Rejected
+            ),
+            "inside the owner's lease the replicas refuse a successor"
+        );
+        tokio::time::sleep_until(t0 + ACTIVE_LEASE + std::time::Duration::from_secs(1)).await;
+        assert!(
+            matches!(
+                successor.claim(&requirement()).await.unwrap(),
+                ClaimResult::Active(_)
+            ),
+            "after the lease the successor is accepted"
+        );
+        assert!(
+            stopped < ACTIVE_LEASE,
+            "the owner stopped before the successor started"
+        );
+    }
+
+    /// A renewal that reaches only a minority withdraws the ballot from
+    /// the replicas that did ack it. The owner stops on that renewal, so
+    /// before the fix those partial acks held the island for a whole
+    /// lease on behalf of nobody.
+    #[tokio::test]
+    async fn a_renewal_short_of_a_majority_withdraws_its_partial_acks() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        let view = new_fold::<ReservationFold>();
+        let a = EntityKeypair::generate();
+        let mut owner = pipeline_on(&caps, &topo, &view, &a, &cohort);
+
+        let claim = match owner.claim(&requirement()).await.unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("three replicas commit the claim"),
+        };
+        for replica in [1, 2, 3] {
+            assert!(cohort.lock().held(replica, 0xA0).is_some());
+        }
+
+        owner.reachability().set(vec![1]);
+        assert!(
+            !owner.renew(&claim).await.unwrap(),
+            "one replica of three is no majority"
+        );
+        assert_eq!(
+            cohort.lock().held(1, 0xA0),
+            None,
+            "the replica that acked the failed renewal was told to drop it"
+        );
+        assert!(
+            cohort.lock().held(2, 0xA0).is_some(),
+            "an unreached replica keeps the lease until it runs out"
+        );
+    }
+
+    /// The guard plan's slice G6: a released acquisition is withdrawn at
+    /// the replicas, so a successor is accepted at once rather than after
+    /// the lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_opens_the_island_to_a_successor_at_once() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        let (view_a, view_b) = (new_fold::<ReservationFold>(), new_fold::<ReservationFold>());
+        let (a, b) = (EntityKeypair::generate(), EntityKeypair::generate());
+        let mut owner = pipeline_on(&caps, &topo, &view_a, &a, &cohort);
+        let mut successor = pipeline_on(&caps, &topo, &view_b, &b, &cohort);
+
+        let claim = match owner.claim(&requirement()).await.unwrap() {
+            ClaimResult::Active(c) => c,
+            ClaimResult::Rejected => panic!("the owner commits first"),
+        };
+        ClaimGuard::new(&mut owner, claim).release().unwrap();
+        assert!(
+            matches!(
+                successor.claim(&requirement()).await.unwrap(),
+                ClaimResult::Active(_)
+            ),
+            "the released island is open to the next proposer at once"
+        );
     }
 }

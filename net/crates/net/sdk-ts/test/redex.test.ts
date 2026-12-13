@@ -60,6 +60,39 @@ describe('Redex.openFile', () => {
     });
     expect(file.len()).toBe(0n);
   });
+
+  // Retention is not applied on append. Until sweepRetention existed, a cap
+  // set here was never enforced on an unreplicated channel: the binding
+  // accepted the option and nothing ever acted on it.
+  it('sweepRetention enforces a cap that append leaves alone', async () => {
+    const redex = new Redex();
+    const open = (name: string) => {
+      const file = redex.openFile(name, { retentionMaxEvents: 2n });
+      for (let i = 0; i < 5; i++) file.append(Buffer.from("e" + i));
+      return file;
+    };
+    const retained = (file: ReturnType<typeof open>) =>
+      file.readRange(0n, 1000n).map((e) => e.seq);
+
+    const a = open('sdk/sweep/a');
+    const b = open('sdk/sweep/b');
+    expect(retained(a)).toHaveLength(5);
+
+    await a.sweepRetention();
+    expect(retained(a)).toEqual([3n, 4n]);
+    expect(retained(b)).toHaveLength(5);
+
+    // The manager sweeps every open file.
+    await redex.sweepRetention();
+    expect(retained(b)).toEqual([3n, 4n]);
+  });
+
+  it('sweepRetention leaves a file with no cap untouched', async () => {
+    const file = new Redex().openFile('sdk/sweep/uncapped');
+    for (let i = 0; i < 5; i++) file.append(Buffer.from('x'));
+    await file.sweepRetention();
+    expect(file.readRange(0n, 1000n)).toHaveLength(5);
+  });
 });
 
 describe('RedexFile.tail — AsyncIterable', () => {

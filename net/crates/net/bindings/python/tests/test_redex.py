@@ -5,6 +5,8 @@ sync `RedexTailIter` lifecycle. Mirrors the vitest and Rust SDK
 redex suites.
 """
 
+import asyncio
+import inspect
 import threading
 import time
 
@@ -172,6 +174,82 @@ def test_retention_options_accepted() -> None:
         retention_max_age_ms=60_000,
     )
     assert len(file) == 0
+
+
+def _capped(redex: Redex, name: str) -> RedexFile:
+    file = redex.open_file(name, retention_max_events=2)
+    for i in range(5):
+        file.append(f"e{i}".encode())
+    return file
+
+
+def _retained(file: RedexFile) -> list[int]:
+    return [e.seq for e in file.read_range(0, 1000)]
+
+
+def test_sweep_retention_enforces_a_cap_that_append_leaves_alone() -> None:
+    # Retention is not applied on append. Until sweep_retention existed, a
+    # cap set here was never enforced on an unreplicated channel: the
+    # binding accepted the kwarg and nothing ever acted on it.
+    redex = Redex()
+    a = _capped(redex, "test/sweep/a")
+    b = _capped(redex, "test/sweep/b")
+    assert len(_retained(a)) == 5
+
+    a.sweep_retention()
+    assert _retained(a) == [3, 4]
+    assert len(_retained(b)) == 5
+
+    # The manager sweeps every open file.
+    redex.sweep_retention()
+    assert _retained(b) == [3, 4]
+
+
+def test_sweep_retention_leaves_an_uncapped_file_untouched() -> None:
+    file = Redex().open_file("test/sweep/uncapped")
+    for _ in range(5):
+        file.append(b"x")
+    file.sweep_retention()
+    assert len(_retained(file)) == 5
+
+
+def test_len_is_the_retained_count_not_the_next_seq() -> None:
+    # `len(f)` counts retained events. After a sweep it falls below the
+    # next sequence, so `read_range(0, len(f))` misses the newest events;
+    # the appended seq (`read_range` is half-open, so `seq + 1`) is the
+    # bound that reads through the latest append.
+    file = Redex().open_file("test/len-vs-seq", retention_max_events=2)
+    for i in range(4):
+        file.append(f"e{i}".encode())
+    file.sweep_retention()
+    seq = file.append(b"e4")
+    assert seq == 4
+    assert len(file) == 3
+    assert [e.seq for e in file.read_range(0, len(file))] == [2]
+    assert [e.seq for e in file.read_range(0, seq + 1)] == [2, 3, 4]
+
+
+def test_async_sweep_retention_is_awaitable_and_enforces_the_cap(tmp_path) -> None:
+    # The async sibling must not run the sweep on the event-loop thread:
+    # compacting a persistent file is disk I/O. It returns an awaitable
+    # (the sweep runs on a worker thread), so calling it without `await`
+    # sweeps nothing. A persistent file exercises the compaction path.
+    from net import AsyncRedexFile
+
+    redex = Redex(persistent_dir=str(tmp_path))
+    file = redex.open_file("test/sweep/async", persistent=True, retention_max_events=2)
+    for i in range(5):
+        file.append(f"e{i}".encode())
+    af = AsyncRedexFile(file)
+
+    async def _run() -> None:
+        pending = af.sweep_retention()
+        assert inspect.isawaitable(pending)
+        assert await pending is None
+
+    asyncio.run(_run())
+    assert _retained(file) == [3, 4]
+    file.close()
 
 
 def test_replicated_open_file_runs_on_the_mesh_runtime():

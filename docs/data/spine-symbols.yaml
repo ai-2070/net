@@ -128,3 +128,294 @@ pages:
          RpcKindNoRoute, RpcKindCodecEncode, RpcKindCodecDecode,
          RpcKindTransport, RpcKindUnknown, ErrBackpressure, ErrTokenExpired,
          GroupError, AppError, NrpcTypedBadRequest]
+
+# Guides that carry every language inline, as adjacent fences rendered as one
+# tabbed block (see "Code in several languages" in web/README.md).
+#
+# Same evidence level as the spine above, with one stricter rule: a symbol on a
+# `go` row must appear inside a ```go fence of that page, not merely somewhere
+# in the file. These pages hold four languages side by side, so a whole-file
+# search would pass a Go row on the strength of the Rust block next to it.
+#
+# Rows list what a snippet names. A field napi renames on the way out
+# (`heartbeat_ms` in the binding, `heartbeatMs` in TypeScript) resolves under
+# neither spelling and is left off rather than listed in a form no reader types.
+#
+# A row lists names that identify an API. A bare common word (`close`, `start`,
+# `build`, `Free`) is left off even when it is a real method: some file in
+# every binding has that word, so listing it proves nothing about this one. The
+# checker holds the list (GENERIC) and refuses those names on an inline row.
+inline:
+  start/quickstart:
+    rust: [EventBus, EventBusConfig, ConsumeRequest, Filter, AdapterConfig,
+      NetAdapterConfig, StaticKeypair, events_ingested, events_dispatched,
+      events_dropped]
+    typescript: [NetNode, create, emit, eventsIngested, eventsDropped, rawBytes,
+      generateNetKeypair, publicKey, peerPublicKey]
+    python: [NetNode, emit, events_ingested, events_dropped, generate_net_keypair,
+      public_key, mesh_bind, mesh_peer, mesh_psk, mesh_role, mesh_peer_public_key]
+    go: [NetConfig, IngestRaw, PollWith, PollOptions, EventsIngested, EventsDropped,
+      Events, GenerateNetKeypair, BindAddr, PeerAddr, PSK, Role, PeerPublicKey,
+      PublicKey]
+  guides/mesh-streams:
+    rust: [MeshBuilder, Reliability, StreamConfig, open_stream, with_reliability,
+      with_window_bytes, send_on_stream, SdkError, Backpressure, NotConnected,
+      send_with_retry, send_blocking, stream_stats]
+    typescript: [MeshNode, create, openStream, sendOnStream, sendWithRetry,
+      sendBlocking, streamStats, BackpressureError, NotConnectedError]
+    python: [MeshNode, open_stream, send_on_stream, send_with_retry, send_blocking,
+      stream_stats, BackpressureError, NotConnectedError]
+    go: [NewMeshNode, MeshConfig, OpenStream, StreamConfig, WindowBytesOf,
+      SendWithRetry, SendBlocking, StreamStats, ErrBackpressure, ErrNotConnected]
+  guides/discover-and-invoke:
+    rust: [CapabilityFilter, find_nodes, MeshBuilder, CallOptions, CallOptionsTyped,
+      Codec, serve_rpc_typed, call_typed, list_tools, watch_tools]
+    typescript: [MeshNode, findNodes, call, listTools, watchTools]
+    python: [MeshNode, find_nodes, call, list_tools, watch_tools]
+    go: [CapabilityFilter, FindNodes, MeshConfig, NewMeshNode, NewMeshRpc,
+      NewTypedMeshRpc, TypedServe, TypedCall, WatchTools, WatchOptions]
+  guides/durable-logs:
+    rust: [Redex, with_persistent_dir, RedexFileConfig, with_persistent,
+      with_fsync_policy, FsyncPolicy, EveryN, ChannelName, open_file, append_batch,
+      read_range, with_retention_max_bytes, with_retention_max_age, ReplicationConfig,
+      PlacementStrategy, with_factor, with_heartbeat_ms, with_replication,
+      enable_replication, try_sweep_retention]
+    typescript: [Redex, openFile, appendBatch, readRange, enableReplication,
+      persistentDir, persistent, fsyncEveryN, retentionMaxBytes, retentionMaxAgeMs,
+      replication, factor, sweepRetention]
+    python: [Redex, open_file, append_batch, read_range, enable_replication,
+      persistent_dir, persistent, fsync_every_n, retention_max_bytes,
+      retention_max_age_ms, replication, replication_factor, replication_heartbeat_ms,
+      sweep_retention]
+    go: [NewRedex, OpenFile, RedexFileConfig, ReadRange, EnableReplication,
+      RedexReplicationConfig, Persistent, FsyncEveryN, RetentionMaxBytes,
+      RetentionMaxAgeMs, Replication, Factor, HeartbeatMs, SweepRetention]
+  guides/event-bus:
+    rust: [EventBus, EventBusConfig, AdapterConfig, BatchConfig, BackpressureMode,
+      NetAdapterConfig, initiator, num_shards, batch, backpressure_mode, RawEvent,
+      from_bytes, ingest_raw, ConsumeRequest, filter, shards, Filter, next_id,
+      events_ingested, events_dropped, events_dispatched, start_scaling_monitor,
+      manual_scale_up, manual_scale_down, RedisAdapterConfig, SubscribeOpts, subscribe,
+      limit, raw_str]
+    typescript: [NetNode, create, emit, emitBuffer, nextId, eventsIngested,
+      eventsDropped, subscribe]
+    python: [NetNode, emit, emit_raw, next_id, events_ingested, events_dropped,
+      subscribe]
+    go: [NetConfig, IngestRaw, PollWith, PollOptions, NextID, Events, EventsIngested,
+      EventsDropped]
+  guides/private-capabilities:
+    rust: [install_org_authority, install_provider_grant_audience, OrgAccess, OrgCaller,
+      is_same_org, serve_org, serve_org_streaming, serve_org_client_stream,
+      serve_org_duplex, OrgCredentials, from_parts, org, call, call_streaming,
+      call_client_stream, call_duplex, into_split]
+    typescript: [installOrgAuthority, installProviderGrantAudience, OrgAccess, serveOrg,
+      serveOrgStreaming, serveOrgClientStream, serveOrgDuplex, OrgCredentials, create,
+      OrgClient, bind, call, callStreaming, callClientStream, callDuplex]
+    python: [install_org_authority, install_provider_grant_audience, serve_org_typed,
+      serve_org_streaming, serve_org_client_stream, serve_org_duplex, OrgCredentials,
+      TypedOrgClient, OrgClient, bind, call, call_streaming, call_client_stream,
+      call_duplex, finish_sending]
+    go: [InstallOrgAuthority, InstallProviderGrantAudience, ServeOrg, ServeOrgStreaming,
+      ServeOrgClientStream, ServeOrgDuplex, OrgAccessGranted, OrgAccessSameOrg,
+      OrgCaller, IsSameOrg, ActingOrg, TypedResponseSink, TypedRequestStream,
+      NewOrgCredentials, OrgCredentialsConfig, NewOrgClient, OrgCall, CallStreaming,
+      CallClientStream, CallDuplex, ErrStreamDone]
+  guides/nrpc:
+    rust: [Codec, CallOptions, CallOptionsTyped, CallOptionsExt, ResponseSinkTyped,
+      RpcCallEvent, RpcObserver, RetryPolicy, ToolEvent, metadata_for, serve_rpc_typed,
+      call_service_typed, call_typed, serve_rpc_streaming_typed, call_streaming_typed,
+      call_client_stream_typed, call_duplex_typed, into_split, finish_sending,
+      with_where, node_arc, reserve_cancel_token, cancel, set_rpc_observer,
+      rpc_metrics_snapshot, call_typed_with_retry, list_tools, call_tool,
+      serve_tool_streaming, call_tool_streaming, to_openai_tool, lower_openai_tool_call]
+    typescript: [TypedMeshRpc, callService, call, serveStreaming, callStreaming,
+      callClientStream, callDuplex, intoSplit, tagKey, whereHeader, setObserver,
+      metricsSnapshot, RetryPolicy, callWithRetry, serveTool, descriptorFrom,
+      addToolCapabilitiesToAnnounce, announceCapabilities, listTools, callTool,
+      serveToolStreaming, callToolStreaming, ToolEvent, openai, toOpenaiTool,
+      lowerOpenaiToolCall]
+    python: [TypedMeshRpc, call_service, call, serve_streaming, call_streaming,
+      call_client_stream, call_duplex, into_split, tag_key, where_header, Cancellable,
+      RpcCancelledError, set_observer, metrics_snapshot, RetryPolicy, call_with_retry,
+      serve_tool, descriptor_for, add_tool_capabilities_to_announce,
+      announce_capabilities, list_tools, call_tool, serve_tool_streaming,
+      call_tool_streaming, openai, to_openai_tool, lower_openai_tool_call]
+    go: [NewMeshRpc, NewTypedMeshRpc, TypedServe, TypedCallService, TypedCall,
+      TypedServeStreaming, TypedResponseSink, TypedCallStreaming, StreamOptions,
+      TypedCallClientStream, ClientStreamOptions, TypedCallDuplex, DuplexOptions,
+      SetObserver, RpcCallEvent, MetricsSnapshot, DescriptorFor, ToolOptions,
+      RegisterTool, AddToolCapabilitiesToAnnounce, CapabilitySetWire, CapabilitySet,
+      ToolDescriptor, AnnounceCapabilities, ListTools, CallTool, RegisterStreamingTool,
+      ToolEvent, ToolEventDelta, ToolEventResult, ToolEventProgress, ToolEventError,
+      CallToolStreaming, ToOpenAITool, LowerOpenAIToolCall]
+  guides/dataforts:
+    rust: [MeshBlobAdapter, serve_blob_transfer, store_blob_reader,
+      fetch_blob_discovered, fetch_blob, BlobRef, Encoding, store_dir, fetch_dir,
+      publish_with_blob, BlobDurability, pin, small_hash, encode, decode, node]
+    typescript: [createMeshBlobAdapter, Redex, BlobRef, serveBlobTransfer, store,
+      fetchBlobDiscovered, fetchBlob, storeDir, fetchDir, emit, encode, fromEncoded]
+    python: [MeshBlobAdapter, BlobRef, Redex, serve_blob_transfer, store,
+      fetch_blob_discovered, fetch_blob, store_dir, fetch_dir, emit, encode,
+      from_encoded]
+    go: [NewRedex, NewMeshBlobAdapter, ServeBlobTransfer, BlobRefHash,
+      FetchBlobDiscovered, FetchBlob, StoreDir, FetchDir]
+  guides/agent-to-agent:
+    rust: [TaskExecutor, TaskBrief, CancelToken, TaskRegistry, serve_a2a,
+      with_context_refs, with_task_id, with_service, submit_task, task_status,
+      cancel_task, describe_a2a, serve_a2a_configured, A2aAdmissionJournal,
+      A2aServicePolicy, A2aServiceConfig, with_payment, with_journal, handles, store,
+      EngineTaskAdmissionGate, A2aCallerFlow, prepare_task, purchase_task, A2aPurchase]
+    typescript: [serveA2a, submitTask, taskStatus, cancelTask, describeA2a, nodeId,
+      stop, createPaymentProvider, pricingTerms, serveA2aConfigured,
+      createCapabilityGateway, prepareTask, purchaseTask, a2aDocument]
+    python: [serve_a2a, submit_task, task_status, cancel_task, describe_a2a, node_id,
+      stop, create_payment_provider, pricing_terms, serve_a2a_configured,
+      create_capability_gateway, prepare_task, purchase_task]
+  guides/task-lifecycle:
+    rust: [TaskStatus, Redex, WorkflowAdapter, wait_for_seq, is_terminal, ShardGroup,
+      derived, fan_out, try_join_with, Join, JoinPolicy, Action, Trigger, TriggerEngine,
+      TriggerWorld, arm, on_task_change, on_tick]
+    typescript: [Redex, WorkflowAdapter, waitForSeq, ShardGroup, fanOut, tryJoin,
+      TriggerEngine, armAfterTask, armAtTick, onTaskChange, onTick]
+    python: [Redex, WorkflowAdapter, wait_for_seq, ShardGroup, fan_out, try_join,
+      TriggerEngine, arm_after_task, arm_at_tick, on_task_change, on_tick]
+    go: [NewRedex, OpenWorkflow, WaitForSeq, NewShardGroup, FanOut, TryJoin,
+      NewTriggerEngine, TriggerAction, ArmAfterTask, ArmAtTick, OnTaskChange, OnTick]
+  guides/recover-failed-workflow:
+    rust: [CallOptions, CallOptionsTyped, RetryPolicy, HedgePolicy, CircuitBreaker,
+      CircuitBreakerConfig, call_typed_with_retry, call_service_typed_with_hedge,
+      call_service_typed]
+    typescript: [RetryPolicy, HedgePolicy, CircuitBreaker, callWithRetry,
+      callWithHedgeTo, callService]
+    python: [RetryPolicy, HedgePolicy, CircuitBreaker, call_with_retry,
+      call_with_hedge_to, call_service]
+    go: [TypedCallService]
+  guides/gang-scheduler:
+    rust: [IslandRecord, UnitSet, publish_island_topology, CapabilityFilter,
+      CapabilityQuery, MatchCriteria, NumericFilter, SelectionPolicy, match_islands,
+      claim_island, release_island, ClaimOutcome]
+    typescript: [publishIslandTopology, IslandCriteria, matchIslands, claimIsland,
+      releaseIsland]
+    python: [publish_island_topology, match_islands, claim_island, release_island]
+    go: [IslandRecord, PublishIslandTopology, GangCriteria, MatchIslands, ClaimIsland,
+      ReleaseIsland]
+  payments/billing:
+    rust: [BillingLog, PaymentEngine, with_billing_log, subscribe, read_all,
+      verify_signature, SignedEnvelope, BillingEvent, from_json_bytes]
+    typescript: [createPaymentProvider, statePath, billingLogPath, facilitatorUrl,
+      readBilling]
+    python: [create_payment_provider, billing_log_path, facilitator_url, read_billing]
+  payments/non-custodial-signing:
+    rust: [SchemeSigner, SignerError, SvmTransferIntent, XrplPaymentIntent,
+      ExternalSigner, with_signer, sign_typed_data, sign_svm_transfer,
+      sign_xrpl_payment, address]
+    typescript: [createCapabilityGateway, paymentPolicyPath, paymentSigner, address,
+      sign]
+    python: [create_capability_gateway, payment_policy_path, payment_signer_address,
+      payment_signer]
+  payments/spend-policy-and-approvals:
+    rust: [SpendPolicyEngine, SpendProfile, AtomicAmount, from_u128, configure, approve,
+      reject, pending]
+    typescript: [createCapabilityGateway, paymentPolicyPath, paymentProfile,
+      approvePayment, rejectPayment, pendingPayments]
+    python: [create_capability_gateway, payment_policy_path, payment_profile,
+      approve_payment, reject_payment, pending_payments]
+  guides/cortex-folds:
+    rust: [RedexFold, RedexEvent, RedexError, CortexAdapter, CortexAdapterConfig,
+      RedexFileConfig, ChannelName, open_from_snapshot, ingest_with_token, wait_for_seq,
+      wait_for_token, NetDb, origin, with_tasks, with_memories, build_from_snapshot,
+      watch, snapshot_and_watch, create, token, query, find_unique, where_status,
+      order_by, limit, collect, stream, TaskStatus, OrderBy]
+    typescript: [NetDb, openFromSnapshot, listTasks, watch, snapshotAndWatch, create,
+      waitForSeq, token, waitForToken, TaskStatus, TasksOrderBy]
+    python: [NetDb, open_from_snapshot, list_tasks, watch_tasks,
+      snapshot_and_watch_tasks, create, wait_for_seq, token, wait_for_token]
+    go: [OpenNetDbFromSnapshot, NetDbConfig, TasksFilter, List, SnapshotAndWatch,
+      Create, WaitForSeq, Token, WaitForToken]
+  guides/netdb-queries:
+    rust: [NetDb, with_tasks, with_memories, build_from_snapshot, NetDbSnapshot, encode,
+      decode, watch, snapshot_and_watch, count_where, query, where_status, order_by,
+      limit, collect, where_tag, stream, find_many, MemoriesFilter, TaskStatus, OrderBy]
+    typescript: [NetDb, openFromSnapshot, stateBytes, listTasks, snapshotAndWatch,
+      listMemories, TaskStatus, TasksOrderBy]
+    python: [NetDb, open_from_snapshot, list_tasks, snapshot_and_watch_tasks,
+      list_memories]
+    go: [NewRedex, OpenNetDb, OpenNetDbFromSnapshot, NetDbConfig, List,
+      SnapshotAndWatch, TasksFilter, MemoriesFilter]
+  guides/continuity-and-migration:
+    rust: [MigrationOrchestrator, DaemonRegistry, start_migration, start_migration_auto,
+      DaemonRuntime, expect_migration, phase, wait_with_timeout, DaemonHostConfig,
+      register_factory, StandbyGroup, StandbyGroupConfig, ReplicaGroup,
+      ReplicaGroupConfig, ForkGroup, ForkGroupConfig, Strategy, ContinuityProof,
+      from_log, verify_against, DiscontinuityReason, SuperpositionPhase]
+    typescript: [registerFactory, expectMigration, startMigration, phase,
+      waitWithTimeout, StandbyGroup, ReplicaGroup, ForkGroup, fork]
+    python: [register_factory, expect_migration, start_migration, phase,
+      wait_with_timeout, StandbyGroup, ReplicaGroup, ForkGroup, fork]
+    go: [RegisterFactoryFunc, MeshDaemon, ExpectMigration, StartMigration, Phase,
+      WaitWithTimeout, NewStandbyGroup, StandbyGroupConfig, NewReplicaGroup,
+      ReplicaGroupConfig, StrategyLeastConns, NewForkGroup, ForkGroupConfig,
+      StrategyRoundRobin]
+  guides/daemons-and-placement:
+    rust: [MeshDaemon, DaemonError, CapabilityFilter, CausalEvent, MeshOsDaemonSdk,
+      register_daemon, EntityKeypair, PlacementFilter, placement_score, Artifact,
+      NodeId, StandardPlacement, with_custom_filter_id,
+      global_placement_filter_registry, register, LifecycleDaemon, LifecycleError,
+      LifecycleHandle, ReplicaHealth, LifecycleGroup, AggregatorConfig,
+      AggregatorDaemon, AggregatorRegistry, CapabilityFold, ReservationFold, FoldKind,
+      SubnetId, Visibility, set_aggregator_registry, DaemonRuntime, register_factory,
+      ReplicaGroup, ReplicaGroupConfig, DaemonHostConfig, Strategy, StandbyGroup,
+      StandbyGroupConfig, ForkGroup, ForkGroupConfig, CapabilitySet, add_tag,
+      require_gpu, with_min_vram, required_capabilities, optional_capabilities]
+    typescript: [MeshDaemon, CausalEvent, MeshOsDaemonSdk, registerDaemon, toNapi,
+      placementFilterFromFn, standardPlacement, withCustomFilterId,
+      registerPlacementFilter, registerFactory, ReplicaGroup, StandbyGroup, ForkGroup,
+      requiredCapabilities, optionalCapabilities]
+    python: [MeshOsDaemonSdk, register_daemon, placement_filter_from_fn,
+      standard_placement, with_custom_filter_id, NetMesh, register_placement_filter,
+      register_factory, ReplicaGroup, StandbyGroup, ForkGroup, required_capabilities,
+      optional_capabilities]
+    go: [MeshDaemon, CausalEvent, DaemonSnapshotter, DaemonRestorer, MeshOsDaemon,
+      StartMeshOsDaemonSdk, MeshOsConfig, RegisterDaemonWithCallbacks,
+      RegisterFactoryFunc, NewReplicaGroup, ReplicaGroupConfig, StrategyLeastConns,
+      NewStandbyGroup, StandbyGroupConfig, NewForkGroup, ForkGroupConfig,
+      StrategyRoundRobin]
+  guides/troubleshooting:
+    rust: [events_ingested, events_dispatched]
+    typescript: [eventsIngested, eventsDropped]
+    python: [events_ingested, events_dropped]
+    go: [EventsIngested, EventsDropped]
+  guides/production-deployment:
+    rust: [EventBus, start_scaling_monitor, manual_scale_up, manual_scale_down]
+  tutorials/distributed-daemon:
+    rust: [MeshDaemon, CausalEvent, CausalLink, CapabilityFilter, DaemonRuntime,
+      DaemonHostConfig, StandbyGroup, StandbyGroupConfig, is_stateful, register_factory,
+      active_origin, sync_standbys, member_count, member_role, buffered_event_count]
+    typescript: [MeshDaemon, CausalEvent, DaemonRuntime, StandbyGroup, create,
+      registerFactory, activeOrigin, memberCount, memberRole, bufferedEventCount]
+    python: [CausalEvent, DaemonRuntime, StandbyGroup, register_factory, active_origin,
+      sync_standbys, member_count, member_role, buffered_event_count]
+    go: [MeshDaemon, CausalEvent, MeshNode, NewDaemonRuntime, RegisterFactoryFunc,
+      NewStandbyGroup, StandbyGroupConfig, ActiveOrigin, SyncStandbys, MemberCount,
+      MemberRole, BufferedEventCount]
+  tutorials/event-sourced-service:
+    rust: [RedexFold, RedexEvent, RedexError, EVENT_META_SIZE, Redex,
+      with_persistent_dir, RedexFileConfig, with_persistent, with_fsync_policy,
+      FsyncPolicy, ChannelName, CortexAdapter, open_from_snapshot, CortexAdapterConfig,
+      EventEnvelope, EventMeta, wait_for_applied_seq, changes]
+  tutorials/fleet-telemetry:
+    rust: [ChannelConfig, ChannelId, ChannelName, Visibility, CapabilityFilter,
+      SubnetPolicy, SubnetRule, Mesh, CapabilitySet, PublishConfig, RedexFold,
+      RedexEvent, RedexError, EVENT_META_SIZE, CortexAdapter, CortexAdapterConfig,
+      Redex, RedexFileConfig, EventEnvelope, EventMeta, with_visibility,
+      with_publish_caps, with_subscribe_caps, require_tag, with_token_roots,
+      with_priority, with_reliable, with_rate_limit, register_channel, add_rule,
+      subnet_policy, add_tag, announce_capabilities, apply, with_persistent_dir,
+      with_persistent, changes]
+  agent-briefs/build-a-recoverable-capability:
+    rust: [serve_rpc_typed, Codec, CapabilitySet, announce_capabilities,
+      call_service_typed, CallOptionsTyped, call_service_typed_with_retry, RetryPolicy]
+    typescript: [announceCapabilities, callService]
+    python: [announce_capabilities, call_service]
+    go: [NewMeshRpc, NewTypedMeshRpc, TypedServe, AnnounceCapabilities, CapabilitySet,
+      TypedCallService]

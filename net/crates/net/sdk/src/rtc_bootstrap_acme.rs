@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::rtc_bootstrap::{read_pem_pair, AcmeConfig, AcmeState, BootstrapError};
+use crate::rtc_bootstrap::{read_pem_pair, ring_provider, AcmeConfig, AcmeState, BootstrapError};
 
 /// File names inside the **per-domain** cache directory (R4b).
 ///
@@ -197,7 +197,7 @@ fn chain_is_trusted(
     };
     let Ok(verifier) = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(ring_provider()),
     )
     .build() else {
         return false;
@@ -850,13 +850,11 @@ fn account_builder(config: &AcmeConfig) -> Result<instant_acme::AccountBuilder, 
         }
     }
 
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| BootstrapError::Acme(format!("acme directory tls: {e}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BootstrapError::Acme(format!("acme directory tls: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         // `https_only`: the directory URL is HTTPS, and a private CA
@@ -1923,14 +1921,12 @@ mod tests {
         let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
             .unwrap()
             .unwrap();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2000,14 +1996,12 @@ mod tests {
         let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
             .unwrap()
             .unwrap();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

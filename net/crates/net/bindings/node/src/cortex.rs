@@ -91,7 +91,7 @@ use crate::common::bigint_u64;
 /// `openFromSnapshot`. Callers persist both fields together.
 #[napi(object)]
 pub struct CortexSnapshot {
-    /// bincode-serialized materialized state.
+    /// postcard-serialized materialized state.
     pub state_bytes: Buffer,
     /// Highest RedEX sequence folded into `state_bytes`. `null` if
     /// no event had been folded at snapshot time.
@@ -226,6 +226,19 @@ impl Redex {
         Self {
             inner: Arc::new(inner),
         }
+    }
+
+    /// Apply retention to every file this manager currently has open.
+    /// See `RedexFile.sweepRetention` for what one sweep does. Every file
+    /// is swept even when one fails; the first failure rejects. Declared
+    /// `async` because compacting persistent files is disk I/O.
+    #[napi]
+    pub async fn sweep_retention(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.try_sweep_retention())
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("redex: sweep_retention join: {e}")))?
+            .map_err(|e| redex_err("sweep_retention", e))
     }
 
     /// Install cross-node replication wiring rooted at `mesh`. After
@@ -1055,6 +1068,28 @@ impl RedexFile {
             .await
             .map_err(|e| napi::Error::from_reason(format!("redex: sync join: {e}")))?
             .map_err(|e| redex_err("sync", e))
+    }
+
+    /// Apply this file's retention caps now: evict the events past the
+    /// configured count, byte and age limits and, for a persistent file,
+    /// compact its on-disk segments in the same step. A file with no cap
+    /// configured is left untouched.
+    ///
+    /// Retention does not run on append, so a cap is not enforced until
+    /// a sweep runs. That holds for a replicated channel too, which is
+    /// swept only under disk pressure with the evict-oldest policy.
+    /// Declared `async` because compacting a persistent file is disk I/O.
+    ///
+    /// Rejects with a `redex:` error when a persistent file's on-disk
+    /// compaction fails; nothing is evicted in that case, so the cap is
+    /// still unapplied.
+    #[napi]
+    pub async fn sweep_retention(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.try_sweep_retention())
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("redex: sweep_retention join: {e}")))?
+            .map_err(|e| redex_err("sweep_retention", e))
     }
 
     /// Close the file. Outstanding tail iterators resolve with a
@@ -2209,7 +2244,7 @@ pub struct NetDbOpenConfig {
 /// and consumed by [`NetDb::open_from_snapshot`].
 #[napi(object)]
 pub struct NetDbBundle {
-    /// Bincode-encoded [`InnerNetDbSnapshot`] — opaque to callers.
+    /// Postcard-encoded [`InnerNetDbSnapshot`] — opaque to callers.
     pub state_bytes: Buffer,
 }
 

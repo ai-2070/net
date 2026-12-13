@@ -10,7 +10,7 @@ You use nRPC when the natural shape of an interaction is a call: a client asks a
 
 ## The shape of a call
 
-Define a service as a typed request and response plus a string name that identifies the method on the mesh. The types only need `serde` — the SDK's typed layer handles the wire encoding (JSON by default, selected per call via a `Codec`), the dispatch glue, and the request/response correlation:
+Define a service as a typed request and response plus a string name that identifies the method on the mesh. The types only need to serialize to JSON: `serde` derives in Rust, interfaces in TypeScript, plain dicts in Python, structs with `json` tags in Go. The SDK's typed layer handles the wire encoding, the dispatch glue, and the request/response correlation. The encoding is JSON; Rust can select another per call via a `Codec`, and the other bindings are JSON-only:
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -27,11 +27,46 @@ struct EchoReply {
 }
 ```
 
+```typescript
+interface EchoArgs {
+  message: string;
+}
+
+interface EchoReply {
+  echoed: string;
+  received_at: number;
+}
+```
+
+```python
+from typing import TypedDict
+
+class EchoArgs(TypedDict):
+    message: str
+
+class EchoReply(TypedDict):
+    echoed: str
+    received_at: int
+```
+
+```go
+type EchoArgs struct {
+    Message string `json:"message"`
+}
+
+type EchoReply struct {
+    Echoed     string `json:"echoed"`
+    ReceivedAt uint64 `json:"received_at"`
+}
+```
+
+The typed calls hang off the node in Rust (`mesh.serve_rpc_typed`, `mesh.call_typed`). The other bindings put them on a typed RPC handle that you build once per node and reuse: `node.rpc()` in TypeScript and Python, and `net.NewTypedMeshRpc` over `net.NewMeshRpc(node)` in Go. The snippets below call that handle `rpc`.
+
 The service name (`"demo.echo"`) is a plain string that uniquely identifies the method on the mesh. Names use the same hierarchical convention as channels — `module.method` is conventional, but the grammar is yours.
 
 ## Serving and calling — unary
 
-A server registers a handler against the service name. The substrate pulls requests off the underlying channel, deserializes the args, runs the handler, and publishes the response back to the caller's reply channel. The handler returns `Ok(reply)` on success or `Err(message)` to fail the call:
+A server registers a handler against the service name. The substrate pulls requests off the underlying channel, deserializes the args, runs the handler, and publishes the response back to the caller's reply channel. The handler returns the reply on success. To fail the call, a Rust handler returns `Err(message)`; a TypeScript handler throws, a Python handler raises, and a Go handler returns an error:
 
 ```rust
 use net_sdk::mesh_rpc::Codec;
@@ -48,7 +83,44 @@ let handle = mesh.serve_rpc_typed(
 )?;
 ```
 
-`serve_rpc_typed` is synchronous — it returns a `ServeHandle` immediately; dropping the handle unregisters the service. A client calls the service by name:
+```typescript
+const rpc = node.rpc(); // a TypedMeshRpc; hold one per node
+
+const handle = rpc.serve<EchoArgs, EchoReply>('demo.echo', async (args) => ({
+  echoed: args.message,
+  received_at: Date.now(),
+}));
+```
+
+```python
+import time
+
+rpc = node.rpc()  # a TypedMeshRpc; build one per node
+
+def echo(args):
+    return {"echoed": args["message"], "received_at": int(time.time() * 1000)}
+
+handle = rpc.serve("demo.echo", echo)
+```
+
+```go
+raw, err := net.NewMeshRpc(node)
+if err != nil {
+    return err
+}
+rpc := net.NewTypedMeshRpc(raw)
+
+handle, err := net.TypedServe[EchoArgs, EchoReply](rpc, "demo.echo",
+    func(args EchoArgs) (EchoReply, error) {
+        return EchoReply{
+            Echoed:     args.Message,
+            ReceivedAt: uint64(time.Now().UnixMilli()),
+        }, nil
+    },
+)
+```
+
+Registering is synchronous in every binding and returns a serve handle immediately. In Rust, dropping the handle unregisters the service. In TypeScript, Python and Go, call `handle.close()` (`handle.Close()` in Go) when you are done. A client calls the service by name:
 
 ```rust
 use net_sdk::mesh_rpc::CallOptionsTyped;
@@ -62,15 +134,35 @@ let reply: EchoReply = mesh
     .await?;
 ```
 
-`call_service_typed` consults the local capability index for nodes advertising the service and routes to one. To address a specific node instead, use `call_typed(target_node_id, service, &request, opts)` — same typed shape, no index lookup.
+```typescript
+const reply = await rpc.callService<EchoArgs, EchoReply>('demo.echo', {
+  message: 'hello',
+});
+```
 
-If no node advertises the service, the call fails with `RpcError::NoRoute`. When several nodes serve it, `call_service_typed` picks one per the call's `RoutingPolicy` (round-robin by default), skipping candidates the proximity graph reports unhealthy. A handler that returns `Err(message)` comes back to the caller as `RpcError::ServerError { status, message, .. }` with `status == NRPC_TYPED_HANDLER_ERROR` (`0x8001`); a request body the handler can't deserialize surfaces the same way with `NRPC_TYPED_BAD_REQUEST` (`0x8000`), so callers can route validation failures and handler failures to different fall-back paths. Panics inside a handler are caught, counted on the server's `ServiceMetrics::handler_panics_total`, and surfaced to the caller as a server error rather than crashing the node.
+```python
+reply = rpc.call_service("demo.echo", {"message": "hello"})
+```
+
+```go
+reply, err := net.TypedCallService[EchoArgs, EchoReply](
+    ctx, rpc, "demo.echo", EchoArgs{Message: "hello"},
+)
+```
+
+The call-by-service form (`call_service_typed`, `callService`, `call_service`, `TypedCallService`) consults the local capability index for nodes advertising the service and routes to one. To address a specific node instead, use the direct form with the target node id as the first argument: `call_typed(target_node_id, service, &request, opts)` in Rust, `rpc.call(targetNodeId, service, request, opts)` in TypeScript and Python, `net.TypedCall(ctx, rpc, targetNodeID, service, request)` in Go. It has the same typed shape and does no index lookup.
+
+If no node advertises the service, the call fails with `RpcError::NoRoute`. When several nodes serve it, the call picks one per its `RoutingPolicy` (round-robin by default), skipping candidates the proximity graph reports unhealthy. Only Rust exposes the policy as a call option; the other bindings use the default. A handler that returns `Err(message)` comes back to the caller as `RpcError::ServerError { status, message, .. }` with `status == NRPC_TYPED_HANDLER_ERROR` (`0x8001`); a request body the handler can't deserialize surfaces the same way with `NRPC_TYPED_BAD_REQUEST` (`0x8000`), so callers can route validation failures and handler failures to different fall-back paths. Panics inside a handler are caught, counted on the server's `ServiceMetrics::handler_panics_total`, and surfaced to the caller as a server error rather than crashing the node.
+
+The handler-error status differs outside Rust. A TypeScript, Python or Go handler that throws, raises or returns an ordinary error reaches the caller as a server error with the `Internal` status, not `NRPC_TYPED_HANDLER_ERROR`. To return an application status, throw `appError(code, body)` in TypeScript, raise `RpcAppError(code, body)` in Python, or return `net.AppError(code, body)` in Go. A request that will not decode is answered with `NRPC_TYPED_BAD_REQUEST` in every binding.
+
+The caller sees the same failures in each language's own error type: `RpcError` variants in Rust, `RpcError` subclasses such as `RpcNoRouteError` and `RpcServerError` in Python, and `*net.RpcError` with a `Kind` field in Go. TypeScript rejects with a plain `Error` whose message starts with `nrpc:<kind>:`; pass it to `classifyError` from `@net-mesh/core/errors` to get the typed subclass.
 
 ## Streaming — server-streaming, client-streaming, duplex
 
 Four call shapes share one wire and one typed surface. The unary case above is the simplest; the three streaming shapes layer on the same primitive.
 
-**Server-streaming.** The handler pushes chunks into a typed `ResponseSinkTyped<Resp>` instead of returning a single value, then returns `Ok(())` to close the stream cleanly (or `Err(message)` to fail it). Useful for model inference with token streaming, file downloads with progress, or any case where one response would be too coarse:
+**Server-streaming.** The handler pushes chunks into a typed response sink (`ResponseSinkTyped<Resp>` in Rust) instead of returning a single value, then returns normally to close the stream cleanly, or fails as a unary handler does to fail it. Useful for model inference with token streaming, file downloads with progress, or any case where one response would be too coarse:
 
 ```rust
 use net_sdk::mesh_rpc::{CallOptionsTyped, Codec, ResponseSinkTyped};
@@ -100,6 +192,71 @@ while let Some(token) = stream.next().await {
 }
 ```
 
+```typescript
+const handle = rpc.serveStreaming<TokenArgs, string>(
+  'tokens.generate',
+  async (args, sink) => {
+    for (const token of args.tokens) {
+      sink.send(token); // push one chunk
+    }
+  },
+);
+
+const stream = await rpc.callStreaming<TokenArgs, string>(
+  providerNodeId,
+  'tokens.generate',
+  args,
+);
+for await (const token of stream) {
+  process.stdout.write(token);
+}
+```
+
+```python
+def generate(args, sink):
+    for token in args["tokens"]:
+        sink.send(token)  # push one chunk
+
+handle = rpc.serve_streaming("tokens.generate", generate)
+
+stream = rpc.call_streaming(provider_node_id, "tokens.generate", args)
+for token in stream:
+    print(token, end="")
+```
+
+```go
+handle, err := net.TypedServeStreaming[TokenArgs, string](rpc, "tokens.generate",
+    func(args TokenArgs, sink *net.TypedResponseSink[string]) error {
+        for _, token := range args.Tokens {
+            if err := sink.Send(token); err != nil { // push one chunk
+                return err
+            }
+        }
+        return nil
+    },
+)
+
+stream, err := net.TypedCallStreaming[TokenArgs, string](
+    ctx, rpc, providerNodeID, "tokens.generate", args, net.StreamOptions{},
+)
+if err != nil {
+    return err
+}
+defer stream.Close()
+for {
+    token, ok, err := stream.Recv()
+    if err != nil {
+        return err
+    }
+    if !ok {
+        break
+    }
+    fmt.Print(token)
+}
+```
+
+The sink's plain send never waits. Each call has a 1024-chunk queue, and a handler that outruns its caller has the overflow dropped. Rust, TypeScript and Python also have a waiting form that parks until there is room (`send_wait`, `sendWait`, `send_wait`); Go has only `Send`.
+
 **Client-streaming.** The caller sends a sequence of request chunks; the server returns one terminal response after the stream closes:
 
 ```rust
@@ -116,7 +273,41 @@ for chunk in file_chunks {
 let receipt: UploadReceipt = call.finish().await?;
 ```
 
-The server-side handler receives a typed `RequestStreamTyped<Req>` that decodes each inbound chunk; a chunk that fails to decode terminates the stream with an `RpcError::Codec` item, and the handler returns one terminal `Resp` (or `Err(message)`) once the stream closes.
+```typescript
+const call = await rpc.callClientStream<Chunk, UploadReceipt>(
+  providerNodeId,
+  'upload',
+);
+for (const chunk of fileChunks) {
+  await call.send(chunk);
+}
+const receipt = await call.finish();
+```
+
+```python
+call = rpc.call_client_stream(provider_node_id, "upload")
+for chunk in file_chunks:
+    call.send(chunk)
+receipt = call.finish()
+```
+
+```go
+call, err := net.TypedCallClientStream[Chunk, UploadReceipt](
+    ctx, rpc, providerNodeID, "upload", net.ClientStreamOptions{},
+)
+if err != nil {
+    return err
+}
+defer call.Close()
+for _, chunk := range fileChunks {
+    if err := call.Send(chunk); err != nil {
+        return err
+    }
+}
+receipt, err := call.Finish()
+```
+
+The server-side handler (`serve_rpc_client_stream_typed`, `serveClientStream`, `serve_client_stream`, `TypedServeClientStream`) receives a typed request stream that decodes each inbound chunk — `RequestStreamTyped<Req>` in Rust; a chunk that fails to decode terminates the stream with a codec error, and the handler returns one terminal response (or fails) once the stream closes.
 
 **Duplex.** Both sides send sequences of typed messages independently. Most useful for interactive sessions and long-running coordination:
 
@@ -141,6 +332,77 @@ while let Some(incoming) = stream.next().await {
     handle(incoming?);
 }
 ```
+
+```typescript
+const call = await rpc.callDuplex<ChatMsg, ChatMsg>(providerNodeId, 'chat');
+const [sink, stream] = await call.intoSplit();
+
+const sending = (async () => {
+  for (const msg of outgoing) {
+    await sink.send(msg);
+  }
+  await sink.finish();
+})();
+
+for await (const incoming of stream) {
+  handle(incoming);
+}
+await sending;
+```
+
+```python
+import threading
+
+call = rpc.call_duplex(provider_node_id, "chat")
+sink, stream = call.into_split()
+
+def send_all():
+    for msg in outgoing:
+        sink.send(msg)
+    sink.finish()
+
+threading.Thread(target=send_all, daemon=True).start()
+
+for incoming in stream:
+    handle(incoming)
+```
+
+```go
+call, err := net.TypedCallDuplex[ChatMsg, ChatMsg](
+    ctx, rpc, providerNodeID, "chat", net.DuplexOptions{},
+)
+if err != nil {
+    return err
+}
+sink, stream, err := call.Split()
+if err != nil {
+    return err
+}
+defer sink.Close()
+defer stream.Close()
+
+go func() {
+    for _, msg := range outgoing {
+        if sink.Send(msg) != nil {
+            return
+        }
+    }
+    _ = sink.Finish()
+}()
+
+for {
+    incoming, ok, err := stream.Recv()
+    if err != nil {
+        return err
+    }
+    if !ok {
+        break
+    }
+    handle(incoming)
+}
+```
+
+The split is `into_split` in Rust and Python, `intoSplit` in TypeScript and `Split` in Go. Split before handing the halves to separate tasks, threads or goroutines.
 
 All four shapes ship across Rust, Node, Python (sync + async), Go, and C — in C through the `net_rpc.h` streaming verbs — with the same wire contract. A Python client can drive a Go duplex handler that talks to a Node server-streaming handler — cross-language interop is pinned by shared golden vectors in CI.
 
@@ -180,11 +442,43 @@ let reply: InferenceReply = mesh
     .await?;
 ```
 
+```typescript
+import { p, tagKey, whereHeader } from '@net-mesh/sdk';
+
+const predicate = p.and(
+  p.exists(tagKey('hardware', 'gpu')),
+  p.semverAtLeast(tagKey('software', 'cuda'), '12.0'),
+);
+
+const reply = await rpc.callService<InferenceArgs, InferenceReply>(
+  'inference.run',
+  { prompt: '…' },
+  { requestHeaders: [whereHeader(predicate)] },
+);
+```
+
+```python
+from net_sdk import p, tag_key, where_header
+
+predicate = p.and_(
+    p.exists(tag_key("hardware", "gpu")),
+    p.semver_at_least(tag_key("software", "cuda"), "12.0"),
+)
+
+reply = rpc.call_service(
+    "inference.run",
+    {"prompt": "…"},
+    {"request_headers": [where_header(predicate)]},
+)
+```
+
+The Go typed calls take no request headers, so Go cannot attach a predicate to a call.
+
 The predicate ships in a `net-where:` request header. The receiver decodes it via `RpcContextExt::where_predicate()` and evaluates it against its own capability set; if it matches, the handler runs; if not, the call is refused. A call that matches no serving node fails with `RpcError::NoRoute`. This is how you build a service mesh without standing up a separate one — "route this call to a node with these capabilities" is a primitive, with no sidecar, no service-discovery layer, and no separate authentication step.
 
 ## Cancellation
 
-Cancellation is a first-class substrate primitive. Reserve a token from the node handle, pair it with a call via `CallOptions::cancel_token`, and `cancel(token)` from any thread aborts the in-flight call cleanly — surfacing `RpcError::Cancelled` to the caller and emitting a CANCEL on the wire. Honored uniformly by every call shape (unary, server-streaming, client-streaming, duplex):
+Cancellation is a first-class substrate primitive. In Rust, reserve a token from the node handle, pair it with a call via `CallOptions::cancel_token`, and `cancel(token)` from any thread aborts the in-flight call cleanly — surfacing `RpcError::Cancelled` to the caller and emitting a CANCEL on the wire. The other bindings wrap the same token in their own idiom: an `AbortSignal` in TypeScript, a `Cancellable` in Python, the `context.Context` in Go. Honored uniformly by every call shape (unary, server-streaming, client-streaming, duplex):
 
 ```rust
 use net_sdk::mesh_rpc::{CallOptions, CallOptionsTyped};
@@ -217,17 +511,64 @@ let call = tokio::spawn({
 node.cancel(token);
 ```
 
+```typescript
+const controller = new AbortController();
+
+const call = rpc.call<ExpensiveArgs, ExpensiveReply>(
+  providerNodeId,
+  'expensive.op',
+  args,
+  { signal: controller.signal },
+);
+
+// Some time later, from anywhere:
+controller.abort(); // `call` rejects with an `nrpc:cancelled:` error
+```
+
+```python
+import threading
+from net.mesh_rpc import Cancellable, RpcCancelledError
+
+cancel = Cancellable()
+
+def run():
+    try:
+        rpc.call(provider_node_id, "expensive.op", args, {"cancel": cancel})
+    except RpcCancelledError:
+        pass  # cancelled by the caller
+
+threading.Thread(target=run).start()
+
+# Some time later, from any thread:
+cancel.cancel()
+```
+
+```go
+ctx, cancel := context.WithCancel(context.Background())
+
+errc := make(chan error, 1)
+go func() {
+    _, err := net.TypedCall[ExpensiveArgs, ExpensiveReply](
+        ctx, rpc, providerNodeID, "expensive.op", args,
+    )
+    errc <- err // context.Canceled once cancel() has fired
+}()
+
+// Some time later, from anywhere:
+cancel()
+```
+
 The substrate registers the token's abort handle at construction and removes it on resolution. A cancel that arrives *before* the call's abort handle is registered (the gap between `reserve_cancel_token` and call construction) is held as a latched flag on an orphan entry; when the call later registers, it observes the flag and short-circuits to `RpcError::Cancelled` without ever publishing the REQUEST. Token reservations that never get used age out on an orphan TTL.
 
 Idiomatic surfaces wrap the primitive in each binding:
 
 - **Node:** `AbortSignal` end-to-end. Pass `signal` in the call options; `signal.abort()` cancels.
-- **Python:** a cancel handle you pass via `cancel=` and trip with `.cancel()`.
-- **Go:** `context.Context`. Pass `ctx` to the call; `cancel()` cancels.
+- **Python:** a `Cancellable` you pass in the call options as `{"cancel": handle}` and trip with `.cancel()`.
+- **Go:** `context.Context`. Pass `ctx` to the call; `cancel()` cancels, and the call returns `ctx.Err()`.
 
 All three lower to the same substrate token, so a TS client cancelling a call to a Python server is wire-equivalent to a Python client cancelling a call to a Go server. Power users can reserve tokens directly via the raw substrate surface for cross-call cancel sharing.
 
-**A protected client reserves its own token.** An organization-scoped client is not the mesh node, so it carries its own reservation and trip: `OrgClient::reserve_cancel_token` and `.cancel(token)` in Rust, `reserve_cancel_token` / `.cancel` in Python, `MeshRpc.reserveCancelToken()` / `.cancelCall(token)` feeding `opts.cancelToken` in Node, a context watcher in Go, and the `net_org_reserve_cancel_token` / `net_org_cancel_call` pair in C. These seams take a deadline and a pre-reserved cancel token rather than the full call-options object, so `AbortSignal` / `cancel=` do not reach them — Go bridges `ctx` with a watcher — and `0` for the token means *uncancellable*, never "cancel later."
+**A protected client reserves its own token.** An organization-scoped client is not the mesh node, so it carries its own reservation and trip: `OrgClient::reserve_cancel_token` and `.cancel(token)` in Rust, `reserve_cancel_token` / `.cancel` in Python, `MeshRpc.reserveCancelToken()` / `.cancelCall(token)` feeding `opts.cancelToken` in Node, a context watcher in Go, and the `net_org_reserve_cancel_token` / `net_org_cancel_call` pair in C. These seams take a deadline and a pre-reserved cancel token rather than the full call-options object, so `AbortSignal` / `Cancellable` do not reach them — Go bridges `ctx` with a watcher — and `0` for the token means *uncancellable*, never "cancel later."
 
 ## Observers and metrics
 
@@ -254,6 +595,50 @@ for svc in &snap.services {
 }
 ```
 
+```typescript
+rpc.setObserver((evt) => {
+  // evt.method, evt.latencyMs, evt.status, evt.requestBytes, …
+  record(evt.method, evt.latencyMs, evt.status.kind);
+});
+
+const snap = rpc.metricsSnapshot();
+for (const svc of snap.services) {
+  console.log(`${svc.service}: ${svc.callsTotal} calls`);
+}
+```
+
+```python
+def on_call(evt):
+    # evt.method, evt.latency_ms, evt.status, evt.request_bytes, …
+    record(evt.method, evt.latency_ms, evt.status)
+
+rpc.set_observer(on_call)
+
+snap = rpc.metrics_snapshot()
+for svc in snap.services:
+    print(f"{svc.service}: {svc.calls_total} calls")
+```
+
+```go
+err := net.SetObserver(rpc, func(evt net.RpcCallEvent) {
+    // evt.Method, evt.LatencyMs, evt.Status, evt.RequestBytes, …
+    record(evt.Method, evt.LatencyMs, evt.Status)
+})
+if err != nil {
+    return err
+}
+
+snap, err := net.MetricsSnapshot(rpc)
+if err != nil {
+    return err
+}
+for _, svc := range snap.Services {
+    fmt.Printf("%s: %d calls\n", svc.Service, svc.CallsTotal)
+}
+```
+
+Pass `null`, `None` or `nil` to clear the observer. In Go the observer is process-wide: installing one on any handle replaces the one that was active.
+
 `RpcCallEvent` carries the method name, the caller/callee node ids, request/response byte counts, latency in milliseconds, a `direction` (`Outbound` / `Inbound` — v1 fires `Outbound` only), and a `status` tagged enum (`Ok` / `Error(message)` / `Timeout` / `Canceled`). The observer swap is atomic mid-call, so a Prometheus exporter or a structured-log sink can be installed and torn down without disrupting in-flight work.
 
 Critically, the substrate calls `on_call` **inline on the dispatch thread**, so a native Rust observer must itself be cheap — push into your own bounded channel or lock-free ring, don't block. Every language binding ships a ready-made trampoline (`ObserverChannel`) that does exactly this: each event is `try_send`'d onto a 1024-slot bounded mpsc drained by a worker task, so a slow callback — a disk-flushing logger, a network-pinning metrics exporter — can't pin the dispatch thread. When the buffer is full the event is dropped and a process-global `observer_dropped_total` counter increments, so dashboards can detect observer back-pressure.
@@ -262,7 +647,7 @@ The same shape exists in every binding: `setObserver` / `set_observer` / `SetObs
 
 ## Resilience
 
-`call_typed` makes exactly one attempt and surfaces a typed error for everything else. When you want automatic re-issue on transient failures, the SDK ships a resilience layer that wraps the base call with bounded retries and exponential backoff. Build a `RetryPolicy` from its defaults, override the fields you care about, and call `call_typed_with_retry`:
+A plain call makes exactly one attempt and surfaces a typed error for everything else. When you want automatic re-issue on transient failures, the Rust, TypeScript and Python SDKs ship a resilience layer that wraps the base call with bounded retries and exponential backoff. Build a `RetryPolicy` from its defaults, override the fields you care about, and call the retrying form (`call_typed_with_retry`, `callWithRetry`, `call_with_retry`):
 
 ```rust
 use std::time::{Duration, Instant};
@@ -294,7 +679,37 @@ let reply: EchoReply = mesh
     .await?;
 ```
 
-By default the policy retries timeouts, transport failures, and transient server errors (internal / backpressure); it leaves `NoRoute`, codec, capability-denied, cancellation, and application handler errors alone — retrying a `bad request` forever is not recovery. Handler application codes must sit in `0x8000`–`0xFFFF`: a handler that returns a lower code has it clamped to `Internal`, so a misbanded code surfaces as a retryable `internal` and this default policy retries it. Override the classifier with `RetryPolicy::with_retryable`. The deadline lives on `opts.raw.deadline` (an absolute `Instant`) and does *not* advance across retries, so the total wall-clock window is bounded by the initial deadline plus the sum of backoffs. Sibling helpers — `call_service_typed_with_hedge` (race a backup provider) and `CircuitBreaker` (fast-fail a sick target) — compose the same way; see [Recover a Failed Workflow](/docs/guides/recover-failed-workflow).
+```typescript
+import { RetryPolicy } from '@net-mesh/core/mesh_rpc';
+
+const policy = new RetryPolicy({ maxAttempts: 3, initialBackoffMs: 50 });
+
+const reply = await rpc.callWithRetry<EchoArgs, EchoReply>(
+  providerNodeId,
+  'demo.echo',
+  args,
+  { deadlineMs: 5000 },
+  policy,
+);
+```
+
+```python
+from net.mesh_rpc import RetryPolicy
+
+policy = RetryPolicy(max_attempts=3, initial_backoff_ms=50)
+
+reply = rpc.call_with_retry(
+    provider_node_id,
+    "demo.echo",
+    args,
+    policy,
+    {"deadline_ms": 5000},
+)
+```
+
+The argument order differs: the policy comes last in Rust and TypeScript, and before the options in Python. Go has no retry, hedge or circuit-breaker helper; wrap `net.TypedCall` in your own loop.
+
+By default the policy retries timeouts, transport failures, and transient server errors (internal / backpressure); it leaves `NoRoute`, codec, capability-denied, cancellation, and application handler errors alone — retrying a `bad request` forever is not recovery. Handler application codes must sit in `0x8000`–`0xFFFF`: a handler that returns a lower code has it clamped to `Internal`, so a misbanded code surfaces as a retryable `internal` and this default policy retries it. Override the classifier with `RetryPolicy::with_retryable` in Rust, or the `retryable` field of the policy in TypeScript and Python. In Rust the deadline lives on `opts.raw.deadline` (an absolute `Instant`) and does *not* advance across retries, so the total wall-clock window is bounded by the initial deadline plus the sum of backoffs. In TypeScript and Python the deadline is `deadlineMs` / `deadline_ms`, a duration counted from the start of each attempt, so every retry gets the full window again. Sibling helpers — a hedged call that races a backup provider (`call_service_typed_with_hedge` in Rust, `callWithHedgeTo` / `call_with_hedge_to` over an explicit target list in TypeScript and Python) and `CircuitBreaker` (fast-fail a sick target) — compose the same way; see [Recover a Failed Workflow](/docs/guides/recover-failed-workflow).
 
 ## AI tool calling
 
@@ -327,9 +742,85 @@ async fn web_search(args: WebSearchArgs) -> Result<WebSearchReply, String> {
 let handle = web_search_register(&mesh)?;
 ```
 
-The `serve_tool` registration behind `web_search_register` is atomic: the descriptor insert into the capability fold, the `nrpc:web_search` service registration, the `ai-tool:web_search` discovery tag, and the lazily auto-installed `tool.metadata.fetch` RPC for fetching oversized JSON Schemas all succeed together or none do. Dropping the returned handle reverses the descriptor insert and the handler registration in the same way.
+```typescript
+import { addToolCapabilitiesToAnnounce, descriptorFrom, serveTool } from '@net-mesh/sdk';
 
-**Discovering tools.** `list_tools` walks the capability fold in-memory and returns `ToolDescriptor`s. There's no RPC fan-out, no central registry — the fold already aggregates every node's capabilities, so tool discovery just reads it:
+const options = {
+  name: 'web_search',
+  description: 'Search the public web and return ranked results.',
+  tags: ['web'],
+};
+
+const handle = serveTool(rpc, options, async (args: { query: string }) => {
+  return { hits: await runQuery(args.query) };
+});
+
+// Serving does not announce. Publish the tool so peers can discover it:
+await node.announceCapabilities(
+  addToolCapabilitiesToAnnounce({ tags: [] }, [descriptorFrom(options)]),
+);
+```
+
+```python
+from net_sdk import add_tool_capabilities_to_announce, descriptor_for, serve_tool
+
+descriptor = descriptor_for(
+    "web_search",
+    description="Search the public web and return ranked results.",
+    tags=["web"],
+)
+
+def web_search(args):
+    return {"hits": run_query(args["query"])}
+
+handle = serve_tool(rpc, descriptor, web_search)
+
+# Serving does not announce. Publish the tool so peers can discover it:
+caps = add_tool_capabilities_to_announce({"tags": []}, [descriptor])
+node.announce_capabilities(caps)
+```
+
+```go
+desc, err := net.DescriptorFor(net.ToolOptions{
+    Name:        "web_search",
+    Description: "Search the public web and return ranked results.",
+    Tags:        []string{"web"},
+})
+if err != nil {
+    return err
+}
+
+handle, err := net.RegisterTool[WebSearchArgs, WebSearchReply](rpc, desc,
+    func(args WebSearchArgs) (WebSearchReply, error) {
+        hits, err := runQuery(args.Query)
+        return WebSearchReply{Hits: hits}, err
+    },
+)
+if err != nil {
+    return err
+}
+
+// Registering does not list the tool. Announce its discovery tags, and a
+// Tools entry: that entry is what a peer's ListTools reads.
+wire := net.AddToolCapabilitiesToAnnounce(
+    net.CapabilitySetWire{}, []net.ToolDescriptor{desc},
+)
+err = node.AnnounceCapabilities(net.CapabilitySet{
+    Tags: wire.Tags,
+    Tools: []net.ToolCaps{{
+        ToolID: desc.ToolID, Name: desc.Name, Version: desc.Version,
+        Stateless: true,
+    }},
+})
+```
+
+Only the Rust macro derives the JSON Schemas from the argument and reply types. The other bindings take them as explicit `inputSchema` / `input_schema` / `InputSchema` and matching output fields on the tool options; the snippets above omit them.
+
+In Rust, the `serve_tool` registration behind `web_search_register` is atomic: the descriptor insert into the capability fold, the `nrpc:web_search` service registration, the `ai-tool:web_search` discovery tag, and the lazily auto-installed `tool.metadata.fetch` RPC for fetching oversized JSON Schemas all succeed together or none do. Dropping the returned handle reverses the descriptor insert and the handler registration in the same way.
+
+The other bindings split that step in two. `serveTool`, `serve_tool` and `RegisterTool` register the handler and the `tool.metadata.fetch` service, and the handle's `close()` reverses that. They do not announce the tool as a tool. Registering the handler already advertises its `nrpc:` service tag, so a peer that knows the name can call it; what is missing until you merge the descriptor into the node's capability announcement is the `ai-tool:` tag and the listing, so no peer can discover it. Go's announcement carries the `ai-tool:` tag and a `Tools` entry without the schema metadata; see [Announce a capability](/docs/sdk/go/announce).
+
+**Discovering tools.** Listing tools walks the capability fold in-memory and returns `ToolDescriptor`s. There's no RPC fan-out, no central registry — the fold already aggregates every node's capabilities, so tool discovery just reads it:
 
 ```rust
 let tools = mesh.list_tools(None); // None = every tool the local fold has seen
@@ -338,7 +829,30 @@ for tool in tools {
 }
 ```
 
-`list_tools` is synchronous and takes an `Option<&TagMatcher>` (pass `None` for "any", or a matcher to scope by tag / region / subnet). `watch_tools` is the streaming sibling — it emits `ToolListChange` events as tools appear, disappear, or change publisher count. Subnet visibility, capability auth, and region filtering all inherit from the existing fold and `TagMatcher` plumbing.
+```typescript
+import { listTools } from '@net-mesh/sdk';
+
+for (const tool of listTools(node)) {
+  console.log(`${tool.toolId} (v${tool.version}) — ${tool.nodeCount} nodes`);
+}
+```
+
+```python
+for tool in node.list_tools():
+    print(f"{tool.tool_id} (v{tool.version}) — {tool.node_count} nodes")
+```
+
+```go
+tools, err := net.ListTools(rpc)
+if err != nil {
+    return err
+}
+for _, tool := range tools {
+    fmt.Printf("%s (v%s) — %d nodes\n", tool.ToolID, tool.Version, tool.NodeCount)
+}
+```
+
+Listing is synchronous. In Rust `list_tools` takes an `Option<&TagMatcher>` (pass `None` for "any", or a matcher to scope by tag / region / subnet); the other bindings return every tool and you filter the result. `watch_tools` (`watchTools`, `WatchTools`) is the streaming sibling — it emits `ToolListChange` events as tools appear, disappear, or change publisher count. Subnet visibility, capability auth, and region filtering all inherit from the existing fold and `TagMatcher` plumbing.
 
 **Watching another node's view.** `watch_tools` reads your own node's fold. The `tool.watch` service is the remote form: a server-streaming nRPC subscription that relays another node's fold deltas to you. Every `serve_tool*` call auto-installs it, so you rarely install it by hand — `serve_tool_watch()` exists for the one case that isn't covered, a node acting as a pure discovery relay that serves no tools of its own.
 
@@ -354,7 +868,27 @@ The binding surfaces are all event-driven: TypeScript's `watchTools` returns an 
 let reply: WebSearchReply = mesh.call_tool("web_search", &args).await?;
 ```
 
-For streaming tools — model token generation, file download with progress, log tails — serve the tool through `serve_tool_streaming`, whose handler returns a `Stream<Item = ToolEvent>`:
+```typescript
+import { callTool } from '@net-mesh/sdk';
+
+const reply = await callTool<WebSearchArgs, WebSearchReply>(rpc, 'web_search', args);
+```
+
+```python
+from net_sdk import call_tool
+
+reply = call_tool(rpc, "web_search", args)
+```
+
+```go
+reply, err := net.CallTool[WebSearchArgs, WebSearchReply](
+    ctx, rpc, "web_search", args,
+)
+```
+
+Outside Rust the first argument is the typed RPC handle, not the node.
+
+For streaming tools — model token generation, file download with progress, log tails — serve the tool through the streaming registration (`serve_tool_streaming`, `serveToolStreaming`, `RegisterStreamingTool`). The Rust handler returns a `Stream<Item = ToolEvent>`, the TypeScript handler is an async generator, the Python handler is a generator, and the Go handler writes events to a sink:
 
 ```rust
 use net_sdk::tool::{metadata_for, ToolEvent};
@@ -375,7 +909,65 @@ let handle = mesh.serve_tool_streaming(descriptor, |args: SummarizeArgs| async m
 })?;
 ```
 
-A streaming handler must emit exactly one terminal `ToolEvent::Result` or `ToolEvent::Error`; if it ends without one, the SDK synthesizes `ToolEvent::Error { code: "missing_terminal", .. }` so callers can rely on every stream ending with a terminal envelope. On the caller side, `call_tool_streaming` yields the envelopes as they arrive:
+```typescript
+import { serveToolStreaming, type ToolEvent } from '@net-mesh/sdk';
+
+const handle = serveToolStreaming(
+  rpc,
+  {
+    name: 'summarize',
+    description: 'Summarize text, streaming tokens as they generate.',
+  },
+  async function* (args: SummarizeArgs): AsyncGenerator<ToolEvent> {
+    for await (const token of generateTokens(args)) {
+      yield { type: 'delta', data: { token } };
+    }
+    yield { type: 'result', data: {} };
+  },
+);
+```
+
+```python
+from net_sdk import serve_tool_streaming
+
+def summarize(args):
+    for token in generate_tokens(args):
+        yield {"type": "delta", "data": {"token": token}}
+    yield {"type": "result", "data": {}}
+
+handle = serve_tool_streaming(
+    rpc,
+    "summarize",
+    summarize,
+    description="Summarize text, streaming tokens as they generate.",
+)
+```
+
+```go
+desc, err := net.DescriptorFor(net.ToolOptions{
+    Name:        "summarize",
+    Description: "Summarize text, streaming tokens as they generate.",
+})
+if err != nil {
+    return err
+}
+
+handle, err := net.RegisterStreamingTool[SummarizeArgs](rpc, desc,
+    func(args SummarizeArgs, sink *net.TypedResponseSink[net.ToolEvent]) error {
+        for _, token := range generateTokens(args) {
+            data, _ := json.Marshal(map[string]string{"token": token})
+            event := net.ToolEvent{Type: net.ToolEventDelta, Data: data}
+            if err := sink.Send(event); err != nil {
+                return err
+            }
+        }
+        done := net.ToolEvent{Type: net.ToolEventResult, Data: []byte(`{}`)}
+        return sink.Send(done)
+    },
+)
+```
+
+A streaming handler must emit exactly one terminal result or error event (`ToolEvent::Result` / `ToolEvent::Error` in Rust, `type: "result"` / `type: "error"` elsewhere), as its last event. If it ends without one, the SDK synthesizes an error event with code `missing_terminal`, so a caller can rely on seeing a terminal envelope. The "exactly one, last" half is the handler's job, not enforced: Rust's server stops reading the handler at its first terminal event, but the TypeScript, Python and Go wrappers forward whatever the handler sends after it, on both the serving and the calling side. Stop reading at the first terminal envelope. On the caller side, the streaming call yields the envelopes as they arrive:
 
 ```rust
 use futures::StreamExt;
@@ -392,18 +984,113 @@ while let Some(event) = stream.next().await {
 }
 ```
 
+```typescript
+import { callToolStreaming } from '@net-mesh/sdk';
+
+for await (const event of callToolStreaming(rpc, 'summarize', args)) {
+  switch (event.type) {
+    case 'delta':
+      process.stdout.write(JSON.stringify(event.data));
+      break;
+    case 'progress':
+      updateSpinner(event.pct);
+      break;
+    case 'error':
+      console.error(`${event.code}: ${event.message}`);
+      break;
+    case 'result':
+    case 'start':
+      break;
+  }
+}
+```
+
+```python
+from net_sdk import call_tool_streaming
+
+for event in call_tool_streaming(rpc, "summarize", args):
+    match event["type"]:
+        case "delta":
+            print(event["data"], end="")
+        case "progress":
+            update_spinner(event.get("pct"))
+        case "error":
+            print(f"{event['code']}: {event['message']}")
+        case "result" | "start":
+            pass
+```
+
+```go
+stream, err := net.CallToolStreaming[SummarizeArgs](ctx, rpc, "summarize", args)
+if err != nil {
+    return err
+}
+defer stream.Close()
+for {
+    event, ok, err := stream.Recv()
+    if err != nil {
+        return err
+    }
+    if !ok {
+        break
+    }
+    switch event.Type {
+    case net.ToolEventDelta:
+        fmt.Print(string(event.Data))
+    case net.ToolEventProgress:
+        updateSpinner(event.Pct)
+    case net.ToolEventError:
+        fmt.Fprintf(os.Stderr, "%s: %s\n", event.Code, event.ErrMsg)
+    }
+}
+```
+
 The `ToolEvent` envelope is a tagged enum every streaming handler emits per chunk: `start` (fires once on open), `progress` (coarse progress for spinners), `delta` (partial output), `result` (terminal success), `error` (terminal failure). Unary tools synthesize a single `result` envelope under the hood. The convention lets every adapter (OpenAI / Anthropic / Gemini / MCP / your own) lower envelopes into the framework's native streaming protocol without per-pair negotiation.
 
-**Format translators.** The `tool` module in every binding — `net_sdk::tool::formats` (Rust), `@net-mesh/core/tool` (Node), `net.tool` (Python), plus the Go equivalent — ships pure-function translators from `ToolDescriptor` to each major provider's tool schema:
+**Format translators.** The `tool` module in every binding — `net_sdk::tool::formats` (Rust), `@net-mesh/core/tool` (Node, re-exported by `@net-mesh/sdk`), `net.tool` (Python, re-exported by `net_sdk`), and package-level functions such as `net.ToOpenAITool` in Go — ships pure-function translators from `ToolDescriptor` to each major provider's tool schema:
 
-```ts
-import { openai, listTools } from "@net-mesh/core/tool";
+```rust
+use net_sdk::tool::formats::openai;
 
-const tools = listTools(mesh);                     // sync — reads the local fold
+let tools = mesh.list_tools(None); // sync — reads the local fold
+let openai_tools: Vec<_> = tools.iter().map(openai::to_openai_tool).collect();
+// Hand `openai_tools` to your OpenAI client; when the model emits a
+// tool call, pipe it back through `openai::lower_openai_tool_call(&call)`
+// to get a spec (`name`, `arguments_json`) for `mesh.call_tool`.
+```
+
+```typescript
+import { listTools, openai } from '@net-mesh/sdk';
+
+const tools = listTools(node); // sync — reads the local fold
 const openaiTools = tools.map(openai.toOpenaiTool);
 // Hand `openaiTools` to your OpenAI client; when the model emits a
 // tool call, pipe it back through `openai.lowerOpenaiToolCall(call)`
-// to get a typed spec for `mesh.callTool(spec.name, args)`.
+// to get a spec (`name`, `argumentsJson`) for `callTool(rpc, ...)`.
+```
+
+```python
+from net_sdk import openai
+
+tools = node.list_tools()  # sync — reads the local fold
+openai_tools = [openai.to_openai_tool(tool) for tool in tools]
+# Hand `openai_tools` to your OpenAI client; when the model emits a
+# tool call, pipe it back through `openai.lower_openai_tool_call(call)`
+# to get a spec (`name`, `arguments_json`) for `call_tool(rpc, ...)`.
+```
+
+```go
+tools, err := net.ListTools(rpc) // sync — reads the local fold
+if err != nil {
+    return err
+}
+openaiTools := make([]map[string]interface{}, 0, len(tools))
+for _, tool := range tools {
+    openaiTools = append(openaiTools, net.ToOpenAITool(tool))
+}
+// Hand `openaiTools` to your OpenAI client; when the model emits a
+// tool call, pipe it back through `net.LowerOpenAIToolCall(call)`
+// to get a spec (`Name`, `ArgumentsJSON`) for `net.CallTool`.
 ```
 
 No transitive dependency on any provider SDK — translators emit plain JSON, the user wires the output into their own model client. Cross-language byte-equality is pinned by golden vectors in CI, so a Python translator's output for a given descriptor matches the equivalent Rust / Node / Go translator's output to the byte.

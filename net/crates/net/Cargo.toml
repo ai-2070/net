@@ -464,9 +464,10 @@ postcard = { version = "1", features = ["use-std"] }
 # `cargo test` / `cargo build` paths don't pay its build cost.
 # `SO_EXCLUSIVEADDRUSE` on the mesh UDP socket (`adapter::net::transport`),
 # which socket2 has no setter for: without it another process can bind the
-# same port and split the node's traffic. Already in the lock via tokio.
+# same port and split the node's traffic. tokio still pulls 0.61, so the lock
+# carries both versions.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
@@ -565,6 +566,13 @@ required-features = ["net"]
 [[test]]
 name = "stream_send_admission"
 required-features = ["net", "fixtures"]
+
+# The live gang quorum (tests/gang_quorum_rpc.rs) ends each fresh replica's
+# restart abstention with `GangReplica::end_abstention`, which exists only
+# behind `fixtures`: in production the abstention is a safety property.
+[[test]]
+name = "gang_quorum_rpc"
+required-features = ["net", "cortex", "fixtures"]
 
 [[bench]]
 name = "stream_admission"

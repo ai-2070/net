@@ -48,12 +48,16 @@ pub(crate) fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     let (_added, _ignored) =
         roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
 
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // rustls 0.23.48 deprecated the ring provider (no post-quantum key
+    // exchange) and offers no replacement for ring users. This crate builds
+    // rustls with `ring` and no `aws-lc-rs`, so the deprecation is allowed
+    // here; switching providers is a separate decision.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
 
     // reqwest's from-scratch path sets ALPN from its version preference; its
     // preconfigured path leaves our config untouched, so set it here. No

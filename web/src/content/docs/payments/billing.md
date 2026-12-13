@@ -21,7 +21,7 @@ account records. The event is append-only; it is never mutated after the fact.
 
 ## The billing stream
 
-`BillingLog` is the surface:
+In Rust, `BillingLog` is the surface:
 
 - **`subscribe()`** — a live broadcast of billing events as the engine emits
   them;
@@ -29,10 +29,16 @@ account records. The event is append-only; it is never mutated after the fact.
 - **`export_jsonl(dest)`** — copy the verified lines out to a destination for
   downstream systems.
 
+TypeScript and Python expose the durable history only, as `readBilling()` /
+`read_billing()` on the `PaymentProvider`. They have no live subscription and
+no export call. Go has no payments API.
+
 The idempotency key makes the stream safe to consume more than once: the same
 redemption never double-bills.
 
-You attach the log when you build the engine, and it fans out from there:
+You attach the log when you build the engine, and it fans out from there. In
+TypeScript and Python the `PaymentProvider` builds the engine, so the log is a
+path you pass at construction:
 
 ```rust
 use std::sync::Arc;
@@ -42,7 +48,31 @@ let billing = Arc::new(BillingLog::new(dir.join("billing.jsonl")));
 let engine = PaymentEngine::new(/* … */)?.with_billing_log(billing.clone());
 ```
 
+```typescript
+import { createPaymentProvider } from '@net-mesh/sdk';
+
+const provider = createPaymentProvider(node, {
+  statePath: 'state/engine.json',
+  billingLogPath: 'state/billing.jsonl',
+  facilitatorUrl: 'https://facilitator.example.com',
+});
+```
+
+```python
+from net_sdk.payments import create_payment_provider
+
+provider = create_payment_provider(
+    node,
+    "state/engine.json",
+    billing_log_path="state/billing.jsonl",
+    facilitator_url="https://facilitator.example.com",
+)
+```
+
 ### Streaming events as they happen
+
+The live stream is in-process and Rust-only. In TypeScript and Python, re-read
+the durable history instead.
 
 ```rust
 let mut rx = billing.subscribe();
@@ -65,9 +95,35 @@ for event in billing.read_all().await? {
 }
 ```
 
+```typescript
+for (const line of await provider.readBilling()) {
+  const event = JSON.parse(line);
+  console.log(event.billing_event_id, event.amount, event.capability);
+}
+```
+
+```python
+import json
+
+for line in provider.read_billing():
+    event = json.loads(line)
+    print(event["billing_event_id"], event["amount"], event["capability"])
+```
+
 `verify_signature()` is the point. The log is a file on disk; the signature is
 what makes a billing event evidence rather than a line someone could have
-appended. Export paths should verify too — `export_jsonl` copies verified lines.
+appended. `read_all()` already checks every record's tag, id derivation, and
+signature, and fails on a bad line rather than skipping it, so the explicit call
+above restates that check. Export paths should verify too — `export_jsonl`
+copies verified lines.
+
+`readBilling()` and `read_billing()` run that same verified read and return
+each event as a `net.billing.event@1` JSON string, oldest first. They fail if
+the provider was built without a billing log path. There is no separate verify
+call in those bindings. In JavaScript, `amount` is a decimal string, so
+`JSON.parse` returns it exactly; it is a 128-bit atomic amount, so do arithmetic
+on it with `BigInt`, never `Number`. `occurred_at_ns` is a bare 64-bit integer,
+and `JSON.parse` rounds it.
 
 The caller gets its own copy without reading the provider's log at all: the
 `proof` on `CallerDecision::Paid` carries the signed event, so both sides
@@ -77,6 +133,10 @@ persist the same fact independently.
 let signed = proof["billing_event"].as_str().unwrap_or_default();
 let event = net_payments::BillingEvent::from_json_bytes(signed.as_bytes())?;
 ```
+
+`from_json_bytes` verifies the tag, the id derivation, and the signature. The
+TypeScript and Python bindings do not expose a billing-event verifier, so this
+block has no equivalent there.
 
 ## What billing is NOT
 
