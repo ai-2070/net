@@ -1115,11 +1115,15 @@ impl Redex {
     }
 }
 
+/// The REPL-06 test seam's hook.
+#[cfg(test)]
+type AfterPublishHook = Box<dyn FnOnce(&Redex, &ChannelName)>;
+
 #[cfg(test)]
 thread_local! {
     /// Test seam (REPL-06): run once, on this thread, at the instant a
     /// first open has published its file.
-    static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Redex, &ChannelName)>>> =
+    static AFTER_PUBLISH: std::cell::RefCell<Option<AfterPublishHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
