@@ -4018,8 +4018,11 @@ impl LeafNode {
     pub fn close(&self) {
         with_node(&self.inner, |guard| {
             guard.closed = true;
-            let anchor = guard.anchor;
-            guard.node.drop_session(anchor, "the node was closed");
+            // Every session, not only the anchor's: a peer reached
+            // directly holds its own, and the calls on it would
+            // otherwise wait forever, since the pump and the deadline
+            // sweep stop with the node (LEAF-02).
+            guard.node.close_all_sessions("the node was closed");
             // Every attempt this node still owns is retired here:
             // each pending term counted exactly once, each channel
             // closed, each pending Noise ownership revoked and the
