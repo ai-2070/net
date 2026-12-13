@@ -89,10 +89,11 @@ pub trait ClaimPipeline {
     fn release(&mut self, claim: &ActiveClaim) -> Result<(), Self::Error>;
 
     /// Renew a held [`ActiveClaim`] while its step runs, returning
-    /// whether it is still held. The worker calls this at least every
+    /// whether it is still held. It must be called at least every
     /// [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL);
-    /// on `Ok(false)` the exclusion is gone and the worker must stop the
-    /// step before anything else runs on the resource (GANG-01).
+    /// on `Ok(false)` the exclusion is gone and the step must stop
+    /// before anything else runs on the resource (GANG-01).
+    /// [`run_claimed_step`] does both.
     ///
     /// The default holds forever, for pipelines whose claims do not
     /// expire.
@@ -362,6 +363,71 @@ pub fn release_step<P: ClaimPipeline>(
     claim: &ActiveClaim,
 ) -> Result<(), P::Error> {
     pipeline.release(claim)
+}
+
+/// How [`run_claimed_step`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimedStep<T> {
+    /// The step finished while the claim was still held. The worker
+    /// completes the task and releases the claim as usual.
+    Completed(T),
+    /// A renewal found the claim gone. The step was dropped at that
+    /// renewal, so it ran no further on the resource. A successor may
+    /// already hold the island: do not release it. The worker parks or
+    /// fails the task.
+    Lost,
+}
+
+/// Run a step that holds `claim`, renewing the claim every
+/// [`ACTIVE_RENEW_INTERVAL`](crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL)
+/// until the step finishes (BUG_AUDIT_2026_11_14 GANG-01).
+///
+/// An `Active` reservation lapses
+/// [`ReservationFold::DEFAULT_TTL`](crate::adapter::net::behavior::fold::ReservationFold)
+/// after its last renewal, whatever the job's length. This is the
+/// component that owns a running claim and keeps it alive, so a worker
+/// does not have to drive [`ClaimPipeline::renew`] by hand.
+///
+/// The step is polled on the caller's task, beside the renewal timer.
+/// When a renewal reports the claim lost, the step future is dropped
+/// before anything else happens and [`ClaimedStep::Lost`] is returned.
+/// A renewal error drops the step too and is returned: the claim can
+/// no longer be confirmed, and running on without it is the overlap
+/// GANG-01 describes.
+///
+/// The step must yield. A future that blocks its thread for longer than
+/// the reservation TTL starves the timer and can outlive its claim; run
+/// blocking work on `spawn_blocking` and await it here.
+pub async fn run_claimed_step<P, F>(
+    pipeline: &mut P,
+    claim: &ActiveClaim,
+    step: F,
+) -> Result<ClaimedStep<F::Output>, P::Error>
+where
+    P: ClaimPipeline,
+    F: std::future::Future,
+{
+    use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+
+    let mut step = std::pin::pin!(step);
+    // The claim was just committed, so the first renewal is due one
+    // interval from now, not at once.
+    let mut renewals = tokio::time::interval_at(
+        tokio::time::Instant::now() + ACTIVE_RENEW_INTERVAL,
+        ACTIVE_RENEW_INTERVAL,
+    );
+    renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut step => return Ok(ClaimedStep::Completed(out)),
+            _ = renewals.tick() => {
+                if !pipeline.renew(claim)? {
+                    return Ok(ClaimedStep::Lost);
+                }
+            }
+        }
+    }
 }
 
 /// Advisory classification of a step's side-effect profile (corrections
@@ -808,5 +874,196 @@ mod tests {
             !pipeline.renew(&claim).unwrap(),
             "a released claim cannot be renewed"
         );
+    }
+
+    // --- GANG-01: run_claimed_step owns the running claim ---
+
+    /// Renewal double: answers each `renew` from `script` in turn (then
+    /// `Ok(true)` forever) and counts the calls.
+    struct RenewScript {
+        script: std::collections::VecDeque<Result<bool, &'static str>>,
+        renewals: u32,
+    }
+    impl RenewScript {
+        fn new(script: impl IntoIterator<Item = Result<bool, &'static str>>) -> Self {
+            Self {
+                script: script.into_iter().collect(),
+                renewals: 0,
+            }
+        }
+    }
+    impl ClaimPipeline for RenewScript {
+        type Error = &'static str;
+        fn claim(&mut self, _req: &CapabilityRequirement) -> Result<ClaimResult, Self::Error> {
+            unreachable!("the step already holds its claim")
+        }
+        fn release(&mut self, _claim: &ActiveClaim) -> Result<(), Self::Error> {
+            unreachable!("run_claimed_step never releases")
+        }
+        fn renew(&mut self, _claim: &ActiveClaim) -> Result<bool, Self::Error> {
+            self.renewals += 1;
+            self.script.pop_front().unwrap_or(Ok(true))
+        }
+    }
+
+    /// A step that never finishes: counts its progress once a second and
+    /// records when it is dropped.
+    async fn endless_step(progress: &std::sync::atomic::AtomicU32, dropped: &DropFlag) {
+        let _guard = dropped.guard();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            progress.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct DropFlag(std::sync::atomic::AtomicBool);
+    struct DropGuard<'a>(&'a DropFlag);
+    impl DropFlag {
+        fn guard(&self) -> DropGuard<'_> {
+            DropGuard(self)
+        }
+        fn is_set(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Drop for DropGuard<'_> {
+        fn drop(&mut self) {
+            (self.0).0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// GANG-01: a step that runs past the reservation TTL is renewed
+    /// every interval for as long as it runs. Before the fix nothing in
+    /// the shipped code renewed a running claim, so its exclusion lapsed
+    /// 30 s in while the step went on.
+    #[tokio::test(start_paused = true)]
+    async fn a_claimed_step_is_renewed_until_it_finishes() {
+        use crate::adapter::net::behavior::gang::claim::ACTIVE_RENEW_INTERVAL;
+
+        let mut pipeline = RenewScript::new([]);
+        let claim = ActiveClaim { island: 0xA0 };
+        let started = tokio::time::Instant::now();
+        let outcome = run_claimed_step(&mut pipeline, &claim, async {
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            7
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, ClaimedStep::Completed(7));
+        assert_eq!(started.elapsed(), Duration::from_secs(35));
+        assert_eq!(
+            pipeline.renewals,
+            (35 / ACTIVE_RENEW_INTERVAL.as_secs()) as u32,
+            "one renewal per elapsed interval, none at the start"
+        );
+    }
+
+    /// GANG-01: when a renewal finds the claim gone, the step stops at
+    /// that renewal and makes no further progress.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_claim_stops_the_step_at_once() {
+        let mut pipeline = RenewScript::new([Ok(true), Ok(false)]);
+        let claim = ActiveClaim { island: 0xA0 };
+        let progress = std::sync::atomic::AtomicU32::new(0);
+        let dropped = DropFlag::default();
+        let started = tokio::time::Instant::now();
+
+        let outcome = run_claimed_step(&mut pipeline, &claim, endless_step(&progress, &dropped))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, ClaimedStep::Lost);
+        assert_eq!(pipeline.renewals, 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+        assert!(
+            dropped.is_set(),
+            "the step is dropped when the claim is lost"
+        );
+        let at_loss = progress.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            progress.load(std::sync::atomic::Ordering::SeqCst),
+            at_loss,
+            "the step runs no further once its claim is lost"
+        );
+    }
+
+    /// GANG-01: a renewal that errors cannot confirm the claim, so the
+    /// step stops and the error is returned.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_error_stops_the_step() {
+        let mut pipeline = RenewScript::new([Err("sign failed")]);
+        let claim = ActiveClaim { island: 0xA0 };
+        let progress = std::sync::atomic::AtomicU32::new(0);
+        let dropped = DropFlag::default();
+
+        let err = run_claimed_step(&mut pipeline, &claim, endless_step(&progress, &dropped))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, "sign failed");
+        assert!(dropped.is_set(), "the step is dropped on a renewal error");
+    }
+
+    /// GANG-01 over the real gang pipeline and reservation fold: the
+    /// renewal sees a claim released under the running step and stops
+    /// the step at the next interval.
+    #[tokio::test(start_paused = true)]
+    async fn gang_pipeline_stops_a_step_whose_island_was_released() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+
+        let leader = EntityKeypair::generate();
+        let ln = leader.entity_id().node_id();
+        let mut pipeline = GangClaimPipeline::new(
+            GangClaimContext {
+                capability: &caps,
+                topology: &topo,
+                reservations: &res,
+                keypair: &leader,
+                node_id: ln,
+            },
+            ReplicaSet::new([1, 2, 3]),
+            vec![1, 2, 3],
+            42,
+        );
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00E2).await.unwrap();
+        submitted_task(&wf, 1).await;
+        let claim = match drive_capability_step(&wf, &mut pipeline, 1, &requirement()).unwrap() {
+            StepGate::Running(c) => c,
+            StepGate::Waiting => panic!("expected the claim to commit Active"),
+        };
+
+        let started = tokio::time::Instant::now();
+        let dropped = DropFlag::default();
+        let outcome = run_claimed_step(&mut pipeline, &claim, async {
+            let _guard = dropped.guard();
+            // Renewed once while still held (t = 10 s).
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            // The island leaves this holder (as a lapse would).
+            crate::adapter::net::behavior::gang::release_island(
+                &res,
+                &leader,
+                ln,
+                1_000,
+                claim.island,
+            )
+            .unwrap();
+            std::future::pending::<()>().await
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, ClaimedStep::Lost);
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+        assert!(dropped.is_set());
     }
 }
