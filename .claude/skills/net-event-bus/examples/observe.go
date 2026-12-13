@@ -19,14 +19,15 @@
 // The exact counts vary between runs and between bindings — the drain worker
 // races the producer. The shape is what matters, not the numbers.
 //
-// TWO GO NAMING TRAPS, both compile errors rather than bugs:
+// TWO GO NAMING TRAPS:
 //
 //   - The struct does NOT use the C header's snake_case names. It is
 //     EventsIngested / EventsDropped. The JSON tags carry snake_case; the Go
 //     fields do not.
-//   - The batch counter is spelled BatchesDispathed — missing the second 'c'.
-//     That typo is the actual field name, so stats.BatchesDispatched does not
-//     compile.
+//   - The batch counter is BatchesDispatched. It first shipped misspelled as
+//     BatchesDispathed (missing the second 'c'); that name is still there as
+//     a deprecated alias carrying the same value, so old code keeps compiling.
+//     A module release from before the fix has only the misspelled field.
 package main
 
 import (
@@ -64,7 +65,7 @@ func measure(mode string) {
 	}
 	fmt.Printf("%-14s ingested=%-6d dropped=%-6d batches=%-6d ingest_errors=%d\n",
 		mode, stats.EventsIngested, stats.EventsDropped,
-		stats.BatchesDispathed, // sic — see the header comment
+		stats.BatchesDispatched,
 		refused)
 }
 

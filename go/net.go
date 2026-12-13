@@ -208,9 +208,15 @@ type PollResponse struct {
 
 // Stats contains event bus statistics.
 type Stats struct {
-	EventsIngested   uint64 `json:"events_ingested"`
-	EventsDropped    uint64 `json:"events_dropped"`
-	BatchesDispathed uint64 `json:"batches_dispatched"`
+	EventsIngested    uint64 `json:"events_ingested"`
+	EventsDropped     uint64 `json:"events_dropped"`
+	BatchesDispatched uint64 `json:"batches_dispatched"`
+
+	// BatchesDispathed is the original, misspelled name of
+	// BatchesDispatched. Net.Stats sets both to the same value.
+	//
+	// Deprecated: use BatchesDispatched.
+	BatchesDispathed uint64 `json:"-"`
 }
 
 // Net is a high-performance event bus handle.
@@ -638,11 +644,17 @@ func (bs *Net) Stats() (*Stats, error) {
 		return nil, errorFromCode(result)
 	}
 
+	return parseStats(buffer[:result])
+}
+
+// parseStats decodes the stats JSON and fills the deprecated alias, so
+// code written against the misspelled field keeps reading the real value.
+func parseStats(raw []byte) (*Stats, error) {
 	var stats Stats
-	if err := json.Unmarshal(buffer[:result], &stats); err != nil {
+	if err := json.Unmarshal(raw, &stats); err != nil {
 		return nil, fmt.Errorf("failed to parse stats: %w", err)
 	}
-
+	stats.BatchesDispathed = stats.BatchesDispatched
 	return &stats, nil
 }
 
