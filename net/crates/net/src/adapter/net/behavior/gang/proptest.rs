@@ -53,9 +53,10 @@ fn holder_of(fold: &Fold<ReservationFold>, island: IslandId) -> Option<(NodeId, 
     fold.query(ReservationQuery::State(island))
         .first()
         .and_then(|(_, s)| match s {
-            ReservationState::Free => None,
+            ReservationState::Free | ReservationState::Released { .. } => None,
             ReservationState::Reserved { holder, .. } => Some((*holder, false)),
-            ReservationState::Active { holder, .. } => Some((*holder, true)),
+            ReservationState::Active { holder, .. }
+            | ReservationState::Activated { holder, .. } => Some((*holder, true)),
         })
 }
 

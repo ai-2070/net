@@ -20,9 +20,12 @@
 //!
 //! | from           | to             | who    | allowed |
 //! |----------------|----------------|--------|---------|
-//! | (no entry)     | any            | any    | yes     |
-//! | Free           | Reserved       | any    | yes     |
-//! | Free           | Active         | any    | yes (skip-Reserved fast path) |
+//! | (no entry)     | Free / Released, or holder = P | P | yes |
+//! | (no entry)     | holder ≠ P     | P      | no  (no claim on another's behalf) |
+//! | Free           | Reserved{P}    | P      | yes     |
+//! | Free           | Active{P}      | P      | yes (skip-Reserved fast path) |
+//! | Free / Released | Reserved, Active or Activated naming ≠P | P | no |
+//! | Free / Released | Free / Released | P ≠ entry publisher | no  (free-to-free no-op) |
 //! | Free           | Free           | any    | no (no-op) |
 //! | Reserved{H}    | Free           | P=H    | yes (release) |
 //! | Reserved{H}    | Free           | P≠H    | no  (only holder releases) |
@@ -38,6 +41,16 @@
 //! | Active{H}      | Active{≠H}     | P=H    | no  (no transfer) |
 //! | Active{H}      | Reserved       | P=H    | no  (illegal backward) |
 //! | Active{H}      | any            | P≠H    | no |
+//! | Free / Released | Activated{H, a} | P=H   | yes (commit an acquisition) |
+//! | Reserved{H}    | Activated{H, a} | P=H   | yes (start job) |
+//! | Activated{H, a} | Activated{H, a} | P=H  | yes (renew / job_id change, same acquisition) |
+//! | Activated{H, a} | Released{a}   | P=H    | yes (release this acquisition) |
+//! | Activated{H, a} | Activated{H, b≠a} or Released{b≠a} | P=H | no (GANG-06: another acquisition) |
+//! | Activated{H, a} | Free, Reserved, Active | P=H | no |
+//! | Activated{H, a} | any            | P≠H    | no |
+//!
+//! `Released` reads as `Free` everywhere ([`ReservationState::is_free`]),
+//! and `Activated` as running ([`ReservationState::is_active`]).
 //!
 //! ## Anti-reorder
 //!
@@ -104,6 +117,29 @@ pub enum ReservationState {
         /// correlation (e.g. with the compute fold).
         job_id: JobId,
     },
+    /// `holder` is running `job_id` against the resource under one
+    /// acquisition (BUG_AUDIT_2026_11_14 GANG-06). `acquisition` is the
+    /// epoch at which the claim was committed. Renewals carry it
+    /// unchanged while the announcement's generation moves, and only a
+    /// [`Released`](Self::Released) naming it frees the resource, so a
+    /// release left over from an earlier acquisition cannot free a later
+    /// one. Appended after `Active` so the existing variant indices are
+    /// unchanged on the wire.
+    Activated {
+        /// Publisher running the job.
+        holder: NodeId,
+        /// Job identifier, as in `Active`.
+        job_id: JobId,
+        /// The acquisition this entry belongs to.
+        acquisition: u64,
+    },
+    /// The holder released acquisition `acquisition`. Nobody holds the
+    /// resource: every reader treats this as `Free`
+    /// ([`is_free`](ReservationState::is_free)).
+    Released {
+        /// The acquisition that was released.
+        acquisition: u64,
+    },
 }
 
 impl ReservationState {
@@ -111,10 +147,29 @@ impl ReservationState {
     /// `Free` returns `None`.
     pub fn holder(&self) -> Option<NodeId> {
         match self {
-            ReservationState::Free => None,
-            ReservationState::Reserved { holder, .. } => Some(*holder),
-            ReservationState::Active { holder, .. } => Some(*holder),
+            ReservationState::Free | ReservationState::Released { .. } => None,
+            ReservationState::Reserved { holder, .. }
+            | ReservationState::Active { holder, .. }
+            | ReservationState::Activated { holder, .. } => Some(*holder),
         }
+    }
+
+    /// Whether nobody holds the resource: `Free`, or a `Released`
+    /// acquisition.
+    pub fn is_free(&self) -> bool {
+        matches!(
+            self,
+            ReservationState::Free | ReservationState::Released { .. }
+        )
+    }
+
+    /// Whether a job is running against the resource: `Active` or
+    /// `Activated`.
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            ReservationState::Active { .. } | ReservationState::Activated { .. }
+        )
     }
 }
 
@@ -134,16 +189,18 @@ pub struct ReservationAnnouncement {
 /// Query shapes the [`ReservationFold`] answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReservationQuery {
-    /// Every resource currently in [`ReservationState::Free`].
+    /// Every resource nobody holds: [`ReservationState::Free`] or
+    /// [`ReservationState::Released`] ([`ReservationState::is_free`]).
     /// Useful for the scheduler to pick from.
     AllFree,
-    /// Every resource currently held by `node_id` in either
-    /// `Reserved` or `Active` state. Useful for cleanup when a
-    /// node leaves the mesh.
+    /// Every resource currently held by `node_id`, in `Reserved`,
+    /// `Active` or `Activated` state. Useful for cleanup when a node
+    /// leaves the mesh.
     HeldBy(NodeId),
     /// State of a single resource. Returns at most one entry.
     State(ResourceId),
-    /// Every resource currently in [`ReservationState::Active`].
+    /// Every resource running a job: [`ReservationState::Active`] or
+    /// [`ReservationState::Activated`] ([`ReservationState::is_active`]).
     /// Useful for operator dashboards.
     AllActive,
 }
@@ -192,6 +249,21 @@ pub fn live_holder_of(
     })
 }
 
+/// The fold retention a `Reserved` entry needs to outlive its own
+/// deadline (GANG-01): `Some(secs)` to sign into the announcement's
+/// `ttl_secs`, or `None` when [`ReservationFold::DEFAULT_TTL`] already
+/// covers it. The default is 30 s, independent of `until_unix_us`, so a
+/// 60 s reservation used to vanish at 30 s and a second claimant could
+/// take a resource still reserved.
+pub(crate) fn reservation_ttl_secs(until_unix_us: u64) -> Option<u32> {
+    let remaining_secs = until_unix_us
+        .saturating_sub(current_timestamp_micros())
+        .div_ceil(1_000_000)
+        + 1;
+    (remaining_secs > ReservationFold::DEFAULT_TTL.as_secs())
+        .then(|| u32::try_from(remaining_secs).unwrap_or(u32::MAX))
+}
+
 /// Marker type for the [`FoldKind`] impl. `ReservationFold`
 /// itself carries no state — that lives in the
 /// [`super::Fold`] instance parameterized by this type.
@@ -230,15 +302,25 @@ impl FoldKind for ReservationFold {
         existing: Option<&FoldEntry<Self>>,
         incoming: &SignedAnnouncement<Self::Payload>,
     ) -> MergeAction {
+        let publisher = incoming.node_id;
         let Some(entry) = existing else {
-            // No prior entry → first announcement always
-            // installs. The state machine starts from whatever
-            // the publisher claims; subsequent transitions are
-            // gated against this baseline.
-            return MergeAction::Insert;
+            // No prior entry → the first announcement installs, as
+            // over `Free`: the state machine starts from whatever the
+            // publisher claims, and later transitions are gated
+            // against this baseline. Like a claim of a free resource,
+            // it may name only the publisher as holder.
+            return if incoming
+                .payload
+                .state
+                .holder()
+                .is_none_or(|holder| holder == publisher)
+            {
+                MergeAction::Insert
+            } else {
+                MergeAction::Reject
+            };
         };
 
-        let publisher = incoming.node_id;
         let same_publisher = entry.node_id == publisher;
 
         // Same-publisher updates: gate on generation strictly
@@ -262,8 +344,21 @@ impl FoldKind for ReservationFold {
         // already authenticated the publisher claim; here we
         // only check the state-machine legality.
         match (&entry.payload.state, &incoming.payload.state) {
-            // Free → anyone can claim.
-            (ReservationState::Free, _) => MergeAction::Replace,
+            // Free (or a released acquisition) → anyone can claim it for
+            // themselves. A state naming a holder must name the
+            // publisher: nobody installs a claim on another node's
+            // behalf (an `Activated { holder: other }` would pin the
+            // island to a node that never claimed it).
+            // A holderless state over a free one claims nothing and is the
+            // free-to-free no-op, refused as it is for the same publisher;
+            // replacing would only hand the entry to another publisher.
+            (ReservationState::Free | ReservationState::Released { .. }, to) => {
+                if to.holder() == Some(publisher) {
+                    MergeAction::Replace
+                } else {
+                    MergeAction::Reject
+                }
+            }
             // Reserved{H} → only legal foreign update is a
             // takeover of an expired reservation by a fresh
             // `Reserved` from the new holder.
@@ -283,7 +378,9 @@ impl FoldKind for ReservationFold {
                 }
             }
             // Active{H} cannot be changed by anyone but H.
-            (ReservationState::Active { .. }, _) => MergeAction::Reject,
+            (ReservationState::Active { .. } | ReservationState::Activated { .. }, _) => {
+                MergeAction::Reject
+            }
             // Reserved{H} → anything-non-Reserved by ≠H is
             // rejected; only the holder can complete or release.
             (ReservationState::Reserved { .. }, _) => MergeAction::Reject,
@@ -299,13 +396,13 @@ impl FoldKind for ReservationFold {
             ReservationQuery::AllFree => state
                 .entries
                 .iter()
-                .filter(|(_, e)| matches!(e.payload.state, ReservationState::Free))
+                .filter(|(_, e)| e.payload.state.is_free())
                 .map(|(k, e)| (*k, e.payload.state.clone()))
                 .collect(),
             ReservationQuery::AllActive => state
                 .entries
                 .iter()
-                .filter(|(_, e)| matches!(e.payload.state, ReservationState::Active { .. }))
+                .filter(|(_, e)| e.payload.state.is_active())
                 .map(|(k, e)| (*k, e.payload.state.clone()))
                 .collect(),
             ReservationQuery::HeldBy(node_id) => state
@@ -347,14 +444,34 @@ fn legal_same_publisher(from: &ReservationState, to: &ReservationState, publishe
     use ReservationState::*;
     match (from, to) {
         // Free → Free is a no-op (Reject keeps the gauge
-        // honest; no metric churn).
-        (Free, Free) => false,
+        // honest; no metric churn). A released acquisition is free,
+        // and releasing what is not held releases nothing.
+        (Free | Released { .. }, Free | Released { .. }) => false,
         // Free → Reserved / Active: same publisher claiming a
         // free resource.
-        (Free, Reserved { .. }) | (Free, Active { .. }) => true,
-        // Reserved → anything by the holder is fine (extend,
+        (Free | Released { .. }, Reserved { .. } | Active { .. } | Activated { .. }) => true,
+        // A reservation is released with `Free`; `Released` names an
+        // acquisition, and a reservation has none.
+        (Reserved { .. }, Released { .. }) => false,
+        // Reserved → anything else by the holder is fine (extend,
         // start, release).
         (Reserved { .. }, _) => true,
+        // GANG-06: an acquisition is renewed, or its job swapped, only
+        // under the same acquisition, and only a `Released` naming it
+        // frees it. A plain `Free`, or a release naming another
+        // acquisition (a delayed or duplicate release of an earlier
+        // one), is refused, so it cannot free its successor.
+        (
+            Activated {
+                acquisition: held, ..
+            },
+            Activated { acquisition, .. } | Released { acquisition },
+        ) => held == acquisition,
+        (Activated { .. }, Free | Reserved { .. } | Active { .. }) => false,
+        // A legacy `Active` entry moves to the acquisition form under
+        // its holder; it is never released by name.
+        (Active { .. }, Activated { .. }) => true,
+        (Active { .. }, Released { .. }) => false,
         // Active → Free: complete.
         (Active { .. }, Free) => true,
         // Active → Active: heartbeat / job_id swap by the
@@ -429,7 +546,8 @@ mod tests {
     }
 
     // ----------------------------------------------------------
-    // First-time installs: no prior entry, any state lands.
+    // First-time installs: no prior entry, any state naming its
+    // publisher (or no holder) lands.
     // ----------------------------------------------------------
 
     #[test]
@@ -456,6 +574,211 @@ mod tests {
             assert_eq!(outcome, ApplyOutcome::Inserted);
         }
         assert_eq!(fold.metrics().applies_inserted(), 3);
+    }
+
+    /// Nobody installs a claim on another node's behalf. Over no entry,
+    /// `Free` or `Released`, a state naming a holder other than its
+    /// publisher is refused. Before the fix the cross-publisher arm
+    /// replaced a free entry unconditionally, so after A released, B
+    /// could install `Activated { holder: A }` and pin the resource to a
+    /// node that never claimed it.
+    #[test]
+    fn a_claim_naming_another_holder_is_refused() {
+        let fold = new_fold();
+        let (kp_a, kp_b) = (EntityKeypair::generate(), EntityKeypair::generate());
+        let r = 0x55;
+        assert_eq!(
+            fold.apply(sign_res(&kp_b, 0xB, 1, r, activated(0xA, 1)))
+                .unwrap(),
+            ApplyOutcome::Rejected,
+            "over no entry"
+        );
+
+        // A commits acquisition 2 and releases it.
+        fold.apply(sign_res(&kp_a, 0xA, 2, r, activated(0xA, 2)))
+            .unwrap();
+        assert_eq!(
+            fold.apply(sign_res(
+                &kp_a,
+                0xA,
+                3,
+                r,
+                ReservationState::Released { acquisition: 2 }
+            ))
+            .unwrap(),
+            ApplyOutcome::Replaced
+        );
+        for state in [
+            activated(0xA, 5),
+            activated(0xC, 5),
+            ReservationState::Reserved {
+                holder: 0xA,
+                until_unix_us: fresh_deadline_us(),
+            },
+            ReservationState::Active {
+                holder: 0xA,
+                job_id: 7,
+            },
+            // Holderless: the free-to-free no-op, from another publisher.
+            ReservationState::Free,
+            ReservationState::Released { acquisition: 9 },
+        ] {
+            assert_eq!(
+                fold.apply(sign_res(&kp_b, 0xB, 1, r, state.clone()))
+                    .unwrap(),
+                ApplyOutcome::Rejected,
+                "B cannot install {state:?} over A's release"
+            );
+        }
+        // B may still claim it for itself.
+        assert_eq!(
+            fold.apply(sign_res(&kp_b, 0xB, 1, r, activated(0xB, 5)))
+                .unwrap(),
+            ApplyOutcome::Replaced
+        );
+    }
+
+    // ----------------------------------------------------------
+    // Acquisitions (GANG-06).
+    // ----------------------------------------------------------
+
+    fn activated(holder: NodeId, acquisition: u64) -> ReservationState {
+        ReservationState::Activated {
+            holder,
+            job_id: 7,
+            acquisition,
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-06, at the fold: an acquisition is
+    /// renewed and released only under its own number. A release naming
+    /// an earlier acquisition, and a plain `Free`, are refused, so a
+    /// release left over from an earlier acquisition cannot free a later
+    /// one. Before the fix a running entry carried no acquisition and
+    /// any later `Free` from its holder freed it.
+    #[test]
+    fn only_a_release_naming_the_current_acquisition_frees_it() {
+        let fold = new_fold();
+        let kp = EntityKeypair::generate();
+        let r = 0x77;
+        // Acquisition 2, released; acquisition 4 committed after it.
+        fold.apply(sign_res(&kp, 0xA, 2, r, activated(0xA, 2)))
+            .unwrap();
+        assert_eq!(
+            fold.apply(sign_res(
+                &kp,
+                0xA,
+                3,
+                r,
+                ReservationState::Released { acquisition: 2 }
+            ))
+            .unwrap(),
+            ApplyOutcome::Replaced
+        );
+        assert!(fold.query(ReservationQuery::State(r))[0].1.is_free());
+        fold.apply(sign_res(&kp, 0xA, 4, r, activated(0xA, 4)))
+            .unwrap();
+
+        // A duplicate or delayed release of acquisition 2 is refused.
+        assert_eq!(
+            fold.apply(sign_res(
+                &kp,
+                0xA,
+                5,
+                r,
+                ReservationState::Released { acquisition: 2 }
+            ))
+            .unwrap(),
+            ApplyOutcome::Rejected
+        );
+        // So is a plain Free, and a renewal under another acquisition.
+        assert_eq!(
+            fold.apply(sign_res(&kp, 0xA, 6, r, ReservationState::Free))
+                .unwrap(),
+            ApplyOutcome::Rejected
+        );
+        assert_eq!(
+            fold.apply(sign_res(&kp, 0xA, 7, r, activated(0xA, 2)))
+                .unwrap(),
+            ApplyOutcome::Rejected
+        );
+        assert_eq!(
+            fold.query(ReservationQuery::State(r))[0].1,
+            activated(0xA, 4)
+        );
+
+        // The current acquisition renews and releases.
+        assert_eq!(
+            fold.apply(sign_res(&kp, 0xA, 8, r, activated(0xA, 4)))
+                .unwrap(),
+            ApplyOutcome::Replaced
+        );
+        assert_eq!(
+            fold.apply(sign_res(
+                &kp,
+                0xA,
+                9,
+                r,
+                ReservationState::Released { acquisition: 4 }
+            ))
+            .unwrap(),
+            ApplyOutcome::Replaced
+        );
+        assert!(fold
+            .query(ReservationQuery::AllFree)
+            .iter()
+            .any(|(id, _)| *id == r));
+        assert!(fold.query(ReservationQuery::AllActive).is_empty());
+    }
+
+    /// A running acquisition belongs to its holder alone.
+    #[test]
+    fn a_foreign_publisher_cannot_touch_an_acquisition() {
+        let fold = new_fold();
+        let kp = EntityKeypair::generate();
+        let r = 0x78;
+        fold.apply(sign_res(&kp, 0xA, 2, r, activated(0xA, 2)))
+            .unwrap();
+        for state in [
+            ReservationState::Released { acquisition: 2 },
+            ReservationState::Free,
+            activated(0xB, 9),
+        ] {
+            assert_eq!(
+                fold.apply(sign_res(&kp, 0xB, 10, r, state)).unwrap(),
+                ApplyOutcome::Rejected
+            );
+        }
+        assert_eq!(fold.query(ReservationQuery::HeldBy(0xA)).len(), 1);
+    }
+
+    /// The new variants are appended, so the existing ones keep their
+    /// postcard indices on the wire: an older node still decodes every
+    /// state it knows.
+    #[test]
+    fn existing_reservation_states_keep_their_wire_indices() {
+        let index = |state: &ReservationState| postcard::to_allocvec(state).unwrap()[0];
+        assert_eq!(index(&ReservationState::Free), 0);
+        assert_eq!(
+            index(&ReservationState::Reserved {
+                holder: 1,
+                until_unix_us: 1
+            }),
+            1
+        );
+        assert_eq!(
+            index(&ReservationState::Active {
+                holder: 1,
+                job_id: 1
+            }),
+            2
+        );
+        assert_eq!(index(&activated(1, 1)), 3);
+        assert_eq!(index(&ReservationState::Released { acquisition: 1 }), 4);
+        assert_eq!(
+            postcard::to_allocvec(&ReservationState::Released { acquisition: 0x2A }).unwrap(),
+            vec![4, 0x2A]
+        );
     }
 
     // ----------------------------------------------------------
@@ -613,18 +936,27 @@ mod tests {
                 },
             ))
             .unwrap();
-        // First install — accepted regardless. The state-
-        // machine gate only applies to transitions; the
-        // initial baseline lands as-is. (A separate higher-
-        // level gate could refuse this; the fold runtime
-        // doesn't because the holder-vs-publisher constraint
-        // only makes sense in transition context.)
-        assert_eq!(outcome, ApplyOutcome::Inserted);
+        // Refused even as the first install: a claim of a free
+        // resource names its publisher, whether or not an entry
+        // exists yet (an absent entry and a `Free` one are the
+        // same resource state).
+        assert_eq!(outcome, ApplyOutcome::Rejected);
+        assert!(fold.query(ReservationQuery::State(r)).is_empty());
 
-        // Now publisher A tries to UPDATE to Reserved{holder=C}
-        // — illegal, A is same publisher trying to install a
-        // state whose holder is neither A nor consistent with
-        // the prior holder claim.
+        // A claims it for itself, then tries to UPDATE to
+        // Reserved{holder=C} — illegal: the same publisher
+        // installing a state whose holder is not A.
+        fold.apply(sign_res(
+            &kp,
+            0xA,
+            1,
+            r,
+            ReservationState::Reserved {
+                holder: 0xA,
+                until_unix_us: fresh_deadline_us(),
+            },
+        ))
+        .unwrap();
         let outcome = fold
             .apply(sign_res(
                 &kp,

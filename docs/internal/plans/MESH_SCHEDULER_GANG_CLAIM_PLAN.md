@@ -13,7 +13,8 @@
 ## Status
 
 **Implemented** on branch `mesh-scheduler` (the in-codebase scope — everything
-bar the real-hardware proof and the on-wire quorum-ack RPC; see
+bar the real-hardware proof; the on-wire quorum-ack RPC landed 2026-12-13 via
+[`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md); see
 [Implementation status](#implementation-status--landed-on-mesh-scheduler)).
 Originally design-only; **most of the hard primitive already existed** — the work
 was a claim *protocol* over it, not new distributed-systems infrastructure.
@@ -70,10 +71,12 @@ CP on `Active` only (AP everywhere else); the epoch rides the existing
 - The raise-able **hardware proof** — real GPUs, node-killed-mid-stream, a
   partition injected, an MFU / tail-latency delta vs. Volcano / Kueue. Needs a
   fleet, not code.
-- **Live quorum-ack RPC** — the `QuorumWitness` / `FenceLedger` logic and the
-  `commit_active` driver are built and tested with an in-process `ReplicaCohort`
-  (which models the split via a `reachable` subset); wiring the replica acks to
-  an on-wire RPC round-trip is the one remaining integration.
+- **Live quorum-ack RPC — landed 2026-12-13, no longer open**
+  ([`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md), slice G7):
+  subprotocol `0x1200`, each `MeshNode` a replica voting against
+  its own fold, `MeshNode` as the `QuorumTransport`; witnessed by
+  `tests/gang_quorum_rpc.rs`. The same plan binds votes to one proposal per
+  term (GANG-10) and fences execution through renewal.
 - **Escrow (§7)** and **sub-island fractional claims** remain deferred exactly as
   the plan states.
 
