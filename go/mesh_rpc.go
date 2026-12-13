@@ -2896,9 +2896,11 @@ func (r *MeshRpc) ServeDuplexWithOptions(service string, handler DuplexHandler, 
 // The wrapped calls carry orgErrors = true (their out_err speaks the
 // `org:` wire — see parseStreamError) and no *MeshRpc pin: the owning
 // OrgClient is their surface and the C handle owns everything the stream
-// needs. Callers (org.go) spawn the same spawnCtxCancelWatcher teardown
-// the public constructors do, so ctx-cancel / Close / finalizer semantics
-// are literally the same methods.
+// needs. Callers (org.go) pass the wake hook of the cancel token the call
+// was opened with (OrgClient.reserveStreamCancel) and spawn the same
+// spawnCtxCancelWatcher teardown the public constructors do, so ctx-cancel
+// / Close / finalizer semantics, waking an op parked in native code
+// included, are literally the same methods.
 //
 // SetFinalizer rather than runtime.AddCleanup BY NECESSITY, not habit:
 // the teardown is the object's own Close(), which reads object fields to
@@ -2909,12 +2911,13 @@ func (r *MeshRpc) ServeDuplexWithOptions(service string, handler DuplexHandler, 
 // =====================================================================
 
 // newRpcStreamFromOrg wraps a handle minted by net_org_call_streaming.
-func newRpcStreamFromOrg(p unsafe.Pointer) *RpcStream {
+func newRpcStreamFromOrg(p unsafe.Pointer, wake func()) *RpcStream {
 	handle := (*C.RpcStreamHandleC)(p)
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_stream_close(handle)
 		C.net_rpc_stream_free(handle)
 	})
+	guard.wake = wake
 	stream := &RpcStream{
 		handle:    handle,
 		callID:    uint64(C.net_rpc_stream_call_id(handle)),
@@ -2927,11 +2930,12 @@ func newRpcStreamFromOrg(p unsafe.Pointer) *RpcStream {
 
 // newClientStreamCallFromOrg wraps a handle minted by
 // net_org_call_client_stream.
-func newClientStreamCallFromOrg(p unsafe.Pointer) *ClientStreamCall {
+func newClientStreamCallFromOrg(p unsafe.Pointer, wake func()) *ClientStreamCall {
 	handle := (*C.ClientStreamCallHandleC)(p)
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_client_stream_free(handle)
 	})
+	guard.wake = wake
 	call := &ClientStreamCall{
 		handle:    handle,
 		callID:    uint64(C.net_rpc_client_stream_call_id(handle)),
@@ -2943,11 +2947,12 @@ func newClientStreamCallFromOrg(p unsafe.Pointer) *ClientStreamCall {
 }
 
 // newDuplexCallFromOrg wraps a handle minted by net_org_call_duplex.
-func newDuplexCallFromOrg(p unsafe.Pointer) *DuplexCall {
+func newDuplexCallFromOrg(p unsafe.Pointer, wake func()) *DuplexCall {
 	handle := (*C.DuplexCallHandleC)(p)
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_duplex_free(handle)
 	})
+	guard.wake = wake
 	call := &DuplexCall{
 		handle:    handle,
 		callID:    uint64(C.net_rpc_duplex_call_id(handle)),
