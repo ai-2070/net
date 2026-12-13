@@ -263,6 +263,9 @@ impl TaskExecutor for ExecProbe {
 /// The application preflight, optionally held on a barrier.
 struct HeldPreflight {
     barrier: Arc<Barrier>,
+    /// Panic instead of answering from the second call on: the prepare
+    /// runs the preflight too, and passes; the submission's panics.
+    panic: bool,
 }
 
 #[async_trait::async_trait]
@@ -274,6 +277,10 @@ impl TaskPreflight for HeldPreflight {
         _brief: &TaskBrief,
     ) -> Result<(), String> {
         self.barrier.pass().await;
+        assert!(
+            !(self.panic && self.barrier.entered() >= 2),
+            "the application preflight panicked (test)"
+        );
         Ok(())
     }
 }
@@ -399,6 +406,8 @@ struct ServeOpts {
     seed_paid: Option<(TaskBrief, String, String)>,
     /// Arm the n-th durable write **after** the seed to fail.
     fail_nth_write: Option<u64>,
+    /// Make the application preflight panic.
+    panic_preflight: bool,
 }
 
 impl ServeOpts {
@@ -409,6 +418,7 @@ impl ServeOpts {
             hold_preflight: false,
             seed_paid: None,
             fail_nth_write: None,
+            panic_preflight: false,
         }
     }
 }
@@ -473,6 +483,7 @@ async fn serve(opts: ServeOpts) -> Fixture {
         .with_payment(Arc::clone(&gate) as Arc<dyn TaskAdmissionGate>)
         .with_preflight(Arc::new(HeldPreflight {
             barrier: Arc::clone(&preflight),
+            panic: opts.panic_preflight,
         }) as Arc<dyn TaskPreflight>)
         .with_journal(journal);
 
@@ -2205,4 +2216,68 @@ async fn a_cancel_acknowledged_during_admission_never_launches() {
     assert!(!ack.accepted, "a cancelled admission is refused: {ack:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fx.runs(), 0, "a cancelled reservation never runs");
+}
+
+/// Wait until `task_id`'s record no longer holds a decision open.
+async fn await_released(f: &Fixture, task_id: &str) {
+    for _ in 0..200 {
+        if f.record(task_id).await.is_some_and(|r| !r.deciding) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "task {task_id:?}'s decision hold was never released: {:?}",
+        f.record(task_id).await
+    );
+}
+
+/// A2A-03: a refused submission's decision hold is released by
+/// `close_decision`, and a failed write there was discarded. The record
+/// stayed `deciding`: a capacity slot held past its expiry and exempt
+/// from pruning, so unrelated tasks were answered `Busy` until the same id
+/// came back or the journal reopened. The release is retried.
+///
+/// The writes after the seed: the prepare (1), the decision hold (2), the
+/// `missing_quote` note (3), and the release (4), which is armed to fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_hold_release_is_retried() {
+    let terms = offer(true);
+    let f = serve(ServeOpts {
+        fail_nth_write: Some(4),
+        ..ServeOpts::paid()
+    })
+    .await;
+    let a = brief("release-retried");
+    let _ = prepared(f.target, &a, &terms, f.prepare(&a).await);
+
+    // No quote: refused at redemption, after the hold was opened.
+    let answered = f.caller.submit_task(f.target, &a).await;
+    assert!(
+        !answered.as_ref().is_ok_and(|ack| ack.accepted),
+        "{answered:?}"
+    );
+    await_released(&f, "release-retried").await;
+}
+
+/// A2A-03, the unwind: the application preflight panics after the hold was
+/// opened. The RPC layer contains the panic without restarting the
+/// process, and nothing owned the hold: it stayed open for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicking_preflight_releases_its_hold() {
+    let terms = offer(true);
+    let f = serve(ServeOpts {
+        panic_preflight: true,
+        ..ServeOpts::paid()
+    })
+    .await;
+    let a = brief("release-unwound");
+    let _ = prepared(f.target, &a, &terms, f.prepare(&a).await);
+
+    let answered = f.caller.submit_task(f.target, &a).await;
+    assert!(
+        !answered.as_ref().is_ok_and(|ack| ack.accepted),
+        "{answered:?}"
+    );
+    await_released(&f, "release-unwound").await;
 }

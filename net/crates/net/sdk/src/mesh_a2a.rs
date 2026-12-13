@@ -1459,6 +1459,95 @@ struct ConfiguredA2a {
     _owner: Option<Arc<JournalOwner>>,
 }
 
+/// The capacity hold a decision opened (`AdmissionStore::open_decision`),
+/// owned for the whole decision so it is released on every way out of it
+/// but a launch (A2A-03).
+///
+/// A refusal releases it inline ([`Self::release`]). A panic in the
+/// preflight or the gate, or the handler's future being dropped, releases it
+/// from `Drop`, on a spawned task: the RPC layer contains a handler panic
+/// without restarting the process, so nothing else would ever clear the
+/// hold. A failed release write is retried like a terminal write
+/// ([`retry_transient_journal_write`]); one still failing is logged. Either
+/// way the record used to stay `deciding`, holding a capacity slot past its
+/// expiry and exempt from pruning, so unrelated tasks were answered `Busy`
+/// until the same id was retried or the journal reopened.
+struct DecisionHold {
+    store: SharedAdmissionStore,
+    /// Keeps the journal owned while a release is still in flight.
+    owner: Option<Arc<JournalOwner>>,
+    record: Option<AdmissionRecord>,
+}
+
+impl DecisionHold {
+    fn new(store: SharedAdmissionStore, owner: Option<Arc<JournalOwner>>) -> Self {
+        Self {
+            store,
+            owner,
+            record: None,
+        }
+    }
+
+    /// The decision is now open on `record`.
+    fn set(&mut self, record: AdmissionRecord) {
+        self.record = Some(record);
+    }
+
+    /// A launch consumed the hold: claiming the launch clears it.
+    fn launched(&mut self) {
+        self.record = None;
+    }
+
+    /// Release the hold now. A failed first attempt is retried in the
+    /// background, so the refusal is not held up behind a slow disk.
+    async fn release(&mut self) {
+        let Some(record) = self.record.take() else {
+            return;
+        };
+        if self.store.close_decision(&record, now_secs()).await.is_ok() {
+            return;
+        }
+        Self::spawn_release(Arc::clone(&self.store), self.owner.clone(), record);
+    }
+
+    fn spawn_release(
+        store: SharedAdmissionStore,
+        owner: Option<Arc<JournalOwner>>,
+        record: AdmissionRecord,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // The SDK has no `tracing` dependency: stderr, as elsewhere.
+            eprintln!(
+                "a2a: no runtime to release the capacity hold of task {}",
+                record.brief.task_id
+            );
+            return;
+        };
+        handle.spawn(async move {
+            let _owner = owner;
+            if let Err(e) = retry_transient_journal_write(TERMINAL_WRITE_BACKOFF, || {
+                store.close_decision(&record, now_secs())
+            })
+            .await
+            {
+                eprintln!(
+                    "a2a: the capacity hold of task {} could not be released ({e}); it holds \
+                     a slot until the same task is submitted again or the journal reopens",
+                    record.brief.task_id
+                );
+            }
+        });
+    }
+}
+
+impl Drop for DecisionHold {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            Self::spawn_release(Arc::clone(&self.store), self.owner.take(), record);
+        }
+    }
+}
+
 /// `tool_id` for a service's quotes: `net.a2a.task/{service_id}`. The
 /// engine's tool-binding check reads exactly this from the quote's
 /// capability tail.
@@ -1795,15 +1884,15 @@ impl ConfiguredA2a {
         // released on every outcome but a launch, which is what makes
         // "held across the awaited preflight and redemption" bounded
         // rather than permanent.
-        let mut deciding: Option<AdmissionRecord> = None;
+        let mut deciding = DecisionHold::new(Arc::clone(&self.store), self._owner.clone());
         let cancel = ticket.cancel_token().clone();
         let outcome = self
             .decide(&sub, &offer, &brief, &cancel, &mut deciding)
             .await;
-        if !matches!(outcome, Ok(Admitted::Launch)) {
-            if let Some(record) = deciding.as_ref() {
-                let _ = self.store.close_decision(record, now_secs()).await;
-            }
+        if matches!(outcome, Ok(Admitted::Launch)) {
+            deciding.launched();
+        } else {
+            deciding.release().await;
         }
         match outcome {
             // S8 — launch, retained for exactly as long as the offer
@@ -1844,7 +1933,7 @@ impl ConfiguredA2a {
         offer: &A2aOffer,
         brief: &TaskBrief,
         cancel: &CancelToken,
-        deciding: &mut Option<AdmissionRecord>,
+        deciding: &mut DecisionHold,
     ) -> Result<Admitted, ReservationRefusal> {
         let (owner, task_id, tool_id) = (sub.owner, sub.task_id, sub.tool_id);
         let paid = offer.pricing_terms.is_some();
@@ -1931,7 +2020,7 @@ impl ConfiguredA2a {
                 .await
             {
                 Ok(DecisionOutcome::Open(open)) => {
-                    *deciding = Some((*open).clone());
+                    deciding.set((*open).clone());
                     record = Some(*open);
                 }
                 Ok(DecisionOutcome::Busy) => return Err(refuse(SubmitRejection::Busy)),
@@ -2014,7 +2103,7 @@ impl ConfiguredA2a {
                 .await
             {
                 Ok(DecisionOutcome::Open(open)) => {
-                    *deciding = Some((*open).clone());
+                    deciding.set((*open).clone());
                     record = Some(*open);
                 }
                 Ok(DecisionOutcome::Busy) => return Err(refuse(SubmitRejection::Busy)),
