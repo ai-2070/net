@@ -288,16 +288,8 @@ impl SubnetContextStore {
     /// the off-path invalidation an accepted revocation floor
     /// triggers. Returns how many were dropped.
     pub fn invalidate_stale_epoch(&self, authority: &EntityId, current: u64) -> usize {
-        let stale: Vec<u64> = self
-            .by_peer
-            .iter()
-            .filter(|e| &e.value().authority == authority && e.value().subnet_auth_epoch < current)
-            .map(|e| *e.key())
-            .collect();
-        for node_id in &stale {
-            self.by_peer.remove(node_id);
-        }
-        stale.len()
+        let stale = self.sample(|c| &c.authority == authority && c.subnet_auth_epoch < current);
+        self.remove_sampled(stale)
     }
 
     /// Drop only `subject`'s contexts under `authority` that a subject
@@ -311,43 +303,51 @@ impl SubnetContextStore {
         subject: &EntityId,
         floors: &super::auth::SubnetFloorRegistry,
     ) -> usize {
-        let stale: Vec<u64> = self
-            .by_peer
-            .iter()
-            .filter(|e| {
-                let c = e.value();
-                &c.authority == authority
-                    && &c.subject == subject
-                    && floors.subject_covers(
-                        authority,
-                        c.topology_epoch,
-                        subject,
-                        c.attachment,
-                        c.rights,
-                    )
-            })
-            .map(|e| *e.key())
-            .collect();
-        for node_id in &stale {
-            self.by_peer.remove(node_id);
-        }
-        stale.len()
+        let stale = self.sample(|c| {
+            &c.authority == authority
+                && &c.subject == subject
+                && floors.subject_covers(
+                    authority,
+                    c.topology_epoch,
+                    subject,
+                    c.attachment,
+                    c.rights,
+                )
+        });
+        self.remove_sampled(stale)
     }
 
     /// Drop contexts minted under a superseded topology epoch.
     /// Reparenting changes what a path means, so old ancestry
     /// authority must not survive it.
     pub fn invalidate_stale_topology(&self, current_topology_epoch: u32) -> usize {
-        let stale: Vec<u64> = self
-            .by_peer
+        let stale = self.sample(|c| c.topology_epoch != current_topology_epoch);
+        self.remove_sampled(stale)
+    }
+
+    /// The contexts an invalidation will drop, each with the exact value it
+    /// judged: the first half of an invalidation.
+    fn sample(
+        &self,
+        stale: impl Fn(&VerifiedSubnetContext) -> bool,
+    ) -> Vec<(u64, VerifiedSubnetContext)> {
+        self.by_peer
             .iter()
-            .filter(|e| e.value().topology_epoch != current_topology_epoch)
-            .map(|e| *e.key())
-            .collect();
-        for node_id in &stale {
-            self.by_peer.remove(node_id);
-        }
-        stale.len()
+            .filter(|e| stale(e.value()))
+            .map(|e| (*e.key(), e.value().clone()))
+            .collect()
+    }
+
+    /// The second half: drop each sampled context only if it is still the
+    /// one that was judged (SUBNET-06). A re-admission can install a valid
+    /// replacement between the sample and the removal, and removing by
+    /// node id alone deleted it, so authority that had just been
+    /// successfully admitted disappeared. Returns how many were dropped.
+    fn remove_sampled(&self, sampled: Vec<(u64, VerifiedSubnetContext)>) -> usize {
+        sampled
+            .iter()
+            .filter(|(node_id, ctx)| self.forget_if_same(*node_id, ctx))
+            .count()
     }
 
     /// Installed context count (diagnostics/tests).
@@ -364,6 +364,58 @@ impl SubnetContextStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context(authority: &EntityId, session_id: u64, epoch: u64) -> VerifiedSubnetContext {
+        let subject = crate::adapter::net::identity::EntityKeypair::generate();
+        VerifiedSubnetContext {
+            authority: authority.clone(),
+            attachment: super::super::TopologySubnetId::new(&[1]),
+            scope: super::super::TopologySubnetId::new(&[1]),
+            topology_epoch: 0,
+            subject: subject.entity_id().clone(),
+            subject_node: subject.entity_id().node_id(),
+            session_id,
+            rights: super::super::auth::SubnetRights::ALL,
+            generation: 1,
+            subnet_auth_epoch: epoch,
+            expires_at: u64::MAX,
+            credential_set_hash: [0x5A; 32],
+        }
+    }
+
+    /// SUBNET-06: an invalidation sampled the stale node ids, then removed
+    /// whatever context occupied each key. A re-admission that installed a
+    /// valid replacement between the two lost it: authority that had just
+    /// been admitted disappeared. Only the sampled context is removed.
+    #[test]
+    fn an_invalidation_spares_a_replacement_installed_after_its_sample() {
+        let authority = crate::adapter::net::identity::EntityKeypair::generate()
+            .entity_id()
+            .clone();
+        let store = SubnetContextStore::new();
+        let node = 0x42;
+        store.install(node, context(&authority, 1, 1));
+
+        // A floor raised the auth epoch to 2: the epoch-1 context is stale.
+        let sampled = store.sample(|c| &c.authority == &authority && c.subnet_auth_epoch < 2);
+        assert_eq!(sampled.len(), 1);
+
+        // The peer re-admits under the new epoch before the removal runs.
+        let replacement = context(&authority, 2, 2);
+        store.install(node, replacement.clone());
+
+        assert_eq!(store.remove_sampled(sampled), 0, "nothing stale is left");
+        assert_eq!(
+            store.get_for_session(node, 2),
+            Some(replacement),
+            "the replacement survives the invalidation it raced"
+        );
+
+        // With nothing racing, the invalidation still drops a stale one.
+        store.install(node, context(&authority, 3, 1));
+        assert_eq!(store.invalidate_stale_epoch(&authority, 2), 1);
+        assert!(store.is_empty());
+    }
 
     /// The peer ceiling must cap *live* challenges, not peers ever
     /// seen. Per-peer pruning runs only when that peer is touched
