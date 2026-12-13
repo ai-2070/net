@@ -217,10 +217,10 @@ impl SchedulerBridgeDriver {
 
     /// Clear a claim — call when its `ClaimGuard` releases it, and also
     /// when `ClaimGuard::run` returns `ClaimedStep::Lost` (see
-    /// [`SchedulerBridge::on_released`]). Returns the cleared claim, if
-    /// any.
-    pub fn on_released(&self, task: TaskId) -> Option<ActiveClaim> {
-        self.bridge.lock().on_released(task)
+    /// [`SchedulerBridge::on_released`]). Clears only `claim`: a late release of an earlier acquisition
+    /// leaves a later one recorded. Returns whether it was cleared.
+    pub fn on_released(&self, task: TaskId, claim: &ActiveClaim) -> bool {
+        self.bridge.lock().on_released(task, claim)
     }
 
     /// One driver pass: apply liveness from the snapshot, then publish the

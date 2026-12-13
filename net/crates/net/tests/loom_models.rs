@@ -1039,13 +1039,7 @@ fn boundary_claimed_under_the_admission_lock_is_the_lowest_reliable_sequence() {
 //   collects a majority (2);
 // - ONE holder under two acquisitions (two pipelines on one node, or a
 //   stale proposal racing a fresh one): likewise at most one, so the
-//   holder alone never makes two proposals the same.| leader`, 0 = none) and acks a ballot only if
-// it holds nothing or already holds that same proposal. Before the fix a
-// replica compared epochs alone, so at an EQUAL epoch both proposers
-// were acked by every replica.
-//
-// Invariant under every interleaving of two proposers at the same epoch
-// over three replicas: at most one proposer collects a majority (2).
+//   holder alone never makes two proposals the same.
 // ─────────────────────────────────────────────────────────────
 
 /// A replica's accept: ack iff it holds no proposal, or holds this one.

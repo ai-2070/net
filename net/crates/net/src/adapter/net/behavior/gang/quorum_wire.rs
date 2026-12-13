@@ -71,14 +71,18 @@ impl QuorumMsg {
         out
     }
 
-    /// Decode one frame body; `None` for another version or a body that
-    /// does not decode.
+    /// Decode one frame body; `None` for another version, a body that
+    /// does not decode, or a body with bytes left over after the message
+    /// (a frame means exactly one message).
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let (&version, body) = bytes.split_first()?;
         if version != QUORUM_WIRE_VERSION {
             return None;
         }
-        postcard::from_bytes(body).ok()
+        match postcard::take_from_bytes(body) {
+            Ok((msg, [])) => Some(msg),
+            _ => None,
+        }
     }
 }
 
@@ -137,5 +141,20 @@ mod tests {
         assert!(QuorumMsg::decode(&frame).is_none());
         assert!(QuorumMsg::decode(&[]).is_none());
         assert!(QuorumMsg::decode(&[QUORUM_WIRE_VERSION, 0xFF, 0xFF]).is_none());
+    }
+
+    /// A frame is exactly one message. Before the fix `postcard::from_bytes`
+    /// ignored anything after the message, so a frame with bytes appended
+    /// decoded as if they were not there.
+    #[test]
+    fn a_frame_with_trailing_bytes_is_dropped() {
+        let mut frame = QuorumMsg::Answer {
+            corr: 9,
+            vote: Vote::Ack,
+        }
+        .encode();
+        assert!(QuorumMsg::decode(&frame).is_some());
+        frame.push(0);
+        assert!(QuorumMsg::decode(&frame).is_none());
     }
 }

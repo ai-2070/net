@@ -230,7 +230,13 @@ mod tests {
             .with_state_query(|s| s.entries.get(&0x1C).map(|e| e.expires_at))
             .expect("the short lease entry")
             .saturating_duration_since(std::time::Instant::now());
-        assert!(short_retained <= ReservationFold::DEFAULT_TTL);
+        // Both bounds: a short lease signed with a computed TTL (about 6 s
+        // for this one) would pass the upper bound alone.
+        assert!(
+            short_retained <= ReservationFold::DEFAULT_TTL
+                && short_retained >= ReservationFold::DEFAULT_TTL - Duration::from_secs(5),
+            "a 5 s lease keeps the 30 s default retention: {short_retained:?}"
+        );
     }
 
     #[test]

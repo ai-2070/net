@@ -4,15 +4,15 @@
 
 **In progress, 2026-12-13: a draft for review. Phase F1 has landed (the guard plan); no other phase has started.** This is the successor plan that [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) defers to under *Not in scope*. That plan took every High through Phases A–F. What remains is in [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md): the Mediums, the Lows, and the qualified entries whose severity or intent the audit left open. The decisions under *The design* need answers before Phase A.
 
-Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 ([`SUBP05_MIGRATION_HANDOFF_DESIGN.md`](SUBP05_MIGRATION_HANDOFF_DESIGN.md), PR #1583), NHS-02 and ANCHOR-01, which still need a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md). The SUBP-05 note is on branch `subp-05-design` until #1583 merges. Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
+Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 (`SUBP05_MIGRATION_HANDOFF_DESIGN.md`, in PR #1583 and not yet on `master`), NHS-02 and ANCHOR-01, which still need a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md). The SUBP-05 note is on branch `subp-05-design` until #1583 merges. Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
 
 ## The gap
 
 | Severity (first word of the entry's severity line) | Open |
 |---|---|
-| Medium | 230 |
+| Medium | 225 (230 when planned; F1 closed GANG-04/05/06/07/08) |
 | Low | 15 |
-| Qualified, potential, known limitation or unconfirmed | 93 |
+| Qualified, potential, known limitation or unconfirmed | 92 (93 when planned; F1 closed GANG-10) |
 | High | 0 here (four open Highs are tracked elsewhere, above) |
 
 How these were counted, so the count can be repeated:
@@ -21,7 +21,7 @@ How these were counted, so the count can be repeated:
 2. A finding counts as fixed if its ID appears after that heading, or in the remediation plan, with grouped IDs expanded (`GANG-01/02/03`, `BLOB-01, -04`, `NRTC-01..05`).
 3. Every Medium that step 2 marked fixed was then checked by hand. Of the 46, 34 have a fix commit. The other twelve are PFACE-01, GRPC-01..06 and NRTC-01..05: the remediation plan names them only to say they are open (its F5 correction).
 
-The result is 230 open Mediums. The remediation plan estimated about 237 on a coarser basis. The difference does not matter for the work, because rule 1 below re-checks every finding at head before it is fixed. The script used for this count was a throwaway; slice M0 commits one (Phase 0).
+The result was 230 open Mediums when this plan was drafted, 225 once Phase F1 landed. The remediation plan estimated about 237 on a coarser basis. The difference does not matter for the work, because rule 1 below re-checks every finding at head before it is fixed. The script used for this count was a throwaway; slice M0 commits one (Phase 0).
 
 ## The design
 
@@ -55,7 +55,7 @@ Most of these Mediums are one of five defects, repeated across subsystems. Each 
 ### Decisions for the maintainer
 
 1. **Phase order.** Recommendation: as above, with authority and money first, then durable state. The alternative is subsystem by subsystem, following whoever owns the code that quarter.
-2. **Typegen (G5–G6, 18 findings).** Recommendation: fix them. The alternative is to mark the Python generator experimental and fix only the breaking-change gate (TG-16/17/18). That would be honest about the generator's state and saves about fifteen commits.
+2. **Typegen (G5–G6, 17 findings; the qualified TG-15 goes to Phase Q).** Recommendation: fix them. The alternative is to mark the Python generator experimental and fix only the breaking-change gate (TG-16/17/18). That would be honest about the generator's state and saves about fifteen commits.
 3. **Phase Q's bar.** Recommendation: "reachable through a supported, documented path" makes an entry confirmed. "Needs an unsupported setup" closes it, with the reason recorded.
 4. **Phase I.** Recommendation: design note first, as above. The alternative is to fix the seven locally and reconcile afterwards. That is faster to start, but it risks seven definitions of causal history.
 

@@ -36,11 +36,26 @@ impl ClaimRegistry {
         self.held.insert(daemon, claim);
     }
 
-    /// Drop `daemon`'s claim — call when its `ClaimGuard` releases it or reports it lost. Returns the
-    /// released claim, if any. Idempotent: releasing a daemon that
-    /// holds nothing is a no-op returning `None`.
+    /// Drop `daemon`'s claim, whichever acquisition it is. Returns the
+    /// dropped claim, if any. Idempotent. For a guard's release or loss
+    /// use [`release`](Self::release), which leaves a later acquisition
+    /// alone.
     pub fn remove(&mut self, daemon: &DaemonRef) -> Option<ActiveClaim> {
         self.held.remove(daemon)
+    }
+
+    /// Drop `daemon`'s claim if it is `claim` — call when that claim's
+    /// `ClaimGuard` releases it or reports it lost. Returns whether it was
+    /// dropped. A release or loss reported late for an earlier
+    /// acquisition finds the daemon holding a later one and drops
+    /// nothing (GANG-06), so the later claim keeps its migration veto
+    /// and its placement pin.
+    pub fn release(&mut self, daemon: &DaemonRef, claim: &ActiveClaim) -> bool {
+        if self.held.get(daemon) != Some(claim) {
+            return false;
+        }
+        self.held.remove(daemon);
+        true
     }
 
     /// The claim `daemon` holds, if any.
@@ -101,6 +116,30 @@ mod tests {
             "veto sees no claim after release — daemon becomes migratable",
         );
         assert!(reg.remove(&d).is_none(), "release is idempotent");
+    }
+
+    /// A release names its acquisition: one reported late for an earlier
+    /// acquisition finds the daemon holding a later one and drops
+    /// nothing. Before the fix the registry was keyed by daemon alone, so
+    /// the stale release dropped the later claim and its migration veto.
+    #[test]
+    fn a_late_release_of_an_earlier_acquisition_keeps_the_later_claim() {
+        let mut reg = ClaimRegistry::new();
+        let d = dref(1);
+        let earlier = ActiveClaim::new(0xA0, 2);
+        let later = ActiveClaim::new(0xA0, 4);
+        reg.insert(d.clone(), earlier);
+        assert!(reg.release(&d, &earlier));
+        reg.insert(d.clone(), later);
+
+        assert!(
+            !reg.release(&d, &earlier),
+            "the stale release drops nothing"
+        );
+        assert_eq!(reg.get(&d), Some(&later));
+        assert!(reg.holds_exclusive(&d), "the later claim keeps its veto");
+        assert!(reg.release(&d, &later));
+        assert!(!reg.holds_exclusive(&d));
     }
 
     #[test]

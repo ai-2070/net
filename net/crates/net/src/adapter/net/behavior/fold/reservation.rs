@@ -25,6 +25,7 @@
 //! | Free           | Reserved{P}    | P      | yes     |
 //! | Free           | Active{P}      | P      | yes (skip-Reserved fast path) |
 //! | Free / Released | Reserved, Active or Activated naming ≠P | P | no |
+//! | Free / Released | Free / Released | P ≠ entry publisher | no  (free-to-free no-op) |
 //! | Free           | Free           | any    | no (no-op) |
 //! | Reserved{H}    | Free           | P=H    | yes (release) |
 //! | Reserved{H}    | Free           | P≠H    | no  (only holder releases) |
@@ -348,8 +349,11 @@ impl FoldKind for ReservationFold {
             // publisher: nobody installs a claim on another node's
             // behalf (an `Activated { holder: other }` would pin the
             // island to a node that never claimed it).
+            // A holderless state over a free one claims nothing and is the
+            // free-to-free no-op, refused as it is for the same publisher;
+            // replacing would only hand the entry to another publisher.
             (ReservationState::Free | ReservationState::Released { .. }, to) => {
-                if to.holder().is_none_or(|holder| holder == publisher) {
+                if to.holder() == Some(publisher) {
                     MergeAction::Replace
                 } else {
                     MergeAction::Reject
@@ -615,6 +619,9 @@ mod tests {
                 holder: 0xA,
                 job_id: 7,
             },
+            // Holderless: the free-to-free no-op, from another publisher.
+            ReservationState::Free,
+            ReservationState::Released { acquisition: 9 },
         ] {
             assert_eq!(
                 fold.apply(sign_res(&kp_b, 0xB, 1, r, state.clone()))

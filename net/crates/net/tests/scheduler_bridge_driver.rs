@@ -93,7 +93,7 @@ async fn driver_tick_publishes_and_a_crash_fails_the_task() {
     // pin) until the failure is applied; the next tick then releases it.
     driver.tick();
     assert!(
-        driver.on_released(1).is_none(),
+        !driver.on_released(1, &ActiveClaim::new(0xA0, 1)),
         "the tick after the applied failure released the claim",
     );
 }

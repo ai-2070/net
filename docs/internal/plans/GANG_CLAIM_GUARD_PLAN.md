@@ -35,7 +35,7 @@ Departures from the plan as written, and why:
 - **G3, narrower rule.** The plan said the bridge confirms `Running` only for a task holding a claim. That would have broken tasks that need no exclusive resource, which reach `Running` through their daemon's `Started`. The rule that landed refuses a `Started` only for a task parked `Waiting` or `Blocked` without a claim, which is GANG-08's case. The refusals are counted (`SchedulerBridge::refused_starts`); there is no `started_without_claim` metric.
 - **G4, legacy `Active`.** The fold still accepts a legacy `Active`. Only an older node emits one, and from G7 an older node cannot commit anything, because it has no vote to ask with. No node on this version emits it. The wire check is a Rust test of the postcard variant indices, not a `cross_lang` fixture: no other language decodes this payload.
 - **G5, when a replica drops a held proposal early.** Only on the holder's own word: an entry the holder signed past that acquisition without running it. A first version also cleared on a view showing the island free or held by someone else. The GANG-10 witness caught it: views diverge, so one proposer's view could release another's acquisition. A failed commit withdraws the acks it did collect, so it blocks nobody for a lease. *Correction to the G5 commit message:* it says the GANG-06 pipeline witness caught the loose rule. In fact that witness caught the opposite gap (a released acquisition still held at the replicas), and the GANG-10 witness caught the loose rule.
-- **G6, `with_generation` stays.** Recovery above a reported term fixes the fence side of review #4, but the fold's per-publisher anti-reorder still refuses a restarted pipeline's low generations, so a node that restarts still needs a seeded counter. `GangClaimPipeline` gained a shared cohort and a live `Reachability` handle for the in-process transport.
+- **G6, a seeded generation.** Recovery above a reported term fixes the fence side of review #4, but the fold's per-publisher anti-reorder still refuses a restarted pipeline's low generations, so a node that restarts still needs a seeded counter. *Review follow-up:* `with_generation` (which built an in-process cohort) is gone. `GangClaimPipeline::new` now takes the `QuorumTransport` and seeds from `fresh_start_generation` (the wall clock times a block, and at least a block above the last start in the process), so a new pipeline never reuses an acquisition number and a restarted node starts above its earlier generations. `with_quorum` takes an explicit seed for a durable counter. `GangClaimPipeline` gained a shared cohort and a live `Reachability` handle for the in-process transport.
 - **G7, split in two.** G7a introduced `QuorumTransport` and made `ClaimPipeline::claim` and `renew` async (release stays synchronous, so `Drop` still releases). G7b added the subprotocol. `commit_active` takes a `CommitRequest`.
 - **Release notes.** Not written here. The behaviour changes are listed in the audit's round for this branch, which feeds the next release notes.
 
@@ -85,7 +85,7 @@ pub struct ClaimGuard<'p, P: ClaimPipeline> {
 - **`claim(&self) -> ActiveClaim`** gives the descriptor to readers, such as `SchedulerBridge::on_running` and its projections. `ActiveClaim` becomes `{ island, acquisition }` with private fields and getters. It is still `Copy`, but it can no longer release anything: with `release_step` gone, release goes only through the guard, and the fold checks the acquisition.
 - **`run(&mut self, step).await`** is `run_claimed_step` as a method. It renews every `ACTIVE_RENEW_INTERVAL` through the quorum (see *Renewal is execution fencing*). It drops the step on a lost claim or a renewal error, and on loss marks the guard `Lost`.
 - **`release(self) -> Result<(), P::Error>`** releases and consumes the guard. It is a no-op for a `Lost` guard.
-- **`Drop` releases a `Held` guard (decision 2).** A release is a local fold apply plus the gossip that follows it, not a quorum round trip, so it stays synchronous even with the live RPC. A failure is logged with `warn!`, because `Drop` cannot return it. An aborted worker task therefore gives the island back at once, instead of 30 s later.
+- **`Drop` releases a `Held` guard (decision 2).** A release is a local fold apply plus a fire-and-forget `Withdraw` to the replicas, not a quorum round trip, so it stays synchronous even with the live RPC. The pipeline does not gossip the release itself (see *Left open*): the replicas learn of it from the `Withdraw`, and see the `Released` in their own folds only if it reaches them by another path. A failure is logged with `warn!`, because `Drop` cannot return it, and the island then lapses with its TTL. An aborted worker task whose release succeeds therefore gives the island back at once, instead of 30 s later.
 - **Holding `&mut P`** means that while a step holds its island, its pipeline does nothing else. `GangClaimPipeline` is already built per job. A worker that wants several claims at once uses several pipelines, as today.
 
 A claim that spans steps (the plan's "rewound past the acquiring step") lives as long as the guard does. The worker keeps the guard across those steps and calls `run` once per step.
@@ -120,7 +120,7 @@ The acquisition id is the epoch at which the claim was committed. Proposal bindi
 - `ReservationState::Activated { holder, job_id, acquisition }` replaces `Active` for gang claims.
 - `ReservationState::Released { acquisition }` is a release that names its acquisition. The fold applies it only over an `Activated` entry with the same holder and the same acquisition, and stores the result as `Free`. Anything else is rejected.
 
-`Free` stays for `Reserved → Free`, which `TaskLease` and an unactivated gang reservation use. The fold stops accepting a new legacy `Active` (decision 1). An entry already `Active` when a node upgrades lapses within one TTL, because nothing renews it in the old form.
+`Free` stays for `Reserved → Free`, which `TaskLease` and an unactivated gang reservation use. *As landed,* the fold still accepts a legacy `Active` (from `Free` or the holder's `Reserved`, and as its own heartbeat), so older writers and `release_island` keep working; nothing in the gang claim path writes one any more, and an `Active` entry carries no acquisition, so GANG-06's protection covers `Activated` claims only. An `Active` entry nobody renews lapses within one TTL.
 
 The payload is postcard: there are no field names and no version byte, so an older node cannot decode the new variants. It drops them, and its view of the island stays `Reserved` or `Free`. That older node cannot commit an `Active` of its own, though: every commit now needs votes through the new RPC, and no upgraded replica answers an older proposer, which has no RPC to ask with. A mixed-version replica set fails closed: no quorum, no claim.
 
@@ -132,7 +132,7 @@ A proposal is `{ island, epoch, holder, acquisition, authority }`. `authority` i
 2. **One proposal per term (GANG-10).** No proposal is accepted for the island, or the accepted one has expired, or the incoming one is the same proposal (`holder` and `acquisition` equal: a retry or a renewal). A different proposal at an equal epoch is refused, which is GANG-10's double commit. A higher epoch from a different holder is refused while the accepted lease is live: only expiry or a matching `Released` clears it.
 3. **Monotonic epoch.** `epoch` is not below the highest the replica has witnessed for the island.
 
-A refusal carries the replica's highest witnessed epoch. A proposer with valid authority retries once at `max(highest) + 1`. That is the recovery path GANG-07 asks for, and it replaces the per-pipeline epoch seed (`with_generation`) as the fence's recovery, which never worked across leaders (review #4). The constructor itself stays, for the generation seed (G6). A replica that sees a matching `Released` in its fold clears the accepted proposal early, so the next owner need not wait out the lease.
+A refusal carries the replica's highest witnessed epoch. A proposer with valid authority retries once at `max(highest) + 1`. That is the recovery path GANG-07 asks for, and it replaces the per-pipeline epoch seed (`with_generation`) as the fence's recovery, which never worked across leaders (review #4). The generation seed itself stays, now taken from `fresh_start_generation` by `GangClaimPipeline::new` (G6). A replica that sees a matching `Released` in its fold clears the accepted proposal early, so the next owner need not wait out the lease.
 
 ### Renewal is execution fencing
 
@@ -142,14 +142,14 @@ No overlap needs no synchronized clocks, only bounded clock drift. Let `t` be th
 
 ### The live quorum-ack RPC
 
-- **Transport.** A new subprotocol: `Propose`, `Renew`, `Ack`, `Refuse { highest }`. The replicas are the island's `ReplicaSet`, colocated under `ColocationStrict`, so a round trip stays LAN-local, as the gang plan's latency gate assumes. The subprotocol id is assigned in slice G7 in `docs/SUBPROTOCOLS.md`, and added to `CONTROL_SUBPROTOCOL_STREAM_IDS` in `mesh.rs`, so vote traffic never makes a session busy.
+- **Transport.** A new subprotocol: `Propose`, `Renew`, `Ack`, `Refuse { highest }`. The replicas are the island's `ReplicaSet`, colocated under `ColocationStrict`, so a round trip stays LAN-local, as the gang plan's latency gate assumes. The subprotocol id is assigned in slice G7 in [`net/crates/net/docs/SUBPROTOCOLS.md`](../../../net/crates/net/docs/SUBPROTOCOLS.md), and added to `CONTROL_SUBPROTOCOL_STREAM_IDS` in `mesh.rs`, so vote traffic never makes a session busy.
 - **One vote rule, two carriers.** A `QuorumTransport` trait has two implementations: the in-process `ReplicaCohort`, kept for the loom models and the partition tests, and the RPC. The fence logic is written once, in `FenceLedger`, and both carriers call it.
 - **Replica restart.** Fences live in memory. A restarted replica abstains from every vote for one `ACTIVE_LEASE` after start. In that time any lease it might have acked has expired at the owners' side by the arithmetic above, so it cannot vote for a stale owner. It needs no durable fence store (decision B).
 - **Authentication.** Votes ride the mesh's authenticated sessions. A replica answers only proposals from session peers, and checks `authority` against the proposer's session identity.
 
 ### The bridge confirms only claimed tasks (GANG-08)
 
-`lifecycle.rs` maps `Started` to `ConfirmRunning` only when the bridge holds a claim for the task, which `on_running` records from `guard.claim()`, and only while the task reads `Running` or is being started. A `Started` for a task without a claim is counted (`started_without_claim`) and dropped.
+*As landed* (`SchedulerBridge::lifecycle_transition`): a `Started` for a task parked `Waiting` or `Blocked` is confirmed only while the bridge holds a claim for it, which `on_running` records from `guard.claim()`. Otherwise it is counted (`refused_starts`) and dropped. A `Started` for a task that is not parked (`Submitted`, or already `Running`) is confirmed as before, claim or not: the bridge cannot tell a task that needs an exclusive resource from one that does not. That is a known gap; the step itself is still authorized only by `acquire_step`.
 
 ### `TaskLease` retention
 
@@ -157,15 +157,15 @@ No overlap needs no synchronized clocks, only bounded clock drift. Let `t` be th
 
 ### Compatibility (breaking, decision 1)
 
-- **Rust API.** Removed: `drive_capability_step`, `StepGate`, `release_step` and `run_claimed_step`. `ClaimPipeline::claim` and `renew` become `async`. `release` takes the acquisition. `ActiveClaim`'s field becomes private. `GangClaimPipeline::with_generation` stays (see G6 above): recovery above a reported term fixes the fence side, but a restarted node still needs a seeded generation for the fold's anti-reorder. New: `ClaimGuard`, `acquire_step`, `Acquired`, `QuorumTransport`. `run_claimed_step` lands in #1582 and is removed here before it ships in a release, so nobody has to migrate off it.
+- **Rust API.** Removed: `drive_capability_step`, `StepGate`, `release_step` and `run_claimed_step`. `ClaimPipeline::claim` and `renew` become `async`. `release` takes the acquisition. `ActiveClaim`'s field becomes private. `GangClaimPipeline::with_generation` is removed and `GangClaimPipeline::new` takes the `QuorumTransport` (a `MeshNode` in production) and seeds its own generation (see G6 above); `with_quorum` takes an explicit seed. New: `ClaimGuard`, `acquire_step`, `Acquired`, `QuorumTransport`. `run_claimed_step` lands in #1582 and is removed here before it ships in a release, so nobody has to migrate off it.
 - **Wire.** Two new `ReservationState` variants and a new subprotocol. Mixed versions fail closed, as described above. There are no golden vectors for the reservation payload; slice G4 adds them to `tests/cross_lang_*`, since the payload is signed and other languages may verify it.
 - **Bindings.** None expose these functions.
 - **Behaviour.** Claims need a reachable majority of live replicas running this version. A dropped guard frees its island at once. A `Started` without a claim no longer starts anything. All three go in the release notes, with the upgrade order: every replica of an island before its proposers.
 
-### Decisions still open
+### Decisions (both taken as recommended)
 
-- **A. GANG-07 inside this plan.** Recommendation: yes, as above. The authority check is part of GANG-10's vote rule, and fixing GANG-07 elsewhere would mean changing the same function twice.
-- **B. Replica restart: abstain or persist.** Recommendation: abstain for one `ACTIVE_LEASE`. A durable fence store would let a restarted replica vote at once, but it is a new store with its own crash-consistency work, and availability matters less here than not starting a second owner.
+- **A. GANG-07 inside this plan.** Decided: yes, as above, and landed in G5. The authority check is part of GANG-10's vote rule, and fixing GANG-07 elsewhere would have meant changing the same function twice.
+- **B. Replica restart: abstain or persist.** Decided: abstain for one `ACTIVE_LEASE`, landed in G7. A durable fence store would let a restarted replica vote at once, but it is a new store with its own crash-consistency work, and availability matters less here than not starting a second owner.
 
 ## The slices
 
@@ -183,7 +183,7 @@ Each slice gets a witness that fails without it. The RED check reverts the slice
 - **G3, claimed-only confirmation (GANG-08).** Witness: a replayed `Started` for a task parked `Waiting` with no claim appends no start, and the counter moves. Today the task becomes `Running`.
 - **G4, the acquisition on the wire (GANG-06).** `Activated` and `Released`, the fold rules, and golden vectors. Witnesses:
   - GANG-06's schedule (acquire A, release A, acquire B, then a release naming A) leaves B held, through one pipeline and through two. Today B is freed.
-  - A legacy `Active` is refused for a new entry.
+  - A legacy `Active` is refused for a new entry. *Not landed:* the fold still accepts it (see *As landed*, G4).
 - **G5, proposal-bound fences (GANG-10, GANG-07), in process.** The new `FenceLedger` and `ReplicaCohort` as the first `QuorumTransport`. Witnesses:
   - Two reservation folds that diverged both hold `Reserved` for one island, against a shared cohort. At most one commits, at equal epochs and at increasing ones. Today both commit (GANG-10).
   - A non-holder's high-epoch proposal is refused and leaves every fence where it was. The holder then commits at its ordinary epoch. Today the holder gets `NoQuorum` (GANG-07).

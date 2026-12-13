@@ -120,18 +120,19 @@ impl SchedulerBridge {
         self.claims.insert(daemon_ref(task), claim);
     }
 
-    /// Clear `task`'s claim — call when its `ClaimGuard` releases it, and
-    /// also when `ClaimGuard::run` returns `ClaimedStep::Lost`: a lost
-    /// claim left here would let a late `Started` restart the parked task
-    /// with no claim (GANG-08). Returns the cleared claim, if any.
-    /// Idempotent.
+    /// Clear `task`'s claim `claim` — call when its `ClaimGuard` releases
+    /// it, and also when `ClaimGuard::run` returns `ClaimedStep::Lost`: a
+    /// lost claim left here would let a late `Started` restart the parked
+    /// task with no claim (GANG-08). Returns whether it was cleared.
+    /// Idempotent, and only `claim` is cleared: a release reported late
+    /// for an earlier acquisition leaves a later one recorded (GANG-06).
     ///
     /// A pending crash failure is NOT cleared here: only
     /// [`Self::settle_failures`] does, once the failure is folded. A
     /// release arriving first would otherwise drop the failure while the
     /// task still read `Running`, losing its retry (GANG-03).
-    pub fn on_released(&mut self, task: TaskId) -> Option<ActiveClaim> {
-        self.claims.remove(&daemon_ref(task))
+    pub fn on_released(&mut self, task: TaskId, claim: &ActiveClaim) -> bool {
+        self.claims.release(&daemon_ref(task), claim)
     }
 
     /// A crashed task's failure was requested; `appended` says whether
@@ -160,7 +161,7 @@ impl SchedulerBridge {
         }
         for task in settled {
             self.failing.remove(&task);
-            self.on_released(task);
+            self.claims.remove(&daemon_ref(task));
         }
         retry.sort_unstable();
         retry
@@ -240,7 +241,11 @@ impl SchedulerBridge {
     /// (Projection 3), or `None` for a system daemon, a no-op signal, or a
     /// refused `Started` (one for a task parked `Waiting` or `Blocked` that
     /// holds no claim; GANG-08, counted by
-    /// [`refused_starts`](Self::refused_starts)). A
+    /// [`refused_starts`](Self::refused_starts)). A `Started` for a
+    /// `Submitted` task is confirmed with or without a claim, because the
+    /// bridge cannot tell which tasks need an exclusive resource: that
+    /// case is a known gap, and only `acquire_step` authorizes the step
+    /// itself. A
     /// signal that can't imply a transition (health / saturation reports,
     /// graceful exit) returns *before* the daemon→task map is built, so the
     /// common high-frequency signals cost nothing. For a transition-bearing
@@ -287,7 +292,11 @@ impl SchedulerBridge {
         // for execution with no claim. Such a start is confirmed only while
         // the task holds a claim. A task that is not parked (submitted, or
         // already running) is confirmed as before: a task that needs no
-        // exclusive resource reaches `Running` this way.
+        // exclusive resource reaches `Running` this way. Known gap: the
+        // bridge cannot tell an exclusive task from one that is not, so a
+        // `Started` for a `Submitted` exclusive task is confirmed too,
+        // before `acquire_step` has taken its claim. Execution is still
+        // gated by the claim: only `acquire_step` hands out the guard.
         if let Some(LifecycleTransition::ConfirmRunning(task)) = transition {
             let parked = workflow
                 .get(task)
@@ -342,7 +351,12 @@ mod tests {
         assert_eq!(bridge.claims().get(&d1).map(|c| c.island()), Some(0xA0));
 
         // Released → migratable again.
-        assert_eq!(bridge.on_released(1).map(|c| c.island()), Some(0xA0));
+        assert!(
+            !bridge.on_released(1, &ActiveClaim::new(0xA0, 0)),
+            "a release of another acquisition clears nothing"
+        );
+        assert!(bridge.check_migration(d1.clone()).is_err());
+        assert!(bridge.on_released(1, &ActiveClaim::new(0xA0, 1)));
         assert!(bridge.check_migration(d1).is_ok());
     }
 
@@ -488,7 +502,7 @@ mod tests {
         let mut bridge = SchedulerBridge::new();
         bridge.on_running(1, ActiveClaim::new(0xA0, 1));
         bridge.on_fail_requested(1, false); // the append failed
-        bridge.on_released(1);
+        bridge.on_released(1, &ActiveClaim::new(0xA0, 1));
         assert_eq!(
             bridge.settle_failures(&wf.state().read()),
             vec![1],

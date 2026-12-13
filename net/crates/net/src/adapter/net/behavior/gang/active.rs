@@ -78,8 +78,10 @@ pub struct Proposal {
 /// The authority is the proposer's own signed `Reserved` for the island:
 /// it must verify under the proposer's identity, name the ballot's
 /// holder and island, still be unexpired, and have been signed at a
-/// generation below the proposed epoch. And the replica's view must not
-/// show a different live holder. This runs before the fence is
+/// generation below the proposed epoch. The replica's view must not
+/// show a different live holder, nor show the holder past this
+/// acquisition (a release or a later reservation of its own makes the
+/// old reservation stale). This runs before the fence is
 /// consulted, so a proposal without authority moves no fence: a
 /// non-holder can no longer push every replica's fence up and lock the
 /// rightful holder out.
@@ -106,6 +108,13 @@ pub fn proposal_has_authority(
         return false;
     };
     if holder != ballot.holder || until_unix_us <= now_us {
+        return false;
+    }
+    // An unexpired reservation is stale once the holder has moved past
+    // this acquisition in the replica's view (released it, freed the
+    // island, or reserved it again): a delayed `Propose` must not
+    // re-acquire the island on a reservation its holder gave up.
+    if acquisition_is_over(view, ballot.island, ballot.holder, ballot.acquisition) {
         return false;
     }
     crate::adapter::net::behavior::fold::reservation::live_holder_of(view, ballot.island)
@@ -225,7 +234,8 @@ impl ReplicaCohort {
 /// when it was accepted, and the reservation it rested on may since have
 /// passed its deadline. Anyone else proves authority
 /// ([`proposal_has_authority`]) before the fence is consulted, so a
-/// refused proposal moves nothing (GANG-07).
+/// refused proposal moves nothing (GANG-07). A proposal whose proposer
+/// is not the ballot's holder is refused, renewal or not.
 pub fn replica_vote(
     fence: &mut FenceLedger,
     proposal: &Proposal,
@@ -233,6 +243,15 @@ pub fn replica_vote(
     now: Instant,
 ) -> Vote {
     let island = proposal.ballot.island;
+    // Only a holder proposes or renews its own ballot. The renewal path
+    // below skips the authority check, so without this a peer could
+    // re-ack a live ballot it does not hold and keep a dead holder's
+    // lease alive.
+    if proposal.proposer.node_id() != proposal.ballot.holder {
+        return Vote::Refuse {
+            highest: fence.highest_witnessed(island),
+        };
+    }
     if let Some((holder, acquisition)) = fence.held(island) {
         if acquisition_is_over(view, island, holder, acquisition) {
             fence.clear(island);
@@ -790,8 +809,13 @@ mod tests {
         let a = EntityKeypair::generate();
         let an = a.entity_id().node_id();
         let authority = reserve(&fold, &a, 1, 0xA0);
-        // A extends its reservation at generation 10.
-        reserve(&fold, &a, 10, 0xA0);
+        // A extends its reservation at generation 5, the proposal's own:
+        // not past the acquisition, so the votes still ack, but the
+        // `Active` signed at 5 is refused by the fold's anti-reorder. (An
+        // extension at a later generation makes the authority stale, and
+        // the votes refuse it: see
+        // `a_released_acquisitions_reservation_carries_no_authority`.)
+        reserve(&fold, &a, 5, 0xA0);
 
         let claimant_a = Claimant::new(&fold, &a, an);
         let out = commit_active(
@@ -973,6 +997,85 @@ mod tests {
         assert!(
             !proposal_has_authority(&proposal(authority, &a, 2), &fold, fresh() + 1),
             "an expired reserve is no authority"
+        );
+    }
+
+    /// A reservation its holder has moved past is no authority, however
+    /// long it has left. Before the fix a delayed `Propose` for a released
+    /// acquisition still carried an unexpired reserve, the view showed
+    /// no live holder, and the island was re-acquired with no reservation
+    /// behind it.
+    #[test]
+    fn a_released_acquisitions_reservation_carries_no_authority() {
+        use super::super::{activate_island, release_acquisition, ClaimOutcome};
+        let fold = new_reservations();
+        let a = EntityKeypair::generate();
+        let an = a.entity_id().node_id();
+        let authority = reserve(&fold, &a, 1, 0xA0);
+        let proposal = Proposal {
+            ballot: Ballot {
+                island: 0xA0,
+                epoch: 2,
+                holder: an,
+                acquisition: 2,
+            },
+            authority,
+            proposer: a.entity_id().clone(),
+        };
+        let now = current_timestamp_micros();
+
+        assert_eq!(
+            activate_island(&fold, &a, an, 2, 0xA0, 7).unwrap(),
+            ClaimOutcome::Won
+        );
+        assert!(
+            proposal_has_authority(&proposal, &fold, now),
+            "while the acquisition runs, its reservation still proves it"
+        );
+        assert_eq!(
+            release_acquisition(&fold, &a, an, 3, 0xA0, 2).unwrap(),
+            ClaimOutcome::Won
+        );
+        assert!(
+            !proposal_has_authority(&proposal, &fold, now),
+            "once released, the old reservation is stale"
+        );
+    }
+
+    /// Only the holder renews its ballot. Before the fix the renewal path
+    /// skipped every identity check, so any session peer could re-ack a
+    /// live ballot it did not hold and keep a dead holder's lease alive.
+    #[test]
+    fn a_peer_cannot_renew_a_ballot_it_does_not_hold() {
+        let fold = new_reservations();
+        let a = EntityKeypair::generate();
+        let an = a.entity_id().node_id();
+        let ballot = Ballot {
+            island: 0xA0,
+            epoch: 2,
+            holder: an,
+            acquisition: 2,
+        };
+        let mut fence = FenceLedger::new();
+        let now = Instant::now();
+        let by = |proposer: &EntityKeypair| Proposal {
+            ballot,
+            authority: reserve_announcement(&a, an, 1, 0xA0, fresh()).unwrap(),
+            proposer: proposer.entity_id().clone(),
+        };
+        assert_eq!(replica_vote(&mut fence, &by(&a), &fold, now), Vote::Ack);
+        assert_eq!(
+            replica_vote(&mut fence, &by(&a), &fold, now),
+            Vote::Ack,
+            "the holder renews"
+        );
+        let other = EntityKeypair::generate();
+        assert!(
+            matches!(
+                replica_vote(&mut fence, &by(&other), &fold, now),
+                Vote::Refuse { .. }
+            ),
+            "another peer cannot renew the holder's ballot"
         );
     }
 }

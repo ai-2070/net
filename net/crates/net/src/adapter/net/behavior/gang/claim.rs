@@ -316,8 +316,11 @@ pub fn release_acquisition(
     Ok(ClaimOutcome::from_apply(reservations.apply(ann)?))
 }
 
-/// Release a held island back to `Free`. [`ClaimOutcome::Lost`] if we
-/// weren't the holder.
+/// Release a held `Reserved` (or legacy `Active`) island back to `Free`.
+/// [`ClaimOutcome::Lost`] if we weren't the holder, and also for an
+/// `Activated` acquisition we do hold: the fold frees an acquisition
+/// only for a `Released` naming it (GANG-06), so release one with
+/// [`release_acquisition`] instead.
 ///
 /// We must check the current holder first: the fold installs a *first*
 /// announcement for an absent key unconditionally, so a `Free` write to

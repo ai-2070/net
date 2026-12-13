@@ -349,57 +349,76 @@ impl Reachability {
     }
 }
 
+/// How many generations each [`fresh_start_generation`] block spans per
+/// microsecond of wall clock.
+const GENERATION_BLOCK: u64 = 1 << 10;
+
+/// A starting generation for a new [`GangClaimPipeline`]: the wall clock
+/// in microseconds times a block of 1024 generations, and at least one block
+/// above the last start handed out in this process.
+///
+/// Successive starts are therefore a block or more apart within a
+/// process, and a restarted process starts above every earlier one as
+/// long as the wall clock has moved forward across the restart. A
+/// pipeline signs a handful of generations per claim and one per
+/// renewal, far under a block per microsecond, so no pipeline's
+/// generations reach a later pipeline's start. Generations are
+/// acquisition numbers, so this keeps acquisitions unique per node
+/// without a durable counter. The product stays inside `u64` until the
+/// wall clock passes the year 2500.
+pub fn fresh_start_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let clock = current_timestamp_micros().saturating_mul(GENERATION_BLOCK);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let start = clock.max(last.saturating_add(GENERATION_BLOCK));
+        match LAST.compare_exchange_weak(last, start, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return start,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
 impl<'a> GangClaimPipeline<'a> {
-    /// Build a pipeline for `job`, claiming over `ctx`, committing
-    /// `Active` against the island's `replica_set` (with `reachable`
-    /// the subset currently reachable — all of `set` when healthy; a
-    /// strict subset models a partition).
+    /// Build a pipeline for `job`, claiming over `ctx` and committing
+    /// `Active` against the island's `replica_set` through `quorum` (a
+    /// mesh node's live gang-quorum subprotocol in production: pass the
+    /// `MeshNode`). `reachable` is the live set of replicas this node can
+    /// solicit, all of `replica_set` when healthy.
+    ///
+    /// The starting generation comes from [`fresh_start_generation`]: a
+    /// block above every generation an earlier pipeline of this node can
+    /// have signed, in this process or a previous one. The acquisition is
+    /// a generation, so a new pipeline never reuses an earlier
+    /// acquisition number, and a delayed `Withdraw` or `Propose` of an
+    /// old claim cannot be mistaken for the new one at the replicas.
     pub fn new(
         ctx: GangClaimContext<'a>,
         replica_set: ReplicaSet,
-        reachable: Vec<NodeId>,
+        reachable: Reachability,
+        quorum: std::sync::Arc<dyn QuorumTransport>,
         job: JobId,
     ) -> Self {
-        Self::with_generation(ctx, replica_set, reachable, job, 1)
-    }
-
-    /// Like [`new`](Self::new) but seeds the starting generation/epoch.
-    ///
-    /// **Durability limitation (review #4):** the epoch rides the
-    /// reservation generation (locked decision 3), and the fence lives
-    /// in `cohort`, which [`new`](Self::new) builds fresh per pipeline.
-    /// So with the default seed of 1 the `→ Active` fence is only
-    /// self-consistent *within one pipeline's lifetime*: a restarted or
-    /// successor leader that builds a new pipeline restarts epochs at 1,
-    /// below what a prior leader drove the fence to, and (once the
-    /// cohort is durable/shared) would be fenced out — livelock. The
-    /// live Phase-D wiring must seed `start_generation` from a durable
-    /// per-island counter **and** share the cohort across leaders; this
-    /// constructor is the seam for the former.
-    pub fn with_generation(
-        ctx: GangClaimContext<'a>,
-        replica_set: ReplicaSet,
-        reachable: Vec<NodeId>,
-        job: JobId,
-        start_generation: u64,
-    ) -> Self {
-        let cohort: SharedCohort = std::sync::Arc::new(parking_lot::Mutex::new(
-            ReplicaCohort::new(replica_set.members()),
-        ));
         Self::with_quorum(
             ctx,
             replica_set,
-            Reachability::new(reachable),
-            cohort,
+            reachable,
+            quorum,
             job,
-            start_generation,
+            fresh_start_generation(),
         )
     }
 
-    /// Like [`with_generation`](Self::with_generation), proposing through
-    /// `quorum`: a [`SharedCohort`] other pipelines may share, or a mesh
-    /// node's live gang-quorum subprotocol. `reachable` is the live
-    /// reachability handle.
+    /// Like [`new`](Self::new) with an explicit starting generation, for
+    /// a caller that keeps a durable per-island counter. The seed must be
+    /// above every generation this node has signed for the island, or
+    /// the fold's per-publisher anti-reorder refuses the pipeline's
+    /// reserves and acquisition numbers can repeat (review #4).
+    ///
+    /// `quorum` may also be a [`SharedCohort`]: in-process fences, which
+    /// arbitrate nothing between nodes and are only for tests and
+    /// simulation.
     pub fn with_quorum(
         ctx: GangClaimContext<'a>,
         replica_set: ReplicaSet,
@@ -444,6 +463,27 @@ impl<'a> GangClaimPipeline<'a> {
 
     fn next_gen(&mut self) -> u64 {
         self.claimant.next_gen()
+    }
+
+    /// Give back the `Reserved` this pipeline holds on `island`.
+    /// Best-effort: a no-op (`Lost`) if a takeover already stole it, and
+    /// a failed release lapses with the reservation TTL.
+    fn release_reserve(&mut self, island: IslandId) {
+        let gen = self.next_gen();
+        let _ = release_island(
+            self.ctx.reservations,
+            self.ctx.keypair,
+            self.ctx.node_id,
+            gen,
+            island,
+        );
+    }
+
+    /// [`release_reserve`](Self::release_reserve), then hand `err` back
+    /// for the caller to return.
+    fn abandon_reserve(&mut self, island: IslandId, err: ClaimError) -> ClaimError {
+        self.release_reserve(island);
+        err
     }
 }
 
@@ -493,8 +533,11 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
         //     reserve as the authority to propose. The epoch rides the
         //     generation: take the next counter value, which is strictly
         //     above the reserve's generation.
+        // A commit that errors (signing or applying the `Active`) gives
+        // the reserve back before the error returns, as a commit without
+        // quorum does: otherwise it blocks the island for its whole TTL.
         let mut epoch: Epoch = self.next_gen();
-        let mut outcome = commit_active(
+        let first = commit_active(
             &self.claimant,
             self.quorum.as_ref(),
             &self.replica_set,
@@ -506,7 +549,11 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
                 authority: &authority,
             },
         )
-        .await?;
+        .await;
+        let mut outcome = match first {
+            Ok(outcome) => outcome,
+            Err(err) => return Err(self.abandon_reserve(island, err)),
+        };
         // GANG-07's recovery path: replicas that witnessed a later term
         // refused this one and reported it. Holding the reserve, retry
         // once above the highest reported term.
@@ -514,7 +561,7 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             if highest >= epoch {
                 self.claimant.advance_past(highest);
                 epoch = self.next_gen();
-                outcome = commit_active(
+                let retried = commit_active(
                     &self.claimant,
                     self.quorum.as_ref(),
                     &self.replica_set,
@@ -526,7 +573,11 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
                         authority: &authority,
                     },
                 )
-                .await?;
+                .await;
+                outcome = match retried {
+                    Ok(outcome) => outcome,
+                    Err(err) => return Err(self.abandon_reserve(island, err)),
+                };
             }
         }
         match outcome {
@@ -543,14 +594,7 @@ impl ClaimPipeline for GangClaimPipeline<'_> {
             // no-op (Lost) if a takeover already stole it, as on
             // LostReservation (review #14).
             ActiveCommitOutcome::NoQuorum { .. } | ActiveCommitOutcome::LostReservation => {
-                let gen = self.next_gen();
-                let _ = release_island(
-                    self.ctx.reservations,
-                    self.ctx.keypair,
-                    self.ctx.node_id,
-                    gen,
-                    island,
-                );
+                self.release_reserve(island);
                 Ok(ClaimResult::Rejected)
             }
         }
@@ -713,8 +757,14 @@ impl<'p, P: ClaimPipeline> ClaimGuard<'p, P> {
         self.claim
     }
 
-    /// Whether the claim is still held: not lost to a renewal, not
-    /// released.
+    /// Whether the guard still counts the claim as held: no renewal has
+    /// found it lost and it has not been released.
+    ///
+    /// This is the guard's own record, not a check of the claim. Only
+    /// [`run`](Self::run) renews, so between `run` calls nothing does, and
+    /// a guard left idle for longer than the reservation TTL can report
+    /// `true` for a claim that has lapsed. The next `run` finds out at its
+    /// first renewal.
     pub fn is_held(&self) -> bool {
         self.state == GuardState::Held
     }
@@ -1147,6 +1197,117 @@ mod tests {
 
     // --- production pipeline over real Thunderdome folds ---
 
+    /// A pipeline over a fresh in-process cohort of `set`'s replicas,
+    /// starting at generation 1.
+    fn in_process<'a>(
+        ctx: GangClaimContext<'a>,
+        set: ReplicaSet,
+        reachable: Vec<NodeId>,
+        job: JobId,
+    ) -> GangClaimPipeline<'a> {
+        in_process_at(ctx, set, reachable, job, 1)
+    }
+
+    /// [`in_process`] starting at `start_generation`.
+    fn in_process_at<'a>(
+        ctx: GangClaimContext<'a>,
+        set: ReplicaSet,
+        reachable: Vec<NodeId>,
+        job: JobId,
+        start_generation: u64,
+    ) -> GangClaimPipeline<'a> {
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(set.members())));
+        GangClaimPipeline::with_quorum(
+            ctx,
+            set,
+            Reachability::new(reachable),
+            cohort,
+            job,
+            start_generation,
+        )
+    }
+
+    /// Successive starting generations are a block apart, even when the
+    /// wall clock has not moved between them.
+    #[test]
+    fn fresh_start_generations_are_a_block_apart() {
+        let first = fresh_start_generation();
+        let second = fresh_start_generation();
+        assert!(second >= first + GENERATION_BLOCK, "{first} then {second}");
+    }
+
+    /// A pipeline built after another on the same node never reuses its
+    /// acquisition number, so a delayed `Withdraw` of the earlier claim
+    /// cannot clear the later one at the replicas. Before the fix every
+    /// pipeline built with `new` started at generation 1, so the two
+    /// claims could carry the same `(holder, acquisition)` and the stale
+    /// withdraw dropped the live lease.
+    #[tokio::test]
+    async fn a_later_pipeline_never_reuses_an_acquisition() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let gpu = EntityKeypair::generate();
+        let gn = gpu.entity_id().node_id();
+        announce_capability(&caps, &gpu, gn);
+        announce_island(&topo, &gpu, gn, 0xA0);
+        let cohort: SharedCohort =
+            std::sync::Arc::new(parking_lot::Mutex::new(ReplicaCohort::new(&[1, 2, 3])));
+        let leader = EntityKeypair::generate();
+        let ln = leader.entity_id().node_id();
+        let pipeline = || {
+            GangClaimPipeline::new(
+                GangClaimContext {
+                    capability: &caps,
+                    topology: &topo,
+                    reservations: &res,
+                    keypair: &leader,
+                    node_id: ln,
+                },
+                ReplicaSet::new([1, 2, 3]),
+                Reachability::new(vec![1, 2, 3]),
+                cohort.clone(),
+                42,
+            )
+        };
+        async fn claim(p: &mut GangClaimPipeline<'_>) -> ActiveClaim {
+            match p.claim(&requirement()).await.unwrap() {
+                ClaimResult::Active(c) => c,
+                ClaimResult::Rejected => panic!("three replicas commit the claim"),
+            }
+        }
+
+        let mut earlier = pipeline();
+        let first = claim(&mut earlier).await;
+        earlier.release(&first).unwrap();
+        drop(earlier);
+        let mut later = pipeline();
+        let second = claim(&mut later).await;
+        assert!(
+            second.acquisition() > first.acquisition(),
+            "acquisitions {} then {}",
+            first.acquisition(),
+            second.acquisition()
+        );
+
+        // A Withdraw of the earlier claim, delayed until now.
+        let stale = Ballot {
+            island: 0xA0,
+            epoch: first.acquisition(),
+            holder: ln,
+            acquisition: first.acquisition(),
+        };
+        cohort.lock().withdraw(&[1, 2, 3], &stale);
+        for replica in [1, 2, 3] {
+            assert_eq!(
+                cohort.lock().held(replica, 0xA0),
+                Some((ln, second.acquisition())),
+                "the later claim's lease survives the stale withdraw"
+            );
+        }
+    }
+
     fn new_fold<K: FoldKind>() -> Fold<K> {
         Fold::with_sweep_interval(Duration::ZERO)
     }
@@ -1221,7 +1382,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -1271,7 +1432,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -1321,7 +1482,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -1366,7 +1527,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -1415,7 +1576,7 @@ mod tests {
 
         let leader = EntityKeypair::generate();
         let ln = leader.entity_id().node_id();
-        let mut pipeline = GangClaimPipeline::new(
+        let mut pipeline = in_process(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
@@ -1510,7 +1671,7 @@ mod tests {
         res: &'a Fold<ReservationFold>,
         leader: &'a EntityKeypair,
     ) -> GangClaimPipeline<'a> {
-        GangClaimPipeline::new(
+        in_process(
             GangClaimContext {
                 capability: caps,
                 topology: topo,
@@ -1780,7 +1941,7 @@ mod tests {
         pipeline.release(&a).unwrap();
         assert!(!is_free(&res, 0xA0), "a stale release of A must not free B");
 
-        let mut second = GangClaimPipeline::with_generation(
+        let mut second = in_process_at(
             GangClaimContext {
                 capability: &caps,
                 topology: &topo,
