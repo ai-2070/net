@@ -190,6 +190,32 @@ product gap, not a docs defect: **TypeScript, Python and Go accept retention
 caps but expose no sweep call**, so on those bindings a cap is enforced only by
 replication's evict-oldest path.
 
+**Phase 5, second pass (2026-12-13)** — nine more pages off the allowlist
+(21 → 12). Eight converted with inline groups: `guides/dataforts`,
+`agent-to-agent`, `task-lifecycle`, `recover-failed-workflow`, `gang-scheduler`,
+and `payments/billing`, `non-custodial-signing`, `spend-policy-and-approvals`.
+`payments/failure-schematic` carries no SDK code — it documents a wire object —
+so it is reclassified `universal` rather than converted. The `inline:` symbol
+set grows by the eight pages; the checker and its self-test are unchanged.
+
+Go is absent from every payments and A2A group because it has no such surface,
+and each page says so once. The pass's sharper finding is the reverse of that:
+**the Rust snippets were not the trustworthy column.** Two of the three on
+`task-lifecycle` called signatures that have never existed (`fan_out(&wf,
+parent_id, &shards)`, `TriggerEngine::new(&wf)?`, a `Join::Ready` variant);
+`dataforts` serialized a `BlobRef` that derives no serde, and documented
+`net-blob` flags the binary does not have; `non-custodial-signing` moved a
+wallet out of an `Fn` closure; `agent-to-agent` awaited a synchronous function.
+Converting a page is the only time anyone opens the source beside it, which is
+an argument for finishing the allowlist on correctness grounds alone.
+
+Corrected outside the converted pages, from the same reading: the TypeScript
+errors page passed the retry and hedge policy in the options slot and built
+`HedgePolicy` from two keys it does not have; the Go errors page said retry,
+hedge and breaker helpers "apply as in the other bindings" when Go has none,
+and the Go invoke page denied a `cancelled` kind and a `Status` field that both
+exist.
+
 ### Three findings from the spine
 
 **1. The universal share is lower than the plan predicted, and the predictor is

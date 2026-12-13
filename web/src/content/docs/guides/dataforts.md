@@ -16,23 +16,29 @@ Caching and placement policy determine which nodes retain copies.
 
 ## Putting and getting
 
-The simplest possible blob flow:
+The simplest possible blob flow. Each node builds a blob adapter and installs the
+transfer engine over it; a node needs the engine to fetch as well as to serve.
 
 ```rust
+use std::sync::Arc;
 use net_sdk::transport::{
-    store_blob_reader, fetch_blob_discovered, Encoding, MeshBlobAdapter, BlobRef,
+    fetch_blob_discovered, serve_blob_transfer, store_blob_reader, BlobRef, Encoding,
+    MeshBlobAdapter,
 };
 
 // A per-node blob adapter over a Redex manager (`redex: Arc<Redex>`).
-let adapter = MeshBlobAdapter::new("blobs", redex.clone());
+let adapter = Arc::new(MeshBlobAdapter::new("blobs", redex.clone()));
+
+// Install the transfer engine. A node needs it to serve and to fetch.
+serve_blob_transfer(&mesh, adapter.clone());
 
 // Put: stream bytes through the adapter; returns a BlobRef identifying
 // the content by its hash. The reader is any `AsyncRead` — a File,
 // stdin, or an in-memory slice.
 let blob_ref: BlobRef = store_blob_reader(
-    Some(&adapter),
+    Some(adapter.as_ref()),
     &bytes[..],
-    "mem://artifact",   // source URI, recorded on the ref as metadata
+    "mesh://artifact",   // source URI, recorded on the ref as metadata
     Encoding::Replicated,
 ).await?;
 
@@ -40,11 +46,87 @@ let blob_ref: BlobRef = store_blob_reader(
 let bytes = fetch_blob_discovered(&mesh, &blob_ref).await?;
 ```
 
-`store_blob_reader` is content-addressed. Storing the same bytes twice yields the same `BlobRef`; the runtime deduplicates automatically and never stores the same content twice on the same node. The hash is BLAKE3, chunked with content-defined chunking — so editing the middle of a file doesn't invalidate the chunks at the start or end, and the unchanged chunks dedupe across versions.
+```typescript
+import { BlobRef, Redex, createMeshBlobAdapter } from "@net-mesh/sdk";
 
-`fetch_blob_discovered` is location-aware. It probes connected peers and pulls the
+// A per-node blob adapter over a Redex manager.
+const adapter = createMeshBlobAdapter(new Redex(), "blobs");
+
+// Install the transfer engine. A node needs it to serve and to fetch.
+mesh.serveBlobTransfer(adapter);
+
+// Put: build the BlobRef from the BLAKE3 digest of the bytes (`digest` is a
+// 32-byte Buffer from a BLAKE3 library), then store. The adapter checks it.
+const blobRef = new BlobRef("mesh://artifact", digest, BigInt(data.length));
+await adapter.store(blobRef, data);
+
+// Get: fetch the bytes for a BlobRef from a holder on the mesh.
+const bytes = await mesh.fetchBlobDiscovered(blobRef);
+```
+
+```python
+from net_sdk.blob import BlobRef, MeshBlobAdapter
+from net_sdk.redex import Redex
+
+# A per-node blob adapter over a Redex manager.
+adapter = MeshBlobAdapter(Redex(), "blobs")
+
+# Install the transfer engine. A node needs it to serve and to fetch.
+mesh.serve_blob_transfer(adapter)
+
+# Put: build the BlobRef from the BLAKE3 digest of the bytes (`digest` is
+# 32 bytes from a BLAKE3 library), then store. The adapter checks it.
+blob_ref = BlobRef("mesh://artifact", digest, len(data))
+adapter.store(blob_ref, data)
+
+# Get: fetch the bytes for a BlobRef from a holder on the mesh.
+fetched = mesh.fetch_blob_discovered(blob_ref)
+```
+
+```go
+// A per-node blob adapter over a Redex manager.
+redex := net.NewRedex("")
+defer redex.Free()
+adapter, err := net.NewMeshBlobAdapter(redex, "blobs", nil)
+if err != nil {
+    return err
+}
+defer adapter.Close()
+
+// Install the transfer engine. A node needs it to serve and to fetch.
+if err := mesh.ServeBlobTransfer(adapter); err != nil {
+    return err
+}
+
+// Put: store the bytes; returns the encoded BlobRef.
+ref, err := adapter.Publish("mesh://artifact", data)
+
+// Get: the transport fetch addresses the content by its 32-byte hash.
+hash, err := net.BlobRefHash(ref)
+got, err := mesh.FetchBlobDiscovered(hash[:])
+```
+
+In these snippets `mesh` is the mesh node: `net_sdk::mesh::Mesh` in Rust, the SDK's
+`MeshNode` in TypeScript and Python, and `*net.MeshNode` in Go. The Python calls
+are synchronous and block until the transfer finishes.
+
+The bindings differ in how a reference is minted. Rust's `store_blob_reader`
+streams any reader and chunks it. Go's `Publish` hashes and stores a byte slice
+and returns the encoded reference as `[]byte`. TypeScript and Python have neither:
+you compute the BLAKE3 digest yourself, build a single-hash `BlobRef` from it, and
+`store` verifies the digest against the bytes before persisting. Go's
+`BlobRefHash` returns an error for a multi-chunk reference, so the Go blob fetch
+covers single-chunk blobs; move larger content in Go as a
+[directory](#directory-trees-with-store_dir-and-fetch_dir).
+
+Storing is content-addressed. Storing the same bytes twice yields the same `BlobRef`; the runtime deduplicates automatically and never stores the same content twice on the same node. The hash is BLAKE3, chunked with content-defined chunking — so editing the middle of a file doesn't invalidate the chunks at the start or end, and the unchanged chunks dedupe across versions.
+
+The discovered fetch (`fetch_blob_discovered`, `fetchBlobDiscovered`,
+`FetchBlobDiscovered`) is location-aware. It probes connected peers and pulls the
 verified bytes from the first holder that serves them; when the holder is already
-known, `fetch_blob(&mesh, source, &blob_ref)` names it directly and skips discovery.
+known, the known-holder fetch (`fetch_blob(&mesh, source, &blob_ref)` in Rust,
+`fetchBlob` / `fetch_blob` / `FetchBlob` elsewhere) names it directly and skips
+discovery.
 Manifest fetches can request chunks concurrently. Completion time depends on
 holder availability, link capacity, scheduling, disk behavior, and configured
 concurrency rather than simply adding one round trip per chunk.
@@ -76,26 +158,74 @@ The CLI surfaces this directly: `net-mesh transfer recv-blob` shows a determinat
 A `BlobRef` is small (32 bytes plus a few framing bytes). It's small enough to put in an event payload, store in a CortEX state, or pass as an RPC argument. The pattern that makes Dataforts useful in practice is putting the bytes in Dataforts and the reference in the bus:
 
 ```rust
-// Producer
-let bytes = generate_artifact();
+use base64::prelude::*;
+
+// Producer: the encoded reference rides in the event as base64.
 let blob_ref = store_blob_reader(
-    Some(&adapter),
+    Some(adapter.as_ref()),
     &bytes[..],
-    "mem://artifact",
+    "mesh://artifact",
     Encoding::Replicated,
 ).await?;
-
-let event = Event::from_str(&serde_json::to_string(&ArtifactReady {
-    job_id,
-    artifact: blob_ref,
-})?)?;
+let event = Event::from_str(&serde_json::json!({
+    "job_id": job_id,
+    "artifact": BASE64_STANDARD.encode(blob_ref.encode()),
+}).to_string())?;
 bus.ingest(event)?;
 
-// Consumer
-let event: ArtifactReady = parse(&payload);
-let bytes = fetch_blob_discovered(&mesh, &event.artifact).await?;
+// Consumer: `event` is the parsed JSON (`serde_json::Value`) of a polled event.
+let raw = BASE64_STANDARD.decode(event["artifact"].as_str().unwrap_or_default())?;
+let blob_ref = BlobRef::decode(&raw)?.ok_or("artifact is not a BlobRef")?;
+let bytes = fetch_blob_discovered(&mesh, &blob_ref).await?;
 process_artifact(&bytes);
 ```
+
+```typescript
+// Producer: the encoded reference rides in the event as base64.
+await adapter.store(blobRef, data);
+bus.emit({ jobId, artifact: blobRef.encode().toString("base64") });
+
+// Consumer: `event` is the parsed JSON of a polled event.
+const ref = BlobRef.fromEncoded(Buffer.from(event.artifact, "base64"));
+const bytes = await mesh.fetchBlobDiscovered(ref);
+processArtifact(bytes);
+```
+
+```python
+import base64
+
+# Producer: the encoded reference rides in the event as base64.
+adapter.store(blob_ref, data)
+encoded = base64.b64encode(blob_ref.encode()).decode()
+bus.emit({"job_id": job_id, "artifact": encoded})
+
+# Consumer: `event` is the parsed JSON of a polled event.
+ref = BlobRef.from_encoded(base64.b64decode(event["artifact"]))
+fetched = mesh.fetch_blob_discovered(ref)
+process_artifact(fetched)
+```
+
+```go
+// Producer: encoding/json writes the []byte reference as base64.
+ref, err := adapter.Publish("mesh://artifact", data)
+if err != nil {
+    return err
+}
+err = bus.Ingest(map[string]any{"job_id": jobID, "artifact": ref})
+
+// Consumer: `msg.Artifact` is a []byte field of the struct the polled
+// event was unmarshalled into, so the base64 is already decoded.
+hash, err := net.BlobRefHash(msg.Artifact)
+got, err := mesh.FetchBlobDiscovered(hash[:])
+processArtifact(got)
+```
+
+Here `bus` is the event bus handle from the
+[event bus guide](/docs/guides/event-bus): the core `EventBus` in Rust, a `NetNode`
+in TypeScript and Python, and the `*net.Net` from `net.New` in Go. A `BlobRef`
+does not serialize to JSON by itself in any binding, so the event carries its
+encoded bytes. `fromEncoded` throws on bytes that are not a reference; Python's
+`from_encoded` returns `None` and Rust's `decode` returns `Ok(None)`.
 
 The producer puts the bytes once. The reference fans out through the bus to every consumer. Each consumer pulls the bytes from the nearest holder — sometimes that's the producer, sometimes it's a peer that read it earlier and cached it. Network traffic scales with how many distinct consumers actually want the blob, not with how many subscribers the channel has.
 
@@ -106,13 +236,19 @@ reference before the bytes are durable. `publish_with_blob` does both with the
 ordering pinned:
 
 ```rust
+use net::adapter::net::dataforts::{publish_with_blob, BlobDurability};
+
 let receipt = publish_with_blob(
-    &mesh, &adapter, &publisher,
-    "mem://artifact",
-    bytes,
+    mesh.node(), &adapter, &publisher,   // the core `MeshNode`, a `ChannelPublisher`
+    "mesh://artifact",
+    bytes,                               // `bytes::Bytes`
     BlobDurability::DurableOnLocal,
 ).await?;
 ```
+
+`publish_with_blob` lives in the core crate (`net`), not in `net_sdk`, and has no
+TypeScript, Python or Go equivalent. In those bindings store first, then emit
+the reference, as in the section above.
 
 `BlobDurability` picks how hard the store commits before the event goes out —
 `BestEffort` or `DurableOnLocal`. Retrying a failed call must keep the _same_
@@ -135,12 +271,47 @@ use std::path::Path;
 
 // Producer side — walk the tree, hash it, write the manifest blob.
 let root_ref: BlobRef = store_dir(&adapter, Path::new("./workspace")).await?;
-publish_event(WorkspaceReady { root: root_ref });
 
 // Consumer side — pull the manifest from `source` and materialize the tree.
 // The trailing `0` picks the default fetch concurrency.
-fetch_dir(&mesh, source, &root_ref, Path::new("./materialized"), 0).await?;
+let stats = fetch_dir(&mesh, source, &root_ref, Path::new("./materialized"), 0).await?;
 ```
+
+```typescript
+// Producer side — walk the tree, hash it, write the manifest blob.
+const rootRef = await mesh.storeDir(adapter, "./workspace");
+
+// Consumer side — pull the manifest from `sourceId` (a bigint node id)
+// and materialize the tree.
+const stats = await mesh.fetchDir(sourceId, rootRef, "./materialized");
+```
+
+```python
+# Producer side — walk the tree, hash it, write the manifest blob.
+root_ref = mesh.store_dir(adapter, "./workspace")
+
+# Consumer side — pull the manifest from `source_id` and materialize the tree.
+files, written = mesh.fetch_dir(source_id, root_ref, "./materialized")
+```
+
+```go
+// Producer side — walk the tree, hash it, write the manifest blob.
+rootRef, err := adapter.StoreDir("./workspace")
+if err != nil {
+    return err
+}
+
+// Consumer side — pull the manifest from `sourceID` and materialize the tree.
+stats, err := mesh.FetchDir(sourceID, rootRef, "./materialized")
+```
+
+The names follow each binding: `store_dir` / `fetch_dir` in Rust and Python,
+`storeDir` / `fetchDir` in TypeScript, `StoreDir` / `FetchDir` in Go. In Go the
+store side is a method on the adapter, not the node. Only Rust takes a fetch
+concurrency; the other bindings always use the default. The fetch reports the
+files and bytes written: a `DirStats` in Rust and Go, an object with bigint
+`files` and `bytes` in TypeScript, and a `(files, bytes)` tuple in Python. The
+root reference travels to the consumer the same way as any other `BlobRef`.
 
 `fetch_dir` materializes the tree in a sibling temporary path and renames it into
 place after all entries complete. This gives the destination the filesystem's
@@ -175,7 +346,7 @@ if let Some(hash) = blob_ref.small_hash() {
 }
 ```
 
-A pinned blob is exempt from that node's eviction and gravity sweeps until you `unpin` it. (`pin` is keyed on a chunk hash; a multi-chunk manifest blob is pinned by pinning each of its chunk hashes.)
+A pinned blob is exempt from that node's eviction and gravity sweeps until you `unpin` it. (`pin` is keyed on a chunk hash; a multi-chunk manifest blob is pinned by pinning each of its chunk hashes.) `pin` and `unpin` are Rust-only: the TypeScript, Python and Go adapters do not expose them. From those languages, pin through the `net-blob` CLI described under [Operator surface](#operator-surface).
 
 ## Durability
 
@@ -183,32 +354,42 @@ A blob lives in two places: the local cache (memory, fast, unreliable) and the p
 
 The persistent tier uses BLAKE3 as the file name, content-defined chunking to split large blobs into deduplication-friendly pieces, and (for Phase C deployments) Reed-Solomon erasure coding to reduce storage cost across the cluster. The erasure-coding piece is optional; the default is full replication.
 
-`adapter.sync_blob(&blob_ref).await?` forces a blob's chunks to the persistent tier. You won't usually call it — the runtime persists on its own schedule — but it's available when you need a hard durability barrier (e.g. before acknowledging an upload to an external caller).
+In Rust, `adapter.sync_blob(&blob_ref).await?` forces a blob's chunks to the persistent tier. You won't usually call it — the runtime persists on its own schedule — but it's available when you need a hard durability barrier (e.g. before acknowledging an upload to an external caller). The other bindings have no equivalent call; their adapters choose persistence at construction (`persistent` in the TypeScript options, `persistent=True` in Python).
 
 ## The transport SDK
 
 Five language tiers — Rust (`net_sdk::transport`), C (`net.h` extensions), Python (pyo3), TypeScript (napi-rs), Go (CGO over C) — expose the same three operations:
 
 ```rust
-// Rust (net_sdk::transport)
+// Free functions in net_sdk::transport, taking the mesh first.
 let bytes = fetch_blob(&mesh, source, &blob_ref).await?;
 let root  = store_dir(&adapter, Path::new("./src")).await?;
 fetch_dir(&mesh, source, &root, Path::new("./out"), 0).await?;
 ```
 
-```ts
-// TypeScript — the ops hang off the Mesh handle
-const bytes = await mesh.fetchBlob(holderId, blobRef);
+```typescript
+// Methods on the MeshNode; node ids are bigint.
+const bytes = await mesh.fetchBlob(sourceId, blobRef);
 const root = await mesh.storeDir(adapter, "./src");
 await mesh.fetchDir(sourceId, root, "./out");
 ```
 
 ```python
-# Python — synchronous module functions (they block internally)
-data = fetch_blob(mesh, holder_id, blob_ref)
-root = store_dir(mesh, adapter, "./src")
-fetch_dir(mesh, source_id, root, "./out")
+# Synchronous methods on the MeshNode (they block until done).
+data = mesh.fetch_blob(source_id, blob_ref)
+root = mesh.store_dir(adapter, "./src")
+mesh.fetch_dir(source_id, root, "./out")
 ```
+
+```go
+// Methods on the MeshNode, except StoreDir, which is on the adapter.
+got, err := mesh.FetchBlob(sourceID, hash[:])
+root, err := adapter.StoreDir("./src")
+stats, err := mesh.FetchDir(sourceID, root, "./out")
+```
+
+Python also exports the same operations as module functions in
+`net_sdk.transport`; those take the native mesh handle as their first argument.
 
 The SDK stays deliberately thin — no retry policy, no rollback machinery beyond the substrate's own atomicity, no directory-sync primitives. Substrate primitives are exposed; applications compose policy above. The `DirManifest` and `DirEntry` introspection types are also re-exported so applications that want to walk a manifest before materializing it (build systems, dependency resolvers, agent delegators) can do so without reaching into substrate internals.
 
@@ -222,15 +403,15 @@ The runtime exposes per-blob, per-node, per-cluster counters:
 - Replication coverage per blob (which nodes hold full copies, which hold partials).
 - Bandwidth used by replication-sync vs. user-driven fetches.
 
-The metrics are exposed in the same Prometheus shape as the rest of Net. For one-off inspection, the `net-blob` CLI (behind the `cli` feature) wraps the persistent-tier operations directly:
+The metrics are exposed in the same Prometheus shape as the rest of Net. For one-off inspection, the `net-blob` CLI (behind the `cli` feature) wraps the persistent-tier operations directly. It opens the local store under `--dir` and addresses blobs by content hash:
 
 ```sh
 net-blob put ./model.bin
-net-blob get <ref> > ./local-copy.bin
-net-blob stat <ref>
-net-blob ls --tag "version=v3"
-net-blob pin <ref> --nodes a,b,c
-net-blob gc --max-age 30d
+net-blob get <hash> --out ./local-copy.bin
+net-blob stat <hash>
+net-blob ls
+net-blob pin <hash>
+net-blob gc --retention 30d
 ```
 
 ## When Dataforts is the right tool

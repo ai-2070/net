@@ -30,13 +30,58 @@ island or you don't claim it.
 A node advertises its islands into the island fold:
 
 ```rust
-use net_sdk::gang::IslandRecord;
+use net_sdk::gang::{IslandRecord, UnitSet};
 
-let published = mesh.publish_island_topology(record).await?;
+let peers = mesh
+    .publish_island_topology(IslandRecord {
+        id: 0xD0,
+        units: UnitSet::new(vec![0, 1, 2, 3, 4, 5, 6, 7]),
+        host: 0, // overwritten with this node's id
+        capabilities: vec!["model:a1".into()], // resident tags
+        load: 0.1,
+        p50_latency_us: 800,
+    })
+    .await?;
 ```
 
+```typescript
+const peers = await node.publishIslandTopology({
+  id: 0xd0n,
+  units: [0, 1, 2, 3, 4, 5, 6, 7],
+  capabilities: ['model:a1'], // resident tags
+  load: 0.1,
+  p50LatencyUs: 800,
+});
+```
+
+```python
+peers = node.publish_island_topology(
+    0xD0,                      # island id
+    [0, 1, 2, 3, 4, 5, 6, 7],  # units
+    ["model:a1"],              # resident tags
+    0.1,                       # load
+    800,                       # p50 latency, microseconds
+)
+```
+
+```go
+peers, err := node.PublishIslandTopology(net.IslandRecord{
+	ID:           0xD0,
+	Units:        []uint32{0, 1, 2, 3, 4, 5, 6, 7},
+	Capabilities: []string{"model:a1"}, // resident tags
+	Load:         0.1,
+	P50LatencyUs: 800,
+})
+```
+
+The call returns the number of peers the record was sent to. The host is always
+the publishing node. `load` and the p50 latency are live values, so publish
+again on each heartbeat to refresh them.
+
 Publishing is how a resource becomes claimable by anyone. A node that never
-publishes is invisible to matching, including its own.
+publishes is invisible to matching, including its own. Matching also filters
+hosts by their announced capability tags, so the host announces `gpu:h100`
+through ordinary [capability announcement](/docs/concepts/capabilities) as well.
 
 ## Match what you need
 
@@ -66,34 +111,85 @@ let criteria = MatchCriteria {
 let candidates = mesh.match_islands(&criteria);
 ```
 
-The numeric axes are **live**, not static inventory: `max_load` and
-`max_p50_latency_us` filter on what the island is doing right now, and
-`tags_all` on the island side can require _resident_ capabilities — a warm
-`model:<hex>` that lets you skip a cold load.
+```typescript
+import type { IslandCriteria } from '@net-mesh/sdk';
+
+const criteria: IslandCriteria = {
+  tagsAll: ['gpu:h100'],
+  minUnits: 8, // the whole NVLink domain
+  maxLoad: 0.7, // live load, 0.0..=1.0
+  maxP50LatencyUs: 2_000,
+  selection: 'least_loaded',
+};
+
+const candidates = node.matchIslands(criteria); // bigint[]
+```
+
+```python
+candidates = node.match_islands(
+    ["gpu:h100"],
+    min_units=8,               # the whole NVLink domain
+    max_load=0.7,              # live load, 0.0..=1.0
+    max_p50_latency_us=2_000,
+    selection="least_loaded",
+)
+```
+
+```go
+maxLoad := float32(0.7) // live load, 0.0..=1.0
+maxP50 := uint32(2_000)
+
+criteria := net.GangCriteria{
+	TagsAll:         []string{"gpu:h100"},
+	MinUnits:        8, // the whole NVLink domain
+	MaxLoad:         &maxLoad,
+	MaxP50LatencyUs: &maxP50,
+	Selection:       "least_loaded",
+}
+
+candidates, err := node.MatchIslands(criteria)
+```
+
+Rust builds the core `MatchCriteria` directly. TypeScript and Go take one flat
+criteria value, and Python takes the same fields as keyword arguments after the
+required host tags. The result is a list of island ids, best first, and it is
+empty when nothing matched.
+
+The numeric axes are **live**, not static inventory: the load and p50 latency
+limits filter on what the island is doing right now. The host tags (`tags_all`)
+say which hosts qualify. To require _resident_ capabilities on the island
+itself — a warm `model:<hex>` that lets you skip a cold load — use `require_all`
+or `require_any` (`requireAll` in TypeScript, `RequireAll` in Go; fields of
+`NumericFilter` in Rust).
 
 ### Selection policy is a scheduling decision
 
-`SelectionPolicy` is the knob that decides what your cluster looks like under
-load, and the four options make different trade-offs:
+The selection policy is the knob that decides what your cluster looks like under
+load, and the four options make different trade-offs. Rust spells them as
+`SelectionPolicy` variants; TypeScript, Python and Go pass the `selection`
+string shown in parentheses.
 
-- **`LeastLoaded`** (default) — spread. Lowest-load island first, island id
-  ascending as a deterministic tie-break.
-- **`Pack`** — consolidate. Most-loaded-but-still-passing island first, so whole
-  islands stay idle and claimable by a future large gang. Pick this when big
-  gangs matter more than tail latency.
-- **`LoadBand(f32)`** — aim for a load level. Avoids both stone-cold islands
-  (cold-start cost) and near-saturated ones (tail-latency cliff). Note it is a
-  **tuple** variant in Rust — `SelectionPolicy::LoadBand(0.6)`, not a struct
-  variant with a named `target` field. Python and Go expose the target as a
-  separate flat field instead.
-- **`LowestId`** — deterministic. Lowest island id that passes, ignoring load
-  entirely. Useful when you want reproducible placement across runs rather than
-  balanced placement.
+- **`LeastLoaded`** (`"least_loaded"`, the default) — spread. Lowest-load island
+  first, island id ascending as a deterministic tie-break.
+- **`Pack`** (`"pack"`) — consolidate. Most-loaded-but-still-passing island
+  first, so whole islands stay idle and claimable by a future large gang. Pick
+  this when big gangs matter more than tail latency.
+- **`LoadBand(f32)`** (`"load_band"`) — aim for a load level. Avoids both
+  stone-cold islands (cold-start cost) and near-saturated ones (tail-latency
+  cliff). Note it is a **tuple** variant in Rust —
+  `SelectionPolicy::LoadBand(0.6)`, not a struct variant with a named `target`
+  field. TypeScript, Python and Go pass the target as a separate flat field
+  instead (`loadBandTarget`, `load_band_target`, `LoadBandTarget`), and it
+  defaults to `0.5` when omitted.
+- **`LowestId`** (`"lowest_id"`) — deterministic. Lowest island id that passes,
+  ignoring load entirely. Useful when you want reproducible placement across
+  runs rather than balanced placement.
 
 ## Claim it
 
-`claim_island` runs the match and reserves the first available result in one
-call. This is the operation that has to be atomic:
+`claim_island` (`claimIsland` in TypeScript, `ClaimIsland` in Go) runs the match
+and reserves the first available result in one call. This is the operation that
+has to be atomic:
 
 ```rust
 let held = mesh.claim_island(&criteria, until_unix_us).await?;
@@ -104,9 +200,45 @@ match held {
 }
 ```
 
+```typescript
+const untilUnixUs = BigInt(Date.now()) * 1000n + 60_000_000n;
+const island = await node.claimIsland(criteria, untilUnixUs);
+
+if (island !== null) {
+  // we hold it until `untilUnixUs`
+} else {
+  // nothing matched, or every match was contended
+}
+```
+
+```python
+island = node.claim_island(["gpu:h100"], until_unix_us, min_units=8, max_load=0.7)
+
+if island is not None:
+    ...  # we hold it until `until_unix_us`
+else:
+    ...  # nothing matched, or every match was contended
+```
+
+```go
+island, found, err := node.ClaimIsland(criteria, untilUnixUs)
+if err != nil {
+	return err
+}
+if found {
+	// we hold `island` until `untilUnixUs`
+} else {
+	// nothing matched, or every match was contended
+}
+```
+
+The deadline is wall-clock time in microseconds since the Unix epoch. In
+TypeScript it and the island id are `bigint`.
+
 The reservation is time-bounded on purpose. A holder that crashes does not
-strand the island forever — the claim expires. Renew before `until_unix_us` if
-you need it longer, and release explicitly when you're done:
+strand the island forever — the claim expires. To hold it longer, reserve the
+same island again with a later deadline before the current one passes; the
+holder's own reserve extends the claim. Release explicitly when you're done:
 
 ```rust
 use net_sdk::gang::ClaimOutcome;
@@ -117,9 +249,35 @@ match mesh.release_island(island).await? {
 }
 ```
 
-`ClaimOutcome::Lost` is not an error. It's the compare-and-swap telling you your
-view was stale: someone else holds the island, and the correct response is to
-re-run the match pipeline and try elsewhere, not to retry the same island.
+```typescript
+const outcome = await node.releaseIsland(island); // 'won' | 'lost'
+
+if (outcome === 'lost') {
+  // we weren't the holder — someone else took it
+}
+```
+
+```python
+outcome = node.release_island(island)  # "won" or "lost"
+
+if outcome == "lost":
+    ...  # we weren't the holder — someone else took it
+```
+
+```go
+outcome, err := node.ReleaseIsland(island) // "won" or "lost"
+if err != nil {
+	return err
+}
+if outcome == "lost" {
+	// we weren't the holder — someone else took it
+}
+```
+
+A lost outcome (`ClaimOutcome::Lost` in Rust, the string `"lost"` elsewhere) is
+not an error. It's the compare-and-swap telling you your view was stale: someone
+else holds the island, and the correct response is to re-run the match pipeline
+and try elsewhere, not to retry the same island.
 
 ## What this does and does not guarantee
 
@@ -130,8 +288,7 @@ and one side learns it lost. If double-booking across a partition is
 unacceptable for your resource, you need a quorum, and a bare gang claim is the
 wrong primitive.
 
-**Local view, converging.** `match_islands` and `claim_island` read _this
-node's_ folds. A node sees its own announced capabilities and published islands
+**Local view, converging.** Matching and claiming read _this node's_ folds. A node sees its own announced capabilities and published islands
 immediately; peer-hosted islands appear only once their announcements converge
 over the mesh. On an isolated node, only self-hosted islands match — which is
 also why an empty match result on a freshly-started node usually means "not

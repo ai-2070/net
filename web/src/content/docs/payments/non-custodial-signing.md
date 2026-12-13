@@ -35,10 +35,11 @@ boundary — in the language bindings, the signer is a callback that receives th
 typed intent as JSON and returns the artifact string. Key material is
 unrepresentable across the seam.
 
-The trait says it plainly — an address to pay from, and one method per typed
+The Rust trait says it plainly — an address to pay from, and one method per typed
 document. Nothing takes `&[u8]`:
 
 ```rust
+#[async_trait]
 pub trait SchemeSigner: Send + Sync {
     /// The payer address this signer controls.
     fn address(&self) -> String;
@@ -50,33 +51,97 @@ pub trait SchemeSigner: Send + Sync {
     async fn sign_svm_transfer(&self, intent: &SvmTransferIntent)
         -> Result<String, SignerError>;
 
-    /// XRPL payment intent in, presigned Payment blob out.
+    /// XRPL payment intent in, hex presigned Payment blob out.
     async fn sign_xrpl_payment(&self, intent: &XrplPaymentIntent)
         -> Result<String, SignerError>;
 }
 ```
 
-The per-scheme methods carry default implementations that return a **structured
-refusal**, so an EVM signer registered under the Solana namespace fails closed
-rather than authoring something it doesn't understand.
+The Solana and XRPL methods carry default implementations that return a
+**structured refusal**, and the Solana and XRPL signers refuse typed data the
+same way, so a signer registered under the wrong namespace fails closed rather
+than authoring something it doesn't understand.
 
-Wiring your own wallet is a closure — Net calls it with the typed document and
-takes back the artifact:
+Wiring your own wallet is a callback — Net calls it with the typed document and
+takes back the artifact. In Rust you build an `ExternalSigner` and register it on
+the caller payment flow under its namespace. In TypeScript and Python you pass
+the payer address and the callback when you create the capability gateway, which
+builds the same `ExternalSigner` underneath:
 
 ```rust
-use net_payments::flow::signer::ExternalSigner;
+use std::sync::Arc;
+use net_payments::flow::signer::{ExternalSigner, SignerError};
 
-let signer = ExternalSigner::new(
-    "0xYourPayerAddress",
-    |typed_data| Box::pin(async move {
+let signer = ExternalSigner::new("0xYourPayerAddress", move |typed_data| {
+    let wallet = my_wallet.clone();
+    Box::pin(async move {
         // Hand `typed_data` to the wallet / HSM / remote signer.
         // A policy-bearing wallet inspects amount, asset and recipient here.
-        my_wallet.sign_typed_data(typed_data).await
-    }),
-);
+        wallet
+            .sign_typed_data(typed_data)
+            .await
+            .map_err(|e| SignerError::new(e.to_string()))
+    })
+});
+// `flow` is your `CallerPaymentFlow`.
+let flow = flow.with_signer("eip155", Arc::new(signer));
 ```
 
-That closure is the whole boundary. Net constructed the document, so it knows
+```typescript
+import { createCapabilityGateway } from '@net-mesh/sdk';
+
+const gateway = createCapabilityGateway(node, {
+  paymentPolicyPath: 'state/spend-policy.json',
+  paymentSigner: {
+    address: '0xYourPayerAddress',
+    // Receives the EIP-712 document as a JSON string.
+    // A policy-bearing wallet inspects amount, asset and recipient here.
+    sign: async (typedDataJson) => myWallet.signTypedData(JSON.parse(typedDataJson)),
+  },
+});
+```
+
+```python
+import json
+from net_sdk.payments import create_capability_gateway
+
+def sign(typed_data_json: str) -> str:
+    # Receives the EIP-712 document as a JSON string.
+    # A policy-bearing wallet inspects amount, asset and recipient here.
+    return my_wallet.sign_typed_data(json.loads(typed_data_json))
+
+gateway = create_capability_gateway(
+    node,
+    payment_policy_path="state/spend-policy.json",
+    payment_signer_address="0xYourPayerAddress",
+    payment_signer=sign,
+)
+```
+
+The wallet object in each snippet is yours; Net only sees the string it returns.
+The TypeScript callback is async and returns a `Promise<string>`. The Python
+callback is a plain synchronous callable that returns a `str`. Go has no payment
+flow, so it has no signer surface.
+
+The Solana and XRPL signers have the same shape under their own names:
+
+| Scheme | Rust | TypeScript option | Python keywords |
+|---|---|---|---|
+| eip155 | `ExternalSigner` | `paymentSigner` | `payment_signer_address`, `payment_signer` |
+| solana | `ExternalSvmSigner` | `paymentSignerSvm` | `payment_signer_svm_address`, `payment_signer_svm` |
+| xrpl | `ExternalXrplSigner` | `paymentSignerXrpl` | `payment_signer_xrpl_address`, `payment_signer_xrpl` |
+
+In TypeScript and Python, a signer needs the spend-policy path, and an address
+without its callback (or the reverse) is a construction error. All three schemes
+can be configured on one gateway. The gateway constructors take no argument that
+accepts key material.
+
+The TypeScript binding waits up to 60 seconds for the callback. The timeout does
+not cancel the callback: a slow wallet can still prompt and sign after the payment
+has already failed. No funds move, because that signature is never used, but
+treat a signer timeout as indeterminate rather than as "the wallet did nothing".
+
+That callback is the whole boundary. Net constructed the document, so it knows
 what it asked for; your wallet holds the key, so it decides whether to grant it.
 Neither side needs the other's secret.
 
@@ -85,7 +150,9 @@ Neither side needs the other's secret.
 - **`ExternalSigner*`** is the production path: the key lives in the caller's own
   wallet / signer, wherever that is, and never enters Net.
 - **`DevLocalSigner`** exists for **testnet only** and is gated behind an
-  explicit `unsafe-dev-signer` feature — never a production dependency.
+  explicit `unsafe-dev-signer` feature of the Rust crate — never a production
+  dependency. The TypeScript and Python surfaces have no equivalent; the callback
+  is the only way in.
 
 ## Why this shapes the docs
 

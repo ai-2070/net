@@ -250,3 +250,80 @@ inline:
       ListTools, CallTool, RegisterStreamingTool, ToolEvent, ToolEventDelta,
       ToolEventResult, ToolEventProgress, ToolEventError, CallToolStreaming,
       ToOpenAITool, LowerOpenAIToolCall]
+  guides/dataforts:
+    rust: [MeshBlobAdapter, serve_blob_transfer, store_blob_reader,
+      fetch_blob_discovered, fetch_blob, BlobRef, Encoding, store_dir, fetch_dir,
+      publish_with_blob, BlobDurability, Event, pin, small_hash, encode, decode,
+      ingest, node]
+    typescript: [createMeshBlobAdapter, Redex, BlobRef, serveBlobTransfer, store,
+      fetchBlobDiscovered, fetchBlob, storeDir, fetchDir, emit, encode, fromEncoded]
+    python: [MeshBlobAdapter, BlobRef, Redex, serve_blob_transfer, store,
+      fetch_blob_discovered, fetch_blob, store_dir, fetch_dir, emit, encode,
+      from_encoded]
+    go: [NewRedex, Free, NewMeshBlobAdapter, Close, ServeBlobTransfer, Publish,
+      BlobRefHash, FetchBlobDiscovered, FetchBlob, StoreDir, FetchDir, Ingest]
+  guides/agent-to-agent:
+    rust: [TaskExecutor, TaskBrief, CancelToken, TaskRegistry, serve_a2a,
+      with_context_refs, with_task_id, with_service, submit_task, task_status,
+      cancel_task, describe_a2a, serve_a2a_configured, A2aAdmissionJournal,
+      A2aServicePolicy, A2aServiceConfig, with_payment, with_journal, handles, store,
+      EngineTaskAdmissionGate, A2aCallerFlow, prepare_task, purchase_task, A2aPurchase]
+    typescript: [serveA2a, submitTask, taskStatus, cancelTask, describeA2a, nodeId,
+      stop, createPaymentProvider, pricingTerms, serveA2aConfigured,
+      createCapabilityGateway, prepareTask, purchaseTask, a2aDocument]
+    python: [serve_a2a, submit_task, task_status, cancel_task, describe_a2a, node_id,
+      stop, create_payment_provider, pricing_terms, serve_a2a_configured,
+      create_capability_gateway, prepare_task, purchase_task]
+  guides/task-lifecycle:
+    rust: [TaskStatus, Redex, WorkflowAdapter, submit, start, complete, wait_for_seq,
+      get, is_terminal, ShardGroup, derived, fan_out, try_join_with, Join, JoinPolicy,
+      Action, Trigger, TriggerEngine, TriggerWorld, arm, on_task_change, on_tick,
+      state]
+    typescript: [Redex, WorkflowAdapter, submit, start, complete, waitForSeq, get,
+      ShardGroup, fanOut, tryJoin, TriggerEngine, armAfterTask, armAtTick,
+      onTaskChange, onTick]
+    python: [Redex, WorkflowAdapter, submit, start, complete, wait_for_seq, get,
+      ShardGroup, fan_out, try_join, TriggerEngine, arm_after_task, arm_at_tick,
+      on_task_change, on_tick]
+    go: [NewRedex, OpenWorkflow, Free, Submit, Start, Complete, WaitForSeq, Get,
+      NewShardGroup, FanOut, TryJoin, NewTriggerEngine, TriggerAction, ArmAfterTask,
+      ArmAtTick, OnTaskChange, OnTick]
+  guides/recover-failed-workflow:
+    rust: [CallOptions, CallOptionsTyped, RetryPolicy, HedgePolicy, CircuitBreaker,
+      CircuitBreakerConfig, call_typed_with_retry, call_service_typed_with_hedge,
+      call_service_typed]
+    typescript: [RetryPolicy, HedgePolicy, CircuitBreaker, rpc, callWithRetry,
+      callWithHedgeTo, callService]
+    python: [RetryPolicy, HedgePolicy, CircuitBreaker, rpc, call_with_retry,
+      call_with_hedge_to, call_service]
+    go: [TypedCallService]
+  guides/gang-scheduler:
+    rust: [IslandRecord, UnitSet, publish_island_topology, CapabilityFilter,
+      CapabilityQuery, MatchCriteria, NumericFilter, SelectionPolicy, match_islands,
+      claim_island, release_island, ClaimOutcome]
+    typescript: [publishIslandTopology, IslandCriteria, matchIslands, claimIsland,
+      releaseIsland]
+    python: [publish_island_topology, match_islands, claim_island, release_island]
+    go: [IslandRecord, PublishIslandTopology, GangCriteria, MatchIslands, ClaimIsland,
+      ReleaseIsland]
+  payments/billing:
+    rust: [BillingLog, PaymentEngine, with_billing_log, subscribe, read_all,
+      verify_signature, SignedEnvelope, BillingEvent, from_json_bytes]
+    typescript: [createPaymentProvider, statePath, billingLogPath, facilitatorUrl,
+      readBilling]
+    python: [create_payment_provider, billing_log_path, facilitator_url, read_billing]
+  payments/non-custodial-signing:
+    rust: [SchemeSigner, SignerError, SvmTransferIntent, XrplPaymentIntent,
+      ExternalSigner, with_signer, sign_typed_data, sign_svm_transfer,
+      sign_xrpl_payment, address]
+    typescript: [createCapabilityGateway, paymentPolicyPath, paymentSigner, address,
+      sign]
+    python: [create_capability_gateway, payment_policy_path, payment_signer_address,
+      payment_signer]
+  payments/spend-policy-and-approvals:
+    rust: [SpendPolicyEngine, SpendProfile, AtomicAmount, from_u128, configure,
+      approve, reject, pending]
+    typescript: [createCapabilityGateway, paymentPolicyPath, paymentProfile,
+      approvePayment, rejectPayment, pendingPayments]
+    python: [create_capability_gateway, payment_policy_path, payment_profile,
+      approve_payment, reject_payment, pending_payments]

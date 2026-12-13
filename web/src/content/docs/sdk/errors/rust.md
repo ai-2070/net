@@ -122,7 +122,7 @@ let resp: Resp = caller
     .await?;
 
 let resp: Resp = caller
-    .call_service_with_hedge("svc", &req, opts, &HedgePolicy::default())
+    .call_service_typed_with_hedge("svc", &req, opts, &HedgePolicy::default())
     .await?;
 
 let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
