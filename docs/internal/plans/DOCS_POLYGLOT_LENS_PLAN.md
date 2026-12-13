@@ -260,7 +260,10 @@ that test has been run:
 - `netdb_cm` takes `NetDb.open`'s keyword-only arguments.
   `test_netdb_cm_closes_underlying_db` now stubs the binding's real signature and
   `test_netdb_cm_takes_no_positional_manager` is new, both in
-  `sdk-py/tests/test_wrapper_modules.py`. Run: 12 passed.
+  `sdk-py/tests/test_wrapper_modules.py`. Run: 12 passed, from
+  `net/crates/net/sdk-py` with
+  `PYTHONPATH=src python -m pytest tests/test_wrapper_modules.py -q` (the conftest
+  stubs the native module, so no wheel is needed).
 - The retention sweep is exposed per file and per manager in Node, Python, Go
   and C, so a configured cap can be enforced outside Rust. Run and passing: the
   C-ABI unit `sweep_retention_enforces_the_configured_cap`, Go's
@@ -287,13 +290,24 @@ checked against source before it was changed:
   report success with the cap unapplied. Held by
   `sweep_retention_keeps_in_memory_state_when_disk_compact_fails`, which now
   asserts the error from the file and from the manager and that the retry
-  applies the cap. Run: the 542 Redex and sweep units pass.
+  applies the cap. Re-run at review time from `net/crates/net`:
+  `cargo nextest run --lib --features "$UNIT_FEATURES" --no-tests=fail --retries 0
+  -E 'test(/redex::/) | test(/sweep_retention/)'` (`UNIT_FEATURES` as in
+  ci.yml) — 524 passed.
 - **The symbol checker is stricter in three ways.** It reads fences by
   container, so a four-column indented block no longer counts as a fence; it
   matches whole names, not substrings; and it refuses a bare common word
   (`close`, `start`, `Free`) on an `inline` row. 210 such names came off the
   manifest. `--self-test` gained five fence shapes and two planted defects, and
   passes.
+- **And in three more, from the second review.** A list item's continuation
+  line no longer ends the walk back to the item, so a fence under one is read
+  as a fence; qualified names (`A::b`) get the whole-name rule too; and `c` is a
+  lens on `inline:` rows, resolved against `net/crates/net/include/*.h` (refused
+  under `pages:`, where C has no fragments). Each change has a self-test case
+  that fails against the previous checker; `--self-test` also gained its first
+  must-pass row. Both `check-spine-symbols.py` and
+  `check-spine-symbols.py --self-test` pass.
 - **Docs corrected against source:** resource scoring is on by default
   (`StandardPlacement`); a migration without identity transport FAILS on a target
   that only called `expect_migration`; a re-placed standby is not promotable
@@ -1419,10 +1433,17 @@ there reads as history. They are tracked here until built or declined.
   FFI boundary, so this needs a design (callback model, threading, error policy)
   before an implementation. It is why two tutorials and half of `cortex-folds` are
   Rust-only.
-- **No Go test behind four snippet families.** Typed streaming, tool, org and
-  gang-scheduler calls on the converted pages are verified against signatures
-  only. Moving them into an example CI executes raises them from "the name
-  exists" to "it runs".
+- **CI does not execute the Go snippets of four families.** The typed
+  streaming, tool, org and gang-scheduler snippets on the converted pages are
+  checked against signatures only (`check-spine-symbols.py`, source-match). That
+  is a gap in the docs' evidence, not in the bindings' tests: the APIs under
+  three of them already have Go tests that run — `go/org_test.go` drives live
+  org streaming calls (`TestLiveGrantedStreamingFromAGeneratedScenario` and its
+  five siblings), `go/tool_test.go` covers the tool surface, and
+  `go/mesh_rpc_*_test.go` the RPC streaming calls. The gang-scheduler island calls
+  (`ReserveIsland` and kin) have no Go test (`grep -l Island go/*_test.go` finds
+  none). Moving the snippets into an example CI executes raises them from "the
+  name exists" to "it runs".
 - **A Go stream does not map the caller's own cancel.** Unary calls return
   `ctx.Err()`; `RpcStream.Recv` returns the `cancelled` kind. The page documents
   the difference; making `Recv` consistent is a binding change.
