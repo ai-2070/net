@@ -1,6 +1,9 @@
 # Custom folds in TypeScript, Python and Go
 
-**Status: design, awaiting sign-off. Nothing here is implemented.**
+**Status: direction agreed (2026-12-13): a declarative fold executed in Rust
+first, the pull cursor second as the escape hatch, JSON payloads only for the
+declarative form. Step 1 (Rust SDK re-exports) is done. The reducer set below
+awaits sign-off before step 2 is written.**
 
 ## The gap
 
@@ -50,7 +53,91 @@ The error path is also sharp: a foreign exception has to be mapped to a
 skipped or the fold halts. A stalled main thread and a bad event would look the
 same.
 
-## Proposal: the binding pulls; Rust never calls user code
+## Two answers, in order
+
+Most of what people want a custom fold for is a keyed view over JSON events:
+latest status per order, a count per type, a running total. That needs no user
+code at all, so it can run entirely in Rust and reach every binding as config
+plus queries. **That is Part 1, and it ships first.**
+
+What it cannot express is arbitrary logic. For that, **Part 2** gives the
+binding a cursor to pull from, so the user's function runs in its own language
+and Rust still never calls it. Part 2 may turn out not to be needed.
+
+## Part 1: a declarative view, executed in Rust
+
+Working name **`ViewAdapter`**. The caller describes the fold as data. Rust
+decodes each event's JSON payload, maintains the state, snapshots it and answers
+queries. It is a `CortexAdapter<ViewState>` with a built-in fold, bound exactly
+the way the tasks and memories adapters already are.
+
+```json
+{
+  "key": "/order_id",
+  "fields": {
+    "status":   { "last": "/status" },
+    "placed":   { "first": "/at", "when": { "path": "/type", "equals": "placed" } },
+    "events":   { "count": true },
+    "total":    { "sum": "/amount" },
+    "history":  { "append": "/status", "cap": 50 }
+  },
+  "delete_when": { "path": "/type", "equals": "deleted" }
+}
+```
+
+- **`key`** is a JSON Pointer into the payload. Each distinct value is one row.
+  Omit it for a single global row.
+- **`fields`** names the row's columns. Each is one reducer over one pointer.
+- **`when`**, on a field or on the whole view, applies the reducer only to events
+  that match. It is how one view reads several event types.
+- **`delete_when`** removes the row.
+
+### Reducer set proposed for the first version
+
+| Reducer | Row value | Notes |
+| --- | --- | --- |
+| `last` | The most recent value at the pointer | Any JSON value. |
+| `first` | The first value seen | Never overwritten. |
+| `count` | Number of matching events | |
+| `sum` | Running total | Integers stay exact (`i64`, overflow is an error); any float makes it `f64`. |
+| `min`, `max` | Smallest / largest | Numbers, or strings compared bytewise. |
+| `append` | List of values, oldest first | `cap` required; the oldest drop off. |
+| `set` | Distinct values | `cap` required. |
+
+Deliberately out: arithmetic between fields, joins across keys, and computed
+keys. The moment a view needs those it is a program, and Part 2 is for programs.
+
+### Behaviour that needs to be fixed in advance
+
+- **Payloads are JSON.** The bytes after the event header must parse as a JSON
+  value. One that does not is a decode error: skipped and counted, as the
+  built-in folds do with a bad event.
+- **A missing key skips the event** for a keyed view. A missing field pointer
+  leaves that field untouched. Neither is an error.
+- **A type error is an error** (`sum` over a string): the fold stops under the
+  default policy, or skips under `skip`.
+- **Snapshots carry the config's hash.** Restoring into a view with a different
+  config is refused, since the state would mean something else.
+- **Not idempotent, like any counting fold.** `count`, `sum` and `append` double
+  up if an event is re-applied after a skip. Same caveat as the Rust tutorial.
+
+### Queries, the same in every binding
+
+`get(key)`, `list({ prefix, limit, after })`, `count()`, `watch(key)`, plus what
+every adapter has: `ingest`, `wait_for_seq`, `wait_for_token`, `snapshot`,
+`open_from_snapshot`, `close`. Rows come back as JSON objects.
+
+### Why this is the cheap one
+
+One implementation, in Rust. A binding forwards a config string and a handful of
+query calls, which is what the tasks and memories bindings already do. State is
+Rust's, so snapshots work as they do today and a snapshot taken from Python
+opens in Go. Replay runs at Rust speed with no boundary crossings. None of the
+hazards in the previous section arise, because nothing foreign is called.
+
+## Part 2: the binding pulls; Rust never calls user code
+
+For logic a view cannot express.
 
 Invert the direction. Rust owns the log, the cursor and the watermarks. The
 foreign side owns the state and the loop.
@@ -142,34 +229,34 @@ Each step lands with its tests; no step is started before the previous one is
 green.
 
 1. **Rust SDK re-exports** `CortexAdapter`, `RedexFold`, `CortexAdapterConfig`,
-   `FoldErrorPolicy`, `StartPosition`. Small, independent, and required by the
-   "new surface lands in the SDK first" rule.
-2. **Core `FoldCursor`** with unit tests for the watermark contract (commit,
-   skip, fail, resume from a snapshot seq, `wait_for_token` after a skip), plus
-   the SDK re-export.
-3. **Tracer binding: TypeScript.** The napi class, the `Fold` wrapper in
-   `sdk-ts`, vitest coverage including replay, error policy, snapshot/restore
-   and a lagging consumer. Judge the ergonomics here before writing two more.
-4. **Python**, sync and asyncio forms.
-5. **Go and C.** New `net_fold_cursor_*` symbols: headers, the Go mirror, both
-   export baselines and an ABI test in one commit, per the C-ABI rule.
-6. **Docs.** `guides/cortex-folds` gains the other languages; a capability record
-   row splits "custom fold" from "built-in folds"; the two Rust-only tutorials are
-   reconsidered.
+   `FoldErrorPolicy`, `StartPosition`, `ChangeEvent`, `RedexEntry`. **Done**:
+   `custom_fold_is_writable_from_the_sdk_alone` in `sdk/tests/cortex_surface.rs`
+   writes a fold importing only from `net_sdk::cortex`.
+2. **Core `ViewAdapter`** and its SDK re-export: config parsing and validation,
+   the reducers, queries, snapshot and restore, with unit tests per reducer and
+   for each rule under "Behaviour that needs to be fixed in advance".
+3. **TypeScript**, as the tracer binding, with vitest coverage. Judge the config
+   shape and the query surface here before writing two more.
+4. **Python**, then **Go and C**. The C-ABI step carries headers, the Go mirror,
+   both export baselines and an ABI test in one commit.
+5. **Docs.** `guides/cortex-folds` gains the view in every language; the
+   capability record splits "declarative view" and "custom fold" from "built-in
+   folds".
+6. **Part 2, if still wanted**: core `FoldCursor`, then a tracer binding.
 
-## Decisions needed
+## Decisions
 
-1. **Pull model, as proposed, or the callback model?** Recommendation: pull.
-2. **Tracer binding.** Recommendation: TypeScript first, because its
-   single-threaded model is where the wrapper is simplest and the ergonomics are
-   easiest to judge. Python is the alternative if it is the more requested one.
-3. **Default error policy for the wrappers.** Recommendation: `stop`, matching
-   Rust. A fold that silently skips events it could not apply is the worse
-   default.
-4. **Snapshot default.** Recommendation: no default serializer in Go (explicit
-   functions), JSON default in TypeScript and Python with an override.
-5. **Naming.** `FoldCursor` for the core type and `Fold` for the wrappers are
-   working names.
+Made (2026-12-13): declarative view first, pull cursor second; JSON-only
+payloads for the view.
+
+Still needed before step 2:
+
+1. **The reducer set and config shape above.** Anything missing that you already
+   know you want, or anything in it you would cut.
+2. **Names.** `ViewAdapter` and `FoldCursor` are working names.
+
+Deferred to Part 2: the wrappers' default error policy (recommendation: stop)
+and snapshot serializer defaults.
 
 ## Not in scope
 
