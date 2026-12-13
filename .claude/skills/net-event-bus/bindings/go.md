@@ -132,7 +132,10 @@ Check `bindings/coverage.md` before promising anything. The three to know:
   `mesh_rpc_typed.go` for nRPC.
 - **Checked examples:** `../examples/hello.go` and `../examples/observe.go` — the
   second pins the Go-cased stats fields, including `BatchesDispatched` (its
-  misspelled predecessor `BatchesDispathed` is a deprecated alias). Type-checked with `go vet` in CI. Not linked, not run.
+  misspelled predecessor `BatchesDispathed` is a deprecated alias). Both are
+  `level: run` in `docs/data/examples.yaml`: CI type-checks them with `go vet`,
+  then links them against `libnet` and runs them, asserting on their output
+  (`run-skill-examples.sh --lang go`).
 
 ## Never infer from another binding
 

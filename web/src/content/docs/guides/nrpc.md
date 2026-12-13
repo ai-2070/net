@@ -967,7 +967,7 @@ handle, err := net.RegisterStreamingTool[SummarizeArgs](rpc, desc,
 )
 ```
 
-A streaming handler must emit exactly one terminal result or error event (`ToolEvent::Result` / `ToolEvent::Error` in Rust, `type: "result"` / `type: "error"` elsewhere); if it ends without one, the SDK synthesizes an error event with code `missing_terminal` so callers can rely on every stream ending with a terminal envelope. On the caller side, the streaming call yields the envelopes as they arrive:
+A streaming handler must emit exactly one terminal result or error event (`ToolEvent::Result` / `ToolEvent::Error` in Rust, `type: "result"` / `type: "error"` elsewhere), as its last event. If it ends without one, the SDK synthesizes an error event with code `missing_terminal`, so a caller can rely on seeing a terminal envelope. The "exactly one, last" half is the handler's job, not enforced: Rust's server stops reading the handler at its first terminal event, but the TypeScript, Python and Go wrappers forward whatever the handler sends after it, on both the serving and the calling side. Stop reading at the first terminal envelope. On the caller side, the streaming call yields the envelopes as they arrive:
 
 ```rust
 use futures::StreamExt;

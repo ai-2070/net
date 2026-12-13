@@ -127,11 +127,14 @@ and nil for every other kind. The body
 arrives inside `Message`, so a Go caller that needs to branch on it has to parse
 the string. Rust preserves the structured shape.
 
-A cancellation you caused does not arrive as an `RpcError`. When the call's own
-context is done it surfaces as Go's `context.Canceled` or
+A cancellation you caused does not arrive as an `RpcError`. When your context's
+cancel is what ends the call, it surfaces as Go's `context.Canceled` or
 `context.DeadlineExceeded` — so check the context error first and `errors.As`
-into `*RpcError` second. The `cancelled` kind is what is left: a call cancelled
-from the mesh side, or torn down, while your context was still live.
+into `*RpcError` second. Cancellation is best-effort: a response or a native
+timeout that lands before the cancel takes effect still wins, so a call can
+return a result or a `timeout` kind after your context is done. The
+`cancelled` kind is what is left: a call cancelled from the mesh side, or torn
+down, while your context was still live.
 
 That holds for a unary call, for opening a stream, and for `RpcStream.Recv` on a
 server stream already open: a `Recv` your cancel wakes returns the context's
