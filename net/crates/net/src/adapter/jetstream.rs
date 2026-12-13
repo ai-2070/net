@@ -174,6 +174,18 @@ impl JetStreamAdapter {
         ))
     }
 
+    /// The JetStream context for `client`, bounded by the configured
+    /// `request_timeout` (BACK-06). The client's request timeout bounds
+    /// JetStream API requests, but publish acks wait on the context's own
+    /// timeout, which defaulted to five seconds: a longer configured
+    /// `request_timeout` still failed slow publishes at five, and the outer
+    /// phase budgets cannot extend an inner deadline.
+    fn context_for(&self, client: Client) -> jetstream::Context {
+        let mut context = jetstream::new(client);
+        context.set_timeout(self.config.request_timeout);
+        context
+    }
+
     /// Accept a stream that already existed only if its configuration keeps
     /// the guarantees this adapter's configuration asks for (BACK-08).
     ///
@@ -424,7 +436,7 @@ impl Adapter for JetStreamAdapter {
             .await
             .map_err(|e| AdapterError::Connection(e.to_string()))?;
 
-        let jetstream = jetstream::new(client.clone());
+        let jetstream = self.context_for(client.clone());
 
         self.client = Some(client);
         self.jetstream = Some(jetstream);
@@ -1014,6 +1026,27 @@ mod tests {
     /// % 65 536), routing the event under the wrong shard at
     /// consume time. Post-fix it surfaces as `AdapterError::Fatal`
     /// so the corruption is observable at parse time.
+    /// BACK-06: the adapter created a default JetStream context, whose
+    /// publish-ack deadline is five seconds whatever `request_timeout` says.
+    /// The configured timeout now bounds the context too.
+    #[tokio::test]
+    async fn the_configured_request_timeout_reaches_the_publish_context() {
+        use async_nats::jetstream::context::traits::TimeoutProvider as _;
+        let adapter = JetStreamAdapter::new(
+            JetStreamAdapterConfig::new("nats://127.0.0.1:1")
+                .with_request_timeout(Duration::from_secs(12)),
+        )
+        .unwrap();
+        // No server needed: the client connects in the background.
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let context = adapter.context_for(client);
+        assert_eq!(context.timeout(), Duration::from_secs(12));
+    }
+
     /// BACK-05: any failed `get_stream` fell through to a create, whose
     /// error was mapped to `Connection`, which the bus does not retry, so a
     /// brief outage on a cold shard's first batch dropped the batch. Only a
