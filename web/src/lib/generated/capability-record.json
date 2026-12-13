@@ -661,11 +661,9 @@
           "status": "not exposed"
         },
         "Node / TS": {
-          "mode": "core-only",
           "status": "supported"
         },
         "Python": {
-          "mode": "core-only",
           "status": "supported"
         },
         "Rust": {

@@ -75,11 +75,9 @@ operations:
       anchor: serve_payments
     Node / TS:
       status: supported
-      mode: core-only
       anchor: publish_paid_tools
     Python:
       status: supported
-      mode: core-only
       anchor: publish_paid_tools
     Go:
       status: not exposed
@@ -140,7 +138,7 @@ operations:
       anchor: requires_payment_approval
     Python:
       status: supported
-      anchor: collect_required
+      anchor: approve_payment
     Go:
       status: not exposed
     C:

@@ -34,8 +34,9 @@ or git dependency). If an agent reads `crates:net-payments` → *not found* as
 `MeshNode` and return the **native** provider and gateway. Every operation you
 reach through those two objects is therefore available from the wrapper, and its
 cell carries no mode. What is still `core-only` is what neither object gives
-you: the x402 envelope and carry helpers, publishing a paid capability, and the
-facilitator client. There is no `PaymentEngine` class in either wrapper, and no
+you: the x402 envelope and carry helpers and the facilitator client. Publishing
+a paid capability is not on that list: `publishPaidTools` / `publish_paid_tools`
+is a method of the provider the factory returns. There is no `PaymentEngine` class in either wrapper, and no
 separate `@net-mesh/payments` package, despite the name appearing in older
 prose.
 
@@ -57,7 +58,7 @@ entirely ordinary. Filing it as `n/a` would tell a reader the gap is permanent.
 |---|---|---|---|---|---|
 | x402 envelopes and carry | supported | supported · core-only | supported · core-only | not exposed | not exposed |
 | Provider — author pricing terms | supported | supported | supported | not exposed | not exposed |
-| Provider — publish a paid capability | supported | supported · core-only | supported · core-only | not exposed | not exposed |
+| Provider — publish a paid capability | supported | supported | supported | not exposed | not exposed |
 | Provider — gate an invocation | supported | supported | supported | not exposed | not exposed |
 | Provider — read billing | supported | supported | supported | not exposed | not exposed |
 | Caller — payment flow | supported | supported | supported | not exposed | not exposed |
@@ -79,7 +80,7 @@ entirely ordinary. Filing it as `n/a` would tell a reader the gap is permanent.
 | Provider — gate an invocation | `PaymentEngine` | `payment_provider` | `payment_provider` | — | — |
 | Provider — read billing | `publish_billing` | `read_billing` | `read_billing` | — | — |
 | Caller — payment flow | `CallerPaymentFlow` | `build_flow` | `build_flow` | — | — |
-| Caller — spend policy and approval | `SpendPolicyEngine` | `requires_payment_approval` | `collect_required` | — | — |
+| Caller — spend policy and approval | `SpendPolicyEngine` | `requires_payment_approval` | `approve_payment` | — | — |
 | Facilitator — verify / settle | `Facilitator` | `payment_http` | `fetch_paid` | — | — |
 | Verification tiers / chain checker | `ChainChecker` | — | — | — | — |
 | Signer boundary | `SchemeSigner` | `payment_signer` | `payment_signer` | — | — |

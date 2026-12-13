@@ -12,8 +12,8 @@ cannot make one.
 | Your project is in | Read | Short version |
 |---|---|---|
 | Rust | `bindings/rust.md` | The whole thing |
-| Python | `bindings/python.md` | Full demand + supply, through two SDK factories |
-| Node / TypeScript | `bindings/typescript.md` | Full demand + supply, through two SDK factories |
+| Python | `bindings/python.md` | Demand + supply through two SDK factories; x402 envelope helpers and the facilitator client stay `core-only` |
+| Node / TypeScript | `bindings/typescript.md` | Demand + supply through two SDK factories; x402 envelope helpers and the facilitator client stay `core-only` |
 | Go | `bindings/go.md` | No payments API. Conformance test only |
 | C | `bindings/c.md` | No payments API at all |
 
