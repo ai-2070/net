@@ -212,13 +212,11 @@ async fn a_cold_cache_orders_a_certificate_and_then_serves_tls() {
         roots.add(cert.expect("root cert")).expect("add root");
     }
     let client = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     );
     let body = tokio::time::timeout(
         Duration::from_secs(30),
@@ -322,4 +320,12 @@ async fn https_get(
         .await
         .map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&response).to_string())
+}
+
+/// The *ring* rustls provider. rustls 0.23.48 deprecated
+/// `crypto::ring::default_provider` (no post-quantum key exchange) with no
+/// replacement for ring users; the SDK's own TLS uses ring too.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }

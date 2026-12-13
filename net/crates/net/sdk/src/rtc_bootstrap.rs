@@ -1900,6 +1900,18 @@ async fn challenge_route(
     }
 }
 
+/// The *ring* rustls provider every TLS config in this crate is built on.
+///
+/// rustls 0.23.48 deprecated `crypto::ring::default_provider` because ring
+/// has no post-quantum key exchange, and it offers no other way to get the
+/// ring provider. The workspace builds rustls with `ring` and no `aws-lc-rs`
+/// (which needs a C toolchain), so the deprecation is allowed here once rather
+/// than at every call site. Moving to aws-lc-rs is a separate decision.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Build a TLS acceptor from a chain and key.
 ///
 /// The payments crate's rule, for the reason its module doc gives:
@@ -1910,14 +1922,12 @@ fn server_config(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<Arc<tokio_rustls::TlsAcceptor>, BootstrapError> {
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| BootstrapError::Tls(e.to_string()))?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .map_err(|e| BootstrapError::Tls(e.to_string()))?;
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BootstrapError::Tls(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|e| BootstrapError::Tls(e.to_string()))?;
     Ok(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(
         server_config,
     ))))
