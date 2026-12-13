@@ -1841,12 +1841,16 @@ impl OrgClient {
         // different provider. Reachability is annotated, never a filter: reading
         // providers after the first direct one cannot change which earlier
         // candidate `plan` selects.
+        //
+        // Direct means a LIVE session whose pin is this provider (OLB-01). The
+        // pin alone outlives the session: an RTC endpoint closing evicts the
+        // peer while its unexpired discovery and identity pin remain, and the
+        // selector then chose that provider, first in order, over a still
+        // connected one, failing until cleanup or a reconnect.
         for candidate in &mut candidates {
-            candidate.direct = self
-                .node
-                .peer_entity_id(candidate.provider.node_id())
-                .as_ref()
-                == Some(&candidate.provider);
+            let node_id = candidate.provider.node_id();
+            candidate.direct = self.node.peer_endpoint(node_id).is_some()
+                && self.node.peer_entity_id(node_id).as_ref() == Some(&candidate.provider);
         }
         Ok(candidates)
     }

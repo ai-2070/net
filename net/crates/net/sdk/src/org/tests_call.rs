@@ -52,6 +52,14 @@ fn copy_secret(s: &OrgAudienceSecret) -> OrgAudienceSecret {
 /// Inject an OWNER-scoped announcement from a same-org provider, through the
 /// real ingest path (outer signature, owner cert, audience selection, AEAD,
 /// descriptor validation all run).
+/// Model a live direct session to `provider`: its identity pin AND a session.
+/// The pin alone is not reachability (OLB-01): it outlives an evicted session.
+fn make_direct(mesh: &Mesh, provider: &net::adapter::net::identity::EntityId) {
+    mesh.node()
+        .test_pin_peer_entity(provider.node_id(), provider.clone());
+    mesh.node().test_install_session(provider.node_id(), 1);
+}
+
 fn inject_owner_envelope(mesh: &Mesh, owner: &OrgKeypair, provider: &EntityKeypair, tags: &[&str]) {
     let authority = mesh.node().node_authority().expect("authority");
     let cert = OrgMembershipCert::try_issue(owner, provider.entity_id().clone(), 1, 3600)
@@ -480,8 +488,7 @@ async fn selection_prefers_a_direct_provider_over_an_earlier_indirect_one() {
     } else {
         (&p2, &p1)
     };
-    mesh.node()
-        .test_pin_peer_entity(higher.entity_id().node_id(), higher.entity_id().clone());
+    make_direct(&mesh, higher.entity_id());
 
     let client = bind(&mesh, &a, &identity, vec![]);
     let capability = cap("nrpc:internal.reindex");
@@ -508,6 +515,46 @@ async fn selection_prefers_a_direct_provider_over_an_earlier_indirect_one() {
         higher.entity_id(),
         "direct reachability beats sort order"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OLB-01: an RTC endpoint closing evicts the peer's session while its
+/// unexpired discovery and identity pin remain. Selection read the pin as
+/// direct reachability and chose that provider, first in order, over a still
+/// connected one: calls failed until cleanup or a reconnect. A pin without a
+/// live session is not direct.
+#[tokio::test]
+async fn a_retained_pin_without_a_live_session_is_not_direct() {
+    let a = org_a();
+    let (mesh, identity, dir) = mesh_with_authority("plan-pin-no-session", Some(&a)).await;
+    let p1 = EntityKeypair::generate();
+    let p2 = EntityKeypair::generate();
+    inject_owner_envelope(&mesh, &a, &p1, &["nrpc:internal.reindex"]);
+    inject_owner_envelope(&mesh, &a, &p2, &["nrpc:internal.reindex"]);
+    let (lower, higher) = if p1.entity_id() < p2.entity_id() {
+        (&p1, &p2)
+    } else {
+        (&p2, &p1)
+    };
+    // The lower provider's session is gone; its pin is retained.
+    mesh.node()
+        .test_pin_peer_entity(lower.entity_id().node_id(), lower.entity_id().clone());
+    make_direct(&mesh, higher.entity_id());
+
+    let client = bind(&mesh, &a, &identity, vec![]);
+    let (candidates, _) = client
+        .authorized_candidates(&cap("nrpc:internal.reindex"))
+        .expect("authority decision");
+    assert_eq!(&candidates[0].provider, lower.entity_id());
+    assert!(
+        !candidates[0].direct,
+        "a retained pin without a session is not reachability"
+    );
+    assert!(candidates[1].direct);
+    let intent = client
+        .plan("internal.reindex", 0)
+        .expect("the connected provider is reachable");
+    assert_eq!(&intent.provider, higher.entity_id());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -939,8 +986,7 @@ async fn a_plan_attempt_under_a_moved_authority_mints_nothing() {
     inject_owner_envelope(&mesh, &a, &provider, &[tag]);
     // Protected RPC is direct-session-only, so the control has to be reachable
     // or selection refuses before the comparison this witness is about.
-    mesh.node()
-        .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+    make_direct(&mesh, provider.entity_id());
     let client = bind(&mesh, &a, &identity, vec![]);
     let capability = cap(tag);
 
@@ -1156,8 +1202,7 @@ async fn three_superseded_attempts_refuse_locally_with_the_last_count() {
     let provider = EntityKeypair::generate();
     let tag = "nrpc:internal.reindex";
     inject_owner_envelope(&mesh, &a, &provider, &[tag]);
-    mesh.node()
-        .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+    make_direct(&mesh, provider.entity_id());
     let client = bind(&mesh, &a, &identity, vec![]);
     let capability = cap(tag);
 
@@ -1255,8 +1300,7 @@ async fn a_superseded_private_attempt_constructs_no_intent() {
     let provider = EntityKeypair::generate();
     let tag = "nrpc:internal.reindex";
     inject_owner_envelope(&mesh, &a, &provider, &[tag]);
-    mesh.node()
-        .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+    make_direct(&mesh, provider.entity_id());
     let client = bind(&mesh, &a, &identity, vec![]);
     let capability = cap(tag);
 
@@ -1340,8 +1384,7 @@ async fn a_superseded_exported_attempt_constructs_no_intent() {
     announcement.sign(&provider);
     mesh.node()
         .test_inject_capability_announcement(announcement);
-    mesh.node()
-        .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+    make_direct(&mesh, provider.entity_id());
     assert_eq!(
         mesh.node().public_owned_service_providers(service).len(),
         1,
@@ -1424,8 +1467,7 @@ async fn authority_movement_inside_sensed_planning_is_still_fenced() {
     let p2 = EntityKeypair::generate();
     for provider in [&p1, &p2] {
         inject_owner_envelope(&mesh, &a, provider, &["nrpc:internal.reindex"]);
-        mesh.node()
-            .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+        make_direct(&mesh, provider.entity_id());
     }
     let client = bind(&mesh, &a, &identity, vec![]);
     let capability = cap("nrpc:internal.reindex");
@@ -1534,8 +1576,7 @@ async fn the_sensed_adapter_never_ranks_or_prunes_a_granted_candidate() {
         );
     }
     for provider in [&owner_only, &dual, &granted_only] {
-        mesh.node()
-            .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+        make_direct(&mesh, provider.entity_id());
     }
 
     let capability = cap("nrpc:internal.reindex");
@@ -1674,12 +1715,10 @@ async fn selection_and_its_errors_follow_the_reordered_list() {
     }
 
     // Now PIN only the lower provider and rank the higher one first: the
-    // pin-binding annotation still decides, so selection takes the pinned one
-    // despite the rank. (`direct` means an identity pin here - a predicate
-    // that predates this slice; the live-session question is a separate
-    // network witness.)
-    mesh.node()
-        .test_pin_peer_entity(lower.entity_id().node_id(), lower.entity_id().clone());
+    // live-session annotation still decides, so selection takes the reachable
+    // one despite the rank. (`direct` is a live session whose pin is this
+    // provider: OLB-01.)
+    make_direct(&mesh, lower.entity_id());
     let (candidates, considered) = client
         .authorized_candidates(&capability)
         .expect("authority decision");
@@ -1734,8 +1773,7 @@ async fn a_refused_wave_paces_but_a_restored_authority_does_not_wait() {
     let provider = EntityKeypair::generate();
     let tag = "nrpc:internal.reindex";
     inject_owner_envelope(&mesh, &a, &provider, &[tag]);
-    mesh.node()
-        .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+    make_direct(&mesh, provider.entity_id());
     let client = bind(&mesh, &a, &identity, vec![]);
     let capability = cap(tag);
     let sensed = super::call::SensedSelection::new(tag, 0);
@@ -1840,8 +1878,7 @@ async fn sensed_order_fallbacks_are_counted_once_by_reason() {
     for _ in 0..2 {
         let provider = EntityKeypair::generate();
         inject_owner_envelope(&mesh, &a, &provider, &[tag]);
-        mesh.node()
-            .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+        make_direct(&mesh, provider.entity_id());
     }
     let client = bind(&mesh, &a, &identity, vec![]);
     let capability = cap(tag);
@@ -2379,8 +2416,7 @@ async fn unsensed_planning_spreads_by_this_nodes_outstanding_calls() {
     let p2 = EntityKeypair::generate();
     for provider in [&p1, &p2] {
         inject_owner_envelope(&mesh, &a, provider, &["nrpc:internal.reindex"]);
-        mesh.node()
-            .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+        make_direct(&mesh, provider.entity_id());
     }
     let (first, second) = if p1.entity_id() < p2.entity_id() {
         (&p1, &p2)

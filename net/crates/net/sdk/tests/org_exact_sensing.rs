@@ -1349,7 +1349,9 @@ async fn contending_clones_produce_exactly_one_convergence() {
 ///
 /// Both halves go through the shipped verified paths: the envelope is built by
 /// the canonical builder and admitted by the real ingest, and the pin is the
-/// same TOFU entry a handshake writes. `sequence` is the announcement's own
+/// same TOFU entry a handshake writes. A handshake leaves a live session too,
+/// and directness reads both (OLB-01: a pin alone outlives an evicted
+/// session), so the session is installed beside the pin. `sequence` is the announcement's own
 /// soft-state sequence, so a later one genuinely REPLACES an expired row
 /// rather than being dropped as stale.
 fn discover_synthetic_at(
@@ -1363,6 +1365,9 @@ fn discover_synthetic_at(
     consumer
         .node
         .test_pin_peer_entity(provider.entity_id().node_id(), provider.entity_id().clone());
+    consumer
+        .node
+        .test_install_session(provider.entity_id().node_id(), 1);
 }
 
 /// The announcement half of [`discover_synthetic_at`], against a node handle.
