@@ -1156,7 +1156,7 @@ export class MeshNode {
 
   // ---- Agent-to-agent tasks (a2a builds) ----
 
-  /** Serve the A2A task lifecycle, backed by an async executor `(brief) => Promise<artifactRef>`. Hold the returned handle to keep accepting tasks; the node must be started. */
+  /** Serve the A2A task lifecycle, backed by an async executor `(brief) => Promise<artifactRef>`. The node owns the services: they stay up until `stop()` on the returned handle or the node's `shutdown()`, whether or not the handle is kept. The node must be started. */
   serveA2a(...args: Parameters<NapiNetMesh['serveA2a']>): ReturnType<NapiNetMesh['serveA2a']> {
     return this.native.serveA2a(...args);
   }

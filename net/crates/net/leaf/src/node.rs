@@ -1588,6 +1588,37 @@ impl LeafNode {
         });
     }
 
+    /// Tear down every session and fail every call still pending,
+    /// because the node is closing. Returns how many calls failed.
+    ///
+    /// BUG_AUDIT_2026_11_14 LEAF-02: closing used to drop only the
+    /// anchor's session. A call to a peer reached directly stayed
+    /// pending, because its session outlived the close and the pump
+    /// and the deadline sweep that could have settled it stopped with
+    /// the node. Every pending call fails [`RpcError::SessionLost`]
+    /// here (org-scoped ones [`RetireReason::SessionLost`]), a call
+    /// registered before its session existed included, and then every
+    /// session, provisional admission and in-flight handshake goes,
+    /// each with one [`LeafEvent::Disconnected`]. The calls fail
+    /// first so the count covers all of them: a session's own
+    /// teardown would otherwise fail its calls uncounted. Nothing is
+    /// re-issued.
+    pub fn close_all_sessions(&mut self, reason: &str) -> usize {
+        let unary = self.calls.fail_all(RpcError::SessionLost);
+        let streaming = self.org_calls.fail_all(RetireReason::SessionLost);
+        let serving = self.org_serves.fail_all(RetireReason::SessionLost);
+        let mut peers: Vec<NodeId> = self.sessions.peers().collect();
+        peers.extend(self.provisional.keys().copied());
+        peers.extend(self.handshakes.keys().copied());
+        peers.sort_unstable();
+        peers.dedup();
+        for peer in peers {
+            self.drop_session(peer, reason);
+        }
+        self.pump_org_frames();
+        unary + streaming + serving
+    }
+
     /// Fail every in-flight call because this tab lost the identity.
     ///
     /// §8's disposition rule: the caller is told which generation
@@ -7910,6 +7941,56 @@ mod tests {
             rx.try_recv().expect("alive").expect("resolved"),
             Err(RpcError::SessionLost),
             "in-flight calls fail SessionLost, not a bare Timeout"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 LEAF-02: closing the node fails the calls
+    /// on EVERY session, a directly reached peer's included. Before the
+    /// fix the close dropped only the anchor's session, so the peer's
+    /// call stayed pending with nothing left to settle it.
+    #[test]
+    fn closing_the_node_fails_calls_to_a_directly_reached_peer() {
+        const PEER: NodeId = 0x3333_4444_5555_6666;
+        let (mut node, _anchor) = connected();
+        connect_peer(&mut node, PEER, 10);
+        let mut to_anchor = node
+            .call(ANCHOR, "app.orders", b"a", Some(60_000))
+            .expect("anchor call");
+        let mut to_peer = node
+            .call(PEER, "app.orders", b"b", Some(60_000))
+            .expect("peer call");
+        node.take_outbound();
+        node.drain_events();
+
+        assert_eq!(
+            node.close_all_sessions("the node was closed"),
+            2,
+            "the count covers every call the close failed"
+        );
+
+        assert_eq!(
+            to_anchor.try_recv().expect("alive").expect("resolved"),
+            Err(RpcError::SessionLost)
+        );
+        assert_eq!(
+            to_peer.try_recv().expect("alive").expect("resolved"),
+            Err(RpcError::SessionLost),
+            "the directly reached peer's call must not be left pending"
+        );
+        assert!(!node.has_session(ANCHOR));
+        assert!(!node.has_session(PEER), "the peer's session goes too");
+        let disconnected: Vec<NodeId> = node
+            .drain_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                LeafEvent::Disconnected { peer_node, .. } => Some(peer_node),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(disconnected.len(), 2, "one Disconnected per session");
+        assert!(
+            node.take_outbound().is_empty(),
+            "a close never re-issues a request"
         );
     }
 

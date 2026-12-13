@@ -118,17 +118,30 @@ distinction the caller needs to decide whether to retry. The `code` must be in
 the application band `0x8000`–`0xFFFF` (the `NrpcTyped*` constants start at
 `0x8000`); a lower code is clamped and also surfaces as `Internal`.
 
-**On the caller side, Go does not give you the code and body as fields.**
-`RpcError` carries `Kind` (a coarse transport-level discriminator: `no_route`,
-`timeout`, `server_error`, `transport`, `codec_encode`, `codec_decode`,
-`capability_denied`, `unknown`) and `Message`. The application status and body
-arrive inside `Message`, so a Go caller that needs to branch on them has to parse
+**On the caller side, Go gives you the status code as a field and the body as
+text.** `RpcError` carries `Kind` (a coarse transport-level discriminator:
+`no_route`, `timeout`, `server_error`, `transport`, `codec_encode`,
+`codec_decode`, `capability_denied`, `cancelled`, `unknown`), `Message`, and
+`Status` — a `*uint16` holding the handler's status code on a `server_error`
+and nil for every other kind. The body
+arrives inside `Message`, so a Go caller that needs to branch on it has to parse
 the string. Rust preserves the structured shape.
 
-Go also has no `cancelled` kind. A context cancellation surfaces as Go's own
-`context.Canceled` or `context.DeadlineExceeded` from the call, not as an
-`RpcError` — so check the context error first and `errors.As` into `*RpcError`
-second.
+A cancellation you caused does not arrive as an `RpcError`. When your context's
+cancel is what ends the call, it surfaces as Go's `context.Canceled` or
+`context.DeadlineExceeded` — so check the context error first and `errors.As`
+into `*RpcError` second. Cancellation is best-effort: a response or a native
+timeout that lands before the cancel takes effect still wins, so a call can
+return a result or a `timeout` kind after your context is done. The
+`cancelled` kind is what is left: a call cancelled from the mesh side, or torn
+down, while your context was still live.
+
+That holds for a unary call, for opening a stream, and for `RpcStream.Recv` on a
+server stream already open: a `Recv` your cancel wakes returns the context's
+error, and so does every `Recv` after it. It does not return `ErrStreamDone`,
+because a cancelled stream was cut short and is not a clean end. The reverse
+also holds: a context cancelled only after you `Close` the stream, or after it
+ended, cut nothing short, and `Recv` keeps returning `ErrStreamDone`.
 
 `TypedServe` already does this for you on a request that will not unmarshal: the
 caller gets `Application(NrpcTypedBadRequest)` with

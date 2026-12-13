@@ -2,16 +2,38 @@
 
 Read `../bindings.md` first. This page is only what is Python-specific.
 
-## Package and import — the low-level one
+## Package and import — the factories, or the low-level classes
+
+The classes are implemented in `net` (the PyO3 binding, published as
+`net-mesh`). `net_sdk` adds **factories** that take an SDK `MeshNode` and return
+those same native objects (`net/crates/net/sdk-py/src/net_sdk/payments.py`):
+
+```python
+from net_sdk import create_capability_gateway, create_payment_provider
+
+provider = create_payment_provider(node, state_path, unsafe_dev_mock_facilitator=True)
+gw = create_capability_gateway(node, payment_policy_path=policy_path)
+```
+
+Each factory resolves `node` (a `MeshNode`, an `AsyncMeshNode` or a raw
+`NetMesh`) to the native mesh and passes every keyword to the native constructor
+unchanged, so the keyword lists below apply to both. Passing an SDK `MeshNode`
+straight to a native constructor is a `TypeError` — that is what the factories
+are for. `create_async_capability_gateway` returns an `AsyncCapabilityGateway`
+for the awaitable `search` / `describe` / `invoke` surface only (no paid A2A).
+
+`net_sdk` also exports `set_a2a_org_caller`, always: a wrapper function, not a
+re-export, that takes a `MeshNode`, `AsyncMeshNode`, raw `NetMesh` or sync
+`CapabilityGateway` and sets that object's slot (it refuses an
+`AsyncCapabilityGateway`). It re-exports the classes `PaymentProvider`,
+`CapabilityGateway`, `AsyncCapabilityGateway` and the errors `PaymentRefused`
+and `JournalOwnedElsewhere`, each present only if the wheel was built with its
+feature. It does **not** carry `build_pricing_terms`, `PaymentHttpClient` or
+`AsyncPaymentHttpClient` — import those from `net`:
 
 ```python
 from net import CapabilityGateway, PaymentProvider, build_pricing_terms
 ```
-
-**Everything here is in `net` (the PyO3 binding, published as `net-mesh`), not
-`net_sdk`.** `net/crates/net/sdk-py/src/` contains no payments code at all. An
-`from net_sdk import CapabilityGateway` will fail and the failure looks like a
-missing feature.
 
 Feature-gated `payments`, on by default in the Python build.
 
@@ -34,6 +56,7 @@ gw = CapabilityGateway(
     payment_signer_svm=None,            # solana: (intent_json: str) -> base64 partially-signed tx
     payment_signer_xrpl_address=None,
     payment_signer_xrpl=None,           # xrpl:   (intent_json: str) -> hex presigned Payment blob
+    a2a_purchase_path=None,             # durable paid-A2A purchase store; needs payment_policy_path
 )
 gw.describe(cap_id)                     # JSON string; includes "pricing_terms" (null = free)
 gw.invoke(cap_id, arguments_json="{}")  # JSON string; status discriminant (+ "failure" on denials)
@@ -45,7 +68,10 @@ gw.pending_payments()                   # {"status":"ok","pending":[quote_id,...
 gw.spent_today(network, asset)          # {"status":"ok","spent":"<atomic>"}  (x402 wire values)
 ```
 
-`AsyncCapabilityGateway` has the same surface as coroutine duals.
+`AsyncCapabilityGateway` has these verbs as coroutine duals. It is not the
+async twin of paid A2A: it refuses `a2a_purchase_path` and has no
+`prepare_task` / `purchase_task` / `submit_task` — from asyncio, drive the sync
+gateway with `asyncio.to_thread`.
 
 ### Return convention — a JSON string, never a raised gate outcome
 

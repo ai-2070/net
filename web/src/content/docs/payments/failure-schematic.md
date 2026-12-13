@@ -14,17 +14,21 @@ verdict, riding **beside** the human error, never instead of it.
 A denial can attach a `net.payment.failure@1` object with, among other fields:
 
 - **`reason`** — the specific verdict (e.g. `already_redeemed`,
-  `insufficient_funds`), snake_case, additive within `@1`;
+  `not_settled`), snake_case, additive within `@1`;
 - **`stage`** — where in the lifecycle it fired (`admission`, `redeem`, …);
 - **`recovery`** — the actionable part: a **`class`** (e.g.
   `new_quote_required`), an **`actor`** (who can resolve it —
-  `caller_agent` / `caller_user` / operator), and two booleans an agent branches
-  on directly: **`safe_to_retry`** and **`safe_to_requote`**;
-- **`funds_moved`** / **`prior_payment`** — the money facts (did this refusal
-  leave funds moved? was there a prior payment?).
+  `caller_agent` / `caller_user` / `caller_operator` / `provider_operator`),
+  and two booleans an agent branches on directly: **`safe_to_retry`** and
+  **`safe_to_requote`**;
+- **`funds_moved`** / **`prior_payment`** — the money facts. `funds_moved`
+  (`no` / `yes` / `unknown`) says whether the payment behind this quote moved
+  funds; `prior_payment` (`none` / `pending` / `consumed` / `unknown`) is the
+  state of that payment. A refusal never charges, so neither describes a new
+  charge caused by the refused call.
 
-An agent reads `recovery` and acts — request a new quote, top up, back off — instead
-of regex-matching an error string.
+An agent reads `recovery` and acts — request a new quote, complete the payment,
+back off — instead of regex-matching an error string.
 
 Here is a real one, taken verbatim from the cross-language golden vectors —
 a caller that tried to redeem a quote twice:

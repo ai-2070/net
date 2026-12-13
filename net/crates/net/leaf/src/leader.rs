@@ -18,8 +18,8 @@
 //!
 //! # Generations and fencing (D2)
 //!
-//! On acquisition the leader reads the generation from IndexedDB,
-//! increments it and writes it back inside one transaction
+//! On acquisition the leader reads its lock scope's generation from
+//! IndexedDB, increments it and writes it back inside one transaction
 //! (`crate::storage::IdentityVault::next_generation`), then stamps
 //! that value on **every** message it sends and every operation it
 //! performs. Three parties enforce it:

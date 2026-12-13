@@ -46,7 +46,7 @@ where they differ most:
 | `observe.rs` | `FailProducer` is the one mode that returns a structured error instead of dropping quietly |
 | `observe.ts` | counters are `bigint` — compare against `0n`; no batch counter exists |
 | `observe.py` | `events_ingested` / `events_dropped` only; no batch counter |
-| `observe.go` | Go-cased fields, and `BatchesDispathed` is misspelled in the shipped module |
+| `observe.go` | Go-cased fields; `BatchesDispatched`, whose misspelled predecessor `BatchesDispathed` is a deprecated alias |
 | `observe.c` | `net_stats_ex`, and why `net.h` cannot be combined with `net.go.h` |
 
 **`a2a_paid.*` — prepare · unpaid submit refused · purchase · submit.** Not an
@@ -113,7 +113,7 @@ Two more routes, both portable to **all five bindings** with no absent binding a
 Both are worth reading before building on them, for opposite reasons:
 
 - **A token-gated subscribe used to require an announcement first; that prerequisite is gone.** A token's leaf binds to the subscribing peer's `EntityId`, and the only paths that installed that binding were a signature-verified capability announcement or verified subnet admission — so a consumer with no services to publish had to advertise capabilities and poll a discovery index purely to use a credential issued to it. Its absence surfaced as `Unauthorized`, which points at the credential rather than at the missing binding, and every binding's example encoded an announce-and-poll warm-up to work around it. Identity establishment is now separate from capability discovery: `SUBPROTOCOL_IDENTITY_PROOF` (`0x0A01`) is a verifier-nonce challenge/response over the existing encrypted session, and the binding is established as part of the token-bearing subscribe itself. The examples no longer announce or poll; the comment where that warm-up used to be says why, and `net/crates/net/docs/IDENTITY.md` states the gate.
-- **Retention is Rust-only, so the log route proves replay and offsets instead.** `sweep_retention()` is not exposed in the TypeScript, Python, Go or C bindings, so `event-log` demonstrates the part every binding can do — append, full replay, a consumer-owned checkpoint, resume from it, and a stable second replay — rather than a retention sweep that only one language can show. The offset living in the consumer is the route's point anyway.
+- **The log route proves replay and offsets, not retention.** When the route was written, `sweep_retention()` existed only in Rust, so `event-log` demonstrates the part every binding could do — append, full replay, a consumer-owned checkpoint, resume from it, and a stable second replay. The sweep is now exposed in TypeScript, Python, Go and C as well (`sweepRetention`, `sweep_retention`, `SweepRetention`, `net_redex_file_sweep_retention`), but the example still shows no sweep: the offset living in the consumer is the route's point.
 
 ### Wave 3 — one route, and two routes that earned a `no`
 

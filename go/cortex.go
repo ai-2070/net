@@ -140,6 +140,18 @@ func (r *Redex) Free() {
 	}
 }
 
+// SweepRetention applies retention to every file this manager currently
+// has open. See RedexFile.SweepRetention for what one sweep does. Every
+// file is swept even when one fails; ErrRedex means at least one did.
+func (r *Redex) SweepRetention() error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.handle == nil {
+		return ErrShuttingDown
+	}
+	return cortexErrorFromCode(C.net_redex_sweep_retention(r.handle))
+}
+
 // ---------------------------------------------------------------------------
 // RedexFile (raw log)
 // ---------------------------------------------------------------------------
@@ -341,6 +353,28 @@ func (f *RedexFile) Sync() error {
 		return ErrShuttingDown
 	}
 	return cortexErrorFromCode(C.net_redex_file_sync(f.handle))
+}
+
+// SweepRetention applies this file's retention caps now: it evicts the
+// events past the configured count, byte and age limits and, for a
+// persistent file, compacts the on-disk segments in the same step. A file
+// with no cap configured is left untouched.
+//
+// Retention does not run on append: a cap set in RedexFileConfig is not
+// enforced until a sweep runs, so call this (or Redex.SweepRetention) from
+// a periodic task. That holds for a replicated channel too, which is swept
+// only under disk pressure with the evict-oldest policy.
+//
+// It returns ErrRedex when a persistent file's on-disk compaction fails.
+// Nothing is evicted in that case, in memory or on disk, so the cap is
+// still unapplied and the next sweep retries.
+func (f *RedexFile) SweepRetention() error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.handle == nil {
+		return ErrShuttingDown
+	}
+	return cortexErrorFromCode(C.net_redex_file_sweep_retention(f.handle))
 }
 
 // Tail returns a channel of RedexEvents starting from `fromSeq`.

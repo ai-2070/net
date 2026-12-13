@@ -17,7 +17,11 @@ Example::
     r = redex.Redex(persistent_dir="/var/lib/net/redex")
     with redex.open_file_cm(r, "orders/audit", persistent=True) as f:
         seq = f.append(b"hello")
-        events = list(f.read_range(0, f.len()))
+        # `read_range` is half-open, so `seq + 1` includes the append.
+        # Not `len(f)`: that is the retained-event count, which falls
+        # below the next sequence once retention evicts the head (or a
+        # reopened file was already pruned).
+        events = list(f.read_range(0, seq + 1))
 """
 
 from __future__ import annotations
@@ -59,9 +63,10 @@ def open_file_cm(redex: Redex, name: str, **config: Any) -> Iterator[RedexFile]:
     """Open a RedEX file and close it on scope exit.
 
     ``config`` keyword arguments mirror :class:`RedexFileConfig` —
-    ``persistent``, ``fsync_policy``, ``retention_max_events``,
-    ``retention_max_bytes``, ``retention_max_age_secs``,
-    ``tail_buffer_size``, ``replication``. See ``redex.md`` in the
+    ``persistent``, ``fsync_every_n``, ``fsync_interval_ms``,
+    ``retention_max_events``, ``retention_max_bytes``,
+    ``retention_max_age_ms``, ``replication`` and the
+    ``replication_*`` tuning arguments. See ``redex.md`` in the
     `net-event-bus` skill for the full kwargs surface.
 
     Closing a persistent file runs its final fsync, so a failed close is a

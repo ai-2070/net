@@ -367,6 +367,28 @@ impl RedexHandle {
     }
 }
 
+/// Apply retention to every file this manager currently has open. See
+/// [`net_redex_file_sweep_retention`] for what one sweep does. Every file
+/// is swept even when one fails. Returns `0` when all of them succeeded,
+/// `-1` (`NullPointer`) for a NULL handle, `-8` (`ShuttingDown`) while the
+/// manager is being freed, and `NET_ERR_REDEX` (`-103`) when at least one
+/// persistent file could not be compacted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_redex_sweep_retention(handle: *mut RedexHandle) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let redex = unsafe { &*handle };
+    let _op = match redex.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    match redex.inner.try_sweep_retention() {
+        Ok(()) => 0,
+        Err(_) => NET_ERR_REDEX,
+    }
+}
+
 /// Create a new Redex manager. `persistent_dir` may be NULL for
 /// heap-only. Returns a heap-allocated handle the caller must free
 /// with `net_redex_free`.
@@ -1450,6 +1472,38 @@ pub unsafe extern "C" fn net_redex_file_sync(handle: *mut RedexFileHandle) -> c_
         None => return NetError::ShuttingDown.into(),
     };
     match file.inner.sync() {
+        Ok(()) => 0,
+        Err(_) => NET_ERR_REDEX,
+    }
+}
+
+/// Apply this file's retention caps now: evict the events past the
+/// configured count, byte and age limits and, for a persistent file,
+/// compact its on-disk segments in the same step. A file with no cap
+/// configured is left untouched.
+///
+/// Retention is NOT applied on append, so a cap set through the open-file
+/// config is not enforced until this call (or
+/// [`net_redex_sweep_retention`]) runs. That holds for a replicated
+/// channel too: its runtime sweeps only under disk pressure with the
+/// evict-oldest policy. Call it from a periodic task.
+///
+/// Returns `0` on success, `-1` (`NullPointer`) for a NULL handle, `-8`
+/// (`ShuttingDown`) while the handle is being freed, and `NET_ERR_REDEX`
+/// (`-103`) when a persistent file's on-disk compaction failed. In that
+/// case nothing was evicted, in memory
+/// or on disk, so the cap is still unapplied and the next sweep retries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_redex_file_sweep_retention(handle: *mut RedexFileHandle) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let file = unsafe { &*handle };
+    let _op = match file.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    match file.inner.try_sweep_retention() {
         Ok(()) => 0,
         Err(_) => NET_ERR_REDEX,
     }
@@ -5694,6 +5748,75 @@ mod tests {
             assert_eq!(net_redex_file_close(file), NetError::ShuttingDown as c_int);
 
             net_redex_free(r);
+        }
+    }
+
+    /// A retention cap is not applied on append: five appends against a
+    /// two-event cap leave five events. One sweep, per file or through the
+    /// manager, evicts down to the cap. Without these two symbols a C or Go
+    /// caller could configure a cap and had no way to make it take effect.
+    #[test]
+    fn sweep_retention_enforces_the_configured_cap() {
+        fn retained(file: *mut RedexFileHandle) -> usize {
+            let mut out_json: *mut c_char = ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc = unsafe {
+                net_redex_file_read_range(file, 0, u64::MAX, &mut out_json, &mut out_len)
+            };
+            assert_eq!(rc, 0);
+            let json = unsafe { CStr::from_ptr(out_json) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { crate::ffi::net_free_string(out_json) };
+            let events: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+            events.len()
+        }
+
+        let r = redex();
+        let cfg = CString::new(r#"{"retention_max_events": 2}"#).unwrap();
+        let mut files = [ptr::null_mut::<RedexFileHandle>(); 2];
+        for (i, file) in files.iter_mut().enumerate() {
+            let name = CString::new(format!("sweep/{i}")).unwrap();
+            let rc = unsafe { net_redex_open_file(r, name.as_ptr(), cfg.as_ptr(), file) };
+            assert_eq!(rc, 0);
+            for _ in 0..5 {
+                let mut seq = 0u64;
+                let rc = unsafe { net_redex_file_append(*file, b"x".as_ptr(), 1, &mut seq) };
+                assert_eq!(rc, 0);
+            }
+            assert_eq!(retained(*file), 5, "append does not apply retention");
+        }
+
+        // Per file: only the swept file shrinks.
+        assert_eq!(unsafe { net_redex_file_sweep_retention(files[0]) }, 0);
+        assert_eq!(retained(files[0]), 2);
+        assert_eq!(retained(files[1]), 5);
+
+        // Through the manager: every open file.
+        assert_eq!(unsafe { net_redex_sweep_retention(r) }, 0);
+        assert_eq!(retained(files[1]), 2);
+
+        unsafe {
+            assert_eq!(
+                net_redex_file_sweep_retention(ptr::null_mut()),
+                NetError::NullPointer as c_int
+            );
+            assert_eq!(
+                net_redex_sweep_retention(ptr::null_mut()),
+                NetError::NullPointer as c_int
+            );
+            net_redex_file_free(files[0]);
+            assert_eq!(
+                net_redex_file_sweep_retention(files[0]),
+                NetError::ShuttingDown as c_int
+            );
+            net_redex_file_free(files[1]);
+            net_redex_free(r);
+            assert_eq!(
+                net_redex_sweep_retention(r),
+                NetError::ShuttingDown as c_int
+            );
         }
     }
 

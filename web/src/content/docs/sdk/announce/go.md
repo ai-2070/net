@@ -80,19 +80,31 @@ wire := net.AddToolCapabilitiesToAnnounce(
 hydrate schemas from. `AnnounceCapabilities` takes a `CapabilitySet`, which has no
 `Metadata` field, and nothing else in the binding consumes a `CapabilitySetWire`.
 
-So what you can do today from Go is announce the discovery tags:
+So what you can do today from Go is announce the discovery tags, plus a `Tools`
+entry naming the tool:
 
 ```go
-if err := node.AnnounceCapabilities(net.CapabilitySet{Tags: wire.Tags}); err != nil {
+err := node.AnnounceCapabilities(net.CapabilitySet{
+    Tags: wire.Tags,
+    Tools: []net.ToolCaps{{
+        ToolID:    desc.ToolID,
+        Name:      desc.Name,
+        Version:   desc.Version,
+        Stateless: true,
+    }},
+})
+if err != nil {
     log.Fatal(err)
 }
 ```
 
-That carries `ai-tool:web_search`, so peers can find the tool by tag and route a
-call to it. What it does not carry is the schema metadata, so a peer's
-`ListTools()` sees the tool without its input and output schemas — enough to
-invoke if the caller already knows the shape, not enough to hand an LLM a
-tool definition.
+The tags carry `ai-tool:web_search`, so peers can find the tool by tag and route
+a call to it. The `Tools` entry is what puts it in a peer's `ListTools()`: the
+listing is built from those entries, never from `ai-tool:` tags, so an
+announcement with `Tags` alone leaves the tool callable and unlisted. Announced
+this way the tool is listed without its input and output schemas — enough to
+invoke if the caller already knows the shape, not enough to hand an LLM a tool
+definition.
 
 This page states that rather than showing a call that does not compile. The Go
 binding has no live-mesh `RegisterTool` + `CallTool` test yet; the descriptor and

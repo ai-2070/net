@@ -271,17 +271,19 @@ leak.
 
 | Surface | Rust | Python | Node | Go / C |
 |---|---|---|---|---|
-| Serve a paid catalog | `Mesh::serve_a2a_configured` | `PaymentProvider.serve_a2a_configured` | — | — |
-| Buy a task (prepare / purchase / submit) | `A2aCallerFlow` | `CapabilityGateway.prepare_task` / `purchase_task` / `submit_task` | — | — |
-| Operator queue (caller) | `attempts` / `resolve_attempt` (+ superseded twins) | `a2a_attempts()` / `a2a_resolve_attempt()` | — | — |
-| Operator queue (provider) | `AdmissionStore::unresolved` / `resolve` on the journal | `a2a_unresolved()` / `a2a_resolve()` | — | — |
+| Serve a paid catalog | `Mesh::serve_a2a_configured` | `PaymentProvider.serve_a2a_configured` | `PaymentProvider.serveA2aConfigured` | — |
+| Buy a task (prepare / purchase / submit) | `A2aCallerFlow` | `CapabilityGateway.prepare_task` / `purchase_task` / `submit_task` | `CapabilityGateway.prepareTask` / `purchaseTask` / `submitTask` | — |
+| Operator queue (caller) | `attempts` / `resolve_attempt` (+ superseded twins) | `a2a_attempts()` / `a2a_resolve_attempt()` | `a2aAttempts()` / `a2aResolveAttempt()` | — |
+| Operator queue (provider) | `AdmissionStore::unresolved` / `resolve` on the journal | `a2a_unresolved()` / `a2a_resolve()` | `a2aUnresolved()` / `a2aResolve()` | — |
 | Free A2A requester | `Mesh::submit_task` | `mesh.submit_task` | `submitTask` | — |
 
-**Node, Go and C have no paid A2A in either direction** — not as a provider and
-not as a buyer. Node's `submitTask` is the free requester verb and has no paid
-twin; Go and C have no A2A at all. State both halves when you answer this: "paid
-serving is Rust/Python only" without saying that purchasing is equally bound has
-been misread more than once.
+**Go and C have no paid A2A in either direction**, and no A2A at all — not as a
+provider and not as a buyer. Node has both halves in its default build (the `a2a`
+feature): `PaymentProvider.serveA2aConfigured` serves, and
+`CapabilityGateway.prepareTask` / `purchaseTask` / `submitTask` buy. Do not
+confuse the gateway's paid `submitTask` with the mesh node's free requester verb
+of the same name. State both halves when you answer this: naming the serving side
+without the buying side has been misread more than once.
 
 Everything above is exercised against the **mock facilitator**. The lifecycle is
 real; no claim is made here about a real settlement rail

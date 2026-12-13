@@ -8,13 +8,13 @@ The bus is transient. RedEX is what you reach for when "I need to survive a node
 
 ## Mental model
 
-- **A `Redex` is a manager**, like a connection pool. One per process. Created with `Redex::new()` (in-memory, default) or `Redex::with_persistent_dir(path)` (disk-backed).
-- **A `RedexFile` is one channel.** Open via `redex.open_file(name, config)`. Cheap to keep open; cheap to clone (`RedexFile` is `Arc`-internal).
-- **Sequence numbers are local to the file**, monotonically allocated via `AtomicU64::fetch_add` on `append`. The first event lands at `seq = 0`; tail subscribers see strict prev+1 ordering.
-- **Retention is per-file**, configured at open time (`RedexFileConfig::with_retention_max_events / _max_bytes / _max_age`). The substrate doesn't run a global retention sweep — you call `RedexFile::sweep_retention()` (or `Redex::sweep_retention()` for all open files) on a cadence.
-- **Persistence isn't the default.** `RedexFileConfig::with_persistent(false)` is the in-memory mode (events vanish on close); `with_persistent(true)` writes to `<base>/<channel_path>/{idx,dat}` and survives restart. The disk-backed mode requires `Redex::with_persistent_dir(path)` on the manager.
-- **Reopen is idempotent** for the same `(name, config)` — `redex.open_file(...)` returns the existing handle if structurally equal. Reopen with a different `ReplicationConfig` returns a typed `RedexError::Channel`.
-- **Tombstones exist** (`RedexFlags::TOMBSTONE` on append) — compaction sweeps drop them; readers see the absence. Tombstones don't auto-delete previous events under the same key — RedEX is keyless; the application decides what "the same record" means.
+- **A `Redex` is a manager**, like a connection pool. One per process. Created with `Redex::new()` (in-memory, default) or `Redex::new().with_persistent_dir(path)` (disk-backed; a builder method, not a constructor).
+- **A `RedexFile` is one channel.** Open via `redex.open_file(&ChannelName, config)`. Cheap to keep open; cheap to clone (`RedexFile` is `Arc`-internal).
+- **Sequence numbers are local to the file**, allocated in order under the file's lock on `append`. The first event lands at `seq = 0`; a tail delivers events in seq order.
+- **Retention is per-file**, configured at open time (`RedexFileConfig::with_retention_max_events / _max_bytes / _max_age`). Retention does not run on append, and the substrate doesn't run a global sweep, so a cap you configure and never sweep is not enforced. Call the sweep on a cadence, per file or on the manager for every open file: `sweep_retention()` in Rust and Python, `sweepRetention()` in TypeScript (async), `SweepRetention()` in Go, `net_redex_file_sweep_retention` / `net_redex_sweep_retention` in C.
+- **Persistence isn't the default.** `RedexFileConfig::with_persistent(false)` is the in-memory mode (events vanish on close); `with_persistent(true)` writes `idx` / `dat` / `ts` files under a per-channel directory in the manager's base dir (inside the live `v<N>/` generation directory that the channel's `manifest` file names; a persistent sweep compacts into the next generation and flips the manifest) and survives restart. The disk-backed mode requires `with_persistent_dir(path)` on the manager; without it the open fails with `RedexError::Channel`.
+- **Reopen returns the live handle.** `redex.open_file(...)` on a name that is already open returns the existing file and ignores the new config — except replication: a reopen whose `ReplicationConfig` differs from the original (including adding or dropping it) returns `RedexError::Channel`.
+- **RedEX is keyless and has no deletes.** `RedexFlags::TOMBSTONE` is defined but reserved for a future compaction; no public append sets it. The application decides what "the same record" means.
 
 ---
 
@@ -23,7 +23,7 @@ The bus is transient. RedEX is what you reach for when "I need to survive a node
 | Need | Use |
 |---|---|
 | "Survive a node restart with the last hour of events" | `RedexFileConfig::with_persistent(true)` + `with_retention_max_age(1h)` |
-| "Tail this channel + apply each event into in-memory state" | `RedexFile::tail()` + a fold loop (or `CortEX` — see `cortex.md`) |
+| "Tail this channel + apply each event into in-memory state" | `RedexFile::tail(from_seq)` + a fold loop (or `CortEX` — see `cortex.md`) |
 | "Replay everything from offset N" | `RedexFile::read_range(N, end_seq)` |
 | "Fan out to multiple consumers locally" | Each consumer calls `tail()` independently — they're independent cursors |
 | "Need cross-node durability" | Pair with `ReplicationConfig` (detailed below) or use the Redis / JetStream adapter on the bus instead |
@@ -34,179 +34,191 @@ The bus is transient. RedEX is what you reach for when "I need to survive a node
 ## Rust
 
 ```rust
-use net::adapter::net::{Redex, RedexFile, RedexFileConfig};
-use std::sync::Arc;
 use futures::StreamExt;
+use net::adapter::net::channel::ChannelName;
+use net::adapter::net::redex::{Redex, RedexFileConfig};
+use std::time::Duration;
 
-let redex = Arc::new(Redex::with_persistent_dir("/var/lib/net/redex"));
+let redex = Redex::new().with_persistent_dir("/var/lib/net/redex");
 let file = redex.open_file(
-    "orders/audit".parse()?,
+    &ChannelName::new("orders/audit")?,
     RedexFileConfig::new()
         .with_persistent(true)
         .with_retention_max_events(1_000_000)
-        .with_retention_max_age(std::time::Duration::from_secs(7 * 24 * 3600)),
+        .with_retention_max_age(Duration::from_secs(7 * 24 * 3600)),
 )?;
 
 file.append(b"event-1")?;
 file.append(b"event-2")?;
 
-// Cursor-based read
-for event in file.read_range(0, file.len() as u64) {
-    println!("seq={} payload={}", event.seq, event.payload.len());
+// Bounded read of the retained events in [start, end)
+for event in file.read_range(0, file.next_seq()) {
+    println!("seq={} payload={}", event.entry.seq, event.payload.len());
 }
 
-// Hot tail subscription
-let mut tail = file.tail(net::adapter::net::RedexTailConfig::default())?;
+// Tail: every retained event with seq >= 0, then live appends
+let mut tail = file.tail(0);
 while let Some(event) = tail.next().await {
-    let event = event?;
+    let event = event?;   // Err(RedexError::Lagged) if this subscriber fell behind
     // ...
 }
 
-file.sync()?;   // flush in-memory writes to disk
-file.close()?;  // closes this handle; outstanding tails see Closed
+file.sync()?;   // fsync now, whatever the policy
+file.close()?;  // final fsync; outstanding tails see Closed
 ```
 
 **Key facts:**
-- `Redex::new()` is in-memory. `Redex::with_persistent_dir(path)` is disk-backed but still requires `RedexFileConfig::with_persistent(true)` per file.
-- `append(payload)` returns `Result<u64, RedexError>` — the allocated seq. `append_batch(&[payloads])` is per-batch atomic.
-- `append_postcard(&value)` serializes a `serde::Serialize` value with postcard. `append_inline(&[u8; 24])` is the small-payload fast path (avoids the heap segment).
-- `tail()` returns an async `Stream<Item = Result<RedexEvent, RedexError>>`. Each subscriber gets its own cursor; the publisher fans out to all live tails plus persists to disk.
-- `read_range(start, end)` is a bounded scan. Cheap when both endpoints are in memory; lands on disk reads only when retention has pushed events out of the in-memory window.
+- `Redex::new()` is in-memory. `Redex::new().with_persistent_dir(path)` is disk-backed but still requires `RedexFileConfig::with_persistent(true)` per file. `open_file` takes a `&ChannelName` (`ChannelName::new("orders/audit")?`); there is no `FromStr`.
+- `append(&[u8])` returns `Result<u64, RedexError>` — the allocated seq. `append_batch(&[Bytes])` is per-batch atomic and returns the first seq (`None` for an empty batch).
+- `append_postcard(&value)` serializes a `serde::Serialize` value with postcard. `append_inline(&[u8; 8])` stores an exactly-8-byte payload inside the 20-byte index entry (no heap segment).
+- `tail(from_seq)` is synchronous and returns a `Stream<Item = Result<RedexEvent, RedexError>>`: it backfills every retained event with `seq >= from_seq`, then follows live appends, with no gap between the two. Each subscriber gets its own buffer of `tail_buffer_size` (default 1024). If the backfill is larger than that, or retention already dropped events at or above `from_seq`, the first item is `Err(RedexError::Lagged)`. A live subscriber that falls that far behind is disconnected, and the `Lagged` error is sent best-effort into its already-full buffer: under sustained saturation it can be dropped, and the stream then ends with no error at all. A tail you did not end yourself (by dropping it) that ends while the file is still open is a lag: re-tail from the last seq you handled **plus one** — `from_seq` is inclusive, so re-tailing from the handled seq replays that event. That recovers a tail that had been delivering. A `Lagged` that arrives **first**, before any event, does not clear by re-tailing from the same place: the backfill is too large for the buffer, or `from_seq` is below what retention kept. Read the history with `read_range` in chunks instead, then tail from one past the last seq read; to skip a retention gap knowingly, `file.lowest_retained_seq()` (`None` for an empty file) is the lowest `from_seq` that will not lag.
+- `read_range(start, end)` returns the retained events in `[start, end)` from memory; evicted seqs are silently skipped. A `RedexEvent` is `{ entry, payload }`, so the seq is `event.entry.seq`. `len()` counts retained events; `next_seq()` is the next seq to assign — use it, not `len()`, as the end bound.
 - `sync()` is a manual flush. `FsyncPolicy` is **`Never` by default** — appends don't fsync (`close()` still syncs); lowest latency, fine for telemetry / best-effort logs. Tighter bounds opt in: `EveryN(u64)` fsyncs after every N appends (off the hot path), `Interval(Duration)` fsyncs on a timer, and `IntervalOrBytes { period, max_bytes }` fsyncs when either the interval elapses **or** that many bytes accumulate. There is no `Periodic` or `Always` variant.
-- `sweep_retention()` is the manual retention-trim call; call on a cadence (a tokio task in your application) when you want trim to run.
-- `RedexFold<T>` trait + `append_and_fold(fold, value, state)` is the in-line fold path — convenient when you want to update local state in the same call that appends.
+- `sweep_retention()` is the manual retention-trim call; call on a cadence (a tokio task in your application) when you want trim to run. It logs a failed disk compaction and returns nothing. `try_sweep_retention()` returns that failure, and a failed sweep evicts nothing, so the cap is still unapplied. The TypeScript, Python, Go and C sweeps all report it (reject, `RedexError`, `ErrRedex`, `NET_ERR_REDEX`).
+- `append_and_fold(&value, &mut state, |value, state| …)` postcard-serializes `value`, appends it, then runs your closure on `state` — the in-line fold path for updating local state in the same call. (The `RedexFold<State>` trait is what `CortexAdapter` takes; see `cortex.md`.)
 
 ## Python
 
 ```python
-from net import Redex, RedexError
+from net_sdk.redex import Redex, RedexError
 
-redex = Redex(persistent_dir='/var/lib/net/redex')
+redex = Redex(persistent_dir="/var/lib/net/redex")
 file = redex.open_file(
-    'orders/audit',
+    "orders/audit",
     persistent=True,
     retention_max_events=1_000_000,
-    retention_max_age_secs=7 * 24 * 3600,
+    retention_max_age_ms=7 * 24 * 3600 * 1000,
 )
 
-file.append(b'event-1')
-file.append(b'event-2')
+file.append(b"event-1")
+last = file.append(b"event-2")  # append returns the seq
 
-for event in file.read_range(0, file.len()):
+for event in file.read_range(0, last + 1):
     print(event.seq, len(event.payload))
 
-# Hot tail
-with file.tail() as tail:
-    for event in tail:
-        # event.seq, event.payload
-        pass
+# Tail: backfill from seq 0, then follow live; blocks between events
+tail = file.tail(from_seq=0)
+for event in tail:
+    print(event.seq, event.payload)  # call tail.close() to stop
 
 file.sync()
 file.close()
 ```
 
 **Key facts:**
-- `Redex(persistent_dir=...)` is the only constructor. `Redex()` is in-memory only.
-- `open_file` kwargs mirror the Rust `RedexFileConfig`: `persistent`, `fsync_policy`, `max_memory_bytes`, `retention_max_events`, `retention_max_bytes`, `retention_max_age_secs`, `tail_buffer_size`, `replication=…`.
-- `tail()` supports both `for event in tail:` (sync) and `async for event in tail:` (asyncio). Pick one per instance.
-- `RedexError` is the catchable; the prefix on error messages is stable (`"redex: "`).
-- The `cortex` open / tail / watch paths release the GIL via `py.detach` — long-running tail loops don't starve other Python threads.
+- `Redex(persistent_dir=None)` is the only constructor; without a directory it is in-memory only. Import from `net_sdk.redex` (re-exported from the `net` binding).
+- `open_file(name, *, ...)` keyword arguments: `persistent`, `fsync_every_n`, `fsync_interval_ms` (mutually exclusive; leave both unset for no fsync on append), `retention_max_events`, `retention_max_bytes`, `retention_max_age_ms`, and `replication=True` with the `replication_factor`, `replication_heartbeat_ms`, `replication_placement`, `replication_pinned_nodes`, `replication_leader_pinned`, `replication_on_under_capacity`, `replication_budget_fraction` and `replication_placement_metadata` tuning arguments. Any `replication_*` argument without `replication=True` raises `RedexError`. The memory cap and tail buffer size are Rust-only. `net_sdk.redex.open_file_cm(redex, name, **config)` closes the file on scope exit and raises if that close fails.
+- `len(file)` is the retained-event count; there is no `len()` method and no `next_seq`. Use the seq `append` returned as the range bound.
+- `tail(from_seq=0)` returns a blocking iterator. It raises `RedexError` when the `Lagged` error arrives (an oversized backfill, a `from_seq` below what retention kept, a live subscriber that fell behind), and stops when the file closes or you call its `close()`. The live-lag signal is best-effort, as in Rust: under sustained saturation it is dropped and the iterator simply stops (`StopIteration`) with no error, so a tail that ends while the file is still open, and that you did not `close()` or cancel yourself (both end it cleanly), is a lag. Re-tail from the last seq you handled plus one: `from_seq` is inclusive. A `RedexError` before the first event is the backfill case and does not clear by re-tailing there: `read_range` the retained history (a range starting below retention returns what is left), then tail from one past the last seq read. Python has no `lowest_retained_seq`. It is sync only; for asyncio, `await net.AsyncRedexFile(file).tail(from_seq)` gives an async iterator with the same behaviour (`StopAsyncIteration`).
+- `sweep_retention()` (on the file or the `Redex` manager) is synchronous and raises `RedexError` when a persistent compaction fails. On `AsyncRedexFile` it is a coroutine: `await af.sweep_retention()` runs the sweep on a worker thread, off the event loop.
+- `RedexError` is the catchable; its message names the failing call (`open_file: …`, `append: …`).
+- Tail iteration releases the GIL (`py.detach`) while it waits — long-running tail loops don't starve other Python threads.
 
 ## Node
 
 ```ts
-import { Redex } from '@net-mesh/core';
+import { Redex } from '@net-mesh/sdk';
 
 const redex = new Redex({ persistentDir: '/var/lib/net/redex' });
-const file = await redex.openFile('orders/audit', {
+const file = redex.openFile('orders/audit', {
   persistent: true,
   retentionMaxEvents: 1_000_000n,
-  retentionMaxAgeSecs: 7n * 24n * 3600n,
+  retentionMaxAgeMs: 7n * 24n * 3600n * 1000n,
 });
 
-await file.append(Buffer.from('event-1'));
-const events = await file.readRange(0n, await file.len());
-for (const event of events) {
+file.append(Buffer.from('event-1'));
+const last = file.append(Buffer.from('event-2')); // bigint seq
+for (const event of file.readRange(0n, last + 1n)) {
   console.log(event.seq, event.payload.length);
 }
 
-const tail = await file.tail();
+const tail = await file.tail(0n); // backfill from seq 0, then live
 for await (const event of tail) {
-  // event.seq, event.payload
+  // event.seq, event.payload; break to release the iterator
 }
 
-await file.sync();  // async — disk I/O on the napi worker pool
+await file.sync();  // async — disk I/O off the event loop
 await file.close(); // async — same
 ```
 
 **Key facts:**
+- `openFile`, `append`, `appendBatch`, `readRange` and `len` are synchronous; `tail(fromSeq)` returns a promise for an async iterable. A lagged subscriber rejects the iteration with `RedexError`, except that a dropped live-lag signal (sustained saturation) ends the iteration cleanly, so treat an end while the file is still open, that you did not cause by breaking out or closing the tail, as a lag; re-tail from the last seq you handled plus one (`fromSeq` is inclusive).
 - `RedexFile.sync()` and `RedexFile.close()` are **async** (return `Promise<void>`). Awaiting them matters: an un-awaited `close()` can let the process exit before the fsync lands.
-- `BigInt` for sequence numbers and retention caps — JS numbers lose precision past 2^53. Don't pass plain `Number`.
+- `BigInt` for sequence numbers and retention caps (`retentionMaxEvents`, `retentionMaxBytes`, `retentionMaxAgeMs`, `fsyncEveryN`) — JS numbers lose precision past 2^53. `fsyncIntervalMs` is a plain number.
 - Per-channel config fields are camelCase (`heartbeatMs`, `pinnedNodes`, `placementMetadata`). Enum *values* are kebab-case strings: `placement` is `'standard'` / `'pinned'` / `'colocation-strict'`, `onUnderCapacity` is `'withdraw'` / `'evict-oldest'` (Python uses the snake-case forms, `'colocation_strict'`).
 - `redex.disableReplication()` returns a **Promise**. `await` it before `node.shutdown()`, which needs the node's only reference and otherwise can still find the replication runtimes holding it.
 
 ## Go
 
 ```go
-import "github.com/ai-2070/net/go"
+import net "github.com/ai-2070/net/go"
 
-redex := net.NewRedex(net.RedexConfig{PersistentDir: "/var/lib/net/redex"})
-defer redex.Close()
+redex := net.NewRedex("/var/lib/net/redex") // "" for heap-only
+defer redex.Free()
 
 file, err := redex.OpenFile("orders/audit", &net.RedexFileConfig{
-    Persistent:          true,
-    RetentionMaxEvents:  1_000_000,
-    RetentionMaxAgeSecs: 7 * 24 * 3600,
+    Persistent:         true,
+    RetentionMaxEvents: 1_000_000,
+    RetentionMaxAgeMs:  7 * 24 * 3600 * 1000,
 })
 if err != nil { /* … */ }
 defer file.Close()
 
 if _, err := file.Append([]byte("event-1")); err != nil { /* … */ }
+last, err := file.Append([]byte("event-2"))
+if err != nil { /* … */ }
 
-events, _ := file.ReadRange(0, file.Len())
+events, _ := file.ReadRange(0, last+1)
 for _, event := range events {
     fmt.Println(event.Seq, len(event.Payload))
 }
 
-// Hot tail
-tail, _ := file.Tail()
-for event := range tail.Events() {
+// Tail: backfill from seq 0, then live; cancel ctx to stop
+ctx, cancel := context.WithCancel(context.Background())
+defer cancel()
+tailEvents, errs, err := file.Tail(ctx, 0)
+if err != nil { /* … */ }
+for event := range tailEvents {
     _ = event
 }
-tail.Close()
+if err := <-errs; err != nil { /* … */ }
 ```
 
 **Key facts:**
-- `RedexFile.mu` is a `sync.RWMutex` so concurrent appends / reads don't serialize. Earlier versions used a plain `sync.Mutex` which defeated the substrate's reader-counter.
-- `runtime.SetFinalizer` runs `Close()` on the GC thread; for predictable cleanup, call `Close()` explicitly. The finalizer is the last-resort safety net.
-- `OpenFile` returns `ErrInvalidReplicationConfig` for shape errors (factor / heartbeat ranges, empty pinned list, `PlacementColocationStrict` without `PlacementMetadata["colocate-with-strict"]`, a colocation hint that isn't 16 lowercase hex digits) vs. `ErrReplicationRequiresEnable` for "you passed `Replication` but didn't call `EnableReplication(mesh)` first."
+- `Redex` and `RedexFile` guard the native handle with a `sync.RWMutex`: ordinary calls share the read lock and `Free` / `Close` take the write lock, so a concurrent close cannot free the handle under an in-flight call.
+- `runtime.SetFinalizer` only frees the native handle if you drop it; it does not close the file. Call `Close()` explicitly — it runs the final fsync and returns its error.
+- `OpenFile` returns `ErrRedex` both for a malformed replication config and for `Replication` set without a prior `EnableReplication(mesh)`; test with `errors.Is(err, net.ErrRedex)`. Placement and disk-pressure values are the constants `PlacementStandard` / `PlacementPinned` / `PlacementColocationStrict` and `UnderCapacityWithdraw` / `UnderCapacityEvictOldest`.
+- `Len()` counts retained events; use the seq `Append` returned as the `ReadRange` bound.
 
 ## C
 
 ```c
-#include "net.h"
+#include "net.h"         /* net_free_string */
+#include "net_cortex.h"  /* RedEX, CortEX, NetDb */
 
-RedexHandle* redex = net_redex_new();
-RedexFileHandle* file;
+net_redex_t* redex = net_redex_new("/var/lib/net/redex");  /* NULL = heap-only */
+net_redex_file_t* file;
 const char* cfg =
     "{\"persistent\":true,"
     " \"retention_max_events\":1000000,"
-    " \"retention_max_age_secs\":604800}";
+    " \"retention_max_age_ms\":604800000}";
 int rc = net_redex_open_file(redex, "orders/audit", cfg, &file);
-if (rc != 0) { /* NET_ERR_REDEX */ }
+if (rc != 0) { /* -103 NET_ERR_REDEX */ }
 
 uint64_t seq;
 net_redex_file_append(file, (const uint8_t*)"event-1", 7, &seq);
 
-RedexEventBuffer events;
-net_redex_file_read_range(file, 0, net_redex_file_len(file), &events);
-for (size_t i = 0; i < events.count; i++) { /* events.items[i].seq, .payload, .payload_len */ }
-net_redex_free_event_buffer(&events);
+char* json; size_t len;
+net_redex_file_read_range(file, 0, seq + 1, &json, &len);
+/* JSON array of {"seq", "payload_hex", "checksum", "is_inline"} */
+net_free_string(json);
 
-RedexTailHandle* tail;
-net_redex_file_tail(file, &tail);
-RedexTailEvent ev;
-while (net_redex_tail_next(tail, &ev) == 0) { /* … */ }
+net_redex_tail_t* tail;
+net_redex_file_tail(file, /*from_seq*/ 0, &tail);
+while ((rc = net_redex_tail_next(tail, /*timeout_ms*/ 100, &json, &len)) >= 0) {
+    if (rc == 0) { /* one event as JSON */ net_free_string(json); }
+    else if (rc == NET_ERR_STREAM_ENDED) break;  /* 1 = timeout, poll again */
+}
 net_redex_tail_free(tail);
 
 net_redex_file_sync(file);
@@ -216,19 +228,20 @@ net_redex_free(redex);
 ```
 
 **Key facts:**
-- Every `*_t` typedef is opaque; pass handles by pointer, free with the matching `*_free` call.
+- Every handle (`net_redex_t`, `net_redex_file_t`, `net_redex_tail_t`) is opaque; pass handles by pointer, free with the matching `*_free` call.
 - `net_redex_open_file` / `net_redex_file_tail` pre-zero `*out_handle` / `*out_cursor` on entry, so a cgo / C consumer reading the slot after a non-zero return sees null rather than stale stack data.
-- The replication config rides the `RedexFileConfigJson.replication` field as a JSON object; binding-side validators or the FFI core enforce numeric ranges.
+- The config JSON keys are `persistent`, `fsync_every_n`, `fsync_interval_ms`, `retention_max_events`, `retention_max_bytes`, `retention_max_age_ms` and `replication` (a JSON object). Unknown keys are ignored, not rejected, so a misspelt key silently drops that setting.
+- Events cross the boundary as JSON with a hex payload; `net_redex_tail_next` returns `0` with an event, `1` on timeout, `2` (`NET_ERR_STREAM_ENDED`) when the file closes, or a negative error (a lagged tail is one). A dropped live-lag signal also surfaces as `2`, so `NET_ERR_STREAM_ENDED` while the file is still open, on a tail you did not close yourself, means a lag: re-tail from the last seq you handled plus one (`from_seq` is inclusive). `timeout_ms == 0` waits indefinitely.
 
 ---
 
 ## Cross-binding gotchas
 
-- **Reopen with different config rejects.** `redex.open_file("foo", cfg_a)` then `redex.open_file("foo", cfg_b)` where `cfg_a != cfg_b` returns `RedexError::Channel("different from the original")` (compared structurally; `None ↔ None` and `Some(rep_a) ↔ Some(rep_b)` with matching shape both succeed). Tests that opened a channel with one config and reopened expecting silent reuse will see the typed error.
-- **`sweep_retention()` is manual.** The substrate doesn't run a global retention task; you call it on a cadence from your application. Forgetting this is the most common "why is my disk filling up?" misconfiguration.
+- **Reopen ignores the new config, except replication.** `redex.open_file("foo", cfg_a)` then `redex.open_file("foo", cfg_b)` returns the live file opened with `cfg_a`; persistence, fsync and retention in `cfg_b` are silently ignored. Only the replication config is compared: adding it, dropping it, or changing it returns `RedexError::Channel`. To change a channel's config, close it and reopen.
+- **`sweep_retention()` is manual.** Retention does not run on append and the substrate doesn't run a global retention task; you call it on a cadence from your application. Forgetting this is the most common "why is my disk filling up?" misconfiguration.
 - **`append_batch` is per-batch atomic, not cross-batch.** All events in a single call land contiguously or none do; nothing serializes two distinct `append_batch` calls.
-- **`tail()` is hot.** New tails see events from "now" forward, plus whatever's still in the tail buffer (`tail_buffer_size`, default 1024 events). For full replay, combine `read_range(0, current_len)` then `tail(from_seq=current_len + 1)`.
-- **`RedexEvent::payload` is `Bytes` (zero-copy) in Rust.** Other bindings receive `bytes` / `Buffer` / `[]byte` / `uint8_t*` with the same zero-copy intent where the binding allows.
+- **A tail replays, then follows.** `tail(from_seq)` delivers every retained event with `seq >= from_seq` before live ones, so `tail(0)` is a full replay of what is retained. The backfill must fit in the tail buffer (`tail_buffer_size`, default 1024 events, Rust-configurable); a larger backlog, or a `from_seq` below what retention kept, yields a lagged error first. For a long history, `read_range` in chunks, then `tail(next_seq)`.
+- **`RedexEvent::payload` is `Bytes` (zero-copy) in Rust.** The other bindings get a copy: Python `bytes`, a Node `Buffer`, and in Go a `[]byte` decoded from the FFI's hex JSON (C sees the `payload_hex` string itself).
 
 ---
 
@@ -237,9 +250,9 @@ net_redex_free(redex);
 For cross-node durability, pair `RedexFileConfig::with_replication(Some(ReplicationConfig { … }))` with a prior `Redex::enable_replication(mesh)` call. The per-channel replication runtime runs a 4-state machine (`Idle / Replica / Candidate / Leader`) over the `SUBPROTOCOL_REDEX` wire codec; nearest-RTT election with NodeId tiebreak, pull-based catch-up, bandwidth-budget gated.
 
 ```rust
-redex.enable_replication(mesh.clone());
+redex.enable_replication(mesh.clone());   // mesh: Arc<MeshNode>
 let file = redex.open_file(
-    "orders/audit".parse()?,
+    &ChannelName::new("orders/audit")?,
     RedexFileConfig::new()
         .with_persistent(true)
         .with_replication(Some(ReplicationConfig {
@@ -259,7 +272,7 @@ Two things must happen. `enable_replication(mesh)` installs the per-`Redex` rout
 |---|---|---|---|
 | `factor: u8` | `[1, 16]` | `3` | Replicas *including* the leader. `1` collapses to single-node-with-coordinator (useful for testing the daemon lifecycle without peers). The `16` ceiling is conservative — heartbeat fanout makes overhead superlinear above ~8. **When `placement = Pinned(nodes)`, `nodes.len()` wins over `factor`.** |
 | `placement: PlacementStrategy` | — | `Standard` | `Standard`: every node that opens the channel advertises candidacy (`dataforts:replica-candidate:<channel id>`), and every node computes the **same** top-`factor` set from announced data only (colocation, `intent`, advertised storage; ties to the lower `NodeId`, never RTT, which differs by viewer). `Pinned(Vec<NodeId>)` is manual and known at once. `ColocationStrict` is `Standard` restricted to nodes already holding the chain named by `placement_metadata["colocate-with-strict"]`; validation rejects it without one. |
-| `placement_metadata: BTreeMap<String, String>` | — | empty | Hints for `Standard` / `ColocationStrict`: `colocate-with` (prefer holders of that chain) and `colocate-with-strict` (require it), each a chain's **16 lowercase hex digit** origin hash (anything else is rejected: it could never match a `causal:` tag), and `intent`. Ignored by `Pinned`. Node `placementMetadata`, Python `replication_placement_metadata`, C / Go `placement_metadata`. |
+| `placement_metadata: BTreeMap<String, String>` | — | empty | Hints for `Standard` / `ColocationStrict`: `colocate-with` (prefer holders of that chain) and `colocate-with-strict` (require it), each a chain's **16 lowercase hex digit** origin hash (anything else is rejected: it could never match a `causal:` tag), and `intent`. Ignored by `Pinned`. Node `placementMetadata`, Python `replication_placement_metadata`, Go `PlacementMetadata`, C JSON `placement_metadata`. |
 | `heartbeat_ms: u64` | `>= 100` | `500` | **Failure detection is `3 × heartbeat_ms`** (three-missed hysteresis) — so the default declares a silent leader dead in ~1.5 s. Don't go below 100 ms; heartbeat traffic starts dominating the channel's throughput. |
 | `leader_pinned: Option<NodeId>` | — | `None` | `None` = the deterministic nearest-RTT election picks the lowest-RTT healthy replica (each node ranks itself first, so two may win at once; the one that hears a peer leader with a higher tail, or the same tail and a lower `NodeId`, concedes). `Some(node)` wins whenever it's in the set and healthy. If `placement = Pinned(set)`, the pinned leader **must** be in `set` or validation rejects; under `Standard` it applies only while `node` is in the resolved set. |
 | `on_under_capacity: UnderCapacity` | — | `Withdraw` | See below. |

@@ -270,10 +270,10 @@ pub struct Stats {
     pub events_ingested: u64,
     #[pyo3(get)]
     pub events_dropped: u64,
-    /// Batches handed to the adapter. The direct observer for
-    /// dispatch progress, and the only counter that moves under the
-    /// default `drop_oldest` mode — where the producer always
-    /// succeeds and `events_dropped` never increments.
+    /// Batches handed to the adapter: the only counter of dispatch
+    /// progress. `events_ingested` counts what the bus accepted, not
+    /// what reached the adapter, and under the default `drop_oldest`
+    /// mode `events_dropped` does not see evictions.
     #[pyo3(get)]
     pub batches_dispatched: u64,
 }

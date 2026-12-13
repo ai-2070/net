@@ -43,8 +43,10 @@ names, every context ref, every tag, the JSON structure and JSON escaping all
 come out of it. A service's announced `max_prompt_bytes` is a per-field cap the
 provider enforces, and serve time guarantees it is *reachable* — but spending
 the budget on refs and tags can still overflow it, and the refusal names both
-numbers. Query `a2a_announceable_prompt_bytes()` rather than hardcoding a
-figure; the constants are derived from the transport and move with it.
+numbers. In Rust, query `a2a_announceable_prompt_bytes(service_id, revision)`
+rather than hardcoding a figure; the constants are derived from the transport
+and move with it. TypeScript and Python do not expose that function; there, an
+unreachable `max_prompt_bytes` is refused when you serve the catalog.
 
 An over-large request is not refused by the far side — it overflows the packet
 and is never delivered at all — so the check happens before anything is sent,
@@ -70,8 +72,9 @@ unbounded; only the round trip is bounded.
 
 This matters because a request delivered to a live service whose handler never
 answers would otherwise park the caller permanently: `CallOptions::deadline`
-defaults to "wait forever". An expired deadline is `A2aFlowError::Timeout`,
-which says **unknown**, not failed — so retry it. Every verb is idempotent per
+defaults to "wait forever". An expired deadline is `A2aFlowError::Timeout` in
+Rust and a thrown error in TypeScript and Python. Either way it says
+**unknown**, not failed — so retry it. Every verb is idempotent per
 `(owner, task id)`, and a submit that did land answers with the existing task
 rather than starting a second run.
 
@@ -97,13 +100,46 @@ process — a restart interrupted the run — and only a configured catalog
 
 ## Executor side
 
+The executor is the code that runs a task and returns a reference to its
+result. Go has no A2A surface, so the examples on this page are Rust,
+TypeScript and Python.
+
 ```rust
-let handles = mesh.serve_a2a(registry, executor)?;
-// Hold the handles for as long as this agent should accept tasks —
+struct Summarize;
+
+#[async_trait::async_trait]
+impl TaskExecutor for Summarize {
+    async fn run(&self, brief: TaskBrief, cancel: CancelToken) -> Result<String, String> {
+        // Read brief.context_refs, do the work, stop when `cancel` trips.
+        Ok(format!("blob://summary/{}", brief.task_id))
+    }
+}
+
+let handles = mesh.serve_a2a(TaskRegistry::new(), Arc::new(Summarize))?;
+// Hold the handles for as long as this agent should accept tasks:
 // dropping them unregisters the services.
 ```
 
-`serve_a2a` registers three services at once: accept a brief (spawning the
+```typescript
+const handle = await mesh.serveA2a(async (brief) => {
+  // Read brief.contextRefs, do the work.
+  return `blob://summary/${brief.taskId}`;
+});
+// The node owns the services: they stay up until handle.stop()
+// or the node shuts down.
+```
+
+```python
+async def run_task(task_id, prompt, context_refs, tags):
+    # Read context_refs, do the work.
+    return f"blob://summary/{task_id}"
+
+handle = mesh.serve_a2a(run_task)
+# The node owns the services: they stay up until handle.stop()
+# or the node shuts down.
+```
+
+Serving registers three services at once: accept a brief (spawning the
 executor), answer status, and cancel. Rollback is automatic — if registering
 the third fails, the first two unregister as the error returns, so you never
 end up half-serving.
@@ -117,15 +153,39 @@ The node must be `start()`ed before serving.
 ## Requester side
 
 ```rust
-let ack = mesh.submit_task(target, brief).await?;      // TaskAck
-let rec = mesh.task_status(target, &task_id).await?;   // Option<TaskRecord>
-let stopped = mesh.cancel_task(target, &task_id).await?;  // bool
+let brief = TaskBrief::new("summarize the filings")
+    .with_context_refs(vec!["blob://q3-filings".to_string()]);
+let ack = mesh.submit_task(target, &brief).await?;            // TaskAck
+let rec = mesh.task_status(target, &ack.task_id).await?;      // Option<TaskRecord>
+let stopped = mesh.cancel_task(target, &ack.task_id).await?;  // bool
 ```
 
-`task_status` returns `Option` — `None` means the executor has no record of
-that id, which is different from "the task failed." `cancel_task` returns
-whether the cancel took effect, and the executor observes it through a
-`CancelToken` rather than being killed, so it can stop cleanly.
+```typescript
+const refs = ['blob://q3-filings'];
+const taskId = await mesh.submitTask(target, 'summarize the filings', refs);
+const status = await mesh.taskStatus(target, taskId);    // JSON string | null
+const stopped = await mesh.cancelTask(target, taskId);   // boolean
+```
+
+```python
+refs = ["blob://q3-filings"]
+task_id = mesh.submit_task(target, "summarize the filings", refs)
+status = mesh.task_status(target, task_id)    # JSON string, or None
+stopped = mesh.cancel_task(target, task_id)   # bool
+```
+
+Rust builds a `TaskBrief` and reads the `TaskAck` back, so a rejected brief is
+`ack.accepted == false`. TypeScript and Python take the prompt, context refs
+and tags as arguments and return the accepted task id; a rejected brief is
+thrown as an error that carries the executor's reason. Their status is the
+`TaskRecord` as a JSON string (`{brief, state, updated_at}`).
+
+A status of `None` (`null` in TypeScript) means the executor has no record of
+that id, which is different from "the task failed." Cancel returns whether the
+cancel took effect. A Rust executor observes it through its `CancelToken`
+rather than being killed, so it can stop cleanly; a Python executor's
+coroutine is cancelled; a TypeScript executor cannot be interrupted (see
+[Bindings](#bindings)).
 
 ## Paid services
 
@@ -135,17 +195,87 @@ sibling takes a catalog in which every service is *explicitly* one or the
 other:
 
 ```rust
-let serving = mesh
-    .serve_a2a_configured(registry, executor, config)
-    .await?;
+// `offer` is an A2aOffer; `engine` is an Arc of the net-payments PaymentEngine.
+let journal = A2aAdmissionJournal::open("state/a2a-journal.json").await?;
+let mut services = BTreeMap::new();
+services.insert("summarize".to_string(), A2aServicePolicy::Paid(offer));
+let config = A2aServiceConfig::new(services)
+    .with_payment(Arc::new(EngineTaskAdmissionGate::new(engine)))
+    .with_journal(journal);
+
+let serving = mesh.serve_a2a_configured(registry, executor, config)?;
 // serving.handles — hold them, as above.
 // serving.store   — the durable admission records (below).
 ```
 
+```typescript
+const provider = createPaymentProvider(mesh, {
+  statePath: 'state/engine.json',
+  facilitatorUrl: 'https://facilitator.example.com',
+});
+const terms = await provider.pricingTerms(
+  `${mesh.nodeId()}/net.a2a.task/summarize`,
+  requirementsJson,
+);
+const handle = await provider.serveA2aConfigured(
+  // brief.service and brief.revision are set
+  async (brief) => runTheJob(brief),
+  { summarize: { revision: 'r1', pricingTerms: terms,
+                 bounds: { maxPromptBytes: 1024n, maxContextRefs: 8n, maxTags: 8n,
+                           maxTagBytes: 64n, maxInFlight: 4n },
+                 reservationTtlSecs: 600n, reservationRetentionSecs: 604800n,
+                 retentionSecs: 3600n } },
+  'state/a2a-journal.json',
+);
+```
+
+```python
+provider = create_payment_provider(
+    mesh, "state/engine.json",
+    facilitator_url="https://facilitator.example.com",
+)
+terms = provider.pricing_terms(
+    f"{mesh.node_id}/net.a2a.task/summarize", requirements_json
+)
+
+async def run_task(task_id, prompt, context_refs, tags, *, service, revision):
+    return await run_the_job(task_id, prompt, context_refs)
+
+handle = provider.serve_a2a_configured(
+    run_task,
+    {"summarize": {"revision": "r1", "pricing_terms": terms,
+                   "bounds": {"max_prompt_bytes": 1024, "max_context_refs": 8,
+                              "max_tags": 8, "max_tag_bytes": 64,
+                              "max_in_flight": 4},
+                   "reservation_ttl_secs": 600,
+                   "reservation_retention_secs": 604800,
+                   "retention_secs": 3600}},
+    "state/a2a-journal.json",
+)
+```
+
+In Rust the serving call hangs off the `Mesh` and you supply the gate and the
+journal. In TypeScript and Python it hangs off a `PaymentProvider`, which owns
+the payment engine and opens the journal at the path you pass.
+
 Each catalog entry is a `Free(offer)` or a `Paid(offer)`, and the offer
 carries the service id, its revision, the bounds a brief must fit, the
 `net.pricing.terms@1` document for a paid service, and three retention
-windows. Callers read the catalog with `describe_a2a(node)`.
+windows. TypeScript and Python have one entry shape instead of two variants:
+an entry with pricing terms is paid, and one without is free. Callers read
+the catalog by describing the provider node:
+
+```rust
+let offers = mesh.describe_a2a(target).await?;   // Vec<A2aOffer>
+```
+
+```typescript
+const offers = await mesh.describeA2a(target);   // JSON array of offers
+```
+
+```python
+offers = mesh.describe_a2a(target)   # JSON array of offers
+```
 
 **A paid service never degrades to free.** Each of these is a refusal to
 start, not a warning:
@@ -186,6 +316,78 @@ the original task rather than buying a second run.
 The caller-side flow keeps a durable attempt per task, so a lost reply is
 **resumed, never re-quoted**: the stored payload is re-sent and the engine
 answers with the original verdict.
+
+The durable caller flow is `A2aCallerFlow` from the `net-payments` crate in
+Rust, and the `CapabilityGateway` in TypeScript and Python:
+
+```rust
+// `flow` is a net_payments::flow::a2a::A2aCallerFlow.
+let brief = TaskBrief::new("the filings")
+    .with_task_id("filing-42")
+    .with_service("summarize", "r1");
+let prepared = flow.prepare_task(provider_node, &offer, &brief).await?;
+let mut bought = flow.purchase_task(provider_node, "filing-42").await;
+for _ in 0..3 {
+    let A2aPurchase::Unknown { .. } = bought else { break };
+    // A lost reply: this re-sends the stored payload, it never buys twice.
+    bought = flow.purchase_task(provider_node, "filing-42").await;
+}
+if let A2aPurchase::Paid { .. } = bought {
+    let submitted = flow.submit_task(provider_node, "filing-42").await;  // A2aSubmit
+}
+```
+
+```typescript
+const gateway = createCapabilityGateway(caller, {
+  paymentPolicyPath: 'state/spend-policy.json',
+  paymentProfile: 'production',
+  a2aPurchasePath: 'state/a2a-purchases.json',
+});
+const env = await gateway.prepareTask(providerNodeId, 'summarize', 'the filings');
+if (JSON.parse(env).status === 'ok') {             // a status is safe to JSON.parse
+  const prepared = a2aDocument(env, '/prepared');  // the document is not
+  let bought = JSON.parse(await gateway.purchaseTask(prepared));
+  for (let i = 0; bought.status === 'unknown' && i < 3; i++) {
+    // A lost reply: this re-sends the stored payload, it never buys twice.
+    bought = JSON.parse(await gateway.purchaseTask(prepared));
+  }
+  if (bought.status === 'paid') await gateway.submitTask(prepared);
+}
+```
+
+```python
+gateway = create_capability_gateway(
+    caller,
+    payment_policy_path="state/spend-policy.json",
+    payment_profile="production",
+    a2a_purchase_path="state/a2a-purchases.json",
+)
+env = json.loads(gateway.prepare_task(provider_node_id, "summarize", "the filings"))
+if env["status"] == "ok":
+    prepared = json.dumps(env["prepared"])
+    bought = json.loads(gateway.purchase_task(prepared))
+    for _ in range(3):
+        if bought["status"] != "unknown":
+            break
+        # A lost reply: this re-sends the stored payload, it never buys twice.
+        bought = json.loads(gateway.purchase_task(prepared))
+    if bought["status"] == "paid":
+        gateway.submit_task(prepared)
+```
+
+The TypeScript and Python verbs return JSON strings with a `status` field.
+Check that the prepare envelope's status is `ok` before extracting `prepared`:
+`rejected`, `busy`, `retired` and `conflict` carry no usable document. Of
+those, retry `busy`, and a `conflict` whose envelope says `retryable: true`
+(the purchase store failed transiently while reading the quote back). A plain
+`conflict` means the task id already stands for something else, and retrying
+cannot change that. A purchase that answers `unknown` lost
+its reply, so call `purchaseTask` / `purchase_task` again: it re-sends the
+stored payload and cannot buy twice. An attempt that stays `unknown` (the
+provider is gone or has purged the quote) waits in `a2aAttempts` /
+`a2a_attempts` for an operator's `a2aResolveAttempt` / `a2a_resolve_attempt`.
+The Python gateway is synchronous; from asyncio, run each verb with
+`asyncio.to_thread`.
 
 ### Refusals
 
@@ -249,47 +451,15 @@ and a durable journal beside it:
 
 | Binding | Paid surface |
 |---|---|
-| Rust | `serve_a2a_configured`, `describe_a2a`, `prepare_a2a`, `submit_task_paid` |
-| Python | serve with `PaymentProvider.serve_a2a_configured`; buy with `CapabilityGateway.prepare_task` / `purchase_task` / `submit_task`; from `net_sdk`, build both with `create_payment_provider` / `create_capability_gateway` |
+| Rust | `serve_a2a_configured`, `describe_a2a`, `prepare_a2a`, `submit_task_paid`; buy durably with `A2aCallerFlow` from `net-payments` |
+| Python | serve with `PaymentProvider.serve_a2a_configured`; buy with `CapabilityGateway.prepare_task` / `purchase_task` / `submit_task`; raw `describe_a2a` / `submit_task_paid` on the mesh node; from `net_sdk`, build both with `create_payment_provider` / `create_capability_gateway` |
 | Node / TypeScript | serve with `PaymentProvider.serveA2aConfigured`; buy with `CapabilityGateway.prepareTask` / `purchaseTask` / `submitTask`; raw `NetMesh.describeA2a` / `submitTaskPaid`; from `@net-mesh/sdk`, build both with `createPaymentProvider` / `createCapabilityGateway` |
 | Go | **Not available** |
 
-From TypeScript, through the SDK:
-
-```typescript
-import {
-  MeshNode, createPaymentProvider, createCapabilityGateway, a2aDocument, classifyError,
-} from '@net-mesh/sdk';
-
-const provider = createPaymentProvider(node, {
-  statePath: 'state/engine.json',
-  facilitatorUrl: 'https://facilitator.example.com',
-});
-const terms = await provider.pricingTerms(
-  `${node.nodeId()}/net.a2a.task/summarize`,
-  requirementsJson,
-);
-const handle = await provider.serveA2aConfigured(
-  // brief.service and brief.revision are set
-  async (brief) => runTheJob(brief),
-  { summarize: { revision: 'r1', pricingTerms: terms,
-                 bounds: { maxPromptBytes: 1024n, maxContextRefs: 8n, maxTags: 8n,
-                           maxTagBytes: 64n, maxInFlight: 4n },
-                 reservationTtlSecs: 600n, reservationRetentionSecs: 604800n,
-                 retentionSecs: 3600n } },
-  'state/a2a-journal.json',
-);
-
-const gateway = createCapabilityGateway(caller, {
-  paymentPolicyPath: 'state/spend-policy.json',
-  paymentProfile: 'production',
-  a2aPurchasePath: 'state/a2a-purchases.json',
-});
-const env = await gateway.prepareTask(providerNodeId, 'summarize', 'the filings');
-const prepared = a2aDocument(env, '/prepared');   // never JSON.parse + JSON.stringify
-const bought = JSON.parse(await gateway.purchaseTask(prepared));
-if (bought.status === 'paid') await gateway.submitTask(prepared);
-```
+The TypeScript names in the snippets above (`createPaymentProvider`,
+`createCapabilityGateway`, `a2aDocument`, `a2aU64`, `classifyError`) are all
+exported from `@net-mesh/sdk`. The Python factories are exported from
+`net_sdk`.
 
 Three Node-specific rules:
 

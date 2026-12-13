@@ -265,6 +265,11 @@ class Redex:
     replay them on reopen.
     """
     def __init__(self, persistent_dir: Optional[str] = None) -> None: ...
+    def sweep_retention(self) -> None:
+        """Apply retention to every file this manager has open. Every
+        file is swept even when one fails; the first failure raises
+        `RedexError`."""
+        ...
     def open_file(
         self,
         name: str,
@@ -387,6 +392,14 @@ class RedexFile:
     def sync(self) -> None:
         """Explicit fsync. Always fsyncs regardless of policy; no-op
         on heap-only files."""
+        ...
+    def sweep_retention(self) -> None:
+        """Apply this file's retention caps now, compacting a persistent
+        file in the same step. Retention does not run on append: a
+        configured cap is not enforced until a sweep runs, on a
+        replicated channel as much as any other. Raises `RedexError` if
+        a persistent file's on-disk compaction fails; nothing is evicted
+        then, so the cap is still unapplied."""
         ...
     def close(self) -> None:
         """Close the file. Outstanding tail iterators stop on their
@@ -4278,6 +4291,11 @@ class AsyncRedexFile:
     def read_range(self, start: int, end: int) -> List[RedexEvent]: ...
     def __len__(self) -> int: ...
     def sync(self) -> None: ...
+    async def sweep_retention(self) -> None:
+        """Awaitable :meth:`RedexFile.sweep_retention`. The sweep (and a
+        persistent file's compaction) runs on a worker thread, off the
+        event loop. Raises `RedexError` when the compaction failed."""
+        ...
     def close(self) -> None: ...
     async def tail(self, from_seq: int = 0) -> AsyncRedexTailIter: ...
 

@@ -11,11 +11,11 @@
  * ```typescript
  * import { NetDb, TaskStatus, CortexError } from '@net-mesh/sdk';
  *
- * const db = await NetDb.open({ originHash: 0xABCDEF01, withTasks: true });
+ * const db = await NetDb.open({ originHash: 0xABCDEF01n, withTasks: true });
  * const tasks = db.tasks!;
  *
  * try {
- *   tasks.create(1n, 'write docs', 100n);
+ *   const seq = tasks.create(1n, 'write docs', 100n);
  *   await tasks.waitForSeq(seq);
  * } catch (e) {
  *   if (e instanceof CortexError) { /* handle adapter-level error *\/ }
@@ -203,6 +203,17 @@ export class Redex {
     try {
       const napiCfg = toNapiFileConfig(config);
       return new RedexFile(this.napi.openFile(name, napiCfg ?? null));
+    } catch (e) {
+      throw classifyWithRedex(e);
+    }
+  }
+
+  /** Apply retention to every file this manager currently has open.
+   *  See {@link RedexFile.sweepRetention} for what one sweep does. Every
+   *  file is swept even when one fails; the first failure rejects. */
+  async sweepRetention(): Promise<void> {
+    try {
+      await this.napi.sweepRetention();
     } catch (e) {
       throw classifyWithRedex(e);
     }
@@ -468,6 +479,28 @@ export class RedexFile {
   async sync(): Promise<void> {
     try {
       await this.napi.sync();
+    } catch (e) {
+      throw classifyWithRedex(e);
+    }
+  }
+
+  /** Apply this file's retention caps now: evict the events past the
+   *  configured count, byte and age limits and, for a persistent file,
+   *  compact its on-disk segments in the same step. A file with no cap
+   *  configured is left untouched.
+   *
+   *  Retention does not run on append: a cap set in
+   *  {@link RedexFileConfig} is not enforced until a sweep runs, so call
+   *  this (or {@link Redex.sweepRetention}) from a timer. That holds for a
+   *  replicated channel too, which is swept only under disk pressure with
+   *  the evict-oldest policy.
+   *
+   *  Rejects with a {@link RedexError} when a persistent file's on-disk
+   *  compaction fails. Nothing is evicted in that case, so the cap is
+   *  still unapplied and the next sweep retries. */
+  async sweepRetention(): Promise<void> {
+    try {
+      await this.napi.sweepRetention();
     } catch (e) {
       throw classifyWithRedex(e);
     }
