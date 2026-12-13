@@ -250,7 +250,7 @@ net_redex_free(redex);
 | TypeScript (`@net-mesh/sdk`) | `await ViewAdapter.open(redex, channel, originHash, config)` | `ingest(event)` | `get(key)`, `list({ prefix, after, limit })`, `await watch(key)`, `stats()` |
 | Python (`net`) | `ViewAdapter.open(redex, channel, origin_hash, config)`; `net_sdk.cortex.view_cm` closes on exit | `ingest(obj)` / `ingest_json(text)` | `get(key)`, `list(prefix=, after=, limit=)`, `watch(key)`, `stats()` |
 | Go | `net.OpenView(redex, channel, originHash, config, persistent)` | `Ingest(v)` / `IngestJSON(text)` | `Get(key...)`, `GetInto(&dst, key...)`, `List(&net.ViewListOptions{..})`, `Watch(ctx, key...)`, `Stats()` |
-| C (`net_cortex.h`) | `net_view_adapter_open(redex, channel, origin, config_json, persistent, &view, &err)` | `net_view_ingest(view, json, &seq)` | `net_view_get` / `net_view_list` / `net_view_watch` + `net_view_watch_next` / `net_view_stats`; keys are a JSON array of strings, rows are JSON text, a missing row is `null` |
+| C (`net_cortex.h`) | `net_view_adapter_open(redex, channel, origin, config_json, persistent, &view, &err)` | `net_view_ingest(view, json, &seq)` | `net_view_get` / `net_view_list` / `net_view_watch` + `net_view_watch_next` + `net_view_watch_free` / `net_view_stats`; keys are a JSON array of strings, rows are JSON text, a missing row is `null` |
 
 Read-your-writes is the same as the other adapters: every ingest returns a seq, and `wait_for_token(view.token(seq), deadline)` waits until it is visible.
 
@@ -262,9 +262,11 @@ Read-your-writes is the same as the other adapters: every ingest returns a seq, 
 - **`sum` is integer-only by default** (exact `i64`, overflow is an error). A float is a type error unless `"as": "float"`. There is no decimal type: keep money in minor units.
 - **A delete wins.** The deleting event's fields do not run; a later event for that key starts a fresh row. No tombstones.
 - **`"envelope": "raw"`** folds a channel written with a plain RedEX `append` of JSON. The default (`"cortex"`) expects events written through the view's own `ingest` (or another CortEX ingest).
-- **A snapshot restores only under the config it was taken with**, and only onto the log it was taken from (it resumes at `last_seq + 1`).
+- **A snapshot restores only under the config and the origin it was taken with**, and only onto the log it was taken from (it resumes at `last_seq + 1`).
 - **Not in NetDB.** A view opens standalone; `NetDb` bundles only tasks and memories.
-- **TypeScript rows are plain JS values**, so an integer total past `Number.MAX_SAFE_INTEGER` loses precision on the way out. Python has no async variant yet.
+- **TypeScript rows are plain JS values**, so any integer in a row (from any field) past `Number.MAX_SAFE_INTEGER` loses precision on the way out; carry 64-bit ids as strings. Python has no async variant yet.
+- **Predicate numbers compare by value** (`1` matches `1.0`); a `set` compares by JSON text.
+- **Watches end when the fold stops** (after `close`, or a halt under `"on_error": "stop"`).
 - **What a view cannot say:** arithmetic between fields, joins across keys, computed keys, non-JSON events. Those need a Rust fold.
 
 ---

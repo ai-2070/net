@@ -17,7 +17,9 @@ The Rust SDK has the gap too, one level down: `net-mesh-sdk` re-exports neither
 `CortexAdapter` nor `RedexFold` (`sdk/src/cortex.rs:70-101`), so an SDK user
 writes a custom fold only by depending on the core crate directly.
 
-## What makes this hard
+## The design
+
+### What makes this hard
 
 The obvious design is a callback: the user writes `apply(event, state)` in their
 language and Rust calls it from the fold task. Four facts about the core make
@@ -53,7 +55,7 @@ The error path is also sharp: a foreign exception has to be mapped to a
 skipped or the fold halts. A stalled main thread and a bad event would look the
 same.
 
-## Two answers, in order
+### Two answers, in order
 
 Most of what people want a custom fold for is a keyed view over JSON events:
 latest status per order, a count per type, a running total. That needs no user
@@ -64,7 +66,7 @@ What it cannot express is arbitrary logic. For that, **Part 2** gives the
 binding a cursor to pull from, so the user's function runs in its own language
 and Rust still never calls it. Part 2 may turn out not to be needed.
 
-## Part 1: a declarative view, executed in Rust
+### Part 1: a declarative view, executed in Rust
 
 Working name **`ViewAdapter`**. The caller describes the fold as data. Rust
 decodes each event's JSON payload, maintains the state, snapshots it and answers
@@ -94,7 +96,7 @@ The spec below was reviewed and agreed on 2026-12-13.
 The config is parsed strictly: an unknown key, an unknown `op`, a missing `cap`
 or a malformed pointer fails `open`. Nothing is discovered at fold time.
 
-### Paths
+#### Paths
 
 A path is a JSON Pointer into the payload (`/status`, `/items/0/sku`), or one of
 three reserved names for the event itself:
@@ -109,7 +111,7 @@ There is no `$timestamp`. The header's `seq_or_ts` field is a per-origin counter
 or unix nanos at the producer's choice (`cortex/meta.rs`), so the view cannot
 promise a time. A producer that wants one writes it into the payload.
 
-### Envelope
+#### Envelope
 
 `"envelope": "cortex"` (the default) expects each log entry to be a 24-byte
 CortEX event header followed by the JSON payload, which is what the view's own
@@ -122,7 +124,7 @@ rejected at open under a raw envelope, since there is no header to read. This
 was added during implementation: without it a view could only read events
 written through a CortEX ingest, and the other bindings' ordinary logs are raw.
 
-### Keys
+#### Keys
 
 - `key` is one path or an array of paths. Omitted, the view has a single row.
 - Each component is canonicalised to a string: a string as is, an integer in
@@ -131,7 +133,7 @@ written through a CortEX ingest, and the other bindings' ordinary logs are raw.
 - A composite key is the tuple of its components. `get` takes the same tuple;
   `list` takes a prefix of leading components.
 
-### Reducers
+#### Reducers
 
 | `op` | Row value | Notes |
 | --- | --- | --- |
@@ -148,7 +150,7 @@ For `sum`, `min` and `max` an explicit `null` is treated as absent.
 Deliberately out: arithmetic between fields, joins across keys, and computed
 keys. The moment a view needs those it is a program, and Part 2 is for programs.
 
-### Predicates
+#### Predicates
 
 `when` (on the view or on one field) and `delete_when` share one grammar, all of
 it implemented in the first version:
@@ -164,7 +166,7 @@ it implemented in the first version:
 A path that does not resolve makes `equals` and `in` false; that is not an
 error. Nesting depth is capped at open.
 
-### Order of evaluation for one event
+#### Order of evaluation for one event
 
 1. Parse the payload as JSON. Failure is a payload error.
 2. Evaluate the view's `when`. False: the event is ignored (not an error).
@@ -177,7 +179,7 @@ error. Nesting depth is capped at open.
    resolve leaves the field untouched (not an error). A type error or overflow
    is a field error.
 
-### Errors
+#### Errors
 
 Default `"on_error": "skip"`:
 
@@ -199,23 +201,26 @@ a restore replays from the gap and re-applies every later event, which doubles
 `count` and `sum`. Because the view absorbs its own errors into stats, the
 prefix never breaks and a restore is exact.
 
-### Snapshots
+#### Snapshots
 
 - State and position are captured together under the state lock; the adapter
   already does this.
 - The snapshot carries a hash of the **parsed** config (so formatting does not
   matter) plus a reducer-semantics version. Restoring into a view whose config
   or semantics version differs is refused.
+- It also records the origin whose event counter it carries; a restore under
+  another origin is refused (added in review: that origin's own earlier events
+  may sit in the prefix a restore skips, so its counter could not be rebuilt).
 - Error stats are part of the state and travel with it.
 
-### Queries, the same in every binding
+#### Queries, the same in every binding
 
 `get(key)`, `list({ prefix, limit, after })`, `count()`, `watch(key)` (which
 also reports a delete), `stats()`, plus what every adapter has: `ingest`,
 `wait_for_seq`, `wait_for_token`, `snapshot`, `open_from_snapshot`, `close`. Rows
 come back as JSON objects.
 
-### Why this is the cheap one
+#### Why this is the cheap one
 
 One implementation, in Rust. A binding forwards a config string and a handful of
 query calls, which is what the tasks and memories bindings already do. State is
@@ -223,7 +228,7 @@ Rust's, so snapshots work as they do today and a snapshot taken from Python
 opens in Go. Replay runs at Rust speed with no boundary crossings. None of the
 hazards in the previous section arise, because nothing foreign is called.
 
-## Part 2: the binding pulls; Rust never calls user code
+### Part 2: the binding pulls; Rust never calls user code
 
 For logic a view cannot express.
 
@@ -237,7 +242,7 @@ A new core type, working name **`FoldCursor`**, exposes:
 | `open(redex, channel, file_config, start)` | Opens the file and positions at the start, or at `last_seq + 1` when resuming from a snapshot. |
 | `next_batch(max)` | Awaits and returns up to `max` events in sequence order. |
 | `commit(seq)` | The caller has applied everything through `seq`. Advances both watermarks and publishes on `changes`. |
-| `skip(seq)` | The caller chose not to apply `seq`. Advances the folded watermark only, exactly as a skipped event does today. |
+| `skip(seq)` | The caller chose not to apply `seq`. Advances **both** watermarks, like `commit`; see below. |
 | `fail(reason)` | The fold cannot continue. Waiters get the same "fold stopped" result they get today. |
 | `ingest`, `ingest_with_token` | Append, as on `CortexAdapter`. |
 | `wait_for_seq`, `wait_for_token`, `changes` | Same contracts as `CortexAdapter`, driven by `commit`. |
@@ -245,6 +250,19 @@ A new core type, working name **`FoldCursor`**, exposes:
 
 It shares `CortexAdapter`'s watermark and waiter machinery; it is the adapter
 with the `apply` call and the state lock removed.
+
+**A skip must move the snapshot position.** In `CortexAdapter` a skipped event
+advances only the folded watermark, and a snapshot records the applied one,
+which then sticks at the event before the skip. If the cursor copied that, a
+snapshot taken later would pair state that reflects every event after the skip
+with a position before it, and a restore would apply those events a second time:
+the double count Part 1 exists to avoid. So `skip` advances both watermarks, as
+`commit` does. In the pull model a skip is the wrapper's deliberate decision
+that the event changes nothing, so the state is exactly the state of having
+processed it. Only `fail` leaves the applied watermark behind, and `fail` stops
+the cursor, so no later state can be snapshotted against it. The wrapper's own
+"skip and count" policy therefore needs nothing from the core beyond this, the
+same way the view absorbs its skips (Part 1, Errors).
 
 On top of that, each SDK ships a small **`Fold`** wrapper in its own language
 that is the thing users touch:
@@ -269,7 +287,7 @@ loop in TypeScript, a thread or an asyncio task in Python, and a goroutine in Go
 the wrapper applies the error policy: `stop` calls `fail`, `skip` calls `skip`
 and continues.
 
-### What this buys
+#### What this buys
 
 - **No Rust-to-foreign callbacks.** No thread-safe function, no GIL acquired from
   a runtime worker, no cgo trampoline, no panic-across-FFI question. Every
@@ -282,7 +300,7 @@ and continues.
   decides `fail` or `skip`. Nothing is translated into a `RedexError` variant
   whose side effects the user cannot see.
 
-### What it costs
+#### What it costs
 
 - **State consistency is the wrapper's job.** Rust no longer holds a lock that
   makes "state and watermark" one atomic read. In TypeScript that is free
@@ -301,7 +319,7 @@ and continues.
   the log grows and waiters wait. `fail` on an unhandled wrapper error and a lag
   figure (`head - folded_through`) keep that visible.
 
-### Why not the callback design with mitigations
+#### Why not the callback design with mitigations
 
 It can be made to work: run `apply` on a blocking thread, bound it with a
 timeout, batch the events, keep state foreign-side. The daemon bindings do
@@ -311,7 +329,31 @@ cannot, without restructuring it into the shape proposed here anyway. The
 timeout would also be load-bearing in a way it is not for daemons: a timed-out
 `apply` under the default policy halts the fold permanently.
 
-## Order of work
+### Decisions
+
+Made (2026-12-13): declarative view first, pull cursor second; JSON-only
+payloads for the view.
+
+Made after review of the view spec (2026-12-13):
+
+- Reducers are written `{ "op": ..., "path": ... }`; the config is parsed
+  strictly.
+- Errors are skipped and counted by default, per field; `"on_error": "stop"` is
+  the opt-in. Skips are absorbed by the view and never reach the adapter's skip
+  path.
+- `sum` is integer-only unless `"as": "float"`; overflow is an error; no decimal
+  type.
+- A delete wins over the event's reducers, and a later event starts a fresh
+  row. No tombstones.
+- The full predicate grammar and composite keys ship in the first version.
+- Reserved paths expose sequence, origin and dispatch. No timestamp.
+
+Open, not blocking: `ViewAdapter` and `FoldCursor` are still working names.
+
+Deferred to Part 2: the wrappers' default error policy (recommendation: stop)
+and snapshot serializer defaults.
+
+## The slices
 
 Each step lands with its tests; no step is started before the previous one is
 green.
@@ -340,8 +382,8 @@ green.
      `ViewWatchIter`, and `net_sdk.cortex.view_cm`. Tests:
      `bindings/python/tests/test_view.py`. No `AsyncViewAdapter` yet.
    - A JavaScript number cannot hold every i64, so a TypeScript row loses
-     precision on an integer `sum` beyond `Number.MAX_SAFE_INTEGER`. The view's
-     own total stays exact.
+     precision on any integer beyond `Number.MAX_SAFE_INTEGER`, from any field.
+     The view itself stays exact.
 4. **Go and C.** **Done**, in one commit as the C-ABI rule requires.
    - C: 19 `net_view_*` symbols in `src/ffi/cortex.rs`, declared in
      `include/net_cortex.h` and its Go mirror, added to both export baselines.
@@ -365,31 +407,45 @@ green.
    "CortEX custom folds" (Rust only). The skill's `cortex.md` has a Views
    section, and the two Rust-only tutorials and `guides/durable-logs` point at
    views where they used to say the bindings had only the built-in adapters.
-6. **Part 2, if still wanted**: core `FoldCursor`, then a tracer binding.
+6. **Review fixes** (cubic on PR #1589, 2026-12-13). Defects found and fixed,
+   each with a test:
+   - The canonical config of a keyless view did not parse back (`"key":[]` is
+     rejected); it now omits `key`.
+     `the_canonical_form_parses_back_to_the_same_config`.
+   - A repeated key inside a config object was silently last-wins; now rejected.
+     `a_duplicate_key_is_rejected_at_any_depth`.
+   - `equals` / `in` compared numbers by representation (`1` never matched
+     `1.0`); now by value. `min` / `max` compared a big integer against a float
+     through `f64`; now exactly. `numbers_are_equal_by_value_and_ordered_exactly`,
+     `predicates_compare_numbers_by_value`,
+     `min_and_max_are_exact_for_big_integers_against_floats`.
+   - A watch never ended after `close`: the change stream outlives the fold. It
+     now ends when the fold stops. `watch_ends_when_the_view_closes_or_stops`,
+     and a test in each binding.
+   - A full `set` halted a view under `"on_error": "stop"`; a cap drop is now
+     counted, never fatal. `a_full_set_does_not_halt_a_stop_view`.
+   - A snapshot restored under a different origin could reuse that origin's
+     event numbers; the snapshot now records its origin and refuses another.
+     `a_snapshot_is_refused_under_another_origin`.
+   - The C open left `out_handle` / `out_error` stale on a NULL input.
+     `view_open_clears_outputs_on_a_null_input`.
+   - Node and Python watch `close` kept an idle stream alive; it now drops it.
+   - The Go ABI pin checked arity only; it now compares parameter and return
+     types against the Rust definitions (a planted `u32` to `u64` change and a
+     planted return-type change both fail it).
+   - Part 2's `skip` left the snapshot position behind (see Part 2).
+7. **Part 2, if still wanted**: core `FoldCursor`, then a tracer binding.
 
-## Decisions
+## Risks
 
-Made (2026-12-13): declarative view first, pull cursor second; JSON-only
-payloads for the view.
-
-Made after review of the view spec (2026-12-13):
-
-- Reducers are written `{ "op": ..., "path": ... }`; the config is parsed
-  strictly.
-- Errors are skipped and counted by default, per field; `"on_error": "stop"` is
-  the opt-in. Skips are absorbed by the view and never reach the adapter's skip
-  path.
-- `sum` is integer-only unless `"as": "float"`; overflow is an error; no decimal
-  type.
-- A delete wins over the event's reducers, and a later event starts a fresh
-  row. No tombstones.
-- The full predicate grammar and composite keys ship in the first version.
-- Reserved paths expose sequence, origin and dispatch. No timestamp.
-
-Open, not blocking: `ViewAdapter` and `FoldCursor` are still working names.
-
-Deferred to Part 2: the wrappers' default error policy (recommendation: stop)
-and snapshot serializer defaults.
+| Risk | Fallback |
+| --- | --- |
+| A reducer's meaning has to change after release. | `VIEW_SEMANTICS_VERSION` is part of every snapshot; bumping it makes old snapshots refuse to open, and the view rebuilds from its log. |
+| Skip-and-count hides a producer that sends bad events for weeks. | `stats()` in every binding, documented as the thing to monitor; `"on_error": "stop"` for views that must be exact. |
+| The config grammar turns out too small. | The grammar is strict, so additions are backward compatible; a Rust fold covers the rest today, and Part 2 is designed for the other bindings. |
+| A full rebuild is slow on a long log (a changed config, origin or semantics version refuses the snapshot). | Snapshots make the normal restart cheap; a rebuild replays at Rust speed with no boundary crossings. Integration with the tasks/memories restore checkpoints is the next step if this bites. |
+| JavaScript numbers round integers above 2^53. | Documented on the type and in the guide; the view itself is exact, and 64-bit ids belong in strings. |
+| The 19 C symbols are permanent. | JSON in and out, so options and new reducers arrive without new symbols; the Go ABI test pins every symbol's types against Rust and both baselines. |
 
 ## Not in scope
 

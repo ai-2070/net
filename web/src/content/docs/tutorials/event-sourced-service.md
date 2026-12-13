@@ -15,9 +15,11 @@ application work.
 
 The tutorial is Rust-only. The TypeScript, Python, and Go bindings can append to
 and tail a RedEX file, and they have CortEX's built-in tasks, memories, and
-workflow adapters and its [views](/docs/guides/cortex-folds#views-a-read-model-without-writing-a-fold),
-but they cannot run a fold of your own, which is what this tutorial writes. So
-they have no equivalent for any step from "The fold" onward.
+workflow adapters, but they cannot run a fold of your own, and the custom state
+this tutorial folds into has no equivalent there. If your state is one row per key
+over JSON events, a
+[view](/docs/guides/cortex-folds#views-a-read-model-without-writing-a-fold) gives
+every binding the reading, watching and snapshot steps without a fold.
 
 ## The shape
 

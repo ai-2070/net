@@ -247,8 +247,12 @@ or deleted.
 
 A snapshot captures the rows together with the log position they reflect, and a
 restore replays only what came after it. A snapshot opens only under the config
-it was taken with; a different config is refused, because the saved rows would
-mean something else.
+it was taken with, and only under the origin that took it; anything else is
+refused, because the saved rows would mean something else or the restored view
+could reuse that origin's event numbers.
+
+A watch ends once the view's fold stops: after `close`, or when
+`"on_error": "stop"` halts it.
 
 ### Reading a log that was not written for the view
 
@@ -268,9 +272,12 @@ no header to read them from.
 - Events must be JSON. A view cannot read a channel of binary payloads.
 - A snapshot resumes the log it was taken from. It is not a way to copy a view
   to another store.
-- In TypeScript a row arrives as plain JavaScript values, so an integer total
-  beyond `Number.MAX_SAFE_INTEGER` loses precision on the way out. The view's
-  own total stays exact.
+- In TypeScript a row arrives as plain JavaScript values, so any integer in it
+  (a total, a `last` value, an id in a `set`) beyond `Number.MAX_SAFE_INTEGER`
+  loses precision on the way out. The view itself stays exact. Carry 64-bit
+  identifiers as strings.
+- Numbers in `equals` and `in` compare by value, so `1` matches `1.0`. A
+  `set` compares values by their JSON text, so it keeps `1` and `1.0` apart.
 - Python has the synchronous `ViewAdapter` only; there is no async variant yet.
 - A view is rebuilt from its log like any fold, so `count`, `sum`, `append` and
   `set` reflect every event in it. Retention that drops old events changes what
