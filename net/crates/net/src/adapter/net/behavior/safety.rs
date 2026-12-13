@@ -65,7 +65,9 @@ pub struct ResourceEnvelope {
     pub max_tokens_per_request: u32,
     /// Max memory per request (MB)
     pub max_memory_gb: u32,
-    /// Max execution time (ms)
+    /// Max declared execution time per request (ms). `acquire` refuses a
+    /// claim whose `time_ms` is larger (POL-06). Nothing here stops a request
+    /// that overruns what it declared: the caller owns that deadline.
     pub max_time_ms: u32,
     /// Max total cost per hour (in cents)
     pub max_cost_per_hour_cents: u32,
@@ -1232,6 +1234,15 @@ impl SafetyEnforcer {
             });
         }
 
+        // Declared execution time is per-request too (POL-06).
+        if enforce && claim.time_ms > limits.max_time_ms {
+            return Err(SafetyViolation::ResourceLimitExceeded {
+                resource: ResourceType::Time,
+                requested: claim.time_ms as u64,
+                available: limits.max_time_ms as u64,
+            });
+        }
+
         // Reset the cost window before the cost CAS so a stale
         // accumulator doesn't reject a legitimate request right
         // after the hour rollover.
@@ -2135,6 +2146,35 @@ mod tests {
         enforcer.update_envelope(envelope);
         enforcer.reset();
         assert_eq!(enforcer.audit_entries(100).len(), before);
+    }
+
+    /// POL-06: `max_time_ms` was documented and never compared, so a claim
+    /// declaring more time than the envelope allows was admitted.
+    #[test]
+    fn a_claim_over_the_declared_time_limit_is_refused() {
+        let mut envelope = SafetyEnvelope::default();
+        envelope.resource_limits.max_time_ms = 100;
+        let enforcer = Arc::new(SafetyEnforcer::with_envelope(envelope));
+        let req = SafetyRequest::new();
+
+        let refused = enforcer
+            .acquire(
+                &req,
+                ResourceClaim::new().with_concurrent(1).with_time_ms(101),
+            )
+            .map(drop);
+        assert_eq!(
+            refused,
+            Err(SafetyViolation::ResourceLimitExceeded {
+                resource: ResourceType::Time,
+                requested: 101,
+                available: 100,
+            })
+        );
+        assert_eq!(enforcer.usage().concurrent, 0, "a refusal holds nothing");
+
+        let admitted = enforcer.acquire(&req, ResourceClaim::new().with_time_ms(100));
+        assert!(admitted.is_ok());
     }
 
     #[test]
