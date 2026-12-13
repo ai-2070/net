@@ -1585,11 +1585,16 @@ async fn on_inbound(
                     // Gate on the bandwidth budget. If the
                     // budget can't admit this chunk, NACK with
                     // Backpressure so the replica backs off.
+                    // A single event cannot be cut smaller: if it is
+                    // beyond its class's reach it is admitted at
+                    // Foreground cost rather than refused forever
+                    // (REPL-02).
                     let admitted = {
                         let mut bb = budget.lock();
-                        bb.try_consume_with_class(
+                        bb.try_consume_response(
                             byte_estimate,
                             msg.class,
+                            resp.events.len() == 1,
                             tokio::time::Instant::now().into_std(),
                             inputs.background_fraction,
                         )
