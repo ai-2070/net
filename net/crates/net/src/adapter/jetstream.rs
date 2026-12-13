@@ -631,6 +631,22 @@ impl Adapter for JetStreamAdapter {
                         // error at that exact seq — without also
                         // re-emitting the good prefix as
                         // duplicates.
+                        //
+                        // With no good prefix to return, the error
+                        // itself is the answer (BACK-04): an empty
+                        // `Ok` with the cursor unchanged and
+                        // `has_more` repeated forever, the Fatal
+                        // never surfaced, and the merger and the
+                        // bindings read the stall as drained.
+                        Err(e) if events.is_empty() => {
+                            tracing::error!(
+                                stream = %self.stream_name(shard_id),
+                                seq = msg_seq,
+                                error = %e,
+                                "JetStream: structurally-corrupt event at the head of the poll"
+                            );
+                            return Err(e);
+                        }
                         Err(e) => {
                             tracing::error!(
                                 stream = %self.stream_name(shard_id),

@@ -432,3 +432,46 @@ async fn test_jetstream_sequence_gaps() {
 
     bus.shutdown().await.expect("Failed to shutdown");
 }
+
+/// BACK-04: a structurally corrupt record (here a shard id outside u16)
+/// is Fatal. With a good prefix before it, the poll returns the prefix and
+/// the retry is meant to surface the Fatal at that exact seq. But with no
+/// good prefix, every poll returned an empty `Ok` with the cursor unchanged
+/// and `has_more`, forever: the Fatal never surfaced, and the merger and the
+/// bindings read the stall as drained.
+#[tokio::test]
+#[ignore] // Requires running NATS with JetStream
+async fn a_corrupt_record_at_the_head_of_a_poll_surfaces_its_error() {
+    use net::adapter::{Adapter, JetStreamAdapter};
+    let prefix = unique_prefix();
+    let mut adapter =
+        JetStreamAdapter::new(JetStreamAdapterConfig::new(jetstream_url()).with_prefix(&prefix))
+            .expect("adapter");
+    adapter.init().await.expect("init");
+    // Provisions the shard's stream.
+    let empty = adapter.poll_shard(0, None, 10).await.expect("empty poll");
+    assert!(empty.events.is_empty());
+
+    let client = async_nats::connect(&jetstream_url())
+        .await
+        .expect("connect");
+    let js = jetstream::new(client);
+    js.publish(
+        format!("{prefix}.shard.0"),
+        r#"{"r":{"token":"x"},"t":1,"s":100000}"#.into(),
+    )
+    .await
+    .expect("publish")
+    .await
+    .expect("ack");
+
+    for attempt in 0..2 {
+        let outcome = adapter.poll_shard(0, None, 10).await;
+        assert!(
+            outcome.is_err(),
+            "poll #{attempt} must surface the corrupt record, got {:?}",
+            outcome.map(|r| (r.events.len(), r.next_id, r.has_more))
+        );
+    }
+    adapter.shutdown().await.expect("shutdown");
+}
