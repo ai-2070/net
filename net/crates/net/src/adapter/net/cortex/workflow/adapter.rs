@@ -200,6 +200,7 @@ impl WorkflowAdapter {
     pub(crate) fn close_for_test(&self) -> Result<(), CortexAdapterError> {
         self.inner.close()
     }
+
     /// Has cancellation been requested for `id`? The worker polls this.
     pub fn is_cancel_requested(&self, id: TaskId) -> bool {
         self.inner.state().read().is_cancel_requested(id)
