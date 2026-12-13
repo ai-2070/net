@@ -35,6 +35,14 @@ use crate::event::StoredEvent;
 /// adapter's `seq:idx` ids would compare lexicographically there, putting
 /// `10:0` before `9:0`), and the adapter's own order is the one its
 /// cursor follows.
+/// The merge order of `(insertion_ts, shard_id, id)` keys, the same order
+/// [`merge_by_insertion_ts`] interleaves shards by.
+fn merge_key_cmp(a: &(u64, u16, String), b: &(u64, u16, String)) -> CmpOrdering {
+    a.0.cmp(&b.0)
+        .then(a.1.cmp(&b.1))
+        .then_with(|| compare_stream_ids(&a.2, &b.2))
+}
+
 fn merge_by_insertion_ts(events: Vec<StoredEvent>) -> Vec<StoredEvent> {
     use std::cmp::Reverse;
     use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -707,6 +715,13 @@ impl PollMerger {
         } else {
             None
         };
+        // The ordered-merge horizon (POLL-02): the earliest LAST-FETCHED
+        // event among shards that reported more than they returned. Their
+        // unfetched events order after their last fetched one, but may order
+        // before another shard's fetched events, so nothing past the
+        // horizon can be returned yet in timestamp order. A shard reporting
+        // more with nothing fetched gives no bound (the stall case below).
+        let mut horizon: Option<(u64, u16, String)> = None;
 
         for (shard_id, result) in shard_results {
             match result {
@@ -747,6 +762,17 @@ impl PollMerger {
                     if has_more {
                         any_has_more = true;
                         shards_reporting_has_more.push(shard_id);
+                        if request.ordering == Ordering::InsertionTs {
+                            if let Some(last) = events.last() {
+                                let key = (last.insertion_ts, shard_id, last.id.clone());
+                                if horizon
+                                    .as_ref()
+                                    .is_none_or(|h| merge_key_cmp(&key, h).is_lt())
+                                {
+                                    horizon = Some(key);
+                                }
+                            }
+                        }
                     }
                     all_events.extend(events);
                 }
@@ -861,9 +887,23 @@ impl PollMerger {
             }
         }
 
-        // Truncate to requested limit
-        let had_extra = all_events.len() > request.limit;
-        all_events.truncate(request.limit);
+        // Truncate to the requested limit, and to the merge horizon
+        // (POLL-02): with fixed per-shard fetch windows, a shard whose
+        // window ran out holds unfetched events that order before other
+        // shards' fetched ones, and returning those let the next page move
+        // backward in time. The page ends at the horizon instead: a
+        // shorter, still-ordered continuation. Events cut here count as
+        // truncated, so the cursor rolls back for them as for the limit.
+        let within_horizon = match &horizon {
+            Some(h) => all_events
+                .iter()
+                .position(|e| merge_key_cmp(&(e.insertion_ts, e.shard_id, e.id.clone()), h).is_gt())
+                .unwrap_or(all_events.len()),
+            None => all_events.len(),
+        };
+        let keep = request.limit.min(within_horizon);
+        let had_extra = all_events.len() > keep;
+        all_events.truncate(keep);
 
         // Build the final cursor.
         //
@@ -2182,6 +2222,47 @@ mod tests {
         assert!(shard_ids.contains(&0));
         assert!(shard_ids.contains(&2));
         assert!(!shard_ids.contains(&1));
+    }
+
+    /// POLL-02: each shard is fetched through a fixed window (here
+    /// `ceil(6 / 3) * 2 = 4`). Shard 0 holds [1..6], shards 1 and 2 hold
+    /// [100, 101] and [200, 201]. Page one merged the four fetched from shard
+    /// 0 with shard 1's, returning [1, 2, 3, 4, 100, 101]; page two then
+    /// started [5, 6, ...], moving backward in time across pages. A page now
+    /// ends where a shard with unfetched events stops: every page is in
+    /// order, and so are the pages concatenated.
+    #[tokio::test]
+    async fn ordered_pages_never_move_backward_across_a_fetch_window() {
+        let adapter = Arc::new(MockAdapter::new());
+        let shard = |shard: u16, ts: &[u64]| -> Vec<StoredEvent> {
+            ts.iter()
+                .map(|&t| StoredEvent::from_value(format!("{t}-0"), json!({}), t, shard))
+                .collect()
+        };
+        adapter.add_events(0, shard(0, &[1, 2, 3, 4, 5, 6]));
+        adapter.add_events(1, shard(1, &[100, 101]));
+        adapter.add_events(2, shard(2, &[200, 201]));
+        let merger = PollMerger::new(adapter, vec![0, 1, 2]);
+
+        let mut seen = Vec::new();
+        let mut from: Option<String> = None;
+        for _ in 0..10 {
+            let mut request = ConsumeRequest::new(6).ordering(Ordering::InsertionTs);
+            if let Some(cursor) = &from {
+                request = request.from(cursor.clone());
+            }
+            let page = merger.poll(request).await.unwrap();
+            seen.extend(page.events.iter().map(|e| e.insertion_ts));
+            from = page.next_id;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![1, 2, 3, 4, 5, 6, 100, 101, 200, 201],
+            "pages concatenated must stay in timestamp order"
+        );
     }
 
     #[tokio::test]
