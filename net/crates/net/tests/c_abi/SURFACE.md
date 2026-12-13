@@ -12,7 +12,7 @@ both.
 | --- | ---: | ---: | ---: |
 | `net.go.h` | 218 | 105 | 120 |
 | `net.h` | 43 | 28 | 32 |
-| `net_cortex.h` | 94 | 2 | 8 |
+| `net_cortex.h` | 96 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
 | `net_mcp.h` | 22 | 20 | 20 |
 | `net_meshdb.h` | 28 | 25 | 25 |
@@ -332,6 +332,7 @@ both.
 | `net_redex_file_free` | – | – | eventlog, jobqueue |
 | `net_redex_file_len` | – | – | eventlog, jobqueue |
 | `net_redex_file_read_range` | – | – | eventlog, jobqueue |
+| `net_redex_file_sweep_retention` | – | – | – |
 | `net_redex_file_sync` | – | – | – |
 | `net_redex_file_tail` | – | – | – |
 | `net_redex_free` | repair, transfer, tree_range | leak_fetch_blob | eventlog, jobqueue, objectstore |
@@ -342,6 +343,7 @@ both.
 | `net_redex_open_file` | – | – | eventlog, jobqueue |
 | `net_redex_replication_prometheus_text` | – | – | – |
 | `net_redex_replication_runtime_count` | – | – | – |
+| `net_redex_sweep_retention` | – | – | – |
 | `net_redex_tail_free` | – | – | – |
 | `net_redex_tail_next` | – | – | – |
 | `net_shard_group_free` | – | – | – |
