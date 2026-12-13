@@ -14,12 +14,21 @@ external effects, and any recovery beyond rebuilding the fold.
 
 ## The fold
 
+Writing your own fold is Rust-only. The TypeScript, Python and Go bindings expose
+the two built-in adapters described [below](#the-two-domain-models-that-ship), not
+the fold trait or the generic adapter, so this section and
+[The adapter](#the-adapter) are Rust. In Rust the fold API lives in the core crate
+(`net-mesh`, imported as `net`); `net_sdk::cortex` re-exports only the built-in
+adapters.
+
 A fold is a Rust trait with one required method. Take an event, take the current state, produce the new state:
 
 ```rust
 use net::adapter::net::redex::{RedexFold, RedexEvent, RedexError};
+use serde::{Deserialize, Serialize};
 
-#[derive(Default, Clone)]
+// Serialize + Deserialize are only needed for snapshots (see below).
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct TaskCount {
     pending: usize,
     completed: usize,
@@ -74,11 +83,15 @@ Behind the scenes, the adapter opens the RedEX file, spawns a fold task that sub
 The state is yours to query however makes sense. CortEX gives you the `Arc<RwLock<State>>` directly — there's no separate query API; you just read the state:
 
 ```rust
-let state = adapter.state().read();
-println!("pending: {}, completed: {}", state.pending, state.completed);
+let state = adapter.state();
+let s = state.read();
+println!("pending: {}, completed: {}", s.pending, s.completed);
 ```
 
-For more structured state types, the SDK ships a query builder pattern that scans the state with a fluent surface. The tasks adapter that comes with CortEX uses it:
+For more structured state types, the SDK ships a query builder pattern that scans
+the state with a fluent surface. The tasks adapter that comes with CortEX uses it.
+The other bindings take the same filter as one argument to a list call
+(`listTasks`, `list_tasks`, `List`) instead of a builder:
 
 ```rust
 let pending = db.tasks().state().read()
@@ -87,15 +100,49 @@ let pending = db.tasks().state().read()
     .order_by(OrderBy::CreatedDesc)
     .limit(20)
     .collect();
+```
 
-let found = db.tasks().state().read().find_unique(task_id);
+```typescript
+const pending = db.tasks!.listTasks({
+  status: TaskStatus.Pending,
+  orderBy: TasksOrderBy.CreatedDesc,
+  limit: 20,
+});
+```
+
+```python
+pending = db.tasks.list_tasks(
+    status="pending", order_by="created_desc", limit=20
+)
+```
+
+```go
+tasks, err := db.Tasks()
+if err != nil {
+    return err
+}
+pending, err := tasks.List(&net.TasksFilter{
+    Status:  "pending",
+    OrderBy: "created_desc",
+    Limit:   20,
+})
+```
+
+Rust can also look a task up by id directly. The other bindings have no lookup by
+id; filter a list call instead:
+
+```rust
+let found = db.tasks().state().read().find_unique(task_id).cloned();
 ```
 
 Query performance is whatever your state implementation makes it. The tasks adapter, scanning 10,000 entries with a filter and a sort, runs in the low hundreds of microseconds on a modern laptop — cheap enough to call inside a hot loop.
 
 ## Reacting to changes
 
-`adapter.watch()` returns a builder that emits the current filter result whenever it changes. The semantics are deliberately tuned for UI consumers and reactive workloads:
+The adapter's watch emits the current filter result whenever it changes. In Rust,
+`watch()` returns a builder you filter and then turn into a stream; TypeScript's
+`watch()` and Python's `watch_tasks()` take the filter as arguments. The semantics
+are deliberately tuned for UI consumers and reactive workloads:
 
 ```rust
 use futures::StreamExt;
@@ -113,14 +160,38 @@ while let Some(current_pending) = stream.next().await {
 }
 ```
 
+```typescript
+const stream = await db.tasks!.watch({
+  status: TaskStatus.Pending,
+  orderBy: TasksOrderBy.CreatedDesc,
+});
+
+for await (const currentPending of stream) {
+  render(currentPending);
+}
+```
+
+```python
+stream = db.tasks.watch_tasks(status="pending", order_by="created_desc")
+
+for current_pending in stream:
+    render(current_pending)
+```
+
+Go has no standalone watch stream; it gets the same updates from
+`SnapshotAndWatch`, shown below.
+
 A few semantics worth knowing about:
 
-- **The first emission is immediate.** No round trip, no wait — you get the current filter result the moment you call `.next()`.
+- **The first emission is immediate.** No round trip, no wait — you get the current filter result the moment you ask for the next item.
 - **Emissions are deduplicated.** An event that doesn't change the filter result doesn't wake the consumer.
 - **The channel has a single slot.** If a fast fold produces multiple updates before the consumer reads, intermediate results are dropped in favor of the latest. "Drop intermediate, final state is correct."
-- **Cancellation is automatic.** Drop the stream and the watcher's internal task notices and exits.
+- **Cancellation is automatic.** Drop the stream and the watcher's internal task notices and exits. In TypeScript, breaking out of `for await` closes it; in Python, call `close()` on the iterator to stop early.
 
-For the common "render current state then react to deltas" pattern, the SDK gives you `snapshot_and_watch`, which folds the initial emission and subsequent updates into a single helper:
+For the common "render current state then react to deltas" pattern, the SDK gives
+you `snapshot_and_watch` (`snapshotAndWatch` in TypeScript, `SnapshotAndWatch` in
+Go, `snapshot_and_watch_tasks` in Python), which folds the initial emission and
+subsequent updates into a single helper:
 
 ```rust
 let watcher = db.tasks().watch().where_status(TaskStatus::Pending);
@@ -132,9 +203,48 @@ while let Some(delta) = stream.next().await {
 }
 ```
 
+```typescript
+const { snapshot, updates } = await db.tasks!.snapshotAndWatch({
+  status: TaskStatus.Pending,
+});
+
+render(snapshot); // current state, no waiting
+for await (const delta of updates) {
+  render(delta); // subsequent updates only
+}
+```
+
+```python
+snapshot, updates = db.tasks.snapshot_and_watch_tasks(status="pending")
+
+render(snapshot)  # current state, no waiting
+for delta in updates:
+    render(delta)  # subsequent updates only
+```
+
+```go
+snapshot, updates, errs, err := tasks.SnapshotAndWatch(ctx, &net.TasksFilter{
+    Status: "pending",
+})
+if err != nil {
+    return err
+}
+
+render(snapshot) // current state, no waiting
+for delta := range updates {
+    render(delta) // subsequent updates only
+}
+if err := <-errs; err != nil {
+    return err
+}
+```
+
 ## Snapshots and restore
 
-A long-lived fold over a long log gets expensive to replay from genesis. Snapshots let you checkpoint the state and resume from the checkpoint plus the events that came after:
+A long-lived fold over a long log gets expensive to replay from genesis.
+Snapshots let you checkpoint the state and resume from the checkpoint plus the
+events that came after. For a custom adapter this is Rust-only, like the adapter
+itself:
 
 ```rust
 let (state_bytes, last_seq) = adapter.snapshot()?;
@@ -154,18 +264,51 @@ let resumed = CortexAdapter::open_from_snapshot(
 
 The snapshot is the state's serialized bytes plus the sequence number of the last event folded into it. On restore, the adapter deserializes the state, opens the RedEX log, and starts the fold from `last_seq + 1` — so pre-snapshot events never re-fold, and the resumed adapter is byte-identical to where it left off.
 
-For applications that use the higher-level NetDB facade, you get whole-stack snapshots in one call:
+For applications that use the higher-level NetDB facade, you get whole-stack
+snapshots in one call, in every binding:
 
 ```rust
 let bundle = db.snapshot()?;
 let db2 = NetDb::builder(redex)
+    .origin(origin_hash)
     .with_tasks()
     .with_memories()
     .build_from_snapshot(&bundle)
     .await?;
 ```
 
-The bundle is a single postcard-serializable structure covering every adapter the NetDB knows about (`bundle.encode()` flattens it to a blob for persistence). Encode and decode run in tens of microseconds at the 1k-entry scale; the bundle is 60–70% smaller than the equivalent JSON.
+```typescript
+const bundle = db.snapshot();
+const db2 = await NetDb.openFromSnapshot(
+  { originHash, withTasks: true, withMemories: true },
+  bundle,
+);
+```
+
+```python
+bundle = db.snapshot()
+db2 = NetDb.open_from_snapshot(
+    bundle, origin_hash=origin_hash, with_tasks=True, with_memories=True
+)
+```
+
+```go
+bundle, err := db.Snapshot()
+if err != nil {
+    return err
+}
+db2, err := net.OpenNetDbFromSnapshot(redex, net.NetDbConfig{
+    OriginHash: originHash, WithTasks: true, WithMemories: true,
+}, bundle)
+```
+
+The bundle is a single postcard-serializable structure covering every adapter the
+NetDB knows about. In Rust it is a `NetDbSnapshot` value and `bundle.encode()`
+flattens it to a blob for persistence; the other bindings hand back that blob
+directly (a `NetDbBundle` whose `stateBytes` hold it, in TypeScript). A bundle
+captured in one binding restores in any other. Encode and decode run in tens of
+microseconds at the 1k-entry scale; the bundle is 60–70% smaller than the
+equivalent JSON.
 
 ## The two domain models that ship
 
@@ -178,39 +321,53 @@ You don't have to use them. They live alongside any folds you write yourself; Co
 Both models ship as adapters you can open standalone against a `Redex`, or
 reach through a `NetDb` that composes them.
 
-|                         | Rust                                                  | TypeScript                    | Python                                      | Go                                          |
-| ----------------------- | ----------------------------------------------------- | ----------------------------- | ------------------------------------------- | ------------------------------------------- |
-| Log manager             | `cortex::Redex::new()`, `::with_persistent_dir(path)` | `new Redex(opts)`             | `Redex(...)`                                | `NewRedex(...)`                             |
-| Open tasks              | `cortex::TasksAdapter::open(redex, origin)`           | `TasksAdapter`                | `TasksAdapter.open(...)`                    | `OpenTasks(redex, originHash, persistent)`  |
-| Open memories           | `cortex::MemoriesAdapter::open(redex, origin)`        | `MemoriesAdapter`             | `MemoriesAdapter`                           | `OpenMemories(...)`                         |
-| Compose both            | `cortex::NetDb::builder(redex)`                       | `NetDb.open(config)`          | `NetDb` builder                             | `OpenNetDb(redex, cfg)`                     |
-| Typed handles           | `db.tasks()` / `db.memories()`                        | same                          | same                                        | `db.Tasks()` / `db.Memories()`              |
-| Initial result + deltas | `adapter.snapshot_and_watch(watcher)`                 | `snapshotAndWatch`            | `snapshot_and_watch_tasks` / `..._memories` | `SnapshotAndWatch`                          |
-| Persist                 | `db.snapshot()` → `NetDbSnapshot`                     | `snapshot()`                  | `snapshot()`                                | `db.Snapshot()` → `[]byte`                  |
-| Restore                 | `NetDbBuilder::build_from_snapshot(&bundle)`          | `NetDb.openFromSnapshot(...)` | `build_from_snapshot`                       | `OpenNetDbFromSnapshot(redex, cfg, bundle)` |
+|                         | Rust                                                  | TypeScript                                  | Python                                      | Go                                           |
+| ----------------------- | ----------------------------------------------------- | ------------------------------------------- | ------------------------------------------- | -------------------------------------------- |
+| Log manager             | `cortex::Redex::new()`, `.with_persistent_dir(path)`  | `new Redex(opts)`                           | `Redex(persistent_dir=None)`                | `NewRedex(dir)`                              |
+| Open tasks              | `cortex::TasksAdapter::open(&redex, origin)`          | `TasksAdapter.open(redex, originHash)`      | `TasksAdapter.open(redex, origin_hash)`     | `OpenTasks(redex, originHash, persistent)`   |
+| Open memories           | `cortex::MemoriesAdapter::open(&redex, origin)`       | `MemoriesAdapter.open(redex, originHash)`   | `MemoriesAdapter.open(redex, origin_hash)`  | `OpenMemories(redex, originHash, persistent)` |
+| Compose both            | `cortex::NetDb::builder(redex)`                       | `NetDb.open(config)`                        | `NetDb.open(origin_hash=..., ...)`          | `OpenNetDb(redex, cfg)`                      |
+| Typed handles           | `db.tasks()` / `db.memories()`                        | `db.tasks` / `db.memories` (getters)        | `db.tasks` / `db.memories` (properties)     | `db.Tasks()` / `db.Memories()`               |
+| Initial result + deltas | `adapter.snapshot_and_watch(watcher)`                 | `snapshotAndWatch(filter)`                  | `snapshot_and_watch_tasks` / `..._memories` | `SnapshotAndWatch(ctx, filter)`              |
+| Persist                 | `db.snapshot()` → `NetDbSnapshot`                     | `db.snapshot()` → `NetDbBundle`             | `db.snapshot()` → `bytes`                   | `db.Snapshot()` → `[]byte`                   |
+| Restore                 | `NetDbBuilder::build_from_snapshot(&bundle)`          | `NetDb.openFromSnapshot(config, bundle)`    | `NetDb.open_from_snapshot(bundle, ...)`     | `OpenNetDbFromSnapshot(redex, cfg, bundle)`  |
 
-Python also exposes context managers that open an adapter and close it on scope
-exit, so you don't leak a handle on an exception path. Go returns
-`(*TasksAdapter, error)` from `OpenTasks` and requires an explicit `Close()`;
-its mutation methods (`Create`, `Rename`, `Complete`, `Delete`) each return the
-sequence number of the event they appended, which is what you pass to
-`WaitForSeq` for read-your-writes.
+In TypeScript and Python, `NetDb.open` builds its own `Redex` from the config
+(`persistentDir` / `persistent_dir`) rather than taking one, and the typed handles
+are `null` / `None` for a model that wasn't enabled. Go's `db.Tasks()` and
+`db.Memories()` return `(adapter, error)`.
 
-`snapshot_and_watch` is the important one: it hands back the current state _and_
-the delta stream as one atomic operation, so nothing lands between your initial
-read and the start of watching. Reaching for a separate list-then-subscribe is
-the bug it exists to prevent.
+Python also exposes context managers (`tasks_cm`, `memories_cm` in
+`net_sdk.cortex`) that open an adapter and close it on scope exit, so you don't
+leak a handle on an exception path. Go returns `(*TasksAdapter, error)` from
+`OpenTasks` and requires an explicit `Close()`; its mutation methods (`Create`,
+`Rename`, `Complete`, `Delete`) each return the sequence number of the event they
+appended, which is what you pass to `WaitForSeq` for read-your-writes.
+
+The snapshot-and-watch call is the important one: it hands back the current state
+_and_ the delta stream as one atomic operation, so nothing lands between your
+initial read and the start of watching. Reaching for a separate list-then-subscribe
+is the bug it exists to prevent.
 
 ## Failure handling
 
-Folds can fail. An event with a bad payload, a logic bug in the fold, an underflow on a counter — all of these manifest as an `Err` from `apply()`. The runtime's response is configurable:
+Folds can fail. An event with a bad payload, a logic bug in the fold, an underflow
+on a counter — all of these manifest as an `Err` from `apply()`. The runtime's
+response is configurable on `CortexAdapterConfig` when you open a custom adapter,
+so the choice is Rust-only; the built-in adapters run with `Stop` in every
+binding:
 
-| `FoldErrorPolicy` | Behavior on `apply()` error                                                    |
-| ----------------- | ------------------------------------------------------------------------------ |
-| `Stop` (default)  | Fold task exits. Subsequent `wait_for_seq` calls hang. Fail loudly.            |
-| `LogAndContinue`  | Event is skipped; state keeps advancing. Useful for survivable bad-data cases. |
+| `FoldErrorPolicy` | Behavior on `apply()` error                                                                          |
+| ----------------- | ---------------------------------------------------------------------------------------------------- |
+| `Stop` (default)  | Fold task exits. Waits for a seq it never reached return an error instead of waiting. Fail loudly.   |
+| `LogAndContinue`  | Event is skipped; state keeps advancing. Useful for survivable bad-data cases.                       |
 
 `Stop` is the right default for code that should be correct. `LogAndContinue` is for production cases where one bad event shouldn't take down the whole fold; pair it with a metric so you can see how often it fires.
+
+One exception applies under both policies: an `apply()` that returns
+`RedexError::Decode` marks a corrupt event, and the fold skips it and carries on,
+so a single undecodable event cannot wedge the fold task. Return a different
+`RedexError` variant for errors that should stop the fold under `Stop`.
 
 ## Read-after-write
 
@@ -221,10 +378,42 @@ let seq = adapter.ingest(envelope)?;
 let _ = adapter.wait_for_seq(seq).await;
 
 // State now reflects the just-appended event.
-let view = adapter.state().read();
+let state = adapter.state();
+let view = state.read();
 ```
 
-`wait_for_seq` resolves when the fold task has applied every event up to and including `seq`. For most flows you won't need it — the read-vs-write race is small enough that polling-style consumers don't notice — but when you do need it, it's the right primitive.
+The typed adapters carry the same barrier in every binding, and their writes
+return the seq to wait on:
+
+```rust
+let seq = db.tasks().create(7, "ship docs", now_ns)?;
+let _ = db.tasks().wait_for_seq(seq).await;
+```
+
+```typescript
+const seq = db.tasks!.create(7n, 'ship docs', nowNs);
+await db.tasks!.waitForSeq(seq);
+```
+
+```python
+seq = db.tasks.create(7, "ship docs", now_ns)
+db.tasks.wait_for_seq(seq)
+```
+
+```go
+seq, err := tasks.Create(7, "ship docs", nowNs)
+if err != nil {
+    return err
+}
+err = tasks.WaitForSeq(seq, 0) // 0 waits with no timeout
+```
+
+`wait_for_seq` resolves when the fold task has processed every event up to and
+including `seq` (an event skipped as undecodable counts as processed), and fails
+if the fold stopped before getting there: `Err` in Rust, a rejected promise or
+raised `CortexError` in TypeScript and Python, an error in Go. For most flows you
+won't need it — the read-vs-write race is small enough that polling-style
+consumers don't notice — but when you do need it, it's the right primitive.
 
 ### `WriteToken` — the portable form
 
@@ -232,17 +421,45 @@ A bare `seq` only means something if you already know which channel it's in.
 The ingest paths also hand back a **`WriteToken`**, and the typed adapters build
 one with `token(seq)`: the address of a write as `(origin_hash, channel_hash,
 seq)` — which chain, which channel, and which event in it. Pass it to
-`wait_for_token` instead:
+`wait_for_token` with a deadline instead. On a custom adapter (Rust only),
+`ingest_with_token` returns the token:
 
 ```rust
-let token = adapter.ingest(envelope)?;          // WriteToken
-adapter.wait_for_token(token).await?;
+let token = adapter.ingest_with_token(envelope)?;          // WriteToken
+adapter.wait_for_token(token, Duration::from_millis(250)).await?;
 ```
 
-`poll_for_token` is the non-async form. Both exist on `TasksAdapter` and
-`MemoriesAdapter`, and the token round-trips through every binding as a typed
-value, so a write's address can travel with a payload to whoever needs to wait
-on it.
+On the typed adapters, which every binding has, build the token from the seq a
+write returned:
+
+```rust
+let seq = db.tasks().create(7, "ship docs", now_ns)?;
+let token = db.tasks().token(seq);
+db.tasks().wait_for_token(token, Duration::from_millis(250)).await?;
+```
+
+```typescript
+const seq = db.tasks!.create(7n, 'ship docs', nowNs);
+await db.tasks!.waitForToken(db.tasks!.token(seq), 250); // deadline in ms
+```
+
+```python
+seq = db.tasks.create(7, "ship docs", now_ns)
+db.tasks.wait_for_token(db.tasks.token(seq), deadline_ms=250)
+```
+
+```go
+seq, err := tasks.Create(7, "ship docs", nowNs)
+if err != nil {
+    return err
+}
+err = tasks.WaitForToken(tasks.Token(seq), 250*time.Millisecond)
+```
+
+`poll_for_token` is the non-blocking Rust form, on both `TasksAdapter` and
+`MemoriesAdapter`; in Python and Go, a zero deadline makes the same check without
+waiting. The token round-trips through every binding as a typed value, so a
+write's address can travel with a payload to whoever needs to wait on it.
 
 > **Tokens are not capabilities.** A `WriteToken` is plain in-process data with
 > public fields — unsigned, and forgeable by anything in the same process. The

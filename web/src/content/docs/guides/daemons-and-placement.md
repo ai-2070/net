@@ -11,7 +11,7 @@ Daemons are how you turn the event bus from a transport into a substrate for dis
 
 ## The `MeshDaemon` trait
 
-The contract for synchronous, WASM-friendly daemons is small. Implement five methods:
+The contract for synchronous, WASM-friendly daemons is small. In Rust you implement five methods; in the other bindings a daemon is an object or type with the matching methods:
 
 ```rust
 use net::adapter::net::compute::{MeshDaemon, DaemonError};
@@ -40,12 +40,91 @@ impl MeshDaemon for CounterDaemon {
     }
 
     fn restore(&mut self, state: Bytes) -> Result<(), DaemonError> {
-        let bytes: [u8; 8] = state[..8].try_into()
-            .map_err(|_| DaemonError::RestoreFailed(
+        let bytes: [u8; 8] = state.get(..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| DaemonError::RestoreFailed(
                 "expected 8-byte counter state".into()))?;
         self.count = u64::from_le_bytes(bytes);
         Ok(())
     }
+}
+```
+
+```typescript
+import type { CausalEvent, MeshDaemon } from '@net-mesh/sdk';
+
+class CounterDaemon implements MeshDaemon {
+  readonly name = 'counter';
+  private count = 0n;
+
+  process(_event: CausalEvent): Buffer[] {
+    this.count += 1n;
+    return [Buffer.from(`count=${this.count}`)];
+  }
+
+  snapshot(): Buffer {
+    const state = Buffer.alloc(8);
+    state.writeBigUInt64LE(this.count);
+    return state;
+  }
+
+  restore(state: Buffer): void {
+    if (state.length < 8) throw new Error('expected 8-byte counter state');
+    this.count = state.readBigUInt64LE(0);
+  }
+}
+```
+
+```python
+class CounterDaemon:
+    name = "counter"
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def process(self, event) -> list[bytes]:
+        self.count += 1
+        return [f"count={self.count}".encode()]
+
+    def snapshot(self) -> bytes:
+        return self.count.to_bytes(8, "little")
+
+    def restore(self, state: bytes) -> None:
+        if len(state) < 8:
+            raise ValueError("expected 8-byte counter state")
+        self.count = int.from_bytes(state[:8], "little")
+```
+
+```go
+import (
+    "encoding/binary"
+    "errors"
+    "fmt"
+
+    net "github.com/ai-2070/net/go"
+)
+
+type counterDaemon struct {
+    count uint64
+}
+
+// Process is the whole net.MeshDaemon interface.
+func (d *counterDaemon) Process(_ net.CausalEvent) ([][]byte, error) {
+    d.count++
+    return [][]byte{[]byte(fmt.Sprintf("count=%d", d.count))}, nil
+}
+
+// Snapshot (net.DaemonSnapshotter) and Restore (net.DaemonRestorer) are optional.
+func (d *counterDaemon) Snapshot() ([]byte, error) {
+    return binary.LittleEndian.AppendUint64(nil, d.count), nil
+}
+
+func (d *counterDaemon) Restore(state []byte) error {
+    if len(state) < 8 {
+        return errors.New("expected 8-byte counter state")
+    }
+    d.count = binary.LittleEndian.Uint64(state)
+    return nil
 }
 ```
 
@@ -56,9 +135,13 @@ Five methods, four concerns:
 - **`process()`** is the hot path. Each event in, zero or more output payloads out. The runtime wraps your outputs in causal links automatically and publishes them on the daemon's output channel.
 - **`snapshot()` and `restore()`** are the migration primitives. The runtime calls `snapshot` to capture state before a migration; `restore` rehydrates the state on the destination node. If your daemon is stateless, return `None` from `snapshot` and the migration becomes a re-spawn instead of a state transfer.
 
+The bindings ask for less. TypeScript requires `name` and `process`; Python requires only `process`, with `snapshot` and `restore` optional in both. In Go, `MeshDaemon` is `Process` alone, and `Snapshot` and `Restore` come from the optional `DaemonSnapshotter` and `DaemonRestorer` interfaces. None of the three has a `requirements()` filter: TypeScript and Python declare placement needs as capability tag sets (see [Capability-aware daemons](#capability-aware-daemons)), and Go daemons declare none.
+
+Go has a second daemon interface for the MeshOS SDK described under Spawning. `MeshOsDaemon` adds `Name`, `OnControl`, `Health` and `Saturation`, and its `Snapshot` returns `([]byte, bool)`, so one Go type cannot satisfy both interfaces. Embed `MeshOsDefaultDaemon` to get no-op defaults for everything except `Name` and `Process`.
+
 A few constraints worth honoring:
 
-- **`process()` must be fast.** Tens of microseconds, ideally. Heavy work should be deferred to a background task that publishes back into the bus.
+- **`process()` must be fast.** Tens of microseconds, ideally. Heavy work should be deferred to a background task that publishes back into the bus. A Python `process` runs under the GIL and will not meet that budget, so use Python daemons for control-plane work.
 - **All methods are synchronous.** This is for WASM compatibility — `MeshDaemon` is designed to be runnable both in-process and as WASM modules, and the WASM ABI doesn't allow async. For daemons that need an async loop, use the `LifecycleDaemon` sibling trait described below.
 - **No generics or associated types.** The daemon trait is `dyn`-compatible because the runtime tracks daemons as trait objects.
 
@@ -77,7 +160,37 @@ let handle = sdk.register_daemon(
 )?;
 ```
 
-`register_daemon` does three things: it builds a `DaemonHost` from the daemon plus its keypair, inserts the host into the runtime's `DaemonRegistry`, and wires up the daemon's control channel. It's synchronous — registration is a local bookkeeping step, not a network round-trip (placement, described next, is a separate concern). The returned `handle` is your reference to the running daemon — drop it (or call `graceful_shutdown()`) to take the daemon down.
+```typescript
+import { MeshOsDaemonSdk } from '@net-mesh/sdk';
+
+// `sdk = await MeshOsDaemonSdk.start()` ran once for this node.
+// The call takes the native identity, hence `toNapi()`.
+const handle = await sdk.registerDaemon(
+  new CounterDaemon(),
+  daemonIdentity.toNapi(),
+);
+```
+
+```python
+from net_sdk.meshos import MeshOsDaemonSdk
+
+# `sdk = MeshOsDaemonSdk.start()` ran once for this node.
+# `daemon_identity` is a net_sdk.Identity.
+handle = sdk.register_daemon(CounterDaemon(), daemon_identity)
+```
+
+```go
+// sdk, err := net.StartMeshOsDaemonSdk(net.MeshOsConfig{}) ran once for this node.
+// counter implements net.MeshOsDaemon; the identity is a 32-byte ed25519 seed.
+handle, err := sdk.RegisterDaemonWithCallbacks(counter, daemonSeed)
+if err != nil {
+    return err
+}
+```
+
+`register_daemon` does three things: it builds a `DaemonHost` from the daemon plus its keypair, inserts the host into the runtime's `DaemonRegistry`, and wires up the daemon's control channel. It's synchronous in Rust, Python and Go, and the TypeScript call returns a Promise. Either way, registration is a local bookkeeping step, not a network round-trip (placement, described next, is a separate concern). The returned `handle` is your reference to the running daemon. Shut it down gracefully to take the daemon down: `graceful_shutdown(grace)` in Rust, `graceful_shutdown(grace_ms)` in Python, `gracefulShutdown(graceMs)` in TypeScript, `GracefulShutdown(graceMs)` in Go. In Rust and Python, dropping the handle also unregisters the daemon.
+
+In Python the MeshOS SDK hands `process` a dict with a `payload` key, where the compute runtime used by the groups below hands it a `CausalEvent`. The counter above ignores the event, so it works with both.
 
 ## Placement
 
@@ -93,7 +206,7 @@ Each axis is weighted; the highest-scoring candidate wins.
 
 ### Custom placement filters
 
-For requirements the built-in axes don't capture, plug in a custom predicate. In Rust you implement the `PlacementFilter` trait — the runtime calls `placement_score` per candidate node with the artifact being placed, and you return a verdict — then register the filter under a stable id and point a `StandardPlacement` at that id:
+For requirements the built-in axes don't capture, plug in a custom predicate. In Rust you implement the `PlacementFilter` trait — the runtime calls `placement_score` per candidate node with the artifact being placed, and you return a verdict — then register the filter under a stable id and point a `StandardPlacement` at that id. TypeScript and Python register a boolean predicate over the candidate's tags and metadata instead: `placementFilterFromFn` / `placement_filter_from_fn` pairs it with an id, and the node's `registerPlacementFilter` / `register_placement_filter` installs it:
 
 ```rust
 use std::sync::Arc;
@@ -125,11 +238,43 @@ global_placement_filter_registry().register(
 let placement = StandardPlacement::new(&fold).with_custom_filter_id("gpu-vram-fits");
 ```
 
-A filter's `Some(score)` composes multiplicatively with the built-in axes; a `None` is a hard veto that removes the candidate entirely. The other bindings (TS, Python, Go, C) register the same kind of filter through a `placementFilterFromFn` helper that wraps the closure across the FFI, and predicates built through the substrate's `Predicate` AST evaluate identically across all of them — so a placement filter written in TS produces the same verdict as one written in Rust.
+```typescript
+import { placementFilterFromFn, standardPlacement } from '@net-mesh/sdk';
+
+// Keep a candidate only if it advertises enough VRAM.
+const filter = placementFilterFromFn((c) => {
+  const tag = c.tags.find((t) => t.startsWith('hardware.vram_gb='));
+  return Number(tag?.split('=')[1] ?? 0) >= 24;
+}, 'gpu-vram-fits');
+
+// Register the filter under its id; `false` means the id is taken.
+node.registerPlacementFilter(filter.id, filter.fn);
+
+const placement = standardPlacement().withCustomFilterId(filter.id).build();
+```
+
+```python
+from net_sdk import placement_filter_from_fn, standard_placement
+
+def gpu_vram_fits(c) -> bool:
+    """Keep a candidate only if it advertises enough VRAM."""
+    tag = next((t for t in c.tags if t.startswith("hardware.vram_gb=")), "=0")
+    return int(tag.split("=", 1)[1]) >= 24
+
+f = placement_filter_from_fn(gpu_vram_fits, "gpu-vram-fits")
+
+# `mesh` is the wheel's net.NetMesh; net_sdk.MeshNode does not wrap this call.
+# Register the filter under its id; False means the id is taken.
+mesh.register_placement_filter(f.id, f.fn)
+
+placement = standard_placement().with_custom_filter_id(f.id).build()
+```
+
+A filter's `Some(score)` composes multiplicatively with the built-in axes; a `None` is a hard veto that removes the candidate entirely. A TypeScript or Python predicate maps onto the same contract: `true` keeps the candidate at score 1.0, and `false` or an exception vetoes it (in TypeScript, so does a predicate that does not answer in time). Without an explicit id, the helpers generate one (`pf-1`, `pf-2`, …). In TypeScript and Python, `StandardPlacement` is a plain configuration value that names the filter id; no SDK call in either consumes it yet. Go has no placement-filter call. Predicates built through the substrate's `Predicate` AST evaluate identically in Rust, TypeScript and Python, pinned by a shared fixture, so a predicate written in TypeScript produces the same verdict as one written in Rust.
 
 ## Async daemons — the `LifecycleDaemon` trait
 
-Some daemons need an async loop: they publish on a periodic timer, call out to other services, or pump a long-running operation alongside event processing. The `MeshDaemon` trait is synchronous-by-design for WASM compatibility, so for those cases the runtime provides an async sibling: `LifecycleDaemon`.
+Some daemons need an async loop: they publish on a periodic timer, call out to other services, or pump a long-running operation alongside event processing. The `MeshDaemon` trait is synchronous-by-design for WASM compatibility, so for those cases the runtime provides an async sibling: `LifecycleDaemon`. It is Rust-only; TypeScript, Python and Go expose no lifecycle-daemon surface.
 
 ```rust
 use std::sync::Arc;
@@ -179,7 +324,7 @@ When a `LifecycleGroup` is registered with a `HealthMonitor`, the monitor watche
 
 ## Aggregator daemons
 
-The canonical use of `LifecycleDaemon` is the aggregator: a daemon that sits one tier up from a source subnet, subscribes to that subnet's detail channels through the gateway, summarizes what it sees, and publishes the summary upward. The substrate ships an `AggregatorDaemon` implementation plus an `AggregatorRegistry` that lives on `MeshNode` alongside `DaemonRegistry`.
+The canonical use of `LifecycleDaemon` is the aggregator: a daemon that sits one tier up from a source subnet, subscribes to that subnet's detail channels through the gateway, summarizes what it sees, and publishes the summary upward. The substrate ships an `AggregatorDaemon` implementation plus an `AggregatorRegistry` that lives on `MeshNode` alongside `DaemonRegistry`. Embedding an aggregator group in your own process, as below, is Rust-only. TypeScript, Python and Go reach a running aggregator through `RegistryClient` and `FoldQueryClient`, the clients for the `aggregator.registry` and `fold.query` RPCs.
 
 ```rust
 use std::sync::Arc;
@@ -284,6 +429,55 @@ let group = ReplicaGroup::spawn(&runtime, "worker", ReplicaGroupConfig {
 })?;
 ```
 
+```typescript
+import { ReplicaGroup } from '@net-mesh/sdk';
+
+// A `kind` is a named daemon factory registered once on the runtime.
+runtime.registerFactory('worker', () => new StatelessWorker());
+
+const group = await ReplicaGroup.spawn(runtime, 'worker', {
+  replicaCount: 5,
+  groupSeed: Buffer.alloc(32),
+  lbStrategy: 'least-connections',
+});
+```
+
+```python
+from net_sdk.groups import ReplicaGroup
+
+# A `kind` is a named daemon factory registered once on the runtime.
+runtime.register_factory("worker", StatelessWorker)
+
+group = ReplicaGroup.spawn(
+    runtime,
+    "worker",
+    replica_count=5,
+    group_seed=bytes(32),
+    lb_strategy="least-connections",
+)
+```
+
+```go
+// A `kind` is a named daemon factory registered once on the runtime.
+err := runtime.RegisterFactoryFunc("worker", func() net.MeshDaemon {
+    return &statelessWorker{}
+})
+if err != nil {
+    return err
+}
+
+group, err := net.NewReplicaGroup(runtime, "worker", net.ReplicaGroupConfig{
+    ReplicaCount: 5,
+    GroupSeed:    make([]byte, 32),
+    LBStrategy:   net.StrategyLeastConns,
+})
+if err != nil {
+    return err
+}
+```
+
+The bindings accept five load-balancing strategies: round-robin, consistent-hash, least-load, least-connections and random. Rust's `Strategy` enum has more.
+
 Replica groups are for stateless daemons (or daemons whose state is externally partitioned by key and routed accordingly). They scale horizontally with no consensus and no shared state. Identity is deterministic; recovery is just re-derivation.
 
 ## Standby groups
@@ -301,6 +495,42 @@ let group = StandbyGroup::spawn(&runtime, "stateful", StandbyGroupConfig {
     group_seed: [0u8; 32],
     host_config: DaemonHostConfig::default(),
 })?;
+```
+
+```typescript
+import { StandbyGroup } from '@net-mesh/sdk';
+
+runtime.registerFactory('stateful', () => new StatefulDaemon());
+
+const group = await StandbyGroup.spawn(runtime, 'stateful', {
+  memberCount: 3,
+  groupSeed: Buffer.alloc(32),
+});
+```
+
+```python
+from net_sdk.groups import StandbyGroup
+
+runtime.register_factory("stateful", StatefulDaemon)
+
+group = StandbyGroup.spawn(runtime, "stateful", member_count=3, group_seed=bytes(32))
+```
+
+```go
+err := runtime.RegisterFactoryFunc("stateful", func() net.MeshDaemon {
+    return &statefulDaemon{}
+})
+if err != nil {
+    return err
+}
+
+group, err := net.NewStandbyGroup(runtime, "stateful", net.StandbyGroupConfig{
+    MemberCount: 3,
+    GroupSeed:   make([]byte, 32),
+})
+if err != nil {
+    return err
+}
 ```
 
 The protocol supplies active/standby tracking, configured event buffering,
@@ -327,6 +557,50 @@ let group = ForkGroup::fork(&runtime, "strategy", parent_origin, fork_seq,
     lb_strategy: Strategy::RoundRobin,
     host_config: DaemonHostConfig::default(),
 })?;
+```
+
+```typescript
+import { ForkGroup } from '@net-mesh/sdk';
+
+runtime.registerFactory('strategy', () => new StrategyDaemon());
+
+const group = await ForkGroup.fork(runtime, 'strategy', parentOrigin, forkSeq, {
+  forkCount: 3,
+  lbStrategy: 'round-robin',
+});
+```
+
+```python
+from net_sdk.groups import ForkGroup
+
+runtime.register_factory("strategy", StrategyDaemon)
+
+group = ForkGroup.fork(
+    runtime,
+    "strategy",
+    parent_origin,
+    fork_seq,
+    fork_count=3,
+    lb_strategy="round-robin",
+)
+```
+
+```go
+err := runtime.RegisterFactoryFunc("strategy", func() net.MeshDaemon {
+    return &strategyDaemon{}
+})
+if err != nil {
+    return err
+}
+
+group, err := net.NewForkGroup(runtime, "strategy", parentOrigin, forkSeq,
+    net.ForkGroupConfig{
+        ForkCount:  3,
+        LBStrategy: net.StrategyRoundRobin,
+    })
+if err != nil {
+    return err
+}
 ```
 
 Each fork records its lineage in a `ForkRecord` carrying a verifiable sentinel hash; any node on the mesh can verify the fork is legitimate. The forks themselves are normal daemons, registered in the daemon registry, addressable by their own identities.
@@ -366,6 +640,27 @@ impl MeshDaemon for InferenceDaemon {
     // ... other methods ...
 }
 ```
+
+```typescript
+import type { MeshDaemon } from '@net-mesh/sdk';
+
+class InferenceDaemon implements MeshDaemon {
+  readonly name = 'inference';
+  readonly requiredCapabilities = { tags: ['role:inference', 'tier:production'] };
+  readonly optionalCapabilities = { tags: ['hardware.vram_gb=24'] }; // preferred
+  // ... process() and the other members ...
+}
+```
+
+```python
+class InferenceDaemon:
+    required_capabilities = {"tags": ["role:inference", "tier:production"]}
+    optional_capabilities = {"tags": ["hardware.vram_gb=24"]}  # preferred
+
+    # ... process() and the other methods ...
+```
+
+TypeScript and Python declare only the two capability sets, which the runtime reads once when the factory returns the daemon; neither has a counterpart to `requirements()`. These are the shapes the compute runtime and the groups read. The MeshOS SDK reads the same two members as a plain list of tag strings. Go's daemon interfaces carry no capability declarations.
 
 Required capabilities are placement-hard: no match, no placement. Optional capabilities are placement-soft: the scheduler prefers nodes that have them but will fall back if it has to. This is the right shape for "I really want a GPU with 24+ GB of VRAM, but I can run on 16 GB if I have to."
 

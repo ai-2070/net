@@ -20,7 +20,38 @@ let db = NetDb::builder(redex)
     .await?;
 ```
 
-A NetDB is a builder over a `Redex` manager, which it takes by value. `with_tasks()` and `with_memories()` opt in the two shipped models; the async `build` step opens their RedEX files and starts the fold tasks. (An optional `.origin(origin_hash)` stamps the producer identity on every event the bundled adapters append.) From that point on, the NetDB exposes a strongly-typed handle for each enabled model.
+```typescript
+import { NetDb } from '@net-mesh/sdk';
+
+const db = await NetDb.open({
+  originHash: 0xabcdef01n,
+  withTasks: true,
+  withMemories: true,
+});
+```
+
+```python
+from net_sdk.netdb import NetDb
+
+db = NetDb.open(origin_hash=0xABCDEF01, with_tasks=True, with_memories=True)
+```
+
+```go
+redex := net.NewRedex("")
+defer redex.Free()
+
+db, err := net.OpenNetDb(redex, net.NetDbConfig{
+	OriginHash:   0xABCDEF01,
+	WithTasks:    true,
+	WithMemories: true,
+})
+if err != nil {
+	return err
+}
+defer db.Free()
+```
+
+In Rust, a NetDB is a builder over a `Redex` manager, which it takes by value. `with_tasks()` and `with_memories()` opt in the two shipped models; the async `build` step opens their RedEX files and starts the fold tasks. (An optional `.origin(origin_hash)` stamps the producer identity on every event the bundled adapters append.) The other bindings take the same choices as one config object, with the origin hash as a config field (required in TypeScript and Python). TypeScript and Python open their own `Redex` from that config (for disk-backed files, set `persistentDir` with `persistent: true`, or `persistent_dir` with `persistent=True`); Go's `OpenNetDb` takes a `*Redex` you created, and `Persistent: true` needs one made with `NewRedex(dir)`. From that point on, the NetDB exposes a strongly-typed handle for each enabled model.
 
 The two named models that ship — tasks and memories — get strongly-typed accessors:
 
@@ -29,11 +60,13 @@ db.tasks().state().read().count_where(&filter);
 db.memories().watch().where_tag("important").stream();
 ```
 
-The builder ships exactly these two models. A custom fold isn't registered through the builder — you drive it with a `CortexAdapter` directly (see the [CortEX guide](/docs/guides/cortex-folds)) and manage its handle alongside the NetDB.
+Rust's `tasks()` and `memories()` panic if the model was not enabled; `try_tasks()` and `try_memories()` are the checked forms. In TypeScript and Python, `tasks` and `memories` are properties that are `null` or `None` for a model you did not enable, and Go's `Tasks()` and `Memories()` return `ErrNetDb`. The bindings have no `count_where` and no builder-style watcher; they query and watch through the filter calls shown in the next two sections.
+
+NetDB ships exactly these two models. A custom fold isn't registered with NetDB — in Rust you drive it with a `CortexAdapter` directly (see the [CortEX guide](/docs/guides/cortex-folds)) and manage its handle alongside the NetDB. The TypeScript, Python and Go bindings do not expose `CortexAdapter`, so custom folds are Rust-only.
 
 ## Queries
 
-NetDB doesn't define a query language of its own. Each fold exposes its own query surface, and NetDB is the thing that keeps them composable. The two shipped folds give you a query builder pattern:
+NetDB doesn't define a query language of its own. Each fold exposes its own query surface, and NetDB is the thing that keeps them composable. In Rust the two shipped folds give you a query builder; TypeScript and Go take the same fields as one filter object, and Python takes them as keyword arguments:
 
 ```rust
 use net::adapter::net::cortex::tasks::{TaskStatus, OrderBy};
@@ -47,12 +80,54 @@ let pending = db.tasks().state().read()
     .limit(50)
     .collect();
 
-// Memories: filter by tag, lookup by id
+// Memories: filter by tag
 let important = db.memories().state().read()
     .find_many(&MemoriesFilter {
         tag: Some("important".to_string()),
         ..Default::default()
     });
+```
+
+```typescript
+import { TaskStatus, TasksOrderBy } from '@net-mesh/sdk';
+
+// Tasks: filter, order, paginate
+const pending = db.tasks!.listTasks({
+  status: TaskStatus.Pending,
+  orderBy: TasksOrderBy.CreatedDesc,
+  limit: 50,
+});
+
+// Memories: filter by tag
+const important = db.memories!.listMemories({ tag: 'important' });
+```
+
+```python
+# Tasks: filter, order, paginate
+pending = db.tasks.list_tasks(status="pending", order_by="created_desc", limit=50)
+
+# Memories: filter by tag
+important = db.memories.list_memories(tag="important")
+```
+
+```go
+tasks, err := db.Tasks()
+if err != nil {
+	return err
+}
+// Tasks: filter, order, paginate
+pending, err := tasks.List(&net.TasksFilter{
+	Status:  "pending",
+	OrderBy: "created_desc",
+	Limit:   50,
+})
+
+memories, err := db.Memories()
+if err != nil {
+	return err
+}
+// Memories: filter by tag
+important, err := memories.List(&net.MemoriesFilter{Tag: "important"})
 ```
 
 The queries take a brief read lock on the state and scan in memory. For the 10,000-entry, multi-field filter case, a typical query runs in tens to hundreds of microseconds — fast enough that "always query on access" is the right pattern for most flows.
@@ -75,6 +150,48 @@ while let Some(update) = stream.next().await {
 }
 ```
 
+```typescript
+const { snapshot, updates } = await db.tasks!.snapshotAndWatch({
+  status: TaskStatus.Pending,
+  orderBy: TasksOrderBy.CreatedDesc,
+});
+render(snapshot);
+
+for await (const update of updates) {
+  render(update);
+}
+```
+
+```python
+current, updates = db.tasks.snapshot_and_watch_tasks(
+    status="pending", order_by="created_desc"
+)
+render(current)
+
+for update in updates:
+    render(update)
+```
+
+```go
+current, updates, errs, err := tasks.SnapshotAndWatch(ctx, &net.TasksFilter{
+	Status:  "pending",
+	OrderBy: "created_desc",
+})
+if err != nil {
+	return err
+}
+render(current)
+
+for update := range updates {
+	render(update)
+}
+if err := <-errs; err != nil {
+	return err
+}
+```
+
+In the other bindings the filter goes straight into the combined call: `snapshotAndWatch` in TypeScript, `snapshot_and_watch_tasks` in Python, `SnapshotAndWatch` in Go. TypeScript and Python also have a plain watch (`watch(filter)`, `watch_tasks(...)`); Go has only `SnapshotAndWatch`, and cancelling its `ctx` ends the stream.
+
 Watchers emit the current filter result on subscribe, then dedupe-emit on every state change that touches the filter. They're the substrate for live UIs, reactive dashboards, and anything else that needs to track state without polling.
 
 ## Federated queries (MeshDB)
@@ -88,40 +205,72 @@ Federated queries are portable structures. They travel to the nodes that have th
 The shape is the same in every binding: build a **query**, hand it to a
 **runner** backed by a chain reader, and iterate the **stream** of rows.
 
-| | TypeScript / Python | Go |
-|---|---|---|
-| Chain reader | `InMemoryChainReader` | `NewMeshDbReader()`, `Append(origin, seq, payload)` |
-| Build a query | `QueryBuilder`, `MeshQuery` | `QueryAt(origin, seq)`, `QueryBetween(origin, start, end)`, `QueryLatest(origin)` |
-| Runner | `MeshQueryRunner` | `NewMeshDbRunner(reader)` |
-| Execute | `runner.execute(query)` → `MeshQueryStream` | `runner.Execute(query)` → `*MeshDbIter` |
-| Consume | iterate the stream | `it.Next()` row-at-a-time, or `it.Drain()` for all |
+| | TypeScript | Python | Go |
+|---|---|---|---|
+| Chain reader | `InMemoryChainReader` | `InMemoryChainReader` | `NewMeshDbReader()`, `Append(origin, seq, payload)` |
+| Build a query | `QueryBuilder`, `MeshQuery` | `QueryBuilder`, `MeshQuery` | `QueryAt(origin, seq)`, `QueryBetween(origin, start, end)`, `QueryLatest(origin)` |
+| Runner | `MeshQueryRunner` | `MeshQueryRunner` | `NewMeshDbRunner(reader)` |
+| Execute | `await runner.execute(query)` → `MeshQueryStream` | `runner.execute(query)` → `list[ResultRow]` | `runner.Execute(query)` → `*MeshDbIter` |
+| Consume | `for await` over the stream, or `next()` / `toArray()` | iterate the list | `it.Next()` row-at-a-time, or `it.Drain()` for all |
+
+In Rust the same surface lives in `net_sdk::meshdb`: you implement the `ChainReader`
+trait over your own storage, plan a `MeshQuery` with `MeshQueryPlanner`, and run the
+plan through `LocalMeshQueryExecutor`, whose `execute` returns a `RunningQuery`
+carrying a `ResultStream` of rows.
 
 Result and option types — `ResultRow`, `JoinedRow`, `AggregateResult`,
 `GroupKey`, `WindowBoundary`, `LineageEntry`, `CachePolicy`, `ExecuteOptions`,
 and a `Predicate` (re-exported as `MeshDbPredicate` in TypeScript, to
 disambiguate from the capability-system `Predicate`) — are exported alongside.
 
-Lifetimes are explicit because the runner holds native resources. Python
-provides `runner_cm(reader)` as a context manager; TypeScript provides
-`DisposableMeshQueryRunner` for the TC39 `using` protocol; Go requires
-`Free()` on the reader, query, runner and iterator.
+Lifetimes can be made explicit. Python provides `runner_cm(reader)` as a context
+manager; TypeScript provides `DisposableMeshQueryRunner` for the TC39 `using`
+protocol; Go has an idempotent `Free()` on the reader, query, runner and iterator,
+with finalizers as a backstop.
 
 C consumers get the same surface through `net_meshdb.h`, linked with `-lnet`
 like every other header — see [Headers and Linking](/docs/sdk/c/headers-and-linking).
 
-Errors surface as `MeshDbError`, with a parseable kind (`parseMeshDbErrorKind`
-in TypeScript).
+Errors carry a machine-readable kind. Rust returns `MeshError`, whose `kind()`
+names it. Python raises `MeshDbError` with a `kind` attribute. In TypeScript the
+error message carries the kind, and `parseMeshDbErrorKind` splits it out. Go wraps
+`ErrMeshDb` (test with `errors.Is`); `ErrMeshDbEnd` marks the end of an iterator
+and is not a failure.
 
 ## Snapshots
 
-`db.snapshot()` captures every registered fold's state into one postcard blob:
+`snapshot()` captures every enabled model's state into one bundle that encodes to a
+single postcard blob. Rust returns a `NetDbSnapshot` you `encode()`; TypeScript
+returns the blob as the bundle's `stateBytes`; Python and Go return the bytes
+directly:
 
 ```rust
 let bundle = db.snapshot()?;
 write_to_disk("checkpoint.bin", &bundle.encode()?).await?;
 ```
 
-The bundle records, per enabled model, its state's serialized bytes and the sequence number it was last folded to. On restore, the builder rehydrates each enabled model from the bundle and resumes its tail from where it left off:
+```typescript
+import { writeFile } from 'node:fs/promises';
+
+const bundle = db.snapshot();
+await writeFile('checkpoint.bin', bundle.stateBytes);
+```
+
+```python
+bundle = db.snapshot()  # bytes
+with open("checkpoint.bin", "wb") as f:
+    f.write(bundle)
+```
+
+```go
+bundle, err := db.Snapshot()
+if err != nil {
+	return err
+}
+err = os.WriteFile("checkpoint.bin", bundle, 0o600)
+```
+
+The bundle records, per enabled model, its state's serialized bytes and the sequence number it was last folded to. On restore, each enabled model is rehydrated from the bundle and resumes its tail from where it left off; a model you enable that has no entry in the bundle is opened from scratch, as a plain open would:
 
 ```rust
 use net::adapter::net::netdb::NetDbSnapshot;
@@ -133,6 +282,29 @@ let db2 = NetDb::builder(redex)
     .build_from_snapshot(&bundle)
     .await?;
 ```
+
+```typescript
+const db2 = await NetDb.openFromSnapshot(
+  { originHash: 0xabcdef01n, withTasks: true, withMemories: true },
+  { stateBytes: bytes },
+);
+```
+
+```python
+db2 = NetDb.open_from_snapshot(
+    data, origin_hash=0xABCDEF01, with_tasks=True, with_memories=True
+)
+```
+
+```go
+db2, err := net.OpenNetDbFromSnapshot(redex, net.NetDbConfig{
+	OriginHash:   0xABCDEF01,
+	WithTasks:    true,
+	WithMemories: true,
+}, bytes)
+```
+
+The blob is the same in every binding, so a bundle captured in one restores in any other.
 
 The whole-DB snapshot is the right primitive for backup, migration, and replication. It's smaller than the equivalent JSON by a healthy margin (60–70% in typical workloads), encodes in tens of microseconds at the 1k-entry scale, and round-trips deterministically.
 
@@ -148,4 +320,4 @@ Three signs you're ready for NetDB:
 - **You want one snapshot for everything.** NetDB's whole-DB snapshot is the right tool.
 - **You're about to write a query that crosses folds.** The federation surface is the right shape — even if you only use the single-node path today.
 
-In all three cases, NetDB is additive over CortEX. The folds you wrote against CortEX directly slot into a NetDB without code changes; the migration is a builder call.
+In all three cases, NetDB is additive over CortEX. The tasks and memories adapters are the same typed adapters whether you open them on their own or through NetDB, so moving them under one handle is a single open call. A custom fold stays a separately managed `CortexAdapter`; NetDB does not take it.

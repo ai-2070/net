@@ -28,23 +28,94 @@ let messages = orchestrator.start_migration(
 )?;
 ```
 
+`MigrationOrchestrator` is the core crate's state machine, and only Rust exposes it
+directly. Applications in every language, Rust included, normally start a migration
+through the daemon runtime, which drives the orchestrator and hands back a handle; see
+[Watching it happen](#watching-it-happen).
+
 Once started, the orchestrator drives every step. The source node snapshots the daemon (state plus causal chain head plus observed horizon); the target restores from the snapshot using a local `DaemonFactoryRegistry` that knows how to construct daemons of this kind; events that arrive on the source during the transfer are buffered and shipped to the target via `BufferedEvents`; the target replays the buffer in strict sequence order; routing flips at cutover; the source cleans up.
 
 ### Watching it happen
 
-The SDK hands back handles rather than making you poll the registry:
+The SDK hands back handles rather than making you poll the registry. The target
+declares the incoming daemon first, then the driving node starts the move through its
+runtime and watches the returned handle:
+
+```rust
+// Target node, before the move: accept `origin_hash` for the "counter" kind.
+target_runtime.expect_migration("counter", origin_hash, DaemonHostConfig::default())?;
+
+// Driving node: start the move, read the phase, wait with a bound.
+let migration = runtime
+    .start_migration(origin_hash, source_node_id, target_node_id)
+    .await?;
+println!("{:?}", migration.phase());
+migration.wait_with_timeout(Duration::from_secs(30)).await?;
+```
+
+```typescript
+// Target node, before the move: accept `originHash` for the "counter" kind.
+targetRuntime.expectMigration('counter', originHash);
+
+// Driving node: start the move, read the phase, wait with a bound.
+const migration = await runtime.startMigration(
+  originHash,
+  sourceNodeId,
+  targetNodeId,
+);
+console.log(migration.phase());
+await migration.waitWithTimeout(30_000n);
+```
+
+```python
+# Target node, before the move: accept `origin_hash` for the "counter" kind.
+target_runtime.expect_migration("counter", origin_hash)
+
+# Driving node: start the move, read the phase, wait with a bound.
+migration = runtime.start_migration(origin_hash, source_node_id, target_node_id)
+print(migration.phase())
+migration.wait_with_timeout(30_000)
+```
+
+```go
+// Target node, before the move: accept originHash for the "counter" kind.
+if err := targetRt.ExpectMigration("counter", originHash, nil); err != nil {
+    return err
+}
+
+// Driving node: start the move, read the phase, wait with a bound.
+migration, err := rt.StartMigration(originHash, sourceNodeID, targetNodeID)
+if err != nil {
+    return err
+}
+defer migration.Close()
+fmt.Println(migration.Phase())
+err = migration.WaitWithTimeout(30 * time.Second)
+```
 
 | Handle            | What it gives you                                                                                                                    |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `DaemonHandle`    | `stats()` for the live counters, `snapshot()` for the current `StateSnapshot` (or `None` if the daemon doesn't snapshot)             |
 | `MigrationHandle` | `phase()` for the current `MigrationPhase`, `wait()` to block until the move completes, `wait_with_timeout(d)` for a bounded version |
 
-`wait()` consumes the handle — it's the end of that migration's story, so
+The table uses the Rust names. The other SDKs spell the bounded wait
+`waitWithTimeout` (TypeScript, a bigint of milliseconds), `wait_with_timeout`
+(Python, milliseconds) and `WaitWithTimeout` (Go, a `time.Duration`), and report
+the phase as a lowercase string such as `"replay"` rather than a `MigrationPhase`
+enum. Their daemon handles are thinner: TypeScript's has `stats()` but no
+`snapshot()`, and Python's and Go's carry only the origin hash and entity id. In
+those three, take a snapshot through the runtime's `snapshot(originHash)`
+(`snapshot(origin_hash)` in Python, `Snapshot(originHash)` in Go).
+
+In Rust, `wait()` consumes the handle — it's the end of that migration's story, so
 there's nothing left to ask afterwards. Take `phase()` readings first if you
-want progress.
+want progress. TypeScript and Python also offer `phases()`, and Go `Phases()`, which
+yield each phase transition for progress display; use `wait()` (`Wait()` in Go), not
+the last phase seen, as the success signal.
 
 An operator can also abort a migration in flight: `AdminEvent::KillMigration`
-is the Deck-side proposal that cancels one by id. See
+is the Deck-side proposal that cancels one by id (`IceCommands.killMigration` in
+TypeScript, `IceCommands.kill_migration` in Python). See
 [Deck](/docs/reference/deck).
 
 The orchestrator can pick a target itself. `start_migration_auto` queries the capability index for migration-capable nodes that match the daemon's requirements, and returns the chosen target node id alongside the first batch of migration messages:
@@ -58,9 +129,12 @@ let (target_node_id, messages) = orchestrator.start_migration_auto(
 )?;
 ```
 
+Automatic target selection belongs to the core orchestrator, so it is Rust-only; the
+daemon runtime in every SDK takes an explicit target node.
+
 What survives a migration:
 
-- **The daemon's identity.** The ed25519 keypair is part of the snapshot. Clients addressing the daemon by origin don't notice the move.
+- **The daemon's identity.** The origin hash and entity id don't change, and by default the ed25519 keypair travels with the snapshot, sealed to the target node. Clients addressing the daemon by origin don't notice the move.
 - **The causal chain.** The target resumes at `snapshot.through_seq + 1`. Events from before cutover and after cutover form one contiguous chain.
 - **In-flight events.** Events that arrived on the source during the transfer are buffered there, shipped to the target, and replayed in order. Nothing is dropped.
 - **Routing.** Peers reach the daemon by `origin_hash`, which doesn't change. The routing plane updates as part of cutover.
@@ -68,7 +142,7 @@ What survives a migration:
 What doesn't survive a migration:
 
 - **Host crash before snapshot.** If the source dies before producing a snapshot, there's nothing to migrate. The answer for workloads that can't tolerate this is a standby group.
-- **Keypair transport.** The target's `DaemonFactoryRegistry` must already have the daemon's keypair when the snapshot arrives. The keypair is sensitive material and is provisioned out of band, not over the migration wire.
+- **Signing, if you opt out of identity transport.** By default the runtime seals the daemon's ed25519 seed to the target node's X25519 key (an `IdentityEnvelope`) and ships it with the snapshot, so the migrated daemon can still sign. Start the migration with identity transport off (`start_migration_with`, `startMigrationWith`, `StartMigrationWith`) and the target restores a public-only identity that cannot sign, unless it pre-registered the keypair with `register_migration_target_identity` (`registerMigrationTargetIdentity` in TypeScript, `RegisterMigrationTargetIdentity` in Go).
 
 For most workloads — planned moves, load rebalancing, draining a node for maintenance — migration is what you want. It preserves the daemon completely and doesn't take it offline during the move.
 
@@ -91,7 +165,40 @@ let group = StandbyGroup::spawn(&runtime, "stateful", StandbyGroupConfig {
 })?;
 ```
 
-How it works: the active daemon processes events normally. Periodically (`sync_standbys()`, called by you or by a policy you wire up), the active produces a snapshot and ships it to each standby. The standbys apply the snapshot but don't run the daemon — they hold readiness. Between syncs, the group buffers the events the active processed; on failure, the standby that's furthest along replays the buffer and promotes.
+```typescript
+import { StandbyGroup } from '@net-mesh/sdk';
+
+// A `kind` is a named daemon factory registered once on the runtime.
+runtime.registerFactory('stateful', () => new StatefulDaemon());
+
+const group = await StandbyGroup.spawn(runtime, 'stateful', {
+  memberCount: 3,
+  groupSeed: Buffer.alloc(32),
+});
+```
+
+```python
+from net_sdk.groups import StandbyGroup
+
+# A `kind` is a named daemon factory registered once on the runtime.
+runtime.register_factory("stateful", StatefulDaemon)
+
+group = StandbyGroup.spawn(runtime, "stateful", member_count=3, group_seed=bytes(32))
+```
+
+```go
+// A kind is a named daemon factory registered once on the runtime.
+err := rt.RegisterFactoryFunc("stateful", func() net.MeshDaemon {
+    return NewStatefulDaemon()
+})
+
+group, err := net.NewStandbyGroup(rt, "stateful", net.StandbyGroupConfig{
+    MemberCount: 3,
+    GroupSeed:   make([]byte, 32),
+})
+```
+
+How it works: the active daemon processes events normally. Periodically (`sync_standbys()`, which TypeScript spells `sync()` and Go `SyncStandbys()`, called by you or by a policy you wire up), the active produces a snapshot and ships it to each standby. The standbys apply the snapshot but don't run the daemon — they hold readiness. Between syncs, the group buffers the events the active processed; on failure, the standby that's furthest along replays the buffer and promotes.
 
 The trade-off is straightforward. Standbys cost you memory (N − 1 copies of the daemon's state) but no compute (they don't process events). Promotion latency is bounded by the size of the buffered-event replay, which is bounded by the time since the last sync.
 
@@ -119,6 +226,43 @@ let group = ReplicaGroup::spawn(&runtime, "worker", ReplicaGroupConfig {
 })?;
 ```
 
+```typescript
+import { ReplicaGroup } from '@net-mesh/sdk';
+
+runtime.registerFactory('worker', () => new StatelessWorker());
+
+const group = await ReplicaGroup.spawn(runtime, 'worker', {
+  replicaCount: 5,
+  groupSeed: Buffer.alloc(32),
+  lbStrategy: 'least-connections',
+});
+```
+
+```python
+from net_sdk.groups import ReplicaGroup
+
+runtime.register_factory("worker", StatelessWorker)
+
+group = ReplicaGroup.spawn(
+    runtime, "worker",
+    replica_count=5,
+    group_seed=bytes(32),
+    lb_strategy="least-connections",
+)
+```
+
+```go
+err := rt.RegisterFactoryFunc("worker", func() net.MeshDaemon {
+    return &StatelessWorker{}
+})
+
+group, err := net.NewReplicaGroup(rt, "worker", net.ReplicaGroupConfig{
+    ReplicaCount: 5,
+    GroupSeed:    make([]byte, 32),
+    LBStrategy:   net.StrategyLeastConns,
+})
+```
+
 Recovery is automatic and coordination-free. When a node fails, the affected replica is re-spawned on a different node using the same `group_seed + index`, which produces the same keypair — so the replica's origin hash is unchanged, peers routing to it don't notice the move, and the load balancer's view repairs on the next health check.
 
 The model only works for daemons that are _actually_ stateless. If your daemon's behavior depends on its own accumulated state, it isn't stateless, and a replica group will give you the wrong answers under failure. Use standby groups for that case, or — if the state is naturally partitioned by some key — use consistent-hash routing across replicas, where each replica owns a slice of the keyspace and re-derives its slice on recovery.
@@ -142,13 +286,48 @@ let group = ForkGroup::fork(&runtime, "strategy", parent_origin, fork_seq,
 })?;
 ```
 
-Each fork records its lineage in a `ForkRecord` carrying a verifiable sentinel hash. The fork's chain starts with a genesis link whose `parent_hash` is the sentinel, so events from the fork chain back through the genesis to the parent's chain at the fork point. Any node on the mesh can verify the lineage by recomputing the sentinel.
+```typescript
+import { ForkGroup } from '@net-mesh/sdk';
+
+runtime.registerFactory('strategy', () => new StrategyDaemon());
+
+const group = await ForkGroup.fork(runtime, 'strategy', parentOrigin, forkSeq, {
+  forkCount: 3,
+  lbStrategy: 'round-robin',
+});
+```
+
+```python
+from net_sdk.groups import ForkGroup
+
+runtime.register_factory("strategy", StrategyDaemon)
+
+group = ForkGroup.fork(
+    runtime, "strategy", parent_origin, fork_seq,
+    fork_count=3,
+    lb_strategy="round-robin",
+)
+```
+
+```go
+err := rt.RegisterFactoryFunc("strategy", func() net.MeshDaemon {
+    return NewStrategyDaemon()
+})
+
+group, err := net.NewForkGroup(rt, "strategy", parentOrigin, forkSeq,
+    net.ForkGroupConfig{
+        ForkCount:  3,
+        LBStrategy: net.StrategyRoundRobin,
+    })
+```
+
+Each fork records its lineage in a `ForkRecord` carrying a verifiable sentinel hash. The fork's chain starts with a genesis link whose `parent_hash` is the sentinel, so events from the fork chain back through the genesis to the parent's chain at the fork point. Any node on the mesh can verify the lineage by recomputing the sentinel. Every SDK's fork group runs that check across all of its forks with `verify_lineage()` (`verifyLineage()` in TypeScript, `VerifyLineage()` in Go).
 
 The use cases for forking are deliberate divergence. A/B testing on the same workload. Multi-strategy execution where each fork tries a different approach. Experiments where you want to run several variants and keep their results separate but related. The fork lineage gives you the auditability ("this output came from this experiment branch from this parent"); the fork independence gives you the freedom to let each branch evolve.
 
 ## Continuity proofs
 
-A `ContinuityProof` is a compact 40-byte structure that proves an entity's causal chain is intact over a sequence range without transferring the full log. It's a primitive that lets one node verify another node's chain claim cheaply:
+A `ContinuityProof` is a compact 40-byte structure that proves an entity's causal chain is intact over a sequence range without transferring the full log. It's a primitive that lets one node verify another node's chain claim cheaply. The continuity types in this section and the next two live in the core crate and only Rust exposes them; the TypeScript, Python and Go SDKs have no binding for them. In Rust:
 
 ```rust
 use net::adapter::net::continuity::ContinuityProof;
@@ -180,7 +359,7 @@ When a chain breaks because of a node crash without a recent snapshot, data corr
 pub enum DiscontinuityReason {
     NodeCrash { last_snapshot_seq: u64 },
     ChainBreak(ChainError),
-    ConflictingChains { seq, hash_a, hash_b },
+    ConflictingChains { seq: u64, hash_a: u64, hash_b: u64 },
     Corruption,
 }
 ```

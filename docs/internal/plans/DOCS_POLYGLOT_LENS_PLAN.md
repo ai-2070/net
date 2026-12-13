@@ -216,6 +216,39 @@ hedge and breaker helpers "apply as in the other bindings" when Go has none,
 and the Go invoke page denied a `cancelled` kind and a `Status` field that both
 exist.
 
+**Phase 5, third pass (2026-12-13)** — the allowlist is empty (12 → 0, `max: 0`).
+Seven converted with inline groups: `guides/cortex-folds`,
+`daemons-and-placement`, `continuity-and-migration`, `netdb-queries`,
+`troubleshooting`, `tutorials/distributed-daemon`,
+`agent-briefs/build-a-recoverable-capability`. Three are `universal` — operator
+or CLI pages with no per-binding step (`production-deployment`, whose one snippet
+is Rust-only shard scaling, and the two CLI agent briefs). Two tutorials are
+`sdk_native`: `event-sourced-service` and `fleet-telemetry` both turn on a
+user-defined `RedexFold`, which no binding exposes, and a tutorial that drops a
+language halfway is worse than one that says at the top who it is for.
+
+**The custom fold is the widest remaining parity gap.** TypeScript, Python and
+Go get the built-in tasks, memories and workflow adapters and NetDB over them;
+none can define a fold. It accounts for both Rust-only tutorials and the
+Rust-only half of `cortex-folds`. The others found here are narrower: no runtime
+shard scaling, no lifecycle or aggregator daemons, no continuity proofs outside
+Rust; no placement filter or capability-declaring daemon in Go.
+
+Three corrections this pass change advice rather than spelling, each checked in
+the core before it was kept. **Backpressure:** `DropNewest` and `Sample` were
+documented as silent on three pages; both fail the ingest call, and the default
+`DropOldest` is the only mode that loses data without telling the producer.
+**Standby failover:** the tutorial promised automatic promotion after three
+missed heartbeats; nothing wires the failure detector to a group, the
+application calls `on_node_failure` or `promote`, and every member is
+registered in the spawning runtime. **Migration identity:** the page said the
+keypair travels out of band; by default it is sealed to the target and shipped
+with the snapshot.
+
+Left for the SDK, not the docs: `net_sdk.netdb.netdb_cm` passes `redex`
+positionally to `NetDb.open`, which is keyword-only and takes no redex, and its
+test monkeypatches `open` so it cannot notice.
+
 ### Three findings from the spine
 
 **1. The universal share is lower than the plan predicted, and the predictor is
