@@ -6,7 +6,7 @@
 //! Rendered by `App::draw` after the tab content, so it
 //! visually sits on top.
 
-use net_sdk::deck::{BlastRadius, BlastWarning};
+use net_sdk::deck::{BlastRadius, BlastWarning, IceActionProposal, SimulatedIceProposal};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -16,6 +16,31 @@ use ratatui::{
 };
 
 use crate::theme;
+
+/// An ICE proposal exactly as the operator sees it in the confirmation:
+/// the client's own simulation, kept whole with its provenance stamp, so
+/// the commit rebuilds this proposal (`SimulatedIceProposal::from_simulated_parts`)
+/// rather than simulating again (DECK-02). A fresh simulation at commit has
+/// a new stamp and possibly a new blast radius: the commit would execute,
+/// and sign, a preview nobody reviewed.
+#[derive(Clone, Debug)]
+pub struct ApprovedIce {
+    pub action: IceActionProposal,
+    pub issued_at_ms: u64,
+    pub blast: BlastRadius,
+    pub provenance: [u8; 32],
+}
+
+impl ApprovedIce {
+    pub fn new(simulated: &SimulatedIceProposal<'_>) -> Self {
+        Self {
+            action: simulated.action().clone(),
+            issued_at_ms: simulated.issued_at_ms(),
+            blast: simulated.blast_radius().clone(),
+            provenance: simulated.provenance(),
+        }
+    }
+}
 
 /// Typed description of a pending operator action. Carries
 /// the human-readable details for rendering; the dispatch
@@ -71,17 +96,17 @@ pub enum ConfirmAction {
     /// computed at modal-open time.
     IceFreezeCluster {
         ttl: std::time::Duration,
-        blast: BlastRadius,
+        approved: ApprovedIce,
     },
     /// ICE break-glass: cancel an in-effect freeze.
-    IceThawCluster { blast: BlastRadius },
+    IceThawCluster { approved: ApprovedIce },
     /// ICE break-glass: force-restart a daemon, bypassing the
     /// supervisor's crash-loop backoff gate. Reads from
     /// `ice().force_restart_daemon(daemon)`.
     IceForceRestartDaemon {
         daemon_id: u64,
         daemon_name: String,
-        blast: BlastRadius,
+        approved: ApprovedIce,
     },
     /// Drop every chain the node currently holds. Reads from
     /// `admin().drop_replicas(node, chains)`. `chains_count`
@@ -94,28 +119,29 @@ pub enum ConfirmAction {
     /// ICE break-glass: flush avoid lists cluster-wide
     /// (`AvoidScope::Global`). Reads from
     /// `ice().flush_avoid_lists(scope)`.
-    IceFlushAvoidLists { blast: BlastRadius },
+    IceFlushAvoidLists { approved: ApprovedIce },
     /// ICE break-glass: abort an in-flight migration on the
     /// node that hosts it. Reads from
     /// `ice().kill_migration(migration)`.
-    IceKillMigration { migration: u64, blast: BlastRadius },
+    IceKillMigration {
+        migration: u64,
+        approved: ApprovedIce,
+    },
     /// ICE break-glass: force-evict a replica holder bypassing
     /// the scheduler's rebalance cooldown. Reads from
     /// `ice().force_evict_replica(chain, victim)`.
     IceForceEvictReplica {
         chain: u64,
-        victim: u64,
         victim_display: String,
-        blast: BlastRadius,
+        approved: ApprovedIce,
     },
     /// ICE break-glass: pin the chain's elected leader to
     /// `target` on the next reconcile pass. Reads from
     /// `ice().force_cutover(chain, target)`.
     IceForceCutover {
         chain: u64,
-        target: u64,
         target_display: String,
-        blast: BlastRadius,
+        approved: ApprovedIce,
     },
 }
 
@@ -140,13 +166,13 @@ impl ConfirmAction {
     /// simulator before commit.
     pub fn blast(&self) -> Option<&BlastRadius> {
         match self {
-            Self::IceFreezeCluster { blast, .. }
-            | Self::IceThawCluster { blast }
-            | Self::IceForceRestartDaemon { blast, .. }
-            | Self::IceFlushAvoidLists { blast }
-            | Self::IceKillMigration { blast, .. }
-            | Self::IceForceEvictReplica { blast, .. }
-            | Self::IceForceCutover { blast, .. } => Some(blast),
+            Self::IceFreezeCluster { approved, .. }
+            | Self::IceThawCluster { approved }
+            | Self::IceForceRestartDaemon { approved, .. }
+            | Self::IceFlushAvoidLists { approved }
+            | Self::IceKillMigration { approved, .. }
+            | Self::IceForceEvictReplica { approved, .. }
+            | Self::IceForceCutover { approved, .. } => Some(&approved.blast),
             _ => None,
         }
     }

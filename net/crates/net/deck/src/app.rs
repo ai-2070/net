@@ -811,16 +811,33 @@ fn node_action_for(code: KeyCode) -> Option<NodeActionKind> {
 /// simulate / commit boundary also flow into `toast_tx` so
 /// the operator sees the rejection in the footer immediately
 /// instead of waiting for the audit ring to update.
+/// The proposal an ICE confirmation approved, rebuilt from its parts for
+/// the commit (DECK-02). It used to be rebuilt from the action and
+/// simulated again: a new `issued_at_ms`, possibly a new blast radius,
+/// neither of them what the operator saw.
+fn approved_proposal(
+    deck: &DeckClient,
+    approved: crate::widgets::confirm::ApprovedIce,
+) -> Result<net_sdk::deck::SimulatedIceProposal<'_>, net_sdk::deck::IceError> {
+    net_sdk::deck::SimulatedIceProposal::from_simulated_parts(
+        deck,
+        approved.action,
+        approved.issued_at_ms,
+        approved.blast,
+        &approved.provenance,
+    )
+}
+
 async fn dispatch_ice(
     deck: &Arc<DeckClient>,
-    proposal: net_sdk::deck::IceProposal<'_>,
-    kind: &str,
+    approved: crate::widgets::confirm::ApprovedIce,
     toast_tx: std::sync::mpsc::Sender<String>,
 ) {
-    let simulated = match proposal.simulate().await {
+    let kind = approved.action.kind();
+    let simulated = match approved_proposal(deck, approved) {
         Ok(s) => s,
         Err(err) => {
-            let _ = toast_tx.send(format!("ICE {kind} rejected: simulate failed — {err}"));
+            let _ = toast_tx.send(format!("ICE {kind} rejected: {err}"));
             return;
         }
     };
@@ -2597,12 +2614,56 @@ impl App {
         });
     }
 
+    /// Simulate `action` through the client, as the commit will be signed
+    /// over, and keep the result whole for the confirmation (DECK-02). The
+    /// preview the operator approves is then the proposal the commit
+    /// executes. `None`, with a toast, if the client refuses to simulate.
+    fn approve_ice(
+        &mut self,
+        action: net_sdk::deck::IceActionProposal,
+    ) -> Option<crate::widgets::confirm::ApprovedIce> {
+        use futures::FutureExt as _;
+        use net_sdk::deck::IceActionProposal as A;
+        let deck = Arc::clone(&self.deck);
+        let ice = deck.ice();
+        let proposal = match action {
+            A::FreezeCluster { ttl } => ice.freeze_cluster(ttl),
+            A::ThawCluster => ice.thaw_cluster(),
+            A::FlushAvoidLists { scope } => ice.flush_avoid_lists(scope),
+            A::ForceEvictReplica { chain, victim } => ice.force_evict_replica(chain, victim),
+            A::ForceRestartDaemon { daemon } => ice.force_restart_daemon(daemon),
+            A::ForceCutover { chain, target } => ice.force_cutover(chain, target),
+            A::KillMigration { migration } => ice.kill_migration(migration),
+            other => {
+                self.set_toast(format!(
+                    "ICE {} has no confirmation in the deck",
+                    other.kind()
+                ));
+                return None;
+            }
+        };
+        // `simulate` reads the snapshot and returns without awaiting.
+        match proposal.simulate().now_or_never() {
+            Some(Ok(simulated)) => Some(crate::widgets::confirm::ApprovedIce::new(&simulated)),
+            Some(Err(err)) => {
+                self.set_toast(format!("ICE simulate failed — {err}"));
+                None
+            }
+            None => {
+                self.set_toast("ICE simulate did not complete");
+                None
+            }
+        }
+    }
+
     fn propose_ice_thaw(&mut self) {
-        use net_sdk::deck::{simulate_ice_proposal, IceActionProposal};
+        use net_sdk::deck::IceActionProposal;
         let action = IceActionProposal::ThawCluster;
-        let blast = simulate_ice_proposal(&self.snapshot, &action);
+        let Some(approved) = self.approve_ice(action) else {
+            return;
+        };
         self.modal = Some(Modal::Confirm(
-            crate::widgets::confirm::ConfirmAction::IceThawCluster { blast },
+            crate::widgets::confirm::ConfirmAction::IceThawCluster { approved },
         ));
     }
 
@@ -2630,18 +2691,20 @@ impl App {
     }
 
     fn propose_ice_flush_avoid_lists(&mut self) {
-        use net_sdk::deck::{simulate_ice_proposal, AvoidScope, IceActionProposal};
+        use net_sdk::deck::{AvoidScope, IceActionProposal};
         let action = IceActionProposal::FlushAvoidLists {
             scope: AvoidScope::Global,
         };
-        let blast = simulate_ice_proposal(&self.snapshot, &action);
+        let Some(approved) = self.approve_ice(action) else {
+            return;
+        };
         self.modal = Some(Modal::Confirm(
-            crate::widgets::confirm::ConfirmAction::IceFlushAvoidLists { blast },
+            crate::widgets::confirm::ConfirmAction::IceFlushAvoidLists { approved },
         ));
     }
 
     fn propose_ice_force_restart_daemon(&mut self) {
-        use net_sdk::deck::{simulate_ice_proposal, DaemonRef, IceActionProposal};
+        use net_sdk::deck::{DaemonRef, IceActionProposal};
         // Same resolver as `propose_restart_all_daemons`: works
         // from the Daemon page, the GROUPS lineage view, and
         // the DAEMONS flat list.
@@ -2655,12 +2718,14 @@ impl App {
                 name: daemon_name.clone(),
             },
         };
-        let blast = simulate_ice_proposal(&self.snapshot, &action);
+        let Some(approved) = self.approve_ice(action) else {
+            return;
+        };
         self.modal = Some(Modal::Confirm(
             crate::widgets::confirm::ConfirmAction::IceForceRestartDaemon {
                 daemon_id,
                 daemon_name,
-                blast,
+                approved,
             },
         ));
     }
@@ -2986,7 +3051,7 @@ impl App {
     }
 
     fn propose_ice_kill_migration(&mut self) {
-        use net_sdk::deck::{simulate_ice_proposal, IceActionProposal};
+        use net_sdk::deck::IceActionProposal;
         let Some(m) = self
             .snapshot
             .in_flight_migrations
@@ -2996,9 +3061,14 @@ impl App {
         };
         let migration = m.daemon_origin;
         let action = IceActionProposal::KillMigration { migration };
-        let blast = simulate_ice_proposal(&self.snapshot, &action);
+        let Some(approved) = self.approve_ice(action) else {
+            return;
+        };
         self.modal = Some(Modal::Confirm(
-            crate::widgets::confirm::ConfirmAction::IceKillMigration { migration, blast },
+            crate::widgets::confirm::ConfirmAction::IceKillMigration {
+                migration,
+                approved,
+            },
         ));
     }
 
@@ -3230,11 +3300,16 @@ impl App {
                 ));
             }
             ParamInputPurpose::IceFreezeTtl => {
-                use net_sdk::deck::{simulate_ice_proposal, IceActionProposal};
+                use net_sdk::deck::IceActionProposal;
                 let action = IceActionProposal::FreezeCluster { ttl: parsed };
-                let blast = simulate_ice_proposal(&self.snapshot, &action);
+                let Some(approved) = self.approve_ice(action) else {
+                    return;
+                };
                 self.modal = Some(Modal::Confirm(
-                    crate::widgets::confirm::ConfirmAction::IceFreezeCluster { ttl: parsed, blast },
+                    crate::widgets::confirm::ConfirmAction::IceFreezeCluster {
+                        ttl: parsed,
+                        approved,
+                    },
                 ));
             }
         }
@@ -3262,7 +3337,7 @@ impl App {
     /// operator presses Enter — bake the cursored candidate
     /// into the appropriate ICE action variant.
     fn commit_pick(&mut self, purpose: crate::widgets::pick_node::PickNodePurpose, cursor: usize) {
-        use net_sdk::deck::{simulate_ice_proposal, IceActionProposal};
+        use net_sdk::deck::IceActionProposal;
         let candidates = purpose.candidates(&self.snapshot, self.this_node);
         let Some(picked) = candidates.get(cursor).copied() else {
             return;
@@ -3274,13 +3349,14 @@ impl App {
                     chain,
                     target: picked,
                 };
-                let blast = simulate_ice_proposal(&self.snapshot, &action);
+                let Some(approved) = self.approve_ice(action) else {
+                    return;
+                };
                 self.modal = Some(Modal::Confirm(
                     crate::widgets::confirm::ConfirmAction::IceForceCutover {
                         chain,
-                        target: picked,
                         target_display: picked_display,
-                        blast,
+                        approved,
                     },
                 ));
             }
@@ -3289,13 +3365,14 @@ impl App {
                     chain,
                     victim: picked,
                 };
-                let blast = simulate_ice_proposal(&self.snapshot, &action);
+                let Some(approved) = self.approve_ice(action) else {
+                    return;
+                };
                 self.modal = Some(Modal::Confirm(
                     crate::widgets::confirm::ConfirmAction::IceForceEvictReplica {
                         chain,
-                        victim: picked,
                         victim_display: picked_display,
-                        blast,
+                        approved,
                     },
                 ));
             }
@@ -3452,49 +3529,22 @@ impl App {
                         deck.admin().invalidate_placement(node).await,
                     );
                 }
-                ConfirmAction::IceFreezeCluster { ttl, .. } => {
-                    let proposal = deck.ice().freeze_cluster(ttl);
-                    dispatch_ice(&deck, proposal, "freeze_cluster", toast_tx.clone()).await;
-                }
-                ConfirmAction::IceThawCluster { .. } => {
-                    let proposal = deck.ice().thaw_cluster();
-                    dispatch_ice(&deck, proposal, "thaw_cluster", toast_tx.clone()).await;
-                }
-                ConfirmAction::IceForceRestartDaemon {
-                    daemon_id,
-                    daemon_name,
-                    ..
-                } => {
-                    let daemon_ref = net_sdk::deck::DaemonRef {
-                        id: daemon_id,
-                        name: daemon_name,
-                    };
-                    let proposal = deck.ice().force_restart_daemon(daemon_ref);
-                    dispatch_ice(&deck, proposal, "force_restart_daemon", toast_tx.clone()).await;
+                // Every ICE confirmation commits the proposal it showed
+                // (DECK-02), never a fresh simulation.
+                ConfirmAction::IceFreezeCluster { approved, .. }
+                | ConfirmAction::IceThawCluster { approved }
+                | ConfirmAction::IceForceRestartDaemon { approved, .. }
+                | ConfirmAction::IceFlushAvoidLists { approved }
+                | ConfirmAction::IceKillMigration { approved, .. }
+                | ConfirmAction::IceForceEvictReplica { approved, .. }
+                | ConfirmAction::IceForceCutover { approved, .. } => {
+                    dispatch_ice(&deck, approved, toast_tx.clone()).await;
                 }
                 ConfirmAction::DropReplicas { node, chains, .. } => {
                     report_routine(
                         "drop_replicas",
                         deck.admin().drop_replicas(node, chains).await,
                     );
-                }
-                ConfirmAction::IceFlushAvoidLists { .. } => {
-                    let proposal = deck
-                        .ice()
-                        .flush_avoid_lists(net_sdk::deck::AvoidScope::Global);
-                    dispatch_ice(&deck, proposal, "flush_avoid_lists", toast_tx.clone()).await;
-                }
-                ConfirmAction::IceKillMigration { migration, .. } => {
-                    let proposal = deck.ice().kill_migration(migration);
-                    dispatch_ice(&deck, proposal, "kill_migration", toast_tx.clone()).await;
-                }
-                ConfirmAction::IceForceEvictReplica { chain, victim, .. } => {
-                    let proposal = deck.ice().force_evict_replica(chain, victim);
-                    dispatch_ice(&deck, proposal, "force_evict_replica", toast_tx.clone()).await;
-                }
-                ConfirmAction::IceForceCutover { chain, target, .. } => {
-                    let proposal = deck.ice().force_cutover(chain, target);
-                    dispatch_ice(&deck, proposal, "force_cutover", toast_tx.clone()).await;
                 }
             }
         });
@@ -4368,5 +4418,44 @@ mod ice_cell_tests {
             "the same percentage, a different population — which is why the counts \
              are on the screen"
         );
+    }
+}
+
+#[cfg(test)]
+mod ice_confirmation_tests {
+    use super::*;
+    use crate::widgets::confirm::ApprovedIce;
+
+    /// DECK-02: the confirmation kept the blast radius it displayed, and
+    /// dispatch ignored it: it rebuilt the proposal and simulated again,
+    /// so the commit carried a new stamp and whatever blast radius the
+    /// state produced by then, a preview nobody reviewed. The commit must
+    /// execute the proposal that was shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ice_confirmation_commits_the_proposal_it_showed() {
+        let harness = crate::runtime::spawn().await.expect("harness");
+        let deck = harness.deck();
+
+        let shown = deck
+            .ice()
+            .freeze_cluster(Duration::from_secs(60))
+            .simulate()
+            .await
+            .expect("simulate");
+        let approved = ApprovedIce::new(&shown);
+        drop(shown);
+        // Long enough that a proposal built now carries a later stamp.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let committed = approved_proposal(&deck, approved.clone()).expect("rebuild");
+        assert_eq!(committed.issued_at_ms(), approved.issued_at_ms);
+        assert_eq!(committed.blast_radius(), &approved.blast);
+
+        let sig = deck.identity().sign_proposal(
+            committed.action(),
+            committed.issued_at_ms(),
+            &committed.blast_hash(),
+        );
+        committed.commit(&[sig]).await.expect("commit");
     }
 }
