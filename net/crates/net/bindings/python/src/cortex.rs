@@ -294,6 +294,13 @@ impl PyRedex {
 
 #[pymethods]
 impl PyRedex {
+    /// Apply retention to every file this manager currently has open.
+    /// See `RedexFile.sweep_retention` for what one sweep does.
+    fn sweep_retention(&self, py: Python<'_>) {
+        let inner = self.inner.clone();
+        py.detach(move || inner.sweep_retention());
+    }
+
     #[new]
     #[pyo3(signature = (persistent_dir = None))]
     fn new(persistent_dir: Option<String>) -> Self {
@@ -1054,6 +1061,19 @@ impl PyRedexFile {
             .map_err(|e| RedexError::new_err(format!("sync: {}", e)))
     }
 
+    /// Apply this file's retention caps now: evict the events past the
+    /// configured count, byte and age limits and, for a persistent file,
+    /// compact its on-disk segments in the same step. A file with no cap
+    /// configured is left untouched.
+    ///
+    /// Retention does not run on append, so without a sweep a cap is
+    /// never enforced on a channel that is not replicated. Releases the
+    /// GIL: compacting a persistent file is disk I/O.
+    fn sweep_retention(&self, py: Python<'_>) {
+        let inner = self.inner.clone();
+        py.detach(move || inner.sweep_retention());
+    }
+
     /// Close the file. Outstanding tail iterators terminate on their
     /// next `__next__` call with `StopIteration`. On a file from
     /// `Redex.greedy_cache_for` this is a no-op: the cached file belongs
@@ -1228,6 +1248,12 @@ impl PyAsyncRedexFile {
         self.inner
             .sync()
             .map_err(|e| RedexError::new_err(format!("sync: {}", e)))
+    }
+
+    /// See `RedexFile.sweep_retention`.
+    fn sweep_retention(&self, py: Python<'_>) {
+        let inner = self.inner.clone();
+        py.detach(move || inner.sweep_retention());
     }
 
     fn close(&self) -> PyResult<()> {

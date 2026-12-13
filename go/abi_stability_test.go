@@ -421,6 +421,43 @@ func TestABIStabilityGreedyCacheForArityMatchesRust(t *testing.T) {
 	}
 }
 
+// TestABIStabilityRetentionSweepMatchesRust pins the two retention-sweep
+// entry points: each is defined once in the Rust FFI, declared in
+// go/net_cortex.h, takes exactly its handle, and the two take DIFFERENT
+// handle types. Swapping them compiles on neither side by accident: the
+// file form on a manager handle would read a RedexHandle as a
+// RedexFileHandle.
+func TestABIStabilityRetentionSweepMatchesRust(t *testing.T) {
+	requireCrateTree(t)
+	src, err := os.ReadFile("../net/crates/net/src/ffi/cortex.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := parseHeader(t, "net_cortex.h")
+	for _, c := range []struct{ name, rustParam, cParam string }{
+		{"net_redex_file_sweep_retention", "*mut RedexFileHandle", "net_redex_file_t*"},
+		{"net_redex_sweep_retention", "*mut RedexHandle", "net_redex_t*"},
+	} {
+		re := regexp.MustCompile(`pub unsafe extern "C" fn ` + c.name + `\(([^)]*)\) -> c_int`)
+		defs := re.FindAllStringSubmatch(string(src), -1)
+		if len(defs) != 1 {
+			t.Errorf("%s: want one Rust definition returning c_int, found %d", c.name, len(defs))
+			continue
+		}
+		if got := strings.TrimSpace(defs[0][1]); got != "handle: "+c.rustParam {
+			t.Errorf("%s: Rust takes (%s), want (handle: %s)", c.name, got, c.rustParam)
+		}
+		params, ok := h.fns[c.name]
+		if !ok {
+			t.Errorf("%s is not declared in go/net_cortex.h", c.name)
+			continue
+		}
+		if got := strings.Join(strings.Fields(params), " "); got != c.cParam+" handle" {
+			t.Errorf("%s: header declares (%s), want (%s handle)", c.name, got, c.cParam)
+		}
+	}
+}
+
 // TestABIStabilityBlobOwnedRegistrationMatchesRust pins the S5b surface
 // (gap G-B): the owned registration's arity, and the vtable's entry order,
 // which C reads positionally. A field added, dropped or reordered on either

@@ -207,6 +207,16 @@ export class Redex {
     }
   }
 
+  /** Apply retention to every file this manager currently has open.
+   *  See {@link RedexFile.sweepRetention} for what one sweep does. */
+  async sweepRetention(): Promise<void> {
+    try {
+      await this.napi.sweepRetention();
+    } catch (e) {
+      throw classifyWithRedex(e);
+    }
+  }
+
   // ---- Replication -------------------------------------------------------
   // `mesh` is the SDK's MeshNode or the native NetMesh.
 
@@ -467,6 +477,23 @@ export class RedexFile {
   async sync(): Promise<void> {
     try {
       await this.napi.sync();
+    } catch (e) {
+      throw classifyWithRedex(e);
+    }
+  }
+
+  /** Apply this file's retention caps now: evict the events past the
+   *  configured count, byte and age limits and, for a persistent file,
+   *  compact its on-disk segments in the same step. A file with no cap
+   *  configured is left untouched.
+   *
+   *  Retention does not run on append. Without a sweep, a cap set in
+   *  {@link RedexFileConfig} is never enforced on a channel that is not
+   *  replicated, so call this (or {@link Redex.sweepRetention}) from a
+   *  timer. */
+  async sweepRetention(): Promise<void> {
+    try {
+      await this.napi.sweepRetention();
     } catch (e) {
       throw classifyWithRedex(e);
     }

@@ -228,6 +228,17 @@ impl Redex {
         }
     }
 
+    /// Apply retention to every file this manager currently has open.
+    /// See `RedexFile.sweepRetention` for what one sweep does. Declared
+    /// `async` because compacting persistent files is disk I/O.
+    #[napi]
+    pub async fn sweep_retention(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.sweep_retention())
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("redex: sweep_retention join: {e}")))
+    }
+
     /// Install cross-node replication wiring rooted at `mesh`. After
     /// this returns, `openFile` calls with
     /// `config.replication = { ... }` spawn per-channel replication
@@ -1055,6 +1066,22 @@ impl RedexFile {
             .await
             .map_err(|e| napi::Error::from_reason(format!("redex: sync join: {e}")))?
             .map_err(|e| redex_err("sync", e))
+    }
+
+    /// Apply this file's retention caps now: evict the events past the
+    /// configured count, byte and age limits and, for a persistent file,
+    /// compact its on-disk segments in the same step. A file with no cap
+    /// configured is left untouched.
+    ///
+    /// Retention does not run on append, so without a sweep a cap is
+    /// never enforced on a channel that is not replicated. Declared
+    /// `async` because compacting a persistent file is disk I/O.
+    #[napi]
+    pub async fn sweep_retention(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.sweep_retention())
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("redex: sweep_retention join: {e}")))
     }
 
     /// Close the file. Outstanding tail iterators resolve with a

@@ -291,7 +291,29 @@ cfg := &net.RedexFileConfig{
 
 Pass the config when you open the file: as the second argument in Rust, TypeScript and Go, and as keyword arguments in Python (`redex.open_file(name, **cfg)`). A third cap, on event count, is spelled `with_retention_max_events`, `retentionMaxEvents`, `retention_max_events` and `RetentionMaxEvents`.
 
-Retention does not run on append. It runs when something sweeps the file: in Rust, `file.sweep_retention()` for one file or `redex.sweep_retention()` for every open file, typically from a periodic background task. A sweep evicts events past the retention horizon from the in-memory index and, for a persistent file, compacts the on-disk files in the same step. If you configure more than one cap, the sweep applies whichever cuts deepest. The TypeScript, Python and Go bindings accept the retention fields but have no sweep call of their own; there the caps take effect only when the runtime sweeps, as a replicated channel does under the evict-oldest disk-pressure policy.
+Retention does not run on append. It runs when something sweeps the file, and on a channel that is not replicated that something is you: call the sweep from a periodic background task, for one file or for every file the manager has open.
+
+```rust
+file.sweep_retention();   // this file
+redex.sweep_retention();  // every open file
+```
+
+```typescript
+await file.sweepRetention(); // this file
+await redex.sweepRetention(); // every open file
+```
+
+```python
+file.sweep_retention()   # this file
+redex.sweep_retention()  # every open file
+```
+
+```go
+err := file.SweepRetention() // this file
+err = redex.SweepRetention() // every open file
+```
+
+A sweep evicts events past the retention horizon from the in-memory index and, for a persistent file, compacts the on-disk files in the same step. If you configure more than one cap, the sweep applies whichever cuts deepest. A file with no cap configured is left untouched. A cap you configure and never sweep is not enforced; the one exception is a replicated channel, whose runtime sweeps under the evict-oldest disk-pressure policy.
 
 Retention only affects the head of the log: a sweep drops the oldest events and never reorders or rewrites the ones that remain. A range read or a new tail that starts below the lowest retained sequence gets only what is left.
 

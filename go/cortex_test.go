@@ -46,6 +46,66 @@ func TestRedexFileAppendReadRange(t *testing.T) {
 	}
 }
 
+// Retention is not applied on append. Until SweepRetention existed, a cap
+// set in RedexFileConfig was never enforced on an unreplicated channel: the
+// config was accepted and nothing ever acted on it.
+func TestRedexSweepRetention(t *testing.T) {
+	r := NewRedex("")
+	defer r.Free()
+
+	open := func(name string) *RedexFile {
+		f, err := r.OpenFile(name, &RedexFileConfig{RetentionMaxEvents: 2})
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		for i := 0; i < 5; i++ {
+			if _, err := f.Append([]byte("x")); err != nil {
+				t.Fatalf("append: %v", err)
+			}
+		}
+		return f
+	}
+	retained := func(f *RedexFile) []uint64 {
+		events, err := f.ReadRange(0, 1000)
+		if err != nil {
+			t.Fatalf("read_range: %v", err)
+		}
+		seqs := make([]uint64, 0, len(events))
+		for _, e := range events {
+			seqs = append(seqs, e.Seq)
+		}
+		return seqs
+	}
+	wantTail := func(what string, got []uint64) {
+		t.Helper()
+		if len(got) != 2 || got[0] != 3 || got[1] != 4 {
+			t.Fatalf("%s: want seqs [3 4], got %v", what, got)
+		}
+	}
+
+	a := open("go/test/sweep/a")
+	defer a.Close()
+	b := open("go/test/sweep/b")
+	defer b.Close()
+	if n := len(retained(a)); n != 5 {
+		t.Fatalf("append must not apply retention: %d events", n)
+	}
+
+	if err := a.SweepRetention(); err != nil {
+		t.Fatalf("file sweep: %v", err)
+	}
+	wantTail("swept file", retained(a))
+	if n := len(retained(b)); n != 5 {
+		t.Fatalf("a file sweep must not touch another file: %d events", n)
+	}
+
+	// The manager sweeps every open file.
+	if err := r.SweepRetention(); err != nil {
+		t.Fatalf("manager sweep: %v", err)
+	}
+	wantTail("manager-swept file", retained(b))
+}
+
 func TestRedexFileTail(t *testing.T) {
 	r := NewRedex("")
 	defer r.Free()

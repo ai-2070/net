@@ -4,11 +4,12 @@
 # generated-at: 13fe95dbc9c57b4d4e64209f6a299614ad5dcc7f
 # artifact: net.dll (pe, Windows AMD64)
 # build: cargo build --release -p net-ffi
-# count: 615
+# count: 617
 # edited: net_rpc_request_stream_retire added by hand (intended C-ABI addition, SDK audit 2026-10-11 #8; mirrors exports.baseline)
 # edited: net_fold_query_client_query_group_latest + net_fold_query_client_query_group_summarize_now added by hand (intended C-ABI addition, fold.query.v2 Q4, 91664d6dd2)
 # edited: the 15 net_sensing_* entry points added by hand (intended C-ABI addition, SENSING_OLB_COMPLETION_PLAN B2: capability sensing over org-ffi)
 # edited: net_sensing_watch_coalesced added by hand (intended C-ABI addition, ORG_SENSING_LEADER_SDK_PLAN.md LS-7c: the coalesced sensing watch; additive, net_sensing_watch unchanged)
+# edited: net_redex_file_sweep_retention, net_redex_sweep_retention added by hand (intended C-ABI addition: retention sweep for C and Go)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -446,6 +447,7 @@ net_redex_file_close
 net_redex_file_free
 net_redex_file_len
 net_redex_file_read_range
+net_redex_file_sweep_retention
 net_redex_file_sync
 net_redex_file_tail
 net_redex_free
@@ -456,6 +458,7 @@ net_redex_new
 net_redex_open_file
 net_redex_replication_prometheus_text
 net_redex_replication_runtime_count
+net_redex_sweep_retention
 net_redex_tail_free
 net_redex_tail_next
 net_redis_dedup_capacity

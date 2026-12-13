@@ -175,17 +175,17 @@ inline:
       with_fsync_policy, FsyncPolicy, EveryN, ChannelName, open_file, append,
       append_batch, read_range, tail, sync, close, with_retention_max_bytes,
       with_retention_max_age, ReplicationConfig, PlacementStrategy, with_factor,
-      with_heartbeat_ms, with_replication, enable_replication]
+      with_heartbeat_ms, with_replication, enable_replication, sweep_retention]
     typescript: [Redex, openFile, append, appendBatch, readRange, tail, sync, close,
       enableReplication, persistentDir, persistent, fsyncEveryN, retentionMaxBytes,
-      retentionMaxAgeMs, replication, factor]
+      retentionMaxAgeMs, replication, factor, sweepRetention]
     python: [Redex, open_file, append, append_batch, read_range, tail, sync, close,
       enable_replication, persistent_dir, persistent, fsync_every_n,
       retention_max_bytes, retention_max_age_ms, replication, replication_factor,
-      replication_heartbeat_ms]
+      replication_heartbeat_ms, sweep_retention]
     go: [NewRedex, Free, OpenFile, RedexFileConfig, Append, ReadRange, Tail, Sync,
       Close, EnableReplication, RedexReplicationConfig, Persistent, FsyncEveryN,
-      RetentionMaxBytes, RetentionMaxAgeMs, Replication, Factor, HeartbeatMs]
+      RetentionMaxBytes, RetentionMaxAgeMs, Replication, Factor, HeartbeatMs, SweepRetention]
   guides/event-bus:
     rust: [EventBus, EventBusConfig, AdapterConfig, BatchConfig, BackpressureMode,
       NetAdapterConfig, initiator, builder, num_shards, batch, backpressure_mode,

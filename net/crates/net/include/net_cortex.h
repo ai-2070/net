@@ -112,6 +112,12 @@ int  net_redex_file_read_range(net_redex_file_t* handle,
                                uint64_t start, uint64_t end,
                                char** out_json, size_t* out_len);
 int  net_redex_file_sync(net_redex_file_t* handle);
+/* Apply the file's retention caps now (and compact a persistent file).
+ * Retention does NOT run on append: without a sweep a configured cap is
+ * never enforced on an unreplicated channel. Call from a periodic task. */
+int  net_redex_file_sweep_retention(net_redex_file_t* handle);
+/* The same, for every file the manager has open. */
+int  net_redex_sweep_retention(net_redex_t* handle);
 int  net_redex_file_close(net_redex_file_t* handle);
 
 int  net_redex_file_tail(net_redex_file_t* handle, uint64_t from_seq,
