@@ -102,12 +102,25 @@ three reserved names for the event itself:
 | Path | Value |
 | --- | --- |
 | `$seq` | The RedEX sequence of the event (integer). |
-| `$origin` | The producer's origin hash from the event header (integer). |
+| `$origin` | The producer's origin hash from the event header, as a decimal string. A `u64` does not survive a JSON number in every language. |
 | `$dispatch` | The header's dispatch byte (integer). |
 
 There is no `$timestamp`. The header's `seq_or_ts` field is a per-origin counter
 or unix nanos at the producer's choice (`cortex/meta.rs`), so the view cannot
 promise a time. A producer that wants one writes it into the payload.
+
+### Envelope
+
+`"envelope": "cortex"` (the default) expects each log entry to be a 24-byte
+CortEX event header followed by the JSON payload, which is what the view's own
+`ingest` and every other CortEX ingest writes. A header checksum of zero means
+"unchecked"; any other value must match or the event is a payload error.
+
+`"envelope": "raw"` treats the whole entry as the JSON payload, so a view can
+fold a log written by a plain RedEX `append`. `$origin` and `$dispatch` are
+rejected at open under a raw envelope, since there is no header to read. This
+was added during implementation: without it a view could only read events
+written through a CortEX ingest, and the other bindings' ordinary logs are raw.
 
 ### Keys
 
@@ -175,7 +188,8 @@ Default `"on_error": "skip"`:
   cap), with the sequence of the most recent one. `stats()` exposes them.
 
 `"on_error": "stop"` halts the fold on the first error instead, as a Rust fold
-does under `FoldErrorPolicy::Stop`.
+does under `FoldErrorPolicy::Stop`. The failing event writes nothing: not its
+other fields, and not the stats.
 
 **A skipped event is reported to the adapter as applied, never as a skip.** This
 is a correctness requirement, not a convenience. The adapter's snapshot position
@@ -306,9 +320,16 @@ green.
    `FoldErrorPolicy`, `StartPosition`, `ChangeEvent`, `RedexEntry`. **Done**:
    `custom_fold_is_writable_from_the_sdk_alone` in `sdk/tests/cortex_surface.rs`
    writes a fold importing only from `net_sdk::cortex`.
-2. **Core `ViewAdapter`** and its SDK re-export: config parsing and validation,
-   the reducers, queries, snapshot and restore, with unit tests per reducer and
-   for each rule under "Behaviour that needs to be fixed in advance".
+2. **Core `ViewAdapter`** and its SDK re-export. **Done**:
+   `src/adapter/net/cortex/view/` (config, state, fold, adapter), re-exported
+   from `net_sdk::cortex`. 34 unit tests cover config strictness, each reducer,
+   the predicate grammar, keys, delete, both envelopes, stop mode, and the
+   adapter's queries, watch, and snapshot/restore;
+   `a_restore_after_a_skipped_event_does_not_double_count` holds the
+   correctness property the error design exists for. The SDK test is
+   `a_declarative_view_is_usable_from_the_sdk_alone`. Not built: integration
+   with the restore-checkpoint files the tasks and memories adapters use, so a
+   view snapshot resumes the log it was taken from and nothing else.
 3. **TypeScript**, as the tracer binding, with vitest coverage. Judge the config
    shape and the query surface here before writing two more.
 4. **Python**, then **Go and C**. The C-ABI step carries headers, the Go mirror,

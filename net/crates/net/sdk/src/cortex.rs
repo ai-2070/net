@@ -92,6 +92,14 @@ pub use ::net::adapter::net::cortex::{
 };
 pub use ::net::adapter::net::redex::{RedexEntry, RedexFold};
 
+/// A keyed view over JSON events, described as data and folded in
+/// Rust: a custom read model without writing a fold. Parse a
+/// [`ViewConfig`] and hand it to [`ViewAdapter::open`].
+pub use ::net::adapter::net::cortex::view::{
+    ViewAdapter, ViewConfig, ViewConfigError, ViewEnvelope, ViewListOptions, ViewOnError, ViewRow,
+    ViewState, ViewStats, DISPATCH_VIEW_EVENT,
+};
+
 pub use ::net::adapter::net::cortex::tasks::{
     Task, TaskId, TaskStatus, TasksAdapter, TasksFilter, TasksQuery, TasksState, TasksWatcher,
     DISPATCH_TASK_COMPLETED, DISPATCH_TASK_CREATED, DISPATCH_TASK_DELETED, DISPATCH_TASK_RENAMED,

@@ -214,3 +214,51 @@ async fn custom_fold_is_writable_from_the_sdk_alone() {
     assert_eq!(*adapter.state().read(), 36);
     adapter.close().unwrap();
 }
+
+/// A view needs nothing but the SDK: the config is data, so there is
+/// no fold to write and no core import.
+#[tokio::test]
+async fn a_declarative_view_is_usable_from_the_sdk_alone() {
+    use net_sdk::cortex::{ChannelName, ViewAdapter, ViewConfig, ViewListOptions};
+    use std::time::Duration;
+
+    let redex = Redex::new();
+    let config = ViewConfig::from_json(
+        r#"{
+            "key": "/order",
+            "fields": {
+                "status": { "op": "last", "path": "/status" },
+                "total":  { "op": "sum", "path": "/amount" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let view = ViewAdapter::open(
+        &redex,
+        &ChannelName::new("sdk/view").unwrap(),
+        ORIGIN,
+        config,
+    )
+    .await
+    .unwrap();
+
+    view.ingest_json(r#"{"order":"o1","status":"placed","amount":40}"#)
+        .unwrap();
+    view.ingest_json(r#"{"order":"o1","status":"paid","amount":2}"#)
+        .unwrap();
+    let seq = view
+        .ingest_json(r#"{"order":"o2","status":"placed","amount":"n/a"}"#)
+        .unwrap();
+    view.wait_for_token(view.token(seq), Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let row = view.get(&["o1"]).unwrap();
+    assert_eq!(row["status"], "paid");
+    assert_eq!(row["total"], 42);
+    assert_eq!(view.list(&ViewListOptions::default()).len(), 2);
+    // The bad amount was skipped and counted, not fatal.
+    assert_eq!(view.stats().type_errors, 1);
+    assert!(view.is_running());
+    view.close().unwrap();
+}
