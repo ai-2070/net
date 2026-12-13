@@ -1101,7 +1101,15 @@ impl SafetyEnforcer {
     /// Create with a specific envelope
     pub fn with_envelope(envelope: SafetyEnvelope) -> Self {
         let audit_log = AuditLog::new(envelope.audit.clone());
+        // A switch configured on starts killed, with its configured reason and
+        // its auto-reset clock running from construction (POL-04).
         let kill_switch = envelope.kill_switch.enabled;
+        let killed_at = kill_switch.then(Instant::now);
+        let reason = if kill_switch {
+            envelope.kill_switch.reason.clone()
+        } else {
+            None
+        };
 
         Self {
             envelope: RwLock::new(envelope),
@@ -1109,16 +1117,24 @@ impl SafetyEnforcer {
             rate_limiter: RateLimiter::new(),
             audit_log,
             kill_switch: AtomicBool::new(kill_switch),
-            kill_switch_at: RwLock::new(None),
-            kill_switch_reason: RwLock::new(None),
+            kill_switch_at: RwLock::new(killed_at),
+            kill_switch_reason: RwLock::new(reason),
             #[cfg(feature = "regex")]
             compiled_patterns: RwLock::new(Vec::new()),
         }
     }
 
-    /// Update the envelope
+    /// Update the envelope.
+    ///
+    /// The new `kill_switch.enabled` sets the kill switch: `true` kills (with
+    /// the configured reason) unless already killed, `false` resets an active
+    /// kill, whether it came from configuration or from [`Self::kill`]. Read
+    /// the envelope with [`Self::envelope`], change it, and write it back, so
+    /// an update to other settings carries the switch's current state.
     pub fn update_envelope(&self, envelope: SafetyEnvelope) {
+        let kill_switch = envelope.kill_switch.clone();
         *self.envelope.write() = envelope;
+        self.apply_kill_switch_config(&kill_switch);
         self.log_event(AuditEventType::EnvelopeUpdated, None, AuditOutcome::Success);
     }
 
@@ -1555,9 +1571,34 @@ impl SafetyEnforcer {
         self.audit_log.clear();
     }
 
-    /// Get the current envelope
+    /// Get the current envelope. Its `kill_switch` reports the switch's
+    /// runtime state: a [`Self::kill`] or [`Self::reset`] shows here.
     pub fn envelope(&self) -> SafetyEnvelope {
-        self.envelope.read().clone()
+        let mut envelope = self.envelope.read().clone();
+        let killed_at = self.kill_switch_at.read();
+        envelope.kill_switch.enabled = self.kill_switch.load(Ordering::SeqCst);
+        envelope.kill_switch.reason = self.kill_switch_reason.read().clone();
+        drop(killed_at);
+        envelope
+    }
+
+    /// Bring the runtime switch to the configured state (POL-04).
+    fn apply_kill_switch_config(&self, config: &KillSwitchConfig) {
+        match (config.enabled, self.is_killed()) {
+            (true, false) => self.kill(
+                config
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "kill switch enabled by configuration".to_string()),
+            ),
+            (true, true) => {
+                if let Some(reason) = &config.reason {
+                    *self.kill_switch_reason.write() = Some(reason.clone());
+                }
+            }
+            (false, true) => self.reset(),
+            (false, false) => {}
+        }
     }
 
     // Internal methods
@@ -1971,6 +2012,56 @@ mod tests {
             checked,
             Err(SafetyViolation::KillSwitchActive { .. })
         ));
+    }
+
+    /// POL-04: `update_envelope` changed the reported kill switch and left
+    /// the runtime one as it was, and construction with the switch on
+    /// dropped its reason and never started its auto-reset clock.
+    #[test]
+    fn the_kill_switch_follows_its_configuration() {
+        let req = SafetyRequest::new();
+        let killed = |reason: &str| {
+            Err(SafetyViolation::KillSwitchActive {
+                reason: reason.to_string(),
+            })
+        };
+
+        // Off → on through an update stops admission, with the reason.
+        let enforcer = SafetyEnforcer::new();
+        let mut envelope = enforcer.envelope();
+        envelope.kill_switch.enabled = true;
+        envelope.kill_switch.reason = Some("maintenance".into());
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.check(&req), killed("maintenance"));
+
+        // On → off through an update admits again.
+        let mut envelope = enforcer.envelope();
+        envelope.kill_switch.enabled = false;
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.check(&req), Ok(()));
+
+        // A runtime kill shows in the reported envelope, so a
+        // read-modify-write of other settings keeps it.
+        enforcer.kill("operator");
+        let mut envelope = enforcer.envelope();
+        assert!(envelope.kill_switch.enabled);
+        assert_eq!(envelope.kill_switch.reason.as_deref(), Some("operator"));
+        envelope.rate_limits.global_rpm += 1;
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.check(&req), killed("operator"));
+
+        // Constructed on: the configured reason is reported...
+        let mut envelope = SafetyEnvelope::default();
+        envelope.kill_switch.enabled = true;
+        envelope.kill_switch.reason = Some("configured".into());
+        let enforcer = SafetyEnforcer::with_envelope(envelope.clone());
+        assert_eq!(enforcer.check(&req), killed("configured"));
+
+        // ...and the auto-reset clock runs from construction.
+        envelope.kill_switch.auto_reset_secs = Some(0);
+        let enforcer = SafetyEnforcer::with_envelope(envelope);
+        assert_eq!(enforcer.check(&req), Ok(()));
+        assert!(!enforcer.is_killed());
     }
 
     #[test]
