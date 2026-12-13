@@ -35,9 +35,11 @@ Example::
                                         payment_profile="production",
                                         a2a_purchase_path="state/a2a-purchases.json")
     env = json.loads(gateway.prepare_task(provider_node_id, "summarize", prompt))
-    prepared = json.dumps(env["prepared"])
-    gateway.purchase_task(prepared)
-    gateway.submit_task(prepared)
+    if env["status"] == "ok":  # `busy` / `rejected` carry no document
+        prepared = json.dumps(env["prepared"])
+        bought = json.loads(gateway.purchase_task(prepared))
+        if bought["status"] == "paid":
+            gateway.submit_task(prepared)
 """
 
 from __future__ import annotations

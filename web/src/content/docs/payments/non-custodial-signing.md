@@ -39,6 +39,12 @@ The Rust trait says it plainly — an address to pay from, and one method per ty
 document. Nothing takes `&[u8]`:
 
 ```rust
+use async_trait::async_trait;
+use net_payments::flow::signer::SignerError;
+use net_payments::x402::schemes::exact_svm::SvmTransferIntent;
+use net_payments::x402::schemes::exact_xrpl::XrplPaymentIntent;
+use serde_json::Value;
+
 #[async_trait]
 pub trait SchemeSigner: Send + Sync {
     /// The payer address this signer controls.
