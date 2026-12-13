@@ -633,6 +633,7 @@ export default async function DocPage({ params }: PageProps) {
             format="md"
             baseDir={lensInPath ? slug.slice(0, -1) : folder.slug}
             path={pagePath}
+            language={resolved.kind === "boundary" ? "c" : lens}
           />
           {parity ? (
             <ParityRow

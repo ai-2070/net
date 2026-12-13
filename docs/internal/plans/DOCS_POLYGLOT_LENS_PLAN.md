@@ -148,6 +148,181 @@ at all: `addFolder` pushed a folder entry only for folders with a README, and an
 adaptive page has `_shared.md`, so `start/install` had been absent from every
 reading order since Phase 3.
 
+**Phase 5, first pass (2026-12-13)** — seven pages off the pending allowlist
+(28 → 21): `start/quickstart` and the self-serve path, `guides/event-bus`,
+`nrpc`, `discover-and-invoke`, `private-capabilities`, `durable-logs`,
+`mesh-streams`. 54 Rust snippets now sit beside 52 TypeScript, 52 Python and 49 Go
+versions; the missing ones are declared absences (no shard targeting in the
+TypeScript and Python `poll`, no shard scaling outside Rust, no Go batched
+append, subscribe iterator, capability-targeted call or retry helper).
+
+**This pass departs from D2 for guide-shaped pages, by owner decision.** These
+pages are not composed. Adjacent fences in different languages render as one
+tabbed block that follows the dock (`web/src/lib/rehype-code-groups.ts`,
+`CodeGroup.tsx`; convention in `web/README.md`). Composition appends one
+per-language block to a universal body, and a guide weaves ten snippets through
+its prose, each under the sentence that explains it. D2's objections to tabs
+were about switching *prose* (duplicate heading slugs, a TOC entry per
+language, link targets the checker cannot validate, a move to `.mdx`); here only
+code switches, the file stays `.md`, and none of them arise. Composition stays
+the mechanism for pages whose language-specific part is one block. A group that
+lacks the reader's language says so above the code rather than showing another
+binding's unannounced.
+
+`check-spine-symbols.py` gained an `inline:` section — 505 symbols across the
+seven pages, each required to appear inside a fence of its own language, with
+three new planted-defect cases. The checker and its `--self-test` were run on the
+change and pass: every planted defect, the three `inline:` ones included, is
+reported, and the unmodified manifest passes. Evidence level is still
+`source-match`: nothing here was compiled or run except the quickstart's Rust,
+which CI already builds.
+
+Found en route, the same shape as Phase 4's findings — prose written from the
+Rust original and never checked against the binding: `listTools(rpc)` and
+`list_tools(node)` where the argument is the other handle; "Go has no watch
+iterator" when `WatchTools` exists; org snippets importing from the binding
+packages rather than the SDKs; "the codec is JSON everywhere" when Python's and
+Go's streaming verbs are bytes; a filter DSL described as covering numeric
+comparison and semver when it has equality and three combinators; a Python
+`cancel=` keyword that is an options-dict entry; tool registration described as
+announcing the tool in every binding when only Rust's does. And on
+`durable-logs`, three false statements about the core itself: retention does not
+run on append, a sweep compacts disk in the same step, and the opening snippet
+could not open a persistent file without a base directory. One of these is a
+product gap, not a docs defect: **TypeScript, Python and Go accept retention
+caps but expose no sweep call**, so on those bindings a cap is enforced only by
+replication's evict-oldest path. (Closed in *Follow-ups closed* below; product
+gaps this work finds and does not close are tracked under *Open items →
+Product gaps found by the docs work*.)
+
+**Phase 5, second pass (2026-12-13)** — nine more pages off the allowlist
+(21 → 12). Eight converted with inline groups: `guides/dataforts`,
+`agent-to-agent`, `task-lifecycle`, `recover-failed-workflow`, `gang-scheduler`,
+and `payments/billing`, `non-custodial-signing`, `spend-policy-and-approvals`.
+`payments/failure-schematic` carries no SDK code — it documents a wire object —
+so it is reclassified `universal` rather than converted. The `inline:` symbol
+set grows by the eight pages; the checker and its self-test are unchanged.
+
+Go is absent from every payments and A2A group because it has no such surface,
+and each page says so once. The pass's sharper finding is the reverse of that:
+**the Rust snippets were not the trustworthy column.** Two of the three on
+`task-lifecycle` called signatures that have never existed (`fan_out(&wf,
+parent_id, &shards)`, `TriggerEngine::new(&wf)?`, a `Join::Ready` variant);
+`dataforts` serialized a `BlobRef` that derives no serde, and documented
+`net-blob` flags the binary does not have; `non-custodial-signing` moved a
+wallet out of an `Fn` closure; `agent-to-agent` awaited a synchronous function.
+Converting a page is the only time anyone opens the source beside it, which is
+an argument for finishing the allowlist on correctness grounds alone.
+
+Corrected outside the converted pages, from the same reading: the TypeScript
+errors page passed the retry and hedge policy in the options slot and built
+`HedgePolicy` from two keys it does not have; the Go errors page said retry,
+hedge and breaker helpers "apply as in the other bindings" when Go has none,
+and the Go invoke page denied a `cancelled` kind and a `Status` field that both
+exist.
+
+**Phase 5, third pass (2026-12-13)** — the allowlist is empty (12 → 0, `max: 0`).
+Seven converted with inline groups: `guides/cortex-folds`,
+`daemons-and-placement`, `continuity-and-migration`, `netdb-queries`,
+`troubleshooting`, `tutorials/distributed-daemon`,
+`agent-briefs/build-a-recoverable-capability`. Three are `universal` — operator
+or CLI pages with no per-binding step (`production-deployment`, whose one snippet
+is Rust-only shard scaling, and the two CLI agent briefs). Two tutorials are
+`sdk_native`: `event-sourced-service` and `fleet-telemetry` both turn on a
+user-defined `RedexFold`, which no binding exposes, and a tutorial that drops a
+language halfway is worse than one that says at the top who it is for.
+
+**The custom fold is the widest remaining parity gap.** TypeScript, Python and
+Go get the built-in tasks, memories and workflow adapters and NetDB over them;
+none can define a fold. It accounts for both Rust-only tutorials and the
+Rust-only half of `cortex-folds`. The others found here are narrower: no runtime
+shard scaling, no lifecycle or aggregator daemons, no continuity proofs outside
+Rust; no placement filter or capability-declaring daemon in Go.
+
+Three corrections this pass change advice rather than spelling, each checked in
+the core before it was kept. **Backpressure:** `DropNewest` and `Sample` were
+documented as silent on three pages; both fail the ingest call, and the default
+`DropOldest` is the only mode that loses data without telling the producer.
+**Standby failover:** the tutorial promised automatic promotion after three
+missed heartbeats; nothing wires the failure detector to a group, the
+application calls `on_node_failure` or `promote`, and every member is
+registered in the spawning runtime. **Migration identity:** the page said the
+keypair travels out of band; by default it is sealed to the target and shipped
+with the snapshot.
+
+Left for the SDK, not the docs (closed below): `net_sdk.netdb.netdb_cm` passed
+`redex` positionally to `NetDb.open`, which is keyword-only and takes no redex,
+and its test monkeypatched `open` so it could not notice.
+
+**Follow-ups closed (2026-12-13).** Each with the test that holds it, and whether
+that test has been run:
+
+- `netdb_cm` takes `NetDb.open`'s keyword-only arguments.
+  `test_netdb_cm_closes_underlying_db` now stubs the binding's real signature and
+  `test_netdb_cm_takes_no_positional_manager` is new, both in
+  `sdk-py/tests/test_wrapper_modules.py`. Run: 12 passed, from
+  `net/crates/net/sdk-py` with
+  `PYTHONPATH=src python -m pytest tests/test_wrapper_modules.py -q` (the conftest
+  stubs the native module, so no wheel is needed).
+- The retention sweep is exposed per file and per manager in Node, Python, Go
+  and C, so a configured cap can be enforced outside Rust. Run and passing: the
+  C-ABI unit `sweep_retention_enforces_the_configured_cap`, Go's
+  `TestRedexSweepRetention` and `TestABIStabilityRetentionSweepMatchesRust`
+  against a `net.dll` built from the tree, and `check-ffi-exports.py` against that
+  artifact. Written and NOT run locally (no napi build or wheel on the authoring
+  host; CI is their first run): the two `sweepRetention` cases in
+  `sdk-ts/test/redex.test.ts` and the two `sweep_retention` cases in
+  `bindings/python/tests/test_redex.py`.
+- `durable-logs` shows the sweep in Rust, TypeScript, Python and Go. It has no C
+  example; the C call is documented in `net_cortex.h`.
+- The payments record no longer marks SDK-reachable operations `core-only`
+  (`capability_records.py --check` passes), and the `net-payments` and
+  `net-event-bus` skill references that contradicted the bindings are corrected
+  (`check-skill-refs.py` passes).
+
+**Review follow-ups (2026-12-13).** From the automated review of the PR, each
+checked against source before it was changed:
+
+- **A sweep reports a failed compaction.** The core gained
+  `try_sweep_retention` on the file and the manager; `sweep_retention` is now the
+  logging wrapper around it. The C, Go, Node and Python sweeps return that error
+  (`NET_ERR_REDEX`, `ErrRedex`, a rejection, `RedexError`) where they used to
+  report success with the cap unapplied. Held by
+  `sweep_retention_keeps_in_memory_state_when_disk_compact_fails`, which now
+  asserts the error from the file and from the manager and that the retry
+  applies the cap. Re-run at review time from `net/crates/net`:
+  `cargo nextest run --lib --features "$UNIT_FEATURES" --no-tests=fail --retries 0
+  -E 'test(/redex::/) | test(/sweep_retention/)'` (`UNIT_FEATURES` as in
+  ci.yml) — 524 passed.
+- **The symbol checker is stricter in three ways.** It reads fences by
+  container, so a four-column indented block no longer counts as a fence; it
+  matches whole names, not substrings; and it refuses a bare common word
+  (`close`, `start`, `Free`) on an `inline` row. 210 such names came off the
+  manifest. `--self-test` gained five fence shapes and two planted defects, and
+  passes.
+- **And in three more, from the second review.** A list item's continuation
+  line no longer ends the walk back to the item, so a fence under one is read
+  as a fence; qualified names (`A::b`) get the whole-name rule too; and `c` is a
+  lens on `inline:` rows, resolved against `net/crates/net/include/*.h` (refused
+  under `pages:`, where C has no fragments). Each change has a self-test case
+  that fails against the previous checker; `--self-test` also gained its first
+  must-pass row. Both `check-spine-symbols.py` and
+  `check-spine-symbols.py --self-test` pass.
+- **Docs corrected against source:** resource scoring is on by default
+  (`StandardPlacement`); a migration without identity transport FAILS on a target
+  that only called `expect_migration`; a re-placed standby is not promotable
+  until a sync; the tutorial fold is not idempotent; a Go stream's `Recv` can
+  return the `cancelled` kind for a caller's own cancel; `ErrMeshDbEnd` wraps
+  `ErrMeshDb`; live tail overflow can end the stream with no `Lagged`.
+- **Payments record:** paid-capability publishing is reachable from the SDK
+  factories' provider, so its Node and Python cells lose `core-only`; the Python
+  spend-policy cell is anchored to the gateway's `approve_payment`, not the
+  outbound 402 client.
+- **Not changed, with the reason:** the review asked for
+  `armAfterTask(1n, 'submit', 2n)` on `task-lifecycle`. The page imports
+  `TriggerEngine` from `@net-mesh/sdk`, whose methods take the action object the
+  page already passes; the three-argument form is the napi class underneath.
+
 ### Three findings from the spine
 
 **1. The universal share is lower than the plan predicted, and the predictor is
@@ -1245,6 +1420,40 @@ guide pages describing the same journey. Composition is a storage mechanism;
 
 Execution can start: **Phase 1A** (reading surface, chrome only) and **Phase 2**
 (records, harness, migration-aware checker) are signed and touch disjoint files.
+
+### Product gaps found by the docs work
+
+Converting a page means reading each binding for the call the prose names, so the
+work keeps finding surfaces a binding does not have. Those are product decisions,
+not docs defects, and the execution log is the wrong place to keep them: an entry
+there reads as history. They are tracked here until built or declined.
+
+- **Custom folds have no binding.** TypeScript, Python and Go get the built-in
+  tasks, memories and workflow adapters only. A user fold has to run across the
+  FFI boundary, so this needs a design (callback model, threading, error policy)
+  before an implementation. It is why two tutorials and half of `cortex-folds` are
+  Rust-only.
+- **CI does not execute the Go snippets of four families.** The typed
+  streaming, tool, org and gang-scheduler snippets on the converted pages are
+  checked against signatures only (`check-spine-symbols.py`, source-match). That
+  is mostly a gap in the docs' evidence, not in the bindings' tests:
+  `go/org_test.go` drives live org streaming calls
+  (`TestLiveGrantedStreamingFromAGeneratedScenario` and its five siblings) and
+  `go/mesh_rpc_*_test.go` the RPC streaming calls. Tools are covered only in
+  part: `go/tool_test.go` tests the surface without a mesh, and its header defers
+  the live `RegisterTool` / `CallTool` round-trip, so the documented live tool
+  calls have no Go test. The gang-scheduler island calls (`ReserveIsland` and
+  kin) have none at all (`grep -l Island go/*_test.go` finds none). Moving the
+  snippets into an example CI executes raises them from "the name exists" to "it
+  runs".
+- **A Go stream does not map the caller's own cancel.** Unary calls return
+  `ctx.Err()`; `RpcStream.Recv` returns the `cancelled` kind. The page documents
+  the difference; making `Recv` consistent is a binding change.
+- **`BatchesDispathed`** is a misspelled public field in `go/net.go`. Renaming it
+  breaks the Go API.
+
+Closed: the retention sweep outside Rust, and its silent success on a failed
+compaction (see the execution log).
 
 ### Two things worth watching, not blocking
 

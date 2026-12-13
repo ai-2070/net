@@ -169,15 +169,36 @@ def test_netdb_cm_closes_underlying_db() -> None:
     # Monkey-patch NetDb.open to return our stub.
     original_open = getattr(netdb.NetDb, "open", None)
     captured: list[_StubDb] = []
+    seen: list[dict[str, object]] = []
 
-    def fake_open(_redex: object, **_kwargs: object) -> _StubDb:
+    # The stub carries the pyo3 binding's real signature
+    # (`bindings/python/src/cortex.rs`, `PyNetDb::open`): keyword-only, no
+    # RedEX manager. The previous stub took `(_redex, **_kwargs)`, which is the
+    # shape the helper *sent* rather than the shape the binding *accepts*, so
+    # it passed while every real call raised TypeError.
+    def fake_open(
+        *,
+        origin_hash: int,
+        persistent_dir: object = None,
+        persistent: bool = False,
+        with_tasks: bool = False,
+        with_memories: bool = False,
+    ) -> _StubDb:
+        seen.append({
+            "origin_hash": origin_hash,
+            "persistent_dir": persistent_dir,
+            "persistent": persistent,
+            "with_tasks": with_tasks,
+            "with_memories": with_memories,
+        })
         db = _StubDb()
         captured.append(db)
         return db
 
     netdb.NetDb.open = fake_open  # type: ignore[method-assign,assignment]
     try:
-        with netdb.netdb_cm(object(), origin_hash=1, with_tasks=True):
+        with netdb.netdb_cm(origin_hash=1, persistent_dir="/tmp/x",
+                            with_tasks=True):
             pass
     finally:
         if original_open is not None:
@@ -187,6 +208,24 @@ def test_netdb_cm_closes_underlying_db() -> None:
 
     assert len(captured) == 1
     assert captured[0].close_calls == 1
+    assert seen == [{
+        "origin_hash": 1,
+        "persistent_dir": "/tmp/x",
+        "persistent": False,
+        "with_tasks": True,
+        "with_memories": False,
+    }]
+
+
+def test_netdb_cm_takes_no_positional_manager() -> None:
+    """A RedEX manager passed positionally is rejected by the helper itself,
+    not forwarded to a binding call that cannot take it."""
+    import pytest
+
+    netdb = importlib.import_module("net_sdk.netdb")
+    with pytest.raises(TypeError):
+        with netdb.netdb_cm(object(), origin_hash=1):  # type: ignore[misc]
+            pass
 
 
 def test_tasks_cm_closes_on_normal_exit_and_swallows_idempotent_close() -> None:

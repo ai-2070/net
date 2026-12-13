@@ -118,17 +118,26 @@ distinction the caller needs to decide whether to retry. The `code` must be in
 the application band `0x8000`–`0xFFFF` (the `NrpcTyped*` constants start at
 `0x8000`); a lower code is clamped and also surfaces as `Internal`.
 
-**On the caller side, Go does not give you the code and body as fields.**
-`RpcError` carries `Kind` (a coarse transport-level discriminator: `no_route`,
-`timeout`, `server_error`, `transport`, `codec_encode`, `codec_decode`,
-`capability_denied`, `unknown`) and `Message`. The application status and body
-arrive inside `Message`, so a Go caller that needs to branch on them has to parse
+**On the caller side, Go gives you the status code as a field and the body as
+text.** `RpcError` carries `Kind` (a coarse transport-level discriminator:
+`no_route`, `timeout`, `server_error`, `transport`, `codec_encode`,
+`codec_decode`, `capability_denied`, `cancelled`, `unknown`), `Message`, and
+`Status` — a `*uint16` holding the handler's status code on a `server_error`
+and nil for every other kind. The body
+arrives inside `Message`, so a Go caller that needs to branch on it has to parse
 the string. Rust preserves the structured shape.
 
-Go also has no `cancelled` kind. A context cancellation surfaces as Go's own
-`context.Canceled` or `context.DeadlineExceeded` from the call, not as an
-`RpcError` — so check the context error first and `errors.As` into `*RpcError`
-second.
+A cancellation you caused does not arrive as an `RpcError` from a unary call or
+from opening a stream. When the call's own context is done it surfaces as Go's
+`context.Canceled` or `context.DeadlineExceeded` — so check the context error
+first and `errors.As` into `*RpcError` second. The `cancelled` kind is what is
+left: a call cancelled from the mesh side, or torn down, while your context was
+still live.
+
+A stream already open is the exception. `RpcStream.Recv` does not consult the
+context, so cancelling it mid-stream can surface from `Recv` as an `*RpcError`
+with `Kind == "cancelled"`. In a receive loop, check `ctx.Err()` yourself
+before treating that kind as a mesh-side cancel.
 
 `TypedServe` already does this for you on a request that will not unmarshal: the
 caller gets `Application(NrpcTypedBadRequest)` with

@@ -9,14 +9,15 @@ Sits on top of the PyO3 binding at ``net._net``. Adds:
 Example::
 
     import net_sdk.netdb as netdb
-    import net_sdk.redex as redex
 
-    r = redex.Redex(persistent_dir="/var/lib/net/netdb")
-    with netdb.netdb_cm(r, origin_hash=0xDEADBEEF,
+    with netdb.netdb_cm(origin_hash=0xDEADBEEF,
+                        persistent_dir="/var/lib/net/netdb", persistent=True,
                         with_tasks=True, with_memories=True) as db:
-        db.tasks().create(1, "write plan", now_ns=1_000_000_000)
-        bundle = db.snapshot()
-        # …persist `bundle.encode()`…
+        tasks = db.tasks          # a property; None if not enabled
+        bundle = db.snapshot()    # bytes; persist them as they are
+
+A NetDb owns its RedEX manager: it builds one from ``persistent_dir``
+rather than taking one, so there is no manager argument.
 
 Snapshot bundles round-trip with the Rust + napi + Go bindings: a
 bundle captured here restores cleanly in any other binding.
@@ -25,13 +26,12 @@ bundle captured here restores cleanly in any other binding.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Iterator, Optional
 
 try:
     from net import (  # type: ignore[attr-defined]
         NetDb,
         NetDbError,
-        Redex,
     )
 except ImportError as e:  # pragma: no cover
     raise ImportError(
@@ -48,11 +48,30 @@ __all__ = [
 
 
 @contextmanager
-def netdb_cm(redex: Redex, **builder_kwargs: Any) -> Iterator[NetDb]:
-    """Open a NetDb and close it on scope exit. ``builder_kwargs``
-    forwards to the underlying builder: ``origin_hash``, ``persistent``,
-    ``with_tasks``, ``with_memories``."""
-    db = NetDb.open(redex, **builder_kwargs)
+def netdb_cm(
+    *,
+    origin_hash: int,
+    persistent_dir: Optional[str] = None,
+    persistent: bool = False,
+    with_tasks: bool = False,
+    with_memories: bool = False,
+) -> Iterator[NetDb]:
+    """Open a NetDb and close it on scope exit.
+
+    The arguments are those of ``NetDb.open``, and like it they are
+    keyword-only. This helper used to take a ``Redex`` as its first
+    positional argument and pass it on, which ``NetDb.open`` has never
+    accepted, so every call raised ``TypeError``. The parameters are
+    spelled out here, rather than forwarded as ``**kwargs``, so the two
+    signatures cannot drift apart unnoticed again.
+    """
+    db = NetDb.open(
+        origin_hash=origin_hash,
+        persistent_dir=persistent_dir,
+        persistent=persistent,
+        with_tasks=with_tasks,
+        with_memories=with_memories,
+    )
     try:
         yield db
     finally:

@@ -39,9 +39,21 @@
  *   a2aPurchasePath: 'state/a2a-purchases.json',
  * });
  * const env = await gateway.prepareTask(providerNodeId, 'summarize', prompt);
- * const prepared = a2aDocument(env, '/prepared');
- * const bought = JSON.parse(await gateway.purchaseTask(prepared)); // status only
- * await gateway.submitTask(prepared);
+ * if (JSON.parse(env).status === 'ok') { // `busy` / `rejected` carry no document
+ *   const prepared = a2aDocument(env, '/prepared');
+ *   let bought = JSON.parse(await gateway.purchaseTask(prepared)); // status only
+ *   for (let i = 0; bought.status === 'unknown' && i < 3; i++) {
+ *     // A lost reply: this re-sends the stored payload, it never buys twice.
+ *     bought = JSON.parse(await gateway.purchaseTask(prepared));
+ *   }
+ *   if (bought.status === 'paid') {
+ *     let sent = JSON.parse(await gateway.submitTask(prepared));
+ *     for (let i = 0; sent.status === 'retry' && i < 3; i++) {
+ *       // The purchase stays good: re-submit, never re-purchase.
+ *       sent = JSON.parse(await gateway.submitTask(prepared));
+ *     }
+ *   }
+ * }
  * ```
  *
  * @packageDocumentation

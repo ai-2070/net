@@ -118,11 +118,11 @@ use net_sdk::mesh_rpc_resilience::{
 };
 
 let resp: Resp = caller
-    .call_typed_with_retry(node_id, "svc", &req, opts, &RetryPolicy::default())
+    .call_typed_with_retry(node_id, "svc", &req, opts.clone(), &RetryPolicy::default())
     .await?;
 
 let resp: Resp = caller
-    .call_service_with_hedge("svc", &req, opts, &HedgePolicy::default())
+    .call_service_typed_with_hedge("svc", &req, opts, &HedgePolicy::default())
     .await?;
 
 let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());

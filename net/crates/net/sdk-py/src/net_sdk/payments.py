@@ -35,9 +35,21 @@ Example::
                                         payment_profile="production",
                                         a2a_purchase_path="state/a2a-purchases.json")
     env = json.loads(gateway.prepare_task(provider_node_id, "summarize", prompt))
-    prepared = json.dumps(env["prepared"])
-    gateway.purchase_task(prepared)
-    gateway.submit_task(prepared)
+    if env["status"] == "ok":  # `busy` / `rejected` carry no document
+        prepared = json.dumps(env["prepared"])
+        bought = json.loads(gateway.purchase_task(prepared))
+        for _ in range(3):
+            if bought["status"] != "unknown":
+                break
+            # A lost reply: this re-sends the stored payload, never buys twice.
+            bought = json.loads(gateway.purchase_task(prepared))
+        if bought["status"] == "paid":
+            sent = json.loads(gateway.submit_task(prepared))
+            for _ in range(3):
+                if sent["status"] != "retry":
+                    break
+                # The purchase stays good: re-submit, never re-purchase.
+                sent = json.loads(gateway.submit_task(prepared))
 """
 
 from __future__ import annotations

@@ -123,11 +123,13 @@ not from the opening.
 ```typescript
 import { RetryPolicy, HedgePolicy, CircuitBreaker } from '@net-mesh/core/mesh_rpc';
 
-await clientRpc.callWithRetry(nodeId, 'summarize', req,
+// Call options come fourth and the policy fifth; pass `undefined` for no options.
+await clientRpc.callWithRetry(nodeId, 'summarize', req, undefined,
   new RetryPolicy({ maxAttempts: 4, initialBackoffMs: 50 }));
 
-await clientRpc.callWithHedgeTo([nodeA, nodeB, nodeC], 'summarize', req,
-  new HedgePolicy({ maxParallel: 3, hedgeDelayMs: 50 }));
+// `hedges` is how many extra targets to try; `delayMs` is the wait before each.
+await clientRpc.callWithHedgeTo([nodeA, nodeB, nodeC], 'summarize', req, undefined,
+  new HedgePolicy({ hedges: 2, delayMs: 50 }));
 
 const breaker = new CircuitBreaker({ failureThreshold: 5, resetAfterMs: 1000 });
 await breaker.call(() => clientRpc.call(nodeId, 'summarize', req, { deadlineMs: 500 }));

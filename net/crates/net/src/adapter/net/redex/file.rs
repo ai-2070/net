@@ -1506,8 +1506,33 @@ impl RedexFile {
         }
     }
 
+    /// Run the retention policy, logging a failure instead of returning
+    /// it. For callers with nowhere to report to (a heartbeat tick, the
+    /// replication runtime's disk-pressure path); everything else should
+    /// call [`Self::try_sweep_retention`], which says whether the cap was
+    /// actually applied.
+    pub fn sweep_retention(&self) {
+        if let Err(e) = self.try_sweep_retention() {
+            tracing::warn!(
+                error = %e,
+                "redex sweep_retention: disk compaction failed; \
+                 in-memory state left untouched so reopen replays \
+                 a consistent picture rather than resurrecting \
+                 in-memory-only-evicted entries"
+            );
+        }
+    }
+
     /// Run the retention policy synchronously. Exposed so a background
     /// task (heartbeat loop) can drive it; no hot-path cost.
+    ///
+    /// # Errors
+    ///
+    /// Only a persistent file can fail: when compacting its on-disk
+    /// segments fails, the error is returned and NOTHING is evicted, in
+    /// memory or on disk, so the cap is still unapplied and the next
+    /// sweep retries. A heap-only file, a file with no cap, a closed
+    /// file and a file already within its caps all return `Ok`.
     ///
     /// # Disk I/O under parking_lot Mutex
     ///
@@ -1529,24 +1554,24 @@ impl RedexFile {
     /// appends) and out of scope here. Documented as a known
     /// performance trade-off so future profilers don't
     /// rediscover it as a "bug".
-    pub fn sweep_retention(&self) {
+    pub fn try_sweep_retention(&self) -> Result<(), RedexError> {
         let cfg = &self.inner.config;
         if cfg.retention_max_events.is_none()
             && cfg.retention_max_bytes.is_none()
             && cfg.retention_max_age_ns.is_none()
         {
-            return;
+            return Ok(());
         }
         let now = now_ns();
         let mut state = self.inner.state.lock();
         // PERSIST-06: a closed file's on-disk state is final (close
         // synced it); retention must not compact it afterwards.
         if self.inner.closed.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let drop = compute_eviction_count(&state.index, &state.timestamps, now, cfg);
         if drop == 0 {
-            return;
+            return Ok(());
         }
 
         // Determine the new segment base: first offset of the entry
@@ -1612,22 +1637,16 @@ impl RedexFile {
                 seq: surviving_index.first().map_or(next_seq_floor, |e| e.seq),
                 digest,
             });
-            if let Err(e) = disk.compact_to(
+            // On failure return before touching in-memory state, so
+            // reopen replays a consistent picture rather than
+            // resurrecting in-memory-only-evicted entries.
+            disk.compact_to(
                 &surviving_index,
                 &surviving_timestamps,
                 dat_base,
                 next_seq_floor,
                 anchor,
-            ) {
-                tracing::warn!(
-                    error = %e,
-                    "redex sweep_retention: disk compaction failed; \
-                     in-memory state left untouched so reopen replays \
-                     a consistent picture rather than resurrecting \
-                     in-memory-only-evicted entries"
-                );
-                return;
-            }
+            )?;
         }
 
         // Disk compaction succeeded (or no disk segment is
@@ -1686,6 +1705,7 @@ impl RedexFile {
         // `state` drops at the end of the function — all
         // subsequent appenders see the post-compaction layout.
         std::mem::drop(state);
+        Ok(())
     }
 
     /// Skip-ahead: drop every retained event with `seq < target_seq`
@@ -4124,7 +4144,12 @@ mod tests {
         // would still be evicted (drained to [3, 4]). Post-fix, the
         // in-memory state is left as [0, 1, 2, 3, 4] so reopen
         // replays a consistent picture.
-        f.sweep_retention();
+        // The failure is REPORTED, not only logged: a caller that
+        // swept and got `Ok` may assume the cap holds.
+        assert!(
+            f.try_sweep_retention().is_err(),
+            "a failed disk compaction must surface as an error"
+        );
 
         let post_sweep: Vec<u64> = f.inner.state.lock().index.iter().map(|e| e.seq).collect();
         assert_eq!(
@@ -4134,6 +4159,22 @@ mod tests {
              compaction fails — pre-fix this returned [3, 4] \
              because eviction was committed before the disk write"
         );
+
+        // The injected failure was one-shot: the retry applies the cap
+        // and says so, through the manager as well as the file.
+        f.inner
+            .disk
+            .as_ref()
+            .expect("persistent file must have a disk segment")
+            .arm_next_compact_failure();
+        assert!(
+            r.try_sweep_retention().is_err(),
+            "the manager sweep must report a file's failed compaction"
+        );
+        r.try_sweep_retention()
+            .expect("retry after the one-shot failure");
+        let retried: Vec<u64> = f.inner.state.lock().index.iter().map(|e| e.seq).collect();
+        assert_eq!(retried, vec![3, 4], "the retry must apply the cap");
 
         f.close().unwrap();
     }
@@ -4251,9 +4292,10 @@ mod tests {
     fn sweep_retention_must_use_build_then_swap() {
         let src = include_str!("file.rs");
 
-        // Locate `pub fn sweep_retention` and the next sibling
+        // Locate `pub fn try_sweep_retention` (the body; `sweep_retention`
+        // is a logging wrapper around it) and the next sibling
         // `fn ` after it — that's our scope.
-        let header = "pub fn sweep_retention(";
+        let header = "pub fn try_sweep_retention(";
         let start = src.find(header).expect("sweep_retention must exist");
         let body_start = start + header.len();
         let next_fn = src[body_start..]

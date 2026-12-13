@@ -54,9 +54,12 @@
 //! # }
 //! ```
 //!
-//! Today visibility enforcement covers `Visibility::SubnetLocal` and
-//! `Visibility::ParentVisible`. `Visibility::Exported` and multi-hop
-//! gateway routing are follow-ups; see
+//! Visibility enforcement covers `Visibility::SubnetLocal`,
+//! `Visibility::ParentVisible` and `Visibility::Exported`: the subscribe
+//! gate and the publish fan-out both consult the gateway's export table,
+//! so an `Exported` channel reaches only the subnets under its declared
+//! targets and is closed when it has none. Multi-hop gateway routing is a
+//! follow-up; see
 //! [`docs/internal/plans/SUBNET_ENFORCEMENT_PLAN.md`](../../../../../docs/internal/plans/SUBNET_ENFORCEMENT_PLAN.md).
 
 pub use net::adapter::net::subnet::{

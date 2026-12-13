@@ -54,17 +54,67 @@ spends require approval, `SpendProfile::DevTest` auto-allows the mock network
 under the limits. Neither profile lets a real network spend unless it's listed
 in `allowed_networks`.
 
+Editing limits is a Rust call. TypeScript and Python have no `configure`: they
+enforce whatever limits are already in the store. They name the same store and
+profile when they construct the capability gateway, with the profile as the
+string `production` (the default) or `dev_test` (`dev-test` and `devtest` are
+accepted aliases). Both bindings parse it with `SpendProfile::parse`, so any
+string it rejects is a construction error rather than a silent fallback, and so
+is a profile without a store path.
+
+```typescript
+import { createCapabilityGateway } from '@net-mesh/sdk';
+
+const gateway = createCapabilityGateway(node, {
+  paymentPolicyPath: spendPath,
+  paymentProfile: 'production',
+});
+```
+
+```python
+from net_sdk.payments import create_capability_gateway
+
+gateway = create_capability_gateway(
+    node,
+    payment_policy_path=spend_path,
+    payment_profile="production",
+)
+```
+
+Go has no payments surface.
+
 ### Approving a held quote
 
-When policy returns `RequiresPaymentApproval`, nothing has been spent and the
-pending record carries the quote's canonical bytes. Approval is an
-**operator-only** verb, deliberately reachable from a different surface than
-the flow that asked for it:
+When policy returns `RequiresPaymentApproval` (the gateway's `invoke` result
+carries it as the status `requires_payment_approval`, with the `quote_id`),
+nothing has been spent and the pending record carries the quote's canonical
+bytes. Approval is an **operator-only** verb, deliberately reachable from a
+different surface than the flow that asked for it:
 
 ```rust
 let policy = SpendPolicyEngine::new(&spend_path, SpendProfile::Production);
 let approved: bool = policy.approve(&quote_id).await?;
 ```
+
+```typescript
+// `gateway` is built with paymentPolicyPath, as above.
+const res = JSON.parse(await gateway.approvePayment(quoteId));
+const approved: boolean = res.status === 'ok' && res.changed;
+```
+
+```python
+import json
+
+# `gateway` is built with payment_policy_path, as above.
+res = json.loads(gateway.approve_payment(quote_id))
+approved = res["status"] == "ok" and res["changed"]
+```
+
+The result says whether a pending record moved to approved. Approving a quote
+id that has no pending record changes nothing and creates nothing. In
+TypeScript and Python the verb returns a JSON string and does not throw for a
+policy outcome: a gateway built without a store path answers with the status
+`no_payment_policy`.
 
 Re-running the flow after approval redeems the exact quote the human saw.
 Approving quote _X_ never authorizes a later quote _Y_, so a caller cannot get
@@ -119,6 +169,32 @@ around per-capability parallelism until the store backend changes.
 Approval mirrors the consent split. The engine (model-reachable) writes only a
 **pending** record when it returns _requires payment approval_. Moving a record
 to **approved** is an **operator-only** verb — the model must not approve its own
-future spending. The gateway exposes the operator verbs `approve` / `reject` /
-`pending` / `spent_today`; approval of quote _X_ authorizes _X_, never a later
-quote _Y_ (the pending record carries the quote's canonical bytes).
+future spending. Approval of quote _X_ authorizes _X_, never a later quote _Y_
+(the pending record carries the quote's canonical bytes).
+
+There are four operator verbs. In Rust they are `approve`, `reject`, `pending`
+and `spent_today` on `SpendPolicyEngine`. In TypeScript they are
+`approvePayment`, `rejectPayment`, `pendingPayments` and `spentToday` on the
+capability gateway, and in Python `approve_payment`, `reject_payment`,
+`pending_payments` and `spent_today`. All of them open the same shared store.
+Listing what is waiting and refusing one of them:
+
+```rust
+let waiting: Vec<String> = policy.pending().await?;
+let removed: bool = policy.reject(&quote_id).await?;
+```
+
+```typescript
+const waiting: string[] = JSON.parse(await gateway.pendingPayments()).pending;
+const removed: boolean = JSON.parse(await gateway.rejectPayment(quoteId)).changed;
+```
+
+```python
+import json
+
+waiting = json.loads(gateway.pending_payments())["pending"]
+removed = json.loads(gateway.reject_payment(quote_id))["changed"]
+```
+
+Rejecting removes the record, so a rejected quote is no longer pending and no
+longer approved.

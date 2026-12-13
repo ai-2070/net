@@ -56,9 +56,9 @@ if err != nil {
 defer node.Shutdown()
 ```
 
-Go takes the PSK as `PskHex` — a **64-character hex string**, matching Python and
-differing from the raw byte arrays Rust and TypeScript take. The field name says
-so, which is more than the other bindings do for theirs.
+Go takes the PSK as `PskHex` — a **64-character hex string**, as TypeScript and
+Python do. Only Rust takes the raw 32 bytes. The field name says so, which is
+more than the other bindings do for theirs.
 
 ### The handshake
 

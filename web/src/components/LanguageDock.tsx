@@ -1,16 +1,12 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { LANGUAGES, type Language } from "@/lib/docs-language";
+import {
+  LANGUAGE_LABEL as LABELS,
+  LANGUAGES,
+  type Language,
+} from "@/lib/docs-language";
 import { useLanguageStore } from "@/store/useLanguageStore";
-
-const LABELS: Record<Language, string> = {
-  rust: "Rust",
-  ts: "TypeScript",
-  python: "Python",
-  go: "Go",
-  c: "C",
-};
+import { usePickLanguage } from "@/store/usePickLanguage";
 
 // At 375px the five full labels overflow the bar and it becomes a horizontal
 // scroller — so the first pill, Rust, is the one that scrolls out of view. Only
@@ -30,7 +26,8 @@ const SHORT_LABELS: Partial<Record<Language, string>> = { ts: "TS" };
  * readings it NAVIGATES to the reader's language — the URL is the rendition, so
  * changing language changes page. On every other page it sets reader context:
  * the sidebar, the search ranking and prev/next all follow, and the next
- * adaptive page the reader opens will already be theirs.
+ * adaptive page the reader opens will already be theirs. On a page with inline
+ * code groups it also switches every group in place — see `CodeGroup`.
  *
  * The hrefs come from the page (see `RenditionLinks`) rather than from rewriting
  * the current path, because two URL shapes are live and one has holes — there is
@@ -43,17 +40,10 @@ const SHORT_LABELS: Partial<Record<Language, string>> = { ts: "TS" };
  * arrival, so C is separated by a rule and marked.
  */
 export function LanguageDock() {
-  const router = useRouter();
   const language = useLanguageStore((s) => s.language);
-  const setLanguage = useLanguageStore((s) => s.setLanguage);
   const renditions = useLanguageStore((s) => s.renditions);
   const adaptive = renditions !== null;
-
-  const pick = (l: Language) => {
-    setLanguage(l);
-    const href = renditions?.[l];
-    if (href) router.push(href);
-  };
+  const pick = usePickLanguage();
 
   const pill = (l: Language) => {
     const on = l === language;

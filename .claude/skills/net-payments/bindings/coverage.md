@@ -27,12 +27,22 @@ and `net-mesh-mcp`, and payments is not in that list. So there is no
 or git dependency). If an agent reads `crates:net-payments` → *not found* as
 "payments does not exist", that is the wrong conclusion; see `source-access.md`.
 
-**Node and Python payments are `core-only`, without exception.** Neither
-ergonomic wrapper carries any of it: `net/crates/net/sdk-ts/src/` and
-`net/crates/net/sdk-py/src/` contain no payments code at all. You cannot
-`import { PaymentEngine } from '@net-mesh/sdk'` — it is not there and never was.
-Import from `@net-mesh/core` and `net` respectively. There is also no separate
-`@net-mesh/payments` package, despite the name appearing in older prose.
+**In Node and Python the wrapper's payment code is factories that adapt
+handles.** `createPaymentProvider` / `createCapabilityGateway` in `@net-mesh/sdk`
+(`net/crates/net/sdk-ts/src/payments.ts`) and `create_payment_provider` /
+`create_capability_gateway` in `net_sdk` (`net/crates/net/sdk-py/src/net_sdk/payments.py`) take an SDK
+`MeshNode` and return the **native** provider and gateway. Every operation you
+reach through those two objects is therefore available from the wrapper, and its
+cell carries no mode. The same modules re-export a few native names, which differ
+by binding (`bindings.md` lists each), and add one handle-adapting function, the
+A2A org-caller setter, which picks the native slot by target type; none of it is
+payment logic. What is still
+`core-only` is what neither object gives you: the x402 envelope and carry
+helpers (`PaymentHttpClient`) and the facilitator verify/settle row. Publishing
+a paid capability is not on that list: `publishPaidTools` / `publish_paid_tools`
+is a method of the provider the factory returns. There is no `PaymentEngine` class in either wrapper, and no
+separate `@net-mesh/payments` package, despite the name appearing in older
+prose.
 
 ## How to read a cell
 
@@ -51,15 +61,15 @@ entirely ordinary. Filing it as `n/a` would tell a reader the gap is permanent.
 | Operation | Rust | Node / TS | Python | Go | C |
 |---|---|---|---|---|---|
 | x402 envelopes and carry | supported | supported · core-only | supported · core-only | not exposed | not exposed |
-| Provider — author pricing terms | supported | supported · core-only | supported · core-only | not exposed | not exposed |
-| Provider — publish a paid capability | supported | supported · core-only | supported · core-only | not exposed | not exposed |
-| Provider — gate an invocation | supported | supported · core-only | supported · core-only | not exposed | not exposed |
-| Provider — read billing | supported | supported · core-only | supported · core-only | not exposed | not exposed |
-| Caller — payment flow | supported | supported · core-only | supported · core-only | not exposed | not exposed |
-| Caller — spend policy and approval | supported | supported · core-only | supported · core-only | not exposed | not exposed |
+| Provider — author pricing terms | supported | supported | supported | not exposed | not exposed |
+| Provider — publish a paid capability | supported | supported | supported | not exposed | not exposed |
+| Provider — gate an invocation | supported | supported | supported | not exposed | not exposed |
+| Provider — read billing | supported | supported | supported | not exposed | not exposed |
+| Caller — payment flow | supported | supported | supported | not exposed | not exposed |
+| Caller — spend policy and approval | supported | supported | supported | not exposed | not exposed |
 | Facilitator — verify / settle | supported | supported · core-only | supported · core-only | not exposed | not exposed |
 | Verification tiers / chain checker | supported | not exposed | not exposed | not exposed | not exposed |
-| Signer boundary | supported | supported · core-only | supported · core-only | not exposed | not exposed |
+| Signer boundary | supported | supported | supported | not exposed | not exposed |
 | Canonical-encoding conformance | supported | supported | supported | supported · verify-only | not exposed |
 
 ## Evidence
@@ -74,7 +84,7 @@ entirely ordinary. Filing it as `n/a` would tell a reader the gap is permanent.
 | Provider — gate an invocation | `PaymentEngine` | `payment_provider` | `payment_provider` | — | — |
 | Provider — read billing | `publish_billing` | `read_billing` | `read_billing` | — | — |
 | Caller — payment flow | `CallerPaymentFlow` | `build_flow` | `build_flow` | — | — |
-| Caller — spend policy and approval | `SpendPolicyEngine` | `requires_payment_approval` | `collect_required` | — | — |
+| Caller — spend policy and approval | `SpendPolicyEngine` | `requires_payment_approval` | `approve_payment` | — | — |
 | Facilitator — verify / settle | `Facilitator` | `payment_http` | `fetch_paid` | — | — |
 | Verification tiers / chain checker | `ChainChecker` | — | — | — | — |
 | Signer boundary | `SchemeSigner` | `payment_signer` | `payment_signer` | — | — |
@@ -120,7 +130,7 @@ closed. That is all — it does not prove `supported`, and it deliberately does
 not infer absence from a missing symbol.
 
 The negative cells are the load-bearing content in this file, and they are
-editorial. They were established by reading: both wrapper trees grepped for
-payments and found empty, the C header set enumerated, and the Go module's only
+editorial. They were established by reading: both wrappers' `payments` modules
+read for what they adapt and re-export, the C header set enumerated, and the Go module's only
 payments file read in full. If you add a Go or C payments surface, this file is
 wrong until someone changes it — no check will notice.

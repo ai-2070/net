@@ -45,6 +45,49 @@ Add a term to `src/lib/keyword-links.ts`:
 The index that resolves a slug to its URL and title is `src/lib/doc-index.ts`;
 the renderer is `src/lib/remark-keyword-links.ts`.
 
+## Code in several languages
+
+Adjacent code fences in different SDK languages render as one tabbed block that
+follows the reader's language (the dock at the bottom of every docs page):
+
+````md
+```rust
+node.publish(&channel, payload).await?;
+```
+
+```python
+node.publish(channel, payload)
+```
+````
+
+- The convention is **adjacency**: nothing but blank lines between the fences.
+  A sentence between two fences makes them two blocks, and so does a titled
+  fence (one carrying `title="…"`), which always stands alone. There is no
+  wrapper element, so the source stays plain markdown.
+- Fences that count: `rust` / `rs`, `typescript` / `ts`, `python` / `py`, `go`,
+  `c`. Shell, TOML, JSON and `text` fences never join a group.
+- Two adjacent fences in the **same** language are two blocks, not one group.
+- Tab order is fixed (Rust, TypeScript, Python, Go, C) whatever order the
+  fences are written in.
+- **Leave a language out when its binding does not have the API.** A reader on
+  that language is told the snippet has no version for them and which one they
+  are looking at. Never fill the gap with a translation of another binding's
+  code.
+- Every SDK symbol a group names goes in `docs/data/spine-symbols.yaml` under
+  `inline:`, keyed by lens: `rust`, `typescript`, `python`, `go` or `c`.
+  `.github/scripts/check-spine-symbols.py` then requires it to exist in that
+  binding's source and to appear in a fence of that language. A `c` row resolves
+  against the shipped headers (`net/crates/net/include/*.h`), not the Rust behind
+  them, and is accepted under `inline:` only: C has no spine fragments.
+
+Use this for a guide whose snippets are woven through its prose. A page whose
+language-specific part is a single block (an install step, one helper) can
+instead be a folder with `_shared.md` and one fragment per language, which gives
+each language its own URL.
+
+The grouping pass is `src/lib/rehype-code-groups.ts`; the tabs are
+`src/components/CodeGroup.tsx`.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:
