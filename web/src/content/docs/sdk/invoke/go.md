@@ -136,7 +136,9 @@ from the mesh side, or torn down, while your context was still live.
 That holds for a unary call, for opening a stream, and for `RpcStream.Recv` on a
 server stream already open: a `Recv` your cancel wakes returns the context's
 error, and so does every `Recv` after it. It does not return `ErrStreamDone`,
-because a cancelled stream was cut short and is not a clean end.
+because a cancelled stream was cut short and is not a clean end. The reverse
+also holds: a context cancelled only after you `Close` the stream, or after it
+ended, cut nothing short, and `Recv` keeps returning `ErrStreamDone`.
 
 `TypedServe` already does this for you on a request that will not unmarshal: the
 caller gets `Application(NrpcTypedBadRequest)` with

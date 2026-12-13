@@ -1070,6 +1070,53 @@ type streamHandleGuard struct {
 	// its own, so without the cancel the deferred free — and the CANCEL
 	// on the wire — never happened (SDK audit 2026-10-11).
 	wake func()
+	// cause records the first thing that ended the call (a
+	// teardownCause), set once and never overwritten except by a clean
+	// end (see markEnded). It is written BEFORE the closing bit, so any
+	// op that sees the guard closing also sees why. Recv reads it rather
+	// than the caller's ctx: a ctx that fires after Close or after the
+	// stream ended did not truncate anything.
+	cause atomic.Int32
+}
+
+// teardownCause says what ended a streaming call; see
+// streamHandleGuard.cause.
+type teardownCause = int32
+
+const (
+	// teardownNone: the call is still live.
+	teardownNone teardownCause = iota
+	// teardownLocal: Close, Finish, Split or the finalizer.
+	teardownLocal
+	// teardownCtx: the caller's ctx fired and its watcher tore the call
+	// down.
+	teardownCtx
+	// teardownEnded: the call reached its terminal frame or a terminal
+	// mid-stream error on its own.
+	teardownEnded
+)
+
+// recordCause sets the teardown cause if none is recorded yet.
+func (g *streamHandleGuard) recordCause(c teardownCause) {
+	g.cause.CompareAndSwap(teardownNone, c)
+}
+
+// markEnded records a clean end. It overrides a cause recorded earlier: a
+// stream whose terminal frame arrived was delivered in full, whatever
+// teardown raced it.
+func (g *streamHandleGuard) markEnded() {
+	g.cause.Store(teardownEnded)
+}
+
+// markFailed records a terminal mid-stream error, unless a teardown cause
+// is already recorded (that teardown is what produced the error).
+func (g *streamHandleGuard) markFailed() {
+	g.recordCause(teardownEnded)
+}
+
+// tornDownByCtx reports whether the caller's ctx is what ended the call.
+func (g *streamHandleGuard) tornDownByCtx() bool {
+	return g.cause.Load() == teardownCtx
 }
 
 func newStreamHandleGuard(free func()) *streamHandleGuard {
@@ -1115,7 +1162,14 @@ func (g *streamHandleGuard) leave() {
 // caller wins). Frees immediately if no op is in flight, otherwise the
 // last op to leave() will. Never blocks.
 func (g *streamHandleGuard) requestFree() {
-	g.requestFreeWaking(true)
+	g.requestFreeWaking(true, teardownLocal)
+}
+
+// requestFreeByCtx is requestFree for the ctx-cancel watcher: it records
+// the caller's ctx as the teardown cause (if nothing else ended the call
+// first), so Recv can report ctx.Err() for it and only for it.
+func (g *streamHandleGuard) requestFreeByCtx() {
+	g.requestFreeWaking(true, teardownCtx)
 }
 
 // requestFreeQuiet is requestFree without the wake: for a terminal op
@@ -1125,10 +1179,15 @@ func (g *streamHandleGuard) requestFree() {
 // cancel, killing the very call the split halves now own (code review
 // 2026-10-11, GO-1).
 func (g *streamHandleGuard) requestFreeQuiet() {
-	g.requestFreeWaking(false)
+	g.requestFreeWaking(false, teardownLocal)
 }
 
-func (g *streamHandleGuard) requestFreeWaking(wake bool) {
+func (g *streamHandleGuard) requestFreeWaking(wake bool, cause teardownCause) {
+	// Cause first, closing bit second: whoever observes closing (a later
+	// enter, or the op the wake below returns) also observes the cause.
+	// When several requesters race, the first to record wins, which is
+	// the first to ask.
+	g.recordCause(cause)
 	for {
 		s := g.state.Load()
 		if s&1 != 0 {
@@ -1167,7 +1226,15 @@ func spawnCtxCancelWatcher(
 	watcherDone := make(chan struct{})
 	go func() {
 		<-watchCtx.Done()
-		guard.requestFree()
+		// watchCtx is also cancelled by the owner's Close / Split to stop
+		// this goroutine. Only the caller's own ctx counts as a ctx
+		// teardown; the owner already recorded its own cause before
+		// cancelling, so this is belt and braces.
+		if ctx.Err() != nil {
+			guard.requestFreeByCtx()
+		} else {
+			guard.requestFree()
+		}
 		close(watcherDone)
 	}()
 	return cancel, watcherDone
@@ -1270,18 +1337,22 @@ type RpcStream struct {
 	// SetFinalizer-free heap reuse).
 	watcherDone chan struct{}
 	// ctx is the context the stream was opened with, kept only so Recv can
-	// tell the caller's own cancellation from a mesh-side one (see
-	// streamRecvError). Nil for a stream opened without one.
+	// report ctx.Err() for a teardown the ctx caused (see streamRecvError).
+	// Whether it caused it is guard.cause, recorded at teardown, never
+	// ctx.Err() read later. Nil for a stream opened without one.
 	ctx context.Context
 }
 
-// streamRecvError classifies a failed Recv on a stream opened with ctx. A
-// cancellation while the caller's ctx is done is that ctx firing: surface
-// ctx.Err() so `errors.Is(err, context.Canceled)` works, exactly as the
-// unary paths (readCancellableResult) and stream construction
-// (streamConstructError) do. A cancellation ctx did not cause stays
-// RpcKindCancelled.
-func streamRecvError(ctx context.Context, err error) error {
+// streamRecvError classifies a failed Recv. A cancellation the caller's
+// ctx caused (its watcher recorded the teardown) surfaces as ctx.Err() so
+// `errors.Is(err, context.Canceled)` works, exactly as the unary paths
+// (readCancellableResult) and stream construction (streamConstructError)
+// do. A cancellation from anything else, including a Close that a later
+// ctx cancel merely followed, stays RpcKindCancelled.
+func streamRecvError(ctx context.Context, byCtx bool, err error) error {
+	if !byCtx {
+		return err
+	}
 	return streamConstructError(ctx, err)
 }
 
@@ -1428,12 +1499,15 @@ func (s *RpcStream) CallID() uint64 { return s.callID }
 // any non-nil error EXCEPT `ErrStreamDone`, the stream is closed
 // implicitly and further Recv returns `ErrStreamDone`.
 //
-// When the context the stream was opened with is done, Recv returns
-// that context's error (`context.Canceled` /
+// When the context the stream was opened with tears the stream down,
+// Recv returns that context's error (`context.Canceled` /
 // `context.DeadlineExceeded`), both for the Recv the cancellation woke
 // and for every Recv after it. It never reports `ErrStreamDone` for a
 // stream the caller's own context tore down: a cancelled stream is
-// truncated, and reading that as a clean end would hide the loss.
+// truncated, and reading that as a clean end would hide the loss. A
+// context that is cancelled only after Close, after the clean end, or
+// after a mid-stream error changes nothing: Recv keeps returning
+// `ErrStreamDone`.
 func (s *RpcStream) Recv() ([]byte, error) {
 	// enter()/leave() bracket the (blocking) cgo call WITHOUT holding
 	// a lock across it, so Close / the watcher can request teardown
@@ -1441,8 +1515,10 @@ func (s *RpcStream) Recv() ([]byte, error) {
 	// this op has left, so s.handle stays valid for the whole call.
 	if !s.guard.enter() {
 		// Torn down. If the caller's ctx did it, say so.
-		if s.ctx != nil && s.ctx.Err() != nil {
-			return nil, s.ctx.Err()
+		if s.ctx != nil && s.guard.tornDownByCtx() {
+			if err := s.ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		return nil, ErrStreamDone
 	}
@@ -1462,10 +1538,16 @@ func (s *RpcStream) Recv() ([]byte, error) {
 		copy(out, src)
 		return out, nil
 	case -6: // NET_RPC_ERR_STREAM_DONE — clean end
+		// Delivered in full: a ctx that fires from here on did not
+		// truncate anything.
+		s.guard.markEnded()
 		return nil, ErrStreamDone
 	case -2: // NET_RPC_ERR_CALL_FAILED — mid-stream error
 		msg := readCError(outErr)
-		return nil, streamRecvError(s.ctx, parseStreamError(s.orgErrors, msg))
+		// Terminal unless a teardown already explains it: either way a
+		// later ctx cancel must not rewrite the outcome.
+		s.guard.markFailed()
+		return nil, streamRecvError(s.ctx, s.guard.tornDownByCtx(), parseStreamError(s.orgErrors, msg))
 	default:
 		msg := readCError(outErr)
 		return nil, fmt.Errorf("net_rpc_stream_next returned %d: %s", int(code), msg)

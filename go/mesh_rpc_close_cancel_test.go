@@ -184,8 +184,72 @@ func TestMeshRpc_CtxCancelWakesAParkedStreamRecv(t *testing.T) {
 			} else if !errors.Is(again, context.Canceled) {
 				t.Fatalf("Recv after ctx cancel = %v, want context.Canceled", again)
 			}
+			if viaClose {
+				// The ctx going away after the Close did not truncate the
+				// stream; Close did. Recv must not start blaming the ctx
+				// (code review on PR #1585).
+				cancel()
+				if _, late := stream.Recv(); !errors.Is(late, ErrStreamDone) {
+					t.Fatalf("Recv after Close and a later ctx cancel = %v, want ErrStreamDone", late)
+				}
+			}
 			stream.Close()
 		})
+	}
+}
+
+// Code review on PR #1585: a stream that ended cleanly was delivered in
+// full. A ctx cancelled afterwards (the usual `defer cancel()` ordering, or
+// a deadline passing while the caller still holds the stream) tears the
+// handle down through the watcher, but Recv must keep reporting the clean
+// end, not context.Canceled.
+func TestMeshRpc_StreamRecvAfterCleanEndIgnoresALaterCtxCancel(t *testing.T) {
+	a, b, cleanup := meshHandshakePair(t)
+	defer cleanup()
+	rpcA, err := NewMeshRpc(a)
+	if err != nil {
+		t.Fatalf("NewMeshRpc(a): %v", err)
+	}
+	defer rpcA.Close()
+	rpcB, err := NewMeshRpc(b)
+	if err != nil {
+		t.Fatalf("NewMeshRpc(b): %v", err)
+	}
+	defer rpcB.Close()
+
+	serve, err := rpcB.ServeStreaming("audit.one.chunk", func(req []byte, sink *ResponseSinkSend) error {
+		return sink.Send(req)
+	})
+	if err != nil {
+		t.Fatalf("ServeStreaming: %v", err)
+	}
+	defer serve.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := rpcA.CallStreaming(ctx, b.NodeID(), "audit.one.chunk", []byte("x"), StreamOptions{})
+	if err != nil {
+		t.Fatalf("CallStreaming: %v", err)
+	}
+	defer stream.Close()
+	chunk, err := stream.Recv()
+	if err != nil || string(chunk) != "x" {
+		t.Fatalf("first Recv = %q, %v; want \"x\", nil", chunk, err)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, ErrStreamDone) {
+		t.Fatalf("Recv at the end = %v, want ErrStreamDone", err)
+	}
+
+	cancel()
+	// Let the watcher finish its teardown, so the next Recv meets a
+	// closed guard (the path that used to consult ctx.Err()).
+	select {
+	case <-stream.watcherDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ctx-cancel watcher did not run")
+	}
+	if _, err := stream.Recv(); !errors.Is(err, ErrStreamDone) {
+		t.Fatalf("Recv after the clean end and a later ctx cancel = %v, want ErrStreamDone", err)
 	}
 }
 
