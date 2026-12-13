@@ -4,7 +4,7 @@
 
 **Planned, 2026-12-13: a draft for review, not started.** This is the successor plan that [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) defers to under *Not in scope*. That plan took every High through Phases A–F. What remains is in [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md): the Mediums, the Lows, and the qualified entries whose severity or intent the audit left open. The decisions under *The design* need answers before Phase A.
 
-Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 ([`SUBP05_MIGRATION_HANDOFF_DESIGN.md`](SUBP05_MIGRATION_HANDOFF_DESIGN.md), PR #1583), NHS-02 and ANCHOR-01, which still need a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md). The SUBP-05 note is on branch `subp-05-design` until #1583 merges. Three gang Mediums are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
+Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 ([`SUBP05_MIGRATION_HANDOFF_DESIGN.md`](SUBP05_MIGRATION_HANDOFF_DESIGN.md), PR #1583), NHS-02 and ANCHOR-01, which still need a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md). The SUBP-05 note is on branch `subp-05-design` until #1583 merges. Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
 
 ## The gap
 
@@ -48,7 +48,7 @@ Most of these Mediums are one of five defects, repeated across subsystems. Each 
 
 ### Order and size
 
-- **Order:** 0, then A, B, C, D, E, F, G and H. A goes first because it bears on authority and money. B goes next because it bears on durable state. I and Q run beside the others. F1 waits on the guard plan's decisions.
+- **Order:** 0, then A, B, C, D, E, F, G and H. A goes first because it bears on authority and money. B goes next because it bears on durable state. I and Q run beside the others. F1 is the guard plan's work, and runs on its schedule.
 - **Size:** 230 Mediums and 15 Lows is about 245 commits, in about 20 PRs at ten to fifteen findings each. For scale: the remediation plan's Phases A–F landed most of its 86 Highs between 2026-11-28 and 2026-12-13. These fixes are smaller, but there are nearly three times as many.
 - **Parallel work:** phases touch disjoint code except where noted (B3 with the SUBP-05 work, F1 with the guard plan, D4 with NHS-02's eventual design). Two phases can run in separate worktrees.
 
@@ -129,8 +129,8 @@ These come first because each one bears on who may do what, or on money.
 
 | Slice | Findings | Proof |
 |---|---|---|
-| F1 | **GANG-04/05/06** | [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md), slices G1–G2. |
-| F2 | **GANG-07/08/11** | A rejected nonholder proposal leaves the owner's fence alone. A replayed `Started` cannot make a parked task `Running` without a claim. Process errors reach the lifecycle observer (GANG-11 also needs a decision on which errors are terminal). |
+| F1 | **GANG-04/05/06/07/08** | [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md): G2 (GANG-04/05), G3 (GANG-08), G4 (GANG-06) and G5 (GANG-07). The same plan takes the qualified GANG-10 (G5–G7), so it leaves Phase Q. |
+| F2 | **GANG-11** | Process errors reach the lifecycle observer (GANG-11 also needs a decision on which errors are terminal). |
 | F3 | **MOS-02/04/05/06/11** | Clean shutdown delivers accepted deferred actions. Suppression commits after delivery. The SDK dispatcher passes backpressure transitions. The maintenance deadline is enforced. Failure sequence allocation and publication are ordered. |
 | F4 | **MOS-07/08/09/10** | Reconciliation keeps maintenance draining. A rejected transition leaves the public mirror alone. An empty fallback name is not another daemon. Deferred actions are revalidated against changed intent. |
 | F5 | **AGG-01/02/03/06/07/11** | A partial delivery is retried. A later error keeps earlier query-state updates. Exported summary targets reach authorization. History eviction keeps the current value. Audience validation respects rule order. On-demand ticks do not hide a stalled publisher. |
@@ -177,9 +177,9 @@ Each fix is TypeScript in `browser-ts`, recorded in its CHANGELOG, with a vitest
 | GOFFI-04 | C5 |
 | STORE-10/11/15 | H1/H2 |
 
-### Phase Q: the qualified entries (93)
+### Phase Q: the qualified entries (92)
 
-The audit marked these qualified, potential, a known limitation or unconfirmed. Usually that means the behaviour is confirmed but the intent is not, or the trigger needs an unsupported or unusual setup. Each gets one of three outcomes, recorded in the audit:
+The audit marked these qualified, potential, a known limitation or unconfirmed. GANG-10, the 93rd, is in the guard plan. Usually that means the behaviour is confirmed but the intent is not, or the trigger needs an unsupported or unusual setup. Each gets one of three outcomes, recorded in the audit:
 
 - **Confirmed.** It becomes a finding in its area's phase, with the same rules.
 - **Contract.** The behaviour is intended. Document it where a caller will read it (rustdoc, the SDK docs), and add a test that pins it if none exists.
