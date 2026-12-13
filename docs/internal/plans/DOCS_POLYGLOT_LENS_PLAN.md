@@ -171,8 +171,11 @@ binding's unannounced.
 
 `check-spine-symbols.py` gained an `inline:` section — 505 symbols across the
 seven pages, each required to appear inside a fence of its own language, with
-three new planted-defect cases. Evidence level is still `source-match`: nothing
-here was compiled or run except the quickstart's Rust, which CI already builds.
+three new planted-defect cases. The checker and its `--self-test` were run on the
+change and pass: every planted defect, the three `inline:` ones included, is
+reported, and the unmodified manifest passes. Evidence level is still
+`source-match`: nothing here was compiled or run except the quickstart's Rust,
+which CI already builds.
 
 Found en route, the same shape as Phase 4's findings — prose written from the
 Rust original and never checked against the binding: `listTools(rpc)` and
@@ -188,7 +191,9 @@ run on append, a sweep compacts disk in the same step, and the opening snippet
 could not open a persistent file without a base directory. One of these is a
 product gap, not a docs defect: **TypeScript, Python and Go accept retention
 caps but expose no sweep call**, so on those bindings a cap is enforced only by
-replication's evict-oldest path.
+replication's evict-oldest path. (Closed in *Follow-ups closed* below; product
+gaps this work finds and does not close are tracked under *Open items →
+Product gaps found by the docs work*.)
 
 **Phase 5, second pass (2026-12-13)** — nine more pages off the allowlist
 (21 → 12). Eight converted with inline groups: `guides/dataforts`,
@@ -245,19 +250,64 @@ registered in the spawning runtime. **Migration identity:** the page said the
 keypair travels out of band; by default it is sealed to the target and shipped
 with the snapshot.
 
-Left for the SDK, not the docs: `net_sdk.netdb.netdb_cm` passes `redex`
-positionally to `NetDb.open`, which is keyword-only and takes no redex, and its
-test monkeypatches `open` so it cannot notice.
+Left for the SDK, not the docs (closed below): `net_sdk.netdb.netdb_cm` passed
+`redex` positionally to `NetDb.open`, which is keyword-only and takes no redex,
+and its test monkeypatched `open` so it could not notice.
 
-**Follow-ups closed (2026-12-13).** `netdb_cm` takes `NetDb.open`'s keyword-only
-arguments, with a test that stubs the binding's real signature. The retention
-sweep is exposed per file and per manager in Node, Python, Go and C, so a
-configured cap can be enforced outside Rust; `durable-logs` shows the call in
-every language. The payments record no longer marks SDK-reachable operations
-`core-only`, and the `net-payments` and `net-event-bus` skill references that
-contradicted the bindings are corrected. Still open: the custom fold has no
-binding, and the Go typed-streaming, tool, org and gang snippets have no Go
-test behind them.
+**Follow-ups closed (2026-12-13).** Each with the test that holds it, and whether
+that test has been run:
+
+- `netdb_cm` takes `NetDb.open`'s keyword-only arguments.
+  `test_netdb_cm_closes_underlying_db` now stubs the binding's real signature and
+  `test_netdb_cm_takes_no_positional_manager` is new, both in
+  `sdk-py/tests/test_wrapper_modules.py`. Run: 12 passed.
+- The retention sweep is exposed per file and per manager in Node, Python, Go
+  and C, so a configured cap can be enforced outside Rust. Run and passing: the
+  C-ABI unit `sweep_retention_enforces_the_configured_cap`, Go's
+  `TestRedexSweepRetention` and `TestABIStabilityRetentionSweepMatchesRust`
+  against a `net.dll` built from the tree, and `check-ffi-exports.py` against that
+  artifact. Written and NOT run locally (no napi build or wheel on the authoring
+  host; CI is their first run): the two `sweepRetention` cases in
+  `sdk-ts/test/redex.test.ts` and the two `sweep_retention` cases in
+  `bindings/python/tests/test_redex.py`.
+- `durable-logs` shows the sweep in Rust, TypeScript, Python and Go. It has no C
+  example; the C call is documented in `net_cortex.h`.
+- The payments record no longer marks SDK-reachable operations `core-only`
+  (`capability_records.py --check` passes), and the `net-payments` and
+  `net-event-bus` skill references that contradicted the bindings are corrected
+  (`check-skill-refs.py` passes).
+
+**Review follow-ups (2026-12-13).** From the automated review of the PR, each
+checked against source before it was changed:
+
+- **A sweep reports a failed compaction.** The core gained
+  `try_sweep_retention` on the file and the manager; `sweep_retention` is now the
+  logging wrapper around it. The C, Go, Node and Python sweeps return that error
+  (`NET_ERR_REDEX`, `ErrRedex`, a rejection, `RedexError`) where they used to
+  report success with the cap unapplied. Held by
+  `sweep_retention_keeps_in_memory_state_when_disk_compact_fails`, which now
+  asserts the error from the file and from the manager and that the retry
+  applies the cap. Run: the 542 Redex and sweep units pass.
+- **The symbol checker is stricter in three ways.** It reads fences by
+  container, so a four-column indented block no longer counts as a fence; it
+  matches whole names, not substrings; and it refuses a bare common word
+  (`close`, `start`, `Free`) on an `inline` row. 210 such names came off the
+  manifest. `--self-test` gained five fence shapes and two planted defects, and
+  passes.
+- **Docs corrected against source:** resource scoring is on by default
+  (`StandardPlacement`); a migration without identity transport FAILS on a target
+  that only called `expect_migration`; a re-placed standby is not promotable
+  until a sync; the tutorial fold is not idempotent; a Go stream's `Recv` can
+  return the `cancelled` kind for a caller's own cancel; `ErrMeshDbEnd` wraps
+  `ErrMeshDb`; live tail overflow can end the stream with no `Lagged`.
+- **Payments record:** paid-capability publishing is reachable from the SDK
+  factories' provider, so its Node and Python cells lose `core-only`; the Python
+  spend-policy cell is anchored to the gateway's `approve_payment`, not the
+  outbound 402 client.
+- **Not changed, with the reason:** the review asked for
+  `armAfterTask(1n, 'submit', 2n)` on `task-lifecycle`. The page imports
+  `TriggerEngine` from `@net-mesh/sdk`, whose methods take the action object the
+  page already passes; the three-argument form is the napi class underneath.
 
 ### Three findings from the spine
 
@@ -1356,6 +1406,31 @@ guide pages describing the same journey. Composition is a storage mechanism;
 
 Execution can start: **Phase 1A** (reading surface, chrome only) and **Phase 2**
 (records, harness, migration-aware checker) are signed and touch disjoint files.
+
+### Product gaps found by the docs work
+
+Converting a page means reading each binding for the call the prose names, so the
+work keeps finding surfaces a binding does not have. Those are product decisions,
+not docs defects, and the execution log is the wrong place to keep them: an entry
+there reads as history. They are tracked here until built or declined.
+
+- **Custom folds have no binding.** TypeScript, Python and Go get the built-in
+  tasks, memories and workflow adapters only. A user fold has to run across the
+  FFI boundary, so this needs a design (callback model, threading, error policy)
+  before an implementation. It is why two tutorials and half of `cortex-folds` are
+  Rust-only.
+- **No Go test behind four snippet families.** Typed streaming, tool, org and
+  gang-scheduler calls on the converted pages are verified against signatures
+  only. Moving them into an example CI executes raises them from "the name
+  exists" to "it runs".
+- **A Go stream does not map the caller's own cancel.** Unary calls return
+  `ctx.Err()`; `RpcStream.Recv` returns the `cancelled` kind. The page documents
+  the difference; making `Recv` consistent is a binding change.
+- **`BatchesDispathed`** is a misspelled public field in `go/net.go`. Renaming it
+  breaks the Go API.
+
+Closed: the retention sweep outside Rust, and its silent success on a failed
+compaction (see the execution log).
 
 ### Two things worth watching, not blocking
 
