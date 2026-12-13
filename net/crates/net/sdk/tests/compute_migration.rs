@@ -1689,3 +1689,56 @@ async fn every_cloned_waiter_sees_a_terminal_failure() {
         );
     }
 }
+
+/// MIG-03: a timed-out `wait_with_timeout` aborted the orchestrator record
+/// without recording why. That waiter returned its own `Err`, but a clone's
+/// plain `wait` then read "record gone + no recorded failure" as success for
+/// the same aborted operation. The timeout is recorded with the abort, as
+/// `cancel` does, so every waiter sees the failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timed_out_wait_fails_every_clone() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    // The target never answers, so the migration stays in flight.
+    source_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+
+    let identity = Identity::generate();
+    let handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn on source");
+    let mig = source_rt
+        .start_migration(
+            handle.origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+        )
+        .await
+        .expect("start_migration");
+
+    let timed = mig
+        .clone()
+        .wait_with_timeout(Duration::from_millis(200))
+        .await;
+    assert!(timed.is_err(), "the timed wait times out: {timed:?}");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), mig.wait())
+        .await
+        .expect("wait returns promptly");
+    assert!(
+        outcome.is_err(),
+        "a clone must not report the timed-out migration as completed: {outcome:?}"
+    );
+}

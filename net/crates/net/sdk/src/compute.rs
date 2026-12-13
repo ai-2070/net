@@ -2215,27 +2215,47 @@ impl MigrationHandle {
                     // `Complete` explicitly.
                     //
                     // Synchronous abort paths that bypass the
-                    // dispatcher (`wait_one_attempt`'s own timeout,
-                    // `start_migration_with`'s send-failure path)
-                    // return `Err` to the caller *before* the wait
-                    // loop can observe the None status, so they
-                    // don't trip this branch; `cancel()` records its
-                    // failure under the `recent_failures` lock in the
-                    // same critical section as the abort, so it is
-                    // caught above.
+                    // dispatcher record their failure under the
+                    // `recent_failures` lock in the same critical
+                    // section as the abort (`cancel()`, and this
+                    // loop's own timeout below, MIG-03), so a clone
+                    // waiting on the same operation catches it above.
+                    // `start_migration_with`'s send-failure path
+                    // returns `Err` before any handle exists.
                     return Ok(());
                 }
             }
             if let Some(d) = overall_deadline {
                 if tokio::time::Instant::now() >= d {
-                    let _ = self
-                        .runtime
-                        .inner
-                        .orchestrator
-                        .abort_migration(self.origin_hash, "timeout".into());
-                    return Err(DaemonError::Migration(MigrationError::StateFailed(
-                        format!("migration timed out in phase {:?}", current_phase),
-                    )));
+                    // Record the timeout in the same critical section that
+                    // drops the record, exactly as `cancel` does (MIG-03).
+                    // This waiter returns its own `Err`, but a clone's
+                    // plain `wait` read "record gone + no recorded failure"
+                    // as success for the same aborted operation. A reason
+                    // already recorded is kept; a record already gone
+                    // (finished or failed meanwhile) is left to the next
+                    // poll to report.
+                    let aborted = {
+                        let mut failures = self.runtime.inner.recent_failures.lock();
+                        let aborted = self
+                            .runtime
+                            .inner
+                            .orchestrator
+                            .abort_migration(self.origin_hash, "timeout".into())
+                            .is_ok();
+                        if aborted {
+                            failures.entry(self.origin_hash).or_insert_with(|| {
+                                MigrationFailureReason::StateFailed("migration timed out".into())
+                            });
+                        }
+                        aborted
+                    };
+                    if aborted {
+                        return Err(DaemonError::Migration(MigrationError::StateFailed(
+                            format!("migration timed out in phase {:?}", current_phase),
+                        )));
+                    }
+                    continue;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
