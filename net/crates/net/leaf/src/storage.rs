@@ -28,7 +28,8 @@
 //! | Store | Key | Value |
 //! |---|---|---|
 //! | `identity` | `"v1"` | `{ key: CryptoKey, iv: Uint8Array(12), blob: Uint8Array }` |
-//! | `leader` | `"generation"` | the generation as a decimal **string** |
+//! | `leader` | `"generation:<scope>"` | one leader scope's generation, as a decimal **string** |
+//! | `leader` | `"generation"` | the highest generation issued in the database (legacy) |
 //!
 //! The generation is a string because it is a `u64`: a JS number
 //! rounds above 2^53, and a fence that compared rounded generations
@@ -52,6 +53,23 @@
 //!   transactions over the same store, so two tabs acquiring the lock
 //!   in sequence cannot observe the same value — which is the whole
 //!   basis of the fence.
+//!
+//! # One generation per leader scope
+//!
+//! A generation counts the acquisitions of ONE Web Lock, so it is
+//! keyed by the lock's scope ([`crate::leader::scope_name`], or the
+//! page's `lockScope`). Two identities on one origin and database hold
+//! two locks and have two leaders at once. With one record between
+//! them, each acquisition moved the other leader's fence, and its next
+//! revalidation retired a healthy node (BUG_AUDIT_2026_11_14 LEAF-01).
+//!
+//! The database-wide `"generation"` record predates the scoping and
+//! still has a job. An acquisition starts from the larger of the
+//! scope's record and it, so a scope's first generation is above
+//! every one issued before the upgrade, and writes both. A tab still
+//! running the older code fences against the shared record, so it
+//! still stands down when the same identity's lock moves to a newer
+//! tab. The fence itself reads only the scope's record.
 //!
 //! Both then **await the transaction's `complete`**, and both
 //! propagate its `abort`. A `put` request's `success` is not a
@@ -96,8 +114,15 @@ const STORE_LEADER: &str = "leader";
 /// The identity record's key.
 const KEY_IDENTITY: &str = "v1";
 
-/// The generation record's key.
+/// The database-wide generation record's key: the only record before
+/// generations were scoped, and still the highest generation issued in
+/// the database. See the module docs.
 const KEY_GENERATION: &str = "generation";
+
+/// The generation record of one leader scope.
+fn scoped_generation_key(scope: &str) -> String {
+    format!("{KEY_GENERATION}:{scope}")
+}
 
 /// AES-GCM nonce length. 96 bits is the only IV length AES-GCM is
 /// specified for without an extra derivation step.
@@ -231,23 +256,28 @@ impl IdentityVault {
         awaited(get(&store, KEY_IDENTITY)?).await
     }
 
-    /// Read, increment, write **and commit** the generation inside
-    /// **one** `readwrite` transaction, and return the new value.
+    /// Read, increment, write **and commit** `scope`'s generation
+    /// inside **one** `readwrite` transaction, and return the new
+    /// value.
     ///
-    /// D2's acquisition step. Both requests are issued on the same
-    /// transaction and the second is issued from the first's
-    /// completion, which is what keeps the transaction alive across
-    /// them; nothing that is not an IndexedDB request is awaited in
-    /// between. The commit is then awaited, because the whole basis
-    /// of the fence is that no two acquisitions see the same number,
-    /// and a generation returned at the put's success can still roll
-    /// back and be handed out a second time.
-    pub async fn next_generation(&self) -> Result<u64> {
-        self.next_generation_observed(|_| {}).await
+    /// D2's acquisition step. The requests are issued on the same
+    /// transaction, each from the previous one's completion, which is
+    /// what keeps the transaction alive across them; nothing that is
+    /// not an IndexedDB request is awaited in between. The commit is
+    /// then awaited, because the whole basis of the fence is that no
+    /// two acquisitions see the same number, and a generation returned
+    /// at the put's success can still roll back and be handed out a
+    /// second time.
+    ///
+    /// The new value is one above the larger of `scope`'s record and
+    /// the database-wide one, and is written to both (see the module
+    /// docs).
+    pub async fn next_generation(&self, scope: &str) -> Result<u64> {
+        self.next_generation_observed(scope, |_| {}).await
     }
 
     /// [`Self::next_generation`], with the live transaction handed to
-    /// `inspect` after the put has been accepted and **before** the
+    /// `inspect` after the puts have been accepted and **before** the
     /// commit.
     ///
     /// The seam exists because that window is exactly where the
@@ -260,6 +290,7 @@ impl IdentityVault {
     /// would be testing its own code.
     pub async fn next_generation_observed(
         &self,
+        scope: &str,
         inspect: impl FnOnce(&IdbTransaction),
     ) -> Result<u64> {
         let tx = self
@@ -270,27 +301,29 @@ impl IdentityVault {
             .object_store(STORE_LEADER)
             .map_err(|e| storage_err("leader store", &e))?;
 
-        let current = decode_generation(&awaited(get(&store, KEY_GENERATION)?).await?)?;
-        let next = current.checked_add(1).ok_or_else(|| {
+        let scoped_key = scoped_generation_key(scope);
+        let scoped = decode_generation(&awaited(get(&store, &scoped_key)?).await?)?;
+        let shared = decode_generation(&awaited(get(&store, KEY_GENERATION)?).await?)?;
+        let next = scoped.max(shared).checked_add(1).ok_or_else(|| {
             LeafError::Identity("the leader generation counter is exhausted".into())
         })?;
-        awaited(
-            store
-                .put_with_key(
-                    &JsValue::from_str(&next.to_string()),
-                    &JsValue::from_str(KEY_GENERATION),
-                )
-                .map_err(|e| storage_err("put generation", &e))?,
-        )
-        .await?;
+        let value = JsValue::from_str(&next.to_string());
+        for key in [scoped_key.as_str(), KEY_GENERATION] {
+            awaited(
+                store
+                    .put_with_key(&value, &JsValue::from_str(key))
+                    .map_err(|e| storage_err("put generation", &e))?,
+            )
+            .await?;
+        }
         inspect(&tx);
         committed(tx, "the leader generation was not committed").await?;
         Ok(next)
     }
 
-    /// The generation currently recorded. `0` before any leader has
-    /// ever held the lock.
-    pub async fn current_generation(&self) -> Result<u64> {
+    /// `scope`'s current generation. `0` before any leader of that
+    /// scope has held its lock.
+    pub async fn current_generation(&self, scope: &str) -> Result<u64> {
         let tx = self
             .db
             .transaction_with_str(STORE_LEADER)
@@ -298,18 +331,19 @@ impl IdentityVault {
         let store = tx
             .object_store(STORE_LEADER)
             .map_err(|e| storage_err("leader store", &e))?;
-        decode_generation(&awaited(get(&store, KEY_GENERATION)?).await?)
+        decode_generation(&awaited(get(&store, &scoped_generation_key(scope))?).await?)
     }
 
     /// The storage half of the fence: refuse to act for a generation
-    /// that is not the one the store records.
+    /// that is not the one `scope`'s record holds.
     ///
     /// D2's "every follower **and the storage layer** reject" — a
     /// suspended tab that resumes still believes it holds generation
     /// *n* while the store has moved to *n+1*, and this is the check
-    /// that tells it so, typed.
-    pub async fn fence(&self, generation: u64) -> Result<()> {
-        let current = self.current_generation().await?;
+    /// that tells it so, typed. Another scope's acquisitions never
+    /// move it (LEAF-01).
+    pub async fn fence(&self, scope: &str, generation: u64) -> Result<()> {
+        let current = self.current_generation(scope).await?;
         if current == generation {
             return Ok(());
         }

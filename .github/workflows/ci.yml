@@ -7632,6 +7632,7 @@ jobs:
           a_permanent_serve_registration_refusal_reaches_the_page_without_a_retry_storm
           a_promotion_whose_backend_fails_reattaches_instead_of_stranding_the_tab
           a_promotion_whose_generation_transaction_fails_requeues_instead_of_stranding_the_tab
+          a_scopes_first_generation_starts_above_the_pre_scoping_record
           a_proxied_send_broadcasts_another_streams_terminal_event_instead_of_panicking
           a_retained_stream_handle_cannot_address_a_same_id_successor
           a_follower_owns_its_streams_independently_under_one_wire_id
@@ -7649,6 +7650,7 @@ jobs:
           an_attach_during_the_initial_backend_await_is_replayed
           an_explicitly_retired_leader_goes_quiet_at_its_peer_while_its_page_stays_alive
           an_unchanged_follower_announcement_keeps_the_published_union
+          one_scopes_acquisition_does_not_move_another_scopes_fence
           closing_a_promoting_tab_cancels_its_parked_bootstrap_and_frees_the_lock
           closing_a_tab_during_its_promotion_never_publishes_a_lock_holding_leader
           closing_the_leader_promotes_a_follower_fails_its_calls_and_restores_its_channels
@@ -7660,6 +7662,7 @@ jobs:
           the_wrapping_key_refuses_export
           two_concurrent_first_creations_converge_on_one_identity
           two_sessions_share_one_identity_without_evicting_each_other
+          two_scopes_leaders_on_one_database_both_survive_revalidation
           "
           CHECK="$GITHUB_WORKSPACE/.github/scripts/check-roster.py"
           # R14's production refusal: the anchor control plane does NOT
@@ -7684,7 +7687,7 @@ jobs:
             # this step.
             case "$suite" in
               wasm_leaf)       floor=16 ;;
-              wasm_leader)     floor=38 ;;
+              wasm_leader)     floor=41 ;;
               wasm_anchorless) floor=2  ;;
               # The leaf half. `leaf/src/rtc.rs` is
               # `#![cfg(target_arch = "wasm32")]` in its entirety, so
