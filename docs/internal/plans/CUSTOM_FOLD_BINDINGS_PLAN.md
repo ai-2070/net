@@ -342,8 +342,22 @@ green.
    - A JavaScript number cannot hold every i64, so a TypeScript row loses
      precision on an integer `sum` beyond `Number.MAX_SAFE_INTEGER`. The view's
      own total stays exact.
-4. **Go and C.** The C-ABI step carries headers, the Go mirror, both export
-   baselines and an ABI test in one commit.
+4. **Go and C.** **Done**, in one commit as the C-ABI rule requires.
+   - C: 19 `net_view_*` symbols in `src/ffi/cortex.rs`, declared in
+     `include/net_cortex.h` and its Go mirror, added to both export baselines.
+     Keys cross the ABI as a JSON array of strings, rows as JSON text, and a
+     missing row is the text `null`. A rejected config returns `-3` and, through
+     an optional `char** out_error`, the reason. No new error code.
+   - Go: `OpenView`, `OpenViewFromSnapshot` and `ViewAdapter` in `go/view.go`;
+     `Watch` is a channel of `json.RawMessage`, `nil` for an absent row.
+   - Tests: two Rust tests through the C entry points, `go/view_test.go`, and
+     `TestABIStabilityViewSurfaceMatchesRust`, which pins each symbol's arity
+     against the header and the Rust definition and its presence in both
+     baselines.
+   - Added to the core for this step: `ViewAdapter::poll_for_token`, which the
+     ABI's "timeout 0 polls" contract needs.
+   - No C example program calls the view yet, so the C column of the capability
+     record can only say `partial`.
 5. **Docs.** `guides/cortex-folds` gains the view in every language; the
    capability record splits "declarative view" and "custom fold" from "built-in
    folds".

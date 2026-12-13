@@ -67,6 +67,10 @@ use crate::adapter::net::cortex::tasks::{
     OrderBy as TasksOrderBy, Task, TaskStatus, TasksAdapter as InnerTasksAdapter, TasksFilter,
     TasksWatcher,
 };
+use crate::adapter::net::cortex::view::{
+    ViewAdapter as InnerViewAdapter, ViewConfig as InnerViewConfig,
+    ViewListOptions as InnerViewListOptions,
+};
 use crate::adapter::net::cortex::workflow::{
     fan_out as wf_fan_out, try_join as wf_try_join, Action as InnerWfAction, Join as InnerWfJoin,
     ShardGroup as InnerShardGroup, StatusCounts as WfStatusCounts, TaskStatus as WfTaskStatus,
@@ -4396,6 +4400,722 @@ pub fn _ffi_cortex_keep_alive() -> *mut c_void {
     ptr::null_mut()
 }
 
+// =========================================================================
+// Views — a keyed read model described as data
+// =========================================================================
+
+/// FFI handle wrapping an [`InnerViewAdapter`]. Same `HandleGuard`
+/// recipe as the other cortex handles.
+pub struct ViewAdapterHandle {
+    inner: ManuallyDrop<Arc<InnerViewAdapter>>,
+    guard: HandleGuard,
+}
+
+/// Hand an error message to the caller through an optional
+/// `char **`. The caller frees it with `net_free_string`.
+fn write_view_error(out_error: *mut *mut c_char, message: &str) {
+    if out_error.is_null() {
+        return;
+    }
+    let text = CString::new(message.replace('\0', " ")).unwrap_or_default();
+    unsafe {
+        *out_error = text.into_raw();
+    }
+}
+
+/// A row key from C: NULL (a view without a key) or a JSON array of
+/// strings.
+unsafe fn view_key_from_json(key_json: *const c_char) -> Result<Vec<String>, c_int> {
+    if key_json.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(text) = (unsafe { c_str_to_owned(key_json) }) else {
+        return Err(NetError::InvalidUtf8.into());
+    };
+    serde_json::from_str::<Vec<String>>(&text).map_err(|_| NetError::InvalidJson.into())
+}
+
+/// Shared front half of the two open calls: validate the pointers,
+/// decode the strings and parse the config.
+unsafe fn view_open_args(
+    redex: *mut RedexHandle,
+    channel: *const c_char,
+    config_json: *const c_char,
+    out_handle: *mut *mut ViewAdapterHandle,
+    out_error: *mut *mut c_char,
+) -> Result<(ChannelName, InnerViewConfig), c_int> {
+    if redex.is_null() || channel.is_null() || config_json.is_null() || out_handle.is_null() {
+        return Err(NetError::NullPointer.into());
+    }
+    unsafe {
+        *out_handle = ptr::null_mut();
+        if !out_error.is_null() {
+            *out_error = ptr::null_mut();
+        }
+    }
+    let (Some(channel), Some(config)) = (unsafe { c_str_to_owned(channel) }, unsafe {
+        c_str_to_owned(config_json)
+    }) else {
+        return Err(NetError::InvalidUtf8.into());
+    };
+    let channel = ChannelName::new(&channel).map_err(|e| {
+        write_view_error(out_error, &format!("invalid channel: {e}"));
+        NET_ERR_REDEX
+    })?;
+    let config = InnerViewConfig::from_json(&config).map_err(|e| {
+        write_view_error(out_error, &e.to_string());
+        c_int::from(NetError::InvalidJson)
+    })?;
+    Ok((channel, config))
+}
+
+fn view_handle_out(adapter: InnerViewAdapter, out_handle: *mut *mut ViewAdapterHandle) {
+    let handle = Box::new(ViewAdapterHandle {
+        inner: ManuallyDrop::new(Arc::new(adapter)),
+        guard: HandleGuard::new(),
+    });
+    unsafe {
+        *out_handle = Box::into_raw(handle);
+    }
+}
+
+/// Open a view on `channel`, replaying its history; returns once the
+/// view has caught up. `config_json` is the view description.
+///
+/// Returns `0` and writes `*out_handle`; `-3` (`NET_ERR_INVALID_JSON`)
+/// when the config is rejected; `NET_ERR_REDEX` for a bad channel
+/// name; `NET_ERR_CORTEX_FOLD` if the open itself failed. On any
+/// failure with a message, and when `out_error` is non-NULL,
+/// `*out_error` receives it (free with `net_free_string`); otherwise
+/// it is set to NULL. `out_error` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_adapter_open(
+    redex: *mut RedexHandle,
+    channel: *const c_char,
+    origin_hash: u64,
+    config_json: *const c_char,
+    persistent: c_int,
+    out_handle: *mut *mut ViewAdapterHandle,
+    out_error: *mut *mut c_char,
+) -> c_int {
+    let (channel, config) =
+        match unsafe { view_open_args(redex, channel, config_json, out_handle, out_error) } {
+            Ok(args) => args,
+            Err(code) => return code,
+        };
+    let redex = unsafe { &*redex };
+    let _op = match redex.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let cfg = RedexFileConfig::default().with_persistent(persistent != 0);
+    let redex_inner: Arc<InnerRedex> = Arc::clone(&redex.inner);
+    let result = block_on(async move {
+        InnerViewAdapter::open_with_config(&redex_inner, &channel, origin_hash, config, cfg).await
+    });
+    match result {
+        Ok(adapter) => {
+            view_handle_out(adapter, out_handle);
+            0
+        }
+        Err(e) => {
+            write_view_error(out_error, &e.to_string());
+            NET_ERR_CORTEX_FOLD
+        }
+    }
+}
+
+/// Open a view from a snapshot of the same channel, taken under the
+/// same config; replays only what was appended after it.
+///
+/// `state` / `state_len` are the bytes from [`net_view_snapshot`].
+/// `has_last_seq == 0` means the snapshot was taken before any event
+/// was folded and `last_seq` is ignored. Return codes and `out_error`
+/// are as for [`net_view_adapter_open`]; a snapshot taken under a
+/// different config returns `NET_ERR_CORTEX_FOLD` with a message.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_adapter_open_from_snapshot(
+    redex: *mut RedexHandle,
+    channel: *const c_char,
+    origin_hash: u64,
+    config_json: *const c_char,
+    persistent: c_int,
+    state: *const u8,
+    state_len: usize,
+    last_seq: u64,
+    has_last_seq: c_int,
+    out_handle: *mut *mut ViewAdapterHandle,
+    out_error: *mut *mut c_char,
+) -> c_int {
+    let (channel, config) =
+        match unsafe { view_open_args(redex, channel, config_json, out_handle, out_error) } {
+            Ok(args) => args,
+            Err(code) => return code,
+        };
+    if state.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let redex = unsafe { &*redex };
+    let _op = match redex.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let bytes: Vec<u8> = unsafe { std::slice::from_raw_parts(state, state_len) }.to_vec();
+    let last = (has_last_seq != 0).then_some(last_seq);
+    let cfg = RedexFileConfig::default().with_persistent(persistent != 0);
+    let redex_inner: Arc<InnerRedex> = Arc::clone(&redex.inner);
+    let result = block_on(async move {
+        InnerViewAdapter::open_from_snapshot(
+            &redex_inner,
+            &channel,
+            origin_hash,
+            config,
+            cfg,
+            &bytes,
+            last,
+        )
+        .await
+    });
+    match result {
+        Ok(adapter) => {
+            view_handle_out(adapter, out_handle);
+            0
+        }
+        Err(e) => {
+            write_view_error(out_error, &e.to_string());
+            NET_ERR_CORTEX_FOLD
+        }
+    }
+}
+
+/// Stop the view's fold task. The handle stays valid until
+/// [`net_view_adapter_free`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_adapter_close(handle: *mut ViewAdapterHandle) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    match view.inner.close() {
+        Ok(()) => 0,
+        Err(_) => NET_ERR_CORTEX_CLOSED,
+    }
+}
+
+/// Free a view handle. NULL-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_adapter_free(handle: *mut ViewAdapterHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // Quiesce in-flight ops before dropping inner; box leaked.
+    let h: &ViewAdapterHandle = unsafe { &*handle };
+    if h.guard.begin_free(FFI_HANDLE_FREE_DEADLINE) {
+        // SAFETY: drained; sole writable reference.
+        unsafe {
+            let inner = ManuallyDrop::take(&mut (*handle).inner);
+            drop(inner);
+        }
+    } else {
+        tracing::warn!(
+            "net_view_adapter_free: in-flight ops did not drain within deadline; \
+             leaking inner to avoid use-after-free"
+        );
+    }
+}
+
+/// Canonical hash of the view's channel, written to `*out_hash`: the
+/// `channel_hash` of every token for a write to this view.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_channel_hash(
+    handle: *mut ViewAdapterHandle,
+    out_hash: *mut u64,
+) -> c_int {
+    if handle.is_null() || out_hash.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    unsafe { *out_hash = view.inner.channel_hash() };
+    0
+}
+
+/// `1` while the view's fold is running, `0` after a close or after
+/// `"on_error": "stop"` halted it; a negative error code otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_is_running(handle: *mut ViewAdapterHandle) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    c_int::from(view.inner.is_running())
+}
+
+/// Append one event, given as JSON text. Writes its sequence to
+/// `*out_seq`. Returns `-3` (`NET_ERR_INVALID_JSON`) if the text is
+/// not JSON, `NET_ERR_CORTEX_CLOSED` after a close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_ingest(
+    handle: *mut ViewAdapterHandle,
+    payload_json: *const c_char,
+    out_seq: *mut u64,
+) -> c_int {
+    if handle.is_null() || payload_json.is_null() || out_seq.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let Some(payload) = (unsafe { c_str_to_owned(payload_json) }) else {
+        return NetError::InvalidUtf8.into();
+    };
+    match view.inner.ingest_json(&payload) {
+        Ok(seq) => {
+            unsafe { *out_seq = seq };
+            0
+        }
+        Err(crate::adapter::net::cortex::CortexAdapterError::Closed) => NET_ERR_CORTEX_CLOSED,
+        Err(crate::adapter::net::cortex::CortexAdapterError::Redex(RedexError::Encode(_))) => {
+            NetError::InvalidJson.into()
+        }
+        Err(_) => NET_ERR_CORTEX_FOLD,
+    }
+}
+
+/// The row at `key_json` (a JSON array of strings, one per key
+/// component; NULL for a view without a key). Writes the row as a
+/// JSON object, or the JSON text `null` when there is no such row.
+/// Caller frees `*out_json` with `net_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_get(
+    handle: *mut ViewAdapterHandle,
+    key_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_json.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    zero_out_json(out_json, out_len);
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let key = match unsafe { view_key_from_json(key_json) } {
+        Ok(k) => k,
+        Err(code) => return code,
+    };
+    write_json_out(&view.inner.get(&key), out_json, out_len)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ViewListJson {
+    #[serde(default)]
+    prefix: Vec<String>,
+    after: Option<Vec<String>>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ViewRowJson {
+    key: Vec<String>,
+    row: serde_json::Value,
+}
+
+/// Rows in key order, as a JSON array of `{"key":[...],"row":{...}}`.
+/// `options_json` is NULL for every row, or a JSON object with any of
+/// `prefix` (array of strings), `after` (array of strings: resume
+/// strictly after this key) and `limit` (integer). Caller frees
+/// `*out_json` with `net_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_list(
+    handle: *mut ViewAdapterHandle,
+    options_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_json.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    zero_out_json(out_json, out_len);
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let options: ViewListJson = if options_json.is_null() {
+        ViewListJson::default()
+    } else {
+        let Some(text) = (unsafe { c_str_to_owned(options_json) }) else {
+            return NetError::InvalidUtf8.into();
+        };
+        match serde_json::from_str(&text) {
+            Ok(o) => o,
+            Err(_) => return NetError::InvalidJson.into(),
+        }
+    };
+    let rows: Vec<ViewRowJson> = view
+        .inner
+        .list(&InnerViewListOptions {
+            prefix: options.prefix,
+            after: options.after,
+            limit: options.limit,
+        })
+        .into_iter()
+        .map(|r| ViewRowJson {
+            key: r.key,
+            row: r.row,
+        })
+        .collect();
+    write_json_out(&rows, out_json, out_len)
+}
+
+/// Number of rows, written to `*out_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_count(
+    handle: *mut ViewAdapterHandle,
+    out_count: *mut u64,
+) -> c_int {
+    if handle.is_null() || out_count.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    unsafe { *out_count = view.inner.count() as u64 };
+    0
+}
+
+/// The view's error counters as a JSON object with `applied`,
+/// `payload_errors`, `key_errors`, `type_errors`, `overflow_errors`,
+/// `cap_drops` and `last_error_seq` (integer or `null`). Caller frees
+/// `*out_json` with `net_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_stats(
+    handle: *mut ViewAdapterHandle,
+    out_json: *mut *mut c_char,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_json.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    zero_out_json(out_json, out_len);
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    write_json_out(&view.inner.stats(), out_json, out_len)
+}
+
+/// The view's config in canonical form (defaults filled in, keys
+/// sorted). Caller frees `*out_json` with `net_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_config_json(
+    handle: *mut ViewAdapterHandle,
+    out_json: *mut *mut c_char,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_json.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    zero_out_json(out_json, out_len);
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let text = view.inner.config().canonical_json();
+    let len = text.len();
+    let Ok(cs) = CString::new(text) else {
+        return NetError::Unknown.into();
+    };
+    unsafe {
+        *out_json = cs.into_raw();
+        *out_len = len;
+    }
+    0
+}
+
+/// Capture the view's state and the log position it reflects. Writes
+/// the bytes to `*out_bytes` / `*out_len` (free with
+/// [`net_view_free_snapshot`]), and the position to `*out_last_seq`
+/// with `*out_has_last_seq = 1`, or `*out_has_last_seq = 0` if no
+/// event had been folded yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_snapshot(
+    handle: *mut ViewAdapterHandle,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+    out_last_seq: *mut u64,
+    out_has_last_seq: *mut c_int,
+) -> c_int {
+    if handle.is_null()
+        || out_bytes.is_null()
+        || out_len.is_null()
+        || out_last_seq.is_null()
+        || out_has_last_seq.is_null()
+    {
+        return NetError::NullPointer.into();
+    }
+    unsafe {
+        *out_bytes = ptr::null_mut();
+        *out_len = 0;
+        *out_last_seq = 0;
+        *out_has_last_seq = 0;
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let (bytes, last_seq) = match view.inner.snapshot() {
+        Ok(s) => s,
+        Err(_) => return NET_ERR_CORTEX_FOLD,
+    };
+    let boxed: Box<[u8]> = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let slice_ptr: *mut [u8] = Box::into_raw(boxed);
+    unsafe {
+        *out_bytes = slice_ptr as *mut u8;
+        *out_len = len;
+        if let Some(seq) = last_seq {
+            *out_last_seq = seq;
+            *out_has_last_seq = 1;
+        }
+    }
+    0
+}
+
+/// Free the bytes from [`net_view_snapshot`]. NULL-safe. Pass the
+/// exact `(bytes, len)` pair the snapshot call returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_free_snapshot(bytes: *mut u8, len: usize) {
+    if bytes.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: paired with `Box::into_raw(Box<[u8]>)` in
+    // `net_view_snapshot`.
+    unsafe {
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(bytes, len);
+        drop(Box::from_raw(slice_ptr));
+    }
+}
+
+/// Wait until every event through `seq` has been folded.
+/// `timeout_ms == 0` waits without a deadline. Returns `0`,
+/// `NET_ERR_TIMEOUT`, or `NET_ERR_FOLD_STOPPED`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_wait_for_seq(
+    handle: *mut ViewAdapterHandle,
+    seq: u64,
+    timeout_ms: u32,
+) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let adapter: Arc<InnerViewAdapter> = Arc::clone(&view.inner);
+    block_on(async move {
+        let fut = adapter.wait_for_seq(seq);
+        if timeout_ms == 0 {
+            match fut.await {
+                Ok(()) => 0,
+                Err(_) => NET_ERR_FOLD_STOPPED,
+            }
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms as u64), fut)
+                .await
+            {
+                Ok(Ok(())) => 0,
+                Ok(Err(_)) => NET_ERR_FOLD_STOPPED,
+                Err(_) => NET_ERR_TIMEOUT,
+            }
+        }
+    })
+}
+
+fn view_token_code(result: Result<(), InnerWaitForTokenError>) -> c_int {
+    match result {
+        Ok(()) => 0,
+        Err(InnerWaitForTokenError::Timeout) => NET_ERR_TIMEOUT,
+        Err(InnerWaitForTokenError::WrongOrigin { .. }) => NET_ERR_WRONG_ORIGIN,
+        Err(InnerWaitForTokenError::WrongChannel { .. }) => NET_ERR_WRONG_CHANNEL,
+        Err(InnerWaitForTokenError::QueueFull) => NET_ERR_QUEUE_FULL,
+        Err(InnerWaitForTokenError::FoldStopped { .. }) => NET_ERR_FOLD_STOPPED,
+    }
+}
+
+/// Read-your-writes wait: returns `0` once the write the token names
+/// is visible to [`net_view_get`] / [`net_view_list`].
+/// `timeout_ms == 0` polls without waiting. See
+/// [`net_tasks_wait_for_token`] for the return codes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_wait_for_token(
+    handle: *mut ViewAdapterHandle,
+    origin_hash: u64,
+    channel_hash: u64,
+    seq: u64,
+    timeout_ms: u32,
+) -> c_int {
+    if handle.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let adapter: Arc<InnerViewAdapter> = Arc::clone(&view.inner);
+    let token = InnerWriteToken::new(origin_hash, channel_hash, seq);
+    if timeout_ms == 0 {
+        return view_token_code(adapter.poll_for_token(token));
+    }
+    let deadline = std::time::Duration::from_millis(timeout_ms as u64);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(async move { view_token_code(adapter.wait_for_token(token, deadline).await) })
+    }));
+    result.unwrap_or(NET_ERR_PANIC)
+}
+
+type ViewRowStream = BoxStream<'static, Option<serde_json::Value>>;
+
+/// FFI handle for a cursor following one row of a view.
+pub struct ViewWatchHandle {
+    stream: ManuallyDrop<TokioMutex<Option<ViewRowStream>>>,
+    guard: HandleGuard,
+}
+
+/// Follow the row at `key_json` (as for [`net_view_get`]). Writes a
+/// cursor to `*out_cursor`; read it with [`net_view_watch_next`] and
+/// free it with [`net_view_watch_free`]. The first read returns the
+/// row as it is now.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_watch(
+    handle: *mut ViewAdapterHandle,
+    key_json: *const c_char,
+    out_cursor: *mut *mut ViewWatchHandle,
+) -> c_int {
+    if handle.is_null() || out_cursor.is_null() {
+        return NetError::NullPointer.into();
+    }
+    unsafe {
+        *out_cursor = ptr::null_mut();
+    }
+    let view = unsafe { &*handle };
+    let _op = match view.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let key = match unsafe { view_key_from_json(key_json) } {
+        Ok(k) => k,
+        Err(code) => return code,
+    };
+    let adapter: Arc<InnerViewAdapter> = Arc::clone(&view.inner);
+    // `watch` spawns a task, so it has to run inside the runtime.
+    let stream: ViewRowStream = block_on(async move { adapter.watch(&key).boxed() });
+    let cursor = Box::new(ViewWatchHandle {
+        stream: ManuallyDrop::new(TokioMutex::new(Some(stream))),
+        guard: HandleGuard::new(),
+    });
+    unsafe {
+        *out_cursor = Box::into_raw(cursor);
+    }
+    0
+}
+
+/// Wait for the watched row to change. Writes the row as a JSON
+/// object, or the JSON text `null` when the row is absent or was
+/// deleted; caller frees `*out_json` with `net_free_string`.
+/// `timeout_ms == 0` waits without a deadline. Returns `0`,
+/// `NET_ERR_TIMEOUT`, or `NET_ERR_STREAM_ENDED` once the view has
+/// closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_watch_next(
+    cursor: *mut ViewWatchHandle,
+    timeout_ms: u32,
+    out_json: *mut *mut c_char,
+    out_len: *mut usize,
+) -> c_int {
+    if cursor.is_null() || out_json.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    zero_out_json(out_json, out_len);
+    let cursor = unsafe { &*cursor };
+    let _op = match cursor.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    block_on(async move {
+        let mut guard = cursor.stream.lock().await;
+        let Some(stream) = guard.as_mut() else {
+            return NET_ERR_STREAM_ENDED;
+        };
+        let next_fut = stream.next();
+        let outcome = if timeout_ms == 0 {
+            next_fut.await
+        } else {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(timeout_ms as u64),
+                next_fut,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => return NET_ERR_TIMEOUT,
+            }
+        };
+        match outcome {
+            Some(row) => write_json_out(&row, out_json, out_len),
+            None => {
+                *guard = None;
+                NET_ERR_STREAM_ENDED
+            }
+        }
+    })
+}
+
+/// Free a watch cursor. NULL-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_view_watch_free(cursor: *mut ViewWatchHandle) {
+    if cursor.is_null() {
+        return;
+    }
+    let h: &ViewWatchHandle = unsafe { &*cursor };
+    if h.guard.begin_free(FFI_HANDLE_FREE_DEADLINE) {
+        unsafe {
+            let stream = ManuallyDrop::take(&mut (*cursor).stream);
+            drop(stream);
+        }
+    } else {
+        tracing::warn!(
+            "net_view_watch_free: in-flight ops did not drain within deadline; \
+             leaking inner to avoid use-after-free"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Direct Rust-side coverage for the C FFI shims. The Go / Node
@@ -4426,6 +5146,287 @@ mod tests {
                 net_redex_file_free(handle);
             }
             rc
+        }
+    }
+
+    /// Take a JSON out-parameter as an owned string and free it.
+    fn take_json(p: *mut c_char) -> String {
+        assert!(!p.is_null());
+        let text = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+        unsafe { crate::ffi::net_free_string(p) };
+        text
+    }
+
+    fn view_open(
+        r: *mut RedexHandle,
+        channel: &str,
+        config: &str,
+    ) -> (c_int, *mut ViewAdapterHandle, Option<String>) {
+        let channel = CString::new(channel).unwrap();
+        let config = CString::new(config).unwrap();
+        let mut handle: *mut ViewAdapterHandle = ptr::null_mut();
+        let mut error: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            net_view_adapter_open(
+                r,
+                channel.as_ptr(),
+                7,
+                config.as_ptr(),
+                0,
+                &mut handle,
+                &mut error,
+            )
+        };
+        let message = (!error.is_null()).then(|| take_json(error));
+        (rc, handle, message)
+    }
+
+    fn view_ingest(v: *mut ViewAdapterHandle, payload: &str) -> u64 {
+        let payload = CString::new(payload).unwrap();
+        let mut seq = 0u64;
+        assert_eq!(unsafe { net_view_ingest(v, payload.as_ptr(), &mut seq) }, 0);
+        seq
+    }
+
+    fn view_get(v: *mut ViewAdapterHandle, key_json: Option<&str>) -> String {
+        let key = key_json.map(|k| CString::new(k).unwrap());
+        let key_ptr = key.as_ref().map_or(ptr::null(), |k| k.as_ptr());
+        let (mut out, mut len) = (ptr::null_mut(), 0usize);
+        assert_eq!(unsafe { net_view_get(v, key_ptr, &mut out, &mut len) }, 0);
+        let text = take_json(out);
+        assert_eq!(text.len(), len);
+        text
+    }
+
+    const VIEW_CONFIG: &str = r#"{"key":["/t","/id"],"fields":{
+        "n":{"op":"count"},"total":{"op":"sum","path":"/x"}},
+        "delete_when":{"path":"/gone","exists":true}}"#;
+
+    /// The whole view surface through its C entry points: open,
+    /// ingest, token wait, get / list / count / stats, watch, and a
+    /// snapshot that restores without re-applying anything.
+    #[test]
+    fn view_round_trips_through_the_c_abi() {
+        let r = redex();
+        let (rc, v, message) = view_open(r, "ffi/view/basic", VIEW_CONFIG);
+        assert_eq!((rc, message), (0, None));
+        assert_eq!(unsafe { net_view_is_running(v) }, 1);
+
+        let mut channel_hash = 0u64;
+        assert_eq!(unsafe { net_view_channel_hash(v, &mut channel_hash) }, 0);
+
+        // A poll (timeout 0) for a write that has not happened yet.
+        assert_eq!(
+            unsafe { net_view_wait_for_token(v, 7, channel_hash, 0, 0) },
+            NET_ERR_TIMEOUT
+        );
+
+        view_ingest(v, r#"{"t":"a","id":1,"x":40}"#);
+        view_ingest(v, r#"{"t":"a","id":2,"x":"bad"}"#);
+        let seq = view_ingest(v, r#"{"t":"a","id":1,"x":2}"#);
+        assert_eq!(
+            unsafe { net_view_wait_for_token(v, 7, channel_hash, seq, 5000) },
+            0
+        );
+        assert_eq!(
+            unsafe { net_view_wait_for_token(v, 8, channel_hash, seq, 5000) },
+            NET_ERR_WRONG_ORIGIN
+        );
+        assert_eq!(unsafe { net_view_wait_for_seq(v, seq, 5000) }, 0);
+
+        assert_eq!(view_get(v, Some(r#"["a","1"]"#)), r#"{"n":2,"total":42}"#);
+        assert_eq!(view_get(v, Some(r#"["a","9"]"#)), "null");
+        let bad_key = CString::new("not json").unwrap();
+        let (mut out, mut len) = (ptr::null_mut(), 0usize);
+        assert_eq!(
+            unsafe { net_view_get(v, bad_key.as_ptr(), &mut out, &mut len) },
+            c_int::from(NetError::InvalidJson)
+        );
+        assert!(out.is_null(), "a failed call leaves the out-param NULL");
+
+        let mut count = 0u64;
+        assert_eq!(unsafe { net_view_count(v, &mut count) }, 0);
+        assert_eq!(count, 2);
+
+        let options = CString::new(r#"{"prefix":["a"],"limit":1}"#).unwrap();
+        assert_eq!(
+            unsafe { net_view_list(v, options.as_ptr(), &mut out, &mut len) },
+            0
+        );
+        assert_eq!(
+            take_json(out),
+            r#"[{"key":["a","1"],"row":{"n":2,"total":42}}]"#
+        );
+        let unknown = CString::new(r#"{"prefx":["a"]}"#).unwrap();
+        assert_eq!(
+            unsafe { net_view_list(v, unknown.as_ptr(), &mut out, &mut len) },
+            c_int::from(NetError::InvalidJson),
+            "a misspelled option is rejected, not ignored"
+        );
+        assert_eq!(
+            unsafe { net_view_list(v, ptr::null(), &mut out, &mut len) },
+            0
+        );
+        assert_eq!(take_json(out).matches("\"key\"").count(), 2);
+
+        assert_eq!(unsafe { net_view_stats(v, &mut out, &mut len) }, 0);
+        let stats: serde_json::Value = serde_json::from_str(&take_json(out)).unwrap();
+        assert_eq!(stats["applied"], 3);
+        assert_eq!(stats["type_errors"], 1);
+        assert_eq!(stats["last_error_seq"], 1);
+
+        assert_eq!(unsafe { net_view_config_json(v, &mut out, &mut len) }, 0);
+        assert!(take_json(out).starts_with(r#"{"delete_when":"#));
+
+        // Watch one row: its current value, then a delete as `null`.
+        let key = CString::new(r#"["a","1"]"#).unwrap();
+        let mut cursor: *mut ViewWatchHandle = ptr::null_mut();
+        assert_eq!(unsafe { net_view_watch(v, key.as_ptr(), &mut cursor) }, 0);
+        assert_eq!(
+            unsafe { net_view_watch_next(cursor, 5000, &mut out, &mut len) },
+            0
+        );
+        assert_eq!(take_json(out), r#"{"n":2,"total":42}"#);
+        assert_eq!(
+            unsafe { net_view_watch_next(cursor, 20, &mut out, &mut len) },
+            NET_ERR_TIMEOUT
+        );
+
+        // Snapshot before the delete, so the restore has a tail to replay.
+        let (mut state, mut state_len) = (ptr::null_mut(), 0usize);
+        let (mut last_seq, mut has_last_seq) = (0u64, 0 as c_int);
+        assert_eq!(
+            unsafe {
+                net_view_snapshot(
+                    v,
+                    &mut state,
+                    &mut state_len,
+                    &mut last_seq,
+                    &mut has_last_seq,
+                )
+            },
+            0
+        );
+        assert_eq!((last_seq, has_last_seq), (seq, 1));
+
+        let gone = view_ingest(v, r#"{"t":"a","id":1,"gone":true}"#);
+        assert_eq!(unsafe { net_view_wait_for_seq(v, gone, 5000) }, 0);
+        assert_eq!(
+            unsafe { net_view_watch_next(cursor, 5000, &mut out, &mut len) },
+            0
+        );
+        assert_eq!(take_json(out), "null");
+
+        assert_eq!(unsafe { net_view_adapter_close(v) }, 0);
+        // The fold task winds down just after `close` returns.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unsafe { net_view_is_running(v) } != 0 {
+            assert!(std::time::Instant::now() < deadline, "fold still running");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        unsafe {
+            net_view_watch_free(cursor);
+            net_view_adapter_free(v);
+        }
+
+        // Restore under the same config, then under a different one.
+        let channel = CString::new("ffi/view/basic").unwrap();
+        let config = CString::new(VIEW_CONFIG).unwrap();
+        let mut restored: *mut ViewAdapterHandle = ptr::null_mut();
+        let mut error: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            net_view_adapter_open_from_snapshot(
+                r,
+                channel.as_ptr(),
+                7,
+                config.as_ptr(),
+                0,
+                state,
+                state_len,
+                last_seq,
+                has_last_seq,
+                &mut restored,
+                &mut error,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(error.is_null());
+        assert_eq!(view_get(restored, Some(r#"["a","1"]"#)), "null");
+        assert_eq!(view_get(restored, Some(r#"["a","2"]"#)), r#"{"n":1}"#);
+        unsafe { net_view_adapter_free(restored) };
+
+        let other = CString::new(r#"{"key":["/t","/id"],"fields":{"n":{"op":"count"}}}"#).unwrap();
+        let rc = unsafe {
+            net_view_adapter_open_from_snapshot(
+                r,
+                channel.as_ptr(),
+                7,
+                other.as_ptr(),
+                0,
+                state,
+                state_len,
+                last_seq,
+                has_last_seq,
+                &mut restored,
+                &mut error,
+            )
+        };
+        assert_eq!(rc, NET_ERR_CORTEX_FOLD);
+        assert!(restored.is_null());
+        assert!(take_json(error).contains("different view config"));
+
+        unsafe {
+            net_view_free_snapshot(state, state_len);
+            net_redex_free(r);
+        }
+    }
+
+    /// A rejected config says why, and leaves no handle behind.
+    #[test]
+    fn view_open_reports_why_a_config_was_rejected() {
+        let r = redex();
+        let (rc, v, message) = view_open(
+            r,
+            "ffi/view/bad",
+            r#"{"fields":{"n":{"op":"average","path":"/x"}}}"#,
+        );
+        assert_eq!(rc, c_int::from(NetError::InvalidJson));
+        assert!(v.is_null());
+        assert!(message.unwrap().contains("unknown op"));
+
+        // `out_error` is optional.
+        let channel = CString::new("ffi/view/bad").unwrap();
+        let config = CString::new("{}").unwrap();
+        let mut handle: *mut ViewAdapterHandle = ptr::null_mut();
+        let rc = unsafe {
+            net_view_adapter_open(
+                r,
+                channel.as_ptr(),
+                7,
+                config.as_ptr(),
+                0,
+                &mut handle,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, c_int::from(NetError::InvalidJson));
+        assert!(handle.is_null());
+
+        let (rc, v, _) = view_open(r, "ffi/view/ok", r#"{"fields":{"n":{"op":"count"}}}"#);
+        assert_eq!(rc, 0);
+        let not_json = CString::new("{not json").unwrap();
+        let mut seq = 0u64;
+        assert_eq!(
+            unsafe { net_view_ingest(v, not_json.as_ptr(), &mut seq) },
+            c_int::from(NetError::InvalidJson)
+        );
+        // A view without a key takes a NULL key.
+        let ok = view_ingest(v, "[1,2,3]");
+        assert_eq!(unsafe { net_view_wait_for_seq(v, ok, 5000) }, 0);
+        assert_eq!(view_get(v, None), r#"{"n":1}"#);
+        unsafe {
+            net_view_adapter_free(v);
+            net_redex_free(r);
         }
     }
 

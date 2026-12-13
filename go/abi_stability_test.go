@@ -780,6 +780,92 @@ func TestABIStabilityWriteTokenCarriesTheChannel(t *testing.T) {
 // unknownCodeKind is the forward-compat fallback kind, `unknown-<code>`.
 var unknownCodeKind = regexp.MustCompile(`^unknown-\d+$`)
 
+// TestABIStabilityViewSurfaceMatchesRust pins the declarative-view surface
+// (the net_view_* family) three ways: every symbol is declared in
+// go/net_cortex.h, defined in src/ffi/cortex.rs with the same number of
+// parameters, and listed in both export baselines. cgo checks only the
+// header, so a Rust parameter added or dropped would link and then read
+// garbage; and a symbol missing from a baseline fails the export check
+// only on the lane that builds that flavour.
+func TestABIStabilityViewSurfaceMatchesRust(t *testing.T) {
+	requireCrateTree(t)
+	src, err := os.ReadFile("../net/crates/net/src/ffi/cortex.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"net_view_adapter_open":               7,
+		"net_view_adapter_open_from_snapshot": 11,
+		"net_view_adapter_close":              1,
+		"net_view_adapter_free":               1,
+		"net_view_channel_hash":               2,
+		"net_view_is_running":                 1,
+		"net_view_ingest":                     3,
+		"net_view_get":                        4,
+		"net_view_list":                       4,
+		"net_view_count":                      2,
+		"net_view_stats":                      3,
+		"net_view_config_json":                3,
+		"net_view_snapshot":                   5,
+		"net_view_free_snapshot":              2,
+		"net_view_wait_for_seq":               3,
+		"net_view_wait_for_token":             5,
+		"net_view_watch":                      3,
+		"net_view_watch_next":                 4,
+		"net_view_watch_free":                 1,
+	}
+	h := parseHeader(t, "net_cortex.h")
+	declared := 0
+	for name := range h.fns {
+		if strings.HasPrefix(name, "net_view_") {
+			declared++
+			if _, ok := want[name]; !ok {
+				t.Errorf("%s is declared in go/net_cortex.h but not pinned here", name)
+			}
+		}
+	}
+	if declared != len(want) {
+		t.Errorf("go/net_cortex.h declares %d net_view_* functions, the pin table has %d", declared, len(want))
+	}
+	baselines := map[string]string{}
+	for _, name := range []string{"exports.baseline", "exports.shipped.baseline"} {
+		data, err := os.ReadFile("../net/crates/net/bindings/go/net-ffi/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baselines[name] = "\n" + strings.ReplaceAll(string(data), "\r\n", "\n")
+	}
+	for name, arity := range want {
+		params, ok := h.fns[name]
+		if !ok {
+			t.Errorf("%s is not declared in go/net_cortex.h", name)
+			continue
+		}
+		if got := strings.Count(params, ",") + 1; got != arity {
+			t.Errorf("%s: header declares %d parameters, want %d", name, got, arity)
+		}
+		def := regexp.MustCompile(`pub unsafe extern "C" fn ` + name + `\(([^)]*)\)`).FindStringSubmatch(string(src))
+		if def == nil {
+			t.Errorf("%s is not defined in src/ffi/cortex.rs", name)
+			continue
+		}
+		got := 0
+		for _, p := range strings.Split(def[1], ",") {
+			if strings.TrimSpace(p) != "" {
+				got++
+			}
+		}
+		if got != arity {
+			t.Errorf("%s: Rust definition takes %d parameters, want %d", name, got, arity)
+		}
+		for file, text := range baselines {
+			if !strings.Contains(text, "\n"+name+"\n") {
+				t.Errorf("%s is not listed in %s", name, file)
+			}
+		}
+	}
+}
+
 func TestABIStabilityAggregatorPreambleMatchesCanonicalHeader(t *testing.T) {
 	requireCrateTree(t)
 	canonical := parseHeader(t, "../net/crates/net/include/net.h")

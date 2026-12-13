@@ -390,6 +390,27 @@ impl ViewAdapter {
         self.inner.wait_for_token(token, deadline).await
     }
 
+    /// Non-blocking form of [`Self::wait_for_token`]: `Ok` if the
+    /// write is already visible, `Timeout` if not yet, and the same
+    /// refusals for a token from another origin or channel.
+    pub fn poll_for_token(&self, token: WriteToken) -> Result<(), WaitForTokenError> {
+        if token.origin_hash != self.origin_hash {
+            self.inner.note_wrong_origin();
+            return Err(WaitForTokenError::WrongOrigin {
+                token_origin: token.origin_hash,
+                adapter_origin: self.origin_hash,
+            });
+        }
+        self.inner.check_token_channel(&token)?;
+        match self.inner.applied_through_seq() {
+            Some(applied) if applied >= token.seq => Ok(()),
+            _ if !self.inner.is_running() => Err(WaitForTokenError::FoldStopped {
+                applied_through_seq: self.inner.applied_through_seq(),
+            }),
+            _ => Err(WaitForTokenError::Timeout),
+        }
+    }
+
     /// Serialize the view's state and the log position it reflects.
     /// The two are captured together, so [`Self::open_from_snapshot`]
     /// resumes without re-applying or missing an event.
@@ -777,6 +798,24 @@ mod tests {
             view.wait_for_token(foreign, Duration::from_millis(10))
                 .await,
             Err(WaitForTokenError::WrongOrigin { .. })
+        ));
+        assert!(matches!(
+            view.poll_for_token(foreign),
+            Err(WaitForTokenError::WrongOrigin { .. })
+        ));
+        // A poll never waits: not yet written is a timeout, and the
+        // same token is fine once the write has been folded.
+        assert_eq!(
+            view.poll_for_token(view.token(0)),
+            Err(WaitForTokenError::Timeout)
+        );
+        let seq = view.ingest(&json!({"tenant":"a","order":1})).unwrap();
+        view.wait_for_seq(seq).await.unwrap();
+        assert_eq!(view.poll_for_token(view.token(seq)), Ok(()));
+        let elsewhere = WriteToken::new(ORIGIN, view.channel_hash() ^ 1, seq);
+        assert!(matches!(
+            view.poll_for_token(elsewhere),
+            Err(WaitForTokenError::WrongChannel { .. })
         ));
         view.close().unwrap();
     }
