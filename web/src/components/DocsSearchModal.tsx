@@ -1,5 +1,6 @@
 "use client";
 
+import { Dialog } from "@base-ui/react/dialog";
 import {
   useCallback,
   useEffect,
@@ -257,24 +258,13 @@ export function DocsSearchModal() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Focus the input on open; reset state on close.
+  // Reset state on close. Focusing the input on open, Escape, outside-press
+  // dismissal, focus trapping and body scroll locking are the Base UI
+  // Dialog's.
   useEffect(() => {
-    if (open) {
-      const id = window.setTimeout(() => inputRef.current?.focus(), 0);
-      return () => window.clearTimeout(id);
-    }
+    if (open) return;
     setQuery("");
     setSelected(0);
-  }, [open]);
-
-  // Lock body scroll while the modal is open.
-  useEffect(() => {
-    if (!open) return;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = prev;
-    };
   }, [open]);
 
   useEffect(() => {
@@ -296,8 +286,6 @@ export function DocsSearchModal() {
     el?.scrollIntoView({ block: "nearest" });
   }, [selected, results.length]);
 
-  const close = useCallback(() => setOpen(false), []);
-
   const navigate = useCallback(
     (href: string) => {
       setOpen(false);
@@ -307,11 +295,6 @@ export function DocsSearchModal() {
   );
 
   function onInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      close();
-      return;
-    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelected((s) => Math.min(results.length - 1, s + 1));
@@ -329,120 +312,120 @@ export function DocsSearchModal() {
     }
   }
 
-  if (!open) return null;
-
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Search docs"
-      className="fixed inset-0 z-[200] flex items-start justify-center pt-[10vh] px-4"
-    >
-      <button
-        type="button"
-        aria-label="Close search"
-        onClick={close}
-        tabIndex={-1}
-        className="absolute inset-0 bg-bg/80 backdrop-blur-sm cursor-default"
-      />
-      <div className="relative w-full max-w-[640px] border border-line bg-bg-2 shadow-2xl flex flex-col max-h-[80vh]">
-        <div className="border-b border-line px-3 py-2 flex items-center gap-2 shrink-0">
-          <span
-            aria-hidden
-            className="font-mono text-[12px] text-accent shrink-0"
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="fixed inset-0 z-[200] bg-bg/80 backdrop-blur-sm" />
+        <Dialog.Viewport className="fixed inset-0 z-[200] flex items-start justify-center pt-[10vh] px-4">
+          <Dialog.Popup
+            aria-label="Search docs"
+            initialFocus={inputRef}
+            className="relative w-full max-w-[640px] border border-line bg-bg-2 shadow-2xl flex flex-col max-h-[80vh] outline-none"
           >
-            /
-          </span>
-          <input
-            ref={inputRef}
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={onInputKeyDown}
-            placeholder="Search docs"
-            spellCheck={false}
-            autoComplete="off"
-            className="flex-1 bg-transparent outline-none text-ink placeholder:text-ink-faint font-mono text-[14px]"
-          />
-          <span className="font-mono text-[9px] tracking-[0.18em] uppercase text-ink-faint shrink-0">
-            ESC
-          </span>
-        </div>
-
-        <div ref={listRef} className="overflow-y-auto grow">
-          {query.length < 2 && (
-            <div className="px-3 py-4 font-mono text-[11px] text-ink-faint">
-              Type at least two characters.
-            </div>
-          )}
-          {query.length >= 2 && loading && !fuse && (
-            <div className="px-3 py-4 font-mono text-[11px] text-ink-faint">
-              Loading index…
-            </div>
-          )}
-          {query.length >= 2 && fuse && results.length === 0 && (
-            <div className="px-3 py-4 font-mono text-[11px] text-ink-faint">
-              No results for{" "}
-              <span className="text-ink">&quot;{query}&quot;</span>.
-            </div>
-          )}
-          {results.map((r, i) => {
-            const on = i === selected;
-            return (
-              <button
-                key={`${r.slug.join("/")}#${r.headingId ?? ""}-${i}`}
-                type="button"
-                data-result-index={i}
-                onMouseEnter={() => setSelected(i)}
-                onClick={() => navigate(hrefFor(r.slug, r.headingId))}
-                className={`w-full text-left block border-b border-line px-3 py-2.5 transition-colors ${
-                  on ? "bg-accent/[0.08]" : "hover:bg-bg-2/60"
-                }`}
+            <div className="border-b border-line px-3 py-2 flex items-center gap-2 shrink-0">
+              <span
+                aria-hidden
+                className="font-mono text-[12px] text-accent shrink-0"
               >
-                <div className="font-mono text-[10px] text-ink-faint tracking-[0.06em] mb-0.5 truncate flex items-center gap-1.5">
-                  <span className="truncate">
-                    {r.section ? `${r.section} · ` : ""}
-                    {r.title}
-                  </span>
-                  {/* Only on results from a language the reader did not select.
-                      Their own language needs no label; a foreign one without a
-                      label is what made five near-identical hits confusing. */}
-                  {r.language && r.language !== language ? (
-                    <span className="shrink-0 border border-line px-1 text-[9px] tracking-[0.14em] uppercase text-accent-dim">
-                      {LANG_TAG[r.language]}
-                    </span>
-                  ) : null}
-                </div>
-                <div
-                  className={`font-mono text-[13px] leading-snug truncate ${
-                    on ? "text-accent" : "text-ink"
-                  }`}
-                >
-                  {r.heading ?? r.title}
-                </div>
-                {r.snippet ? (
-                  <div className="text-[12px] text-ink-dim mt-0.5 line-clamp-2">
-                    {r.snippet}
-                  </div>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
+                /
+              </span>
+              <input
+                ref={inputRef}
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={onInputKeyDown}
+                placeholder="Search docs"
+                spellCheck={false}
+                autoComplete="off"
+                className="flex-1 bg-transparent outline-none text-ink placeholder:text-ink-faint font-mono text-[14px]"
+              />
+              {/* A real close control, so touch screen readers (which have
+                  no Escape key) can leave the trapped dialog. */}
+              <Dialog.Close
+                aria-label="Close search"
+                className="font-mono text-[9px] tracking-[0.18em] uppercase text-ink-faint hover:text-accent transition-colors shrink-0"
+              >
+                ESC
+              </Dialog.Close>
+            </div>
 
-        <div className="border-t border-line px-3 py-1.5 flex items-center justify-between font-mono text-[9px] tracking-[0.18em] uppercase text-ink-faint shrink-0">
-          <span>
-            <span className="text-accent-dim">↑↓</span> nav
-            <span className="ml-3 text-accent-dim">↵</span> open
-            <span className="ml-3 text-accent-dim">esc</span> close
-          </span>
-          <span className="text-accent-dim tabular-nums">
-            {results.length > 0
-              ? `${String(results.length).padStart(2, "0")} hits`
-              : ""}
-          </span>
-        </div>
-      </div>
-    </div>
+            <div ref={listRef} className="overflow-y-auto grow">
+              {query.length < 2 && (
+                <div className="px-3 py-4 font-mono text-[11px] text-ink-faint">
+                  Type at least two characters.
+                </div>
+              )}
+              {query.length >= 2 && loading && !fuse && (
+                <div className="px-3 py-4 font-mono text-[11px] text-ink-faint">
+                  Loading index…
+                </div>
+              )}
+              {query.length >= 2 && fuse && results.length === 0 && (
+                <div className="px-3 py-4 font-mono text-[11px] text-ink-faint">
+                  No results for{" "}
+                  <span className="text-ink">&quot;{query}&quot;</span>.
+                </div>
+              )}
+              {results.map((r, i) => {
+                const on = i === selected;
+                return (
+                  <button
+                    key={`${r.slug.join("/")}#${r.headingId ?? ""}-${i}`}
+                    type="button"
+                    data-result-index={i}
+                    onMouseEnter={() => setSelected(i)}
+                    onClick={() => navigate(hrefFor(r.slug, r.headingId))}
+                    className={`w-full text-left block border-b border-line px-3 py-2.5 transition-colors ${
+                      on ? "bg-accent/[0.08]" : "hover:bg-bg-2/60"
+                    }`}
+                  >
+                    <div className="font-mono text-[10px] text-ink-faint tracking-[0.06em] mb-0.5 truncate flex items-center gap-1.5">
+                      <span className="truncate">
+                        {r.section ? `${r.section} · ` : ""}
+                        {r.title}
+                      </span>
+                      {/* Only on results from a language the reader did not select.
+                          Their own language needs no label; a foreign one without a
+                          label is what made five near-identical hits confusing. */}
+                      {r.language && r.language !== language ? (
+                        <span className="shrink-0 border border-line px-1 text-[9px] tracking-[0.14em] uppercase text-accent-dim">
+                          {LANG_TAG[r.language]}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div
+                      className={`font-mono text-[13px] leading-snug truncate ${
+                        on ? "text-accent" : "text-ink"
+                      }`}
+                    >
+                      {r.heading ?? r.title}
+                    </div>
+                    {r.snippet ? (
+                      <div className="text-[12px] text-ink-dim mt-0.5 line-clamp-2">
+                        {r.snippet}
+                      </div>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="border-t border-line px-3 py-1.5 flex items-center justify-between font-mono text-[9px] tracking-[0.18em] uppercase text-ink-faint shrink-0">
+              <span>
+                <span className="text-accent-dim">↑↓</span> nav
+                <span className="ml-3 text-accent-dim">↵</span> open
+                <span className="ml-3 text-accent-dim">esc</span> close
+              </span>
+              <span className="text-accent-dim tabular-nums">
+                {results.length > 0
+                  ? `${String(results.length).padStart(2, "0")} hits`
+                  : ""}
+              </span>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Viewport>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

@@ -21,6 +21,7 @@
     "analyze:browser": "cross-env BUNDLE_ANALYZE=browser next build"
   },
   "dependencies": {
+    "@base-ui/react": "1.9.0",
     "@phosphor-icons/react": "2.1.10",
     "@posthog/react": "^1.11.3",
     "fuse.js": "7.5.0",
