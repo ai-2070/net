@@ -44,6 +44,10 @@ pub struct GangClaim {
     pub islands: Vec<IslandId>,
     /// Wall-clock-micros deadline after which [`acquire_gang`] gives
     /// up retrying and returns [`GangOutcome::DeadlineExceeded`].
+    ///
+    /// It bounds the contention retries, not the first attempt: one
+    /// attempt always runs, so a deadline already past when the call
+    /// starts still acquires a free set (see [`acquire_gang`]).
     pub deadline_us: u64,
 }
 
@@ -163,6 +167,15 @@ fn try_acquire_gang_with(
 /// clock and a no-op. `backoff` receives the zero-based attempt
 /// number. `claimant` carries the identity + generation; the loop
 /// advances its generation through [`try_acquire_gang`].
+///
+/// **The deadline bounds retries, not success.** Each round attempts
+/// first and reads the clock only after a blocked attempt, so the
+/// first attempt always runs and a set that is free is acquired even
+/// when `claim.deadline_us` has already passed; the deadline decides
+/// only whether a blocked gang retries. [`super::schedule_single`]
+/// follows the same contract (BUG_AUDIT_2026_11_14 GANG-13). A caller
+/// that must not acquire after its deadline checks the clock before
+/// calling.
 pub fn acquire_gang(
     claimant: &mut Claimant,
     claim: &GangClaim,
@@ -349,6 +362,36 @@ mod tests {
         // B left nothing behind; A still holds both.
         assert_eq!(holder_of(&fold, 1), Some(na));
         assert_eq!(holder_of(&fold, 2), Some(na));
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-13, the contract chosen: the deadline
+    /// bounds retries, not success. A deadline already past still gets
+    /// one attempt, and a free set is acquired by it.
+    #[test]
+    fn a_past_deadline_still_acquires_a_free_set() {
+        let fold = new_reservations();
+        let kp = EntityKeypair::generate();
+        let n = kp.entity_id().node_id();
+        let mut c = Claimant::new(&fold, &kp, n);
+        let backoffs = AtomicU64::new(0);
+        let r = acquire_gang(
+            &mut c,
+            &GangClaim {
+                job: 1,
+                islands: vec![1, 2],
+                deadline_us: 0,
+            },
+            60_000_000,
+            current_timestamp_micros,
+            |_| {
+                backoffs.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!(r, GangOutcome::Held(vec![1, 2]));
+        assert_eq!(backoffs.load(Ordering::Relaxed), 0, "one attempt, no retry");
+        assert_eq!(holder_of(&fold, 1), Some(n));
+        assert_eq!(holder_of(&fold, 2), Some(n));
     }
 
     #[test]
