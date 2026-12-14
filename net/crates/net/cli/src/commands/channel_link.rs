@@ -103,21 +103,104 @@ pub(crate) struct ChannelLink {
 
 pub(crate) type SharedChannel = Arc<parking_lot::Mutex<ChannelLink>>;
 
+/// One channel relation's lifecycle, shared by its supervisor ([`keep`])
+/// and every leave of it.
+///
+/// A leave is a stop barrier for the credential's remote use (CLINK-02).
+/// `left` alone was not one: [`keep`] checked it, then awaited the
+/// subscribe, and a leave that recorded the departure, set `left` and got
+/// its unsubscribe ACK inside that await was followed by the older pass's
+/// fresh Subscribe, which restored the membership at the publisher while
+/// the link reported `left`. Now [`keep`] holds `ops` across its subscribe
+/// and gives the attempt up when a leave is signalled, and a leave sets
+/// `left`, signals, and takes `ops` before it unsubscribes: every Subscribe
+/// a pass sends is sent before the leave's Unsubscribe.
+pub(crate) struct ChannelLife {
+    left: AtomicBool,
+    ops: tokio::sync::Mutex<()>,
+    leaving: tokio::sync::Notify,
+    #[cfg(test)]
+    seam: parking_lot::Mutex<LifeSeam>,
+}
+
+/// Test seam for [`ChannelLife`]: a pause inside [`keep`]'s subscribe
+/// attempt, before it sends, and the order remote operations were sent in.
+#[cfg(test)]
+#[derive(Default)]
+struct LifeSeam {
+    before_subscribe: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    sent: Vec<&'static str>,
+}
+
+impl ChannelLife {
+    /// A relation, already left or not.
+    pub(crate) fn new(left: bool) -> Self {
+        Self {
+            left: AtomicBool::new(left),
+            ops: tokio::sync::Mutex::new(()),
+            leaving: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            seam: parking_lot::Mutex::new(LifeSeam::default()),
+        }
+    }
+
+    /// Whether a leave has been recorded.
+    pub(crate) fn is_left(&self) -> bool {
+        self.left.load(Ordering::SeqCst)
+    }
+
+    /// Mark the relation left and stop any subscribe attempt in flight;
+    /// `true` if it already was. Hold [`Self::quiesce`] before the remote
+    /// stop.
+    pub(crate) fn mark_left(&self) -> bool {
+        let was = self.left.swap(true, Ordering::SeqCst);
+        // A stored permit if no pass is waiting yet: the next attempt sees
+        // it at once (and `left` before that).
+        self.leaving.notify_one();
+        was
+    }
+
+    /// Wait until no supervisor pass is using the credential remotely.
+    pub(crate) async fn quiesce(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.ops.lock().await
+    }
+
+    #[cfg(test)]
+    fn sent(&self, op: &'static str) {
+        self.seam.lock().sent.push(op);
+    }
+
+    #[cfg(not(test))]
+    fn sent(&self, _op: &'static str) {}
+
+    #[cfg(test)]
+    async fn before_subscribe(&self) {
+        let pause = self.seam.lock().before_subscribe.take();
+        if let Some((paused, resume)) = pause {
+            paused.notify_one();
+            let _ = tokio::time::timeout(Duration::from_millis(200), resume.notified()).await;
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn before_subscribe(&self) {}
+}
+
 /// Per-runtime bookkeeping for [`keep`].
 pub(crate) struct ChannelTrack {
     /// The session the chain was last ACKed on.
     pub on: Option<u64>,
     retry_at: u64,
-    /// Set by `channel leave`; checked on every pass.
-    pub left: Arc<AtomicBool>,
+    /// The relation's lifecycle; `channel leave` marks it.
+    pub life: Arc<ChannelLife>,
 }
 
 impl ChannelTrack {
-    pub(crate) fn new(on: Option<u64>, left: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(on: Option<u64>, life: Arc<ChannelLife>) -> Self {
         Self {
             on,
             retry_at: 0,
-            left,
+            life,
         }
     }
 }
@@ -272,7 +355,10 @@ pub(crate) async fn keep(
     link: &SharedChannel,
     wait: Duration,
 ) {
-    if track.left.load(Ordering::SeqCst) || link.lock().state != "active" {
+    let life = track.life.clone();
+    // Held for the whole pass: a leave waits for it before its remote stop.
+    let _ops = life.quiesce().await;
+    if life.is_left() || link.lock().state != "active" {
         return;
     }
     if now_unix() >= cred.expires_at() {
@@ -292,9 +378,21 @@ pub(crate) async fn keep(
     }
     let now = now_unix();
     if cred.subscribes() && track.on != Some(session) && now >= track.retry_at {
-        let acked = subscribe(node, publisher, cred, wait).await;
+        let attempt = async {
+            life.before_subscribe().await;
+            life.sent("subscribe");
+            subscribe(node, publisher, cred, wait).await
+        };
+        // A leave signalled while this attempt is in flight stops it: if
+        // the Subscribe was not sent yet it never is, and if it was, the
+        // leave's Unsubscribe follows it (the leave waits for `_ops`).
+        let acked = tokio::select! {
+            biased;
+            _ = life.leaving.notified() => return,
+            acked = attempt => acked,
+        };
         // A leave that raced this subscribe wins.
-        if track.left.load(Ordering::SeqCst) {
+        if life.is_left() {
             return;
         }
         let mut l = link.lock();
@@ -338,7 +436,7 @@ pub(crate) async fn leave(
     node: &MeshNode,
     cred: &ChannelCred,
     publisher: u64,
-    left: &AtomicBool,
+    life: &ChannelLife,
     link: &SharedChannel,
     wait: Duration,
     record: impl FnOnce(u64) -> Result<Option<u64>, String>,
@@ -353,7 +451,9 @@ pub(crate) async fn leave(
         Ok(None) => {}
         Err(e) => return json!({ "error": format!("the departure was not recorded: {e}") }),
     }
-    left.store(true, Ordering::SeqCst);
+    life.mark_left();
+    // No supervisor pass is mid-subscribe past this point (CLINK-02).
+    let _ops = life.quiesce().await;
     let mut reply = json!({
         "left": true,
         "newly_left": true,
@@ -361,6 +461,7 @@ pub(crate) async fn leave(
         "channel": cred.offer.channel.as_str(),
     });
     if cred.subscribes() {
+        life.sent("unsubscribe");
         let unsubscribed = match tokio::time::timeout(
             wait,
             node.unsubscribe_channel(publisher, cred.offer.channel.clone()),
@@ -474,7 +575,7 @@ mod tests {
             let link = start(mesh.node(), &cred, false, None, Duration::from_secs(1)).await;
             assert_eq!(link.publish_installed, Some(true));
             let link: SharedChannel = Arc::new(parking_lot::Mutex::new(link));
-            let left = AtomicBool::new(false);
+            let left = ChannelLife::new(false);
             let reply = leave(
                 mesh.node(),
                 &cred,
@@ -495,7 +596,99 @@ mod tests {
                 },
                 "{reply}"
             );
-            assert!(left.load(Ordering::SeqCst));
+            assert!(left.is_left());
         }
+    }
+
+    /// CLINK-02: a supervisor subscribe in flight when a leave arrives is
+    /// never sent after the leave's unsubscribe.
+    #[tokio::test]
+    async fn an_in_flight_supervisor_subscribe_cannot_follow_a_leave() {
+        let root = EntityKeypair::generate();
+        let operator = net_sdk::identity::Identity::generate();
+        let device = net_sdk::identity::Identity::generate();
+        let channel = net::adapter::net::channel::ChannelName::new("fleet.alerts").unwrap();
+        let grant = PermissionToken::try_issue(
+            &root,
+            operator.entity_id().clone(),
+            TokenScope::SUBSCRIBE.union(TokenScope::DELEGATE),
+            channel.hash(),
+            DAY,
+            1,
+        )
+        .unwrap();
+        let issuer = ChannelLeafIssuer::new(grant, (**operator.keypair()).clone()).unwrap();
+        let chain = issuer
+            .issue(device.entity_id(), TokenScope::SUBSCRIBE)
+            .unwrap();
+        let mesh = net_sdk::MeshBuilder::new("127.0.0.1:0", &[0x52; 32])
+            .unwrap()
+            .identity(device.clone())
+            .build()
+            .await
+            .unwrap();
+        let cred = ChannelCred {
+            offer: ChannelOffer {
+                channel: channel.clone(),
+                root: root.entity_id().clone(),
+                rights: TokenScope::SUBSCRIBE,
+            },
+            chain,
+        };
+        // An active relation whose publisher (an unknown node: the remote
+        // operations fail fast, which is fine — the order they are SENT in
+        // is the property) has not ACKed this session.
+        let link: SharedChannel = Arc::new(parking_lot::Mutex::new(ChannelLink {
+            channel: channel.as_str().to_string(),
+            state: "active".to_string(),
+            ..Default::default()
+        }));
+        let life = Arc::new(ChannelLife::new(false));
+        let (paused, resume) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        life.seam.lock().before_subscribe = Some((paused.clone(), resume.clone()));
+        let mut track = ChannelTrack::new(None, life.clone());
+        let publisher = 0xC11C_0002;
+
+        let supervisor = keep(
+            mesh.node(),
+            publisher,
+            1,
+            &cred,
+            &mut track,
+            &link,
+            Duration::from_millis(200),
+        );
+        let control = async {
+            paused.notified().await;
+            let reply = leave(
+                mesh.node(),
+                &cred,
+                publisher,
+                &life,
+                &link,
+                Duration::from_millis(200),
+                |_| Ok(None),
+            )
+            .await;
+            resume.notify_one();
+            reply
+        };
+        let ((), reply) = tokio::join!(supervisor, control);
+        assert_eq!(reply["newly_left"], true, "{reply}");
+
+        let sent = life.seam.lock().sent.clone();
+        let last_unsubscribe = sent.iter().rposition(|op| *op == "unsubscribe");
+        assert!(
+            last_unsubscribe.is_some(),
+            "the leave unsubscribed: {sent:?}"
+        );
+        assert!(
+            !sent[last_unsubscribe.unwrap()..].contains(&"subscribe"),
+            "a Subscribe was sent after the leave's Unsubscribe: {sent:?}"
+        );
+        assert_eq!(link.lock().state, "left");
     }
 }
