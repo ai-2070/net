@@ -320,6 +320,26 @@ impl MeshOsState {
                 return;
             }
             self.maintenance.insert(node, mirror);
+            // MOS-06 review: an observed `EnteringMaintenance` that
+            // carries no deadline (a replay, or a source that does not
+            // track it) keeps the deadline already in force; replacing
+            // it with `None` would leave the drain unbounded.
+            let state = match (&self.local_maintenance, state) {
+                (
+                    MaintenanceState::EnteringMaintenance {
+                        deadline: Some(current),
+                        ..
+                    },
+                    MaintenanceState::EnteringMaintenance {
+                        since,
+                        deadline: None,
+                    },
+                ) => MaintenanceState::EnteringMaintenance {
+                    since,
+                    deadline: Some(*current),
+                },
+                (_, state) => state,
+            };
             self.local_maintenance = state;
         } else {
             self.maintenance.insert(node, mirror);
@@ -1071,6 +1091,38 @@ mod tests {
         });
         assert!(desired.supersedes(&pull, THIS));
         assert!(!desired.supersedes(&drop, THIS));
+    }
+
+    /// MOS-06 review: an observed `EnteringMaintenance` without a
+    /// deadline keeps the deadline already in force.
+    #[test]
+    fn an_observed_drain_without_a_deadline_keeps_the_current_one() {
+        const THIS_NODE: NodeId = 42;
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(600);
+        let mut state = MeshOsState {
+            local_maintenance: MaintenanceState::EnteringMaintenance {
+                since: base,
+                deadline: Some(deadline),
+            },
+            ..MeshOsState::default()
+        };
+        state.apply(
+            &MeshOsEvent::MaintenanceTransitionObserved {
+                node: THIS_NODE,
+                state: MaintenanceState::EnteringMaintenance {
+                    since: base + Duration::from_secs(1),
+                    deadline: None,
+                },
+            },
+            THIS_NODE,
+        );
+        match state.local_maintenance {
+            MaintenanceState::EnteringMaintenance { deadline: d, .. } => {
+                assert_eq!(d, Some(deadline), "the drain stays bounded")
+            }
+            other => panic!("expected EnteringMaintenance, got {other:?}"),
+        }
     }
 
     #[test]
