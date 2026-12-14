@@ -1719,28 +1719,34 @@ impl CapabilitySet {
         })
     }
 
-    /// First `AxisValue` tag matching `(axis, key)`, returning its
-    /// value if present. Linear in `tags` count with early return.
+    /// The value the decoded projection reads for `(axis, key)`: of
+    /// every tag on that axis key (any separator, presence included —
+    /// a presence tag reads as the empty value), the greatest in `Tag`
+    /// order, which is the one the projection decoders' sorted,
+    /// last-wins pass keeps. `None` when no tag names the key.
     ///
     /// Phase A.5.N.3 fast-path helper for single-field predicates
-    /// (`CapabilityFilter::matches` memory / VRAM checks). Avoids
-    /// forcing the full `HardwareCapabilities` decode via
+    /// (`CapabilityFilter::matches` memory / VRAM / vendor checks).
+    /// Avoids forcing the full `HardwareCapabilities` decode via
     /// `views().hardware()` when only one tag is needed. See
     /// `docs/internal/misc/PERF_AUDIT_2026_05_28_CAPABILITY.md` fix #2.
+    ///
+    /// SCODE-02: it used to return the FIRST matching value in
+    /// `HashSet` iteration order. A set carrying two values for one key
+    /// then gave the filter whichever the hasher visited first, while
+    /// the projection (and folded discovery) deterministically took
+    /// the greatest: `with_min_memory(32)` could refuse a node the
+    /// projection reports at 64 GB.
     pub(crate) fn axis_value(
         &self,
         axis: crate::adapter::net::behavior::tag::TaxonomyAxis,
         key: &str,
     ) -> Option<&str> {
-        self.tags.iter().find_map(|tag| match tag {
-            Tag::AxisValue {
-                axis: a,
-                key: k,
-                value,
-                ..
-            } if *a == axis && k == key => Some(value.as_str()),
-            _ => None,
-        })
+        self.tags
+            .iter()
+            .filter(|tag| tag.axis_key_ref() == Some((axis, key)))
+            .max()
+            .map(|tag| tag.value().unwrap_or(""))
     }
 
     /// Get all model IDs.
@@ -3131,8 +3137,7 @@ impl CapabilityFilter {
     /// `views()` body becomes a tag-set scan and this matcher
     /// keeps working without further changes.
     pub fn matches(&self, caps: &CapabilitySet) -> bool {
-        use crate::adapter::net::behavior::tag::{AxisSeparator, TaxonomyAxis};
-        use crate::adapter::net::behavior::tag_codec::gpu_vendor_str;
+        use crate::adapter::net::behavior::tag::TaxonomyAxis;
 
         // Check tags (all required tags must be present)
         for tag in &self.require_tags {
@@ -3176,14 +3181,20 @@ impl CapabilityFilter {
         }
 
         if let Some(vendor) = self.gpu_vendor {
-            // O(1) HashSet probe for `hardware.gpu.vendor=<vendor>`.
-            let expected = Tag::AxisValue {
-                axis: TaxonomyAxis::Hardware,
-                key: "gpu.vendor".to_string(),
-                value: gpu_vendor_str(vendor).to_string(),
-                separator: AxisSeparator::Eq,
-            };
-            if !caps.tags.contains(&expected) {
+            // SCODE-03: the vendor the decoded projection reports, not an
+            // exact `hardware.gpu.vendor=<v>` tag probe. The encoder omits
+            // `Unknown` (the decoder restores it as the default), and a
+            // colon-separated vendor tag decodes the same as `=`; the
+            // probe missed both, so a GPU the projection and folded
+            // discovery call `Unknown` (or `nvidia`) failed
+            // `with_gpu_vendor` for exactly that vendor.
+            let decoded = caps
+                .axis_value(TaxonomyAxis::Hardware, "gpu.vendor")
+                .map_or(
+                    GpuVendor::Unknown,
+                    crate::adapter::net::behavior::tag_codec::gpu_vendor_from_str,
+                );
+            if !caps.has_gpu() || decoded != vendor {
                 return false;
             }
         }
@@ -3206,24 +3217,35 @@ impl CapabilityFilter {
         }
 
         // Remaining predicates need the model projection — decode lazily.
-        if self.min_context_length.is_some() || !self.require_modalities.is_empty() {
-            let views = caps.views();
+        self.passes_model_predicates(caps)
+    }
 
-            if let Some(min_ctx) = self.min_context_length {
-                let has_sufficient = views.models().iter().any(|m| m.context_length >= min_ctx);
-                if !has_sufficient {
-                    return false;
-                }
+    /// Whether `caps` satisfies the predicates that need the decoded
+    /// model projection: [`Self::min_context_length`] and
+    /// [`Self::require_modalities`]. `true` when neither is set.
+    ///
+    /// Shared with the fold-backed discovery path, which evaluates them
+    /// against the canonical model tags a fold entry keeps (DISC-02).
+    pub(crate) fn passes_model_predicates(&self, caps: &CapabilitySet) -> bool {
+        if self.min_context_length.is_none() && self.require_modalities.is_empty() {
+            return true;
+        }
+        let views = caps.views();
+
+        if let Some(min_ctx) = self.min_context_length {
+            let has_sufficient = views.models().iter().any(|m| m.context_length >= min_ctx);
+            if !has_sufficient {
+                return false;
             }
+        }
 
-            for modality in &self.require_modalities {
-                let has_modality = views
-                    .models()
-                    .iter()
-                    .any(|m| m.modalities.contains(modality));
-                if !has_modality {
-                    return false;
-                }
+        for modality in &self.require_modalities {
+            let has_modality = views
+                .models()
+                .iter()
+                .any(|m| m.modalities.contains(modality));
+            if !has_modality {
+                return false;
             }
         }
 
@@ -3390,6 +3412,68 @@ pub trait CardinalityProvider {
 
 #[cfg(test)]
 mod tests {
+
+    /// SCODE-02: with two values for one hardware scalar, the filter's
+    /// fast path reads the same value the decoded projection does — on
+    /// every `HashSet` instance, whatever its iteration order.
+    #[test]
+    fn scalar_hardware_filters_agree_with_the_projection() {
+        use super::*;
+        for _ in 0..64 {
+            let mut caps = CapabilitySet::new();
+            for tag in ["hardware.memory_gb=16", "hardware.memory_gb=64"] {
+                caps.tags.insert(Tag::parse(tag).unwrap());
+            }
+            let projected = caps.views().hardware().memory_gb;
+            assert_eq!(projected, 64);
+            assert!(
+                CapabilityFilter::new().with_min_memory(32).matches(&caps),
+                "the projection reports {projected} GB"
+            );
+            assert!(!CapabilityFilter::new().with_min_memory(65).matches(&caps));
+        }
+    }
+
+    /// SCODE-03: the vendor filter accepts what the projection decodes —
+    /// a GPU whose vendor the encoder omitted (`Unknown`) and a
+    /// colon-separated vendor tag.
+    #[test]
+    fn gpu_vendor_filter_accepts_codec_equivalent_advertisements() {
+        use super::*;
+        let unknown =
+            CapabilitySet::new().with_hardware(HardwareCapabilities::new().with_gpu(GpuInfo::new(
+                GpuVendor::Unknown,
+                "Generic GPU",
+                8,
+            )));
+        assert_eq!(
+            unknown.views().hardware().gpu_vendor(),
+            Some(GpuVendor::Unknown)
+        );
+        assert!(CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Unknown)
+            .matches(&unknown));
+        assert!(!CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Nvidia)
+            .matches(&unknown));
+
+        let mut colon = CapabilitySet::new();
+        for tag in ["hardware.gpu", "hardware.gpu.vendor:nvidia"] {
+            colon.tags.insert(Tag::parse(tag).unwrap());
+        }
+        assert_eq!(
+            colon.views().hardware().gpu_vendor(),
+            Some(GpuVendor::Nvidia)
+        );
+        assert!(CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Nvidia)
+            .matches(&colon));
+
+        // No GPU at all still fails, even for `Unknown`.
+        assert!(!CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Unknown)
+            .matches(&CapabilitySet::new()));
+    }
 
     /// A `NaN` placement weight must not survive into a requirement.
     ///

@@ -359,9 +359,14 @@ impl FollowerRegistry {
             capabilities.iter().cloned().collect();
     }
 
-    /// Forget a follower.
-    pub fn detach(&mut self, follower: u64) {
-        self.followers.remove(&follower);
+    /// Forget a follower, returning the channels it had declared
+    /// (sorted), so the caller can run the last-consumer decision for
+    /// each (LEAF-04).
+    pub fn detach(&mut self, follower: u64) -> Vec<String> {
+        self.followers
+            .remove(&follower)
+            .map(|declared| declared.subscriptions.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// How many followers are attached.
@@ -1754,7 +1759,22 @@ impl<B: LeaderBackend> ProxyServer<B> {
                 Ok(())
             }
             ProxyBody::Detach => {
-                self.followers.detach(follower);
+                // LEAF-04: a departing follower's declarations are
+                // released like explicit Unsubscribes. Detach only
+                // dropped the registry entry, and reconciliation only
+                // ever ADDS missing subscriptions, so a channel the
+                // last follower declared stayed subscribed — traffic
+                // and resources for nobody — until unrelated teardown.
+                // Each channel is parked on the same last-consumer
+                // decision an Unsubscribe gets (it needs the leader
+                // tab's own declarations, a layer up); nobody waits on
+                // the answer, so the replier is a local one whose
+                // receiver is already gone.
+                for channel in self.followers.detach(follower) {
+                    let (answer, _nobody) = oneshot::channel();
+                    let reply = Replier::local(answer, self.lease.clone());
+                    self.pending_releases.push((channel, reply));
+                }
                 Ok(())
             }
             ProxyBody::Request {
@@ -3938,6 +3958,42 @@ mod tests {
     }
 
     // ─────────────────────────── the leader's half ───────────────────────
+
+    /// LEAF-04: the last follower declaring a channel closes. Detach
+    /// only forgot its registry entry; nothing parked a release, and
+    /// reconciliation only adds, so the leader kept the membership for
+    /// nobody. Detach now parks one release per declared channel on the
+    /// same last-consumer decision an Unsubscribe gets.
+    #[test]
+    fn a_detaching_follower_parks_a_release_for_each_channel_it_declared() {
+        let transport = Rc::new(RecordingTransport::new());
+        let mut server = ProxyServer::new(TestBackend::new(0x99), transport.clone(), 7);
+        server
+            .on_message(&envelope(
+                7,
+                ProxySide::Follower(1),
+                ProxyBody::Attach {
+                    subscriptions: vec!["only-mine".into(), "shared".into()],
+                    capabilities: Vec::new(),
+                },
+            ))
+            .expect("attached");
+        server
+            .on_message(&envelope(7, ProxySide::Follower(1), ProxyBody::Detach))
+            .expect("detached");
+
+        let mut parked: Vec<String> = server
+            .take_pending_releases()
+            .into_iter()
+            .map(|(channel, _replier)| channel)
+            .collect();
+        parked.sort();
+        assert_eq!(
+            parked,
+            vec!["only-mine".to_string(), "shared".to_string()],
+            "every channel the departed follower declared goes to the last-consumer decision"
+        );
+    }
 
     /// The claim is "the generation is stamped on **every** message".
     /// This holds it to account message by message, and the counter

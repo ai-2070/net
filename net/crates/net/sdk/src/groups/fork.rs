@@ -108,9 +108,20 @@ impl ForkGroup {
         let scheduler = self.runtime.scheduler_arc();
         let registry = self.runtime.registry_arc();
         let mut guard = self.inner.lock();
+        // A shrink removes the trailing members; snapshot their
+        // subscription ledgers first so their channels are left once
+        // they are gone (CGRP-10).
+        let leaving: Vec<u64> = guard
+            .members()
+            .iter()
+            .filter(|m| m.index >= n)
+            .map(|m| m.origin_hash)
+            .collect();
+        let ledgers = self.runtime.member_ledgers(&leaving);
         // Fenced whatever the core operation returned: one that fails partway
         // may already have registered hosts a concurrent shutdown missed.
         let outcome = guard.scale_to(n, move || (factory)(), &scheduler, &registry);
+        self.runtime.teardown_removed_members(ledgers);
         fence_after_registration(&self.runtime, guard.members())?;
         outcome?;
         Ok(())

@@ -228,6 +228,10 @@ pub struct DaemonControlRouter {
     /// Set by [`Self::close`]; a registration after it gets an
     /// already-closed channel.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether cluster backpressure is asserted. Held while the edge is
+    /// broadcast and while a daemon registers, so a daemon that
+    /// registers during an asserted state is told so (MOS-05 review).
+    backpressure: Arc<parking_lot::Mutex<bool>>,
 }
 
 impl DaemonControlRouter {
@@ -239,6 +243,7 @@ impl DaemonControlRouter {
     /// Register a daemon's control channel. Returns the receiver
     /// the SDK hands to the daemon handle.
     fn register(&self, daemon_id: u64, capacity: usize) -> mpsc::Receiver<DaemonControl> {
+        let asserted = self.backpressure.lock();
         let (tx, rx) = mpsc::channel(capacity);
         if self.closed.load(Ordering::Acquire) {
             // Dropping `tx` closes the channel: the handle observes the
@@ -250,8 +255,31 @@ impl DaemonControlRouter {
             dropped: AtomicU64::new(0),
         });
         self.inner.write().insert(daemon_id, Arc::clone(&slot));
+        // MOS-05 review: a daemon registering while backpressure is
+        // asserted gets the state now, not at the next edge.
+        if *asserted
+            && slot
+                .tx
+                .try_send(DaemonControl::BackpressureOn { level: 1.0 })
+                .is_err()
+        {
+            slot.dropped.fetch_add(1, Ordering::Relaxed);
+        }
         self.broadcast.write().push(slot);
         rx
+    }
+
+    /// Record the cluster-backpressure state and broadcast its edge
+    /// to every registered daemon (`BackpressureOn { level: 1.0 }` /
+    /// `BackpressureOff`).
+    fn set_cluster_backpressure(&self, on: bool) {
+        let mut asserted = self.backpressure.lock();
+        *asserted = on;
+        self.broadcast(if on {
+            DaemonControl::BackpressureOn { level: 1.0 }
+        } else {
+            DaemonControl::BackpressureOff
+        });
     }
 
     /// Unregister a daemon's control channel. Subsequent
@@ -342,6 +370,26 @@ impl<D: ActionDispatcher> ActionDispatcher for SdkRoutingDispatcher<D> {
             translate_to_control(&router, &action_clone);
             inner.dispatch(action).await
         })
+    }
+
+    /// Broadcast the cluster-backpressure edge to every registered
+    /// daemon (`BackpressureOn { level: 1.0 }` on assert,
+    /// `BackpressureOff` on release), then forward it to the inner
+    /// dispatcher. The executor reports only the edge, not a depth,
+    /// so the assert carries the full level: the queue has crossed
+    /// its high-water mark.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-05: this wrapper took the trait's
+    /// no-op default, so the transitions reached neither the daemons
+    /// nor the user's dispatcher.
+    fn on_cluster_backpressure(&self, change: super::backpressure::ClusterBackpressureChange) {
+        use super::backpressure::ClusterBackpressureChange;
+        match change {
+            ClusterBackpressureChange::Asserted => self.router.set_cluster_backpressure(true),
+            ClusterBackpressureChange::Released => self.router.set_cluster_backpressure(false),
+            ClusterBackpressureChange::Steady => {}
+        }
+        self.inner.on_cluster_backpressure(change);
     }
 }
 
@@ -1025,6 +1073,63 @@ mod tests {
         // Second push exceeds capacity 1 → drop.
         router.route(99, DaemonControl::BackpressureOn { level: 0.8 });
         assert_eq!(router.total_dropped(), 1);
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-05: the SDK's routing dispatcher passes
+    /// cluster-backpressure edges on, to every registered daemon and to
+    /// the user's dispatcher.
+    #[tokio::test]
+    async fn routing_dispatcher_passes_cluster_backpressure_on() {
+        use crate::adapter::net::behavior::meshos::backpressure::ClusterBackpressureChange;
+        let router = DaemonControlRouter::new();
+        let mut a = router.register(1, 4);
+        let mut b = router.register(2, 4);
+        let inner = Arc::new(LoggingDispatcher::new());
+        let routed = SdkRoutingDispatcher::new(Arc::clone(&inner), router.clone());
+
+        routed.on_cluster_backpressure(ClusterBackpressureChange::Asserted);
+        routed.on_cluster_backpressure(ClusterBackpressureChange::Released);
+
+        for rx in [&mut a, &mut b] {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonControl::BackpressureOn { level }) if level == 1.0
+            ));
+            assert!(matches!(rx.try_recv(), Ok(DaemonControl::BackpressureOff)));
+        }
+        assert_eq!(
+            inner.backpressure_log(),
+            vec![
+                ClusterBackpressureChange::Asserted,
+                ClusterBackpressureChange::Released
+            ]
+        );
+    }
+
+    /// MOS-05 review: a daemon that registers while cluster
+    /// backpressure is asserted is told so at once; one registering
+    /// after the release is not.
+    #[tokio::test]
+    async fn a_daemon_registering_under_backpressure_is_told() {
+        use crate::adapter::net::behavior::meshos::backpressure::ClusterBackpressureChange;
+        let router = DaemonControlRouter::new();
+        let routed = SdkRoutingDispatcher::new(Arc::new(LoggingDispatcher::new()), router.clone());
+        routed.on_cluster_backpressure(ClusterBackpressureChange::Asserted);
+        let mut late = router.register(5, 4);
+        assert!(matches!(
+            late.try_recv(),
+            Ok(DaemonControl::BackpressureOn { level }) if level == 1.0
+        ));
+        routed.on_cluster_backpressure(ClusterBackpressureChange::Released);
+        assert!(matches!(
+            late.try_recv(),
+            Ok(DaemonControl::BackpressureOff)
+        ));
+        let mut after = router.register(6, 4);
+        assert!(
+            after.try_recv().is_err(),
+            "nothing to tell after the release"
+        );
     }
 
     #[tokio::test]

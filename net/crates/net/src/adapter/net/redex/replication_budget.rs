@@ -228,6 +228,50 @@ impl BandwidthBudget {
         self.try_consume_with_class(bytes, BandwidthClass::Foreground, now, 0.0)
     }
 
+    /// The largest single grant `class` can ever make, with the bucket
+    /// full: everything for `Foreground` (its oversize escape), half the
+    /// capacity for `Realtime`, and for `Background` the larger of its
+    /// reserve-gated share and its anti-starvation hatch.
+    pub fn max_class_grant(&self, class: BandwidthClass, background_fraction: f32) -> u64 {
+        let cap = self.capacity_bytes;
+        let grant = match class {
+            BandwidthClass::Foreground => return u64::MAX,
+            BandwidthClass::Realtime => REALTIME_MAX_GRANT_FRACTION * cap,
+            BandwidthClass::Background => (f64::from(background_fraction) * cap)
+                .max(BACKGROUND_HATCH_MAX_GRANT_FRACTION * cap),
+        };
+        grant as u64
+    }
+
+    /// Admit one sync response under `class`, preserving progress for a
+    /// response that is a single, indivisible event (REPL-02).
+    ///
+    /// The class caps bound a multi-event chunk, which the leader builds
+    /// no larger than [`Self::max_class_grant`] (the runtime cuts the
+    /// request's `chunk_max` to it before reading). But one event larger than everything its
+    /// class can ever grant was refused forever, however full the bucket
+    /// (a 7 KiB event under `replication_budget_fraction = 0.0001`). Such
+    /// an event is admitted at `Foreground` cost instead, which still
+    /// waits for the bucket to cover it, or to be full when the event is
+    /// larger than the bucket (the oversize escape). A chunk of several
+    /// events, or one within its class's reach, is gated by its class
+    /// exactly as [`Self::try_consume_with_class`] does.
+    pub fn try_consume_response(
+        &mut self,
+        bytes: u64,
+        class: BandwidthClass,
+        indivisible: bool,
+        now: Instant,
+        background_fraction: f32,
+    ) -> bool {
+        if self.try_consume_with_class(bytes, class, now, background_fraction) {
+            return true;
+        }
+        indivisible
+            && bytes > self.max_class_grant(class, background_fraction)
+            && self.try_consume_with_class(bytes, BandwidthClass::Foreground, now, 0.0)
+    }
+
     /// Class-aware admission gate. v0.3 Phase D2.
     ///
     /// Per-class semantics:
@@ -831,6 +875,35 @@ mod class_tests {
         assert_eq!(bb.available_bytes(), 1000);
         // Right-sized Realtime request admits.
         assert!(bb.try_consume_with_class(500, BandwidthClass::Realtime, base, 0.3));
+    }
+
+    /// REPL-02: under a small budget one event can be larger than
+    /// anything its class can grant, even from a full bucket: Realtime
+    /// caps a grant at half the capacity, Background at its share or its
+    /// hatch. The leader cannot cut one event smaller, so that event was
+    /// refused forever. As a single-event response it is admitted at
+    /// Foreground cost; a multi-event chunk stays gated by its class.
+    #[test]
+    fn an_indivisible_event_beyond_its_class_still_ships() {
+        for class in [BandwidthClass::Realtime, BandwidthClass::Background] {
+            let (mut bb, base) = fresh(1000);
+            assert!(
+                !bb.try_consume_with_class(750, class, base, 0.3),
+                "{class:?}: beyond the class's reach"
+            );
+            assert!(
+                !bb.try_consume_response(750, class, false, base, 0.3),
+                "{class:?}: a divisible chunk stays gated"
+            );
+            assert!(
+                bb.try_consume_response(750, class, true, base, 0.3),
+                "{class:?}: one indivisible event ships"
+            );
+            // Larger than the whole bucket: the full-bucket escape.
+            let (mut bb, base) = fresh(1000);
+            assert!(bb.try_consume_response(5_000, class, true, base, 0.3));
+            assert_eq!(bb.available_bytes(), 0, "{class:?}: the bucket paid for it");
+        }
     }
 
     /// D4 anti-starvation hatch: a Background request denied

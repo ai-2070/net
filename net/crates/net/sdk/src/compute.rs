@@ -240,6 +240,12 @@ struct Inner {
     /// the migration handler and the Registering→Ready CAS.
     /// Measured in milliseconds; `0` = no stall.
     start_stall_ms: std::sync::atomic::AtomicU32,
+    /// The one migration handler this runtime installs (SUBP-02). Built
+    /// once and shared by every `start` call: the handler owns local state
+    /// (the chunk reassembler), so two concurrent `start`s that each built
+    /// and installed their own let the later install replace a handler a
+    /// transfer had already begun on, losing its partial chunks.
+    migration_handler: std::sync::OnceLock<Arc<MigrationSubprotocolHandler>>,
     /// Per-origin delivery interceptors, consulted BEFORE the registry.
     /// An interceptor performs the delivery itself. BUG_AUDIT_2026_11_14
     /// CGRP-08: a standby group installs one per member so that
@@ -339,6 +345,7 @@ impl DaemonRuntime {
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
                 start_stall_ms: std::sync::atomic::AtomicU32::new(0),
+                migration_handler: std::sync::OnceLock::new(),
                 interceptors: Mutex::new(HashMap::new()),
                 observer_id_counter: std::sync::atomic::AtomicU64::new(1),
                 orchestrator_policy: Mutex::new(MigrationOrchestratorPolicy::default()),
@@ -497,14 +504,17 @@ impl DaemonRuntime {
                     // the migration nondeterministically during
                     // startup.
                     //
-                    // Double-install is safe: `set_migration_handler`
-                    // is an `ArcSwap` store, so if two concurrent
-                    // `start()`s both reach this point the later
-                    // store just wins and the CAS picks one caller
-                    // to return first. Both built handlers are
-                    // functionally equivalent (same registry,
-                    // orchestrator, hooks).
-                    let handler = Arc::new(self.build_migration_handler());
+                    // Double-install is safe because both installs are
+                    // the SAME handler: it is built once per runtime
+                    // (SUBP-02). Two separately built handlers were not
+                    // equivalent: each owns its own chunk reassembler,
+                    // so a later install replaced the handler a transfer
+                    // had begun on and its partial chunks were lost.
+                    let handler = self
+                        .inner
+                        .migration_handler
+                        .get_or_init(|| Arc::new(self.build_migration_handler()))
+                        .clone();
                     self.inner.mesh.inner().set_migration_handler(handler);
 
                     // Test-only stall between install and CAS so
@@ -535,11 +545,8 @@ impl DaemonRuntime {
                     // callbacks against stale registry state.
                     //
                     // Under the `Ready` case we leave the handler
-                    // installed: the winning `start` caller also
-                    // installed an equivalent handler (same
-                    // registry, orchestrator, hooks), so whichever
-                    // `ArcSwap` store lands last is indistinguishable
-                    // from the winner's.
+                    // installed: it is the one instance the winner
+                    // installed too (SUBP-02).
                     if self.state() == State::ShuttingDown {
                         self.inner.mesh.inner().clear_migration_handler();
                         return Err(DaemonError::ShuttingDown);
@@ -1504,6 +1511,7 @@ impl DaemonRuntime {
             target_node,
             runtime: self.clone(),
             opts,
+            retrying: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1792,6 +1800,57 @@ impl DaemonRuntime {
         self.inner.registry.clone()
     }
 
+    /// Snapshot the subscription ledgers of `origins`, the members a
+    /// group shrink is about to remove. Pair with
+    /// [`Self::teardown_removed_members`] once the core group has
+    /// unregistered them (CGRP-10).
+    #[cfg(feature = "groups")]
+    pub(crate) fn member_ledgers(&self, origins: &[u64]) -> Vec<(u64, Vec<SubscriptionBinding>)> {
+        origins
+            .iter()
+            .map(|&origin| {
+                let bindings = self
+                    .inner
+                    .registry
+                    .with_host(origin, |host| host.bindings_snapshot().subscriptions)
+                    .unwrap_or_default();
+                (origin, bindings)
+            })
+            .collect()
+    }
+
+    /// Leave the channels the removed group members held, as `stop`
+    /// does for a single daemon: each `(publisher, channel)` no other
+    /// local daemon still holds is unsubscribed, under the runtime's
+    /// membership lock. Members still registered (the shrink did not
+    /// remove them) are skipped.
+    ///
+    /// BUG_AUDIT_2026_11_14 CGRP-10: a group's scale-down unregistered
+    /// its trailing members directly in core and discarded their
+    /// ledgers, so this node stayed on the publishers' rosters, and
+    /// kept receiving the traffic, after the last interested member was
+    /// gone.
+    #[cfg(feature = "groups")]
+    pub(crate) fn teardown_removed_members(&self, removed: Vec<(u64, Vec<SubscriptionBinding>)>) {
+        for (origin, bindings) in removed {
+            if bindings.is_empty() || self.inner.registry.contains(origin) {
+                continue;
+            }
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let inner = self.inner.clone();
+                    handle.spawn(async move {
+                        teardown_subscriptions(inner, origin, bindings).await;
+                    });
+                }
+                Err(_) => eprintln!(
+                    "group scale-down: no tokio runtime to leave the channels of daemon {origin:#x}; \
+                     the publishers' session timeout will drop this node"
+                ),
+            }
+        }
+    }
+
     /// Look up a factory closure by kind. Used by group constructors
     /// to build members via the same factory the caller registered
     /// with `register_factory`.
@@ -2074,6 +2133,12 @@ pub struct MigrationHandle {
     /// policy on `NotReady` + the identity-transport flag for
     /// re-initiated attempts.
     opts: MigrationOpts,
+    /// Shared by every clone of this handle: set while the waiter that
+    /// claimed a retriable failure owns its re-initiation (MIG-02).
+    /// Written and read only under `recent_failures`' lock, so it is
+    /// atomic with the claim; a clone that finds the record gone and this
+    /// set keeps waiting instead of reading the absence as success.
+    retrying: Arc<AtomicBool>,
 }
 
 impl MigrationHandle {
@@ -2140,25 +2205,81 @@ impl MigrationHandle {
                         // the NotReady verbatim.
                         return Err(DaemonError::MigrationFailed(reason));
                     };
+                    // This waiter claimed the failure and owns the retry
+                    // (MIG-02). The claim is settled on every way out, so
+                    // the other clones, which wait while it is held, see
+                    // the outcome; dropped unsettled (this future cancelled
+                    // mid-backoff), it hands the failure back for another
+                    // waiter to claim.
+                    let claim = RetryClaim {
+                        handle: self.clone(),
+                        reason: Some(reason),
+                    };
                     let now = tokio::time::Instant::now();
                     let overall_exhausted = overall_deadline.map(|d| now >= d).unwrap_or(false);
                     if now >= retry_d || overall_exhausted {
                         // Budget exhausted. `NotReadyTimeout` carries
                         // the attempt count for operator diagnosis.
-                        return Err(DaemonError::MigrationFailed(
-                            MigrationFailureReason::NotReadyTimeout { attempts },
-                        ));
+                        let reason = MigrationFailureReason::NotReadyTimeout { attempts };
+                        claim.settle(Some(reason.clone()));
+                        return Err(DaemonError::MigrationFailed(reason));
                     }
-                    // Back off and re-initiate.
-                    let backoff = not_ready_backoff(attempts);
-                    tokio::time::sleep(backoff).await;
+                    // Back off and re-initiate, never past either budget
+                    // (MIG-04): the full backoff (up to 16 s) used to run
+                    // past both deadlines, and the retry then launched
+                    // after its budget had expired. Sleep only to the
+                    // nearer deadline, and re-check before starting.
+                    let mut wake = now + not_ready_backoff(attempts);
+                    wake = wake.min(retry_d);
+                    if let Some(d) = overall_deadline {
+                        wake = wake.min(d);
+                    }
+                    tokio::time::sleep_until(wake).await;
+                    let now = tokio::time::Instant::now();
+                    if now >= retry_d || overall_deadline.is_some_and(|d| now >= d) {
+                        let reason = MigrationFailureReason::NotReadyTimeout { attempts };
+                        claim.settle(Some(reason.clone()));
+                        return Err(DaemonError::MigrationFailed(reason));
+                    }
                     attempts = attempts.saturating_add(1);
                     // Re-initiate the migration by calling the
                     // orchestrator fresh. The previous record has
                     // been cleaned up by the dispatcher's
                     // MigrationFailed handler, so this starts a new
                     // attempt from phase 0.
-                    self.reinitiate_attempt().await?;
+                    //
+                    // The re-initiation runs as its own task, which owns
+                    // the claim and settles it. Run inline, a waiter
+                    // cancelled after the orchestrator had created the new
+                    // record but before its first message was sent dropped
+                    // the claim, which handed the old `NotReady` back: the
+                    // record nothing would ever drive stayed, every clone
+                    // polled it, and a clone that claimed the reason found
+                    // the origin already migrating. Cancelling this waiter
+                    // now only stops it waiting.
+                    let reinit = tokio::spawn(async move {
+                        let result = claim.handle.reinitiate_attempt().await;
+                        match &result {
+                            // The new attempt's record exists: release the
+                            // claim and poll it like everyone else.
+                            Ok(()) => claim.settle(None),
+                            Err(e) => claim.settle(Some(MigrationFailureReason::StateFailed(
+                                format!("NotReady retry failed: {e}"),
+                            ))),
+                        }
+                        result
+                    });
+                    match reinit.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(e),
+                        // The task panicked: its claim's drop handed the
+                        // failure back for another waiter.
+                        Err(e) => {
+                            return Err(DaemonError::Migration(MigrationError::StateFailed(
+                                format!("NotReady retry task failed: {e}"),
+                            )))
+                        }
+                    }
                     // Loop; poll this new attempt's outcome.
                 }
                 Err(e) => return Err(e),
@@ -2195,10 +2316,7 @@ impl MigrationHandle {
                     // the orchestrator removes the record, so
                     // status=None + recorded-reason unambiguously
                     // means abort.
-                    if let Some(reason) = self.take_recent_failure() {
-                        return Err(DaemonError::MigrationFailed(reason));
-                    }
-                    // No recorded failure. The orchestrator removes
+                    // With no recorded failure: the orchestrator removes
                     // records via two paths:
                     //   1. `on_activate_ack` — success.
                     //   2. `abort_migration_with_reason` — failure,
@@ -2213,29 +2331,64 @@ impl MigrationHandle {
                     // (Cutover → Complete → ActivateAck) entirely
                     // between two 50 ms polls — we may never observe
                     // `Complete` explicitly.
+                    // Unless a clone owns a retry of a retriable
+                    // failure it claimed (MIG-02): then the record is
+                    // gone only until it re-initiates.
                     //
                     // Synchronous abort paths that bypass the
-                    // dispatcher (`wait_one_attempt`'s own timeout,
-                    // `start_migration_with`'s send-failure path)
-                    // return `Err` to the caller *before* the wait
-                    // loop can observe the None status, so they
-                    // don't trip this branch; `cancel()` records its
-                    // failure under the `recent_failures` lock in the
-                    // same critical section as the abort, so it is
-                    // caught above.
-                    return Ok(());
+                    // dispatcher record their failure under the
+                    // `recent_failures` lock in the same critical
+                    // section as the abort (`cancel()`, and this
+                    // loop's own timeout below, MIG-03), so a clone
+                    // waiting on the same operation catches it.
+                    // `start_migration_with`'s send-failure path
+                    // returns `Err` before any handle exists.
+                    match self.take_recent_failure() {
+                        Gone::Failed(reason) => return Err(DaemonError::MigrationFailed(reason)),
+                        Gone::Completed => return Ok(()),
+                        // Another clone owns a retry (MIG-02): keep polling.
+                        Gone::RetryPending => {}
+                    }
                 }
             }
             if let Some(d) = overall_deadline {
                 if tokio::time::Instant::now() >= d {
-                    let _ = self
-                        .runtime
-                        .inner
-                        .orchestrator
-                        .abort_migration(self.origin_hash, "timeout".into());
-                    return Err(DaemonError::Migration(MigrationError::StateFailed(
-                        format!("migration timed out in phase {:?}", current_phase),
-                    )));
+                    // Record the timeout in the same critical section that
+                    // drops the record, exactly as `cancel` does (MIG-03).
+                    // This waiter returns its own `Err`, but a clone's
+                    // plain `wait` read "record gone + no recorded failure"
+                    // as success for the same aborted operation. A reason
+                    // already recorded is kept; a record already gone
+                    // (finished or failed meanwhile) is left to the next
+                    // poll to report.
+                    let aborted = {
+                        let mut failures = self.runtime.inner.recent_failures.lock();
+                        let aborted = self
+                            .runtime
+                            .inner
+                            .orchestrator
+                            .abort_migration(self.origin_hash, "timeout".into())
+                            .is_ok();
+                        if aborted {
+                            failures.entry(self.origin_hash).or_insert_with(|| {
+                                MigrationFailureReason::StateFailed("migration timed out".into())
+                            });
+                        }
+                        aborted
+                    };
+                    if aborted {
+                        return Err(DaemonError::Migration(MigrationError::StateFailed(
+                            format!("migration timed out in phase {:?}", current_phase),
+                        )));
+                    }
+                    if self.retrying.load(Ordering::Acquire) {
+                        // Nothing to abort: a clone owns a retry and this
+                        // waiter's own deadline has passed.
+                        return Err(DaemonError::Migration(MigrationError::StateFailed(
+                            "migration timed out while a retry was pending".into(),
+                        )));
+                    }
+                    // The record is gone: the next poll reports the outcome.
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -2254,6 +2407,8 @@ impl MigrationHandle {
             .orchestrator
             .start_migration(self.origin_hash, self.source_node, self.target_node)
             .map_err(DaemonError::Migration)?;
+        #[cfg(feature = "fixtures")]
+        retry_hold::pause(self.origin_hash).await;
 
         let msgs = if self.opts.transport_identity {
             match self
@@ -2317,24 +2472,60 @@ impl MigrationHandle {
             .abort_migration(self.origin_hash, reason.into());
     }
 
-    /// The most recent `MigrationFailureReason` the dispatcher observed
-    /// for this migration (if any).
+    /// What the record's absence means, decided under `recent_failures`'
+    /// lock.
     ///
     /// A TERMINAL reason is left in place: every clone of the handle that
     /// waits must see it. Consuming it made only the first waiter observe
     /// the failure — the rest read "record gone + no failure" as success
     /// (cubic review of PR #1228). The next `start_migration_with` for this
-    /// origin clears it. A RETRIABLE reason is consumed, so exactly one
-    /// waiter re-initiates the attempt (and a stale retriable reason never
-    /// fails the attempt that replaces it).
-    fn take_recent_failure(&self) -> Option<MigrationFailureReason> {
+    /// origin clears it.
+    ///
+    /// A RETRIABLE reason, when retry is enabled, is consumed by exactly one
+    /// waiter, which then owns the re-initiation: the claim sets `retrying`
+    /// in the same critical section, so every other clone reports
+    /// [`Gone::RetryPending`] and keeps waiting rather than reading the
+    /// absence as success (MIG-02). With retry disabled nobody retries, so
+    /// the reason stays for every waiter to report.
+    ///
+    /// The record is re-read under the lock before reporting completion: an
+    /// owner clears `retrying` only after its new attempt's record exists.
+    fn take_recent_failure(&self) -> Gone {
         let mut failures = self.runtime.inner.recent_failures.lock();
-        let retriable = failures.get(&self.origin_hash)?.is_retriable();
-        if retriable {
-            failures.remove(&self.origin_hash)
-        } else {
-            failures.get(&self.origin_hash).cloned()
+        match failures.get(&self.origin_hash) {
+            Some(reason) if reason.is_retriable() && self.opts.retry_not_ready.is_some() => {
+                match failures.remove(&self.origin_hash) {
+                    Some(reason) => {
+                        self.retrying.store(true, Ordering::Release);
+                        Gone::Failed(reason)
+                    }
+                    None => Gone::RetryPending,
+                }
+            }
+            Some(reason) => Gone::Failed(reason.clone()),
+            None if self.retrying.load(Ordering::Acquire) => Gone::RetryPending,
+            None if self
+                .runtime
+                .inner
+                .orchestrator
+                .status(self.origin_hash)
+                .is_some() =>
+            {
+                // A retry re-created the record since the caller looked.
+                Gone::RetryPending
+            }
+            None => Gone::Completed,
         }
+    }
+
+    /// Settle a retry this waiter claimed (MIG-02): publish `terminal`, if
+    /// any, for every other clone, and release the claim.
+    fn settle_retry(&self, terminal: Option<MigrationFailureReason>) {
+        let mut failures = self.runtime.inner.recent_failures.lock();
+        if let Some(reason) = terminal {
+            failures.entry(self.origin_hash).or_insert(reason);
+        }
+        self.retrying.store(false, Ordering::Release);
     }
 
     /// Request abort. The orchestrator emits a `MigrationFailed`
@@ -2394,6 +2585,85 @@ impl std::fmt::Debug for MigrationHandle {
             .field("target_node", &format_args!("{:#x}", self.target_node))
             .field("phase", &self.phase())
             .finish()
+    }
+}
+
+/// What a waiter makes of its migration's record being gone.
+enum Gone {
+    /// A recorded failure: terminal, or a retriable one this waiter just
+    /// claimed (and now owns the retry of).
+    Failed(MigrationFailureReason),
+    /// A clone owns a retry, or one has just re-created the record: keep
+    /// waiting (MIG-02).
+    RetryPending,
+    /// Removed with no failure recorded: the migration completed.
+    Completed,
+}
+
+/// A retriable failure one waiter claimed, owning its re-initiation
+/// (MIG-02). Settle it on every way out; dropped unsettled, it hands the
+/// failure back so another waiter can claim it instead of every clone
+/// waiting on a retry nobody will make. It owns a clone of the handle so
+/// the re-initiation task can carry it.
+struct RetryClaim {
+    handle: MigrationHandle,
+    reason: Option<MigrationFailureReason>,
+}
+
+impl RetryClaim {
+    fn settle(mut self, terminal: Option<MigrationFailureReason>) {
+        self.reason = None;
+        self.handle.settle_retry(terminal);
+    }
+}
+
+impl Drop for RetryClaim {
+    fn drop(&mut self) {
+        if let Some(reason) = self.reason.take() {
+            self.handle.settle_retry(Some(reason));
+        }
+    }
+}
+
+/// Test seam (fixtures only): hold a migration's next NotReady
+/// re-initiation just after the orchestrator has created the new attempt's
+/// record, before anything is sent, so a test can cancel its waiter there.
+#[cfg(feature = "fixtures")]
+#[doc(hidden)]
+pub mod retry_hold {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::Notify;
+
+    /// One held re-initiation: `paused` fires when it reaches the hold,
+    /// and it continues once `release` is notified.
+    #[derive(Default)]
+    pub struct RetryHold {
+        /// Notified when the re-initiation reaches the hold.
+        pub paused: Notify,
+        /// Notify to let the re-initiation continue.
+        pub release: Notify,
+    }
+
+    fn holds() -> &'static Mutex<HashMap<u64, Arc<RetryHold>>> {
+        static HOLDS: OnceLock<Mutex<HashMap<u64, Arc<RetryHold>>>> = OnceLock::new();
+        HOLDS.get_or_init(Default::default)
+    }
+
+    /// Hold the next re-initiation of `origin_hash`'s migration.
+    pub fn hold_next(origin_hash: u64) -> Arc<RetryHold> {
+        let hold = Arc::new(RetryHold::default());
+        holds().lock().insert(origin_hash, hold.clone());
+        hold
+    }
+
+    pub(super) async fn pause(origin_hash: u64) {
+        let hold = holds().lock().remove(&origin_hash);
+        if let Some(hold) = hold {
+            hold.paused.notify_one();
+            hold.release.notified().await;
+        }
     }
 }
 

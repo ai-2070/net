@@ -327,6 +327,28 @@ describe('cortex memories watch', () => {
     iter.close()
   })
 
+  // TVIEW-02: close() only flagged and notified. A pending next() clears
+  // the stream when woken, but an idle iterator, its initial batch consumed
+  // and no read in flight, kept the stream and with it the core watch,
+  // which went on filtering and queueing until the object was destroyed.
+  it('close() on an idle iterator releases the core watch', async () => {
+    const redex = new Redex()
+    const tasks = await TasksAdapter.open(redex, ORIGIN)
+    const memories = await MemoriesAdapter.open(redex, ORIGIN)
+
+    const taskIter = await tasks.watchTasks(null)
+    expect(await taskIter.next()).toEqual([])
+    expect(taskIter.testHoldsStream()).toBe(true)
+    taskIter.close()
+    expect(taskIter.testHoldsStream()).toBe(false)
+
+    const memoryIter = await memories.watchMemories({ tag: 'x' })
+    expect(await memoryIter.next()).toEqual([])
+    memoryIter.close()
+    expect(memoryIter.testHoldsStream()).toBe(false)
+    expect(await memoryIter.next()).toBeNull()
+  })
+
   it('close() is idempotent and for-await helper exits cleanly', async () => {
     const redex = new Redex()
     const memories = await MemoriesAdapter.open(redex, ORIGIN)

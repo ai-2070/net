@@ -8132,19 +8132,20 @@ impl MeshNode {
         // service shouldn't be filtered just because pingwaves
         // haven't propagated yet.
         //
-        // The bridge: each candidate's session-layer `node_id: u64`
-        // is mapped to the entity-layer `[u8; 32]` via
-        // `MeshNode::entity_id_for_node`. The proximity graph is
-        // keyed on the entity id.
+        // The proximity graph is keyed by GRAPH id — the node id,
+        // zero-padded little-endian (`node_id_to_graph_id`) — not by
+        // the Ed25519 entity id. SEL-01: looking candidates up by
+        // entity id missed every populated entry, so unhealthy
+        // candidates were kept (and `LowestLatency` below fell back to
+        // the smallest id instead of measured latency).
         if opts.filter_unhealthy {
             let proximity = self.proximity_graph();
-            candidates.retain(|node_id| match self.entity_id_for_node(*node_id) {
-                Some(entity_id) => match proximity.get_node(&entity_id) {
+            candidates.retain(
+                |node_id| match proximity.get_node(&Self::proximity_key(*node_id)) {
                     Some(node) => node.is_available(),
                     None => true, // no proximity data → keep
                 },
-                None => true, // no entity-id mapping → keep
-            });
+            );
             if candidates.is_empty() {
                 return Err(RpcError::NoRoute {
                     target: 0,
@@ -8303,13 +8304,12 @@ impl MeshNode {
                 candidates[(h as usize) % candidates.len()]
             }
             RoutingPolicy::LowestLatency => {
-                // Walk candidates, look up each via the bridge
-                // → proximity graph, pick the smallest
-                // `latency_us`. Candidates without a proximity
-                // entry (no observed pingwave or no entity-id
-                // mapping yet) are treated as `u64::MAX` so they
-                // sort to the bottom — a known-fast node beats an
-                // unknown one.
+                // Walk candidates, look each up in the proximity
+                // graph by its graph id (`proximity_key`, SEL-01),
+                // pick the smallest `latency_us`. Candidates without
+                // a proximity entry (no observed pingwave yet) are
+                // treated as `u64::MAX` so they sort to the bottom —
+                // a known-fast node beats an unknown one.
                 //
                 // Determinism on tie / no-data: `best_node` starts
                 // at `candidates[0]` (the lexicographically first
@@ -8319,9 +8319,8 @@ impl MeshNode {
                 let mut best_node = candidates[0];
                 let mut best_latency = u64::MAX;
                 for &node_id in candidates {
-                    let lat = self
-                        .entity_id_for_node(node_id)
-                        .and_then(|eid| proximity.get_node(&eid))
+                    let lat = proximity
+                        .get_node(&Self::proximity_key(node_id))
                         .map(|n| n.latency_us)
                         .unwrap_or(u64::MAX);
                     if lat < best_latency {
@@ -15371,5 +15370,58 @@ mod live_pair_review_tests {
         .expect("a rotation of a reachable peer must not fail the call");
         assert!(fired.load(Ordering::SeqCst), "the seam never ran");
         assert_eq!(reply.body.as_ref(), b"ping");
+    }
+}
+
+/// SEL-01: nRPC's proximity lookups use the graph's own key.
+#[cfg(test)]
+mod proximity_key_tests {
+    use super::*;
+    use crate::adapter::net::behavior::proximity::EnhancedPingwave;
+    use crate::adapter::net::behavior::HealthStatus;
+    use crate::adapter::net::{EntityKeypair, MeshNodeConfig, PeerAddr};
+    use std::net::SocketAddr;
+
+    /// Seed the proximity graph the way the mesh does (keyed by graph
+    /// id), with a pingwave `age_us` old, so its latency estimate is
+    /// about that.
+    fn seed(node: &MeshNode, node_id: u64, age_us: u64) {
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let mut pw = EnhancedPingwave::new(MeshNode::proximity_key(node_id), 1, 4)
+            .with_load(0, HealthStatus::Healthy);
+        pw.origin_timestamp_us = now_us - age_us;
+        node.proximity_graph()
+            .on_pingwave(pw, PeerAddr::Udp("10.5.5.5:9000".parse().unwrap()));
+    }
+
+    /// The graph is keyed by `node_id_to_graph_id`, and the lookups used
+    /// the Ed25519 entity id, so `LowestLatency` never found a measured
+    /// candidate and fell back to the smallest id.
+    #[tokio::test]
+    async fn lowest_latency_reads_the_measured_proximity_entries() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = MeshNode::new(
+            EntityKeypair::generate(),
+            MeshNodeConfig::new(addr, [7u8; 32]),
+        )
+        .await
+        .expect("MeshNode::new");
+        let (slow, fast) = (0x10u64, 0x20u64);
+        seed(&node, slow, 50_000);
+        seed(&node, fast, 1_000);
+        assert!(
+            node.proximity_graph()
+                .get_node(&MeshNode::proximity_key(fast))
+                .is_some(),
+            "the graph holds the seeded entry under its graph id"
+        );
+        assert_eq!(
+            node.select_target(&[slow, fast], &RoutingPolicy::LowestLatency),
+            fast,
+            "the measurably nearer candidate wins, not the smallest id"
+        );
     }
 }

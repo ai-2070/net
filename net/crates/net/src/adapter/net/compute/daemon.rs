@@ -283,7 +283,10 @@ pub enum DaemonLifecycleEvent {
         /// Monotonic timestamp of the unregistration.
         at: std::time::Instant,
     },
-    /// Daemon crashed during `process()`.
+    /// Daemon crashed. Fired by
+    /// [`DaemonRegistry::report_crashed`](super::DaemonRegistry::report_crashed)
+    /// when a supervisor decides the daemon is dead; a `process()`
+    /// error alone does not fire it.
     Crashed {
         /// `MeshDaemon::origin_hash`.
         id: u64,

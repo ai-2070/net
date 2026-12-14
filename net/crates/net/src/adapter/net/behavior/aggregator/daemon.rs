@@ -47,7 +47,8 @@ use crate::adapter::net::behavior::fold::reservation::ReservationFold;
 use crate::adapter::net::behavior::fold::FoldKind;
 use crate::adapter::net::behavior::lifecycle::{LifecycleDaemon, LifecycleError, ReplicaHealth};
 use crate::adapter::net::{
-    AdapterError, ChannelConfig, ChannelId, ChannelName, MeshNode, PublishConfig, Visibility,
+    AdapterError, ChannelConfig, ChannelId, ChannelName, MeshNode, PublishConfig, SubnetId,
+    Visibility,
 };
 
 /// Configuration-validation error.
@@ -66,6 +67,13 @@ pub enum AggregatorError {
     /// on a zero period, which would kill the spawned background
     /// task, so the daemon refuses to construct with one.
     ZeroInterval,
+    /// `summary_visibility` is [`Visibility::Exported`]. The daemon
+    /// cannot install `summary_targets` into the gateway export table
+    /// (exports are configured through the mesh's signed export
+    /// authority) or into query admission, so an exported aggregator
+    /// would reach none of its intended subscribers. The standalone
+    /// daemon refuses `exported` for the same reason (AGG-03).
+    ExportedVisibilityUnsupported,
 }
 
 impl std::fmt::Display for AggregatorError {
@@ -82,6 +90,12 @@ impl std::fmt::Display for AggregatorError {
                 "AggregatorConfig::summary_interval is zero; \
                  it must be a non-zero Duration (tokio::time::interval \
                  panics on a zero period)"
+            ),
+            Self::ExportedVisibilityUnsupported => write!(
+                f,
+                "AggregatorConfig::summary_visibility is Exported, which the aggregator \
+                 cannot honour: its summary_targets reach neither the gateway export \
+                 table nor query admission; use SubnetLocal, ParentVisible or Global"
             ),
         }
     }
@@ -212,7 +226,27 @@ pub struct AggregatorDaemon {
     /// earlier `Mutex<Option<Instant>>` that took 3 write-locks
     /// per tick to compute the same answer.
     start_instant: std::time::Instant,
+    /// Identities `(fold_kind, source_subnet)` whose last publish
+    /// reached only some subscribers. They are republished by the next
+    /// tick even when unchanged (AGG-01).
+    owed: parking_lot::Mutex<std::collections::HashSet<(u16, SubnetId)>>,
+    /// Ticks of the publishing loop ([`Self::tick_and_publish`] and its
+    /// shutdown-aware variant), the progress clock `health` reads.
+    /// Unlike `generation` it does not count on-demand ticks
+    /// (`summarize_now`, `tick_once`), so they cannot hide a stalled
+    /// background loop (AGG-11).
+    background_ticks: AtomicU64,
+    /// Test seam: when set, `publish_summary` returns this instead of
+    /// publishing on the mesh.
+    #[cfg(test)]
+    publish_hook: parking_lot::Mutex<Option<PublishHook>>,
 }
+
+/// See `AggregatorDaemon::publish_hook`. `Ok(false)` is a partial
+/// delivery.
+#[cfg(test)]
+type PublishHook =
+    Arc<dyn Fn(&SummaryAnnouncement) -> Result<bool, AggregatorPublishError> + Send + Sync>;
 
 impl AggregatorDaemon {
     /// Construct an aggregator bound to a live `MeshNode`. Fails
@@ -228,6 +262,16 @@ impl AggregatorDaemon {
         // "validation at construction rejects this" note holds).
         if config.summary_interval.is_zero() {
             return Err(AggregatorError::ZeroInterval);
+        }
+        // BUG_AUDIT_2026_11_14 AGG-03: `summary_targets` was stored and
+        // never applied: channel registration installs visibility only,
+        // fan-out reads destinations from the gateway export table, and
+        // query admission passes no export targets. An exported
+        // aggregator therefore refused its intended subscribers and
+        // query callers while looking configured. Refused here, as the
+        // standalone daemon's config already refuses it.
+        if config.summary_visibility == Visibility::Exported {
+            return Err(AggregatorError::ExportedVisibilityUnsupported);
         }
         let mut summarizers: HashMap<u16, Arc<dyn Summarizer>> = HashMap::new();
         for kind in &config.fold_kinds {
@@ -248,6 +292,10 @@ impl AggregatorDaemon {
             shutdown: Arc::new(AtomicBool::new(false)),
             background: parking_lot::Mutex::new(None),
             start_instant: std::time::Instant::now(),
+            owed: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            background_ticks: AtomicU64::new(0),
+            #[cfg(test)]
+            publish_hook: parking_lot::Mutex::new(None),
         })
     }
 
@@ -333,17 +381,10 @@ impl AggregatorDaemon {
     /// latest buffer so the daemon's local view stays consistent.
     pub async fn tick_and_publish(&self) -> Result<usize, AggregatorPublishError> {
         let _tick = self.tick_lock.lock().await;
+        self.background_ticks.fetch_add(1, Ordering::AcqRel);
         let batch = self.produce_summaries();
         let novel = self.filter_novel(batch);
-        let mut published = 0;
-        let mut kept: Vec<SummaryAnnouncement> = Vec::with_capacity(novel.len());
-        for summary in novel {
-            self.publish_summary(&summary).await?;
-            published += 1;
-            kept.push(summary);
-        }
-        self.append_to_latest(kept);
-        Ok(published)
+        self.publish_batch(novel, None).await
     }
 
     /// Shutdown-aware variant of [`Self::tick_and_publish`].
@@ -363,23 +404,53 @@ impl AggregatorDaemon {
         shutdown: &AtomicBool,
     ) -> Result<usize, AggregatorPublishError> {
         let _tick = self.tick_lock.lock().await;
+        self.background_ticks.fetch_add(1, Ordering::AcqRel);
         let batch = self.produce_summaries();
         let novel = self.filter_novel(batch);
-        let mut published = 0;
+        self.publish_batch(novel, Some(shutdown)).await
+    }
+
+    /// Publish `novel` in order and append what was published to the
+    /// latest buffer, stopping early when `shutdown` is set.
+    ///
+    /// BUG_AUDIT_2026_11_14 AGG-02: on a publish error the summaries
+    /// already published are appended before the error is returned.
+    /// The `?` used to return first, so the published prefix never
+    /// reached the buffer: queries saw stale state, and the next tick
+    /// found those summaries novel again and republished them, every
+    /// tick, for as long as a later kind kept failing. The failed
+    /// summary and those after it are not appended, so they stay novel
+    /// and the next tick retries them (as [`Self::summarize_now`]
+    /// already did).
+    async fn publish_batch(
+        &self,
+        novel: Vec<SummaryAnnouncement>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<usize, AggregatorPublishError> {
         let mut kept: Vec<SummaryAnnouncement> = Vec::with_capacity(novel.len());
+        let mut failure = None;
         for summary in novel {
-            if shutdown.load(Ordering::Acquire) {
+            if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
                 // Stop mid-batch; the summaries published so far
                 // still land in the latest buffer below so the
                 // local view stays consistent.
                 break;
             }
-            self.publish_summary(&summary).await?;
-            published += 1;
+            match self.publish_summary(&summary).await {
+                Ok(full) => self.note_delivery(&summary, full),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
             kept.push(summary);
         }
+        let published = kept.len();
         self.append_to_latest(kept);
-        Ok(published)
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(published),
+        }
     }
 
     /// One tick on demand, for the `SummarizeNow` query: produce, publish
@@ -412,7 +483,11 @@ impl AggregatorDaemon {
         let novel = self.filter_novel(self.produce_summaries());
         let mut published = novel.len();
         for (i, summary) in novel.iter().enumerate() {
-            if let Err(e) = self.publish_summary(summary).await {
+            let outcome = self.publish_summary(summary).await;
+            if let Ok(full) = outcome {
+                self.note_delivery(summary, full);
+            }
+            if let Err(e) = outcome {
                 tracing::warn!(
                     error = %e,
                     source_subnet = %self.config.source_subnet,
@@ -447,9 +522,19 @@ impl AggregatorDaemon {
             return batch;
         }
         let latest = self.latest_summaries_arc();
+        let owed = self.owed.lock().clone();
         batch
             .into_iter()
             .filter(|summary| {
+                // BUG_AUDIT_2026_11_14 AGG-01: a summary that reached
+                // only some subscribers stays novel until a publish of
+                // its identity is fully delivered. It used to enter the
+                // dedup baseline on any success (BestEffort succeeds
+                // when one subscriber receives), so the subscribers it
+                // missed stayed stale until the fold changed again.
+                if owed.contains(&(summary.fold_kind, summary.source_subnet)) {
+                    return true;
+                }
                 let prev = latest.iter().rev().find(|s| {
                     s.fold_kind == summary.fold_kind && s.source_subnet == summary.source_subnet
                 });
@@ -521,7 +606,7 @@ impl AggregatorDaemon {
         let mut new_vec: Vec<SummaryAnnouncement> = (**slot).clone();
         for s in batch {
             if new_vec.len() >= LATEST_SUMMARIES_CAP {
-                new_vec.remove(0);
+                new_vec.remove(eviction_index(&new_vec));
             }
             new_vec.push(s);
         }
@@ -536,18 +621,46 @@ impl AggregatorDaemon {
     async fn publish_summary(
         &self,
         summary: &SummaryAnnouncement,
-    ) -> Result<(), AggregatorPublishError> {
+    ) -> Result<bool, AggregatorPublishError> {
+        #[cfg(test)]
+        if let Some(hook) = self.publish_hook.lock().clone() {
+            return hook(summary);
+        }
         let channel = self.summary_channel_name(summary.fold_kind)?;
         let publisher = self
             .mesh
             .channel_publisher(channel, PublishConfig::default());
         let bytes = postcard::to_allocvec(summary)
             .map_err(|e| AggregatorPublishError::Encode(e.to_string()))?;
-        self.mesh
+        let report = self
+            .mesh
             .publish(&publisher, Bytes::from(bytes))
             .await
             .map_err(AggregatorPublishError::Publish)?;
-        Ok(())
+        if !report.all_delivered() {
+            tracing::warn!(
+                source_subnet = %summary.source_subnet,
+                fold_kind = summary.fold_kind,
+                attempted = report.attempted,
+                delivered = report.delivered,
+                failed = report.errors.len(),
+                "aggregator: summary reached only some subscribers; the next tick republishes it",
+            );
+        }
+        Ok(report.all_delivered())
+    }
+
+    /// Record whether `summary` reached every subscriber (AGG-01). One
+    /// that did not stays owed: [`Self::filter_novel`] treats its
+    /// identity as novel until a publish of it is fully delivered.
+    fn note_delivery(&self, summary: &SummaryAnnouncement, full: bool) {
+        let identity = (summary.fold_kind, summary.source_subnet);
+        let mut owed = self.owed.lock();
+        if full {
+            owed.remove(&identity);
+        } else {
+            owed.insert(identity);
+        }
     }
 
     /// Canonical summary channel name for `fold_kind`. Same as the free
@@ -625,6 +738,27 @@ impl AggregatorDaemon {
     pub fn config(&self) -> &AggregatorConfig {
         &self.config
     }
+}
+
+/// Which entry of the full latest buffer to evict: the oldest one that
+/// a later entry of the same identity `(fold_kind, source_subnet)`
+/// supersedes, and only when every entry is its identity's current
+/// value, the oldest outright.
+///
+/// BUG_AUDIT_2026_11_14 AGG-06: plain FIFO eviction let frequent
+/// changes of one identity evict another identity's only (current)
+/// summary, and `LatestSummary` / v2 queries answered an empty success
+/// for a known fold until the next tick republished it.
+fn eviction_index(buffer: &[SummaryAnnouncement]) -> usize {
+    buffer
+        .iter()
+        .enumerate()
+        .position(|(i, s)| {
+            buffer[i + 1..].iter().any(|later| {
+                later.fold_kind == s.fold_kind && later.source_subnet == s.source_subnet
+            })
+        })
+        .unwrap_or(0)
 }
 
 /// Aborts the task if dropped while still holding it (AGG-10).
@@ -710,14 +844,18 @@ impl LifecycleDaemon for AggregatorDaemon {
         }
         let elapsed_ns = self.start_instant.elapsed().as_nanos();
         let expected = elapsed_ns / interval_ns;
-        let generation = u128::from(self.generation.load(Ordering::Acquire));
+        // BUG_AUDIT_2026_11_14 AGG-11: progress is the publishing
+        // loop's own tick count. `generation` also counts on-demand
+        // ticks, so many `SummarizeNow` calls built a surplus that hid
+        // a later stall of the loop until elapsed time used it up.
+        let generation = u128::from(self.background_ticks.load(Ordering::Acquire));
         let behind = expected.saturating_sub(generation);
         // `>=` rather than `>` so 3 missed ticks (the
         // "3 × interval quiet" boundary the original
         // last-tick-elapsed check enforced) flips to unhealthy.
         if behind >= MAX_BEHIND_TICKS {
             ReplicaHealth::unhealthy(format!(
-                "generation {} is {} ticks behind expected {} (interval {:?})",
+                "background tick {} is {} ticks behind expected {} (interval {:?})",
                 generation, behind, expected, self.config.summary_interval,
             ))
         } else {
@@ -1184,6 +1322,150 @@ mod tests {
         assert_eq!(agg.latest_summaries().len(), LATEST_SUMMARIES_CAP);
     }
 
+    /// BUG_AUDIT_2026_11_14 AGG-01: a summary that reached only some
+    /// subscribers is published again by the next tick, though
+    /// unchanged, until a publish of it reaches them all; then the dedup
+    /// suppresses it as before.
+    #[tokio::test]
+    async fn a_partially_delivered_summary_is_republished_until_delivered() {
+        let mesh = build_mesh().await;
+        let kp = EntityKeypair::generate();
+        mesh.capability_fold()
+            .apply(sign_cap(&kp, 0xA, 1, NodeState::Idle))
+            .unwrap();
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_secs(60));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        let full = Arc::new(AtomicBool::new(false));
+        let flag = full.clone();
+        *agg.publish_hook.lock() = Some(Arc::new(move |_s: &SummaryAnnouncement| {
+            Ok(flag.load(Ordering::SeqCst))
+        }));
+
+        assert_eq!(agg.tick_and_publish().await.unwrap(), 1, "partial delivery");
+        assert_eq!(agg.latest_summaries().len(), 1, "queries see it");
+        assert_eq!(
+            agg.tick_and_publish().await.unwrap(),
+            1,
+            "unchanged, but owed to the subscribers it missed"
+        );
+        full.store(true, Ordering::SeqCst);
+        assert_eq!(
+            agg.tick_and_publish().await.unwrap(),
+            1,
+            "now fully delivered"
+        );
+        assert_eq!(
+            agg.tick_and_publish().await.unwrap(),
+            0,
+            "delivered and unchanged: suppressed"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-02: when a later kind's publish fails,
+    /// the kinds already published reach the latest buffer, are not
+    /// republished by the next tick, and the failed one is retried.
+    #[tokio::test]
+    async fn a_later_publish_error_keeps_the_published_prefix() {
+        use crate::adapter::net::behavior::fold::reservation::ReservationFold;
+        let mesh = build_mesh().await;
+        let kp = EntityKeypair::generate();
+        mesh.capability_fold()
+            .apply(sign_cap(&kp, 0xA, 1, NodeState::Idle))
+            .unwrap();
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_fold_kind(ReservationFold::KIND_ID)
+            .with_interval(Duration::from_secs(60));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        let attempts: Arc<parking_lot::Mutex<Vec<u16>>> = Arc::default();
+        let log = attempts.clone();
+        *agg.publish_hook.lock() = Some(Arc::new(move |s: &SummaryAnnouncement| {
+            log.lock().push(s.fold_kind);
+            if s.fold_kind == ReservationFold::KIND_ID {
+                Err(AggregatorPublishError::Encode("injected".into()))
+            } else {
+                Ok(true)
+            }
+        }));
+
+        assert!(agg.tick_and_publish().await.is_err());
+        let latest = agg.latest_summaries();
+        assert!(
+            latest
+                .iter()
+                .any(|s| s.fold_kind == CapabilityFold::KIND_ID),
+            "the published capability summary reaches the buffer"
+        );
+        assert!(!latest
+            .iter()
+            .any(|s| s.fold_kind == ReservationFold::KIND_ID));
+
+        attempts.lock().clear();
+        assert!(agg.tick_and_publish().await.is_err());
+        assert_eq!(
+            *attempts.lock(),
+            vec![ReservationFold::KIND_ID],
+            "the next tick retries only the failed kind"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-03: an exported aggregator, whose
+    /// targets would reach neither fan-out nor query admission, is
+    /// refused at construction.
+    #[tokio::test]
+    async fn exported_summary_visibility_is_refused_at_construction() {
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::new(&[3]))
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_visibility(Visibility::Exported)
+            .with_targets(vec![SubnetId::new(&[4])]);
+        match AggregatorDaemon::new(cfg, mesh.clone()) {
+            Err(AggregatorError::ExportedVisibilityUnsupported) => {}
+            Err(other) => panic!("expected ExportedVisibilityUnsupported, got {other:?}"),
+            Ok(_) => panic!("an exported aggregator must be refused"),
+        }
+        let cfg = AggregatorConfig::new(SubnetId::new(&[3]))
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_visibility(Visibility::ParentVisible);
+        assert!(AggregatorDaemon::new(cfg, mesh).is_ok());
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-06: a stream of changes to one identity
+    /// does not evict another identity's only summary from the latest
+    /// buffer.
+    #[tokio::test]
+    async fn history_eviction_keeps_every_identity_current_value() {
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_secs(60));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        let row = |kind: u16, count: u64| SummaryAnnouncement {
+            source_subnet: SubnetId::GLOBAL,
+            fold_kind: kind,
+            generation: count,
+            buckets: vec![("idle".to_string(), count)],
+        };
+        // The reservation summary lands once, then the capability one
+        // changes far more often than the buffer holds.
+        agg.append_to_latest(vec![row(0x0003, 7)]);
+        for i in 0..(LATEST_SUMMARIES_CAP as u64 * 2) {
+            agg.append_to_latest(vec![row(CapabilityFold::KIND_ID, i)]);
+        }
+        let latest = agg.latest_summaries();
+        assert_eq!(latest.len(), LATEST_SUMMARIES_CAP);
+        assert!(
+            latest.iter().any(|s| s.fold_kind == 0x0003),
+            "the only reservation summary is still current and must stay"
+        );
+        assert_eq!(
+            latest.last().map(|s| s.generation),
+            Some(LATEST_SUMMARIES_CAP as u64 * 2 - 1)
+        );
+    }
+
     #[tokio::test]
     async fn summary_channel_name_renders_kind_as_hex_under_summary_prefix() {
         let mesh = build_mesh().await;
@@ -1442,7 +1724,7 @@ mod tests {
         // during its first interval.
         assert!(LifecycleDaemon::health(&agg).await.healthy);
         // After a fresh tick, still healthy.
-        agg.tick_once();
+        agg.tick_and_publish().await.expect("tick");
         assert!(LifecycleDaemon::health(&agg).await.healthy);
     }
 
@@ -1487,7 +1769,7 @@ mod tests {
         let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
         // Tick once, then wait long enough for the 3 × interval
         // (120ms) window to expire.
-        agg.tick_once();
+        agg.tick_and_publish().await.expect("tick");
         tokio::time::sleep(Duration::from_millis(180)).await;
         let h = LifecycleDaemon::health(&agg).await;
         assert!(
@@ -1501,5 +1783,24 @@ mod tests {
                 .contains("ticks behind"),
             "diagnostic should mention the missed ticks: {h:?}"
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-11: a surplus of on-demand ticks does
+    /// not hide a publishing loop that has stopped ticking.
+    #[tokio::test]
+    async fn on_demand_ticks_do_not_mask_a_stalled_publishing_loop() {
+        use crate::adapter::net::behavior::lifecycle::LifecycleDaemon;
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_millis(40));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        for _ in 0..100 {
+            agg.tick_once();
+        }
+        // No background tick for more than 3 intervals.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let h = LifecycleDaemon::health(&agg).await;
+        assert!(!h.healthy, "a stalled loop is unhealthy: {h:?}");
     }
 }

@@ -58,16 +58,14 @@ use super::{EnvelopeMeta, Fold, FoldKind, NodeId, NodeState, SignedAnnouncement,
 /// each axis is one group (OR within the axis, AND across axes).
 ///
 /// The true range predicates (`min_memory_gb`, `min_vram_gb`) and
-/// free-form fields (`require_modalities`, `min_context_length`)
-/// are NOT carried here — the *bulk* path runs the ranges through
-/// [`membership_passes_range_filter`] against each borrowed
-/// candidate, and the single-target path runs the full
-/// [`membership_passes_post_filter`]. The `require_modalities` and
-/// `min_context_length` axes are silently dropped on the fold path
-/// because the fold's [`CapabilityMembership`] payload doesn't
-/// carry the model metadata needed to evaluate them; callers that
-/// need them keep the legacy index until the fold's payload is
-/// extended.
+/// the model-projection fields (`require_modalities`,
+/// `min_context_length`) are NOT carried here — the *bulk* path runs
+/// them through [`membership_passes_range_filter`] against each
+/// borrowed candidate, and the single-target path runs the full
+/// [`membership_passes_post_filter`]. The model fields are evaluated
+/// from the canonical `software.model.<i>.*` tags the payload keeps,
+/// with the canonical matcher's own predicate (DISC-02: they used to
+/// be silently dropped on this path).
 pub fn translate_filter(legacy: &LegacyFilter) -> CapabilityFilter {
     // Each non-tag axis becomes one `tag_groups_all` group of
     // index-only synthetic tags. `require_models` / `require_tools`
@@ -116,9 +114,11 @@ pub fn translate_filter(legacy: &LegacyFilter) -> CapabilityFilter {
     }
 }
 
-/// `true` if `membership` satisfies the *range* predicates the
-/// fold's secondary index can't resolve — `min_memory_gb` and
-/// `min_vram_gb`. The bulk filter path uses this against borrowed
+/// `true` if `membership` satisfies the predicates the fold's
+/// secondary index can't resolve — the ranges `min_memory_gb` and
+/// `min_vram_gb`, and the model-projection predicates
+/// `min_context_length` and `require_modalities` (DISC-02). The bulk
+/// filter path uses this against borrowed
 /// candidates after the index has already resolved the tag /
 /// model / tool / gpu axes (the latter three via the synthetic-tag
 /// groups `translate_filter` builds), so re-checking those here
@@ -147,7 +147,41 @@ pub fn membership_passes_range_filter(
             return false;
         }
     }
-    true
+    // The canonical matcher's model predicates, against the canonical
+    // model tags the payload keeps. Without this a text-only or
+    // short-context node (or one with no model at all) matched
+    // `with_min_context` / `require_modality` on every fold-backed path.
+    let needs_models = legacy.min_context_length.is_some() || !legacy.require_modalities.is_empty();
+    // Only the model tags are parsed: the model view reads nothing else,
+    // and this runs per candidate (DISC-02 review).
+    !needs_models
+        || legacy.passes_model_predicates(&caps_from_membership_tags_with_prefix(
+            membership,
+            "software.model.",
+        ))
+}
+
+/// The canonical tags of `membership` as a [`CapabilitySet`], for the
+/// predicates that reuse the legacy matcher's tag scans.
+fn caps_from_membership_tags(
+    membership: &CapabilityMembership,
+) -> super::super::capability::CapabilitySet {
+    caps_from_membership_tags_with_prefix(membership, "")
+}
+
+/// [`caps_from_membership_tags`], parsing only the tags that start with
+/// `prefix`.
+fn caps_from_membership_tags_with_prefix(
+    membership: &CapabilityMembership,
+    prefix: &str,
+) -> super::super::capability::CapabilitySet {
+    let mut caps = super::super::capability::CapabilitySet::new();
+    for s in membership.tags.iter().filter(|s| s.starts_with(prefix)) {
+        if let Ok(tag) = super::super::tag::Tag::parse(s) {
+            caps.tags.insert(tag);
+        }
+    }
+    caps
 }
 
 /// `true` if `membership` satisfies every post-query predicate the
@@ -198,12 +232,7 @@ pub fn membership_passes_post_filter(
     // (union semantics), per the legacy `CapabilityFilter::matches`
     // impl.
     if !legacy.require_models.is_empty() || !legacy.require_tools.is_empty() {
-        let mut caps = super::super::capability::CapabilitySet::new();
-        for s in &membership.tags {
-            if let Ok(tag) = super::super::tag::Tag::parse(s) {
-                caps.tags.insert(tag);
-            }
-        }
+        let caps = caps_from_membership_tags(membership);
         if !legacy.require_models.is_empty()
             && !legacy.require_models.iter().any(|m| caps.has_model(m))
         {
@@ -2707,6 +2736,73 @@ mod tests {
         // Sanity: the truly permissive filter returns both, sorted.
         let all = find_nodes_matching(&fold, &LegacyFilter::default());
         assert_eq!(all, vec![0xA1, 0xA2]);
+    }
+
+    /// DISC-02: the fold-backed paths apply `min_context_length` and
+    /// `require_modalities` exactly as the canonical matcher does, on
+    /// both the bulk and the single-target path.
+    #[test]
+    fn fold_discovery_applies_context_length_and_modality_filters() {
+        use crate::adapter::net::behavior::{CapabilitySet, Modality, Tag};
+        let fold = new_fold();
+        let kp = EntityKeypair::generate();
+        let members: [(NodeId, Vec<&str>); 3] = [
+            (
+                0xD1,
+                vec![
+                    "software.model.0.id=vision-long",
+                    "software.model.0.context_length=128000",
+                    "software.model.0.modalities=text,image",
+                ],
+            ),
+            (
+                0xD2,
+                vec![
+                    "software.model.0.id=text-short",
+                    "software.model.0.context_length=4096",
+                    "software.model.0.modalities=text",
+                ],
+            ),
+            (0xD3, vec!["cpu-only"]),
+        ];
+        for (node, tags) in &members {
+            fold.apply(sign_member(&kp, *node, 0x100, tags.clone(), None))
+                .expect("apply");
+        }
+        let canonical = |node: NodeId, filter: &LegacyFilter| {
+            let tags = &members.iter().find(|(n, _)| *n == node).unwrap().1;
+            let mut caps = CapabilitySet::new();
+            for t in tags {
+                caps.tags.insert(Tag::parse(t).unwrap());
+            }
+            filter.matches(&caps)
+        };
+        for filter in [
+            LegacyFilter::default().with_min_context(32_000),
+            LegacyFilter::default().require_modality(Modality::Image),
+            LegacyFilter::default()
+                .with_min_context(1_000)
+                .require_modality(Modality::Text),
+        ] {
+            let bulk = find_nodes_matching(&fold, &filter);
+            for (node, _) in &members {
+                let want = canonical(*node, &filter);
+                assert_eq!(
+                    bulk.contains(node),
+                    want,
+                    "bulk verdict for 0x{node:x} under {filter:?}"
+                );
+                assert_eq!(
+                    target_matches_filter(&fold, *node, &filter),
+                    want,
+                    "single-target verdict for 0x{node:x} under {filter:?}"
+                );
+            }
+        }
+        assert_eq!(
+            find_nodes_matching(&fold, &LegacyFilter::default().with_min_context(32_000)),
+            vec![0xD1]
+        );
     }
 
     #[test]

@@ -60,6 +60,27 @@ fn current_global_ryw_semaphore() -> Option<Arc<Semaphore>> {
 /// Created via [`Self::open`].
 pub struct CortexAdapter<State> {
     inner: Arc<AdapterInner<State>>,
+    /// Shared by every handle, never by the fold task: dropping the last
+    /// handle closes the adapter (CTX-03). The fold task holds `inner`
+    /// while it awaits the file's tail, so without this the materializer
+    /// outlived every owner, kept the file, the state and the change
+    /// sender alive, and went on folding; watch streams never ended.
+    _owner: Arc<ExternalOwner<State>>,
+}
+
+/// See [`CortexAdapter::_owner`].
+struct ExternalOwner<State> {
+    inner: std::sync::Weak<AdapterInner<State>>,
+}
+
+impl<State> Drop for ExternalOwner<State> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            if !inner.closed.swap(true, Ordering::AcqRel) {
+                inner.shutdown.notify_one();
+            }
+        }
+    }
 }
 
 /// Capacity of the post-fold change-notification broadcast channel.
@@ -1024,7 +1045,10 @@ impl<State: Send + Sync + 'static> CortexAdapter<State> {
             inner_task.notify.notify_waiters();
         });
 
-        Ok(Self { inner })
+        let _owner = Arc::new(ExternalOwner {
+            inner: Arc::downgrade(&inner),
+        });
+        Ok(Self { inner, _owner })
     }
 }
 
@@ -1119,9 +1143,40 @@ where
     where
         F: RedexFold<State> + Send + 'static,
     {
-        let initial_state: State = postcard::from_bytes(state_bytes).map_err(|e| {
+        let initial_state = Self::decode_snapshot_state(state_bytes)?;
+        Self::open_from_state(
+            redex,
+            name,
+            redex_config,
+            adapter_config,
+            fold,
+            initial_state,
+            last_seq,
+        )
+    }
+
+    /// Decode a snapshot's embedded state: the check a restore runs
+    /// before it publishes anything durable (CTX-04).
+    pub(crate) fn decode_snapshot_state(state_bytes: &[u8]) -> Result<State, CortexAdapterError> {
+        postcard::from_bytes(state_bytes).map_err(|e| {
             CortexAdapterError::Redex(RedexError::Encode(format!("deserialize snapshot: {}", e)))
-        })?;
+        })
+    }
+
+    /// [`Self::open_from_snapshot`] with the state already decoded.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_from_state<F>(
+        redex: &Redex,
+        name: &ChannelName,
+        redex_config: RedexFileConfig,
+        adapter_config: CortexAdapterConfig,
+        fold: F,
+        initial_state: State,
+        last_seq: Option<u64>,
+    ) -> Result<Self, CortexAdapterError>
+    where
+        F: RedexFold<State> + Send + 'static,
+    {
         let start = match last_seq {
             Some(n) => {
                 let next = n.checked_add(1).ok_or_else(|| {
@@ -1148,6 +1203,7 @@ impl<State> Clone for CortexAdapter<State> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            _owner: self._owner.clone(),
         }
     }
 }
@@ -2558,6 +2614,45 @@ mod tests {
             .expect("the fold task must recover from an overflow-ended stream");
         assert_eq!(*adapter.state().read(), 20);
         assert!(adapter.is_running());
+    }
+
+    /// CTX-03: the fold task holds the adapter's state while it awaits
+    /// the file's tail, so dropping the last handle without `close` left
+    /// the materializer running for good, holding the file, the state and
+    /// the change sender, and a watch stream never ended. Dropping the last
+    /// handle closes the adapter; dropping one of two does not.
+    #[tokio::test]
+    async fn dropping_the_last_handle_stops_the_materializer() {
+        let redex = Redex::new();
+        let adapter = CortexAdapter::<u64>::open(
+            &redex,
+            &cn("cortex/last-handle"),
+            RedexFileConfig::default(),
+            CortexAdapterConfig::default(),
+            CountFold,
+            0u64,
+        )
+        .unwrap();
+        let stream = adapter.changes();
+        tokio::pin!(stream);
+
+        let second = adapter.clone();
+        drop(adapter);
+        assert!(second.is_running(), "another handle still owns it");
+        let seq = second
+            .ingest(EventEnvelope::new(
+                EventMeta::new(1, 0, 1, 0, 0),
+                Bytes::from_static(b""),
+            ))
+            .unwrap();
+        second.wait_for_seq(seq).await.unwrap();
+        assert_eq!(stream.next().await, Some(seq));
+
+        drop(second);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("the watch stream ends once the last handle is gone");
+        assert_eq!(ended, None);
     }
 
     /// `changes()` continues to silently drop lag (the documented

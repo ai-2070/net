@@ -291,9 +291,18 @@ pub struct ProximityNode {
     pub load_level: u8,
     /// Health status
     pub health: HealthStatus,
+    /// When the SELECTED path (`addr` / `hops` / `latency_us`) was last
+    /// confirmed by a pingwave that travelled it (SEL-02). `last_seen`
+    /// is origin liveness and is refreshed by any path; this is path
+    /// freshness.
+    path_seen: Instant,
     /// Full capabilities (lazy loaded)
     full_capabilities: RwLock<Option<CapabilitySet>>,
 }
+
+/// How long a selected path may go unconfirmed before a worse path that
+/// IS still delivering replaces it: two default pingwave intervals.
+pub const SELECTED_PATH_STALE: Duration = Duration::from_secs(10);
 
 impl Clone for ProximityNode {
     fn clone(&self) -> Self {
@@ -309,6 +318,7 @@ impl Clone for ProximityNode {
             primary_caps: self.primary_caps,
             load_level: self.load_level,
             health: self.health,
+            path_seen: self.path_seen,
             full_capabilities: RwLock::new(self.full_capabilities.read().clone()),
         }
     }
@@ -339,12 +349,34 @@ impl ProximityNode {
             primary_caps: pw.primary_caps,
             load_level: pw.load_level,
             health: pw.health,
+            path_seen: Instant::now(),
             full_capabilities: RwLock::new(None),
         }
     }
 
     /// Update from new pingwave
     pub fn update_from_pingwave(&mut self, pw: &EnhancedPingwave, addr: PeerAddr) {
+        self.update_from_pingwave_at(pw, addr, Instant::now(), SELECTED_PATH_STALE);
+    }
+
+    /// [`Self::update_from_pingwave`] at `now`, replacing a selected path
+    /// that has gone `path_stale` without confirmation (SEL-02).
+    ///
+    /// A better path learned earlier (B direct) used to stay
+    /// authoritative for ever once lost: worse-path pingwaves (B via C)
+    /// never replaced its address / hops / latency, but did refresh
+    /// `last_seen`, so the node never expired either, and chain-holder
+    /// ranking kept preferring B's former direct latency over a
+    /// genuinely nearer holder. Now a worse path takes over once the
+    /// selected one has gone unconfirmed for `path_stale`; a better or
+    /// equal path still always wins.
+    pub fn update_from_pingwave_at(
+        &mut self,
+        pw: &EnhancedPingwave,
+        addr: PeerAddr,
+        now: Instant,
+        path_stale: Duration,
+    ) {
         // Same `+ 1` overflow concern as `from_pingwave`. Use
         // `saturating_add` here too. The "better path" comparison
         // also uses the saturated value so a 255-hop pingwave
@@ -363,16 +395,17 @@ impl ProximityNode {
         if pw.seq > self.last_seq {
             self.last_seq = pw.seq;
         }
-        if new_hops <= self.hops {
+        if new_hops <= self.hops || now.saturating_duration_since(self.path_seen) >= path_stale {
             self.addr = addr;
             self.hops = new_hops;
             self.latency_us = pw.latency_estimate_us();
+            self.path_seen = now;
         }
 
         // Always update load/health from latest
         self.load_level = pw.load_level;
         self.health = pw.health;
-        self.last_seen = Instant::now();
+        self.last_seen = now;
 
         // Check capability change
         if pw.capability_version > self.capability_version {
@@ -532,6 +565,9 @@ pub struct ProximityGraph {
     local_load_level: AtomicU64,
     /// Statistics
     stats: ProximityStats,
+    /// When admission last reclaimed expired dedup entries (SEL-03).
+    /// Throttles that sweep to once per quarter `dedup_timeout`.
+    dedup_reclaimed_at: parking_lot::Mutex<Option<Instant>>,
 }
 
 /// Proximity graph statistics
@@ -571,7 +607,39 @@ impl ProximityGraph {
             local_capabilities: RwLock::new(None),
             local_load_level: AtomicU64::new(0),
             stats: ProximityStats::default(),
+            dedup_reclaimed_at: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Reclaim dedup entries past `dedup_timeout`, at most once per
+    /// quarter of it (SEL-03). Called when admission finds the dedup
+    /// cache full: expired entries no longer deduplicate anything, but
+    /// the only sweep was the 60 s GC, so at the defaults (5 s
+    /// pingwaves, 10 s dedup lifetime, 40 000 slots) about 8 000 live
+    /// origins filled the cache with entries that were already dead
+    /// and then were refused — below the 10 000-node cap — until their
+    /// node entries aged past `node_timeout` and live topology was
+    /// removed. Returns whether a sweep ran.
+    fn reclaim_expired_dedup(&self) -> bool {
+        let now = Instant::now();
+        {
+            let mut last = self.dedup_reclaimed_at.lock();
+            if last.is_some_and(|at| now.duration_since(at) < self.config.dedup_timeout / 4) {
+                return false;
+            }
+            *last = Some(now);
+        }
+        let mut removed = 0usize;
+        self.seen_pingwaves.retain(|_, seen| {
+            if now.duration_since(*seen) > self.config.dedup_timeout {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.num_seen.fetch_sub(removed, Ordering::Relaxed);
+        true
     }
 
     /// Get local node ID
@@ -776,10 +844,16 @@ impl ProximityGraph {
         // the opposite of the policy stated above. `reserved_dedup_slots`
         // is the headroom that keeps that from happening; the absolute
         // ceiling still binds everyone, so the memory bound is unchanged.
-        let seen = self.num_seen.load(Ordering::Relaxed);
         let known_origin = self.nodes.contains_key(&pw.origin_id);
-        if seen >= self.config.max_seen_pingwaves
-            || (!known_origin && seen >= self.unreserved_dedup_capacity())
+        let over_capacity = |seen: usize| {
+            seen >= self.config.max_seen_pingwaves
+                || (!known_origin && seen >= self.unreserved_dedup_capacity())
+        };
+        // SEL-03: a full cache first gives back its expired entries, so
+        // capacity tracks what is actually retained.
+        if over_capacity(self.num_seen.load(Ordering::Relaxed))
+            && (!self.reclaim_expired_dedup()
+                || over_capacity(self.num_seen.load(Ordering::Relaxed)))
         {
             self.stats.pingwaves_dropped.fetch_add(1, Ordering::Relaxed);
             return PingwaveAdmission::RejectedCapacity;
@@ -802,7 +876,17 @@ impl ProximityGraph {
         // Update or create node
         self.nodes
             .entry(pw.origin_id)
-            .and_modify(|node| node.update_from_pingwave(&pw, from_addr))
+            .and_modify(|node| {
+                node.update_from_pingwave_at(
+                    &pw,
+                    from_addr,
+                    Instant::now(),
+                    match self.config.pingwave_interval.saturating_mul(2) {
+                        stale if stale.is_zero() => SELECTED_PATH_STALE,
+                        stale => stale,
+                    },
+                )
+            })
             .or_insert_with(|| {
                 self.stats.nodes_discovered.fetch_add(1, Ordering::Relaxed);
                 self.num_nodes.fetch_add(1, Ordering::Relaxed);
@@ -1553,6 +1637,41 @@ mod tests {
         assert_eq!(node.last_seq, 9);
     }
 
+    /// SEL-02, the converse: once the better (direct) path is LOST, the
+    /// worse path that keeps delivering must take over. It used to only
+    /// refresh `last_seen`, so the lost direct path's latency stayed
+    /// authoritative for ever and ranking kept preferring it.
+    #[test]
+    fn a_lost_better_path_stops_being_authoritative() {
+        let mut pw = EnhancedPingwave::new(make_node_id(2), 5, 0);
+        let direct_addr: PeerAddr = PeerAddr::Udp("127.0.0.1:9000".parse().unwrap());
+        let mut node = ProximityNode::from_pingwave(&pw, direct_addr);
+        let t0 = Instant::now();
+        let stale = Duration::from_secs(10);
+
+        // Still inside the window: the worse path refreshes liveness only.
+        let via_c: PeerAddr = PeerAddr::Udp("10.0.0.7:9000".parse().unwrap());
+        pw.seq = 6;
+        pw.hop_count = 2;
+        node.update_from_pingwave_at(&pw, via_c, t0 + Duration::from_secs(5), stale);
+        assert_eq!((node.hops, node.addr), (1, direct_addr));
+
+        // The direct path has gone unconfirmed past the window.
+        pw.seq = 7;
+        node.update_from_pingwave_at(&pw, via_c, t0 + Duration::from_secs(11), stale);
+        assert_eq!(
+            (node.hops, node.addr),
+            (3, via_c),
+            "the delivering path replaces the lost better one"
+        );
+
+        // And a better path that comes back wins again at once.
+        pw.seq = 8;
+        pw.hop_count = 0;
+        node.update_from_pingwave_at(&pw, direct_addr, t0 + Duration::from_secs(12), stale);
+        assert_eq!((node.hops, node.addr), (1, direct_addr));
+    }
+
     #[test]
     fn test_proximity_graph_find_matching() {
         let my_id = make_node_id(1);
@@ -1620,6 +1739,37 @@ mod tests {
         node.health = HealthStatus::Degraded;
         let degraded_score = node.routing_score(true);
         assert!(degraded_score > score);
+    }
+
+    /// SEL-03: a dedup cache full of EXPIRED entries refused a known,
+    /// live origin's next pingwave. Expired entries deduplicate
+    /// nothing, but only the 60 s GC reclaimed them, so below the node
+    /// cap live topology stopped refreshing and aged out. A full cache
+    /// now reclaims its expired entries before refusing.
+    #[test]
+    fn a_dedup_cache_full_of_expired_entries_still_admits_live_topology() {
+        let my_id = make_node_id(1);
+        let config = ProximityConfig {
+            max_seen_pingwaves: 4,
+            dedup_timeout: Duration::from_millis(40),
+            node_timeout: Duration::from_secs(600),
+            ..Default::default()
+        };
+        let graph = ProximityGraph::new(my_id, config);
+        let from: PeerAddr = PeerAddr::Udp("127.0.0.1:9000".parse().unwrap());
+        let origin = make_node_id(7);
+        for seq in 1..=4u64 {
+            let admitted =
+                graph.admit_pingwave_from(EnhancedPingwave::new(origin, seq, 3), origin, from);
+            assert!(!matches!(admitted, PingwaveAdmission::RejectedCapacity));
+        }
+        // Every entry is past its dedup lifetime; the GC has not run.
+        std::thread::sleep(Duration::from_millis(60));
+        let admitted = graph.admit_pingwave_from(EnhancedPingwave::new(origin, 5, 3), origin, from);
+        assert!(
+            !matches!(admitted, PingwaveAdmission::RejectedCapacity),
+            "a live origin's pingwave must not be refused for expired dedup entries"
+        );
     }
 
     /// SEC-02 RED. A single registered sender floods novel

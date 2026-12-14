@@ -117,13 +117,11 @@ pub struct ReplicationChannelStatus {
 
 impl Drop for ReplicationWiring {
     fn drop(&mut self) {
-        // Best-effort uninstall — `set_replication_inbound_router(None)`
-        // is infallible and idempotent. Even if the mesh has already
-        // been shut down or the slot was reassigned by a racing
-        // `enable_replication` (which `Redex::enable_replication`
-        // refuses on idempotency, so this would only happen if a
-        // caller bypassed the wrapper), the call is a safe no-op.
-        self.mesh.set_replication_inbound_router(None);
+        // Remove exactly this manager's router: another replicated
+        // `Redex` sharing the mesh keeps its own (REPL-04). Clearing the
+        // whole slot used to break the survivor's inbound routing.
+        let router = self.router.clone() as Arc<dyn super::ReplicationInboundRouter>;
+        self.mesh.remove_replication_inbound_router(&router);
     }
 }
 
@@ -151,6 +149,14 @@ impl Drop for GreedyWiring {
             task.abort();
         }
         self.mesh.set_greedy_observer(None);
+        // PLMT-07: balance every blob reference the cache recorded on an
+        // operator-installed refcount table before the runtime is let go.
+        // Without this the table kept a positive count for every reference
+        // the discarded cache had held, and GC could never collect those
+        // blobs. With the observer gone no new dispatch starts, and the
+        // table is detached under the shadow lock, so a dispatch still in
+        // flight records nothing after this (BLOB-07).
+        self.runtime.clear_blob_refcount_table();
     }
 }
 
@@ -317,9 +323,11 @@ impl Redex {
         }
         let router = Arc::new(RedexReplicationRouter::new());
         let metrics = Arc::new(ReplicationMetricsRegistry::new());
-        mesh.set_replication_inbound_router(Some(
+        // Beside any other manager's router on this mesh, never in place
+        // of it (REPL-04).
+        mesh.add_replication_inbound_router(
             router.clone() as Arc<dyn super::ReplicationInboundRouter>
-        ));
+        );
         *slot = Some(Arc::new(ReplicationWiring {
             mesh,
             router,
@@ -411,10 +419,20 @@ impl Redex {
         if slot.is_some() {
             return Ok(());
         }
-        let sink = mesh.clone() as Arc<dyn super::ChainTagSink>;
-        let runtime = Arc::new(super::super::dataforts::GreedyRuntime::new(
+        // PLMT-03: a claimant on the mesh's holder registry, like every
+        // replication coordinator. Greedy withdraws an origin when its
+        // own last cached channel for it leaves, but through the bare
+        // mesh sink that withdrawal also removed a tag another claimant
+        // (a replicated channel with the same origin) still held. Now it
+        // drops only greedy's claim.
+        let sink = Arc::new(ChannelChainSink {
+            mesh: mesh.clone(),
+            holder: NEXT_CHAIN_HOLDER.fetch_add(1, Ordering::Relaxed),
+        }) as Arc<dyn super::ChainTagSink>;
+        // Weakly held (PLMT-01): `self` owns the runtime through `greedy`.
+        let runtime = Arc::new(super::super::dataforts::GreedyRuntime::new_for_manager(
             config,
-            self.clone(),
+            self,
             sink,
             local_caps,
             intent_registry,
@@ -735,33 +753,35 @@ impl Redex {
             }
             Entry::Vacant(e) => {
                 let file = self.build_file(name, config)?;
+                // Register the replication runtime BEFORE the file is
+                // published, still inside this entry's window
+                // (REPL-06). A concurrent identical first open that saw
+                // the file before its runtime used to read the missing
+                // registration as "opened without replication" and
+                // refuse. Holding the wiring's read lock through the
+                // registration keeps a racing `disable_replication`
+                // from taking the wiring between the check and the
+                // router insert (the runtime would register on a router
+                // nobody shuts down). Lock order is the reopen path's:
+                // this entry, then the wiring.
+                if let Some(rep_cfg) = replication_cfg {
+                    let guard = self.replication.read();
+                    let Some(wiring) = guard.as_ref() else {
+                        let _ = file.close();
+                        return Err(RedexError::Channel(
+                            "replication wiring removed between precheck and spawn".into(),
+                        ));
+                    };
+                    self.spawn_replication_for(name, &file, rep_cfg, wiring);
+                }
                 e.insert(file).clone()
             }
         };
 
-        // Spawn the per-channel replication runtime AFTER the file
-        // landed in the map — on the unlikely chance the spawn
-        // fails, the file is still discoverable and a follow-up
-        // open / `enable_replication` sequence can recover. We
-        // assert `replication.read().is_some()` above, so the
-        // wiring is guaranteed live here.
-        if let Some(rep_cfg) = replication_cfg {
-            // Re-check the wiring under the read lock — a racing
-            // call that disables replication after the precheck
-            // surfaces a clean error rather than panicking on
-            // unwrap. Hold the lock through registration: with only
-            // a cloned `Arc`, a concurrent `disable_replication` could
-            // take the wiring between the check and the router insert,
-            // and the new runtime would register on a router nobody
-            // shuts down (`spawn_replication_for` is synchronous and
-            // doesn't touch `self.replication`).
-            let guard = self.replication.read();
-            let Some(wiring) = guard.as_ref() else {
-                return Err(RedexError::Channel(
-                    "replication wiring removed between precheck and spawn".into(),
-                ));
-            };
-            self.spawn_replication_for(name, &file, rep_cfg, wiring);
+        // The instant the file is visible to every other opener.
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PUBLISH.with(|h| h.borrow_mut().take()) {
+            hook(self, name);
         }
 
         Ok((file, true))
@@ -1111,6 +1131,18 @@ impl Redex {
         }
         first.map_or(Ok(()), Err)
     }
+}
+
+/// The REPL-06 test seam's hook.
+#[cfg(test)]
+type AfterPublishHook = Box<dyn FnOnce(&Redex, &ChannelName)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam (REPL-06): run once, on this thread, at the instant a
+    /// first open has published its file.
+    static AFTER_PUBLISH: std::cell::RefCell<Option<AfterPublishHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Reject reopen calls whose replication config diverges from the
@@ -1558,6 +1590,135 @@ mod tests {
         assert_eq!(r.replication_runtime_count(), 0);
     }
 
+    /// REPL-04: each replicated `Redex` installed its router in the mesh's
+    /// single slot, so a second manager on the same mesh replaced the
+    /// first's (whose channels were then refused inbound), and dropping
+    /// either cleared the slot under the survivor. Each manager's router
+    /// now sits beside the others and leaves alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replicated_managers_sharing_a_mesh_keep_their_own_routes() {
+        use super::super::replication::{SyncNack, SyncNackError};
+        use super::super::Inbound;
+        let mesh = build_mesh_for_test().await;
+        let cfg = || {
+            RedexFileConfig::default()
+                .with_replication(Some(ReplicationConfig::new().with_heartbeat_ms(60_000)))
+        };
+        let nack = |channel_id| Inbound::SyncNack {
+            from: 7,
+            msg: SyncNack {
+                channel_id,
+                since_seq: 0,
+                error_code: SyncNackError::NotLeader,
+                leader_first_retained_seq: 0,
+                detail: String::new(),
+                request_id: 0,
+            },
+        };
+        let a = Redex::new();
+        a.enable_replication(mesh.clone());
+        let a_name = cn("repl/manager-a");
+        let _a_file = a.open_file(&a_name, cfg()).unwrap();
+        let a_id = ChannelId::from_name(&a_name);
+
+        let b = Redex::new();
+        b.enable_replication(mesh.clone());
+        let b_name = cn("repl/manager-b");
+        let _b_file = b.open_file(&b_name, cfg()).unwrap();
+        let b_id = ChannelId::from_name(&b_name);
+
+        assert!(
+            mesh.test_route_replication(a_id, nack(a_id)).is_ok(),
+            "A still routes"
+        );
+        assert!(
+            mesh.test_route_replication(b_id, nack(b_id)).is_ok(),
+            "B routes"
+        );
+
+        b.disable_replication();
+        assert!(
+            mesh.test_route_replication(a_id, nack(a_id)).is_ok(),
+            "A survives B leaving"
+        );
+        assert!(mesh.test_route_replication(b_id, nack(b_id)).is_err());
+    }
+
+    /// A frame goes to its channel's owner and no further. The router set
+    /// used to offer it to each router in turn until one accepted, so a
+    /// full inbox on the owning runtime sent the frame to another runtime
+    /// opened on the same channel: one channel's stream split across two
+    /// runtimes, and its backpressure slipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_owner_inbox_does_not_spill_to_another_router() {
+        use super::super::replication::{SyncNack, SyncNackError};
+        use super::super::{Inbound, ReplicationInboundRouter};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Router {
+            owned: ChannelId,
+            full: bool,
+            /// Every frame offered, accepted or not.
+            attempts: AtomicUsize,
+        }
+        impl ReplicationInboundRouter for Router {
+            fn try_route(&self, _: ChannelId, inbound: Inbound) -> Result<(), Inbound> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.full {
+                    return Err(inbound);
+                }
+                Ok(())
+            }
+            fn owns(&self, channel_id: ChannelId) -> bool {
+                channel_id == self.owned
+            }
+        }
+
+        let mesh = build_mesh_for_test().await;
+        let channel = ChannelId::from_name(&cn("repl/shared"));
+        let other = ChannelId::from_name(&cn("repl/other"));
+        let router = |owned, full| {
+            Arc::new(Router {
+                owned,
+                full,
+                attempts: AtomicUsize::new(0),
+            })
+        };
+        let bystander = router(other, false);
+        let owner = router(channel, true);
+        let second = router(channel, false);
+        mesh.add_replication_inbound_router(bystander.clone());
+        mesh.add_replication_inbound_router(owner.clone());
+        mesh.add_replication_inbound_router(second.clone());
+
+        let nack = Inbound::SyncNack {
+            from: 7,
+            msg: SyncNack {
+                channel_id: channel,
+                since_seq: 0,
+                error_code: SyncNackError::NotLeader,
+                leader_first_retained_seq: 0,
+                detail: String::new(),
+                request_id: 0,
+            },
+        };
+        assert!(
+            mesh.test_route_replication(channel, nack).is_err(),
+            "the owner's full inbox is the answer"
+        );
+        assert_eq!(
+            owner.attempts.load(Ordering::SeqCst),
+            1,
+            "the frame was offered to its channel's owner, once"
+        );
+        assert_eq!(
+            second.attempts.load(Ordering::SeqCst),
+            0,
+            "the frame did not spill to a second runtime on the channel"
+        );
+        assert_eq!(bystander.attempts.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn enable_replication_is_idempotent() {
         let mesh = build_mesh_for_test().await;
@@ -1663,6 +1824,42 @@ mod tests {
         }
     }
 
+    /// REPL-06: a first open published its file and only then registered
+    /// its replication runtime. A concurrent identical first open that
+    /// found the file in between read the missing registration as "opened
+    /// without replication" and refused, though both asked for the same
+    /// config. The hook runs that opener's check at the instant the file
+    /// becomes visible.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_published_replicated_file_already_has_its_runtime() {
+        let mesh = build_mesh_for_test().await;
+        let r = Redex::new();
+        r.enable_replication(mesh);
+        let name = cn("repl/publish-race");
+        let cfg = RedexFileConfig::default()
+            .with_replication(Some(ReplicationConfig::new().with_heartbeat_ms(60_000)));
+        let requested = cfg.replication.clone();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let seen = seen.clone();
+            AFTER_PUBLISH.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |redex, name| {
+                    *seen.borrow_mut() = Some(ensure_reopen_replication_matches(
+                        redex,
+                        name,
+                        requested.as_ref(),
+                    ));
+                }));
+            });
+        }
+        r.open_file(&name, cfg).expect("first open");
+        let concurrent = seen.borrow_mut().take().expect("the hook ran");
+        assert!(
+            concurrent.is_ok(),
+            "an identical concurrent open was refused: {concurrent:?}"
+        );
+    }
+
     #[test]
     fn replication_status_snapshot_returns_none_when_not_enabled() {
         let r = Redex::new();
@@ -1734,6 +1931,147 @@ mod tests {
         // Disable greedy — wiring drops, Drop uninstalls.
         r.disable_greedy_dataforts();
         assert!(!mesh.has_greedy_observer());
+    }
+
+    /// PLMT-03: greedy evicting its last channel of an origin withdraws
+    /// only its own claim — an origin another claimant on the mesh still
+    /// holds stays advertised.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn greedy_eviction_keeps_an_origin_another_claimant_holds() {
+        use super::super::super::dataforts::greedy::MIN_PER_CHANNEL_CAP_BYTES;
+        use super::super::super::dataforts::{GreedyConfig, IntentMatchPolicy};
+        use crate::adapter::net::behavior::capability::CapabilitySet;
+        const SHARED: u64 = 0x0003_0003_0003_0003;
+        let mesh = build_mesh_for_test().await;
+        let r = Arc::new(Redex::new());
+        r.enable_greedy_dataforts(
+            mesh.clone(),
+            GreedyConfig::default()
+                .with_per_channel_cap_bytes(MIN_PER_CHANNEL_CAP_BYTES)
+                .with_total_cap_bytes(MIN_PER_CHANNEL_CAP_BYTES)
+                .with_bandwidth_budget_fraction(1.0)
+                .with_nic_peak_bytes_per_s(Some(u64::MAX / 4))
+                .with_intent_match(IntentMatchPolicy::Disabled),
+            Arc::new(CapabilitySet::default()),
+            crate::adapter::net::behavior::placement::IntentRegistry::defaults(),
+        )
+        .expect("greedy enable");
+        let runtime = r.greedy_runtime().expect("runtime");
+        // Another claimant (a replicated channel, say) holds the origin.
+        mesh.announce_chain_held(u64::MAX, SHARED, 1)
+            .await
+            .expect("claim");
+
+        let mut chain = CapabilitySet::default();
+        chain
+            .tags
+            .insert(crate::adapter::net::behavior::tag::Tag::Reserved {
+                prefix: "scope:".to_string(),
+                body: "any".to_string(),
+            });
+        let big = vec![0u8; 700 * 1024];
+        runtime
+            .dispatch_event(&cn("plmt03/shared"), SHARED, &chain, &big)
+            .await;
+        assert!(runtime.contains(&cn("plmt03/shared")));
+        // A second channel pushes the first out of the one-channel cap.
+        runtime
+            .dispatch_event(&cn("plmt03/other"), 0x0003_0004, &chain, &big)
+            .await;
+        assert!(
+            !runtime.contains(&cn("plmt03/shared")),
+            "precondition: evicted"
+        );
+
+        let hex = format!("causal:{SHARED:016x}");
+        assert!(
+            mesh.user_caps_snapshot()
+                .tags
+                .iter()
+                .any(|t| t.to_string().starts_with(&hex)),
+            "the other claimant's origin is still advertised"
+        );
+    }
+
+    /// PLMT-01: dropping an enabled manager without disabling greedy
+    /// first releases it and its wiring — the runtime no longer holds the
+    /// manager strongly, so there is no ownership cycle.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_greedy_enabled_manager_releases_it() {
+        use super::super::super::dataforts::GreedyConfig;
+        let mesh = build_mesh_for_test().await;
+        let r = Arc::new(Redex::new());
+        r.enable_greedy_dataforts(
+            mesh.clone(),
+            GreedyConfig::default(),
+            Arc::new(crate::adapter::net::behavior::capability::CapabilitySet::default()),
+            crate::adapter::net::behavior::placement::IntentRegistry::defaults(),
+        )
+        .expect("greedy enable");
+        assert!(mesh.has_greedy_observer());
+        let weak = Arc::downgrade(&r);
+        drop(r);
+        assert!(weak.upgrade().is_none(), "the manager was freed");
+        assert!(
+            !mesh.has_greedy_observer(),
+            "its wiring was dropped and uninstalled the observer"
+        );
+    }
+
+    /// PLMT-07: disabling greedy balances the blob references its cache
+    /// recorded on an installed refcount table.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabling_greedy_balances_its_blob_references() {
+        use super::super::super::dataforts::blob::{BlobRef, BlobRefcountTable};
+        use super::super::super::dataforts::GreedyConfig;
+        let mesh = build_mesh_for_test().await;
+        let r = Arc::new(Redex::new());
+        r.enable_greedy_dataforts(
+            mesh.clone(),
+            GreedyConfig::default()
+                .with_intent_match(super::super::super::dataforts::IntentMatchPolicy::Disabled),
+            Arc::new(crate::adapter::net::behavior::capability::CapabilitySet::default()),
+            crate::adapter::net::behavior::placement::IntentRegistry::defaults(),
+        )
+        .expect("greedy enable");
+        let runtime = r.greedy_runtime().expect("runtime");
+        runtime.set_local_caps(Arc::new(
+            crate::adapter::net::behavior::capability::CapabilitySet::new()
+                .add_tag("dataforts.blob.storage")
+                .add_tag("dataforts.blob.disk_total_gb=100")
+                .add_tag("dataforts.blob.disk_free_gb=50")
+                .add_tag("dataforts.greedy.enabled")
+                .add_tag("dataforts.greedy.scope=mesh")
+                .add_tag("dataforts.greedy.proximity=128"),
+        ));
+        let table = BlobRefcountTable::new();
+        runtime.set_blob_refcount_table(table.clone());
+
+        let payload = b"referenced by a cached chain";
+        let hash: [u8; 32] = blake3::hash(payload).into();
+        let encoded = BlobRef::small("mesh://test", hash, payload.len() as u64).encode();
+        let chain = crate::adapter::net::behavior::capability::CapabilitySet::new()
+            .add_tag("dataforts.greedy.scope=mesh")
+            .add_tag("dataforts.gravity.scope=mesh");
+        runtime
+            .dispatch_event(&cn("plmt07/cached"), 0x77, &chain, &encoded)
+            .await;
+        assert_eq!(
+            table.get(&hash).map(|e| e.refcount),
+            Some(1),
+            "precondition: the cache recorded the reference"
+        );
+
+        r.disable_greedy_dataforts();
+        drop(runtime);
+        assert_eq!(
+            table.get(&hash).map(|e| e.refcount),
+            Some(0),
+            "the discarded cache's reference was balanced"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

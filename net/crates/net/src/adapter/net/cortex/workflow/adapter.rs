@@ -54,6 +54,13 @@ pub struct WorkflowAdapter {
     /// with the inner `WatermarkingFold` so reopening against existing
     /// same-origin events resumes past their `seq_or_ts`.
     app_seq: Arc<AtomicU64>,
+    /// Reduce submissions [`try_join`](super::try_join) appended and the
+    /// fold has not reached yet: reduce id -> its submit's seq. Held
+    /// across the check and the append, so two concurrent joins on this
+    /// adapter cannot both see the reduce absent and both submit it: a
+    /// late second submit reset a reducer that had started, or finished,
+    /// in between (CTX-02).
+    join_admission: parking_lot::Mutex<std::collections::HashMap<TaskId, u64>>,
 }
 
 impl WorkflowAdapter {
@@ -102,6 +109,7 @@ impl WorkflowAdapter {
             inner,
             origin_hash,
             app_seq,
+            join_admission: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -183,6 +191,24 @@ impl WorkflowAdapter {
         )
     }
 
+    /// The join-admission table (CTX-02), with the highest seq the fold
+    /// has processed, for [`try_join`](super::try_join).
+    pub(crate) fn join_admission(
+        &self,
+    ) -> (
+        parking_lot::MutexGuard<'_, std::collections::HashMap<TaskId, u64>>,
+        Option<u64>,
+    ) {
+        let table = self.join_admission.lock();
+        (table, self.inner.folded_through_seq())
+    }
+
+    /// Close the adapter: stop its fold task. Dropping the last handle
+    /// does the same (CTX-03). See [`CortexAdapter::close`].
+    pub fn close(&self) -> Result<(), CortexAdapterError> {
+        self.inner.close()
+    }
+
     /// Read-only access to the materialized state.
     pub fn state(&self) -> Arc<RwLock<WorkflowState>> {
         self.inner.state()
@@ -241,6 +267,13 @@ impl WorkflowAdapter {
 
     /// Open the workflow adapter from a snapshot, skipping replay of
     /// events up through `last_seq`.
+    ///
+    /// The skip is a same-log resume, and holds only when this log contains
+    /// `last_seq`. A snapshot imported into a fresh (or shorter) log claims
+    /// coverage of events this log never had, and skipping them excluded
+    /// this log's first `last_seq + 1` writes from the fold while
+    /// `wait_for_seq` on them returned at once (WFLOW-01): such an import
+    /// folds every event of this log onto the restored state.
     pub async fn open_from_snapshot(
         redex: &Redex,
         origin_hash: u64,
@@ -271,6 +304,12 @@ impl WorkflowAdapter {
         })?;
         let name = ChannelName::new(WORKFLOW_CHANNEL)
             .map_err(|e| CortexAdapterError::Redex(RedexError::Channel(e.to_string())))?;
+        // A resume position this log does not reach is an import (WFLOW-01).
+        let covered = {
+            let file = redex.open_file(&name, redex_config.clone())?;
+            let next = file.next_seq();
+            last_seq.filter(|k| next > *k)
+        };
         let app_seq = Arc::new(AtomicU64::new(payload.app_seq));
         let fold = WatermarkingFold::new(WorkflowFold, app_seq.clone(), origin_hash);
         let inner = CortexAdapter::open_from_snapshot(
@@ -280,7 +319,7 @@ impl WorkflowAdapter {
             CortexAdapterConfig::default(),
             fold,
             &payload.inner,
-            last_seq,
+            covered,
         )?;
         let file = redex.open_file(&name, redex_config)?;
         let next_seq = file.next_seq();
@@ -296,6 +335,7 @@ impl WorkflowAdapter {
             inner,
             origin_hash,
             app_seq,
+            join_admission: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -577,5 +617,38 @@ mod tests {
         assert_eq!(restored.get(1), wf.get(1));
         assert_eq!(restored.get(2), wf.get(2));
         assert_eq!(restored.status_counts(), wf.status_counts());
+    }
+
+    /// WFLOW-01: restoring into a fresh log subscribed at the source's
+    /// `last_seq + 1` though this log allocates from zero, so the first
+    /// `last_seq + 1` new events were never folded and `wait_for_seq` on
+    /// them returned at once: a completion appended after the import could
+    /// report a satisfied barrier and leave the task `Running`. The
+    /// existing restore witness compared only the initial state.
+    #[tokio::test]
+    async fn writes_after_an_import_into_a_fresh_log_are_folded() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, ORIGIN).await.unwrap();
+        wf.submit(1).unwrap();
+        wf.start(1).unwrap();
+        wf.submit(2).unwrap();
+        let seq = wf.submit(3).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+        let (bytes, last_seq) = wf.snapshot().unwrap();
+        assert!(last_seq.is_some_and(|k| k >= 3));
+
+        let redex2 = Redex::new();
+        let restored = WorkflowAdapter::open_from_snapshot(&redex2, ORIGIN, &bytes, last_seq)
+            .await
+            .unwrap();
+        assert_eq!(restored.get(1).unwrap().status, TaskStatus::Running);
+
+        let seq = restored.complete(1).unwrap();
+        restored.wait_for_seq(seq).await.unwrap();
+        assert_eq!(
+            restored.get(1).unwrap().status,
+            TaskStatus::Done,
+            "the completion written after the import was folded"
+        );
     }
 }

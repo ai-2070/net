@@ -31,12 +31,14 @@ pub struct AggregatorConfig {
     pub source_subnet: SubnetId,
     /// Visibility config for the summary channels this daemon
     /// publishes. Typically [`Visibility::ParentVisible`] (one tier
-    /// up), [`Visibility::Exported`] with explicit targets, or
-    /// [`Visibility::Global`].
+    /// up) or [`Visibility::Global`]. [`Visibility::Exported`] is
+    /// refused by `AggregatorDaemon::new`
+    /// (`AggregatorError::ExportedVisibilityUnsupported`).
     pub summary_visibility: Visibility,
     /// Explicit destination subnets for [`Visibility::Exported`]
-    /// summary channels. Ignored when `summary_visibility` is not
-    /// `Exported`.
+    /// summary channels. Not applied: an `Exported` aggregator is
+    /// refused at construction, and for every other visibility this
+    /// is ignored.
     pub summary_targets: Vec<SubnetId>,
     /// Fold kinds (the `KIND_ID` u16 each fold defines as a
     /// const) the daemon aggregates. Each fold kind must have
@@ -73,9 +75,8 @@ impl AggregatorConfig {
         self
     }
 
-    /// Builder: replace the explicit export targets. Only
-    /// honoured when `summary_visibility` is
-    /// [`Visibility::Exported`]; otherwise stored but unused.
+    /// Builder: replace the explicit export targets. Stored but not
+    /// applied (see [`Self::summary_targets`]).
     pub fn with_targets(mut self, targets: Vec<SubnetId>) -> Self {
         self.summary_targets = targets;
         self

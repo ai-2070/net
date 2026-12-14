@@ -56,6 +56,7 @@ mod crypto {
     pub use net_wire::crypto::*;
 }
 mod failure;
+mod handshake_payload;
 pub mod identity;
 mod mesh;
 // nRPC glue + metrics depend on the cortex fold types (RpcServerFold,
@@ -1617,6 +1618,11 @@ impl Adapter for NetAdapter {
             next_id,
             has_more,
         })
+    }
+
+    /// The inbound queues pop what they return.
+    fn consumes_on_poll(&self) -> bool {
+        true
     }
 
     async fn flush(&self) -> Result<(), AdapterError> {
