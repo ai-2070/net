@@ -1222,6 +1222,31 @@ describe('an action round trip', () => {
     expect(host.getState().crew['heading']).toBe(20);
   });
 
+  it('coalesces a burst of inputs: one in flight, one replacement (STORE-06)', async () => {
+    const { net, host, joined } = wired();
+    await joined.ready();
+    const sent = () => net.kinds(HOST_NODE).filter(kind => kind === 'in').length;
+
+    const dispositions: string[] = [];
+    for (let heading = 1; heading <= 100; heading += 1) {
+      dispositions.push(joined.input('helm', { heading }).type);
+    }
+    await flush(20);
+
+    // Two frames for a hundred calls, and the newest value wins.
+    expect(sent()).toBe(2);
+    expect(host.getState().crew['heading']).toBe(100);
+    expect(dispositions.slice(0, 2)).toEqual(['queued', 'queued']);
+    expect(dispositions.slice(2).every(type => type === 'replaced')).toBe(true);
+
+    // With nothing waiting, a later call replaced nothing.
+    expect(joined.input('helm', { heading: 5 }).type).toBe('queued');
+    await flush(20);
+    expect(sent()).toBe(3);
+    expect(host.getState().crew['heading']).toBe(5);
+    await joined.close();
+  });
+
   it('sends an input with no reply, and drops it before ready', async () => {
     const { host, joined } = wired();
 

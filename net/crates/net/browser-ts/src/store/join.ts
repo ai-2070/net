@@ -148,6 +148,11 @@ interface Outstanding {
   readonly transition: boolean;
 }
 
+/** One input name's send in flight, and the newest value waiting behind it. */
+interface InputSlot {
+  pending: { readonly frame: string; readonly h: Hex } | null;
+}
+
 /** One caller of the transition in flight, with its own deadline (#6). */
 interface TransitionCall {
   readonly resolve: () => void;
@@ -248,6 +253,12 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
 
   const outstanding = new Map<Hex, Outstanding>();
   const inputSequences = new Map<string, bigint>();
+  /**
+   * Inputs on their way out, per name (STORE-06): at most one frame in
+   * flight and one waiting to replace it, as the contract promises and
+   * `hostPlayer` does. A name with no entry has nothing in flight.
+   */
+  const inputSlots = new Map<string, InputSlot>();
   let sequence = 0n;
   let closed = false;
   let upstream: TransportStream | null = null;
@@ -410,6 +421,33 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
   /** Send, and report a failure to whoever is waiting. */
   function dispatch(frames: readonly string[]): void {
     void send(frames).catch(fail);
+  }
+
+  /**
+   * Send one input frame, then the newest value that arrived for its
+   * name while it was in flight — never the values in between, and
+   * never one the handle has moved on from.
+   */
+  function sendInput(name: string, slot: InputSlot, frame: string): void {
+    void send([frame]).then(
+      () => {
+        // Replaced by a later slot (a reconnect, a close): not ours to pump.
+        if (inputSlots.get(name) !== slot) return;
+        const next = slot.pending;
+        slot.pending = null;
+        if (next === null || closed || replica.state !== 'ready' || replica.handle !== next.h) {
+          // Nothing waiting, or a value for a view that is gone: an
+          // input is dropped, never replayed (§4).
+          inputSlots.delete(name);
+          return;
+        }
+        sendInput(name, slot, next.frame);
+      },
+      error => {
+        if (inputSlots.get(name) === slot) inputSlots.delete(name);
+        fail(error);
+      },
+    );
   }
 
   const framesOf = (requests: readonly Request[]): readonly string[] =>
@@ -770,8 +808,20 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
           cause: error,
         });
       }
-      dispatch([frame]);
-      return { type: next === 1n ? 'queued' : 'replaced' };
+      // Coalesced per name (STORE-06): one in flight, one waiting. A value
+      // that replaces a waiting one is dropped, so the work a burst of
+      // calls costs is two frames, not one per call; and `replaced` means
+      // exactly that — an unsent value was superseded.
+      const slot = inputSlots.get(name);
+      if (slot !== undefined) {
+        const replaced = slot.pending !== null;
+        slot.pending = { frame, h };
+        return { type: replaced ? 'replaced' : 'queued' };
+      }
+      const fresh: InputSlot = { pending: null };
+      inputSlots.set(name, fresh);
+      sendInput(name, fresh, frame);
+      return { type: 'queued' };
     },
     setAudience: async names => {
       if (closed) throw new StoreError('closed', 'this store handle is closed');
@@ -865,6 +915,9 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       upstream = null;
       openEpoch += 1;
       opening = null;
+      // Inputs waiting on the lost session go with it: an input is
+      // latest-value and never replayed.
+      inputSlots.clear();
       if (old !== null) {
         try {
           old.close();
@@ -892,6 +945,7 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
     close: async () => {
       if (closed) return;
       closed = true;
+      inputSlots.clear();
       stopAlive();
       stopDeadlines();
       stopTick();

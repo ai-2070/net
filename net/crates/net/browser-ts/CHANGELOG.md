@@ -57,6 +57,13 @@ the README on why it is a sibling package rather than a sub-path.
   store's closing notice as its own and closed, although its own store
   was live. Before its handle is known, a joiner now accepts only messages
   that answer its own join.
+- **A replica's inputs coalesce per name, as documented.** `input()` keeps
+  at most one frame in flight and one value waiting for each input name;
+  a newer value replaces the waiting one, which is never sent. A burst of
+  a hundred calls in one frame now costs two sends, not a hundred.
+  `replaced` now means an unsent value was dropped: before, every call
+  after a name's first returned `replaced`. Values still waiting are
+  dropped by `reconnect()` and `close()`.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
