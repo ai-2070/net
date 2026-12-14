@@ -375,6 +375,18 @@ impl MeshOsState {
                 .cloned()
                 .unwrap_or_else(|| daemon.clone())
         } else {
+            // MOS-09 review: a named signal for an id first seen under
+            // the empty fallback name takes that placeholder's entry
+            // over, so the daemon does not end up with two.
+            let placeholder = DaemonRef {
+                id: daemon.id,
+                name: String::new(),
+            };
+            if !self.daemons.contains_key(daemon) {
+                if let Some(status) = self.daemons.remove(&placeholder) {
+                    self.daemons.insert(daemon.clone(), status);
+                }
+            }
             daemon.clone()
         };
         let status = self.daemons.entry(key).or_default();
@@ -1143,6 +1155,40 @@ mod tests {
             }
             other => panic!("expected EnteringMaintenance, got {other:?}"),
         }
+    }
+
+    /// MOS-09 review: an id first seen under the empty fallback name
+    /// and then under its real name has one entry.
+    #[test]
+    fn a_named_signal_takes_over_the_empty_named_placeholder() {
+        let at = Instant::now();
+        let mut state = MeshOsState::default();
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: DaemonRef {
+                    id: 9,
+                    name: String::new(),
+                },
+                signal: DaemonLifecycleSignal::ExitedCleanly { at },
+            },
+            0,
+        );
+        let named = DaemonRef {
+            id: 9,
+            name: "telemetry".into(),
+        };
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: named.clone(),
+                signal: DaemonLifecycleSignal::Started { at },
+            },
+            0,
+        );
+        assert_eq!(state.daemons.len(), 1, "one daemon, one entry");
+        assert!(matches!(
+            state.daemons[&named].lifecycle,
+            DaemonLifecycle::Running
+        ));
     }
 
     #[test]
