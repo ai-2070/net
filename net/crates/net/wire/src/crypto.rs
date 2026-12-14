@@ -394,12 +394,13 @@ impl NoiseHandshake {
         };
 
         // Capture the remote static pubkey BEFORE `into_transport_mode`
-        // consumes the handshake state. Populated on both sides of
-        // NKpsk0: initiator learned it out-of-band and handed it to
-        // snow via `remote_public_key`; responder learned it from
-        // `-> s` in the Noise pattern. Zero-filled if snow returns
-        // `None` (shouldn't happen post-handshake but `get_remote_static`
-        // is nominally fallible).
+        // consumes the handshake state. Populated on the INITIATOR side
+        // only: it learned the responder's key out of band and handed it
+        // to snow via `remote_public_key`. NKpsk0 has no `-> s` token
+        // (the initiator is anonymous), so the responder never learns a
+        // static key and this stays all zeros there. It therefore names
+        // no one at the responder and must not be used to tell two
+        // initiators apart (NHS-02).
         let mut remote_static_pub = [0u8; 32];
         if let Some(rs) = state.get_remote_static() {
             let len = rs.len().min(32);
@@ -1146,6 +1147,76 @@ fn derive_key(ikm: &[u8], info: &[u8], out: &mut [u8; 32]) {
     let okm = expander.finalize().into_bytes();
 
     out.copy_from_slice(&okm);
+}
+
+/// KDF label of the incumbency-proof key (NHS-02).
+const LABEL_ROTATION_KEY: &[u8] = b"net-rotation-key-v1";
+
+/// MAC domain of an incumbency-proof tag (NHS-02).
+const ROTATION_TAG_DOMAIN: &[u8] = b"net-routed-rotation-v1";
+
+/// Size of an incumbency-proof tag (NHS-02).
+pub const ROTATION_TAG_SIZE: usize = 32;
+
+/// The key a session's holder proves incumbency with (NHS-02): a
+/// re-handshake that would replace this session carries a tag under it,
+/// so the far end can tell this session's holder from anyone else who
+/// knows the mesh PSK.
+///
+/// Derived from the session's two route-hop keys, which are secret
+/// (expanded from the Noise Split outputs, NHS-01) and which both ends
+/// hold, each as the other's mirror. They are taken in byte order, not
+/// by role, so both ends derive the same key without knowing which of
+/// them initiated. The route-hop keys are BLAKE2s-MAC keys whose
+/// messages always start with [`crate::route_hop::ROUTE_HOP_MAC_DOMAIN`];
+/// the KDF's extract step MACs `net-kdf-v1` under them, so the two uses
+/// never share a message.
+pub(crate) fn rotation_key(route_hop_tx_key: &[u8; 32], route_hop_rx_key: &[u8; 32]) -> [u8; 32] {
+    let (lo, hi) = if route_hop_tx_key <= route_hop_rx_key {
+        (route_hop_tx_key, route_hop_rx_key)
+    } else {
+        (route_hop_rx_key, route_hop_tx_key)
+    };
+    let mut info = Vec::with_capacity(LABEL_ROTATION_KEY.len() + hi.len());
+    info.extend_from_slice(LABEL_ROTATION_KEY);
+    info.extend_from_slice(hi);
+    let mut out = [0u8; 32];
+    derive_key(lo, &info, &mut out);
+    out
+}
+
+/// An incumbency-proof tag (NHS-02): BLAKE2s-MAC under a session's
+/// [`rotation_key`] over both node ids and the incumbent session's id.
+///
+/// The session id ties the tag to one incumbent, so it is worthless once
+/// that session is replaced. It is not tied to one msg1: it rides inside
+/// the msg1 payload, which NK encrypts to the responder alone (the `es`
+/// DH), so no one else ever sees it; and the msg1's ephemeral does not
+/// exist until the payload is written. A replayed msg1 is the same
+/// message either way.
+pub(crate) fn rotation_tag(
+    key: &[u8; 32],
+    initiator_node_id: u64,
+    responder_node_id: u64,
+    incumbent_session_id: u64,
+) -> [u8; ROTATION_TAG_SIZE] {
+    use blake2::{
+        digest::{consts::U32, KeyInit, Mac},
+        Blake2sMac,
+    };
+    #[expect(
+        clippy::expect_used,
+        reason = "Blake2sMac::new_from_slice rejects only keys longer than 32 bytes; the key is [u8; 32]"
+    )]
+    let mut mac =
+        <Blake2sMac<U32> as KeyInit>::new_from_slice(key).expect("BLAKE2s accepts 32-byte key");
+    Mac::update(&mut mac, ROTATION_TAG_DOMAIN);
+    Mac::update(&mut mac, &initiator_node_id.to_le_bytes());
+    Mac::update(&mut mac, &responder_node_id.to_le_bytes());
+    Mac::update(&mut mac, &incumbent_session_id.to_le_bytes());
+    let mut out = [0u8; ROTATION_TAG_SIZE];
+    out.copy_from_slice(&mac.finalize().into_bytes());
+    out
 }
 
 fn hex_string(bytes: &[u8]) -> String {

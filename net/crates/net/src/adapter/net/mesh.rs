@@ -2117,25 +2117,25 @@ impl Drop for PeerRegistrationGuard {
 /// `MeshNode::handle_routed_handshake` for the call site.
 #[derive(Debug, PartialEq, Eq)]
 enum RoutedRotationOutcome {
-    /// A live session for the same `peer_node_id` is already
-    /// established with the SAME `remote_static_pub` — drop the
-    /// inbound msg1 as a replay. NKpsk0's responder uses a fresh
-    /// ephemeral on each reply, so without this guard a captured
-    /// msg1 replayed by a passive attacker would derive new session
-    /// keys and silently swap them in, breaking AEAD verification
-    /// on the legitimate peer's subsequent packets.
+    /// The inbound msg1 is the one that installed the existing session
+    /// (same initiator ephemeral): drop it as a replay. NKpsk0's
+    /// responder uses a fresh ephemeral on each reply, so without this
+    /// guard a captured msg1 replayed by a passive attacker would derive
+    /// new session keys and silently swap them in, breaking AEAD
+    /// verification on the legitimate peer's subsequent packets.
     DropReplay,
-    /// A live session for the same `peer_node_id` exists with a
-    /// DIFFERENT `remote_static_pub`. Refuse the rotation: the
-    /// existing session is still within `session_timeout`. Pre-fix
-    /// this branch unconditionally overwrote the live session,
-    /// opening a trivial DoS — anyone holding the PSK and any valid
-    /// Noise static could swap session keys for any peer that ever
-    /// handshook on a routed path. A legitimate peer rotating its
-    /// static must wait for its existing session to time out before
-    /// the new keys are accepted.
+    /// The msg1 carries no valid proof of incumbency (NHS-02) and the
+    /// existing session is live: the peer has spoken on it within the
+    /// liveness window. Refuse. Anyone holding the PSK can claim any
+    /// node id, and the NK responder learns no initiator static to tell
+    /// them apart (`remote_static_pub` is all zeros on this side), so
+    /// pre-NHS-02 any PSK holder could swap the keys of any routed peer
+    /// whose session was quiet. The holder of the existing session
+    /// proves it; a peer that lost the session (it restarted) cannot,
+    /// but its old session falls silent at once, and once the window
+    /// passes its unproven handshake is accepted.
     RefuseFresh,
-    /// A same-static re-handshake arrived (would normally rotate),
+    /// A proven re-handshake arrived (would normally rotate),
     /// but the existing session is **live and busy** — it has open
     /// application streams or unacked in-flight reliable data. Swapping
     /// now would drop that in-flight state with no retransmit on the
@@ -2146,6 +2146,13 @@ enum RoutedRotationOutcome {
     /// `session_timeout`, so a genuinely dead path recovering after a
     /// NAT rebind isn't blocked — a later re-handshake rotates.
     DeferBusy,
+    /// The msg1 carries no valid proof, and the existing session's peer
+    /// answers incumbency probes (NHS-02): hold the reply and probe the
+    /// session. Whether the session answers decides the handshake.
+    Probe,
+    /// A probe round ended with the incumbent answering: its holder is
+    /// alive, so the unproven handshake is refused (NHS-02).
+    RefuseAnswered,
     /// No conflict (or the existing session has timed out). The
     /// caller should construct a fresh session and insert it under
     /// the same entry guard.
@@ -2164,6 +2171,8 @@ const CONTROL_SUBPROTOCOL_STREAM_IDS: &[u16] = &[
     0x0400, 0x0401, 0x0500, 0x0600, 0x0700, 0x0701, 0x0702, 0x0800, 0x0801, 0x0900, 0x0A00, 0x0A01,
     0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0D00, 0x0D01, 0x0D02, 0x0E00, 0x0F00,
     0x1000, 0x1100, 0x1200,
+    // NHS-02 incumbency probe (`handshake_payload::SUBPROTOCOL_SESSION_PROBE`).
+    0x0A03,
 ];
 
 fn is_control_stream_id(stream_id: u64) -> bool {
@@ -2180,31 +2189,31 @@ fn session_is_busy(session: &NetSession) -> bool {
 /// Decide whether an inbound routed handshake is allowed to install
 /// new session keys for `peer_node_id`.
 ///
+/// `proven`: the msg1 carried a valid proof of incumbency for
+/// `existing`'s session (NHS-02, `NetSession::verify_rotation_tag`), so
+/// it comes from that session's holder. Only a proven handshake may
+/// replace a live session; an unproven one waits until the session is
+/// silent for `busy_liveness`.
+///
 /// `new_ephemeral` is the initiator's ephemeral public key from msg1
 /// (first 32 bytes of the NKpsk0 wire payload, in the clear). When the
 /// existing session was built from msg1 with the SAME ephemeral the
 /// inbound msg1 is bit-for-bit a replay — a fresh responder ephemeral
 /// otherwise derives a NEW key pair every time, silently swapping
-/// session keys out from under the legitimate initiator. When the
-/// static matches but the ephemeral differs the same peer is
-/// legitimately re-initiating (fresh msg1 with a new ephemeral, which
-/// only the holder of the static + PSK can produce); accept the
-/// rotation.
+/// session keys out from under the legitimate initiator.
 fn routed_rotation_outcome(
     existing: &PeerInfo,
-    new_static: &[u8; 32],
+    proven: bool,
     new_ephemeral: &[u8; 32],
     session_timeout: Duration,
     busy_liveness: Duration,
 ) -> RoutedRotationOutcome {
-    if existing.remote_static_pub == *new_static {
-        // Same peer (by static). Distinguish exact-replay msg1
-        // from legitimate re-handshake using the initiator's
-        // ephemeral.
-        if existing.last_initiator_ephemeral.as_ref() == Some(new_ephemeral) {
-            return RoutedRotationOutcome::DropReplay;
-        }
-        // Legitimate re-handshake. Normally rotates — but if the
+    if existing.last_initiator_ephemeral.as_ref() == Some(new_ephemeral) {
+        return RoutedRotationOutcome::DropReplay;
+    }
+    if proven {
+        // The session's own holder re-handshaking (a direct-path
+        // upgrade, say). Normally rotates — but if the
         // existing session is live and busy (open streams or unacked
         // in-flight data), defer: swapping now would drop that
         // in-flight state (C3).
@@ -2225,10 +2234,36 @@ fn routed_rotation_outcome(
         }
         return RoutedRotationOutcome::AcceptRotation;
     }
+    // Unproven: someone without the session's keys — a stranger, or the
+    // peer itself after a restart.
     if existing.session.is_timed_out(session_timeout) {
-        RoutedRotationOutcome::AcceptRotation
-    } else {
+        return RoutedRotationOutcome::AcceptRotation;
+    }
+    // A peer that answers probes is asked, however recently it was heard:
+    // heartbeats do not cross the routed path, so an idle relayed session
+    // looks silent while its peer is alive.
+    if existing.session.peer_answers_probe() {
+        return RoutedRotationOutcome::Probe;
+    }
+    // An older peer: replace only a session it has stopped using, with
+    // no authenticated inbound for the liveness window.
+    if existing.session.heard_within(busy_liveness) {
         RoutedRotationOutcome::RefuseFresh
+    } else {
+        RoutedRotationOutcome::AcceptRotation
+    }
+}
+
+/// The decision at the end of a probe round (NHS-02): replace the
+/// incumbent only if it is still the session that was probed and nothing
+/// authenticated has arrived on it since the round started — the probe's
+/// answer included.
+fn probed_rotation_outcome(existing: &PeerInfo, probed: ProbedIncumbent) -> RoutedRotationOutcome {
+    let session = &existing.session;
+    if session.session_id() != probed.session_id || session.heard_within(probed.started.elapsed()) {
+        RoutedRotationOutcome::RefuseAnswered
+    } else {
+        RoutedRotationOutcome::AcceptRotation
     }
 }
 
@@ -2781,6 +2816,14 @@ struct DispatchCtx {
     /// In-flight initiator handshakes; dispatch completes them when a
     /// matching routed msg2 arrives.
     pending_handshakes: Arc<DashMap<u64, PendingHandshake>>,
+    /// Unproven routed handshakes held while their incumbent is probed
+    /// (NHS-02), keyed by the claimed peer id. See
+    /// [`MeshNode::hold_for_probe`].
+    pending_replacements: Arc<DashMap<u64, PendingReplacement>>,
+    /// Source of probe-round ids (NHS-02).
+    probe_rounds: Arc<AtomicU64>,
+    /// How long a probe round waits for the incumbent to answer (NHS-02).
+    probe_window: Duration,
     /// In-flight DIRECT initiator handshakes, keyed by the peer's
     /// socket address. The initiator registers a
     /// [`DirectHandshakeInbox`] here BEFORE sending msg1 and removes
@@ -4784,7 +4827,51 @@ const TRANSIT_TTL: u8 = 8;
 /// waiting initiator: the derived keys, the Noise handshake hash binding
 /// them, and the `hop_count` msg2 arrived with (> 0: the session crosses
 /// a relay hop).
-type RoutedHandshakeOutcome = Result<(SessionKeys, [u8; 32], u8), CryptoError>;
+/// How long a probe round waits for an incumbent to answer (NHS-02),
+/// before the liveness window and half the handshake timeout cap it: the
+/// held reply must still reach an initiator waiting `handshake_timeout`.
+const SESSION_PROBE_WINDOW: Duration = Duration::from_millis(1500);
+
+/// Probes sent across one probe window (NHS-02), so one lost datagram
+/// does not make a live incumbent look dead.
+const PROBES_PER_ROUND: u32 = 3;
+
+/// Most unproven routed handshakes held at once while their incumbents
+/// are probed (NHS-02). Past it an unproven handshake falls back to the
+/// silence rule, so a flood of claims costs bounded memory.
+const MAX_PENDING_PROBE_REPLACEMENTS: usize = 64;
+
+/// A verified routed msg1 whose session is not installed yet: the
+/// responder's msg2 and keys, held so the install can run now or after a
+/// probe round (NHS-02).
+struct HeldRoutedMsg1 {
+    peer_node_id: u64,
+    msg1: super::handshake_payload::RoutedMsg1,
+    initiator_ephemeral: [u8; 32],
+    keys: SessionKeys,
+    handshake_hash: [u8; 32],
+    msg2: Vec<u8>,
+    source: PeerAddr,
+    hop_count: u8,
+}
+
+/// The incumbent a probe round asked about, and when it started.
+#[derive(Clone, Copy)]
+struct ProbedIncumbent {
+    session_id: u64,
+    started: std::time::Instant,
+}
+
+/// One held unproven handshake and the probe round deciding it (NHS-02).
+struct PendingReplacement {
+    round: u64,
+    incumbent: ProbedIncumbent,
+    held: HeldRoutedMsg1,
+}
+
+/// A routed initiation's result: keys, session binding, hop count, and the
+/// flags byte msg2 carried (`None` from an older responder; NHS-02).
+type RoutedHandshakeOutcome = Result<(SessionKeys, [u8; 32], u8, Option<u8>), CryptoError>;
 
 /// In-flight initiator handshake. The dispatch loop consumes this when a
 /// routed msg2 arrives for `peer_node_id`: it pulls the Noise state out,
@@ -14327,6 +14414,11 @@ pub struct MeshNode {
     /// node_id. Populated by `connect_via`; consumed by the dispatch
     /// loop when the matching msg2 arrives.
     pending_handshakes: Arc<DashMap<u64, PendingHandshake>>,
+    /// Unproven routed handshakes held while their incumbent is probed
+    /// (NHS-02). See [`MeshNode::hold_for_probe`].
+    pending_replacements: Arc<DashMap<u64, PendingReplacement>>,
+    /// Source of probe-round ids (NHS-02).
+    probe_rounds: Arc<AtomicU64>,
     /// In-flight direct-handshake initiators, keyed by the peer's
     /// `SocketAddr`. Populated by `try_handshake_initiator` BEFORE
     /// sending msg1, on BOTH sides of the `start()` boundary; fed by
@@ -16648,6 +16740,8 @@ impl MeshNode {
             org_grant_subscription: Arc::new(parking_lot::Mutex::new(None)),
             emission_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_handshakes,
+            pending_replacements: Arc::new(DashMap::new()),
+            probe_rounds: Arc::new(AtomicU64::new(0)),
             pending_direct_initiators,
             responder_handshakes_drained: AtomicU64::new(0),
             responder_handshakes_paced: AtomicU64::new(0),
@@ -27362,9 +27456,10 @@ impl MeshNode {
         peer_pubkey: &[u8; 32],
         peer_node_id: u64,
     ) -> Result<u64, AdapterError> {
-        let (keys, handshake_hash) = self
+        let (keys, handshake_hash, peer_flags) = self
             .handshake_initiator(PeerAddr::Udp(peer_addr), peer_pubkey, peer_node_id)
             .await?;
+        let session_id = keys.session_id;
 
         // Shared peer install (NetSession + router + peers +
         // peer_addrs + addr_to_node). DIRECT: the peer answered at
@@ -27372,6 +27467,7 @@ impl MeshNode {
         // session is an authenticated adjacency.
         let peer_addr = PeerAddr::Udp(peer_addr);
         self.install_direct(peer_node_id, peer_addr, keys, Some(handshake_hash), None);
+        self.note_peer_flags(peer_node_id, session_id, peer_flags);
 
         // Direct-handshake-only post-install wiring. Routed
         // handshakes (`connect_via`) intentionally skip these:
@@ -27438,7 +27534,7 @@ impl MeshNode {
         // its notification consumed; the claim taken here is what
         // the commit re-validates.
         let fence = self.rtc_install_fence(peer, plan.require_quiescent)?;
-        let (keys, handshake_hash) = self
+        let (keys, handshake_hash, peer_flags) = self
             .handshake_initiator(peer_addr, peer_pubkey, peer_node_id)
             .await?;
         // H2: a pausable completed exchange — the witnesses need the
@@ -27462,6 +27558,9 @@ impl MeshNode {
         // it back if the endpoint closed while it was being
         // published.
         self.confirm_rtc_install_or_evict(peer_node_id, outcome.session_id, &fence)?;
+        if let Some(sid) = outcome.session_id {
+            self.note_peer_flags(peer_node_id, sid, peer_flags);
+        }
 
         let peer_graph_id = node_id_to_graph_id(peer_node_id);
         let pw = EnhancedPingwave::new(peer_graph_id, 0, 1).with_load(0, HealthStatus::Healthy);
@@ -27560,20 +27659,20 @@ impl MeshNode {
                 // discarded, never fatal — same rule as the initiator
                 // side, and for the same reason: one malformed frame
                 // must not end the attempt.
-                if handshake.read_message(&payload).is_ok() {
-                    return Ok(());
+                if let Ok(p) = handshake.read_message(&payload) {
+                    return Ok(super::handshake_payload::decode_flags(&p));
                 }
             }
         })
         .await;
         drop(registration);
-        match outcome {
+        let peer_flags = match outcome {
             Ok(inner) => inner?,
             Err(_) => return Err(AdapterError::Connection("rtc handshake timeout".into())),
-        }
+        };
 
         let msg2 = handshake
-            .write_message(&[])
+            .write_message(&super::handshake_payload::encode_flags())
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {e}")))?;
         let mut builder = PacketBuilder::new(&[0u8; 32], 0);
         let packet = builder.build_handshake(&msg2);
@@ -27603,6 +27702,9 @@ impl MeshNode {
         }
         // R-B, responder half: same post-publish re-read.
         self.confirm_rtc_install_or_evict(peer_node_id, outcome.session_id, &fence)?;
+        if let Some(sid) = outcome.session_id {
+            self.note_peer_flags(peer_node_id, sid, peer_flags);
+        }
         // **#7: the responder's failure-detector arming — the exact
         // statement `connect`, `accept` and `connect_rtc` all run in
         // their post-install block and this arm omitted.** Without it
@@ -27926,6 +28028,36 @@ impl MeshNode {
     #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
     pub fn rtc_install_pause(&self) -> &Arc<super::rtc::RtcInstallPause> {
         &self.rtc_install_pause
+    }
+
+    /// Record what the peer said about itself in the handshake that
+    /// created its session `session_id` (NHS-02): whether it answers
+    /// incumbency probes. A no-op when that session is no longer the one
+    /// installed, or the peer sent no flags (an older node).
+    fn note_peer_flags(&self, peer_node_id: u64, session_id: u64, flags: Option<u8>) {
+        Self::note_peer_flags_in(&self.peers, peer_node_id, session_id, flags);
+    }
+
+    /// [`Self::note_peer_flags`] over a peer table, for the dispatch side.
+    ///
+    /// Direct and RTC installs mark the session right after publishing it,
+    /// so a routed handshake gated in between reads `false` and applies
+    /// the older-peer rule (refuse while live) for that instant. Routed
+    /// installs mark it before publishing.
+    fn note_peer_flags_in(
+        peers: &DashMap<u64, PeerInfo>,
+        peer_node_id: u64,
+        session_id: u64,
+        flags: Option<u8>,
+    ) {
+        if !super::handshake_payload::answers_probe(flags) {
+            return;
+        }
+        if let Some(peer) = peers.get(&peer_node_id) {
+            if peer.session.session_id() == session_id {
+                peer.session.set_peer_answers_probe();
+            }
+        }
     }
 
     /// Install a DIRECT session with an RTC **install fence** (H2).
@@ -28508,7 +28640,7 @@ impl MeshNode {
         if self.shutdown.load(AtOrd::Acquire) {
             return Err(shut_down());
         }
-        let (keys, handshake_hash, peer_endpoint) = tokio::select! {
+        let (keys, handshake_hash, peer_endpoint, peer_flags) = tokio::select! {
             biased;
             _ = &mut shutdown_signal => return Err(shut_down()),
             responded = self.handshake_responder(peer_node_id) => responded?,
@@ -28546,6 +28678,7 @@ impl MeshNode {
             )
             .session_id
             .unwrap_or_default();
+        self.note_peer_flags(peer_node_id, session_id, peer_flags);
 
         let peer_graph_id = node_id_to_graph_id(peer_node_id);
         let pw = EnhancedPingwave::new(peer_graph_id, 0, 1).with_load(0, HealthStatus::Healthy);
@@ -30456,6 +30589,11 @@ impl MeshNode {
             #[cfg(feature = "dataforts")]
             blob_transfer_engine: self.blob_transfer_engine.clone(),
             pending_handshakes: self.pending_handshakes.clone(),
+            pending_replacements: self.pending_replacements.clone(),
+            probe_rounds: self.probe_rounds.clone(),
+            probe_window: SESSION_PROBE_WINDOW
+                .min(self.session_rotation_defer_window())
+                .min(self.config.handshake_timeout / 2),
             pending_direct_initiators: self.pending_direct_initiators.clone(),
             static_keypair: self.static_keypair.clone(),
             psk: self.config.psk,
@@ -33201,19 +33339,21 @@ impl MeshNode {
         if let dashmap::mapref::entry::Entry::Occupied(mut slot) =
             ctx.pending_handshakes.entry(peer_routing_id)
         {
-            if let Err(e) = slot.get_mut().noise.read_message(&parsed.payload) {
-                tracing::debug!(
-                    error = %e,
-                    "routed handshake: msg2 rejected; pending initiation kept"
-                );
-                return;
-            }
+            let flags = match slot.get_mut().noise.read_message(&parsed.payload) {
+                Ok(payload) => super::handshake_payload::decode_flags(&payload),
+                Err(e) => {
+                    tracing::debug!(
+                        error = %e,
+                        "routed handshake: msg2 rejected; pending initiation kept"
+                    );
+                    return;
+                }
+            };
             let PendingHandshake { noise, tx } = slot.remove();
             let result = noise.into_session_keys_with_binding();
-            let _ = tx
-                .send(result.map(|(keys, handshake_hash)| {
-                    (keys, handshake_hash, routing_header.hop_count)
-                }));
+            let _ = tx.send(result.map(|(keys, handshake_hash)| {
+                (keys, handshake_hash, routing_header.hop_count, flags)
+            }));
             return;
         }
 
@@ -33263,18 +33403,14 @@ impl MeshNode {
         // payload. Verify its routing id matches the one we got on the
         // wire — a mismatch means the payload was crafted for a
         // different address than what arrived.
-        if msg1_payload.len() < 8 {
-            tracing::warn!(
-                "routed handshake: msg1 payload too short ({}); need 8 bytes of src node_id",
-                msg1_payload.len()
-            );
-            return;
-        }
-        #[expect(
-            clippy::unwrap_used,
-            reason = "msg1_payload.len() >= 8 guard above; [..8].try_into::<[u8; 8]>() is infallible"
-        )]
-        let peer_node_id = u64::from_le_bytes(msg1_payload[..8].try_into().unwrap());
+        let msg1 = match super::handshake_payload::decode_routed_msg1(&msg1_payload) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e, "routed handshake: msg1 payload refused");
+                return;
+            }
+        };
+        let peer_node_id = msg1.node_id;
         if routing_id(peer_node_id) != peer_routing_id {
             tracing::warn!(
                 payload = format!("{:#x}", peer_node_id),
@@ -33284,7 +33420,7 @@ impl MeshNode {
             return;
         }
 
-        let msg2 = match noise.write_message(&[]) {
+        let msg2 = match noise.write_message(&super::handshake_payload::encode_flags()) {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(error = %e, "routed handshake: write_message failed");
@@ -33299,6 +33435,45 @@ impl MeshNode {
             }
         };
 
+        Self::install_routed_msg1(
+            HeldRoutedMsg1 {
+                peer_node_id,
+                msg1,
+                initiator_ephemeral,
+                keys,
+                handshake_hash,
+                msg2,
+                source,
+                hop_count: routing_header.hop_count,
+            },
+            ctx,
+            None,
+        );
+    }
+
+    /// Install the session a verified routed msg1 asked for and send its
+    /// msg2, subject to the rotation gate.
+    ///
+    /// `probed`: this is the decision at the end of a probe round (NHS-02)
+    /// rather than the msg1's arrival; see [`probed_rotation_outcome`].
+    /// When the gate asks for a probe instead, the msg1 is held and a
+    /// round started ([`Self::hold_for_probe`]); nothing is installed or
+    /// sent now.
+    fn install_routed_msg1(
+        held: HeldRoutedMsg1,
+        ctx: &DispatchCtx,
+        probed: Option<ProbedIncumbent>,
+    ) {
+        let HeldRoutedMsg1 {
+            peer_node_id,
+            msg1,
+            initiator_ephemeral,
+            keys,
+            handshake_hash,
+            msg2,
+            source,
+            hop_count,
+        } = held;
         // Build the msg2 packet: Net header (handshake flag) + Noise
         // bytes, wrapped in a routing header with dest = FULL peer
         // node_id (from payload). The initiator's local_node_id check
@@ -33314,17 +33489,6 @@ impl MeshNode {
         let mut routed = bytes::BytesMut::with_capacity(ROUTING_HEADER_SIZE + inner.len());
         routed.extend_from_slice(&reply_routing.to_bytes());
         routed.extend_from_slice(&inner);
-
-        // Pick the next hop for the reply. Prefer the routing table
-        // (same path the routed handshake arrived on, symmetrically).
-        // Fall back to `source` (the immediate upstream that sent us
-        // msg1) — that's a direct peer by construction and guaranteed
-        // to have a route back.
-        let next_hop = ctx
-            .router
-            .routing_table()
-            .lookup(peer_node_id)
-            .unwrap_or(source);
 
         // Register the new peer. The wire `addr` we record is `source`
         // — the immediate upstream peer that forwarded msg1. That is
@@ -33364,11 +33528,16 @@ impl MeshNode {
         //    the legitimate peer (or a permitted key rotation) installs
         //    the new keys cleanly.
         //
-        // The replay guard fires for the SAME `remote_static_pub`:
-        // NKpsk0's responder uses a fresh ephemeral on each reply, so
-        // a captured-and-replayed msg1 derives different session keys
-        // every time. Without this guard the live session's keys would
-        // get overwritten on every replay.
+        // The replay guard fires for the msg1 that installed the live
+        // session (same initiator ephemeral): NKpsk0's responder uses a
+        // fresh ephemeral on each reply, so a captured-and-replayed msg1
+        // derives different session keys every time. Without this guard
+        // the live session's keys would get overwritten on every replay.
+        //
+        // NHS-02: `remote_static_pub` (point 2 above) is all zeros on
+        // every responder-side session — NK's initiator has no static —
+        // so it never told two initiators apart. The gate now asks for a
+        // proof of incumbency instead (`routed_rotation_outcome`).
         let remote_static_pub = keys.remote_static_pub;
         // The non-installing arms (DropReplay / RefuseFresh)
         // return early; the AcceptRotation / Vacant arms each
@@ -33398,6 +33567,9 @@ impl MeshNode {
         // taken here, once.
         #[cfg(feature = "webrtc")]
         let inherited_admission = Self::derived_admission(source, ctx);
+        // Set inside the transition when the gate asks for a probe; acted
+        // on after it, outside every guard (NHS-02).
+        let mut probe_incumbent: Option<u64> = None;
         let Some((registered_session_id, registered_route_token)) = commit_peer_transition(
             &ctx.session_routing,
             &ctx.routing_registry,
@@ -33407,29 +33579,56 @@ impl MeshNode {
                 let committed = ctx.peer_transitions.with(peer_node_id, || {
                     let registered: Option<u64> = match ctx.peers.entry(peer_node_id) {
                         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                            match routed_rotation_outcome(
-                                occ.get(),
-                                &remote_static_pub,
-                                &initiator_ephemeral,
-                                ctx.session_timeout,
-                                ctx.busy_liveness,
-                            ) {
+                            // NHS-02: does the msg1 prove it comes from
+                            // the holder of the session it would replace?
+                            let proven = msg1.proof.is_some_and(|p| {
+                                occ.get().session.verify_rotation_tag(
+                                    peer_node_id,
+                                    ctx.local_node_id,
+                                    p.session_id,
+                                    &p.tag,
+                                )
+                            });
+                            let outcome = match probed {
+                                Some(probed) => probed_rotation_outcome(occ.get(), probed),
+                                None => routed_rotation_outcome(
+                                    occ.get(),
+                                    proven,
+                                    &initiator_ephemeral,
+                                    ctx.session_timeout,
+                                    ctx.busy_liveness,
+                                ),
+                            };
+                            match outcome {
+                                RoutedRotationOutcome::Probe => {
+                                    probe_incumbent = Some(occ.get().session.session_id());
+                                    None
+                                }
+                                RoutedRotationOutcome::RefuseAnswered => {
+                                    tracing::warn!(
+                                        peer_node_id,
+                                        "routed handshake: refusing to replace a live session \
+                                     — msg1 carries no valid proof of incumbency, and the \
+                                     session's holder answered its probe (NHS-02)"
+                                    );
+                                    None
+                                }
                                 RoutedRotationOutcome::DropReplay => {
                                     tracing::warn!(
                                         peer_node_id,
-                                        "routed handshake: dropping msg1 — live session already \
-                                     established for this peer with matching remote_static_pub \
-                                     AND identical initiator ephemeral (replay guard)"
+                                        "routed handshake: dropping msg1 — it is the one that \
+                                     installed the live session (identical initiator \
+                                     ephemeral; replay guard)"
                                     );
                                     None
                                 }
                                 RoutedRotationOutcome::RefuseFresh => {
                                     tracing::warn!(
                                         peer_node_id,
-                                        "routed handshake: refusing key rotation — existing \
-                                     session is still within session_timeout. New keys \
-                                     can be installed once the live session has gone \
-                                     silent for at least session_timeout (rotation gate)"
+                                        "routed handshake: refusing to replace a live session \
+                                     — msg1 carries no valid proof of incumbency. An \
+                                     unproven handshake is accepted once the live session \
+                                     has been silent for the liveness window (NHS-02)"
                                     );
                                     None
                                 }
@@ -33478,12 +33677,15 @@ impl MeshNode {
                                     #[cfg(not(feature = "webrtc"))]
                                     retire_session_lifetime(&displaced);
                                     let session = Arc::new(NetSession::with_binding(
-                                        keys,
+                                        keys.clone(),
                                         handshake_hash,
                                         source,
                                         ctx.packet_pool_size,
                                         ctx.default_reliable,
                                     ));
+                                    if msg1.answers_probe() {
+                                        session.set_peer_answers_probe();
+                                    }
                                     let session_id = session.session_id();
                                     occ.insert(PeerInfo {
                                         node_id: peer_node_id,
@@ -33501,7 +33703,7 @@ impl MeshNode {
                                                 .get(&source)
                                                 .map(|e| *e.value())
                                                 .filter(|nid| *nid != peer_node_id),
-                                            transit: routing_header.hop_count > 0,
+                                            transit: hop_count > 0,
                                         },
                                         session,
                                         remote_static_pub,
@@ -33523,12 +33725,15 @@ impl MeshNode {
                         }
                         dashmap::mapref::entry::Entry::Vacant(vac) => {
                             let session = Arc::new(NetSession::with_binding(
-                                keys,
+                                keys.clone(),
                                 handshake_hash,
                                 source,
                                 ctx.packet_pool_size,
                                 ctx.default_reliable,
                             ));
+                            if msg1.answers_probe() {
+                                session.set_peer_answers_probe();
+                            }
                             let session_id = session.session_id();
                             vac.insert(PeerInfo {
                                 node_id: peer_node_id,
@@ -33539,7 +33744,7 @@ impl MeshNode {
                                         .get(&source)
                                         .map(|e| *e.value())
                                         .filter(|nid| *nid != peer_node_id),
-                                    transit: routing_header.hop_count > 0,
+                                    transit: hop_count > 0,
                                 },
                                 session,
                                 remote_static_pub,
@@ -33615,14 +33820,47 @@ impl MeshNode {
                     Some((registered_session_id, route_token))
                 });
                 // Every non-publishing outcome (replay drop, refused rotation,
-                // deferred busy rotation) is `None` here, and publishes
-                // nothing.
+                // deferred busy rotation, probe) is `None` here, and
+                // publishes nothing.
                 let published = committed.is_some();
                 (committed, published)
             },
         ) else {
+            if let Some(incumbent) = probe_incumbent {
+                Self::hold_for_probe(
+                    HeldRoutedMsg1 {
+                        peer_node_id,
+                        msg1,
+                        initiator_ephemeral,
+                        keys,
+                        handshake_hash,
+                        msg2,
+                        source,
+                        hop_count,
+                    },
+                    incumbent,
+                    ctx,
+                );
+            }
             return;
         };
+
+        // Pick the next hop for the reply. Prefer the routing table
+        // (same path the routed handshake arrived on, symmetrically).
+        // Fall back to `source` (the immediate upstream that sent us
+        // msg1) — that's a direct peer by construction and guaranteed
+        // to have a route back.
+        //
+        // Read AFTER the registration above, which routes `peer_node_id`
+        // through `source`. Read before it, a replacement found the
+        // displaced session's route, which for a peer that restarted on a
+        // new address points at the old one: the msg2 went nowhere and the
+        // peer got in only on its next attempt (NHS-02).
+        let next_hop = ctx
+            .router
+            .routing_table()
+            .lookup(peer_node_id)
+            .unwrap_or(source);
 
         // Spawn the send. If it fails, roll back all three registrations
         // (peer session, peer-addr map, and routing table entry). Leaving
@@ -33678,7 +33916,7 @@ impl MeshNode {
         // and replaying over its session opens a capability stream there
         // that keeps the session non-quiescent, which the RTC install fence
         // then refuses for good (natsim `rtc_anchor_direct`, since S6).
-        let replay = routing_header.hop_count == 0;
+        let replay = hop_count == 0;
         // Only across a BLIND relay (not a mesh member, so nothing floods
         // between the two ends); a mesh relay floods both announcements.
         let this = if matches!(source, PeerAddr::Relayed { .. }) {
@@ -33727,6 +33965,118 @@ impl MeshNode {
                 }
             }
         });
+    }
+
+    /// Hold an unproven routed handshake and probe the session it would
+    /// replace (NHS-02, rule 3 of the design note). The round ends after
+    /// the probe window with [`Self::install_routed_msg1`] deciding on
+    /// [`probed_rotation_outcome`]; the initiator is still waiting for
+    /// msg2 then, so a restarted peer gets in on its first attempt.
+    ///
+    /// One round per peer: a newer unproven msg1 for the same incumbent
+    /// replaces the held one and does not start another round. Past
+    /// [`MAX_PENDING_PROBE_REPLACEMENTS`] the handshake is refused instead;
+    /// the silence rule still admits it once the incumbent is quiet.
+    fn hold_for_probe(held: HeldRoutedMsg1, incumbent: u64, ctx: &DispatchCtx) {
+        let peer_node_id = held.peer_node_id;
+        // Read before taking the entry: `DashMap::len` locks every shard,
+        // the entry guard holds one of them.
+        let at_cap = ctx.pending_replacements.len() >= MAX_PENDING_PROBE_REPLACEMENTS;
+        let round = ctx.probe_rounds.fetch_add(1, Ordering::Relaxed);
+        let fresh = PendingReplacement {
+            round,
+            incumbent: ProbedIncumbent {
+                session_id: incumbent,
+                started: std::time::Instant::now(),
+            },
+            held,
+        };
+        match ctx.pending_replacements.entry(peer_node_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut slot) => {
+                if slot.get().incumbent.session_id == incumbent {
+                    slot.get_mut().held = fresh.held;
+                    return;
+                }
+                // The incumbent changed under a running round: that round
+                // will find its id gone and stand down.
+                slot.insert(fresh);
+            }
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                if at_cap {
+                    tracing::warn!(
+                        peer_node_id,
+                        "routed handshake: refusing an unproven replacement — \
+                         too many already held for a probe (NHS-02)"
+                    );
+                    return;
+                }
+                slot.insert(fresh);
+            }
+        }
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let window = ctx.probe_window;
+            for _ in 0..PROBES_PER_ROUND {
+                Self::send_session_probe(
+                    &ctx,
+                    peer_node_id,
+                    incumbent,
+                    super::handshake_payload::ProbeKind::Probe,
+                    round,
+                )
+                .await;
+                tokio::time::sleep(window / PROBES_PER_ROUND).await;
+            }
+            let Some((_, pending)) = ctx
+                .pending_replacements
+                .remove_if(&peer_node_id, |_, p| p.round == round)
+            else {
+                return;
+            };
+            Self::install_routed_msg1(pending.held, &ctx, Some(pending.incumbent));
+        });
+    }
+
+    /// Send one incumbency-probe message (NHS-02) on `peer_node_id`'s
+    /// session, provided that session is still `session_id`. A probe
+    /// asked about one session must never land on its successor.
+    async fn send_session_probe(
+        ctx: &DispatchCtx,
+        peer_node_id: u64,
+        session_id: u64,
+        kind: super::handshake_payload::ProbeKind,
+        nonce: u64,
+    ) {
+        use super::handshake_payload::{encode_probe, SUBPROTOCOL_SESSION_PROBE};
+        let Some((route, session)) = ctx.peers.get(&peer_node_id).and_then(|p| {
+            (p.session.session_id() == session_id)
+                .then(|| (p.wire_route(ctx.local_node_id), Arc::clone(&p.session)))
+        }) else {
+            return;
+        };
+        if ctx.partition_filter.contains(&route.addr) {
+            return;
+        }
+        let stream_id = SUBPROTOCOL_SESSION_PROBE as u64;
+        let events = vec![Bytes::copy_from_slice(&encode_probe(kind, nonce))];
+        let pool = session.thread_local_pool();
+        let mut builder = pool.get();
+        let debit =
+            outbound_subprotocol_tx_seq(&session, stream_id, SUBPROTOCOL_SESSION_PROBE, &events);
+        let packet = builder.build_subprotocol(
+            stream_id,
+            debit.seq(),
+            &events,
+            PacketFlags::NONE,
+            SUBPROTOCOL_SESSION_PROBE,
+        );
+        drop(builder);
+        if send_datagram(&ctx.sink, &route.frame(&packet), route.addr)
+            .await
+            .is_ok()
+        {
+            debit.commit();
+        }
     }
 
     /// Process a locally-destined packet: decrypt and queue events.
@@ -34245,6 +34595,31 @@ impl MeshNode {
         // those streams until the sender retransmitted
         // (`apply_authoritative_grant` is monotonic so retransmits
         // eventually catch up — efficiency loss, not data loss).
+        // NHS-02 incumbency probe: answer on the session it arrived on.
+        // An Ack needs no handling: it was authenticated on the probed
+        // session, and that is the answer the prober reads.
+        if parsed.header.subprotocol_id == super::handshake_payload::SUBPROTOCOL_SESSION_PROBE {
+            use super::handshake_payload::{decode_probe, ProbeKind};
+            let events = EventFrame::read_events(decrypted, parsed.header.event_count);
+            for payload in events {
+                if let Some((ProbeKind::Probe, nonce)) = decode_probe(&payload) {
+                    let ctx = ctx.clone();
+                    let session_id = session.session_id();
+                    tokio::spawn(async move {
+                        Self::send_session_probe(
+                            &ctx,
+                            from_node,
+                            session_id,
+                            ProbeKind::Ack,
+                            nonce,
+                        )
+                        .await;
+                    });
+                }
+            }
+            return;
+        }
+
         if parsed.header.subprotocol_id == SUBPROTOCOL_STREAM_WINDOW {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             for payload in events {
@@ -55344,7 +55719,7 @@ impl MeshNode {
         relay_addr: PeerAddr,
         dest_pubkey: &[u8; 32],
         dest_node_id: u64,
-    ) -> Result<(SessionKeys, [u8; 32], u8), AdapterError> {
+    ) -> Result<(SessionKeys, [u8; 32], u8, Option<u8>), AdapterError> {
         // Build msg1. Prologue uses *routing-identity* (32-bit) versions
         // of (self, dest) — that's what a malicious relay could see and
         // rewrite in the routing header, so binding those bits into the
@@ -55357,8 +55732,20 @@ impl MeshNode {
         let mut noise =
             NoiseHandshake::initiator_with_prologue(&self.config.psk, dest_pubkey, &prologue)
                 .map_err(|e| AdapterError::Fatal(format!("handshake init failed: {}", e)))?;
+        // NHS-02: when we already hold a session with the destination,
+        // prove it, so the responder lets this handshake replace it (a
+        // direct-path upgrade) while refusing the same claim from anyone
+        // else who knows the PSK.
+        let proof =
+            self.peers
+                .get(&dest_node_id)
+                .map(|p| super::handshake_payload::IncumbencyProof {
+                    session_id: p.session.session_id(),
+                    tag: p.session.rotation_tag(self.node_id, dest_node_id),
+                });
+        let payload = super::handshake_payload::encode_routed_msg1(self.node_id, proof.as_ref());
         let msg1 = noise
-            .write_message(&self.node_id.to_le_bytes())
+            .write_message(&payload)
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
 
         // Register pending-initiator state so the dispatch loop can
@@ -55444,7 +55831,11 @@ impl MeshNode {
     ///
     /// Retries up to [`MeshNodeConfig::handshake_retries`] (default
     /// 3) — a single UDP drop on msg1 or msg2 should not surface
-    /// as a typed error.
+    /// as a typed error — and beyond that until one attempt has started
+    /// after [`Self::session_rotation_defer_window`], so a node
+    /// re-attaching after a restart outlasts a responder's silence
+    /// window (NHS-02). With the defaults a destination that never
+    /// answers fails after about 20 s rather than 15 s.
     pub async fn connect_via(
         &self,
         relay_addr: SocketAddr,
@@ -55480,15 +55871,29 @@ impl MeshNode {
         // later attempt still gets a reply. The direct responder is
         // `accept()`, which stops listening after its first success, so
         // there a fresh `msg1` asks a question nobody will answer.
+        //
+        // NHS-02: past `handshake_retries`, keep going until one attempt
+        // has STARTED after the liveness window. A responder that holds a
+        // live session for this node id from an older peer (one that does
+        // not answer incumbency probes, e.g. this node before a restart
+        // into this version) refuses an unproven handshake until that
+        // session has been silent for the window, and says nothing while
+        // it refuses. The default three 5 s attempts all land inside a
+        // 15 s window, so without this a restarted node gave up just
+        // before it would have been let in. The window is this node's
+        // own; the far side's is assumed to match.
+        let begun = std::time::Instant::now();
+        let window = self.session_rotation_defer_window();
         let mut attempt = 0;
-        let (keys, handshake_hash, hops) = loop {
+        let (keys, handshake_hash, hops, peer_flags) = loop {
             attempt += 1;
+            let started = begun.elapsed();
             match self
                 .try_connect_via_once(via, dest_pubkey, dest_node_id)
                 .await
             {
                 Ok(established) => break established,
-                Err(e) if attempt < self.config.handshake_retries => {
+                Err(e) if attempt < self.config.handshake_retries || started < window => {
                     tracing::warn!(
                         attempt,
                         error = %e,
@@ -55506,6 +55911,7 @@ impl MeshNode {
         // intentionally skip the post-install pingwave /
         // failure_detector / announcement push — see `connect`'s wiring
         // for the direct-handshake-only bookkeeping.
+        let session_id = keys.session_id;
         self.install_routed(
             dest_node_id,
             via,
@@ -55514,6 +55920,7 @@ impl MeshNode {
             None,
             hops > 0,
         );
+        self.note_peer_flags(dest_node_id, session_id, peer_flags);
         // A peer behind a BLIND relay learns this node's own announcement
         // (its direct hint included) now rather than at the next
         // re-announce: the relay is not a mesh member, so nothing floods
@@ -55631,7 +56038,7 @@ impl MeshNode {
         direct: bool,
     ) -> Result<bool, AdapterError> {
         let mut attempt = 0;
-        let (keys, handshake_hash, hops) = loop {
+        let (keys, handshake_hash, hops, peer_flags) = loop {
             attempt += 1;
             match self
                 .try_connect_via_once(PeerAddr::Udp(target_addr), dest_pubkey, dest_node_id)
@@ -55646,6 +56053,7 @@ impl MeshNode {
             }
         };
         let expected = Some(expected_prior_session_id);
+        let session_id = keys.session_id;
         let outcome = if direct {
             self.install_direct(
                 dest_node_id,
@@ -55664,6 +56072,7 @@ impl MeshNode {
                 hops > 0,
             )
         };
+        self.note_peer_flags(dest_node_id, session_id, peer_flags);
         Ok(outcome.owned)
     }
 
@@ -56323,7 +56732,7 @@ impl MeshNode {
         peer_addr: PeerAddr,
         peer_pubkey: &[u8; 32],
         peer_node_id: u64,
-    ) -> Result<(SessionKeys, [u8; 32]), AdapterError> {
+    ) -> Result<(SessionKeys, [u8; 32], Option<u8>), AdapterError> {
         // Prologue uses the 32-bit `routing_id` projection of the node
         // ids — the same projection routed handshakes use, so the two
         // paths share one prologue convention. Direct handshakes don't
@@ -56335,7 +56744,7 @@ impl MeshNode {
                 .map_err(|e| AdapterError::Fatal(format!("handshake init failed: {}", e)))?;
 
         let msg1 = handshake
-            .write_message(&[])
+            .write_message(&super::handshake_payload::encode_flags())
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
 
         // Deterministic in `msg1` — `build_handshake` stamps no counter
@@ -56350,9 +56759,10 @@ impl MeshNode {
                 .try_handshake_initiator(peer_addr, &packet, &mut handshake)
                 .await
             {
-                Ok(()) => {
+                Ok(peer_flags) => {
                     return handshake
                         .into_session_keys_with_binding()
+                        .map(|(keys, binding)| (keys, binding, peer_flags))
                         .map_err(|e| AdapterError::Fatal(format!("key extraction failed: {}", e)))
                 }
                 Err(e) if attempt < self.config.handshake_retries => {
@@ -56374,7 +56784,7 @@ impl MeshNode {
         peer_addr: PeerAddr,
         packet: &Bytes,
         handshake: &mut NoiseHandshake,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<Option<u8>, AdapterError> {
         let timeout = self.config.handshake_timeout;
 
         // Tokio dispatches a UDP datagram to exactly one waiter, so
@@ -56437,7 +56847,7 @@ impl MeshNode {
                     // made one spoofed handshake from the peer's
                     // address enough to end the attempt.
                     match handshake.read_message(&payload) {
-                        Ok(_) => return Ok(()),
+                        Ok(p) => return Ok(super::handshake_payload::decode_flags(&p)),
                         Err(e) => tracing::debug!(
                             %peer_addr,
                             error = %e,
@@ -56541,7 +56951,11 @@ impl MeshNode {
                     // one would hand an off-path sender a single
                     // garbage datagram as a denial primitive.
                     match handshake.read_message(&payload) {
-                        Ok(_) => return Ok::<(), AdapterError>(()),
+                        Ok(p) => {
+                            return Ok::<Option<u8>, AdapterError>(
+                                super::handshake_payload::decode_flags(&p),
+                            )
+                        }
                         Err(e) => {
                             tracing::debug!(
                                 %peer_addr,
@@ -56578,7 +56992,7 @@ impl MeshNode {
     async fn handshake_responder(
         &self,
         peer_node_id: u64,
-    ) -> Result<(SessionKeys, [u8; 32], PeerAddr), AdapterError> {
+    ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
         // Rejection state for the WHOLE accept, not for one attempt.
         // The case that matters is a genuine key mismatch whose `msg1`
         // lands during an early attempt: the initiator's budget is not
@@ -56692,7 +57106,7 @@ impl MeshNode {
         peer_node_id: u64,
         last_decrypt_reject: &mut Option<String>,
         last_paced_source: &mut Option<PeerAddr>,
-    ) -> Result<(SessionKeys, [u8; 32], PeerAddr), AdapterError> {
+    ) -> Result<(SessionKeys, [u8; 32], PeerAddr, Option<u8>), AdapterError> {
         let timeout = self.config.handshake_timeout;
         let socket_arc = self.socket.socket_arc();
 
@@ -56791,24 +57205,30 @@ impl MeshNode {
                     continue;
                 }
 
-                if let Err(e) = handshake.read_message(&p.payload) {
-                    self.responder_handshakes_drained
-                        .fetch_add(1, Ordering::Relaxed);
-                    *last_decrypt_reject = Some(format!("{source}: {e}"));
-                    tracing::debug!(
-                        %source,
-                        error = %e,
-                        "skipping handshake datagram that is not this pairing's msg1"
-                    );
-                    continue;
-                }
+                let msg1_payload = match handshake.read_message(&p.payload) {
+                    Ok(payload) => payload,
+                    Err(e) => {
+                        self.responder_handshakes_drained
+                            .fetch_add(1, Ordering::Relaxed);
+                        *last_decrypt_reject = Some(format!("{source}: {e}"));
+                        tracing::debug!(
+                            %source,
+                            error = %e,
+                            "skipping handshake datagram that is not this pairing's msg1"
+                        );
+                        continue;
+                    }
+                };
 
-                return Ok::<_, AdapterError>(source);
+                return Ok::<_, AdapterError>((
+                    source,
+                    super::handshake_payload::decode_flags(&msg1_payload),
+                ));
             }
         })
         .await;
 
-        let source = match waited {
+        let (source, peer_flags) = match waited {
             Ok(inner) => inner?,
             Err(_) => {
                 // A decrypt failure outranks a paced drop: it is the
@@ -56834,7 +57254,7 @@ impl MeshNode {
         };
 
         let msg2 = handshake
-            .write_message(&[])
+            .write_message(&super::handshake_payload::encode_flags())
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
 
         let mut builder = PacketBuilder::new(&[0u8; 32], 0);
@@ -56849,7 +57269,7 @@ impl MeshNode {
             .into_session_keys_with_binding()
             .map_err(|e| AdapterError::Fatal(format!("key extraction failed: {}", e)))?;
 
-        Ok((keys, handshake_hash, source))
+        Ok((keys, handshake_hash, source, peer_flags))
     }
 
     // ── NAT traversal ──────────────────────────────────────────────────
@@ -61593,7 +62013,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &ephemeral_a,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -61628,7 +62048,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &ephemeral_new,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -61659,12 +62079,11 @@ mod heartbeat_aead_tests {
             #[cfg(feature = "webrtc")]
             admission: crate::adapter::net::rtc::PeerAdmission::default(),
         };
-        let new_static = [0xBBu8; 32];
         let new_ephemeral = [0xDDu8; 32];
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &new_static,
+                false,
                 &new_ephemeral,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -61697,12 +62116,11 @@ mod heartbeat_aead_tests {
         // uses wall-clock `SystemTime::now()` so a real sleep
         // advances it.
         std::thread::sleep(Duration::from_millis(5));
-        let new_static = [0xBBu8; 32];
         let new_ephemeral = [0xDDu8; 32];
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &new_static,
+                false,
                 &new_ephemeral,
                 Duration::from_millis(1),
                 Duration::from_millis(1)
@@ -61737,7 +62155,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -61772,7 +62190,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info(session.clone()),
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -61784,7 +62202,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info(session),
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -61818,7 +62236,7 @@ mod heartbeat_aead_tests {
         let outcome = || {
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_millis(20),
@@ -61995,6 +62413,7 @@ mod heartbeat_aead_tests {
             crate::adapter::net::behavior::broadcast::SUBPROTOCOL_ROUTE_WITHDRAW,
             crate::adapter::net::behavior::broadcast::SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
             crate::adapter::net::subprotocol::SUBPROTOCOL_NEGOTIATION,
+            super::super::handshake_payload::SUBPROTOCOL_SESSION_PROBE,
         ] {
             assert!(is_control_stream_id(u64::from(id)), "{id:#06x} missing");
         }
@@ -62029,7 +62448,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
-                &static_a,
+                true,
                 &[0xDDu8; 32],
                 Duration::from_millis(1),
                 Duration::from_millis(1)
@@ -63482,7 +63901,7 @@ mod routed_handshake_pending_tests {
         // The genuine reply still finds its initiator and completes.
         let (parsed, header, source) = routed(&msg2, RESPONDER_ID, node.node_id);
         MeshNode::handle_routed_handshake(&parsed, &header, source, &ctx);
-        let (keys, binding, _hops) = rx
+        let (keys, binding, _hops, _flags) = rx
             .try_recv()
             .expect("the genuine msg2 resolves the waiter")
             .expect("the genuine msg2 completes the handshake");
@@ -63562,6 +63981,378 @@ mod routed_handshake_pending_tests {
             matches!(c_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
             "C's result channel must stay open"
         );
+    }
+}
+
+#[cfg(test)]
+mod routed_replacement_tests {
+    //! NHS-02: a routed handshake may replace a live session only with a
+    //! proof of incumbency. Without one, a peer that answers probes is
+    //! asked (an unanswered probe lets the handshake in); an older peer's
+    //! session is replaced only once it has fallen silent.
+    use super::super::handshake_payload::{encode_routed_msg1, IncumbencyProof, RoutedMsg1};
+    use super::*;
+    use crate::adapter::Adapter;
+    use std::net::SocketAddr;
+
+    const PSK: [u8; 32] = [0x6Eu8; 32];
+    const PEER: u64 = 0x0A11_C000_0000_0001;
+
+    async fn responder(heartbeat: Option<Duration>) -> MeshNode {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut config = MeshNodeConfig::new(addr, PSK);
+        if let Some(h) = heartbeat {
+            config = config.with_heartbeat_interval(h);
+        }
+        MeshNode::new(EntityKeypair::generate(), config)
+            .await
+            .expect("MeshNode::new")
+    }
+
+    /// Deliver a routed msg1 claiming to come from `claimed`, carrying
+    /// `payload`. Anyone holding the PSK can build this.
+    fn send_msg1(node: &MeshNode, ctx: &DispatchCtx, claimed: u64, payload: &[u8]) {
+        let prologue = handshake_prologue(routing_id(claimed), routing_id(node.node_id));
+        let mut noise =
+            NoiseHandshake::initiator_with_prologue(&PSK, &ctx.static_keypair.public, &prologue)
+                .unwrap();
+        let msg1 = noise.write_message(payload).unwrap();
+        let source = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        let mut builder = PacketBuilder::new(&[0u8; 32], 0);
+        let inner = builder.build_handshake(&msg1);
+        let parsed = ParsedPacket::parse(inner, source).expect("handshake packet parses");
+        let header = RoutingHeader::new(node.node_id, claimed as u32, DEFAULT_HANDSHAKE_TTL);
+        MeshNode::handle_routed_handshake(&parsed, &header, source, ctx);
+    }
+
+    /// A current-version msg1 with no proof: it says the sender answers
+    /// probes.
+    fn unproven() -> Vec<u8> {
+        encode_routed_msg1(PEER, None)
+    }
+
+    /// An older initiator's msg1: the bare node id, no flags.
+    fn old_format() -> [u8; 8] {
+        PEER.to_le_bytes()
+    }
+
+    fn session_of(node: &MeshNode, peer: u64) -> Option<u64> {
+        node.peers.get(&peer).map(|p| p.session.session_id())
+    }
+
+    /// The proof the holder of `node`'s session with `peer` would send.
+    /// Both ends of a session derive the same tag (witnessed in
+    /// `net_wire::session`), so the responder's own half stands in for
+    /// the peer's.
+    fn proof_for(node: &MeshNode, peer: u64) -> IncumbencyProof {
+        let p = node.peers.get(&peer).expect("a session with the peer");
+        IncumbencyProof {
+            session_id: p.session.session_id(),
+            tag: p.session.rotation_tag(peer, node.node_id),
+        }
+    }
+
+    /// Stand in for a live peer: something authenticated arrives on its
+    /// session every 20 ms (its probe answers, its traffic).
+    fn keep_alive(node: &MeshNode, peer: u64) -> tokio::task::JoinHandle<()> {
+        let session = node.peers.get(&peer).unwrap().session.clone();
+        tokio::spawn(async move {
+            loop {
+                session.note_inbound();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }
+
+    /// The audit's attack: a second PSK holder claims a peer's id while
+    /// that peer is alive. Pre-NHS-02 the responder recorded an all-zero
+    /// static for both and rotated to the attacker's keys. Now the
+    /// session's holder answers the probe, and the claim is refused —
+    /// with no proof, an old-format payload, or a forged tag.
+    ///
+    /// Inverse: treat every msg1 as proven — the first refusal fails.
+    #[tokio::test]
+    async fn a_psk_holder_claiming_a_live_peers_id_is_refused() {
+        // Liveness window 300 ms, so the probe window is 300 ms.
+        let node = responder(Some(Duration::from_millis(100))).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &unproven());
+        let genuine = session_of(&node, PEER).expect("the first session installs");
+        let alive = keep_alive(&node, PEER);
+
+        let forged = IncumbencyProof {
+            session_id: genuine,
+            tag: [0x55; 32],
+        };
+        for (what, payload) in [
+            ("no proof", unproven()),
+            ("old format", old_format().to_vec()),
+            ("forged tag", encode_routed_msg1(PEER, Some(&forged))),
+        ] {
+            send_msg1(&node, &ctx, PEER, &payload);
+            assert_eq!(session_of(&node, PEER), Some(genuine), "{what}: at once");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                session_of(&node, PEER),
+                Some(genuine),
+                "{what}: after the probe"
+            );
+        }
+        alive.abort();
+    }
+
+    /// An older peer never said it answers probes, so it is not probed:
+    /// its live session is refused to an unproven claim, as in N2b.
+    #[tokio::test]
+    async fn an_older_peers_live_session_is_refused_without_a_probe() {
+        let node = responder(None).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &old_format());
+        let genuine = session_of(&node, PEER).unwrap();
+        send_msg1(&node, &ctx, PEER, &unproven());
+        assert_eq!(session_of(&node, PEER), Some(genuine));
+        assert!(ctx.pending_replacements.is_empty(), "no probe round");
+    }
+
+    /// An older peer's session is replaced once it has been silent for
+    /// the liveness window.
+    #[tokio::test]
+    async fn a_silent_older_incumbent_is_replaced_without_a_proof() {
+        // Liveness window = 3 heartbeats = 3 ms.
+        let node = responder(Some(Duration::from_millis(1))).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &old_format());
+        let old = session_of(&node, PEER).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send_msg1(&node, &ctx, PEER, &unproven());
+        assert_ne!(session_of(&node, PEER).unwrap(), old);
+    }
+
+    /// The incumbent's own re-handshake (the direct-path upgrade) still
+    /// rotates at once, without a probe, and its proof does not carry
+    /// over to the session it installed.
+    #[tokio::test]
+    async fn the_incumbents_own_rehandshake_rotates() {
+        let node = responder(None).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &unproven());
+        let first = session_of(&node, PEER).unwrap();
+        let proof = proof_for(&node, PEER);
+
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, Some(&proof)));
+        let second = session_of(&node, PEER).unwrap();
+        assert_ne!(second, first, "a proven re-handshake rotates");
+        assert!(ctx.pending_replacements.is_empty(), "no probe round");
+
+        // The same proof names the session it replaced; it is unproven
+        // now, so it is held for a probe, not installed.
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, Some(&proof)));
+        assert_eq!(session_of(&node, PEER), Some(second), "a stale proof");
+    }
+
+    /// A peer that restarted lost its keys and cannot answer the probe:
+    /// its handshake is held for the probe window, then installed, even
+    /// though the old session was heard just before.
+    ///
+    /// Inverse: make the probed decision always refuse — the replacement
+    /// never happens.
+    #[tokio::test]
+    async fn an_unanswered_probe_lets_the_new_handshake_in() {
+        let node = responder(Some(Duration::from_millis(100))).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &unproven());
+        let old = session_of(&node, PEER).unwrap();
+
+        send_msg1(&node, &ctx, PEER, &unproven());
+        assert_eq!(session_of(&node, PEER), Some(old), "held, not installed");
+        assert!(ctx.pending_replacements.contains_key(&PEER));
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_ne!(session_of(&node, PEER).unwrap(), old, "installed");
+        assert!(ctx.pending_replacements.is_empty(), "the round is over");
+    }
+
+    /// A held handshake whose incumbent was replaced meanwhile (here by
+    /// the holder's own proven re-handshake) is dropped, not installed
+    /// over its successor.
+    #[tokio::test]
+    async fn a_held_reply_whose_incumbent_changed_is_dropped() {
+        let node = responder(Some(Duration::from_millis(100))).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &unproven());
+        send_msg1(&node, &ctx, PEER, &unproven());
+        assert!(ctx.pending_replacements.contains_key(&PEER), "held");
+
+        let proof = proof_for(&node, PEER);
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, Some(&proof)));
+        let successor = session_of(&node, PEER).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(session_of(&node, PEER), Some(successor));
+    }
+
+    /// Held handshakes are capped. Past the cap an unproven claim is
+    /// refused outright, and no round starts for it.
+    #[tokio::test]
+    async fn the_held_handshakes_are_capped() {
+        let node = responder(Some(Duration::from_millis(100))).await;
+        let ctx = node.dispatch_ctx();
+        send_msg1(&node, &ctx, PEER, &unproven());
+        let genuine = session_of(&node, PEER).unwrap();
+        for other in 0..MAX_PENDING_PROBE_REPLACEMENTS as u64 {
+            ctx.pending_replacements.insert(
+                0x5000 + other,
+                PendingReplacement {
+                    round: u64::MAX,
+                    incumbent: ProbedIncumbent {
+                        session_id: 0,
+                        started: std::time::Instant::now(),
+                    },
+                    held: HeldRoutedMsg1 {
+                        peer_node_id: 0x5000 + other,
+                        msg1: RoutedMsg1 {
+                            node_id: 0x5000 + other,
+                            flags: None,
+                            proof: None,
+                        },
+                        initiator_ephemeral: [0; 32],
+                        keys: SessionKeys {
+                            tx_key: [1; 32],
+                            rx_key: [2; 32],
+                            session_id: other,
+                            remote_static_pub: [0; 32],
+                            route_hop_tx_key: [3; 32],
+                            route_hop_rx_key: [4; 32],
+                        },
+                        handshake_hash: [0; 32],
+                        msg2: Vec::new(),
+                        source: PeerAddr::Udp("127.0.0.1:9".parse().unwrap()),
+                        hop_count: 0,
+                    },
+                },
+            );
+        }
+        send_msg1(&node, &ctx, PEER, &unproven());
+        assert!(!ctx.pending_replacements.contains_key(&PEER), "not held");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(session_of(&node, PEER), Some(genuine), "refused");
+    }
+
+    async fn started(identity: EntityKeypair, heartbeat: Option<Duration>) -> Arc<MeshNode> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut config = MeshNodeConfig::new(addr, PSK);
+        if let Some(h) = heartbeat {
+            config = config.with_heartbeat_interval(h);
+        }
+        let node = Arc::new(
+            MeshNode::new(identity, config)
+                .await
+                .expect("MeshNode::new"),
+        );
+        node.start();
+        node
+    }
+
+    /// Over real UDP: a peer attached by a routed handshake answers the
+    /// probe its responder sends when someone else claims its id, so the
+    /// claim is refused.
+    ///
+    /// Inverse: stop answering probes in the dispatcher — the claim
+    /// replaces the session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_peer_answers_its_probe_over_the_wire() {
+        // The responder's liveness window is 600 ms, so its probe window
+        // is too. The peer heartbeats only every 60 s: on this one-hop
+        // path its heartbeats reach the responder and would answer the
+        // probe on their own, so during the window only its Ack can.
+        let a = started(EntityKeypair::generate(), Some(Duration::from_secs(60))).await;
+        let b = started(EntityKeypair::generate(), Some(Duration::from_millis(200))).await;
+        a.connect_via(b.local_addr(), b.public_key(), b.node_id())
+            .await
+            .expect("routed handshake");
+        let genuine = session_of(&b, a.node_id()).unwrap();
+        assert!(
+            b.peers
+                .get(&a.node_id())
+                .unwrap()
+                .session
+                .peer_answers_probe(),
+            "the initiator said it answers probes"
+        );
+
+        let ctx = b.dispatch_ctx();
+        let claim = encode_routed_msg1(a.node_id(), None);
+        send_msg1(&b, &ctx, a.node_id(), &claim);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(session_of(&b, a.node_id()), Some(genuine));
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    /// Review (cubic, PR #1588): a node re-attaching while its responder
+    /// still holds an older peer's live session for its id — one that
+    /// does not answer probes, so the responder refuses until the session
+    /// has been silent for the liveness window — keeps retrying past
+    /// `handshake_retries` until an attempt starts after the window,
+    /// instead of giving up inside it.
+    ///
+    /// Inverse: retry only `handshake_retries` times — the connect fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_connect_outlasts_an_older_incumbents_silence_window() {
+        // Both ends: liveness window 3 × 400 ms = 1.2 s. The initiator's
+        // own two 200 ms attempts would be over in about half a second.
+        let hb = Duration::from_millis(400);
+        let identity = EntityKeypair::generate();
+        let a_id = identity.node_id();
+        let b = started(EntityKeypair::generate(), Some(hb)).await;
+        // An older peer's session for that id, live as of now.
+        send_msg1(&b, &b.dispatch_ctx(), a_id, &a_id.to_le_bytes());
+        assert!(session_of(&b, a_id).is_some());
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let config = MeshNodeConfig::new(addr, PSK)
+            .with_heartbeat_interval(hb)
+            .with_handshake(2, Duration::from_millis(200));
+        let a = Arc::new(MeshNode::new(identity, config).await.unwrap());
+        a.start();
+        let begun = std::time::Instant::now();
+        a.connect_via(b.local_addr(), b.public_key(), b.node_id())
+            .await
+            .expect("let in once the old session is silent");
+        assert!(begun.elapsed() >= Duration::from_millis(1000), "it waited");
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    /// Over real UDP: a peer that restarted (same identity, keys lost)
+    /// gets back in on its FIRST routed attempt, within the probe window,
+    /// rather than after the 15 s silence window and a retry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_peer_gets_back_in_on_its_first_attempt() {
+        let identity = EntityKeypair::generate();
+        let a = started(identity.clone(), None).await;
+        let b = started(EntityKeypair::generate(), None).await;
+        a.connect_via(b.local_addr(), b.public_key(), b.node_id())
+            .await
+            .expect("routed handshake");
+        let old = session_of(&b, a.node_id()).unwrap();
+        a.shutdown().await.unwrap();
+        drop(a);
+
+        let restarted = started(identity, None).await;
+        let begun = std::time::Instant::now();
+        restarted
+            .connect_via(b.local_addr(), b.public_key(), b.node_id())
+            .await
+            .expect("the restarted peer reattaches");
+        let took = begun.elapsed();
+        assert!(
+            took < restarted.config.handshake_timeout,
+            "first attempt: took {took:?}"
+        );
+        assert_ne!(session_of(&b, restarted.node_id()).unwrap(), old);
+        restarted.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 }
 
