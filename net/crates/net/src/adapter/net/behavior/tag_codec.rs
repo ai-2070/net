@@ -762,16 +762,28 @@ pub fn tools_to_tags(tools: &[ToolCapability]) -> Vec<Tag> {
     tags
 }
 
-/// Escape one dependency for the comma-separated `requires` tag
-/// (SCODE-01): `\` and `,` are backslash-escaped, and an empty
-/// dependency is written `\e`. A dependency with neither character
-/// encodes as itself, so a list without them has the old wire form.
+/// Marks a `requires` value written in the escaped form
+/// ([`encode_requires`]). An unmarked value is the legacy bare-comma list
+/// and decodes exactly as it always did.
+const REQUIRES_ESCAPED_MARKER: &str = "\\1";
+
+/// Encode a tool's dependencies for the comma-separated `requires` tag
+/// (SCODE-01). A list whose dependencies are all non-empty and free of
+/// `,` and `\` keeps the legacy bare-comma form. Any other list is
+/// written escaped, after [`REQUIRES_ESCAPED_MARKER`]: `\` and `,` are
+/// backslash-escaped and an empty dependency is written `\e`.
 ///
 /// The list used to be joined on bare commas and split back on every
 /// comma, so `software.model.0.modalities=text,code` came back as two
 /// dependencies and an empty one was lost.
 fn encode_requires(requires: &[String]) -> String {
-    let mut out = String::new();
+    let plain = requires
+        .iter()
+        .all(|dep| !dep.is_empty() && !dep.contains([',', '\\']));
+    if plain {
+        return requires.join(",");
+    }
+    let mut out = String::from(REQUIRES_ESCAPED_MARKER);
     for (i, dep) in requires.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -790,10 +802,15 @@ fn encode_requires(requires: &[String]) -> String {
     out
 }
 
-/// Inverse of [`encode_requires`]: split on unescaped commas, then
-/// unescape. An unknown escape keeps both characters, so a backslash in
-/// a dependency written by an older encoder reads back unchanged.
+/// Inverse of [`encode_requires`]. An unmarked value is the legacy list,
+/// split on every comma, exactly as before (review: a legacy value such
+/// as `a\,b` or `\e` must not be reinterpreted). A marked value is split
+/// on unescaped commas and unescaped; an unknown escape keeps both
+/// characters.
 fn decode_requires(value: &str) -> Vec<String> {
+    let Some(value) = value.strip_prefix(REQUIRES_ESCAPED_MARKER) else {
+        return value.split(',').map(|s| s.to_string()).collect();
+    };
     let mut deps = Vec::new();
     let mut current = String::new();
     // `\e` was read as a whole element so far; anything but a comma or
@@ -1071,6 +1088,10 @@ mod scode01_tests {
         // A list without commas or backslashes keeps the old wire form.
         assert_eq!(encode_requires(&["a".to_string(), "b".to_string()]), "a,b");
         assert_eq!(decode_requires("a,b"), vec!["a", "b"]);
+        // Legacy (unmarked) values decode exactly as the old split did,
+        // backslashes included (review).
+        assert_eq!(decode_requires("a\\,b"), vec!["a\\", "b"]);
+        assert_eq!(decode_requires("\\e"), vec!["\\e"]);
     }
 }
 
