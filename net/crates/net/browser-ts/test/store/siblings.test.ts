@@ -119,3 +119,71 @@ describe('a join still waiting for its handle', () => {
     await south.close();
   });
 });
+
+describe('a peer leaving one of two sibling stores', () => {
+  it('keeps the other store delivering both ways after the first reclaims its reply stream (STORE-12 review)', async () => {
+    // `north` and `south` open their reply streams to the player under ONE
+    // label (`store/<definition id>`), so on the leaf both are the same
+    // `(peer, derived id)`. The player leaves north and stays in south:
+    // north closes its reply stream, and south must not lose its own. On
+    // the direct leaf a stream's close releases only its registration and
+    // "the same id stays sendable" (`LeafNode::close_stream`); this pins
+    // the store's half — the reclaim is per store and per handle, and
+    // south's stream and the player's own upstream on that id keep going.
+    const mesh = createLocalMesh();
+    const base = mesh.node(HOST);
+    const closes: string[] = [];
+    const hostNode: typeof base = {
+      ...base,
+      openStream: options => {
+        const opened = base.openStream(options) as Awaited<ReturnType<typeof base.openStream>>;
+        return {
+          send: payload => opened.send(payload),
+          close: () => {
+            closes.push(`${options.peer ?? ''} ${options.label ?? ''}`);
+            opened.close();
+          },
+        };
+      },
+    };
+    const host = (store: string) =>
+      hostStore({
+        definition,
+        store,
+        transport: hostNode,
+        initialState: { n: 0 },
+        maxEventBytes: 8104,
+        authorize: () => true,
+        actions: { name: () => ({ store }) },
+        inputs: {},
+      });
+    const north = host('north');
+    const south = host('south');
+    const playerNode = mesh.node(PLAYER);
+    const join = (store: string) =>
+      joinStore({ definition, store, transport: playerNode, host: HOST, audience: [], key: 'p', maxEventBytes: 8104 });
+    const inNorth = join('north');
+    const inSouth = join('south');
+    await Promise.all([inNorth.ready(), inSouth.ready()]);
+
+    await inNorth.close();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(north.counts().handles).toBe(0);
+    // North really did reclaim the shared label's stream to this peer.
+    expect(closes).toEqual([`${PLAYER} store/siblings-test`]);
+
+    south.setState({ n: 41 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(inSouth.getState()).toEqual({ n: 41 });
+    expect(inSouth.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    await expect(inSouth.act('name', {})).resolves.toEqual({ store: 'south' });
+    south.setState({ n: 42 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(inSouth.getState()).toEqual({ n: 42 });
+    expect(closes).toHaveLength(1);
+
+    await inSouth.close();
+    await north.close();
+    await south.close();
+  });
+});

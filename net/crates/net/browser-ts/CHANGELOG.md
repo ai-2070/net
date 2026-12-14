@@ -34,7 +34,10 @@ the README on why it is a sibling package rather than a sub-path.
   Once a peer has left, expired or been refused, and the frame that says
   so has been sent, its stream is closed. Before, every reply stream
   stayed open until the host closed, one for each peer it had ever
-  answered. A peer that comes back is served on a new stream.
+  answered. A peer that comes back is served on a new stream. Only that
+  store's stream goes: a sibling store of the same definition on the same
+  node, which the peer is still in, keeps serving it on its own stream,
+  although both ride one label.
 - **A closed host refuses writes.** From `close()` on, `setState`,
   `setEntities` and `setEntity` throw `StoreError` `closed`, and the
   host's own subscribers are no longer called. `getState()` still returns
