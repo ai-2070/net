@@ -498,6 +498,33 @@ func TestTypedRpcLive_StreamingHandlersKeepAppErrorStatus(t *testing.T) {
 	wantStatus("duplex", err)
 }
 
+// Bug audit 2026-11-14 GRPC-05: a struct-typed TypedServeStreaming endpoint
+// answered a malformed request with `nrpc:bad_request: ...`, a prefix the
+// native classifier does not know, so the caller saw Internal rather than
+// NrpcTypedBadRequest.
+func TestTypedRpcLive_TypedStreamingDecodeFailureIsBadRequest(t *testing.T) {
+	_, b, rpcA, rpcB := typedRpcPair(t)
+	h, err := TypedServeStreaming[docTokenArgs, string](rpcB, "badreq.stream",
+		func(docTokenArgs, *TypedResponseSink[string]) error { return nil })
+	if err != nil {
+		t.Fatalf("TypedServeStreaming: %v", err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	stream, err := rpcA.Raw().CallStreaming(ctx, b.NodeID(), "badreq.stream", []byte("{not json"), StreamOptions{})
+	if err != nil {
+		t.Fatalf("CallStreaming: %v", err)
+	}
+	defer stream.Close()
+	_, err = stream.Recv()
+	var rpcErr *RpcError
+	if !errors.As(err, &rpcErr) || rpcErr.Status == nil || *rpcErr.Status != NrpcTypedBadRequest {
+		t.Fatalf("err = %v, want a server_error with status NrpcTypedBadRequest", err)
+	}
+}
+
 // Bug audit 2026-11-14 GRPC-06: a positive HandlerTimeout under a
 // millisecond truncated to 0, which selects the native 60 s default, so a
 // slow handler ran to completion instead of being cut off.
