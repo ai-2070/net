@@ -375,7 +375,14 @@ pub struct BlobHeatRegistry {
     /// sink — duplicates downstream. Excluding in-flight hashes
     /// here prevents the duplicate emission; `commit_emissions`
     /// clears the entry once the sink has confirmed.
-    in_flight: std::collections::HashSet<[u8; 32]>,
+    ///
+    /// Each marker carries the id of the [`Self::tick_flight`] that set
+    /// it, so a publication that is committed or rolled back late can
+    /// only clear its OWN marker, never one a later tick set for the same
+    /// hash after an eviction and reintroduction (BLOB-08 review).
+    in_flight: HashMap<[u8; 32], u64>,
+    /// Source of [`Self::tick_flight`] ids.
+    next_flight: u64,
     /// LRU index: monotonically-increasing position → blob hash.
     /// Leftmost = smallest position = least-recently-touched
     /// entry. Per PERF_AUDIT §6.8 — pre-fix `evict_lru` did
@@ -401,7 +408,8 @@ impl Default for BlobHeatRegistry {
         Self {
             counters: HashMap::new(),
             cap: DEFAULT_HEAT_REGISTRY_CAP,
-            in_flight: std::collections::HashSet::new(),
+            in_flight: HashMap::new(),
+            next_flight: 0,
             lru: std::collections::BTreeMap::new(),
             lru_pos: HashMap::new(),
             next_lru_pos: 0,
@@ -428,7 +436,8 @@ impl BlobHeatRegistry {
         Self {
             counters: HashMap::new(),
             cap,
-            in_flight: std::collections::HashSet::new(),
+            in_flight: HashMap::new(),
+            next_flight: 0,
             lru: std::collections::BTreeMap::new(),
             lru_pos: HashMap::new(),
             next_lru_pos: 0,
@@ -547,12 +556,25 @@ impl BlobHeatRegistry {
         policy: &super::DataGravityPolicy,
         now: Instant,
     ) -> Vec<([u8; 32], HeatEmission)> {
+        self.tick_flight(policy, now).1
+    }
+
+    /// [`Self::tick`], also returning the id its in-flight markers carry.
+    /// Settle the emissions with [`Self::commit_flight`] or
+    /// [`Self::rollback_flight`], which touch only markers of this id.
+    pub fn tick_flight(
+        &mut self,
+        policy: &super::DataGravityPolicy,
+        now: Instant,
+    ) -> (u64, Vec<([u8; 32], HeatEmission)>) {
+        self.next_flight += 1;
+        let flight = self.next_flight;
         let mut out = Vec::new();
         // Two-step iter so we can mutate `in_flight` after we're
         // done reading `counters` — both are `&mut self` fields.
         for (hash, counter) in self.counters.iter_mut() {
             counter.decay_to(now);
-            if self.in_flight.contains(hash) {
+            if self.in_flight.contains_key(hash) {
                 // A prior `tick` already emitted this hash and the
                 // caller hasn't yet `commit_emissions`'d it. Don't
                 // re-emit — `commit_emissions` will mutate the
@@ -574,9 +596,9 @@ impl BlobHeatRegistry {
             }
         }
         for (hash, _) in &out {
-            self.in_flight.insert(*hash);
+            self.in_flight.insert(*hash, flight);
         }
-        out
+        (flight, out)
     }
 
     /// Commit the emissions from [`Self::tick`] after the sink
@@ -594,6 +616,44 @@ impl BlobHeatRegistry {
             }
             self.in_flight.remove(hash);
         }
+        self.prune_settled();
+    }
+
+    /// [`Self::commit_emissions`] for the emissions of one
+    /// [`Self::tick_flight`]: a hash whose marker no longer carries
+    /// `flight` (it was evicted and a later tick marked it again) is left
+    /// alone — neither its counter nor the newer marker is touched.
+    pub fn commit_flight(&mut self, flight: u64, emissions: &[([u8; 32], HeatEmission)]) {
+        for (hash, emission) in emissions {
+            if self.in_flight.get(hash) != Some(&flight) {
+                continue;
+            }
+            if let Some(counter) = self.counters.get_mut(hash) {
+                match emission {
+                    HeatEmission::Emit { rate } => counter.record_emission(*rate),
+                    HeatEmission::Withdraw => counter.record_withdrawal(),
+                    HeatEmission::Suppress => {}
+                }
+            }
+            self.in_flight.remove(hash);
+        }
+        self.prune_settled();
+    }
+
+    /// [`Self::rollback_emission`] for one [`Self::tick_flight`]: clears
+    /// `hash`'s marker only if it still carries `flight`.
+    pub fn rollback_flight(&mut self, flight: u64, hash: &[u8; 32]) {
+        if self.in_flight.get(hash) == Some(&flight) {
+            self.in_flight.remove(hash);
+        }
+    }
+
+    /// Whether `hash` has an emission in flight (tests + observability).
+    pub fn is_in_flight(&self, hash: &[u8; 32]) -> bool {
+        self.in_flight.contains_key(hash)
+    }
+
+    fn prune_settled(&mut self) {
         // Prune fully-decayed + already-withdrawn entries. Same
         // `<= 0.0` rationale as HeatRegistry::tick above. Also
         // clear any `in_flight` marker associated with a pruned

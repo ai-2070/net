@@ -905,9 +905,9 @@ impl MeshBlobAdapter {
             Some(r) => r,
             None => return Ok(0),
         };
-        let emissions = {
+        let (flight, emissions) = {
             let mut guard = reg.lock();
-            guard.tick(policy, std::time::Instant::now())
+            guard.tick_flight(policy, std::time::Instant::now())
         };
         // BLOB-08: `tick` marked every candidate in flight; they are
         // committed below once the sink confirms, or rolled back. The
@@ -916,8 +916,12 @@ impl MeshBlobAdapter {
         // cancelled task) left the markers set and those hashes never
         // emitted heat again, however hot they ran. The guard rolls back
         // on every exit that does not commit.
+        // Rolls back only its own flight's markers (review): a marker a
+        // later tick set for the same hash, after an eviction and
+        // reintroduction, is not this publication's to clear.
         struct UncommittedEmissions<'a> {
             reg: &'a parking_lot::Mutex<crate::adapter::net::dataforts::gravity::BlobHeatRegistry>,
+            flight: u64,
             hashes: Vec<[u8; 32]>,
         }
         impl Drop for UncommittedEmissions<'_> {
@@ -927,12 +931,13 @@ impl MeshBlobAdapter {
                 }
                 let mut guard = self.reg.lock();
                 for hash in &self.hashes {
-                    guard.rollback_emission(hash);
+                    guard.rollback_flight(self.flight, hash);
                 }
             }
         }
         let mut uncommitted = UncommittedEmissions {
             reg,
+            flight,
             hashes: emissions.iter().map(|(hash, _)| *hash).collect(),
         };
         let mut updates: Vec<([u8; 32], Option<f64>)> = Vec::with_capacity(emissions.len());
@@ -977,7 +982,7 @@ impl MeshBlobAdapter {
         // clears the markers.
         {
             let mut guard = reg.lock();
-            guard.commit_emissions(&emissions);
+            guard.commit_flight(flight, &emissions);
         }
         uncommitted.hashes.clear();
         Ok(updates.len() as u64)
@@ -5844,6 +5849,56 @@ mod tests {
             sink.announces.lock().iter().any(|(h, _)| *h == hash),
             "the hash emits heat again after the cancelled publication"
         );
+    }
+
+    /// BLOB-08 review: a cancelled publication rolls back only its own
+    /// markers — not one a later tick set for the same hash after the
+    /// hash was evicted and reintroduced while the first was in flight.
+    #[tokio::test]
+    async fn a_cancelled_heat_publication_spares_a_newer_marker() {
+        use crate::adapter::net::dataforts::gravity::BlobHeatRegistry;
+        let redex = Arc::new(Redex::new());
+        let registry = Arc::new(parking_lot::Mutex::new(BlobHeatRegistry::new()));
+        let adapter = MeshBlobAdapter::new("mesh-heat-flight", redex)
+            .with_blob_heat(registry.clone(), DEFAULT_BLOB_HEAT_HALF_LIFE);
+        let payload = b"hot, evicted, hot again".to_vec();
+        let blob = small_ref_for(&payload);
+        let hash = match &blob {
+            BlobRef::Small { hash, .. } => *hash,
+            _ => panic!("expected Small"),
+        };
+        adapter.store(&blob, &payload).await.unwrap();
+        for _ in 0..8 {
+            adapter.fetch(&blob).await.unwrap();
+        }
+        let policy = crate::adapter::net::dataforts::gravity::DataGravityPolicy::default();
+        let poll = std::time::Duration::from_millis(20);
+
+        // Publication A parks in the sink, its marker set.
+        let mut first = Box::pin(adapter.tick_blob_heat(&policy, &StalledBlobHeatSink));
+        assert!(tokio::time::timeout(poll, &mut first).await.is_err());
+        assert!(registry.lock().is_in_flight(&hash));
+
+        // The hash is evicted and comes back hot; publication B marks it.
+        registry.lock().remove(&hash);
+        for _ in 0..8 {
+            adapter.fetch(&blob).await.unwrap();
+        }
+        let mut second = Box::pin(adapter.tick_blob_heat(&policy, &StalledBlobHeatSink));
+        assert!(tokio::time::timeout(poll, &mut second).await.is_err());
+        assert!(registry.lock().is_in_flight(&hash), "B's marker");
+
+        // A is cancelled: B's marker stays, so a third tick does not
+        // publish the hash a second time while B is in flight.
+        drop(first);
+        assert!(
+            registry.lock().is_in_flight(&hash),
+            "A's cancellation cleared B's marker"
+        );
+        let sink = RecorderBlobHeatSink::default();
+        adapter.tick_blob_heat(&policy, &sink).await.unwrap();
+        assert!(!sink.announces.lock().iter().any(|(h, _)| *h == hash));
+        drop(second);
     }
 
     #[tokio::test]
