@@ -5798,6 +5798,21 @@ const MAX_HOPS: u8 = 16;
 /// set is well under this bound).
 const MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE: usize = 256;
 
+/// The most bytes of blob-heat tags this node itself announces
+/// (DISC-01): the announcement rides one packet, and 256 heat tags
+/// (about 80 bytes each) would be some 20 KB, which no peer can receive.
+/// The blob-heat paths keep the hottest tags that fit; the rest of the
+/// packet stays for everything else the node announces.
+const MAX_BLOB_HEAT_TAG_BYTES: usize = 4 * 1024;
+
+/// Room a forwarder needs beyond the origin's signed bytes: the
+/// serialized `"hop_count":N,` field it adds (at most 16 bytes of JSON).
+const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
+
+/// The largest signed capability announcement this node publishes: one
+/// unfragmented event, less the forwarding headroom (DISC-01).
+const MAX_ANNOUNCEMENT_WIRE_BYTES: usize = protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
+
 // `AddrInstallMode` used to live here, naming how `install_peer`
 // should touch `addr_to_node`. It is gone: the distinction it drew
 // (overwrite vs preserve) was a rule about one index, applied at one
@@ -50221,6 +50236,22 @@ impl MeshNode {
     }
 
     /// [`Self::check_announceable`] for an already augmented public set.
+    /// Refuse an announcement whose signed wire form a peer could not
+    /// receive in one packet, or could not forward once a hop count is
+    /// added (DISC-01). Capability announcements are not fragmented.
+    fn check_announcement_fits(ann: &CapabilityAnnouncement) -> Result<(), AdapterError> {
+        let wire = ann.to_bytes().len();
+        let limit = MAX_ANNOUNCEMENT_WIRE_BYTES;
+        if wire > limit {
+            return Err(AdapterError::Connection(format!(
+                "announce: published capability set refused, nothing was changed: the signed \
+                 announcement is {wire} bytes and one packet carries at most {limit} \
+                 (capability announcements are not fragmented; shrink its tags or metadata)"
+            )));
+        }
+        Ok(())
+    }
+
     fn check_augmented_announceable(&self, public: &CapabilitySet) -> Result<(), AdapterError> {
         let fits = |caps: &CapabilitySet, what: &str| {
             super::behavior::fold::capability_bridge::validate_capability_set_tags(caps).map_err(
@@ -50411,6 +50442,15 @@ impl MeshNode {
             if sign {
                 broadcast_ann.sign(&self.identity);
             }
+            // DISC-01: the whole announcement rides one unfragmented
+            // packet, and every receiver refuses an event above
+            // `MAX_EVENT_SIZE`. The tag and heat caps above bound the
+            // tags, not the bytes: a large metadata value or enough short
+            // tags made a signed announcement this node accepted, folded
+            // and reported `Ok` for, that no peer could ever receive.
+            // Measure the signed wire form (with room for the `hop_count`
+            // a forwarder adds) before anything is committed.
+            Self::check_announcement_fits(&broadcast_ann)?;
 
             // The SELF-FOLD announcement — the PUBLIC set plus owner-scoped AND
             // granted `nrpc:` tags. LOCAL ONLY: it feeds the self-fold so
@@ -51036,11 +51076,13 @@ impl MeshNode {
     }
 
     /// Keep at most `MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE` blob-heat tags in
-    /// `caps`: the hottest, ties broken by tag text so the choice is
-    /// deterministic. Peers refuse an announcement over the cap WHOLE
-    /// (`blob_heat_over_cap`), so a node tracking more hot blobs than
-    /// the cap advertises its hottest instead of disappearing from every
-    /// peer's fold (PR #1210 review).
+    /// `caps`, and at most `MAX_BLOB_HEAT_TAG_BYTES` of them: the hottest,
+    /// ties broken by tag text so the choice is deterministic. Peers
+    /// refuse an announcement over the cap WHOLE (`blob_heat_over_cap`),
+    /// so a node tracking more hot blobs than the cap advertises its
+    /// hottest instead of disappearing from every peer's fold (PR #1210
+    /// review); the byte bound keeps the announcement inside one packet
+    /// (DISC-01).
     #[cfg(feature = "dataforts")]
     fn trim_blob_heat_tags(caps: &mut CapabilitySet) {
         let rate_of = |body: &str| -> f64 {
@@ -51061,14 +51103,29 @@ impl MeshNode {
                 _ => None,
             })
             .collect();
-        if heat.len() <= MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE {
+        // Serialized as a JSON string in a list: the text plus quotes
+        // and a separator.
+        let wire_len = |tag: &Tag| tag.to_string().len() + 3;
+        if heat.len() <= MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE
+            && heat.iter().map(|(_, t)| wire_len(t)).sum::<usize>() <= MAX_BLOB_HEAT_TAG_BYTES
+        {
             return;
         }
         heat.sort_by(|(ra, ta), (rb, tb)| {
             rb.total_cmp(ra)
                 .then_with(|| ta.to_string().cmp(&tb.to_string()))
         });
-        for (_, tag) in heat.drain(MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE..) {
+        let mut used = 0usize;
+        let mut keep = 0usize;
+        for (_, tag) in &heat {
+            let len = wire_len(tag);
+            if keep == MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE || used + len > MAX_BLOB_HEAT_TAG_BYTES {
+                break;
+            }
+            used += len;
+            keep += 1;
+        }
+        for (_, tag) in heat.drain(keep..) {
             caps.tags.remove(&tag);
         }
     }
@@ -58253,10 +58310,10 @@ mod fold_publisher_helpers_tests {
         );
 
         let mut over = published.clone();
-        for i in 0..2u8 {
+        for i in 0..=MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE as u64 {
             over.tags.insert(Tag::Reserved {
                 prefix: "heat:".to_string(),
-                body: format!("blob:{:064x}=0.10", 0xABCD_0000u64 + i as u64),
+                body: format!("blob:{:064x}=0.10", 0xABCD_0000u64 + i),
             });
         }
         assert!(MeshNode::blob_heat_over_cap(&over));
@@ -58681,6 +58738,42 @@ mod fold_publisher_helpers_tests {
         assert_eq!(report.errors.len(), 1, "it stopped at the first failure");
         assert_eq!(report.attempted, 1, "only one send was started");
         assert_eq!(report.delivered, 0);
+    }
+
+    /// DISC-01: an announcement whose signed wire form exceeds the
+    /// single-packet event limit is refused before anything is committed;
+    /// one that fits is published.
+    #[tokio::test]
+    async fn an_announcement_over_the_packet_limit_is_refused() {
+        let node = build_node_for_test().await;
+        let big = CapabilitySet::new()
+            .add_tag("fits")
+            .with_metadata("blob", "x".repeat(9_000));
+        let err = node
+            .announce_capabilities(big)
+            .await
+            .expect_err("a 9 KB metadata value cannot ride one packet");
+        assert!(err.to_string().contains("one packet carries"), "{err}");
+        assert!(
+            node.user_caps_snapshot().tags.is_empty(),
+            "the refused set did not become the baseline"
+        );
+        assert!(
+            node.capability_fold
+                .with_state(|s| s.keys_for(node.node_id()).is_none()),
+            "nothing was self-folded"
+        );
+
+        let small = CapabilitySet::new()
+            .add_tag("fits")
+            .with_metadata("blob", "x".repeat(1_000));
+        node.announce_capabilities(small)
+            .await
+            .expect("an announcement that fits is published");
+        let bytes = node
+            .announcement_bytes_for_send_for_test()
+            .expect("published");
+        assert!(bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
     }
 
     /// Slice 6: a local producer gets a meaningful refusal for an
@@ -62048,7 +62141,17 @@ mod chain_helper_tests {
         let mut trimmed = caps.clone();
         MeshNode::trim_blob_heat_tags(&mut trimmed);
         assert!(!MeshNode::blob_heat_over_cap(&trimmed));
-        assert_eq!(trimmed.tags.len(), MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE + 1);
+        let heat_bytes: usize = trimmed
+            .tags
+            .iter()
+            .filter(|t| matches!(t, Tag::Reserved { .. }))
+            .map(|t| t.to_string().len() + 3)
+            .sum();
+        assert!(
+            heat_bytes <= MAX_BLOB_HEAT_TAG_BYTES,
+            "{heat_bytes} bytes of heat tags kept (DISC-01)"
+        );
+        assert!(trimmed.tags.len() > 1, "the hottest are kept");
         assert!(trimmed.has_tag("gpu"), "non-heat tags untouched");
         let rate = |t: &Tag| match t {
             Tag::Reserved { body, .. } => body.rsplit_once('=').unwrap().1.parse::<f64>().unwrap(),
