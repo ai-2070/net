@@ -803,6 +803,57 @@
       "tags": ["hardware.memory_gb=١٠٠"],
       "metadata": {},
       "expected": false
+    },
+    {
+      "name": "semver_at_least_keeps_u64_precision",
+      "summary": "TSDK-04: semver components are u64s. `9007199254740992` is below `9007199254740993`; an f64 rounds both to 2^53, so pre-fix the TS evaluator found them equal and passed `>=`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "9007199254740993.0.0"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=9007199254740992.0.0"],
+      "metadata": {},
+      "expected": false
+    },
+    {
+      "name": "semver_component_past_u64_max_is_unparseable",
+      "summary": "TSDK-04: a component past `u64::MAX` (18446744073709551615) does not parse in Rust, so the leaf is false. Pre-fix the TS (f64) and Python (unbounded int) evaluators parsed it and passed `>= 1.0.0`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "1.0.0"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=18446744073709551616.0.0"],
+      "metadata": {},
+      "expected": false
+    },
+    {
+      "name": "semver_at_most_u64_max_component_parses",
+      "summary": "TSDK-04 control: `u64::MAX` itself is a valid component, and it compares exactly: `18446744073709551615.0.0` is above `18446744073709551614.0.0`, which an f64 cannot tell apart.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_most",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "18446744073709551614.0.0"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=18446744073709551615.0.0"],
+      "metadata": {},
+      "expected": false
     }
   ]
 }

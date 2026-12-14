@@ -66,6 +66,9 @@ static const cu_eval_case cu_eval_cases[] = {
     {"metadata_numeric_rejects_js_binary_integer_literal", "{\"nodes\":[{\"kind\":\"metadata_numeric_at_least\",\"key\":\"capacity\",\"threshold\":100.0}],\"root_idx\":0}", "[]", "{\"capacity\":\"0b1111111\"}", 0},
     {"numeric_accepts_leading_dot_with_exponent", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":128.0}],\"root_idx\":0}", "[\"hardware.memory_gb=.128e3\"]", "{}", 1},
     {"numeric_rejects_non_ascii_decimal_digits", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":100.0}],\"root_idx\":0}", "[\"hardware.memory_gb=\331\241\331\240\331\240\"]", "{}", 0},
+    {"semver_at_least_keeps_u64_precision", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"9007199254740993.0.0\"}],\"root_idx\":0}", "[\"software.runtime.python=9007199254740992.0.0\"]", "{}", 0},
+    {"semver_component_past_u64_max_is_unparseable", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"1.0.0\"}],\"root_idx\":0}", "[\"software.runtime.python=18446744073709551616.0.0\"]", "{}", 0},
+    {"semver_at_most_u64_max_component_parses", "{\"nodes\":[{\"kind\":\"semver_at_most\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"18446744073709551614.0.0\"}],\"root_idx\":0}", "[\"software.runtime.python=18446744073709551615.0.0\"]", "{}", 0},
 };
 #define CU_EVAL_CASES_N (sizeof cu_eval_cases / sizeof cu_eval_cases[0])
 

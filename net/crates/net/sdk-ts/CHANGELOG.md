@@ -55,6 +55,12 @@ install time.
   as a number; Rust's `f64` parse refuses it, so a numeric leaf on it is
   false, as in the substrate. Decimal, exponent, `inf` and `nan` forms are
   unchanged.
+- **Semver predicates compare components exactly, up to `u64::MAX`.**
+  Components were JavaScript numbers, so versions past 2^53 could compare
+  equal when they differ (`9007199254740992.0.0` passed `semverAtLeast`
+  `9007199254740993.0.0`). A component past `u64::MAX` now makes the version
+  unparseable, and the leaf false, as in Rust. Ordinary versions are
+  unaffected.
 
 ### Added
 

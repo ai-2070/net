@@ -1105,7 +1105,31 @@ export function placementFilterFromFn(
 // Pinned across bindings by `tests/cross_lang_capability/predicate_eval.json`.
 // ============================================================================
 
-type SemverTriple = readonly [number, number, number];
+/**
+ * `(major, minor, patch)` as `bigint`s, matching the substrate's
+ * `(u64, u64, u64)`. TSDK-04: these were `number`s, which hold
+ * integers exactly only up to 2^53: `9007199254740992.0.0` and
+ * `9007199254740993.0.0` compared equal, so `semverAtLeast` accepted
+ * a version below its bound, and a component past `u64::MAX` parsed
+ * where Rust refuses it.
+ */
+type SemverTriple = readonly [bigint, bigint, bigint];
+
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Parse one semver component the way Rust's `str::parse::<u64>` does,
+ * losslessly: ASCII digits only, at most `u64::MAX`. (Rust also takes
+ * a leading `+`, but `parseSemver` cuts the string at the first `+` as
+ * build metadata, so no component can carry one.) Missing components
+ * default to 0, as in the substrate.
+ */
+function parseSemverComponent(s: string | undefined): bigint | undefined {
+  if (s === undefined) return 0n;
+  if (!/^[0-9]+$/.test(s)) return undefined;
+  const n = BigInt(s);
+  return n <= U64_MAX ? n : undefined;
+}
 
 function parseSemver(s: string): SemverTriple | undefined {
   // Drop pre-release / build suffix.
@@ -1123,32 +1147,27 @@ function parseSemver(s: string): SemverTriple | undefined {
   }
   const parts = core.split('.').map((p) => p.trim());
   if (parts.length === 0 || parts.length > 3) return undefined;
-  const major = Number.parseInt(parts[0], 10);
-  if (!Number.isFinite(major) || parts[0] === '' || /[^0-9]/.test(parts[0])) {
+  const major = parseSemverComponent(parts[0]);
+  const minor = parseSemverComponent(parts[1]);
+  const patch = parseSemverComponent(parts[2]);
+  if (major === undefined || minor === undefined || patch === undefined) {
     return undefined;
   }
-  const parsePart = (s: string | undefined): number | undefined => {
-    if (s === undefined) return 0;
-    if (s === '' || /[^0-9]/.test(s)) return undefined;
-    const n = Number.parseInt(s, 10);
-    return Number.isFinite(n) ? n : undefined;
-  };
-  const minor = parsePart(parts[1]);
-  const patch = parsePart(parts[2]);
-  if (minor === undefined || patch === undefined) return undefined;
   return [major, minor, patch];
 }
 
 function semverCmp(a: SemverTriple, b: SemverTriple): number {
-  if (a[0] !== b[0]) return a[0] - b[0];
-  if (a[1] !== b[1]) return a[1] - b[1];
-  return a[2] - b[2];
+  for (let i = 0; i < 3; i++) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
 }
 
 function semverCompatible(lhs: SemverTriple, rhs: SemverTriple): boolean {
   if (semverCmp(lhs, rhs) < 0) return false;
-  if (rhs[0] === 0) {
-    if (rhs[1] === 0) {
+  if (rhs[0] === 0n) {
+    if (rhs[1] === 0n) {
       // P2-F: 0.0.x — patch is the compatibility band; anything
       // other than the exact tuple is a breaking change. Combined
       // with the `lhs >= rhs` guard above this collapses to
@@ -1161,7 +1180,7 @@ function semverCompatible(lhs: SemverTriple, rhs: SemverTriple): boolean {
     // `lhs >= rhs` guard passes since 1 > 0, then minors match).
     // 1.x.y is NOT `^0.2.3`-compatible per Cargo: 0.x.y treats
     // minor as the band IFF the band itself is 0.x.y.
-    return lhs[0] === 0 && rhs[1] === lhs[1];
+    return lhs[0] === 0n && rhs[1] === lhs[1];
   }
   return rhs[0] === lhs[0];
 }

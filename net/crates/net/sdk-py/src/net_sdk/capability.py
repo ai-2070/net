@@ -1095,6 +1095,11 @@ def _parse_semver(s: str) -> Optional[Tuple[int, int, int]]:
             patch = 0
     except ValueError:
         return None
+    # TSDK-04: Rust parses each component as a u64, so a component past
+    # ``u64::MAX`` makes the version unparseable. Python's ``int`` is
+    # unbounded and accepted it.
+    if max(major, minor, patch) > _U64_MAX:
+        return None
     return (major, minor, patch)
 
 
@@ -1102,6 +1107,7 @@ def _parse_semver(s: str) -> Optional[Tuple[int, int, int]]:
 # Defined here so the predicate-side parser doesn't pull a
 # circular import from the schema module.
 _SEMVER_COMPONENT = re.compile(r"^\+?[0-9]+$")
+_U64_MAX = 0xFFFF_FFFF_FFFF_FFFF
 
 
 def _semver_compatible(lhs: Tuple[int, int, int], rhs: Tuple[int, int, int]) -> bool:
