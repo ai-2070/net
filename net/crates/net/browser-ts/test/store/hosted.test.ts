@@ -1214,6 +1214,32 @@ describe('an action round trip', () => {
     await joined.close();
   });
 
+  it('does not keep an interest set it refused for capacity (STORE-07 review)', async () => {
+    // Refused `capacity`, the set must change nothing — including what the
+    // next join or resume tells the host.
+    const { net, joined } = wired();
+    await joined.ready();
+    net.silence(HOST_NODE);
+    const pending: Promise<unknown>[] = [];
+    for (let i = 0; i < MAX_OUTSTANDING; i += 1) {
+      pending.push(joined.act('fire', { power: 1 }).catch((error: { code?: string }) => error.code));
+    }
+    await flush(20);
+
+    await expect(joined.setInterest(['a'])).rejects.toMatchObject({ code: 'capacity' });
+    await joined.reconnect();
+    await flush(20);
+
+    const resumes = net.delivered
+      .filter(entry => entry.to === HOST_NODE)
+      .map(entry => JSON.parse(new TextDecoder().decode(entry.bytes)) as Record<string, unknown>)
+      .filter(frame => frame['k'] === 'resume');
+    expect(resumes).toHaveLength(1);
+    expect(resumes[0]!['int']).toBeUndefined();
+    void pending;
+    await joined.close();
+  });
+
   it('drops an input while a transition is in flight', async () => {
     // The handle is known but no view is installed: gameplay needs one
     // to be meaningful (§1.6), and a dropped input is not an error.

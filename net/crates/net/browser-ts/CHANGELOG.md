@@ -26,7 +26,10 @@ the README on why it is a sibling package rather than a sub-path.
   `MAX_OUTSTANDING` requests already waiting, `act` (and `setInterest`)
   rejected with `capacity` but still transmitted the frame, so the host
   could execute an action its caller was told had been refused. The
-  refusal now comes before anything is sent, and takes no sequence.
+  refusal now comes before anything is sent, and takes no sequence. A
+  `setInterest` refused for capacity no longer changes the replica's
+  interest set either: it used to be kept, and the next join or resume
+  carried the refused set to the host.
 - **A host closes a peer's reply stream with the peer's last handle.**
   Once a peer has left, expired or been refused, and the frame that says
   so has been sent, its stream is closed. Before, every reply stream

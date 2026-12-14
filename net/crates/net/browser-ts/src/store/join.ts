@@ -914,6 +914,20 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       if (utf8Length(probe) > options.maxEventBytes) {
         throw new StoreError('capacity', 'the interest set does not fit one message');
       }
+      const h = replica.handle;
+      if (h !== null && replica.state === 'ready') {
+        // The correlation is taken BEFORE the set is stated: `correlate`
+        // throws `capacity`, and a refused request must change nothing
+        // (STORE-07). Stated first, the refused set stayed the replica's
+        // own, and the next join or resume carried it to the host.
+        const q = (options.newQ ?? (() => randomHex(8) as Hex))();
+        const answered = correlate<void>(q);
+        answered.catch(() => undefined);
+        replica.interest = next;
+        await send([encodeMessage({ k: 'int', q, h, int: next })]);
+        await answered;
+        return;
+      }
       // Stated first: a join or resume from here on carries it.
       replica.interest = next;
       if (replica.state === 'fenced') {
@@ -932,20 +946,12 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
         await send(framesOf(requests));
         return ready;
       }
-      const h = replica.handle;
-      if (h === null || replica.state !== 'ready') {
-        // Not installed yet. The join in flight may carry the OLD set,
-        // so once ready, the new one is sent — unless it was superseded.
-        await handle.ready();
-        // Superseded unless the stated set is still exactly this one.
-        if (!sameKeys(replica.interest, next)) return;
-        return handle.setInterest(next);
-      }
-      const q = (options.newQ ?? (() => randomHex(8) as Hex))();
-      const answered = correlate<void>(q);
-      answered.catch(() => undefined);
-      await send([encodeMessage({ k: 'int', q, h, int: next })]);
-      await answered;
+      // Not installed yet. The join in flight may carry the OLD set, so
+      // once ready, the new one is sent — unless it was superseded.
+      await handle.ready();
+      // Superseded unless the stated set is still exactly this one.
+      if (!sameKeys(replica.interest, next)) return;
+      return handle.setInterest(next);
     },
     reconnect: async () => {
       if (closed) throw new StoreError('closed', 'this store handle is closed');
