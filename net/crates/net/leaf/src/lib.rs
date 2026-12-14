@@ -41,8 +41,6 @@ pub mod announce;
 pub mod bootstrap;
 pub mod channel;
 pub mod clock;
-/// `Map` and `Set`: std hashing by default, `Vec`-backed under
-/// `compact-collections` (flash-constrained firmware).
 pub mod collections;
 pub mod control_plane;
 pub mod counters;
