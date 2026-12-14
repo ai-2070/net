@@ -5808,6 +5808,7 @@ const MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE: usize = 256;
 /// (about 80 bytes each) would be some 20 KB, which no peer can receive.
 /// The blob-heat paths keep the hottest tags that fit; the rest of the
 /// packet stays for everything else the node announces.
+#[cfg(feature = "dataforts")]
 const MAX_BLOB_HEAT_TAG_BYTES: usize = 4 * 1024;
 
 /// Room a forwarder needs beyond the origin's signed bytes: the
