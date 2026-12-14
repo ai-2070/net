@@ -251,6 +251,13 @@ sibling keywords (draft 2020-12), or `oneOf` together with `allOf` all
 render as the intersection of every constraint. A bare `type: object`
 beside a composition adds nothing and is omitted.
 
+A `required` name no `properties` entry declares is still required: in
+an `allOf` class it re-declares the field a `$ref` member declares (with
+that member's type), and otherwise it is a required field of unknown type
+(TS `unknown`, Python `Any`; the `additionalProperties` type when that is
+a schema). A property two inline `allOf` members declare differently
+must satisfy both (TS `A & B`; Python narrows as below).
+
 Python has no intersection type, so an intersection that is not all
 models is narrowed. A primitive `type` beside a `$ref`, `enum`, `const`
 or union is implied by it and dropped (`{"type":"string","$ref":…}` →

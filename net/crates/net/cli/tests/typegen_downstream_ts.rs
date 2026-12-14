@@ -438,3 +438,28 @@ export const neither: TgNarrowResponse = { kind: "cat" };
 "#,
     );
 }
+
+/// TG-14 review: a sibling `required` naming a property only the `$ref`
+/// member declares rendered `Record<string, unknown> & B`, so the
+/// inherited optional `b` stayed optional and `{}` type-checked.
+#[test]
+fn all_of_keeps_inherited_required() {
+    let input = r##"{"allOf":[{"$ref":"#/$defs/B"},
+            {"type":"object","properties":{"n":{"type":"integer"}}},
+            {"type":"object","properties":{"n":{"enum":[1,2]}}}],
+        "required":["b"],
+        "$defs":{"B":{"type":"object","properties":{"b":{"type":"string"}}}}}"##;
+    typecheck(
+        json!([descriptor("tg/inherit", input, None)]),
+        r#"import type { TgInheritRequest } from "./generated/index";
+
+export const ok: TgInheritRequest = { b: "x", n: 2 };
+// @ts-expect-error the sibling `required: ["b"]` applies to the inherited `b`
+export const noB: TgInheritRequest = {};
+// @ts-expect-error `b` keeps the base's type
+export const wrongB: TgInheritRequest = { b: 1 };
+// @ts-expect-error both members' constraints on `n` apply
+export const wrongN: TgInheritRequest = { b: "x", n: 3 };
+"#,
+    );
+}

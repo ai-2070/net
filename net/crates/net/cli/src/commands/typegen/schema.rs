@@ -61,6 +61,28 @@ pub struct ObjectSchema {
     pub additional: Additional,
 }
 
+impl ObjectSchema {
+    /// The object as the generators render it. `required` may name a key
+    /// no `properties` entry declares: JSON Schema then requires the key
+    /// with any value (the value a schema-valued `additionalProperties`
+    /// allows), and inside an `allOf` another member may declare it. Such
+    /// a name is appended here as a property of that type, so a generated
+    /// type still requires the key instead of losing the constraint.
+    pub fn for_codegen(&self) -> ObjectSchema {
+        let mut out = self.clone();
+        for name in &self.required {
+            if !self.properties.iter().any(|(p, _)| p == name) {
+                let ty = match &self.additional {
+                    Additional::Typed(t) => (**t).clone(),
+                    _ => Schema::Unknown,
+                };
+                out.properties.push((name.clone(), ty));
+            }
+        }
+        out
+    }
+}
+
 /// `additionalProperties` handling.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Additional {

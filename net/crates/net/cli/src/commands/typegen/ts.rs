@@ -206,11 +206,16 @@ fn render_type_decl(name: &str, schema: &Schema, doc: Option<&str>, ctx: &Ctx) -
         Some(d) => format!("/** {} */\n", d.replace("*/", "* /")),
         None => String::new(),
     };
-    match schema {
-        // Empty objects (any `additionalProperties`) fall through to the
-        // `other` arm so a closed empty object renders `Record<string, never>`
-        // — not `interface X {}`, which TS reads as "any non-null value".
-        Schema::Object(obj) if !obj.properties.is_empty() => {
+    // Empty objects (any `additionalProperties`) fall through to a type
+    // alias so a closed empty object renders `Record<string, never>` — not
+    // `interface X {}`, which TS reads as "any non-null value".
+    let rendered = match schema {
+        Schema::Object(obj) => Some(obj.for_codegen()),
+        _ => None,
+    };
+    match rendered {
+        Some(obj) if !obj.properties.is_empty() => {
+            let obj = &obj;
             let mut s = format!("{doc_line}export interface {name} {{\n");
             for (field, prop) in &obj.properties {
                 let optional = if obj.required.contains(field) {
@@ -240,9 +245,9 @@ fn render_type_decl(name: &str, schema: &Schema, doc: Option<&str>, ctx: &Ctx) -
             s.push_str("}\n");
             s
         }
-        other => format!(
+        _ => format!(
             "{doc_line}export type {name} = {};\n",
-            render_type(other, ctx)
+            render_type(schema, ctx)
         ),
     }
 }
@@ -287,6 +292,7 @@ fn render_type(schema: &Schema, ctx: &Ctx) -> String {
 }
 
 fn render_inline_object(obj: &schema::ObjectSchema, ctx: &Ctx) -> String {
+    let obj = &obj.for_codegen();
     if obj.properties.is_empty() {
         return match &obj.additional {
             Additional::Typed(t) => format!("Record<string, {}>", render_type(t, ctx)),
@@ -493,6 +499,21 @@ mod tests {
             captured_at: "2026-06-04T10:00:00Z".into(),
             format_version: 1,
         }
+    }
+
+    #[test]
+    fn required_names_without_a_declaration_are_required_fields() {
+        // TG-14 review: `required` naming a property another `allOf` member
+        // declares rendered `Record<string, unknown>`, which requires
+        // nothing.
+        assert_eq!(
+            ty(r##"{"allOf":[{"$ref":"#/$defs/B"}],"required":["b"]}"##),
+            "{ b: unknown } & XB"
+        );
+        assert_eq!(
+            ty(r#"{"type":"object","required":["k"],"additionalProperties":{"type":"string"}}"#),
+            "{ k: string; [key: string]: string }"
+        );
     }
 
     #[test]

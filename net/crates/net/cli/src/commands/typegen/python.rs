@@ -252,6 +252,7 @@ impl Builder {
         doc: Option<&str>,
         bases: Vec<String>,
     ) {
+        let obj = &obj.for_codegen();
         let mut fields = Vec::with_capacity(obj.properties.len());
         let names = py_field_names(obj.properties.iter().map(|(prop, _)| prop.as_str()));
         for ((prop, prop_schema), (safe, alias)) in obj.properties.iter().zip(names) {
@@ -300,6 +301,30 @@ impl Builder {
                     })
             }
             _ => false,
+        }
+    }
+
+    /// The schema `prop` has in the model `schema` lowers to: its own
+    /// property, or one it inherits (a `$ref` followed through the slot's
+    /// `$defs`, an `allOf` member). Bounded against reference cycles.
+    fn declared_property(&self, schema: &Schema, prop: &str, depth: u8) -> Option<Schema> {
+        if depth > 32 {
+            return None;
+        }
+        match schema {
+            Schema::Object(obj) => obj
+                .properties
+                .iter()
+                .find(|(p, _)| p == prop)
+                .map(|(_, s)| s.clone()),
+            Schema::Ref(name) => self
+                .def_schemas
+                .get(&(self.slot, name.clone()))
+                .and_then(|s| self.declared_property(s, prop, depth + 1)),
+            Schema::Intersection(parts) => parts
+                .iter()
+                .find_map(|p| self.declared_property(p, prop, depth + 1)),
+            _ => None,
         }
     }
 
@@ -377,8 +402,14 @@ impl Builder {
                     match part {
                         Schema::Object(obj) => {
                             for (prop, s) in &obj.properties {
-                                if !merged.properties.iter().any(|(p, _)| p == prop) {
-                                    merged.properties.push((prop.clone(), s.clone()));
+                                match merged.properties.iter_mut().find(|(p, _)| p == prop) {
+                                    // Two inline members constraining one
+                                    // property: the value must satisfy both.
+                                    Some((_, existing)) if existing != s => {
+                                        *existing = intersect(existing.clone(), s.clone());
+                                    }
+                                    Some(_) => {}
+                                    None => merged.properties.push((prop.clone(), s.clone())),
                                 }
                             }
                             merged.required.extend(obj.required.iter().cloned());
@@ -387,6 +418,22 @@ impl Builder {
                         other => bases.push(self.ty(other, &format!("{name}Base"))),
                     }
                 }
+                // A `required` name declared only by a base is re-declared
+                // here with the base's schema: the class field overrides
+                // the inherited optional one, so the key is required.
+                let inherited: Vec<(String, Schema)> = merged
+                    .required
+                    .iter()
+                    .filter(|r| !merged.properties.iter().any(|(p, _)| p == *r))
+                    .filter_map(|r| {
+                        parts
+                            .iter()
+                            .filter(|p| matches!(p, Schema::Ref(_)))
+                            .find_map(|p| self.declared_property(p, r, 0))
+                            .map(|s| (r.clone(), s))
+                    })
+                    .collect();
+                merged.properties.extend(inherited);
                 if bases.is_empty() {
                     bases.push("BaseModel".into());
                 }
@@ -401,6 +448,17 @@ impl Builder {
                 }));
             }
         }
+    }
+}
+
+/// `a` and `b` together, flattening an intersection already on the left.
+fn intersect(a: Schema, b: Schema) -> Schema {
+    match a {
+        Schema::Intersection(mut parts) => {
+            parts.push(b);
+            Schema::Intersection(parts)
+        }
+        a => Schema::Intersection(vec![a, b]),
     }
 }
 
@@ -1571,6 +1629,31 @@ mod tests {
         );
         assert!(!py.contains("= Any"), "{py}");
         assert!(!py.contains(": Any"), "{py}");
+    }
+
+    #[test]
+    fn all_of_keeps_inherited_required_and_both_duplicate_constraints() {
+        // TG-14 review: the sibling `required: ["b"]` names a property only
+        // the `$ref` member declares. `class_for` iterated only the merged
+        // inline properties, so the inherited `b` stayed optional. And a
+        // property two inline members declare kept only the first schema.
+        let d = descriptor(
+            r##"{"allOf":[{"$ref":"#/$defs/B"},
+                {"type":"object","properties":{"n":{"type":"integer"}}},
+                {"type":"object","properties":{"n":{"enum":[1,2]}}}],
+              "required":["b"],
+              "$defs":{"B":{"type":"object","properties":{"b":{"type":"string"}}}}}"##,
+            None,
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        let py = &t.models_py;
+        assert!(
+            py.contains("class AcmeWebSearchRequest(AcmeWebSearchB):"),
+            "{py}"
+        );
+        assert!(py.contains("    b: str\n"), "{py}");
+        assert!(py.contains("    n: Literal[1, 2] | None = None\n"), "{py}");
+        assert!(t.models_pyi.contains("    b: str\n"), "{}", t.models_pyi);
     }
 
     #[test]

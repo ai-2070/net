@@ -852,3 +852,49 @@ async def run() -> str:
 "#,
     );
 }
+
+/// TG-14 review: a sibling `required` naming a property only the `$ref`
+/// member declares, and a property two inline `allOf` members declare
+/// differently. Before the fix the generated Request accepted `{}` (the
+/// inherited `b` stayed optional) and `n: 3` (only the first member's
+/// `integer` was kept, not the second's `enum`).
+#[test]
+fn all_of_keeps_inherited_required_and_both_duplicate_constraints() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"allOf":[{"$ref":"#/$defs/B"},
+            {"type":"object","properties":{"n":{"type":"integer"}}},
+            {"type":"object","properties":{"n":{"enum":[1,2]}}}],
+        "required":["b"],
+        "$defs":{"B":{"type":"object","properties":{"b":{"type":"string"}}}}}"##;
+    let work = generate_package(json!([descriptor("tg/inherit", input, None)]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from pydantic import ValidationError
+from generated.tg_inherit import TgInheritRequest, call_tg_inherit
+sent, _ = call(call_tg_inherit, TgInheritRequest(b="x", n=2))
+assert sent == {"b": "x", "n": 2}, sent
+for bad in [{}, {"n": 1}, {"b": "x", "n": 3}]:
+    try:
+        TgInheritRequest.model_validate(bad)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError(f"accepted {bad}")
+"#,
+    );
+    mypy_strict(
+        &py,
+        work.path(),
+        r#"from generated.tg_inherit import TgInheritRequest
+
+
+def build() -> TgInheritRequest:
+    return TgInheritRequest(b="x")
+"#,
+    );
+}
