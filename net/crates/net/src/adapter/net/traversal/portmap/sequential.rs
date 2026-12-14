@@ -60,6 +60,10 @@ pub struct SequentialMapper {
     /// by an `install` / `renew` failure so the next call
     /// re-runs the sequence.
     active: Mutex<Option<Protocol>>,
+    /// The LAN address mappings forward to (UPnP's
+    /// `NewInternalClient`). Unspecified only for test-injected
+    /// clients.
+    local_ip: IpAddr,
 }
 
 impl SequentialMapper {
@@ -89,7 +93,38 @@ impl SequentialMapper {
             }),
             upnp: Box::new(UpnpMapper::new(local_ip).with_transport(transport)),
             active: Mutex::new(None),
+            local_ip,
         }
+    }
+
+    /// [`Self::new_for`] for a socket bound to the concrete address
+    /// `bound_ip` (NAT-04). UPnP forwards to `bound_ip`, and NAT-PMP
+    /// sends its requests from `bound_ip`, because NAT-PMP maps to the
+    /// request's source address. Without this a multihomed node bound
+    /// to one interface had its mapping installed for whichever
+    /// interface the default route picked, where nothing listens.
+    pub fn new_for_bound(
+        gateway: Option<Ipv4Addr>,
+        bound_ip: Ipv4Addr,
+        transport: super::MapTransport,
+    ) -> Self {
+        Self {
+            nat_pmp: gateway.map(|g| {
+                Box::new(
+                    NatPmpMapper::new(g)
+                        .with_transport(transport)
+                        .with_source_ip(bound_ip),
+                ) as Box<dyn PortMapperClient>
+            }),
+            upnp: Box::new(UpnpMapper::new(IpAddr::V4(bound_ip)).with_transport(transport)),
+            active: Mutex::new(None),
+            local_ip: IpAddr::V4(bound_ip),
+        }
+    }
+
+    /// The LAN address this sequencer's mappings forward to.
+    pub fn local_ip(&self) -> IpAddr {
+        self.local_ip
     }
 
     /// Test-only constructor: inject arbitrary trait-object
@@ -107,6 +142,7 @@ impl SequentialMapper {
             nat_pmp,
             upnp,
             active: Mutex::new(None),
+            local_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         }
     }
 
@@ -280,6 +316,49 @@ pub async fn sequential_mapper_from_os_for(
     Some(SequentialMapper::new_for(gateway, local_ip, transport))
 }
 
+/// Where a mapping for a socket bound to some address should point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LanSource {
+    /// Bound to a wildcard: any interface works, so take the one the
+    /// default route uses.
+    DefaultRoute,
+    /// Bound to this concrete IPv4: the mapping must point here.
+    Bound(Ipv4Addr),
+    /// Bound to an address no IPv4 gateway can forward to (loopback,
+    /// link-local or a concrete IPv6).
+    Unmappable,
+}
+
+pub(crate) fn lan_source_for_bind(bind_ip: IpAddr) -> LanSource {
+    if bind_ip.is_unspecified() {
+        return LanSource::DefaultRoute;
+    }
+    match bind_ip {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => LanSource::Bound(v4),
+        _ => LanSource::Unmappable,
+    }
+}
+
+/// [`sequential_mapper_from_os_for`] for a socket bound to `bind_ip`
+/// (NAT-04). A wildcard bind keeps the default-route choice; a concrete
+/// IPv4 bind maps that address ([`SequentialMapper::new_for_bound`]);
+/// a loopback, link-local or concrete IPv6 bind returns `None`, since
+/// no gateway can forward to it.
+pub async fn sequential_mapper_for_bind(
+    bind_ip: IpAddr,
+    transport: super::MapTransport,
+) -> Option<SequentialMapper> {
+    match lan_source_for_bind(bind_ip) {
+        LanSource::DefaultRoute => sequential_mapper_from_os_for(transport).await,
+        LanSource::Bound(v4) => Some(SequentialMapper::new_for_bound(
+            super::gateway::default_ipv4_gateway(),
+            v4,
+            transport,
+        )),
+        LanSource::Unmappable => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +394,42 @@ mod tests {
     fn new_with_gateway_constructs_nat_pmp() {
         let seq = sample_sequencer();
         assert!(seq.nat_pmp.is_some());
+    }
+
+    /// NAT-04: the mapper's LAN address was picked from the default
+    /// route regardless of the mesh's bind, so a node listening only
+    /// on interface B got a mapping to interface A. A concrete bind
+    /// now decides the address; a bind no gateway can reach maps
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_concrete_bind_decides_the_mapped_lan_address() {
+        let bound = Ipv4Addr::new(10, 77, 0, 9);
+        assert_eq!(
+            lan_source_for_bind(IpAddr::V4(bound)),
+            LanSource::Bound(bound)
+        );
+        let seq = sequential_mapper_for_bind(IpAddr::V4(bound), super::super::MapTransport::Udp)
+            .await
+            .expect("a concrete IPv4 bind is mappable");
+        assert_eq!(seq.local_ip(), IpAddr::V4(bound));
+
+        assert_eq!(
+            lan_source_for_bind(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            LanSource::DefaultRoute
+        );
+        for unmappable in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+            "2001:db8::1".parse().unwrap(),
+        ] {
+            assert_eq!(lan_source_for_bind(unmappable), LanSource::Unmappable);
+            assert!(
+                sequential_mapper_for_bind(unmappable, super::super::MapTransport::Udp)
+                    .await
+                    .is_none(),
+                "{unmappable} cannot be forwarded to by a gateway",
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

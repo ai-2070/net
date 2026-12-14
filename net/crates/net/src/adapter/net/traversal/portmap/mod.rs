@@ -41,7 +41,10 @@ pub mod natpmp;
 pub mod sequential;
 pub mod upnp;
 
-pub use sequential::{sequential_mapper_from_os, sequential_mapper_from_os_for, SequentialMapper};
+pub use sequential::{
+    sequential_mapper_for_bind, sequential_mapper_from_os, sequential_mapper_from_os_for,
+    SequentialMapper,
+};
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;

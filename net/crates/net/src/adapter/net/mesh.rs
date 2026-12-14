@@ -28522,7 +28522,7 @@ impl MeshNode {
         #[cfg(feature = "port-mapping")]
         let port_mapping_handle = if self.config.try_port_mapping {
             use super::traversal::portmap::{
-                sequential_mapper_from_os, MappingSink, NullPortMapper, PortMapperClient,
+                sequential_mapper_for_bind, MappingSink, NullPortMapper, PortMapperClient,
                 PortMapperTask,
             };
             let traversal_stats = self.traversal_stats.clone();
@@ -28536,13 +28536,26 @@ impl MeshNode {
             // configured value is 0 and the mapper could not point at the
             // socket the OS allocated (NAT-03).
             let internal_port = self.local_addr().port();
+            let bind_ip = self.local_addr().ip();
             let renewal = self.traversal_config.port_mapping_renewal;
             Some(tokio::spawn(async move {
-                let client: Box<dyn PortMapperClient> = match sequential_mapper_from_os().await {
+                // NAT-04: map the interface the socket is bound to. A
+                // concrete bind decides the LAN address; a wildcard keeps
+                // the default-route choice; a loopback or link-local bind
+                // maps nothing (no gateway can forward to it).
+                let client: Box<dyn PortMapperClient> = match sequential_mapper_for_bind(
+                    bind_ip,
+                    super::traversal::portmap::MapTransport::Udp,
+                )
+                .await
+                {
                     Some(seq) => Box::new(seq),
                     None => {
                         tracing::debug!(
-                            "port-mapping: OS gateway + LAN IP resolution failed; \
+                            %bind_ip,
+                            "port-mapping: no mappable LAN address for the bound socket \
+                                 (loopback/link-local bind, or OS gateway + LAN IP \
+                                 resolution failed); \
                                  falling back to NullPortMapper",
                         );
                         Box::new(NullPortMapper::new())

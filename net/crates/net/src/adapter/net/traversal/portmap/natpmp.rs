@@ -443,6 +443,12 @@ pub struct NatPmpMapper {
     /// filter is the whole point of the spoof-rejection test).
     target_port: u16,
     cached_external: Mutex<Option<Ipv4Addr>>,
+    /// Local address the request socket binds. NAT-PMP maps to the
+    /// request's SOURCE address, so a mesh bound to one interface
+    /// must ask from that interface, not from whichever one the
+    /// default route picks (NAT-04). Unspecified (the default)
+    /// leaves the choice to the OS, as before.
+    source_ip: Ipv4Addr,
     /// Transport this mapper installs, renews and removes. UDP by default.
     transport: MapTransport,
 }
@@ -455,6 +461,7 @@ impl NatPmpMapper {
             gateway,
             target_port: NATPMP_PORT,
             cached_external: Mutex::new(None),
+            source_ip: Ipv4Addr::UNSPECIFIED,
             transport: MapTransport::Udp,
         }
     }
@@ -470,6 +477,19 @@ impl NatPmpMapper {
         self.transport
     }
 
+    /// Send requests from `source_ip`, so the gateway maps to that
+    /// interface address. Used when the mesh socket is bound to a
+    /// concrete address (NAT-04).
+    pub fn with_source_ip(mut self, source_ip: Ipv4Addr) -> Self {
+        self.source_ip = source_ip;
+        self
+    }
+
+    /// The address request sockets bind: `source_ip`, any port.
+    fn request_bind_addr(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(self.source_ip), 0)
+    }
+
     /// Test-only constructor that lets the caller pin the
     /// gateway port. Production code must keep using
     /// [`NatPmpMapper::new`] so the wire destination stays at
@@ -480,6 +500,7 @@ impl NatPmpMapper {
             gateway,
             target_port,
             cached_external: Mutex::new(None),
+            source_ip: Ipv4Addr::UNSPECIFIED,
             transport: MapTransport::Udp,
         }
     }
@@ -517,7 +538,7 @@ impl NatPmpMapper {
     /// reply with an attacker-controlled external address that
     /// the mesh would then advertise as its reflex.
     async fn round_trip(&self, request: Bytes) -> Result<Vec<u8>, PortMappingError> {
-        let sock = UdpSocket::bind("0.0.0.0:0")
+        let sock = UdpSocket::bind(self.request_bind_addr())
             .await
             .map_err(|e| PortMappingError::Transport(e.to_string()))?;
         let target = SocketAddr::new(IpAddr::V4(self.gateway), self.target_port);
@@ -669,7 +690,7 @@ impl PortMapperClient for NatPmpMapper {
         const REMOVE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
 
         let req = NatPmpRequest::map(self.transport, mapping.internal_port, 0, 0);
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        let sock = match UdpSocket::bind(self.request_bind_addr()).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(
@@ -898,22 +919,6 @@ mod tests {
         gw.abort();
     }
 
-    #[test]
-    fn decode_rejects_truncated_response() {
-        let buf = vec![NATPMP_VERSION, OP_EXTERNAL_ADDRESS + RESPONSE_OP_OFFSET];
-        assert!(decode_response(&buf).is_none());
-    }
-
-    #[test]
-    fn decode_rejects_truncated_map_response() {
-        // Map response needs 16 bytes; 12 looks like an external
-        // response but with op=129 (OP_MAP_UDP+128).
-        let mut buf = vec![0u8; 12];
-        buf[0] = NATPMP_VERSION;
-        buf[1] = OP_MAP_UDP + RESPONSE_OP_OFFSET;
-        assert!(decode_response(&buf).is_none());
-    }
-
     /// NAT-02: only `probe` refreshed the cached WAN IP, and renewal
     /// called `install` alone, so after the router's WAN address
     /// changed every successful renewal still advertised the old
@@ -982,6 +987,22 @@ mod tests {
         let mut buf = vec![0u8; EXTERNAL_RESPONSE_LEN];
         buf[0] = NATPMP_VERSION;
         buf[1] = OP_EXTERNAL_ADDRESS; // no +128
+        assert!(decode_response(&buf).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_truncated_response() {
+        let buf = vec![NATPMP_VERSION, OP_EXTERNAL_ADDRESS + RESPONSE_OP_OFFSET];
+        assert!(decode_response(&buf).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_truncated_map_response() {
+        // Map response needs 16 bytes; 12 looks like an external
+        // response but with op=129 (OP_MAP_UDP+128).
+        let mut buf = vec![0u8; 12];
+        buf[0] = NATPMP_VERSION;
+        buf[1] = OP_MAP_UDP + RESPONSE_OP_OFFSET;
         assert!(decode_response(&buf).is_none());
     }
 
