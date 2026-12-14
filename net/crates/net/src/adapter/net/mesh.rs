@@ -309,12 +309,52 @@ async fn await_credit_or_stall(
 /// One batch producer's packets: `events` cut where the next one would
 /// overflow [`protocol::MAX_PAYLOAD_SIZE`], each with its wire bytes.
 pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Bytes>, u32)> {
+    batch_packets_within(events, protocol::MAX_PAYLOAD_SIZE)
+}
+
+/// The inner payload a packet may carry when an 18-byte routing header
+/// will be prepended to it (RENV-01): the routed datagram must still fit
+/// [`protocol::MAX_PACKET_SIZE`], which is what every receive buffer —
+/// the 8 192-byte batched-ingress iovec included — is sized for.
+const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEADER_SIZE;
+
+/// [`batch_packets`] for a packet that will travel behind a routing
+/// header (RENV-01). Batching used to fill packets to the full inner
+/// [`protocol::MAX_PAYLOAD_SIZE`] and then prepend the header, so a
+/// valid full-size event became an 8 210-byte datagram: batched ingress
+/// truncated it to 8 192 bytes, relays forwarded the truncated body,
+/// and the destination rejected the inner frame as 18 bytes short,
+/// while the sender reported success. Packets are now budgeted for the
+/// header, and one event too large for a routed packet is refused
+/// rather than sent to be lost.
+fn routed_batch_packets(
+    events: impl Iterator<Item = Bytes>,
+) -> Result<Vec<(Vec<Bytes>, u32)>, AdapterError> {
+    let packets = batch_packets_within(events, ROUTED_MAX_PAYLOAD_SIZE);
+    for (events, _) in &packets {
+        if events.len() == 1 && EventFrame::LEN_SIZE + events[0].len() > ROUTED_MAX_PAYLOAD_SIZE {
+            return Err(AdapterError::Fatal(format!(
+                "a {}-byte event does not fit a routed packet (at most {} bytes of event \
+                 behind the routing header)",
+                events[0].len(),
+                ROUTED_MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE,
+            )));
+        }
+    }
+    Ok(packets)
+}
+
+/// [`batch_packets`] against an explicit payload `budget`.
+fn batch_packets_within(
+    events: impl Iterator<Item = Bytes>,
+    budget: usize,
+) -> Vec<(Vec<Bytes>, u32)> {
     let mut packets = Vec::new();
     let mut current: Vec<Bytes> = Vec::with_capacity(64);
     let mut size = 0usize;
     for event in events {
         let frame = EventFrame::LEN_SIZE + event.len();
-        if size + frame > protocol::MAX_PAYLOAD_SIZE && !current.is_empty() {
+        if size + frame > budget && !current.is_empty() {
             packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
             size = 0;
         }
@@ -1244,6 +1284,11 @@ type RtcSignalInput = tokio::sync::mpsc::Receiver<(u64, super::rtc::RtcSignalMsg
 #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
 type RtcSignalTap = Arc<parking_lot::Mutex<Vec<(u64, super::rtc::RtcSignalMsg)>>>;
 
+/// Test-only hook run on the native responder just before its `Answer`
+/// is published (NRTC-03's witness).
+#[cfg(all(test, feature = "webrtc"))]
+type RtcAnswerHook = Arc<dyn Fn(super::rtc::RtcPeerId) + Send + Sync>;
+
 /// Is this RTC datagram something `dispatch_packet` can act on?
 ///
 /// The RTC path must admit **exactly** the outer formats the shared
@@ -1337,6 +1382,13 @@ struct PeerEvictionCtx {
     /// a closed peer's held bytes.
     rtc_reassembly: Arc<super::rtc::RtcReassembly>,
     peer_transitions: PeerTransitions,
+    /// The failure detector, so an evicted peer's record for the exact
+    /// incarnation that ended goes with it (PART-03). Without it the
+    /// later timeout sweep skipped the absent peer (and with it the
+    /// detector removal), so records and scan cost grew with every
+    /// closed RTC identity, and removed peers could still raise
+    /// failure callbacks.
+    failure_detector: Arc<FailureDetector>,
 }
 
 #[cfg(feature = "webrtc")]
@@ -1400,6 +1452,9 @@ impl PeerEvictionCtx {
                     // retired, so a frame captured under it is
                     // refused at dispatch however long it was held.
                     retire_session_receive_lifetime(&self.rtc_reassembly, &old_info.session);
+                    // PART-03: this incarnation's detector record.
+                    self.failure_detector
+                        .remove_for_incarnation(node_id, session_id);
                     true
                 });
                 (evicted, evicted)
@@ -1437,6 +1492,9 @@ impl PeerEvictionCtx {
                     self.provisional_endpoints.remove(&old_info.addr());
                     // N3 + NR3, on the exact-session path.
                     retire_session_receive_lifetime(&self.rtc_reassembly, &old_info.session);
+                    // PART-03, on the exact-session path.
+                    self.failure_detector
+                        .remove_for_incarnation(node_id, session_id);
                     true
                 });
                 (evicted, evicted)
@@ -1485,6 +1543,9 @@ impl PeerEvictionCtx {
                     self.provisional_endpoints.remove(&addr);
                     // N3 + NR3, on the ordinary close path.
                     retire_session_receive_lifetime(&self.rtc_reassembly, &old_info.session);
+                    // PART-03, on the ordinary close path.
+                    self.failure_detector
+                        .remove_for_incarnation(node_id, old_session_id);
                     true
                 });
                 (evicted, evicted)
@@ -13750,6 +13811,11 @@ pub struct MeshNode {
     /// observable — see the witness for why a black-hole address cannot show it.
     #[cfg(test)]
     send_guard_released_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only: fires on the native responder immediately before its
+    /// `Answer` is published, with the RTC endpoint the dialog uses
+    /// (NRTC-03's witness reads the early inbox at that instant).
+    #[cfg(all(test, feature = "webrtc"))]
+    rtc_answer_hook: parking_lot::Mutex<Option<RtcAnswerHook>>,
     /// OLB-2B.3c step 2: the node's ONE session/direct-state projection and the
     /// generation ordering it. Every session transition republishes through
     /// this handle and then invalidates the pools the republication superseded;
@@ -16432,6 +16498,8 @@ impl MeshNode {
             routing_registry,
             #[cfg(test)]
             send_guard_released_hook: parking_lot::Mutex::new(None),
+            #[cfg(all(test, feature = "webrtc"))]
+            rtc_answer_hook: parking_lot::Mutex::new(None),
             session_routing,
             routing_work,
             routing_health: super::behavior::org_routing::new_routing_health(),
@@ -27584,6 +27652,7 @@ impl MeshNode {
             provisional_endpoints: Arc::clone(&self.provisional_endpoints),
             rtc_reassembly: Arc::clone(&self.rtc_reassembly),
             peer_transitions: self.peer_transitions.clone(),
+            failure_detector: Arc::clone(&self.failure_detector),
         }
     }
 
@@ -27728,14 +27797,18 @@ impl MeshNode {
     /// it. Everything else — application streams, unacked reliable
     /// data — still defers, which is the C3 decision
     /// `attempt_direct_upgrade` makes.
+    ///
+    /// NRTC-04: this is the shared control-aware gate. RTC used to
+    /// exclude only its own `0x0D02` stream, so the stream state an
+    /// ordinary capability announcement (or identity proof, subnet
+    /// admission, ...) leaves behind made the incumbent "busy" and
+    /// refused the upgrade for as long as control traffic flowed. Every
+    /// control subprotocol stream is excluded, as for the ordinary
+    /// re-handshake gate; unacked reliable data and application
+    /// streams still defer.
     #[cfg(feature = "webrtc")]
     fn session_is_busy(info: &PeerInfo) -> bool {
-        let signalling_stream = super::rtc::SUBPROTOCOL_RTC_SIGNAL as u64;
-        info.session
-            .stream_ids()
-            .iter()
-            .any(|id| *id != signalling_stream)
-            || info.session.has_unacked()
+        session_is_busy(&info.session)
     }
 
     /// Take the install fence for this endpoint (R3-E, H2).
@@ -30539,8 +30612,16 @@ impl MeshNode {
             .unwrap_or_else(|| Duration::from_secs(10));
         let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
+            let mut last_prune = Instant::now();
             while !shutdown.load(Ordering::Acquire) {
                 let next = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+                // NRTC-02: sender rows that hold nothing go once their
+                // rate window has expired, at most once per window.
+                let now = Instant::now();
+                if now.duration_since(last_prune) >= super::rtc::BUDGET_WINDOW {
+                    rtc_budget.lock().prune_idle(now);
+                    last_prune = now;
+                }
                 // Deadlines are checked on every turn, including the
                 // idle ones — an attempt that never gets another
                 // frame is exactly the case `ice_deadline` exists
@@ -30586,21 +30667,31 @@ impl MeshNode {
                 let Some(node) = weak.upgrade() else { break };
                 match outcome {
                     super::rtc::SignalOutcome::Answer { dialog, sdp, peer } => {
+                        // R4/R4-A: the answerer owns this dialog's
+                        // completion, and its `accept_rtc` inbox must
+                        // exist before the first msg1 can arrive.
+                        // NRTC-03: that means before the ANSWER leaves,
+                        // not merely before our candidate: the SDP can
+                        // carry host candidates, so the initiator can
+                        // complete ICE and send msg1 as soon as it has
+                        // the answer. Spawning the owner after the
+                        // awaited send left a window where msg1 found
+                        // no inbox and was discarded (fatal with
+                        // `handshake_retries = 0`).
+                        node.spawn_dialog_completion(from_node, dialog, peer, false);
+                        #[cfg(all(test, feature = "webrtc"))]
+                        {
+                            let hook = node.rtc_answer_hook.lock().clone();
+                            if let Some(hook) = hook {
+                                hook(peer);
+                            }
+                        }
                         let _ = node
                             .send_rtc_signal(
                                 from_node,
                                 &super::rtc::RtcSignalMsg::Answer { dialog, sdp },
                             )
                             .await;
-                        // R4/R4-A: the answerer owns this dialog's
-                        // completion. The owner is spawned FIRST —
-                        // before the candidate that can make the
-                        // channel open — so its `accept_rtc` inbox
-                        // is registered before the first msg1 can
-                        // arrive. Spawning after the trickle left a
-                        // window where the initiator's msg1 reached
-                        // a node with no inbox and was lost.
-                        node.spawn_dialog_completion(from_node, dialog, peer, false);
                         node.trickle_local_candidate(from_node, dialog).await;
                     }
                     super::rtc::SignalOutcome::AnswerApplied { dialog, peer } => {
@@ -30663,16 +30754,65 @@ impl MeshNode {
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ super::current_timestamp();
+        // NRTC-05: reserve the correlation slot BEFORE allocating the
+        // engine dialog or publishing the Offer. With the peer's
+        // budget full the reservation used to be declined silently,
+        // so the Offer went out, the call reported success, and the
+        // Answer/Candidate/Reject for it were refused as unknown while
+        // the driver session sat until expiry. A full budget is now
+        // the caller's error, and nothing is allocated or sent.
+        //
+        // The reservation must be THIS call's own, so the unwinds below
+        // release only what it took (NRTC-05 review): an id some other
+        // attempt already holds is refused as a collision rather than
+        // shared, and the unwinds touch the budget slot alone — not the
+        // generic terminal cleanup, which also consumes a bootstrap
+        // attempt's owner record.
+        {
+            let mut budget = self.rtc_signal_budget.lock();
+            if budget.holds_dialog(peer_node_id, dialog) {
+                return Err(AdapterError::Connection(format!(
+                    "rtc: dialog id {dialog:#x} is already in use with peer {peer_node_id:#x}"
+                )));
+            }
+            if !budget.note_outbound_dialog(peer_node_id, dialog) {
+                return Err(AdapterError::Connection(format!(
+                    "rtc: peer {peer_node_id:#x} already holds {} signalling dialogs",
+                    super::rtc::MAX_DIALOGS_PER_PEER
+                )));
+            }
+        }
         let offer = {
             let mut table = self.rtc_dialogs.lock().await;
-            super::rtc::start_dialog(driver, &mut table, peer_node_id, dialog, ice_deadline)
+            match super::rtc::start_dialog(driver, &mut table, peer_node_id, dialog, ice_deadline)
                 .await
-                .map_err(AdapterError::Connection)?
+            {
+                Ok(offer) => offer,
+                Err(e) => {
+                    // Nothing owns the slot: give it back.
+                    drop(table);
+                    self.rtc_signal_budget
+                        .lock()
+                        .end_dialog(peer_node_id, dialog);
+                    return Err(AdapterError::Connection(e));
+                }
+            }
         };
-        // R5: the inbound budget learns about our outbound dialog
-        // here, so the peer's `Reject` for it correlates.
-        self.register_outbound_dialog(peer_node_id, dialog);
-        self.send_rtc_signal(peer_node_id, &offer).await?;
+        if let Err(e) = self.send_rtc_signal(peer_node_id, &offer).await {
+            // The Offer never left (NRTC-05 review): unwind the engine
+            // dialog, its driver session and the reservation now, rather
+            // than holding all three until the ICE deadline — repeated
+            // send failures would otherwise exhaust the peer's dialog
+            // budget for that long.
+            let abandoned = self.rtc_dialogs.lock().await.remove(peer_node_id, dialog);
+            if let Some(entry) = abandoned {
+                let _ = driver.close(entry.peer).await;
+            }
+            self.rtc_signal_budget
+                .lock()
+                .end_dialog(peer_node_id, dialog);
+            return Err(e);
+        }
         // R4: trickle our own host candidate immediately. On a
         // native pair both sides know their bind address, so the
         // pair does not have to wait for a gathering round trip
@@ -31368,17 +31508,6 @@ impl MeshNode {
             .await
             .peer_for(claimed_node_id, dialog)
             .is_some()
-    }
-
-    /// Make a dialog **we** offered known to the inbound budget
-    /// (R5), so an immediate `Reject` for it correlates instead of
-    /// being refused as unknown — which kept the offer alive until
-    /// its timeout.
-    #[cfg(feature = "webrtc")]
-    fn register_outbound_dialog(&self, peer_node_id: u64, dialog: u64) {
-        self.rtc_signal_budget
-            .lock()
-            .note_outbound_dialog(peer_node_id, dialog);
     }
 
     /// How many dialogs this peer holds against the inbound budget
@@ -37399,7 +37528,14 @@ impl MeshNode {
         if batch.events.is_empty() {
             return Ok(());
         }
-        let packets = batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        // A peer behind a relay hop gets a routing header on every
+        // packet: budget for it (RENV-01).
+        let events = batch.events.iter().map(|e| e.raw.clone());
+        let packets = if route.header.is_some() {
+            routed_batch_packets(events)?
+        } else {
+            batch_packets(events)
+        };
         let mut ticket = admit_batch(session, stream_id, &packets)?;
 
         let pool = session.thread_local_pool();
@@ -37459,7 +37595,8 @@ impl MeshNode {
         if batch.events.is_empty() {
             return Ok(());
         }
-        let packets = batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        // Every packet here carries the routing header (RENV-01).
+        let packets = routed_batch_packets(batch.events.iter().map(|e| e.raw.clone()))?;
         let mut ticket = admit_batch(&session, stream_id, &packets)?;
 
         let pool = session.thread_local_pool();
@@ -38465,22 +38602,15 @@ impl MeshNode {
         }
     }
 
-    /// Bridge from session-layer `node_id: u64` to entity-layer
-    /// `[u8; 32]` (the ed25519 public key, used as the
-    /// `ProximityGraph` key). `mesh_rpc`'s `LowestLatency` policy
-    /// and `filter_unhealthy` option use this to look up
-    /// proximity / health data per RPC candidate.
-    ///
-    /// Returns `None` for nodes the local mesh has not yet seen
-    /// an `IdentityEnvelope` from (typically: a node we know
-    /// about via capability announcement but haven't completed
-    /// a handshake with). Callers treat `None` as "no
-    /// proximity-derivable signal," not as "node is dead."
+    /// The `ProximityGraph` key for a session-layer node id: the
+    /// graph is seeded with `node_id_to_graph_id`, independently of
+    /// identity pins. `mesh_rpc`'s `LowestLatency` policy and
+    /// `filter_unhealthy` option look candidates up by this (SEL-01:
+    /// they used the Ed25519 entity id, which the graph is not keyed
+    /// by, so every lookup missed).
     #[cfg(feature = "cortex")]
-    pub(super) fn entity_id_for_node(&self, node_id: u64) -> Option<[u8; 32]> {
-        self.peer_entity_ids
-            .get(&node_id)
-            .map(|e| *e.value().as_bytes())
+    pub(super) fn proximity_key(node_id: u64) -> [u8; 32] {
+        node_id_to_graph_id(node_id)
     }
 
     /// Install a `ChannelConfigRegistry` whose `can_subscribe` /
@@ -46036,12 +46166,23 @@ impl MeshNode {
         let Some(tx) = ctx.rtc_signal_tx.as_ref() else {
             return;
         };
+        let dialog = msg.dialog();
         if tx.try_send((from_node, msg)).is_err() {
             // The engine is gone or saturated. Counted, like every
             // other bounded input in this transport — but as OUR
             // failure to keep up, not as the sender exceeding a
             // budget it was in fact inside.
             stats.note_signal_engine_full();
+            // NRTC-01: an Offer that took a NEW reservation above, and
+            // that the engine never received, has no dialog row to
+            // expire it — the slot would be held for the session's
+            // lifetime, and four such drops exhaust the peer's
+            // allowance. Roll back only what THIS frame acquired: a
+            // duplicate Offer for a dialog someone already owns
+            // (`OpenDialog`) must not release that owner's slot.
+            if matches!(admitted, super::rtc::SignalAdmit::NewDialog) {
+                budget.lock().end_dialog(from_node, dialog);
+            }
         }
     }
 
@@ -54208,6 +54349,13 @@ impl MeshNode {
                 std::time::Instant::now(),
             );
         }
+        if matches!(outcome, StreamCloseOutcome::Closed) {
+            // The scheduler's configured weight goes with the stream
+            // (WIRE-13 review); only a close that actually ended it.
+            self.router
+                .scheduler()
+                .clear_stream_weight(stream.stream_id());
+        }
         match outcome {
             // Absent is the idempotent case: this lifetime is over and
             // nothing was removed, so a stream opened under that id
@@ -54241,6 +54389,9 @@ impl MeshNode {
             #[cfg(feature = "webrtc")]
             let closing = peer.session.try_stream(stream_id).map(|s| s.epoch());
             peer.session.close_stream(stream_id);
+            // The scheduler's configured weight goes with the stream
+            // (WIRE-13 review).
+            self.router.scheduler().clear_stream_weight(stream_id);
             #[cfg(feature = "webrtc")]
             if let Some(epoch) = closing {
                 self.rtc_reassembly.retire_stream(
@@ -71730,6 +71881,29 @@ mod stream_handle_contract_tests {
         );
     }
 
+    /// WIRE-13 review: the scheduler keeps a stream's configured weight
+    /// apart from its queue, so the entry must go when the stream closes,
+    /// by either close path, or every weighted stream id ever opened
+    /// stays in the map.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_weighted_stream_forgets_its_scheduler_weight() {
+        let (a, _b, _a_id, b_id) = connected_pair().await;
+        let scheduler = a.router.scheduler();
+
+        let handle = a
+            .open_stream(b_id, 0xA1, StreamConfig::new().with_fairness_weight(4))
+            .expect("open_stream");
+        assert_eq!(scheduler.retained_stream_weight(0xA1), Some(4));
+        a.close_stream_handle(&handle).expect("close");
+        assert_eq!(scheduler.retained_stream_weight(0xA1), None);
+
+        a.open_stream(b_id, 0xA2, StreamConfig::new().with_fairness_weight(3))
+            .expect("open_stream");
+        assert_eq!(scheduler.retained_stream_weight(0xA2), Some(3));
+        a.close_stream(b_id, 0xA2);
+        assert_eq!(scheduler.retained_stream_weight(0xA2), None);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reliable_stream_sends_reliable_and_retains_its_descriptor() {
         let (a, b, a_id, b_id) = connected_pair().await;
@@ -74584,5 +74758,275 @@ impl super::behavior::gang::QuorumTransport for MeshNode {
                     .await;
             }
         });
+    }
+}
+
+/// Native RTC ownership witnesses (NRTC-01/03/04/05, PART-03): a dialog
+/// reservation, an early inbox or a detector record exists only while
+/// something owns it.
+#[cfg(all(test, feature = "webrtc"))]
+mod rtc_signal_budget_tests {
+    use super::*;
+    use crate::adapter::net::crypto::{NoiseHandshake, SessionKeys, StaticKeypair};
+    use std::net::SocketAddr;
+
+    fn make_session_keys() -> (SessionKeys, SessionKeys) {
+        let psk = [0x42u8; 32];
+        let responder_kp = StaticKeypair::generate();
+        let mut initiator = NoiseHandshake::initiator(&psk, &responder_kp.public).unwrap();
+        let mut responder = NoiseHandshake::responder(&psk, &responder_kp).unwrap();
+        let msg1 = initiator.write_message(&[]).unwrap();
+        responder.read_message(&msg1).unwrap();
+        let msg2 = responder.write_message(&[]).unwrap();
+        initiator.read_message(&msg2).unwrap();
+        (
+            initiator.into_session_keys().unwrap(),
+            responder.into_session_keys().unwrap(),
+        )
+    }
+
+    async fn rtc_node() -> Arc<MeshNode> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let mut cfg = MeshNodeConfig::new(addr, [0x5Cu8; 32]);
+        cfg.rtc = Some(
+            super::super::rtc::RtcConfig::new()
+                .with_bind_addr("127.0.0.1:0".parse().expect("rtc addr")),
+        );
+        Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        )
+    }
+
+    /// NRTC-01: an Offer admitted against the peer's budget (a NEW
+    /// reservation) and then dropped because the engine queue was full
+    /// left the reservation with no engine row to expire it. Four such
+    /// drops exhausted the peer's dialog allowance for the session's
+    /// lifetime. The failed enqueue now rolls back what it acquired.
+    #[tokio::test]
+    async fn an_offer_the_engine_never_received_releases_its_reservation() {
+        let node = rtc_node().await;
+        let mut ctx = node.dispatch_ctx();
+        // An engine queue that is already full.
+        let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
+        full_tx
+            .try_send((
+                1,
+                super::super::rtc::RtcSignalMsg::Reject {
+                    dialog: 0,
+                    reason: super::super::rtc::RtcRejectReason::Declined,
+                },
+            ))
+            .unwrap();
+        ctx.rtc_signal_tx = Some(full_tx);
+
+        let peer = 0x0FFE_0000_0000_0001u64;
+        for dialog in 1..=8u64 {
+            let offer = super::super::rtc::RtcSignalMsg::Offer {
+                dialog,
+                sdp: "v=0".into(),
+            }
+            .to_bytes()
+            .unwrap();
+            MeshNode::handle_rtc_signal(&offer, peer, &ctx);
+        }
+        assert_eq!(
+            node.rtc_signal_budget.lock().open_dialogs(peer),
+            0,
+            "an Offer no engine row owns must not keep a dialog reservation"
+        );
+    }
+
+    /// NRTC-05: with the peer's correlation budget already full, the
+    /// outbound reservation was declined silently — the Offer was
+    /// still allocated an engine dialog (and a driver session) and
+    /// published, but every reply to it would be refused as unknown.
+    /// It is now refused before anything is allocated or sent.
+    #[tokio::test]
+    async fn an_offer_over_a_full_correlation_budget_allocates_nothing() {
+        let node = rtc_node().await;
+        let peer = 0x0FFE_0000_0000_0002u64;
+        {
+            let mut budget = node.rtc_signal_budget.lock();
+            for dialog in 1..=super::super::rtc::MAX_DIALOGS_PER_PEER as u64 {
+                assert!(budget.note_outbound_dialog(peer, dialog));
+            }
+            assert!(
+                !budget.note_outbound_dialog(peer, 99),
+                "a full budget reserves nothing"
+            );
+        }
+        let refused = node.offer_direct_path(peer).await;
+        assert!(
+            refused.is_err(),
+            "a full correlation budget refuses the offer"
+        );
+        assert_eq!(
+            node.rtc_dialogs.lock().await.open_for(peer),
+            0,
+            "no engine dialog may be allocated for an offer that cannot correlate"
+        );
+    }
+
+    /// NRTC-05 review: an Offer whose send fails never reached the peer,
+    /// so nothing can answer or reject it; its engine dialog, driver
+    /// session and budget reservation used to be held until the ICE
+    /// deadline. They are now unwound at once.
+    #[tokio::test]
+    async fn an_offer_that_could_not_be_sent_holds_nothing() {
+        let node = rtc_node().await;
+        // No session with this peer: the Offer's send fails.
+        let peer = 0x0FFE_0000_0000_0005u64;
+        assert!(node.offer_direct_path(peer).await.is_err());
+        assert_eq!(
+            node.rtc_signal_budget.lock().open_dialogs(peer),
+            0,
+            "the unsent Offer's reservation is released"
+        );
+        assert_eq!(
+            node.rtc_dialogs.lock().await.open_for(peer),
+            0,
+            "and so is its engine dialog"
+        );
+    }
+
+    /// NRTC-04: the RTC upgrade's busy gate excluded only its own
+    /// signalling stream, so the stream state a capability
+    /// announcement leaves behind made an otherwise idle incumbent
+    /// "busy" and refused the upgrade. Control streams alone are not
+    /// application state; an application stream still is.
+    #[tokio::test]
+    async fn control_streams_alone_do_not_make_the_rtc_incumbent_busy() {
+        let node = rtc_node().await;
+        let peer = 0x0FFE_0000_0000_0003u64;
+        let (keys, _) = make_session_keys();
+        node.install_direct(
+            peer,
+            PeerAddr::Udp("10.3.3.3:9100".parse().unwrap()),
+            keys,
+            None,
+            None,
+        );
+        let info = node.peers.get(&peer).expect("installed");
+        // Capability announcements ride stream 0x0C00.
+        drop(info.session.get_or_create_stream(0x0C00));
+        assert!(
+            !MeshNode::session_is_busy(&info),
+            "a control-plane stream is not application state"
+        );
+        drop(info.session.get_or_create_stream(0x7777));
+        assert!(
+            MeshNode::session_is_busy(&info),
+            "an application stream still defers the upgrade"
+        );
+    }
+
+    /// NRTC-03: the native responder published its Answer, awaited the
+    /// send, and only then spawned the completion owner that registers
+    /// the early handshake inbox. The answer's SDP carries host
+    /// candidates, so an initiator could finish ICE and send msg1 in
+    /// that window, and unregistered handshake traffic is discarded.
+    /// The inbox must already exist when the Answer leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_responder_registers_its_early_inbox_before_the_answer_leaves() {
+        let a = rtc_node().await;
+        let b = rtc_node().await;
+        let (a_id, b_id) = (a.node_id(), b.node_id());
+        let b_pub = *b.public_key();
+        let b_addr = b.local_addr();
+        let accept = tokio::spawn({
+            let b = b.clone();
+            async move { b.accept(a_id).await }
+        });
+        a.connect(b_addr, &b_pub, b_id).await.expect("connect");
+        accept.await.expect("accept task").expect("accept");
+        a.start();
+        b.start();
+
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<bool>();
+        let seen_tx = parking_lot::Mutex::new(Some(seen_tx));
+        let weak_b = Arc::downgrade(&b);
+        *b.rtc_answer_hook.lock() = Some(Arc::new(move |peer| {
+            let registered = weak_b.upgrade().is_some_and(|b| {
+                b.pending_direct_initiators
+                    .contains_key(&PeerAddr::Rtc(peer))
+            });
+            if let Some(tx) = seen_tx.lock().take() {
+                let _ = tx.send(registered);
+            }
+        }));
+
+        a.offer_direct_path(b_id).await.expect("offer sent");
+        let registered = tokio::time::timeout(Duration::from_secs(10), seen_rx)
+            .await
+            .expect("the responder answers")
+            .expect("hook fired");
+        assert!(
+            registered,
+            "the early handshake inbox must be registered before the Answer is published"
+        );
+    }
+
+    /// PART-03: closing a peer's endpoint removed its peer, address
+    /// and session indexes but not its failure-detector record; the
+    /// later timeout sweep skips absent peers, so the record (and its
+    /// scan cost, and possible failure callbacks) outlived the peer.
+    /// Eviction now removes the exact incarnation's record.
+    #[tokio::test]
+    async fn an_evicted_endpoint_takes_its_detector_record_with_it() {
+        let node = rtc_node().await;
+        let peer = 0x0FFE_0000_0000_0004u64;
+        let addr = PeerAddr::Udp("10.4.4.4:9100".parse().unwrap());
+        let (keys, _) = make_session_keys();
+        node.install_direct(peer, addr, keys, None, None);
+        let session_id = node.peers.get(&peer).unwrap().session.session_id();
+        node.failure_detector
+            .heartbeat_for_incarnation(peer, addr, session_id);
+        let tracked = node.failure_detector.node_count();
+
+        assert_eq!(node.peer_eviction_ctx().evict_endpoint(addr), Some(peer));
+        assert_eq!(
+            node.failure_detector.node_count(),
+            tracked - 1,
+            "the closed peer's detector record must go with it"
+        );
+    }
+}
+
+/// RENV-01: routed batching budgets for the routing header.
+#[cfg(test)]
+mod routed_batch_tests {
+    use super::*;
+
+    /// A packet bound for a relay carries an 18-byte routing header, and
+    /// every receive buffer is `MAX_PACKET_SIZE`. Filling the inner
+    /// packet to the full `MAX_PAYLOAD_SIZE` produced datagrams that
+    /// batched ingress truncated and the destination rejected.
+    #[test]
+    fn routed_packets_fit_a_receive_buffer_with_their_routing_header() {
+        let events: Vec<Bytes> = (0..40).map(|i| Bytes::from(vec![i as u8; 700])).collect();
+        let packets = routed_batch_packets(events.into_iter()).expect("all fit");
+        for (events, _) in &packets {
+            let inner =
+                protocol::HEADER_SIZE + EventFrame::calculate_size(events) + protocol::TAG_SIZE;
+            assert!(
+                ROUTING_HEADER_SIZE + inner <= protocol::MAX_PACKET_SIZE,
+                "a routed datagram of {} bytes overflows the {}-byte receive buffer",
+                ROUTING_HEADER_SIZE + inner,
+                protocol::MAX_PACKET_SIZE,
+            );
+        }
+
+        // The largest event a direct packet carries does not fit behind a
+        // routing header: refused, not sent to be truncated.
+        let largest_direct = protocol::MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE;
+        assert_eq!(
+            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).len(),
+            1
+        );
+        assert!(
+            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).is_err()
+        );
     }
 }
