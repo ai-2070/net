@@ -64,7 +64,13 @@ class EventStream:
         self._stopped = False
 
     def stop(self) -> None:
-        """Stop the stream."""
+        """Stop the stream.
+
+        Takes effect at once: no event is yielded after ``stop()``, neither
+        the rest of a batch already fetched nor the response of a poll in
+        flight. Those events are not re-delivered by a stream resumed from
+        the batch-granular cursor.
+        """
         self._stopped = True
 
     def _poll(self):
@@ -93,6 +99,10 @@ class EventStream:
                     return
 
             response = self._poll()
+            # A stop that landed during the poll drops its response
+            # (bug audit 2026-11-14 SDK-02).
+            if self._stopped:
+                return
 
             # Adopt the core's cursor on EVERY poll: a filtered poll whose
             # whole window was filtered out still advances ``next_id`` past
@@ -105,6 +115,10 @@ class EventStream:
                 backoff = poll_interval
 
                 for event in response:
+                    # Checked before every yield: a stop between two
+                    # events of one batch ends the stream there.
+                    if self._stopped:
+                        return
                     yield event
 
                 # Partial-batch sleep: a poll that returned fewer than
@@ -141,6 +155,10 @@ class EventStream:
             # the loop stalled every other task for its duration (SDK
             # audit 2026-10-11).
             response = await asyncio.to_thread(self._poll)
+            # A stop that landed during the poll drops its response
+            # (bug audit 2026-11-14 SDK-02).
+            if self._stopped:
+                return
 
             # Adopt the core's cursor on EVERY poll: a filtered poll whose
             # whole window was filtered out still advances ``next_id`` past
@@ -153,6 +171,10 @@ class EventStream:
                 backoff = poll_interval
 
                 for event in response:
+                    # Checked before every yield: a stop between two
+                    # events of one batch ends the stream there.
+                    if self._stopped:
+                        return
                     yield event
 
                 if len(response) < self._opts.limit:

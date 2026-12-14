@@ -81,3 +81,37 @@ describe('EventStream resume', () => {
     }
   });
 });
+
+// Bug audit 2026-11-14 SDK-02: `stop()` was checked only before a poll, so
+// the rest of a fetched batch, and the whole response of a poll in flight,
+// still came out after it.
+describe('EventStream stop', () => {
+  it('yields nothing more of a fetched batch after stop', async () => {
+    const b = bus(() => ({ events: [ev('a'), ev('b'), ev('c')], nextId: 'k1', hasMore: false }));
+    const stream = new EventStream(b as never, opts);
+    const it = stream[Symbol.asyncIterator]();
+    expect((await it.next()).value?.raw).toBe('a');
+    stream.stop();
+    expect((await it.next()).done).toBe(true);
+    expect(b.calls).toEqual([undefined]);
+  });
+
+  it('drops the response of a poll that was in flight at stop', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const b = {
+      poll: async () => {
+        await gate;
+        return { events: [ev('late')], nextId: 'k1', hasMore: false };
+      },
+    };
+    const stream = new EventStream(b as never, opts);
+    const it = stream[Symbol.asyncIterator]();
+    const pending = it.next();
+    stream.stop();
+    release();
+    expect((await pending).done).toBe(true);
+  });
+});

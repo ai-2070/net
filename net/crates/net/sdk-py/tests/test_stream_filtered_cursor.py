@@ -90,3 +90,64 @@ def test_a_stalled_poll_keeps_the_cursor() -> None:
     assert next(it) == "a"
     assert next(it) == "b"
     assert bus.calls == [None, "k1", "k1"]
+
+
+# Bug audit 2026-11-14 SDK-02: ``stop()`` was checked only before a poll,
+# so the rest of a fetched batch, and the whole response of a poll in
+# flight, still came out after it.
+
+
+@dataclass
+class _BatchBus:
+    calls: int = 0
+
+    def poll(self, limit, cursor, filter, ordering):  # noqa: A002
+        self.calls += 1
+        return _Resp(["a", "b", "c"], "k1", False)
+
+
+def test_sync_iter_yields_nothing_more_of_a_batch_after_stop() -> None:
+    bus = _BatchBus()
+    stream = EventStream(bus, _opts())  # type: ignore[arg-type]
+    it = iter(stream)
+    assert next(it) == "a"
+    stream.stop()
+    assert list(it) == []
+    assert bus.calls == 1
+
+
+def test_async_iter_yields_nothing_more_of_a_batch_after_stop() -> None:
+    async def run() -> list:
+        bus = _BatchBus()
+        stream = EventStream(bus, _opts())  # type: ignore[arg-type]
+        it = stream.__aiter__()
+        assert await it.__anext__() == "a"
+        stream.stop()
+        return [e async for e in it]
+
+    assert asyncio.run(run()) == []
+
+
+def test_async_iter_drops_the_response_of_a_poll_in_flight_at_stop() -> None:
+    import threading
+
+    gate = threading.Event()
+
+    class _SlowBus:
+        def poll(self, limit, cursor, filter, ordering):  # noqa: A002
+            gate.wait(5)
+            return _Resp(["late"], "k1", False)
+
+    async def run() -> list:
+        stream = EventStream(_SlowBus(), _opts())  # type: ignore[arg-type]
+        it = stream.__aiter__()
+        pending = asyncio.ensure_future(it.__anext__())
+        await asyncio.sleep(0.05)
+        stream.stop()
+        gate.set()
+        try:
+            return [await pending]
+        except StopAsyncIteration:
+            return []
+
+    assert asyncio.run(run()) == []

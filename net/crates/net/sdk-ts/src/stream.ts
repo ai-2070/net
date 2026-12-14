@@ -57,7 +57,11 @@ export class EventStream implements AsyncIterable<StoredEvent> {
     return this.position;
   }
 
-  /** Stop the stream. */
+  /**
+   * Stop the stream. Takes effect at once: no event is yielded after
+   * `stop()`, neither the rest of a batch already fetched nor the response
+   * of a poll in flight (and, per `cursor`, those are not re-delivered).
+   */
   stop(): void {
     this.aborted = true;
   }
@@ -72,6 +76,9 @@ export class EventStream implements AsyncIterable<StoredEvent> {
         filter: this.opts.filter || undefined,
         ordering: this.opts.ordering,
       });
+      // A stop that landed during the poll drops its response (bug audit
+      // 2026-11-14 SDK-02).
+      if (this.aborted) return;
 
       // Adopt the core's cursor on EVERY poll, not only when events came
       // back: a filtered poll whose whole window was filtered out still
@@ -87,6 +94,9 @@ export class EventStream implements AsyncIterable<StoredEvent> {
         backoff = this.opts.pollIntervalMs;
 
         for (const event of response.events) {
+          // Checked before every yield: a stop between two events of one
+          // batch ends the stream there.
+          if (this.aborted) return;
           yield {
             id: event.id,
             raw: event.raw,

@@ -16,6 +16,12 @@ install time.
 
 ### Changed
 
+- **`EventStream.stop()` takes effect at once.** It used to be checked only
+  before each poll, so the rest of a fetched batch, and the whole response of
+  a poll in flight, were still yielded after `stop()`. Now nothing is yielded
+  after it; those events are not re-delivered by a stream resumed from
+  `cursor` (which was already batch-granular). Typed and channel streams
+  inherit this.
 - **`RedexFile.sync()` and `RedexFile.close()` return `Promise<void>`.** The
   native methods were always asynchronous (the fsync runs off the event loop);
   the wrappers returned `void` and dropped the promise, so `await file.sync()`
