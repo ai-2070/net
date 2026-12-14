@@ -256,6 +256,14 @@ struct GreedyRuntimeInner {
     /// re-checks the cache under it, so a withdrawal for an eviction
     /// cannot land after a later re-admission's announcement.
     sink_order: tokio::sync::Mutex<()>,
+    /// Makes a dispatch's append and its byte accounting one step as
+    /// far as a resync can see (PLMT-06): dispatches hold it shared
+    /// across both, a resync holds it exclusively.
+    append_accounting: parking_lot::RwLock<()>,
+    /// Test seam (PLMT-06): runs once between a dispatch's append and
+    /// its byte accounting.
+    #[cfg(test)]
+    between_append_and_account: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Bounds the number of in-flight `observe_event` spawn tasks.
     /// `observe_event` is the mesh hot-path entry; without a bound
     /// a flooding peer creates one outstanding task per event
@@ -452,6 +460,9 @@ impl GreedyRuntime {
                 chain_blob_refs: Mutex::new(std::collections::HashMap::new()),
                 owned_files: Mutex::new(std::collections::HashMap::new()),
                 sink_order: tokio::sync::Mutex::new(()),
+                append_accounting: parking_lot::RwLock::new(()),
+                #[cfg(test)]
+                between_append_and_account: Mutex::new(None),
                 observer_inflight,
             }),
         }
@@ -618,6 +629,12 @@ impl GreedyRuntime {
     /// admission can false-reject indefinitely. O(n) over cached
     /// channels; not for the hot path.
     pub fn resync_cache_bytes(&self) {
+        // PLMT-06: never between a dispatch's append and its accounting.
+        // A resync there read the file's retained bytes (which already
+        // include the append) as the new baseline, and the dispatch then
+        // added the same bytes again: phantom usage that could cross the
+        // cluster cap and evict channels the disk had room for.
+        let _accounting = self.inner.append_accounting.write();
         self.inner.cache.lock().resync_bytes_from_files();
     }
 
@@ -959,6 +976,8 @@ impl GreedyRuntime {
             }
         };
 
+        // Held shared across the append and its accounting (PLMT-06).
+        let accounting = self.inner.append_accounting.read();
         if let Err(e) = file.append(payload) {
             tracing::trace!(
                 channel = channel.as_str(),
@@ -966,6 +985,10 @@ impl GreedyRuntime {
                 "greedy: cache append failed; greedy is best-effort"
             );
             return DispatchOutcome::AppendFailed;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.inner.between_append_and_account.lock().take() {
+            hook();
         }
 
         // 4. Byte accounting + cluster-cap eviction. One lock
@@ -986,6 +1009,7 @@ impl GreedyRuntime {
             let released = self.detach_evicted_locked(&sweep.evicted);
             (sweep, resident, released)
         };
+        drop(accounting);
         self.inner
             .metrics
             .for_channel(channel.as_str())
@@ -1830,6 +1854,58 @@ mod tests {
             rt.dispatch_event(&cn("test/both-2"), 0xF003, &follower, b"hi")
                 .await,
             DispatchOutcome::Cached
+        );
+    }
+
+    /// PLMT-06: a resync that runs while a dispatch is between its append
+    /// and its accounting counts that append once — afterwards the cache
+    /// total equals the file's retained bytes.
+    #[tokio::test]
+    async fn a_resync_racing_an_append_counts_it_once() {
+        use crate::adapter::net::behavior::tag::Tag;
+        let cfg =
+            GreedyConfig::default().with_intent_match(super::super::IntentMatchPolicy::Disabled);
+        let (rt, _sink) = build_runtime(cfg);
+        let mut chain = CapabilitySet::default();
+        chain.tags.insert(Tag::Reserved {
+            prefix: "scope:".to_string(),
+            body: "any".to_string(),
+        });
+        let channel = cn("test/resync-race");
+        rt.dispatch_event(&channel, 0x0606, &chain, b"first event")
+            .await;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let resyncer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        {
+            let rt2 = rt.clone();
+            let resyncer = resyncer.clone();
+            *rt.inner.between_append_and_account.lock() = Some(Box::new(move || {
+                let handle = std::thread::spawn(move || {
+                    rt2.resync_cache_bytes();
+                    let _ = done_tx.send(());
+                });
+                // Without the fence the resync finishes inside this window.
+                let _ = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+                *resyncer.lock() = Some(handle);
+            }));
+        }
+        rt.dispatch_event(&channel, 0x0606, &chain, b"second event")
+            .await;
+        let handle = resyncer.lock().take().expect("the hook ran");
+        handle.join().expect("resync thread");
+
+        let retained = rt
+            .inner
+            .cache
+            .lock()
+            .get(&channel)
+            .map(|e| e.file.retained_bytes())
+            .expect("cached");
+        assert_eq!(
+            rt.cached_bytes(),
+            retained,
+            "the racing append was counted exactly once"
         );
     }
 
