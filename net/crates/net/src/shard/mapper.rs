@@ -43,6 +43,13 @@ use parking_lot::RwLock;
 
 use crate::config::ScalingPolicy;
 
+/// Share of a metrics window a shard's batch worker must spend in
+/// accepted flushes before `flush_latency_threshold_us` counts as
+/// overload. The worker dispatches serially, so past this point the
+/// sink's latency is what caps the shard's throughput, and another
+/// shard adds a parallel dispatcher.
+pub(crate) const FLUSH_SATURATION_RATIO: f64 = 0.5;
+
 /// Metrics for a single shard used for scaling decisions.
 #[derive(Debug, Clone)]
 pub struct ShardMetrics {
@@ -54,8 +61,16 @@ pub struct ShardMetrics {
     pub event_rate: u64,
     /// Average push latency in nanoseconds.
     pub avg_push_latency_ns: u64,
-    /// Average batch flush latency in microseconds.
+    /// Average batch flush latency in microseconds: how long the
+    /// adapter took to accept a batch, timing only the accepting
+    /// attempt.
     pub avg_flush_latency_us: u64,
+    /// Fraction of the metrics window (0.0 - 1.0) the shard's batch
+    /// worker spent in accepted flushes. A slow sink only limits a
+    /// shard when its worker is busy flushing most of the time; at
+    /// light load a sink slower than `flush_latency_threshold_us`
+    /// keeps up, and more shards would not change anything.
+    pub flush_busy_ratio: f64,
     /// Whether this shard is in drain mode.
     pub draining: bool,
     /// Computed weight for load balancing (lower = less loaded).
@@ -73,6 +88,7 @@ impl ShardMetrics {
             event_rate: 0,
             avg_push_latency_ns: 0,
             avg_flush_latency_us: 0,
+            flush_busy_ratio: 0.0,
             draining: false,
             weight: 0.0,
             last_updated: Instant::now(),
@@ -329,8 +345,17 @@ impl ShardMetricsCollector {
 
         let avg_flush_latency = flush_latency_sum.checked_div(flush_count).unwrap_or(0);
 
-        // Reset window
-        *self.window_start.write() = Instant::now();
+        // Reset window, keeping its length for the flush busy ratio.
+        let now = Instant::now();
+        let window_start = std::mem::replace(&mut *self.window_start.write(), now);
+        let window_us = now.duration_since(window_start).as_micros();
+        // A flush that began in the previous window is booked whole in
+        // this one, so the raw ratio can pass 1.0: clamp it.
+        let flush_busy_ratio = if window_us == 0 {
+            0.0
+        } else {
+            (flush_latency_sum as f64 / window_us as f64).min(1.0)
+        };
 
         let mut metrics = ShardMetrics {
             shard_id: self.shard_id,
@@ -338,6 +363,7 @@ impl ShardMetricsCollector {
             event_rate: events,
             avg_push_latency_ns: avg_push_latency,
             avg_flush_latency_us: avg_flush_latency,
+            flush_busy_ratio,
             draining: self.draining.load(AtomicOrdering::Acquire),
             weight: 0.0,
             last_updated: Instant::now(),
@@ -775,10 +801,16 @@ impl ShardMapper {
 
             let m = &shard.last_metrics;
 
-            // Scale-up triggers
+            // Scale-up triggers. Slow flushes count only while the
+            // worker is saturated by them: a networked sink slower
+            // than the threshold that still keeps up must not walk the
+            // bus to `max_shards`, and once added shards spread the
+            // load the ratio falls and the trigger clears.
+            let flush_bound = m.avg_flush_latency_us > self.policy.flush_latency_threshold_us
+                && m.flush_busy_ratio >= FLUSH_SATURATION_RATIO;
             if m.fill_ratio > self.policy.fill_ratio_threshold
                 || m.avg_push_latency_ns > self.policy.push_latency_threshold_ns
-                || m.avg_flush_latency_us > self.policy.flush_latency_threshold_us
+                || flush_bound
             {
                 overloaded_count += 1;
             }
@@ -2301,6 +2333,93 @@ mod tests {
 
         let decision = mapper.evaluate_scaling();
         assert!(matches!(decision, ScalingDecision::ScaleUp(_)));
+    }
+
+    fn flush_policy() -> ScalingPolicy {
+        ScalingPolicy {
+            flush_latency_threshold_us: 1000,
+            max_shards: 8,
+            cooldown: Duration::from_nanos(1),
+            ..Default::default()
+        }
+    }
+
+    /// Review of #1598: a networked sink slower than
+    /// `flush_latency_threshold_us` (a 3 ms Redis XADD against the 1 ms
+    /// default) that still keeps up with its load is not an overload.
+    /// Pre-fix every such shard read as overloaded and the bus walked to
+    /// `max_shards`.
+    #[test]
+    fn slow_flushes_that_keep_up_do_not_scale_up() {
+        let mapper = ShardMapper::new(4, 1024, flush_policy()).unwrap();
+        {
+            let mut shards = mapper.shards.write();
+            for shard in shards.iter_mut() {
+                shard.last_metrics.avg_flush_latency_us = 3_000;
+                shard.last_metrics.flush_busy_ratio = 0.1;
+                shard.last_metrics.event_rate = 1_000;
+            }
+        }
+        assert_eq!(mapper.evaluate_scaling(), ScalingDecision::None);
+    }
+
+    /// The other half: slow flushes that keep the batch worker busy for
+    /// most of the window do cap the shard, and scale up.
+    #[test]
+    fn saturating_slow_flushes_scale_up() {
+        let mapper = ShardMapper::new(4, 1024, flush_policy()).unwrap();
+        {
+            let mut shards = mapper.shards.write();
+            for shard in shards.iter_mut() {
+                shard.last_metrics.avg_flush_latency_us = 3_000;
+                shard.last_metrics.flush_busy_ratio = 0.9;
+                shard.last_metrics.event_rate = 1_000;
+            }
+        }
+        assert!(matches!(
+            mapper.evaluate_scaling(),
+            ScalingDecision::ScaleUp(_)
+        ));
+    }
+
+    /// A busy worker with fast flushes is not flush-bound either.
+    #[test]
+    fn busy_worker_with_fast_flushes_does_not_scale_up() {
+        let mapper = ShardMapper::new(4, 1024, flush_policy()).unwrap();
+        {
+            let mut shards = mapper.shards.write();
+            for shard in shards.iter_mut() {
+                shard.last_metrics.avg_flush_latency_us = 200;
+                shard.last_metrics.flush_busy_ratio = 1.0;
+                shard.last_metrics.event_rate = 1_000;
+            }
+        }
+        assert_eq!(mapper.evaluate_scaling(), ScalingDecision::None);
+    }
+
+    /// The collector reports the share of its window spent in accepted
+    /// flushes, clamped to 1.0.
+    #[test]
+    fn collector_reports_flush_busy_ratio() {
+        let collector = ShardMetricsCollector::new(0, 1024);
+        collector.collect_and_reset();
+        std::thread::sleep(Duration::from_millis(50));
+        // 10 ms of flushing in a >= 50 ms window.
+        collector.record_flush(10_000);
+        let metrics = collector.collect_and_reset();
+        assert!(
+            metrics.flush_busy_ratio > 0.0 && metrics.flush_busy_ratio <= 0.2,
+            "10 ms in >= 50 ms: {}",
+            metrics.flush_busy_ratio
+        );
+
+        // A flush longer than the window clamps to 1.0.
+        collector.record_flush(10_000_000);
+        assert_eq!(collector.collect_and_reset().flush_busy_ratio, 1.0);
+
+        // No flushes, no busy time.
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(collector.collect_and_reset().flush_busy_ratio, 0.0);
     }
 
     #[test]

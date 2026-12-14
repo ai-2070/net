@@ -733,6 +733,12 @@ pub struct ScalingPolicy {
 
     /// Batch flush latency threshold in microseconds to trigger scale-up.
     /// Default: 1000μs (1ms)
+    ///
+    /// Measured per accepted adapter attempt (retries, timeouts and
+    /// backoff are not counted), and a shard over it counts as
+    /// overloaded only while its batch worker spends at least half of
+    /// the metrics window flushing. A sink slower than this that keeps
+    /// up with its load does not trigger a scale-up.
     pub flush_latency_threshold_us: u64,
 
     /// Minimum number of shards (floor for scaling down).
