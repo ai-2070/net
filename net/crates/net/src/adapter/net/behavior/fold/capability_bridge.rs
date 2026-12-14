@@ -152,7 +152,13 @@ pub fn membership_passes_range_filter(
     // short-context node (or one with no model at all) matched
     // `with_min_context` / `require_modality` on every fold-backed path.
     let needs_models = legacy.min_context_length.is_some() || !legacy.require_modalities.is_empty();
-    !needs_models || legacy.passes_model_predicates(&caps_from_membership_tags(membership))
+    // Only the model tags are parsed: the model view reads nothing else,
+    // and this runs per candidate (DISC-02 review).
+    !needs_models
+        || legacy.passes_model_predicates(&caps_from_membership_tags_with_prefix(
+            membership,
+            "software.model.",
+        ))
 }
 
 /// The canonical tags of `membership` as a [`CapabilitySet`], for the
@@ -160,8 +166,17 @@ pub fn membership_passes_range_filter(
 fn caps_from_membership_tags(
     membership: &CapabilityMembership,
 ) -> super::super::capability::CapabilitySet {
+    caps_from_membership_tags_with_prefix(membership, "")
+}
+
+/// [`caps_from_membership_tags`], parsing only the tags that start with
+/// `prefix`.
+fn caps_from_membership_tags_with_prefix(
+    membership: &CapabilityMembership,
+    prefix: &str,
+) -> super::super::capability::CapabilitySet {
     let mut caps = super::super::capability::CapabilitySet::new();
-    for s in &membership.tags {
+    for s in membership.tags.iter().filter(|s| s.starts_with(prefix)) {
         if let Ok(tag) = super::super::tag::Tag::parse(s) {
             caps.tags.insert(tag);
         }
