@@ -1652,6 +1652,12 @@ impl MeshOsLoop {
         // this node leads whose `(chain, victim)` was not emitted run
         // on a later pass. Entries for chains this node does not lead
         // are dropped as before.
+        // Forced commands as they stood before this pass, so one the
+        // action queue refuses below can be put back (MOS-04 review).
+        let forced_before = (
+            self.actual.forced_evictions.clone(),
+            self.actual.forced_placements.clone(),
+        );
         if !frozen && !self.actual.forced_evictions.is_empty() {
             let emitted: std::collections::HashSet<(super::event::ChainId, super::event::NodeId)> =
                 actions
@@ -1677,6 +1683,7 @@ impl MeshOsLoop {
         self.reconcile_count += 1;
         let mut dropped_this_tick: u64 = 0;
         let mut first_dropped_kind: Option<&'static str> = None;
+        let mut refused: Vec<super::action::MeshOsAction> = Vec::new();
         for action in actions {
             let pending = PendingAction {
                 id: self.action_ids.next(),
@@ -1708,15 +1715,18 @@ impl MeshOsLoop {
                         first_dropped_kind =
                             Some(super::snapshot::action_kind_str(&rejected.action));
                     }
+                    refused.push(rejected.action);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(mpsc::error::TrySendError::Closed(rejected)) => {
                     // Executor task is gone — count as dropped and
                     // skip recent_emissions; subsequent reconciles
                     // will keep counting until the loop tears down.
                     dropped_this_tick += 1;
+                    refused.push(rejected.action);
                 }
             }
         }
+        self.requeue_refused_forced(&refused, &forced_before.0, &forced_before.1);
         if dropped_this_tick > 0 {
             self.dropped_actions
                 .fetch_add(dropped_this_tick, Ordering::Relaxed);
@@ -1735,6 +1745,46 @@ impl MeshOsLoop {
         if self.recent_emissions.len() > self.config.action_queue_capacity {
             let overflow = self.recent_emissions.len() - self.config.action_queue_capacity;
             self.recent_emissions.drain(..overflow);
+        }
+    }
+
+    /// Put back the forced evictions and cutovers whose actions the full
+    /// action queue refused this pass, so they run once capacity returns.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-04 review: the forced lists are cleared
+    /// for what reconcile emitted, but an emitted action the queue
+    /// refused never reached the executor, and an accepted, audited ICE
+    /// `ForceEvictReplica` / `ForceCutover` was lost with it.
+    fn requeue_refused_forced(
+        &mut self,
+        refused: &[super::action::MeshOsAction],
+        evictions_before: &[(super::event::ChainId, super::event::NodeId)],
+        placements_before: &[(super::event::ChainId, super::event::NodeId)],
+    ) {
+        for action in refused {
+            match action {
+                super::action::MeshOsAction::RequestEviction { chain, victim } => {
+                    let entry = (*chain, *victim);
+                    if evictions_before.contains(&entry)
+                        && !self.actual.forced_evictions.contains(&entry)
+                    {
+                        self.actual.forced_evictions.push(entry);
+                    }
+                }
+                super::action::MeshOsAction::RequestPlacement {
+                    chain,
+                    target: Some(target),
+                    ..
+                } => {
+                    let entry = (*chain, *target);
+                    if placements_before.contains(&entry)
+                        && !self.actual.forced_placements.contains(&entry)
+                    {
+                        self.actual.forced_placements.push(entry);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2168,6 +2218,81 @@ mod tests {
 
         let seqs: Vec<u64> = ring.read().iter().map(|r| r.seq).collect();
         assert_eq!(seqs, vec![1, 2], "the ring grows in sequence order");
+    }
+
+    /// MOS-04 review: a force-eviction and a force-cutover whose
+    /// actions the full action queue refuses are kept, and run once the
+    /// queue has room.
+    #[tokio::test]
+    async fn forced_commands_refused_by_a_full_queue_run_later() {
+        use super::super::action::{ActionId, MaintenanceTransition, MeshOsAction};
+        const CHAIN: ChainId = 0xC0FFEE;
+        const CUTOVER_CHAIN: ChainId = 0xFACE;
+        let cfg = MeshOsConfig {
+            action_queue_capacity: 1,
+            ..fast_test_config()
+        };
+        let this = cfg.this_node;
+        let MeshOsLoopParts {
+            mesh_loop: mut lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        let now = std::time::Instant::now();
+        lp.actual.last_tick = Some(now);
+        lp.actual
+            .replicas
+            .insert(CHAIN, std::collections::BTreeSet::from([this, 99]));
+        lp.actual.replica_leader.insert(CHAIN, this);
+        lp.actual.replica_leader.insert(CUTOVER_CHAIN, this);
+        lp.actual.forced_evictions.push((CHAIN, 99));
+        lp.actual.forced_placements.push((CUTOVER_CHAIN, 42));
+        lp.actions_tx
+            .try_send(PendingAction {
+                id: ActionId(9_999),
+                action: MeshOsAction::CommitMaintenanceTransition {
+                    node: 1,
+                    target: MaintenanceTransition::Active,
+                },
+                emitted_at: now,
+            })
+            .unwrap();
+
+        lp.run_reconcile().await;
+        assert_eq!(lp.actual.forced_evictions, vec![(CHAIN, 99)]);
+        assert_eq!(lp.actual.forced_placements, vec![(CUTOVER_CHAIN, 42)]);
+
+        let mut emitted = Vec::new();
+        for _ in 0..4 {
+            while let Ok(pending) = actions_rx.try_recv() {
+                emitted.push(pending.action);
+            }
+            lp.run_reconcile().await;
+        }
+        while let Ok(pending) = actions_rx.try_recv() {
+            emitted.push(pending.action);
+        }
+        assert!(
+            emitted.contains(&MeshOsAction::RequestEviction {
+                chain: CHAIN,
+                victim: 99
+            }),
+            "the force-eviction runs once the queue has room: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                MeshOsAction::RequestPlacement {
+                    chain: CUTOVER_CHAIN,
+                    target: Some(42),
+                    ..
+                }
+            )),
+            "the force-cutover runs once the queue has room: {emitted:?}"
+        );
+        assert!(lp.actual.forced_evictions.is_empty());
+        assert!(lp.actual.forced_placements.is_empty());
     }
 
     /// MOS-03 follow-up: two force-evictions queued for one chain both
