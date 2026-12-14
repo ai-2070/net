@@ -951,3 +951,84 @@ describe('the transaction a handler runs in', () => {
     expect(kindsOf(replayed)).toEqual(['res']);
   });
 });
+
+describe('a handler that returns a thenable through a wrapper (STORE-09)', () => {
+  // Async handlers that WRITE BEFORE THEY AWAIT. The input path discarded
+  // the handler's return, and an action's output parser can turn the
+  // promise into a perfectly valid output — either way the transaction
+  // saw no thenable and committed the prefix.
+  type Loose = { grab: { input: Record<string, never>; output: { readonly ok: boolean } } };
+  type Nudges = { nudge: Record<string, never> };
+  const loose = defineStore<Ship, Loose, Nudges>({
+    id: 'ship',
+    version: 1,
+    state: ship.state,
+    empty: ship.empty,
+    // Accepts anything, a promise included.
+    actions: { grab: { input: () => ({}), output: () => ({ ok: true }) } },
+    inputs: { nudge: () => ({}) },
+  });
+
+  function asyncRig() {
+    let handles = 0;
+    const owner = new StoreOwner<Ship, Loose, Nudges>({
+      store: 'test-store',
+      definition: loose,
+      authorize: () => true,
+      project: state => state,
+      maxEventBytes: MAX_EVENT_BYTES,
+      now: () => 0,
+      newHandle: () => {
+        handles += 1;
+        return handles.toString(16).padStart(32, '0') as Hex;
+      },
+      newIncarnation: () => 'abcdef0123456789' as Hex,
+      canProject: () => true,
+      actions: {
+        grab: (async (_input: unknown, context: ActionContext<Ship>) => {
+          context.setState({ shots: 99 });
+          await Promise.resolve();
+          return { ok: true };
+        }) as never,
+      },
+      inputs: {
+        nudge: (async (_input: unknown, context: ActionContext<Ship>) => {
+          context.setState({ hull: 1 });
+          await Promise.resolve();
+        }) as never,
+      },
+    });
+    owner.commit({ hull: 10, shots: 0 });
+    const join = owner.receive(
+      encodeMessage({ k: 'join', q: q(), def: 'ship', ver: 1, store: 'test-store', key: 'k', aud: ['crew'] }),
+      PEER_A,
+    ).out;
+    const decoded = decodeMessage(join[0]!.frame, { maxBytes: MAX_EVENT_BYTES, as: 'replica' });
+    if (!decoded.ok || decoded.message.k !== 'man') throw new Error('no manifest');
+    return { owner, h: decoded.message.h };
+  }
+
+  it('refuses an action whose output parser would have hidden it, and commits nothing', () => {
+    const { owner, h } = asyncRig();
+    const done = owner.receive(
+      encodeMessage({ k: 'act', q: q(), h, s: '1', name: 'grab', in: {} }),
+      PEER_A,
+    );
+    expect(replyOf(done)).toMatchObject({ k: 'no', code: 'action-rejected' });
+    expect(owner.getState()).toEqual({ hull: 10, shots: 0 });
+
+    const local = owner.localAct('grab', {}, PEER_B);
+    expect(local.outcome).toEqual({ kind: 'refusal', code: 'action-rejected' });
+    expect(owner.getState()).toEqual({ hull: 10, shots: 0 });
+  });
+
+  it('refuses an input whose return the wrapper discarded, and commits nothing', () => {
+    const { owner, h } = asyncRig();
+    const done = owner.receive(encodeMessage({ k: 'in', h, s: '1', name: 'nudge', in: {} }), PEER_A);
+    expect(done.out).toEqual([]);
+    expect(owner.getState()).toEqual({ hull: 10, shots: 0 });
+
+    owner.localInput('nudge', {}, PEER_B);
+    expect(owner.getState()).toEqual({ hull: 10, shots: 0 });
+  });
+});

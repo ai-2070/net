@@ -69,6 +69,13 @@ the README on why it is a sibling package rather than a sub-path.
   first tick, sent a fresh join, and lost its handle (and the action
   ledger behind it). An unanswered resume is now re-asked ten seconds
   after `reconnect()`, like any other transition.
+- **An `async` input or action handler is refused, whatever wraps it.**
+  Handlers are synchronous, and one that returns a promise is rejected
+  with nothing committed. An input handler's return was discarded, and an
+  action's output parser could turn the promise into a valid output, so
+  the writes an `async` handler made before its first `await` were
+  committed. Both are now refused as `action-rejected` (an input is
+  dropped, as any rejected input is), from a replica and from `hostPlayer`.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

@@ -33,7 +33,7 @@
 
 import { Assembly, AssemblyTable } from './assembly.js';
 import { assertChunkingFits, chunkSnapshot } from './chunker.js';
-import { StoreCore } from './core.js';
+import { refuseThenable, StoreCore } from './core.js';
 import { StoreError, type StoreErrorCode } from './errors.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { applyVisibility, compileVisibility, type CompiledVisibility } from './visibility.js';
@@ -684,7 +684,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
     try {
       const handler = this.deps.actions[name as keyof A];
       const produced = this.core.transact(context => {
-        const out = spec.output(handler(spec.input(input), context)) as JsonObject;
+        // The handler's OWN return is checked before the output parser
+        // can turn a promise into a valid output (STORE-09).
+        const out = spec.output(refuseThenable(handler(spec.input(input), context))) as JsonObject;
         // The budget a replica's `res` would have had to fit. A result
         // that works for the host and not for its players is a bug the
         // host would never see, so it is refused here the same way.
@@ -735,7 +737,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       this.core.transact(context => {
         const parse = this.deps.definition.inputs[name as keyof I];
         const handler = this.deps.inputs[name as keyof I];
-        handler(parse(input), context);
+        // Checked, not discarded: an async handler's promise is what the
+        // transaction refuses (STORE-09).
+        refuseThenable(handler(parse(input), context));
       }, peer);
     } catch {
       return this.refuse('local-in-rejected');
@@ -1036,7 +1040,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       // not be told about.
       const produced = this.core.transact(context => {
         const input = spec.input(message.in);
-        const out = spec.output(handler(input, context)) as JsonObject;
+        // The handler's OWN return is checked before the output parser
+        // can turn a promise into a valid output (STORE-09).
+        const out = spec.output(refuseThenable(handler(input, context))) as JsonObject;
         const frame = encodeMessage({
           k: 'res',
           q: message.q,
@@ -1103,7 +1109,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       this.core.transact(context => {
         const parse = this.deps.definition.inputs[name as keyof I];
         const handler = this.deps.inputs[name as keyof I];
-        handler(parse(message.in), context);
+        // Checked, not discarded: an async handler's promise is what the
+        // transaction refuses (STORE-09).
+        refuseThenable(handler(parse(message.in), context));
       }, peer);
     } catch {
       return this.refuse('in-rejected');
