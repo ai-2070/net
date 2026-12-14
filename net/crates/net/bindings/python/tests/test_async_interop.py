@@ -592,3 +592,37 @@ def test_close_wakes_a_pending_async_duplex_pull(mesh_pair) -> None:
         asyncio.run(_run())
     finally:
         h.close()
+
+
+def test_grant_on_an_async_stream_from_the_asyncio_thread(mesh_pair) -> None:
+    """BIND-03: `AsyncRpcStream.grant` called the core grant on the asyncio
+    thread with no Tokio runtime entered; the grant's publish is a
+    `tokio::spawn`, so it panicked instead of publishing credit."""
+    import time as _time
+
+    a, b = mesh_pair
+    srv = MeshRpc(b)
+
+    def _two(_req: bytes, sink) -> None:
+        sink.send(b"1")
+        sink.send(b"2")
+        _time.sleep(0.5)
+
+    h = srv.serve_streaming("grant-entry", _two, 60_000)
+
+    async def _run() -> list:
+        acli = AsyncMeshRpc(a)
+        await asyncio.sleep(0.5)
+        stream = await acli.call_streaming(
+            b.node_id, "grant-entry", b"go", {"stream_window_initial": 1}
+        )
+        assert stream.flow_controlled()
+        stream.grant(1)  # idle stream, ordinary asyncio thread
+        out = [await asyncio.wait_for(stream.__anext__(), timeout=3.0)]
+        out.append(await asyncio.wait_for(stream.__anext__(), timeout=3.0))
+        return out
+
+    try:
+        assert asyncio.run(_run()) == [b"1", b"2"]
+    finally:
+        h.close()

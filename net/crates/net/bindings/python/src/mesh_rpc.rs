@@ -3555,14 +3555,13 @@ impl PyAsyncMeshRpc {
                     .call_streaming(target_node_id, &service, req_bytes, inner_opts)
                     .await
                     .map_err(rpc_error_to_pyerr)?;
-                Ok::<_, PyErr>(PyAsyncRpcStream {
-                    inner: Arc::new(TokioMutex::new(Some(stream))),
-                    closed: Arc::new(CloseSignal::default()),
-                    mesh: mesh_for_stream,
+                Ok::<_, PyErr>(PyAsyncRpcStream::new(
+                    stream,
+                    mesh_for_stream,
                     runtime,
-                    cancel_token: token,
-                    org_errors: false,
-                })
+                    token,
+                    false,
+                ))
             }
         })
     }
@@ -3596,14 +3595,13 @@ impl PyAsyncMeshRpc {
                     .call_service_streaming(&service, req_bytes, inner_opts)
                     .await
                     .map_err(rpc_error_to_pyerr)?;
-                Ok::<_, PyErr>(PyAsyncRpcStream {
-                    inner: Arc::new(TokioMutex::new(Some(stream))),
-                    closed: Arc::new(CloseSignal::default()),
-                    mesh: mesh_for_stream,
+                Ok::<_, PyErr>(PyAsyncRpcStream::new(
+                    stream,
+                    mesh_for_stream,
                     runtime,
-                    cancel_token: token,
-                    org_errors: false,
-                })
+                    token,
+                    false,
+                ))
             }
         })
     }
@@ -3641,9 +3639,35 @@ pub struct PyAsyncRpcStream {
     cancel_token: u64,
     /// Error vocabulary — see [`handle_error`].
     org_errors: bool,
+    /// Grants without borrowing the stream, so `grant` never waits on (or
+    /// is dropped behind) a pull holding `inner`; as on the sync
+    /// `RpcStream`.
+    grant: ::net::adapter::net::mesh_rpc::RpcStreamGrant,
+    flow_controlled: bool,
 }
 
 impl PyAsyncRpcStream {
+    fn new(
+        inner: InnerRpcStream,
+        mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
+        cancel_token: u64,
+        org_errors: bool,
+    ) -> Self {
+        let grant = inner.grant_handle();
+        let flow_controlled = inner.flow_controlled();
+        Self {
+            inner: Arc::new(TokioMutex::new(Some(inner))),
+            closed: Arc::new(CloseSignal::default()),
+            mesh,
+            runtime,
+            cancel_token,
+            org_errors,
+            grant,
+            flow_controlled,
+        }
+    }
+
     /// Wrap a raw stream an org facade seam returned (`org` feature only).
     #[cfg(feature = "org")]
     pub(crate) fn from_org_stream(
@@ -3652,14 +3676,7 @@ impl PyAsyncRpcStream {
         runtime: Arc<GuardedRuntime>,
         cancel_token: u64,
     ) -> Self {
-        Self {
-            inner: Arc::new(TokioMutex::new(Some(inner))),
-            closed: Arc::new(CloseSignal::default()),
-            mesh,
-            runtime,
-            cancel_token,
-            org_errors: true,
-        }
+        Self::new(inner, mesh, runtime, cancel_token, true)
     }
 }
 
@@ -3718,27 +3735,25 @@ impl PyAsyncRpcStream {
     }
 
     /// Grant `n` additional flow-control credits to the server's
-    /// pump. No-op if the call didn't set `stream_window_initial`.
-    /// Sync — uses `try_lock` so it never blocks waiting on an
-    /// in-flight pull; if the lock is held it skips (the next pull
-    /// will observe whatever the substrate-side state already is).
+    /// pump. No-op if the call didn't set `stream_window_initial`, or
+    /// once the stream is closed. Sync, and never waits on a pull.
+    ///
+    /// The grant's publish is spawned, so it runs inside this mesh's
+    /// runtime: called from the asyncio thread with no runtime entered it
+    /// panicked instead of publishing credit (bug audit 2026-11-14
+    /// BIND-03). It goes through the stream's grant handle, so a pull
+    /// holding the stream no longer makes it a silent no-op.
     fn grant(&self, n: u32) {
-        if let Ok(guard) = self.inner.try_lock() {
-            if let Some(stream) = guard.as_ref() {
-                stream.grant(n);
-            }
+        if self.closed.is_closed() {
+            return;
         }
+        let _entered = self.runtime.enter();
+        self.grant.grant(n);
     }
 
-    /// `True` if the call set `stream_window_initial`. Sync via
-    /// `try_lock`; conservatively returns `false` if the lock is
-    /// held by an in-flight pull.
+    /// `True` if the call set `stream_window_initial`.
     fn flow_controlled(&self) -> bool {
-        self.inner
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.flow_controlled()))
-            .unwrap_or(false)
+        self.flow_controlled
     }
 
     /// Close the stream; emits CANCEL to the server (best-effort).
