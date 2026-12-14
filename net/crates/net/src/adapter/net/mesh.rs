@@ -52055,9 +52055,22 @@ impl MeshNode {
             Vec::new()
         };
         let peer_ids: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
-        for node_id in peer_ids {
-            self.send_emission_to(node_id, emission, &parts).await;
+        if parts.len() <= capability_parts::EMIT_CHUNK {
+            for node_id in peer_ids {
+                self.send_emission_to(node_id, emission, &parts).await;
+            }
+            return;
         }
+        // A run long enough to be paced (slice 8): each peer's send waits on
+        // its own pace, so the peers go concurrently. One after another, a
+        // 1,600-part era to 30 peers held this call for the sum.
+        use futures::stream::StreamExt;
+        futures::stream::iter(peer_ids)
+            .for_each_concurrent(capability_parts::BROADCAST_FAN_OUT, |node_id| {
+                let parts = &parts;
+                async move { self.send_emission_to(node_id, emission, parts).await }
+            })
+            .await;
     }
 
     /// Schedule the trailing-edge announce flush for the current

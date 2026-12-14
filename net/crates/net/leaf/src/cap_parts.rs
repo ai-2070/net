@@ -32,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use net_wire::cap_part::{
-    CapPartReceiver, EmitEntry, Entry, EntryKind, Now, Part, PartVerdict, ReceiverEvent,
+    CapPartReceiver, EmitEntry, Entry, EntryKind, Now, Part, PartRange, PartVerdict, ReceiverEvent,
     ReceiverProfile, StreamId, Want, MAX_ENTRY_ID_LEN,
 };
 use serde_json::{Map, Value};
@@ -161,6 +161,16 @@ impl TokenBucket {
         }
         self.milli -= 1_000;
         true
+    }
+
+    /// Whole tokens the bucket holds at `now_ms`, without taking any.
+    pub fn available(&self, now_ms: u64) -> u64 {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        let cap = self.rate.saturating_mul(1_000);
+        self.milli
+            .saturating_add(elapsed.saturating_mul(self.rate))
+            .min(cap)
+            / 1_000
     }
 }
 
@@ -698,6 +708,34 @@ fn stream(origin: u64) -> StreamId {
     StreamId { origin, scope: 0 }
 }
 
+/// At most `max_wants` of `wants`, naming at most `max_parts` parts in
+/// all (the last range cut short).
+fn trim_wants(wants: Vec<Want>, max_wants: usize, max_parts: usize) -> Vec<Want> {
+    let mut left = max_parts;
+    let mut out = Vec::new();
+    for want in wants.into_iter().take(max_wants) {
+        if left == 0 {
+            break;
+        }
+        let mut ranges = Vec::new();
+        for range in want.ranges {
+            if left == 0 {
+                break;
+            }
+            let take = range.len().min(left);
+            left -= take;
+            ranges.push(PartRange::new(
+                range.first,
+                range.first.saturating_add((take - 1) as u16),
+            ));
+        }
+        if let Ok(want) = Want::new(want.target, ranges) {
+            out.push(want);
+        }
+    }
+    out
+}
+
 impl PartsStore {
     /// An empty store under [`PART_PROFILE`].
     pub fn new() -> Self {
@@ -909,8 +947,21 @@ impl PartsStore {
     /// peer that delivered its latest part. Rounds back off 1 s, 2 s,
     /// 4 s … and stop once [`MULTIPART_WINDOW_MS`] has passed since the
     /// first; the stream's next part or refresh starts over.
-    pub fn due_wants(&mut self, now_ms: u64) -> Vec<(u64, Want)> {
+    ///
+    /// `room(peer)` is how many parts this leaf can verify from `peer`
+    /// right now (its verification bucket's tokens): a round asks one
+    /// peer for no more than that, over all streams (slice 8). On an
+    /// ESP32 (64 verifications a second) a round asking for 4 × 64 parts
+    /// drew answers the leaf then dropped unverified, round after round;
+    /// asking for what it can take keeps every answered part. A stream
+    /// with no room left waits, keeping its round, for the next tick.
+    pub fn due_wants(
+        &mut self,
+        now_ms: u64,
+        mut room: impl FnMut(u64) -> usize,
+    ) -> Vec<(u64, Want)> {
         let mut out = Vec::new();
+        let mut asked: BTreeMap<u64, usize> = BTreeMap::new();
         for (origin, repair) in &mut self.repair {
             if now_ms < repair.activity_ms.saturating_add(REPAIR_QUIET_MS)
                 || now_ms < repair.next_ask_ms
@@ -926,10 +977,17 @@ impl PartsStore {
             if wants.is_empty() {
                 continue;
             }
+            let used = asked.entry(repair.peer).or_insert(0);
+            let left = room(repair.peer).saturating_sub(*used);
+            let wants = trim_wants(wants, MAX_WANTS_PER_ROUND, left);
+            if wants.is_empty() {
+                continue;
+            }
             repair.first_ask_ms.get_or_insert(now_ms);
             repair.next_ask_ms = now_ms.saturating_add(1_000u64 << repair.attempts.min(16));
             repair.attempts = repair.attempts.saturating_add(1);
-            for want in wants.into_iter().take(MAX_WANTS_PER_ROUND) {
+            for want in wants {
+                *used += want.part_total();
                 self.counters.wants_sent += 1;
                 out.push((repair.peer, want));
             }

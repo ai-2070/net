@@ -89,8 +89,21 @@ pub const RELAY_PART_CACHE_BYTES: usize = 64 << 20;
 /// waits before asking for what is missing (§7).
 pub const REPAIR_QUIET_MS: u64 = 500;
 
+/// After a revision's repair rounds give up (every source said `NotHeld`,
+/// or the multi-part window passed), the first slow retry waits this
+/// long, doubling up to [`REPAIR_RETRY_MAX_MS`] while the stream stays
+/// quiet; any part or refresh of the stream starts a full round at once.
+/// Slice 8: waiting for the next part or refresh alone left a 200-node
+/// mesh at 1 % loss with stragglers until the 150 s keep-alive, and a
+/// 16-hop chain at 5 % loss incomplete after 120 s — a source that said
+/// `NotHeld` has usually repaired itself a second later.
+pub const REPAIR_RETRY_MS: u64 = 5_000;
+
+/// The longest wait between slow retries.
+pub const REPAIR_RETRY_MAX_MS: u64 = 30_000;
+
 /// Own parts sent back to back before a short pause (slice 5 pacing).
-const EMIT_CHUNK: usize = 16;
+pub(super) const EMIT_CHUNK: usize = 16;
 
 /// The pause between chunks of own parts.
 const EMIT_PAUSE: Duration = Duration::from_millis(2);
@@ -103,6 +116,48 @@ const EMIT_BURST: usize = (PART_VERIFY_BUDGET_PER_SEC / 2) as usize;
 /// receiver's per-session verification budget, with room for forwarded
 /// parts on the same session.
 const EMIT_RATE_PER_SEC: u64 = 1_500;
+
+/// Peers one broadcast of own parts sends to at once (slice 8). Each
+/// peer's send is paced on its own ([`Pacer`]); walked one after another,
+/// a large era to many peers held `announce_capabilities` for the sum of
+/// their pacing.
+pub(super) const BROADCAST_FAN_OUT: usize = 16;
+
+/// Paces a run of parts to ONE peer: a short pause every [`EMIT_CHUNK`]
+/// parts so the run does not overrun a socket buffer on the way, and past
+/// the first [`EMIT_BURST`] parts at most [`EMIT_RATE_PER_SEC`], under the
+/// receiver's per-session verification budget (decision 12). Used for
+/// this node's own parts (slice 5) and for late-attacher replay (slice
+/// 8: a replay of a large relay cache went out unpaced, and the attacher
+/// dropped everything past one second's verifications).
+pub(super) struct Pacer {
+    started: Instant,
+    sent: usize,
+}
+
+impl Pacer {
+    pub(super) fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            sent: 0,
+        }
+    }
+
+    /// Wait, if this run is ahead of its pace, before sending one more.
+    pub(super) async fn before_send(&mut self) {
+        let i = self.sent;
+        self.sent += 1;
+        if i > 0 && i.is_multiple_of(EMIT_CHUNK) {
+            let budgeted =
+                (i.saturating_sub(EMIT_BURST) as u64).saturating_mul(1_000) / EMIT_RATE_PER_SEC;
+            let due = self.started + Duration::from_millis(budgeted);
+            let wait = due
+                .saturating_duration_since(Instant::now())
+                .max(EMIT_PAUSE);
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
 
 /// Verified parts remembered for the pre-verification dedup.
 const PART_DEDUP_CAPACITY: usize = 1 << 17;
@@ -137,6 +192,9 @@ pub(super) type Tenant = ();
 pub struct CapabilityPartStats {
     /// `0x0C05` events received.
     pub parts_received: u64,
+    /// The bytes of those events (one count per part per link: what the
+    /// parts plane costs this node's inbound links).
+    pub part_bytes_received: u64,
     /// Parts that did not decode.
     pub parts_undecodable: u64,
     /// Parts refused before verification because they did not arrive on
@@ -195,6 +253,11 @@ pub struct CapabilityPartStats {
     pub cache_bytes: u64,
     /// Streams the relay part cache holds now.
     pub cache_streams: u64,
+    /// Entry body bytes the per-entry store holds now, over every origin
+    /// (each origin at most `EntryStoreLimits::max_bytes_per_origin`).
+    pub store_bytes: u64,
+    /// Per-origin union rebuilds the store has run (decision 7's cost).
+    pub union_rebuilds: u64,
     /// This node's own parts signed: eras, revisions and refreshes
     /// (slice 5; zero with `capability_parts` off).
     pub parts_signed: u64,
@@ -304,6 +367,15 @@ impl TokenBucket {
         } else {
             false
         }
+    }
+
+    /// Take up to `n` tokens at `now_ms`; how many were taken.
+    fn take_up_to(&mut self, rate: u32, now_ms: u64, n: usize) -> usize {
+        let mut taken = 0;
+        while taken < n && self.take(rate, now_ms) {
+            taken += 1;
+        }
+        taken
     }
 }
 
@@ -545,11 +617,33 @@ struct RepairState {
     /// Given up at this stream activity mark: wait for a newer one (the
     /// next part or refresh of the stream) before asking again.
     gave_up_at: Option<u64>,
+    /// After giving up with no stream activity since: not before this
+    /// monotonic millisecond (the slow retry).
+    resume_at_ms: u64,
+    /// Slow retries in a row with no stream activity between them.
+    idle_cycles: u32,
+    /// The stream's activity mark when the current rounds began: a part
+    /// or refresh since (an answer among them) starts them afresh.
+    round_activity: u64,
+    /// A round split over the source's serve budget: the highest part
+    /// number asked so far; the next ask continues past it.
+    asked_through: Option<u16>,
     /// Peers that answered `NotHeld` this round.
     excluded: Vec<u64>,
     /// How many rounds went to each source: the next round goes to the
     /// least-asked one, in source order.
     asked: HashMap<u64, u32>,
+}
+
+impl RepairState {
+    /// Stop asking until the stream moves or the slow retry is due.
+    fn give_up(&mut self, activity: u64, now_ms: u64) {
+        self.gave_up_at = Some(activity);
+        let wait = REPAIR_RETRY_MS
+            .saturating_mul(1 << self.idle_cycles.min(8))
+            .min(REPAIR_RETRY_MAX_MS);
+        self.resume_at_ms = now_ms.saturating_add(wait);
+    }
 }
 
 type RevisionKey = (StreamId, u64, u32);
@@ -616,6 +710,10 @@ struct Inner {
     /// Delivering peers per revision, first delivery first.
     deliverers: HashMap<RevisionKey, Vec<u64>>,
     repairs: HashMap<RevisionKey, RepairState>,
+    /// Per repair source, a mirror of the serve budget it answers this
+    /// node under ([`REPAIR_SERVE_BUDGET_PER_SEC`]): the repair client
+    /// asks a source for no more parts than it will answer (slice 8).
+    ask_buckets: HashMap<u64, TokenBucket>,
     /// The last monotonic millisecond any part or refresh of the stream
     /// was taken in.
     activity: HashMap<StreamId, u64>,
@@ -650,6 +748,16 @@ pub(crate) struct CapabilityParts {
     /// that predates parts would (it reads `0x0C00` only).
     #[cfg(any(test, feature = "fixtures"))]
     ignore_inbound: std::sync::atomic::AtomicBool,
+    /// Test seam: the probability, in parts per million, that an inbound
+    /// part or repair message is lost before this node sees it (link loss
+    /// on every link into the node, for the soak).
+    #[cfg(any(test, feature = "fixtures"))]
+    loss_per_million: std::sync::atomic::AtomicU32,
+    /// The seam's random state (splitmix64) and what it dropped.
+    #[cfg(any(test, feature = "fixtures"))]
+    loss_state: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "fixtures"))]
+    loss_dropped: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for CapabilityParts {
@@ -664,6 +772,53 @@ fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `wants` without the part numbers at or below `after`.
+fn wants_after(wants: Vec<Want>, after: Option<u16>) -> Vec<Want> {
+    let Some(after) = after else {
+        return wants;
+    };
+    wants
+        .into_iter()
+        .filter_map(|want| {
+            let ranges: Vec<net_wire::cap_part::PartRange> = want
+                .ranges
+                .iter()
+                .filter(|r| r.last > after)
+                .map(|r| net_wire::cap_part::PartRange::new(r.first.max(after + 1), r.last))
+                .collect();
+            Want::new(want.target, ranges).ok()
+        })
+        .collect()
+}
+
+/// `wants`, naming at most `max_parts` parts in all (the last range cut
+/// short).
+fn trim_wants(wants: Vec<Want>, max_parts: usize) -> Vec<Want> {
+    let mut left = max_parts;
+    let mut out = Vec::new();
+    for want in wants {
+        if left == 0 {
+            break;
+        }
+        let mut ranges = Vec::new();
+        for range in &want.ranges {
+            if left == 0 {
+                break;
+            }
+            let take = range.len().min(left);
+            left -= take;
+            ranges.push(net_wire::cap_part::PartRange::new(
+                range.first,
+                range.first.saturating_add((take - 1) as u16),
+            ));
+        }
+        if let Ok(want) = Want::new(want.target, ranges) {
+            out.push(want);
+        }
+    }
+    out
 }
 
 /// A copy of a cached part as this node sends it on: `hop_count` one
@@ -700,6 +855,7 @@ impl CapabilityParts {
                 cache: PartCache::new(cache_bytes),
                 deliverers: HashMap::new(),
                 repairs: HashMap::new(),
+                ask_buckets: HashMap::new(),
                 activity: HashMap::new(),
                 parts_origins: HashMap::new(),
                 direct_origins: HashSet::new(),
@@ -712,6 +868,12 @@ impl CapabilityParts {
             forward_drops: parking_lot::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "fixtures"))]
             ignore_inbound: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "fixtures"))]
+            loss_per_million: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(any(test, feature = "fixtures"))]
+            loss_state: std::sync::atomic::AtomicU64::new(unix_ms()),
+            #[cfg(any(test, feature = "fixtures"))]
+            loss_dropped: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -731,6 +893,8 @@ impl CapabilityParts {
         stats.cache_evictions = inner.cache.evictions;
         stats.cache_bytes = inner.cache.bytes as u64;
         stats.cache_streams = inner.cache.streams.len() as u64;
+        stats.store_bytes = inner.store.total_bytes() as u64;
+        stats.union_rebuilds = inner.store.counters().rebuilds;
         stats.parts_signed = emitted.parts_signed;
         stats.eras_started = emitted.eras_started;
         stats.revisions_emitted = emitted.revisions_emitted;
@@ -1100,6 +1264,9 @@ impl CapabilityParts {
         inner
             .serve_buckets
             .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
+        inner
+            .ask_buckets
+            .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
         let live: HashMap<StreamId, u64> = inner
             .receiver
             .streams()
@@ -1228,19 +1395,34 @@ impl Inner {
                 }
                 let state = self.repairs.entry(key).or_default();
                 if let Some(mark) = state.gave_up_at {
-                    if mark == activity {
+                    if mark == activity && now.mono_ms < state.resume_at_ms {
                         continue;
                     }
                     // The stream moved since (a part or a refresh): a new
-                    // round.
+                    // round at once. Still quiet: the slow retry is due — a
+                    // new round, from every source again.
+                    let idle_cycles = if mark == activity {
+                        state.idle_cycles.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    *state = RepairState {
+                        idle_cycles,
+                        ..RepairState::default()
+                    };
+                }
+                if state.attempts > 0 && state.round_activity != activity {
+                    // The stream moved while rounds were under way (an
+                    // answer, a new part, a refresh): what is still missing
+                    // gets a fresh round, at once.
                     *state = RepairState::default();
                 }
                 if now.mono_ms < state.next_at_ms {
                     continue;
                 }
-                let started = *state.started_ms.get_or_insert(now.mono_ms);
+                let started = state.started_ms.unwrap_or(now.mono_ms);
                 if state.attempts > 0 && now.mono_ms.saturating_sub(started) >= window {
-                    state.gave_up_at = Some(activity);
+                    state.give_up(activity, now.mono_ms);
                     continue;
                 }
                 // Sources (§7): the peers that delivered parts of this
@@ -1274,12 +1456,42 @@ impl Inner {
                 else {
                     // Every source said `NotHeld` (or there is none): wait
                     // for the stream's next part or refresh.
-                    state.gave_up_at = Some(activity);
+                    state.give_up(activity, now.mono_ms);
                     continue;
                 };
-                for want in wants.iter().filter(|w| {
-                    w.target.era == revision.era && w.target.revision == revision.revision
-                }) {
+                // Ask the source for no more than its serve budget will
+                // answer (slice 8): a source answers parts past it with
+                // nothing at all, and a revision whose answers never come
+                // gives up for a whole keep-alive. A revision with no room
+                // this pass keeps its round for a later one.
+                let wanted: Vec<Want> = wants
+                    .iter()
+                    .filter(|w| {
+                        w.target.era == revision.era && w.target.revision == revision.revision
+                    })
+                    .cloned()
+                    .collect();
+                let wanted = wants_after(wanted, state.asked_through);
+                let total: usize = wanted.iter().map(Want::part_total).sum();
+                let room = self
+                    .ask_buckets
+                    .entry(peer)
+                    .or_insert_with(|| TokenBucket::full(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms))
+                    .take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms, total);
+                if room == 0 {
+                    continue;
+                }
+                if state.started_ms.is_none() {
+                    state.started_ms = Some(now.mono_ms);
+                    state.round_activity = activity;
+                }
+                let asking = trim_wants(wanted, room);
+                state.asked_through = asking
+                    .iter()
+                    .filter_map(|w| w.ranges.last().map(|r| r.last))
+                    .max()
+                    .or(state.asked_through);
+                for want in &asking {
                     // The answers must not be dropped as duplicates of
                     // parts this node once held (a partial entry that
                     // expired marks its parts missing again).
@@ -1297,6 +1509,13 @@ impl Inner {
                     }
                     out.push((peer, want.clone()));
                 }
+                // An attempt or a back-off only once the whole revision has
+                // been asked for: a trimmed ask continues with the rest as
+                // soon as there is room.
+                if room < total {
+                    continue;
+                }
+                state.asked_through = None;
                 state.attempts += 1;
                 *state.asked.entry(peer).or_insert(0) += 1;
                 let backoff = REPAIR_QUIET_MS
@@ -1319,10 +1538,13 @@ impl MeshNode {
     /// `from_node`. See the module docs for the order of checks.
     pub(super) fn handle_capability_part(payload: &[u8], from_node: u64, ctx: &DispatchCtx) {
         let parts = &ctx.capability_parts;
-        if parts.ignores_inbound() {
+        if parts.ignores_inbound() || parts.lost_on_the_link() {
             return;
         }
-        parts.count(|s| s.parts_received += 1);
+        parts.count(|s| {
+            s.parts_received += 1;
+            s.part_bytes_received += payload.len() as u64;
+        });
         // A part rides an authenticated session: the verification budget
         // is per session, and a direct part binds to its session peer.
         if from_node == 0 {
@@ -1441,7 +1663,7 @@ impl MeshNode {
     /// cache, or a `NotHeld` answer to one of its own.
     pub(super) fn handle_capability_repair(payload: &[u8], from_node: u64, ctx: &DispatchCtx) {
         let parts = &ctx.capability_parts;
-        if from_node == 0 || parts.ignores_inbound() {
+        if from_node == 0 || parts.ignores_inbound() || parts.lost_on_the_link() {
             return;
         }
         #[cfg(feature = "webrtc")]
@@ -1548,10 +1770,16 @@ impl MeshNode {
         }) else {
             return;
         };
+        // Paced like this node's own parts: a relay holding many origins'
+        // eras otherwise sends the whole cache at once, past the
+        // attacher's verification budget (slice 8).
+        let mut pacer = Pacer::new();
         for event in events {
+            pacer.before_send().await;
             send_subprotocol_event(sink, &recipient, SUBPROTOCOL_CAPABILITY_PART, event).await;
         }
         if let Some(beacon) = beacon {
+            pacer.before_send().await;
             let len = beacon.len() as u64;
             if send_subprotocol_event(sink, &recipient, SUBPROTOCOL_CAPABILITY_PART, beacon).await {
                 parts.note_parts_sent(1, len);
@@ -1760,18 +1988,10 @@ impl MeshNode {
         if parts.is_empty() {
             return;
         }
-        let started = Instant::now();
+        let mut pacer = Pacer::new();
         let (mut sent, mut bytes) = (0u64, 0u64);
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 && i % EMIT_CHUNK == 0 {
-                let budgeted =
-                    (i.saturating_sub(EMIT_BURST) as u64).saturating_mul(1_000) / EMIT_RATE_PER_SEC;
-                let due = started + Duration::from_millis(budgeted);
-                let wait = due
-                    .saturating_duration_since(Instant::now())
-                    .max(EMIT_PAUSE);
-                tokio::time::sleep(wait).await;
-            }
+        for part in parts {
+            pacer.before_send().await;
             // The forward-drop seam covers this node's own sends too, so a
             // witness can lose one of its parts on the first link.
             #[cfg(any(test, feature = "fixtures"))]
@@ -1827,6 +2047,28 @@ impl MeshNode {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Test seam: lose each inbound capability part and repair message
+    /// with probability `per_million` / 1,000,000 before this node sees
+    /// it — uniform link loss on every link into this node. 0 turns it
+    /// off. For the soak (`tests/capability_parts_soak.rs`).
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn set_capability_part_loss_for_test(&self, per_million: u32) {
+        self.capability_parts
+            .loss_per_million
+            .store(per_million, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test seam: how many inbound parts and repair messages the loss
+    /// seam has dropped.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn capability_part_losses_for_test(&self) -> u64 {
+        self.capability_parts
+            .loss_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Test seam: do not forward part `part_number` of `origin`'s
     /// `revision` the next time it would be (once), so a link loses
     /// exactly that part. With `origin` this node's own id, its own next
@@ -1856,6 +2098,35 @@ impl CapabilityParts {
 
     #[cfg(not(any(test, feature = "fixtures")))]
     fn ignores_inbound(&self) -> bool {
+        false
+    }
+
+    /// Whether the loss seam loses this inbound message.
+    #[cfg(any(test, feature = "fixtures"))]
+    fn lost_on_the_link(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let p = self.loss_per_million.load(Ordering::Relaxed);
+        if p == 0 {
+            return false;
+        }
+        // splitmix64 over a shared counter: cheap, lock-free, and good
+        // enough to spread losses uniformly over a soak's parts.
+        let mut z = self
+            .loss_state
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let lost = z % 1_000_000 < u64::from(p);
+        if lost {
+            self.loss_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        lost
+    }
+
+    #[cfg(not(any(test, feature = "fixtures")))]
+    fn lost_on_the_link(&self) -> bool {
         false
     }
 

@@ -41,6 +41,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Capability announcement parts — the soak (slice 8 of
+  # CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md). NOT a netns scenario:
+  # the plan named natsim, but natsim models two to four hosts behind real
+  # NAT gateways and cannot shape a 50- or 200-node mesh, so the soak is
+  # `tests/capability_parts_soak.rs` — real MeshNodes on loopback UDP in one
+  # process, link loss injected by a fixtures seam. It lives here because
+  # it is the network-scale soak this workflow is for, and it runs nightly
+  # and on demand only (never on a PR: ~10 min of scenarios on top of an
+  # optimized build). Its CI-sized smoke is pinned in ci.yml
+  # (`Capability parts soak (smoke)`). The numbers it prints (`SOAK ...`
+  # lines) are what docs/internal/performance/CAPABILITY_ENTRY_PARTS_SOAK.md
+  # records; every scenario also asserts convergence, so a regression in
+  # repair, replay or fan-out fails the job.
+  #
+  # The `soak` profile is release without LTO (the release profile's fat
+  # LTO + one codegen unit costs a quarter hour for no difference to these
+  # numbers) and unwinding, as a test harness needs.
+  capability-parts-soak:
+    name: Capability parts soak (loopback, no netns)
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: net/crates/net
+
+      - name: Run the soak scenarios
+        working-directory: net/crates/net
+        run: |
+          set -o pipefail
+          SOAK_PROFILE=(--config 'profile.soak.inherits="release"'
+            --config 'profile.soak.lto=false'
+            --config 'profile.soak.codegen-units=16'
+            --config 'profile.soak.panic="unwind"'
+            --profile soak)
+          cargo test "${SOAK_PROFILE[@]}" --features fixtures --test capability_parts_soak \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/soak.log
+          echo "=== measurements"
+          grep -a '^SOAK\|^test .*SOAK' /tmp/soak.log || true
+
   natsim:
     name: netns NAT scenario matrix
     # Pinned, not ubuntu-latest: Playwright cannot install its browsers on

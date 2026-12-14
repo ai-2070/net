@@ -1363,6 +1363,12 @@ impl EntryStore {
         self.counters
     }
 
+    /// The body bytes held, over every origin (what the per-origin budget
+    /// [`EntryStoreLimits::max_bytes_per_origin`] charges).
+    pub fn total_bytes(&self) -> usize {
+        self.origins.values().map(|o| o.bytes).sum()
+    }
+
     /// Add or replace one entry of `origin`, asserted at `assertion`.
     ///
     /// `owner` is the ownership projection of a `node` entry, from

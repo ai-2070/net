@@ -68,7 +68,9 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 > `NotHeld` (what the holder holds instead): any holder answers a `Want`
 > from its cache, at most 256 parts a second per peer, because the parts
 > are signed. A receiver asks 500 ms after a revision's last part arrived,
-> from the peers that delivered it first, then the origin. During the
+> from the peers that delivered it first, then the origin, asking each for
+> no more than that 256/s answers, and after its rounds give up it retries
+> slowly (5 s, doubling to 30 s). During the
 > transition release a node still reads `0x0C00`, but not from an origin
 > whose parts it has verified. Nothing sends `0x0C05` before slice 5, and
 > then only behind `MeshNodeConfig::capability_parts` (off by default).

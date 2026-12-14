@@ -1564,6 +1564,20 @@ jobs:
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 
+      # Capability parts soak, CI size (slice 8): `tests/capability_parts_soak.rs`
+      # runs only its non-ignored smoke here — a 10-node mesh with 5 % loss on
+      # every link, one origin's ~200-part era, every node completing it by
+      # repair with the resent parts a small fraction of the link traffic.
+      # The scenarios themselves (50/200 nodes, 16 hops, churn, late
+      # attachers, fan-out) are `#[ignore]`d and run nightly in natsim.yml's
+      # `capability-parts-soak` job. Same `default + fixtures` graph as the
+      # step above (the loss seam is fixtures-gated): no extra compile.
+      - name: Capability parts soak (smoke)
+        if: ${{ !cancelled() }}
+        run: >
+          cargo nextest run --no-fail-fast --no-tests=fail --retries 0
+          --features fixtures --test capability_parts_soak
+
   # --- Family B: NAT traversal + port mapping + RedEX ------------------
   integration-nat-redex:
     name: Integration — NAT traversal, port mapping, RedEX

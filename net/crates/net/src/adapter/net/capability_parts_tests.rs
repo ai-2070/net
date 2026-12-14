@@ -461,18 +461,23 @@ fn the_repair_client_waits_for_quiet_then_asks_each_source_in_order() {
         wants.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
         vec![origin]
     );
-    // Every source said NotHeld: wait for the stream to move.
+    // Every source said NotHeld: give up — until the slow retry (slice 8),
+    // 5 s later, which asks every source again from the first.
     parts.note_not_held(origin, &not_held(era), at(1_550));
     assert!(parts
         .housekeeping(at(1_560), &fold, &has_origin, false)
         .wants
         .is_empty());
     assert!(parts
-        .housekeeping(at(30_000), &fold, &has_origin, false)
+        .housekeeping(at(6_500), &fold, &has_origin, false)
         .wants
         .is_empty());
+    let wants = parts
+        .housekeeping(at(6_600), &fold, &has_origin, false)
+        .wants;
+    assert_eq!(wants.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![11]);
     // A refresh from the origin (the next keep-alive) starts a new round
-    // after its quiet period.
+    // after its quiet period, whatever the rounds were doing.
     let mut refresh = header(&kp, era, 0, 0, 3);
     refresh.expiry += 60;
     feed(&parts, origin, &refresh_part(&kp, &refresh), at(31_000));
@@ -486,26 +491,41 @@ fn the_repair_client_waits_for_quiet_then_asks_each_source_in_order() {
     assert_eq!(wants.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![11]);
 }
 
+/// Slice 8 changed the end of the rounds: once the window from the first
+/// round has passed with the part still missing, the revision is asked
+/// for again by a SLOW retry — 5 s, then 10 s, 20 s, capped at 30 s, while
+/// the stream stays quiet — not only after the stream's next part or
+/// refresh (up to a whole keep-alive, 150 s).
+///
+/// Inverse: no slow retry — nothing after the window until a refresh.
 #[test]
-fn the_repair_client_backs_off_to_the_window_then_waits_for_the_next_refresh() {
+fn the_repair_client_backs_off_to_the_window_then_retries_slowly() {
     let kp = EntityKeypair::generate();
     let parts = CapabilityParts::new();
     let fold = new_fold();
     one_part_lost(&kp, &parts);
     let mut rounds = Vec::new();
     let mut t = 1_000;
-    while t <= 20_000 {
+    while t <= 60_000 {
         for (peer, _) in parts.housekeeping(at(t), &fold, &no_session, false).wants {
             rounds.push((t, peer));
         }
         t += 50;
     }
     // Rounds at 1.5 s, then backing off (1 s, 2 s, ...), alternating the
-    // two deliverers, and none once the 5 s window from the first is past.
+    // two deliverers. The next round would be due at 8.5 s, past the 5 s
+    // window from the first: they give up there, and retry slowly — 5 s
+    // later (13.5 s) a new cycle of three rounds, giving up at 20.5 s;
+    // 10 s later (30.5 s) another, giving up at 37.5 s; 20 s later
+    // (57.5 s) another.
     let times: Vec<u64> = rounds.iter().map(|(t, _)| *t).collect();
-    assert_eq!(times, vec![1_500, 2_500, 4_500]);
     assert_eq!(
-        rounds.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+        times,
+        vec![1_500, 2_500, 4_500, 13_500, 14_500, 16_500, 30_500, 31_500, 33_500, 57_500, 58_500],
+        "{rounds:?}"
+    );
+    assert_eq!(
+        rounds.iter().take(3).map(|(_, p)| *p).collect::<Vec<_>>(),
         vec![11, 12, 11]
     );
     // The answer lands: nothing more to ask, and the state is dropped.
@@ -514,10 +534,10 @@ fn the_repair_client_backs_off_to_the_window_then_waits_for_the_next_refresh() {
         &header(&kp, era_of(&parts, kp.node_id()), 0, 1, 3),
         &[tool_entry("t1")],
     );
-    let ingest = feed(&parts, 11, &p1, at(20_100)).expect("a re-requested part is admitted");
+    let ingest = feed(&parts, 11, &p1, at(60_100)).expect("a re-requested part is admitted");
     assert_eq!(ingest.verdict, PartVerdict::Accepted);
     assert!(parts
-        .housekeeping(at(21_000), &fold, &no_session, false)
+        .housekeeping(at(61_000), &fold, &no_session, false)
         .wants
         .is_empty());
     assert!(parts.inner.lock().repairs.is_empty());
@@ -617,4 +637,50 @@ fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own()
     assert!(a_beacon.is_refresh(), "the latest refresh is the beacon");
     // A tenant filter that refuses everything sends nothing.
     assert!(parts.replay_for(99, false, &|_| false).is_empty());
+}
+
+/// Slice 8: a repair round asks one source for no more parts than that
+/// source's serve budget ([`REPAIR_SERVE_BUDGET_PER_SEC`]) answers — it
+/// answers past it with nothing at all, and a revision whose answers never
+/// come waited out a whole keep-alive. A revision 600 parts short asks for
+/// 256 in its first round and the rest as the budget refills, without
+/// spending its rounds' back-off on asks the source would drop.
+///
+/// Inverse: ask for every missing part at once — the first round names
+/// all 599.
+#[test]
+fn a_round_asks_a_source_for_no_more_than_its_serve_budget() {
+    let kp = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let era = era();
+    // Revision 0 has 600 parts; only part 0 arrived (from peer 11).
+    let p0 = records_part(&kp, &header(&kp, era, 0, 0, 600), &[node_entry()]);
+    feed(&parts, 11, &p0, at(1_000));
+    let asked =
+        |wants: &[(u64, Want)]| -> usize { wants.iter().map(|(_, w)| w.part_total()).sum() };
+    let first = parts
+        .housekeeping(at(1_500), &fold, &no_session, false)
+        .wants;
+    assert!(first.iter().all(|(p, _)| *p == 11));
+    assert_eq!(
+        asked(&first),
+        REPAIR_SERVE_BUDGET_PER_SEC as usize,
+        "one second's serve budget, not all 599: {first:?}"
+    );
+    // Half a second later the mirror bucket holds half a second's worth:
+    // the rest of the revision is asked for as it refills, not after a
+    // back-off.
+    let second = parts
+        .housekeeping(at(2_000), &fold, &no_session, false)
+        .wants;
+    assert_eq!(asked(&second), REPAIR_SERVE_BUDGET_PER_SEC as usize / 2);
+    let mut total = asked(&first) + asked(&second);
+    let mut t = 2_000;
+    while total < 599 && t < 4_000 {
+        t += 50;
+        total += asked(&parts.housekeeping(at(t), &fold, &no_session, false).wants);
+    }
+    assert_eq!(total, 599, "every missing part asked for once");
+    assert!(t <= 3_400, "at the serve budget's pace: done at {t} ms");
 }

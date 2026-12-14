@@ -545,10 +545,12 @@ fn the_repair_client_asks_the_deliverer_after_the_quiet_period() {
     ingest_all(&mut store, RELAY, &kept, now_at(1_000));
 
     assert!(
-        store.due_wants(1_000 + REPAIR_QUIET_MS - 1).is_empty(),
+        store
+            .due_wants(1_000 + REPAIR_QUIET_MS - 1, |_| usize::MAX)
+            .is_empty(),
         "quiet first"
     );
-    let wants = store.due_wants(1_000 + REPAIR_QUIET_MS);
+    let wants = store.due_wants(1_000 + REPAIR_QUIET_MS, |_| usize::MAX);
     assert_eq!(wants.len(), 1);
     let (peer, want) = &wants[0];
     assert_eq!(*peer, RELAY, "the deliverer is asked");
@@ -556,13 +558,22 @@ fn the_repair_client_asks_the_deliverer_after_the_quiet_period() {
     assert_eq!(want.part_total(), 1, "exactly the lost part: {want:?}");
     assert!(want.wants(1));
     assert!(
-        store.due_wants(1_000 + REPAIR_QUIET_MS + 999).is_empty(),
+        store
+            .due_wants(1_000 + REPAIR_QUIET_MS + 999, |_| usize::MAX)
+            .is_empty(),
         "backs off a second"
     );
-    assert_eq!(store.due_wants(1_000 + REPAIR_QUIET_MS + 1_000).len(), 1);
+    assert_eq!(
+        store
+            .due_wants(1_000 + REPAIR_QUIET_MS + 1_000, |_| usize::MAX)
+            .len(),
+        1
+    );
     assert!(
         store
-            .due_wants(1_000 + REPAIR_QUIET_MS + MULTIPART_WINDOW_MS)
+            .due_wants(1_000 + REPAIR_QUIET_MS + MULTIPART_WINDOW_MS, |_| {
+                usize::MAX
+            })
             .is_empty(),
         "gives up after the window"
     );
@@ -574,7 +585,7 @@ fn the_repair_client_asks_the_deliverer_after_the_quiet_period() {
         now_at(1_000 + MULTIPART_WINDOW_MS + REPAIR_QUIET_MS),
     );
     assert!(store.is_complete(origin.id()));
-    assert!(store.due_wants(u64::MAX / 2).is_empty());
+    assert!(store.due_wants(u64::MAX / 2, |_| usize::MAX).is_empty());
 }
 
 #[test]
@@ -659,4 +670,166 @@ fn a_refresh_extends_a_parts_origins_freshness() {
         .get_at_nanos(origin.id(), second_expiry_ns - 1)
         .is_some());
     assert!(store.get_at_nanos(origin.id(), second_expiry_ns).is_none());
+}
+
+// =============================================================================
+// Slice 8: an ESP32 receiving a large anchor era (a modelled link)
+// =============================================================================
+
+/// What one run of [`simulate_embedded_receiver`] measured.
+#[derive(Debug, Clone, Copy)]
+struct ModelRun {
+    /// Virtual ms from the first push until the stream was complete.
+    complete_ms: Option<u64>,
+    /// Parts the anchor put on the link: the push plus every answer.
+    anchor_sent: u64,
+    /// Parts the leaf dropped unverified over its verification budget.
+    dropped_over_budget: u64,
+    /// Signatures the leaf verified.
+    verified: u64,
+    /// `Want`s the leaf sent.
+    wants: u64,
+}
+
+/// A native anchor pushing its whole era of `parts` to an `embedded`
+/// leaf session, in VIRTUAL time, then answering the leaf's `Want`s.
+///
+/// The leaf side is the real code, in `LeafNode::ingest_capability_part`'s
+/// order: the pre-verification dedup ([`PartsStore::is_duplicate`]), the
+/// per-peer verification [`TokenBucket`] at `verify_rate`, the
+/// signature ([`verify_decoded`]), [`PartsStore::ingest`]; and
+/// `tick_capability_parts`' order every `tick_ms`: [`PartsStore::tick`],
+/// then [`PartsStore::due_wants`] with the bucket's tokens as the round's
+/// part budget. The anchor and the link are a MODEL: the native push
+/// pacing (16 parts per 2 ms, `send_own_parts`), the native serve budget
+/// (256 parts/s per peer, answered at once, `send_capability_events`), a
+/// fixed `rtt_ms`, no loss.
+fn simulate_embedded_receiver(
+    parts: &[Vec<u8>],
+    verify_rate: u64,
+    rtt_ms: u64,
+    tick_ms: u64,
+    limit_ms: u64,
+) -> ModelRun {
+    const ANCHOR: u64 = 0xA0C4_0000_0000_0001;
+    let mut store = PartsStore::with_profile(ReceiverProfile::EMBEDDED);
+    let mut verify = TokenBucket::new(verify_rate, 0);
+    let mut serve = TokenBucket::new(REPAIR_SERVE_BUDGET_PER_SEC, 0);
+    // Arrivals at the leaf, by virtual ms: part indices.
+    let mut arrivals: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for i in 0..parts.len() {
+        let at = rtt_ms / 2 + (i as u64 / 16) * 2;
+        arrivals.entry(at).or_default().push(i);
+    }
+    let origin = verify_part(&parts[0]).expect("verify").0;
+    let mut run = ModelRun {
+        complete_ms: None,
+        anchor_sent: parts.len() as u64,
+        dropped_over_budget: 0,
+        verified: 0,
+        wants: 0,
+    };
+    let mut changes = Vec::new();
+    let mut t = 0u64;
+    while t <= limit_ms {
+        let now = now_at(t);
+        if let Some(batch) = arrivals.remove(&t) {
+            for i in batch {
+                let part = Part::decode(&parts[i]).expect("decode");
+                if store.is_duplicate(origin, &part) {
+                    continue;
+                }
+                if !verify.take(t) {
+                    run.dropped_over_budget += 1;
+                    continue;
+                }
+                verify_decoded(&part).expect("verify");
+                run.verified += 1;
+                store.ingest(ANCHOR, origin, &part, now, true, &mut changes);
+            }
+        }
+        if store.is_complete(origin) {
+            run.complete_ms = Some(t);
+            break;
+        }
+        if t.is_multiple_of(tick_ms) {
+            store.tick(now, &mut changes);
+            let budget = verify.available(t) as usize;
+            for (_, want) in store.due_wants(t, |_| budget) {
+                run.wants += 1;
+                // The anchor answers on arrival, from its own era.
+                let at_anchor = t + rtt_ms / 2;
+                for (i, _) in parts.iter().enumerate() {
+                    if want.wants(i as u16) && serve.take(at_anchor) {
+                        run.anchor_sent += 1;
+                        arrivals.entry(t + rtt_ms).or_default().push(i);
+                    }
+                }
+            }
+        }
+        t += 1;
+    }
+    run
+}
+
+/// An anchor's era of `tools` one-part tool entries plus its `node` entry.
+fn anchor_era(tools: usize) -> Vec<Vec<u8>> {
+    let mut origin = Origin::new(0xE5);
+    let mut entries = vec![node_entry(
+        &["rtc-anchor"],
+        Some([7; 32]),
+        Some("1.2.3.4:5"),
+    )];
+    entries.extend((0..tools).map(|i| tool_entry(&format!("tool{i:05}"), true, 800)));
+    origin.emit(&entries)
+}
+
+/// **Slice 8: an ESP32 repairs a large anchor era within its verification
+/// budget, without the anchor resending what it would drop.** A native
+/// anchor pushes its era at the native pacing (16 parts / 2 ms) — two
+/// orders above the `embedded` verification budget (64/s) — so the
+/// leaf verifies one second's burst and drops the rest unverified. It
+/// then repairs by `Want`, each round asking for no more parts than its
+/// bucket can verify when they arrive.
+///
+/// Measured on the model (see [`simulate_embedded_receiver`], recorded in
+/// `CAPABILITY_ENTRY_PARTS_SOAK.md`): without the round cap, every round
+/// asked for up to 4 × 64 parts, the anchor sent them, and the leaf
+/// dropped all but the few tokens it had — the anchor resent several
+/// times the era to converge.
+///
+/// Inverse: ignore the budget in `due_wants` — the anchor's resends
+/// pass the bound below.
+#[test]
+fn an_embedded_leaf_repairs_a_large_anchor_era_within_its_verification_budget() {
+    for tools in [200, 1_000] {
+        let parts = anchor_era(tools);
+        let run = simulate_embedded_receiver(&parts, 64, 40, 50, 600_000);
+        std::println!(
+            "SOAK esp32-model tools={tools} parts={} complete_ms={:?} anchor_sent={} \
+             dropped_over_budget={} verified={} wants={}",
+            parts.len(),
+            run.complete_ms,
+            run.anchor_sent,
+            run.dropped_over_budget,
+            run.verified,
+            run.wants,
+        );
+        let n = parts.len() as u64;
+        let complete = run.complete_ms.expect("the era completed");
+        // At most what the push dropped is resent again (plus a margin
+        // for the parts in flight when a round's tokens were counted).
+        let first_burst_drops = n.saturating_sub(64);
+        assert!(
+            run.anchor_sent <= n + first_burst_drops + n / 10,
+            "the anchor resent too much: {run:?}"
+        );
+        // Converges near the budget's rate: n parts at 64/s, plus the
+        // quiet periods.
+        assert!(
+            complete <= n * 1_000 / 64 * 2 + 5_000,
+            "too slow for the budget: {run:?}"
+        );
+        assert_eq!(run.verified, n, "every part verified once: {run:?}");
+    }
 }

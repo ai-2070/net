@@ -1807,7 +1807,17 @@ impl LeafNode {
         let mut changes = Vec::new();
         self.announcements.parts_mut().tick(at, &mut changes);
         self.push_parts_changes(changes);
-        for (peer, want) in self.announcements.parts_mut().due_wants(at.mono_ms) {
+        // A round asks each peer for no more parts than its verification
+        // bucket can take when they arrive (slice 8).
+        let buckets = &self.part_verify_budget;
+        let room = |peer: NodeId| {
+            buckets
+                .get(&peer)
+                .map_or(PART_VERIFY_BUDGET_PER_SEC, |b| b.available(at.mono_ms))
+                as usize
+        };
+        let wants = self.announcements.parts_mut().due_wants(at.mono_ms, room);
+        for (peer, want) in wants {
             let Ok(message) = RepairMessage::Want(want).encode() else {
                 continue;
             };
