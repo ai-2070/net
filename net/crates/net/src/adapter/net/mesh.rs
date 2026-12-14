@@ -1271,6 +1271,11 @@ type RtcSignalInput = tokio::sync::mpsc::Receiver<(u64, super::rtc::RtcSignalMsg
 #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
 type RtcSignalTap = Arc<parking_lot::Mutex<Vec<(u64, super::rtc::RtcSignalMsg)>>>;
 
+/// Test-only hook run on the native responder just before its `Answer`
+/// is published (NRTC-03's witness).
+#[cfg(all(test, feature = "webrtc"))]
+type RtcAnswerHook = Arc<dyn Fn(super::rtc::RtcPeerId) + Send + Sync>;
+
 /// Is this RTC datagram something `dispatch_packet` can act on?
 ///
 /// The RTC path must admit **exactly** the outer formats the shared
@@ -13666,7 +13671,7 @@ pub struct MeshNode {
     /// `Answer` is published, with the RTC endpoint the dialog uses
     /// (NRTC-03's witness reads the early inbox at that instant).
     #[cfg(all(test, feature = "webrtc"))]
-    rtc_answer_hook: parking_lot::Mutex<Option<Arc<dyn Fn(super::rtc::RtcPeerId) + Send + Sync>>>,
+    rtc_answer_hook: parking_lot::Mutex<Option<RtcAnswerHook>>,
     /// OLB-2B.3c step 2: the node's ONE session/direct-state projection and the
     /// generation ordering it. Every session transition republishes through
     /// this handle and then invalidates the pools the republication superseded;
