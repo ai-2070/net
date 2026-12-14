@@ -14,6 +14,15 @@ missing method at the call site rather than at install time. Unlike
 `@net-mesh/sdk`, this package never depends on `@net-mesh/core` — see
 the README on why it is a sibling package rather than a sub-path.
 
+## Unreleased — store fixes from the 2026-11-14 audit (Mediums H1, H2)
+
+- **One dead replica no longer silences the others.** A host sends each
+  replica's frames on a chain of its own. Before, the first replica whose
+  sends failed for good aborted every commit's batch, and the replicas
+  behind it missed every update until its lease ran out. A failed frame,
+  and that replica's frames after it in the same batch, are counted
+  `send-failed` (once per frame, where it used to be once per batch).
+
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
 - **`joinWorld` announces the player.** A browser host refuses a relayed

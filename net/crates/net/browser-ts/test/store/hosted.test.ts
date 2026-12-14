@@ -2129,6 +2129,40 @@ describe('a commit reaches every installed view', () => {
     expect(net.kinds(CALLER_NODE)).toContain('man');
     expect(Object.keys(joined.getState().crew)).toHaveLength(900);
   });
+
+  it('reaches a healthy replica behind one whose transport is dead (STORE-03)', async () => {
+    // The first replica to join vanishes without a goodbye, and every
+    // send to it now fails for a reason no reopen repairs. Its frame
+    // comes first in every commit's batch; the one behind it must
+    // still be told.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    const second = joinStore<Ship, Actions, Inputs>({
+      definition: ship,
+      transport: net.node(OTHER_NODE),
+      host: HOST_NODE,
+      audience: ['crew'],
+      key: 'bob',
+      maxEventBytes: MAX_EVENT_BYTES,
+      now: time.now,
+      schedule: time.schedule,
+    });
+    await second.ready();
+    net.failPermanently(HOST_NODE, CALLER_NODE);
+
+    host.setState({ ...FULL, hull: 4 });
+    await flush(20);
+    host.setState({ ...FULL, hull: 3 });
+    await flush(20);
+
+    expect(net.deltas(OTHER_NODE)).toHaveLength(2);
+    expect(second.getState().hull).toBe(3);
+    expect(second.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    // The dead one's losses are counted, one per frame.
+    expect(host.counters()['send-failed']).toBe(2);
+    await second.close();
+    await joined.close();
+  });
 });
 
 describe('the host’s own surface', () => {

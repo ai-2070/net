@@ -515,59 +515,93 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
     return tracked;
   }
 
+  /**
+   * Send one batch: every recipient on its own (STORE-03).
+   *
+   * A commit's batch names every installed handle, and it used to go
+   * out as one sequential loop that rethrew the first permanent
+   * failure. So one replica that vanished without a goodbye — the
+   * first to join, its sends now failing for good — aborted every
+   * commit before the frames of the replicas behind it: they missed
+   * every update while the owner had already advanced their
+   * revisions, until the dead one's lease ran out. Each recipient's
+   * frames now go out in order on a chain of their own, and a failure
+   * ends that recipient's chain alone. Its frames after the failed
+   * one are not sent — a later frame over a missing one is a gap, and
+   * order is the one thing a replica relies on — and each is counted
+   * `send-failed`.
+   */
   async function emit(out: readonly Outbound[]): Promise<void> {
+    const byPeer = new Map<string, Outbound[]>();
     for (const frame of out) {
+      const frames = byPeer.get(frame.peer);
+      if (frames === undefined) byPeer.set(frame.peer, [frame]);
+      else frames.push(frame);
+    }
+    await Promise.all([...byPeer.values()].map(frames => emitTo(frames)));
+  }
+
+  /** One recipient's frames, in order; a failure ends this chain only. */
+  async function emitTo(frames: readonly Outbound[]): Promise<void> {
+    for (let i = 0; i < frames.length; i += 1) {
       if (closed) return;
-      const payload = encoder.encode(frame.frame);
-      const stream = await replyStream(frame.peer);
+      const frame = frames[i]!;
       try {
-        await stream.send(payload);
-      } catch (error) {
-        // CLOSURE WINS OVER A LATE REJECTION. The rejection arrives
-        // after an await, so `close()` can have happened in between:
-        // reopening then revives a closed store's transport — a new
-        // stream stays open and the frame is DELIVERED, which a
-        // review probe measured on both sides (opens 1 → 2, delta
-        // applied at a receiver after the host had closed).
-        if (closed) return;
-        // Reopen for the stale-handle refusal and nothing else: see
-        // `isStaleStream`. A permanent failure that reopened per
-        // frame consumed a stream handle per frame.
-        if (!isStaleStream(error)) throw error;
-        // A HELD STREAM HANDLE DOES NOT SURVIVE ITS SESSION.
-        //
-        // When a pair is promoted from relayed to direct (§9 step 4)
-        // the session is REPLACED, and every stream opened on the
-        // predecessor is refused: "stale stream handle: opened on
-        // incarnation N … reopen the stream". A store that cached
-        // one therefore stopped delivering the moment its pair got
-        // better — silently, because the send is a promise nobody
-        // awaited. Measured: the Stage 7 direct-path witness
-        // promoted the pair, the anchor's per-pair counter went
-        // exactly flat, and the replica never saw the commit.
-        //
-        // So a failed send drops the handle and reopens ONCE. Not a
-        // retry loop: if the second attempt fails the failure is
-        // real and belongs to the caller.
-        // ONE reopen per peer per failure generation. `emit` runs
-        // fire-and-forget once per dispatched frame, so on a session
-        // replacement several emits to one peer fail at once — and
-        // the first version had the second failure delete the
-        // in-flight promise the first reopen registered, opening a
-        // SECOND reply stream for the same peer, orphaning the loser
-        // and fencing the derived id on the real leaf.
-        if (replies.get(frame.peer) === stream) {
-          replies.delete(frame.peer);
-          pendingReplies.delete(frame.peer);
-          dropped['reopened-stream'] = (dropped['reopened-stream'] ?? 0) + 1;
-          try {
-            stream.close();
-          } catch {
-            // Already gone; the point was not to leave it open.
+        const payload = encoder.encode(frame.frame);
+        const stream = await replyStream(frame.peer);
+        try {
+          await stream.send(payload);
+        } catch (error) {
+          // CLOSURE WINS OVER A LATE REJECTION. The rejection arrives
+          // after an await, so `close()` can have happened in between:
+          // reopening then revives a closed store's transport — a new
+          // stream stays open and the frame is DELIVERED, which a
+          // review probe measured on both sides (opens 1 → 2, delta
+          // applied at a receiver after the host had closed).
+          if (closed) return;
+          // Reopen for the stale-handle refusal and nothing else: see
+          // `isStaleStream`. A permanent failure that reopened per
+          // frame consumed a stream handle per frame.
+          if (!isStaleStream(error)) throw error;
+          // A HELD STREAM HANDLE DOES NOT SURVIVE ITS SESSION.
+          //
+          // When a pair is promoted from relayed to direct (§9 step 4)
+          // the session is REPLACED, and every stream opened on the
+          // predecessor is refused: "stale stream handle: opened on
+          // incarnation N … reopen the stream". A store that cached
+          // one therefore stopped delivering the moment its pair got
+          // better — silently, because the send is a promise nobody
+          // awaited. Measured: the Stage 7 direct-path witness
+          // promoted the pair, the anchor's per-pair counter went
+          // exactly flat, and the replica never saw the commit.
+          //
+          // So a failed send drops the handle and reopens ONCE. Not a
+          // retry loop: if the second attempt fails the failure is
+          // real and belongs to the caller.
+          // ONE reopen per peer per failure generation. `emit` runs
+          // fire-and-forget once per dispatched frame, so on a session
+          // replacement several emits to one peer fail at once — and
+          // the first version had the second failure delete the
+          // in-flight promise the first reopen registered, opening a
+          // SECOND reply stream for the same peer, orphaning the loser
+          // and fencing the derived id on the real leaf.
+          if (replies.get(frame.peer) === stream) {
+            replies.delete(frame.peer);
+            pendingReplies.delete(frame.peer);
+            dropped['reopened-stream'] = (dropped['reopened-stream'] ?? 0) + 1;
+            try {
+              stream.close();
+            } catch {
+              // Already gone; the point was not to leave it open.
+            }
           }
+          const reopened = await replyStream(frame.peer);
+          await reopened.send(payload);
         }
-        const reopened = await replyStream(frame.peer);
-        await reopened.send(payload);
+      } catch {
+        if (closed) return;
+        dropped['send-failed'] = (dropped['send-failed'] ?? 0) + (frames.length - i);
+        return;
       }
     }
   }
