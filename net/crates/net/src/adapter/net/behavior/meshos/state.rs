@@ -28,6 +28,11 @@ use super::supervision::BackoffTracker;
 pub struct MeshOsState {
     /// Per-daemon observed status (Phase B fills the body).
     pub(crate) daemons: HashMap<DaemonRef, DaemonStatus>,
+    /// The drain deadline an `EnterMaintenance` without one gets
+    /// (`MaintenanceConfig::default_drain_deadline`, set by the loop
+    /// at construction). `None` leaves such a drain unbounded, which
+    /// only a bare `MeshOsState::default()` does (MOS-06).
+    pub(crate) default_drain_deadline: Option<Duration>,
     /// Replicas this node observes — keyed by chain id, valued
     /// by the set of holders the substrate knows about.
     /// `BTreeSet` keeps holder iteration deterministically
@@ -380,9 +385,20 @@ impl MeshOsState {
                     // wire-form Duration. Two replays produce
                     // identical Instants because `anchor` is
                     // pinned to `last_tick`.
+                    //
+                    // BUG_AUDIT_2026_11_14 MOS-06: no `drain_for` means
+                    // the configured default, resolved here so the
+                    // authoritative state, the snapshot, the
+                    // `DrainStart` control and reconcile's
+                    // `DrainFailed` check all share one deadline.
+                    // Before, the state kept `None`: `DrainStart`
+                    // advertised the default, and reconcile never
+                    // failed the drain.
                     self.local_maintenance = MaintenanceState::EnteringMaintenance {
                         since: anchor,
-                        deadline: drain_for.map(|d| anchor + d),
+                        deadline: drain_for
+                            .or(self.default_drain_deadline)
+                            .map(|d| anchor + d),
                     };
                 }
             }

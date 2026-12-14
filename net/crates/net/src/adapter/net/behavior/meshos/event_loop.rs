@@ -600,12 +600,16 @@ impl MeshOsLoop {
             snapshot: Arc::clone(&snapshot),
             change_rx: change_tx.subscribe(),
         };
+        let default_drain_deadline = config.maintenance.default_drain_deadline;
         let me = Self {
             config,
             events_rx,
             actions_tx,
             action_ids: AllocateActionId::new(),
-            actual: MeshOsState::default(),
+            actual: MeshOsState {
+                default_drain_deadline: Some(default_drain_deadline),
+                ..MeshOsState::default()
+            },
             desired: DesiredState::default(),
             snapshot,
             change_tx,
@@ -2026,6 +2030,60 @@ mod tests {
             again.action,
             MeshOsAction::MarkAvoid { peer: 42, .. }
         ));
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-06: `EnterMaintenance` without a
+    /// deadline gets the configured default in the authoritative state,
+    /// and a drain that cannot finish by then is failed by reconcile.
+    /// Before, the state kept no deadline and the drain never failed.
+    #[tokio::test]
+    async fn a_drain_without_a_deadline_is_bounded_by_the_configured_default() {
+        use super::super::action::{MaintenanceTransition, MeshOsAction};
+        use super::super::event::AdminEvent;
+        const CHAIN: ChainId = 0xD0;
+        let mut cfg = fast_test_config();
+        cfg.maintenance.default_drain_deadline = StdDuration::from_secs(5);
+        let this = cfg.this_node;
+        let MeshOsLoopParts {
+            mesh_loop: mut lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        let t0 = std::time::Instant::now();
+        lp.actual.last_tick = Some(t0);
+        // A replica this node still holds keeps the drain from
+        // finishing.
+        lp.actual
+            .replicas
+            .insert(CHAIN, std::collections::BTreeSet::from([this]));
+        lp.apply(&MeshOsEvent::AdminEvent(AdminEvent::EnterMaintenance {
+            node: this,
+            drain_for: None,
+        }));
+        match &lp.actual.local_maintenance {
+            MaintenanceState::EnteringMaintenance { deadline, .. } => {
+                assert_eq!(*deadline, Some(t0 + StdDuration::from_secs(5)));
+            }
+            other => panic!("expected EnteringMaintenance, got {other:?}"),
+        }
+
+        lp.actual.last_tick = Some(t0 + StdDuration::from_secs(6));
+        lp.run_reconcile().await;
+        let mut emitted = Vec::new();
+        while let Ok(pending) = actions_rx.try_recv() {
+            emitted.push(pending.action);
+        }
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                MeshOsAction::CommitMaintenanceTransition {
+                    target: MaintenanceTransition::DrainFailed { .. },
+                    ..
+                }
+            )),
+            "the default deadline fails a drain that cannot finish: {emitted:?}"
+        );
     }
 
     /// MOS-03 follow-up: two force-evictions queued for one chain both
