@@ -8,6 +8,14 @@ full per-release story for the whole system lives in the release notes; this
 is the subset that reaches this binary's command surface — flags, exit codes,
 and output shape.
 
+## Unreleased — capability announcements as signed parts
+
+- `cap announce --parts-dir DIR` writes the set as one file per signed
+  capability part (`part-00000.bin`, …), the form nodes announce in by
+  default since the transition release. It conflicts with `--out`, refuses
+  a `--key` path as the directory, and lifts the one-packet refusal: a set
+  `--out` refuses (exit 2) goes out as parts. `--out` is unchanged.
+
 ## Unreleased — bug audit Mediums, Phase G
 
 - `--no-color` also turns off ANSI colour in the diagnostics on stderr

@@ -3737,20 +3737,21 @@ pub struct MeshNodeConfig {
     pub announce_noise_key: bool,
     /// Announce this node's capabilities as signed entry parts on
     /// `0x0C05` (capability announcement parts, slice 5 of
-    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). **Off by
-    /// default** in this release; the transition release turns it on.
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). **On by
+    /// default** since the transition release (slice 9).
     ///
-    /// With it on, a set that does not fit one packet is no longer
-    /// refused: it goes out as parts (an era per start or compaction,
-    /// a revision per change, a refresh part per keep-alive), and the
-    /// whole-set `0x0C00` copy still goes out beside them while it fits
-    /// one packet, for nodes that predate parts. Off, emission is exactly
-    /// as before: one `0x0C00` packet, refused when it does not fit.
-    /// Receiving parts does not depend on it.
+    /// On, a set that does not fit one packet is not refused: it goes out
+    /// as parts (an era per start or compaction, a revision per change, a
+    /// refresh part per keep-alive), and the whole-set `0x0C00` copy still
+    /// goes out beside them while it fits one packet, for nodes that
+    /// predate parts. Off, emission is the pre-parts one: one `0x0C00`
+    /// packet, refused when it does not fit. Receiving parts does not
+    /// depend on it. The next breaking release removes `0x0C00`, and this
+    /// setting with it.
     ///
     /// Under the `fixtures` feature the environment variable
-    /// `NET_TEST_CAPABILITY_PARTS=1` turns the default on, so a test
-    /// binary can run as a second CI arm with parts on.
+    /// `NET_TEST_CAPABILITY_PARTS=0` turns the default off, so a test
+    /// binary can run as a second CI arm with parts off.
     pub capability_parts: bool,
     /// Emit positive SACK-range ACKs (`StreamAckRanges`) to peers that
     /// advertise [`ACK_RANGES_CAPABILITY_TAG`], and merge that tag
@@ -5148,22 +5149,6 @@ fn nonzero_interval(d: Duration) -> Duration {
     }
 }
 
-/// TTL the capability re-announce loop stamps on its broadcasts.
-///
-/// The loop ticks every `reannounce_interval`, but
-/// [`MeshNode::announce_capabilities_with`] rate-limits the actual network
-/// broadcast to at most once per `min_announce_interval`. So the cadence
-/// peers *actually* see a refresh at is `max(reannounce_interval,
-/// min_announce_interval)`, not `reannounce_interval`. We stamp `2 ×` that
-/// effective cadence so a peer entry survives one missed broadcast; using the
-/// bare `reannounce_interval` would let peer entries expire whenever it is
-/// configured below `min_announce_interval` (the broadcast is throttled away,
-/// but the TTL was sized as if it weren't). Floored at 1 s because the
-/// announce TTL is truncated to whole seconds on the wire.
-#[inline]
-/// The default of [`MeshNodeConfig::capability_parts`]: off, except that
-/// under `fixtures` `NET_TEST_CAPABILITY_PARTS=1` turns it on (a CI arm
-/// runs existing suites with parts on).
 /// `caps` with its tools and models renumbered in id order (positional
 /// `software.tool.<i>.*` / `software.model.<i>.*` tags), unchanged when
 /// they already are.
@@ -5183,17 +5168,34 @@ fn number_tools_and_models_by_id(mut caps: CapabilitySet) -> CapabilitySet {
     caps
 }
 
+/// The default of [`MeshNodeConfig::capability_parts`]: on (the transition
+/// release, slice 9), except that under `fixtures`
+/// `NET_TEST_CAPABILITY_PARTS=0` turns it off (a CI arm runs existing
+/// suites with parts off).
 fn capability_parts_default() -> bool {
     #[cfg(feature = "fixtures")]
     {
-        std::env::var("NET_TEST_CAPABILITY_PARTS").is_ok_and(|v| v == "1")
+        !std::env::var("NET_TEST_CAPABILITY_PARTS").is_ok_and(|v| v == "0")
     }
     #[cfg(not(feature = "fixtures"))]
     {
-        false
+        true
     }
 }
 
+/// TTL the capability re-announce loop stamps on its broadcasts.
+///
+/// The loop ticks every `reannounce_interval`, but
+/// [`MeshNode::announce_capabilities_with`] rate-limits the actual network
+/// broadcast to at most once per `min_announce_interval`. So the cadence
+/// peers *actually* see a refresh at is `max(reannounce_interval,
+/// min_announce_interval)`, not `reannounce_interval`. We stamp `2 ×` that
+/// effective cadence so a peer entry survives one missed broadcast; using the
+/// bare `reannounce_interval` would let peer entries expire whenever it is
+/// configured below `min_announce_interval` (the broadcast is throttled away,
+/// but the TTL was sized as if it weren't). Floored at 1 s because the
+/// announce TTL is truncated to whole seconds on the wire.
+#[inline]
 fn capability_reannounce_ttl(
     reannounce_interval: Duration,
     min_announce_interval: Duration,
@@ -60065,7 +60067,17 @@ mod fold_publisher_helpers_tests {
     #[tokio::test]
     async fn serve_rpc_rolls_back_a_service_whose_tag_cannot_be_announced() {
         use super::super::mesh_rpc::ServeError;
-        let node = build_node_for_test().await;
+        // Capability parts pinned OFF: the boundary this witness walks is
+        // the one-packet bound, which only a node with parts off has (they
+        // are on by default since the transition release, and with them on
+        // an `nrpc:` tag is one more small entry, never over a budget).
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]).with_capability_parts(false);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
         // A baseline padded to within a byte of the single-packet limit
         // (DISC-01): it announces, and any `nrpc:` tag on top does not. The
         // tag caps are no longer the binding bound — a full 8,192-tag set is
@@ -60288,16 +60300,23 @@ mod fold_publisher_helpers_tests {
         assert_eq!(report.delivered, 0);
     }
 
-    /// DISC-01, with capability parts OFF (the default in this release):
-    /// an announcement whose signed wire form exceeds the single-packet
-    /// event limit is refused before anything is committed; one that fits
-    /// is published. (Split at capability parts slice 5: with parts on the
-    /// same set is announced — the next witness, and over the wire
+    /// DISC-01, with capability parts OFF (on by default since the
+    /// transition release, so this node turns them off): an announcement
+    /// whose signed wire form exceeds the single-packet event limit is
+    /// refused before anything is committed; one that fits is published.
+    /// (Split at capability parts slice 5: with parts on the same set is
+    /// announced — the next witness, and over the wire
     /// `capability_entry_parts::an_over_one_packet_set_reaches_a_peer_two_hops_away`.)
     #[tokio::test]
     async fn an_announcement_over_the_packet_limit_is_refused_with_parts_off() {
-        let node = build_node_for_test().await;
-        assert!(!node.config.capability_parts, "off by default");
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]).with_capability_parts(false);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
+        assert!(!node.config.capability_parts);
         let big = CapabilitySet::new()
             .add_tag("fits")
             .with_metadata("blob", "x".repeat(9_000));

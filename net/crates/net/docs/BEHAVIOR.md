@@ -34,6 +34,29 @@ Wire format emits tags in sorted `Tag::to_string()` order — the `HashSet` keep
 
 **Benchmark:** Single tag filter in 10.5 ns, GPU check in 0.33 ns.
 
+### On the wire: signed entry parts
+
+A node's announcement is no longer one signed document in one packet. Since the transition release (`MeshNodeConfig::capability_parts`, **on by default**) the published set is split into **entries**, each one self-contained fact identified by `(kind, id)`:
+
+| Kind | Id | Carries |
+|---|---|---|
+| `node` | `""` | the node's own fields: hardware, software, transport, NAT, `scope:` / `subnet:` / `group:` tags, `reflex_addr`, the Noise key, RTC addresses, allow-lists, the owner certificate |
+| `service` | service name | `nrpc:<name>` |
+| `tool` | tool id | the whole `ToolCapability` and its `tool::<id>::*` metadata (schemas included, however large) |
+| `model` | model id | the `ModelCapability` |
+| `tags` | namespace | the tags of that namespace (`heat`, `causal`, `user`, …) |
+| `meta` | metadata key | that metadata value |
+
+Entries travel in **parts** on `0x0C05`, each at most 1,232 bytes and **signed on its own**, so it is verified as it arrives and no part depends on another; an entry larger than one part spans several and lands whole or not at all. An emission is an **era** (a full set, at start and at compaction); a change is a **revision** of the era, a diff of whole entries and tombstones; a keep-alive is one 121-byte **refresh** part. A lost part is re-requested by number on `0x0C06` from any node that holds it. The format is in `SUBPROTOCOLS.md`, the design in `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`.
+
+A receiver keeps the entries per origin (`behavior::capability_entry::EntryStore`) and installs their **union** as the origin's one fold entry, rebuilt at most every 50 ms, so every fold consumer — `find_nodes_by_filter`, `may_execute`, scoped queries, sensing, watchers — sees one `CapabilitySet` per origin, as before. Positional tags (`software.tool.<i>.*`, `software.model.<i>.*`) are not sent; the union derives them, numbering tools and models by id. An origin is not a query candidate until its `node` entry has landed.
+
+**Completeness.** Entries land as their parts arrive, so a receiver can know part of an origin. `capability_bridge::capability_set_completeness` (and the `complete` flag of the capability snapshots every SDK exposes: `capabilities_of` / `find_capabilities`) is `false` while an origin's era is not whole. Predicates evaluate three-valued on such an origin (`Predicate::evaluate_partial` → `Truth`): a leaf that fails is `Unknown`, `Not(Unknown)` is `Unknown`, and only `True` matches, so `Not(MetadataEquals("decommissioning", "true"))` cannot match a peer whose `decommissioning` entry has not arrived. MeshDB capability scans and placement apply it.
+
+**The transition.** A node still accepts the whole-set `0x0C00` announcement, and still sends it beside the parts while the set fits one packet, so nodes that predate parts keep discovering — and pinning — it. Once a node has verified a part from an origin it ignores that origin's `0x0C00`. With `capability_parts` off, a node announces only `0x0C00`, refused when it does not fit one packet (`AnnounceRefusal::OverOnePacket`). The next breaking release removes `0x0C00`.
+
+**Refusals.** An announce is refused, with nothing changed, as `AdapterError::AnnounceRefused(AnnounceRefusal)`: over the tag caps (`too_many_tags`, `tag_too_long`), the blob-heat cap, and with parts on, a set that cannot be split into entries (`not_entries`, a metadata key over 255 bytes), one entry larger than a native receiver buffers (`entry_too_large`, 1 MiB), or entries over a receiver's per-origin budget (`over_origin_budget`, 8 MiB).
+
 ### Predicate AST + evaluator
 
 For arbitrary boolean queries beyond `CapabilityFilter`, the substrate ships a typed `Predicate` AST in `behavior::predicate`. Variants: `Exists` / `Equals` / `NumericAtLeast` / `NumericAtMost` / `NumericInRange` / `SemverAtLeast` / `SemverAtMost` / `SemverCompatible` / `StringPrefix` / `StringMatches` / `MetadataExists` / `MetadataEquals` / `MetadataMatches` / `MetadataNumericAtLeast` / `And` / `Or` / `Not`. Authored via the `pred!` macro or builder helpers; evaluated against `EvalContext::new(&tags, &metadata)`.

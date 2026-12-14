@@ -16,6 +16,14 @@ install time.
 
 ### Changed
 
+- **Capability parts are on by default** (the transition release). A
+  node announces its capabilities as signed entry parts, so a set larger
+  than one packet is announced instead of refused, and still sends the
+  whole-set announcement beside them while it fits one packet. Pass
+  `capabilityParts: false` for the one-packet announcement of earlier
+  releases (refused when it does not fit). The next breaking release
+  removes the whole-set form.
+
 - **`EventStream.stop()` takes effect at once.** It used to be checked only
   before each poll, so the rest of a fetched batch, and the whole response of
   a poll in flight, were still yielded after `stop()`. Now nothing is yielded
@@ -86,7 +94,8 @@ install time.
   admit only `'true'` and never a peer with no snapshot (the eligibility
   floor). Pinned by `tests/cross_lang_capability/predicate_eval_partial.json`.
 - **`capabilityParts`** on `MeshNodeConfig`: announce as signed entry parts,
-  so a set larger than one packet can be published (off by default).
+  so a set larger than one packet can be published (on by default; see
+  above).
 
 ### Changed
 

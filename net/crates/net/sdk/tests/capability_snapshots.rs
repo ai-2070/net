@@ -157,8 +157,12 @@ async fn a_partly_received_peer_is_discovered_incomplete_until_its_era_is_whole(
 /// bindings surface — not an `Adapter` string.
 #[tokio::test]
 async fn an_announce_over_a_budget_is_the_typed_refusal() {
+    // Parts pinned OFF: this witness checks the one-packet refusal, which
+    // only a node with parts off makes (they are on by default since the
+    // transition release).
     let mesh = MeshBuilder::new("127.0.0.1:0", &PSK)
         .unwrap()
+        .capability_parts(false)
         .build()
         .await
         .unwrap();
@@ -182,7 +186,7 @@ async fn an_announce_over_a_budget_is_the_typed_refusal() {
         Some("too_many_tags")
     );
 
-    // Parts off (the default): one packet is the bound.
+    // Parts off: one packet is the bound.
     let wide = CapabilitySet::new().with_metadata("blob", "x".repeat(9_000));
     let err = mesh
         .announce_capabilities(wide.clone())

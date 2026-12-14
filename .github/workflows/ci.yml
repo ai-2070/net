@@ -1743,18 +1743,21 @@ jobs:
           --test aggregator_fold_query
           --test aggregator_registry_rpc
 
-      # Capability announcement parts, slice 5: the second matrix arm of the
-      # two announce-contract binaries, with every node announcing as parts
-      # (`NET_TEST_CAPABILITY_PARTS=1` turns `MeshNodeConfig::capability_parts`
-      # on by default, read only under `fixtures`). The whole-set copy still
-      # goes out beside the parts for these small sets, and the receivers
-      # read the parts and ignore it (decision 11), so this proves the
-      # serve_tool / re-announce contracts hold on the parts path. Same
-      # feature graph as the step above: no extra compile.
-      - name: CortEX tool announce + re-announce baseline (capability parts on)
+      # Capability announcement parts: the second matrix arm of the two
+      # announce-contract binaries. Slice 5 added it with parts ON, when they
+      # were off by default; slice 9 (the transition release) turned them on
+      # by default, so the step above now runs the parts path and this arm
+      # runs the other one — every node announcing the whole-set `0x0C00`
+      # form only (`NET_TEST_CAPABILITY_PARTS=0` turns
+      # `MeshNodeConfig::capability_parts` off by default, read only under
+      # `fixtures`). Parts off stays a supported configuration until the
+      # next breaking release removes `0x0C00`, so the serve_tool /
+      # re-announce contracts are held on both paths. Same feature graph as
+      # the step above: no extra compile.
+      - name: CortEX tool announce + re-announce baseline (capability parts off)
         if: ${{ !cancelled() }}
         env:
-          NET_TEST_CAPABILITY_PARTS: "1"
+          NET_TEST_CAPABILITY_PARTS: "0"
         run: >
           cargo nextest run --no-fail-fast --no-tests=fail --features "cortex tool fixtures"
           --test integration_tool_announce

@@ -47,6 +47,17 @@ async fn build_node() -> Arc<MeshNode> {
     build_node_with(|cfg| cfg).await
 }
 
+/// A sender of UNSIGNED announcements. Capability parts are always signed
+/// (each part carries its origin's signature, whatever the announce's
+/// `sign` argument), so an unsigned announcement exists only as the
+/// whole-set `0x0C00` form, which a node sends alone only with capability
+/// parts off (on by default since the transition release). The witnesses
+/// below test a receiver's policy on that form, so their sender turns
+/// parts off.
+async fn build_unsigned_sender() -> Arc<MeshNode> {
+    build_node_with(|cfg| cfg.with_capability_parts(false)).await
+}
+
 /// Build a MeshNode with a caller-supplied tweak to the test config.
 async fn build_node_with<F>(tweak: F) -> Arc<MeshNode>
 where
@@ -328,7 +339,7 @@ async fn require_signed_capabilities_drops_unsigned_announcements() {
     // A self-indexes its own announcement (local path bypasses
     // receive), so a self-query on A still matches — only B's view
     // should be blank.
-    let a = build_node().await;
+    let a = build_unsigned_sender().await;
     let b = build_node_with(|cfg| cfg.with_require_signed_capabilities(true)).await;
     handshake(&a, &b).await;
 
@@ -539,7 +550,7 @@ async fn forwarded_announcement_does_not_tofu_pin_forwarder_to_victim_entity() {
 /// state guards still hold under it.
 #[tokio::test]
 async fn unsigned_announcement_does_not_tofu_pin_entity() {
-    let a = build_node().await;
+    let a = build_unsigned_sender().await;
     let b = build_node_with(|cfg| cfg.with_require_signed_capabilities(false)).await;
     handshake(&a, &b).await;
 
@@ -649,7 +660,7 @@ async fn forwarded_announcement_does_not_write_relay_peer_subnet() {
 async fn unsigned_announcement_does_not_write_peer_subnet() {
     use net::adapter::net::{SubnetPolicy, SubnetRule};
 
-    let a = build_node().await;
+    let a = build_unsigned_sender().await;
 
     // Receiver opts out of require_signed AND installs a subnet
     // policy whose rule maps `region:privileged` to a non-zero

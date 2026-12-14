@@ -72,8 +72,11 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 > no more than that 256/s answers, and after its rounds give up it retries
 > slowly (5 s, doubling to 30 s). During the
 > transition release a node still reads `0x0C00`, but not from an origin
-> whose parts it has verified. Nothing sends `0x0C05` before slice 5, and
-> then only behind `MeshNodeConfig::capability_parts` (off by default).
+> whose parts it has verified. A node sends parts unless
+> `MeshNodeConfig::capability_parts` is off (it is on by default since the
+> transition release), and still sends the whole-set `0x0C00` copy beside
+> them while the set fits one packet. The next breaking release removes
+> `0x0C00`.
 
 > **`0x0601` was reclaimed.** Handshake relay originally consumed a
 > subprotocol ID. It no longer does: a relayed Noise NKpsk0 handshake rides as

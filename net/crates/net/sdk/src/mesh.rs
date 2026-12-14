@@ -546,10 +546,11 @@ impl MeshBuilder {
 
     /// Announce this node's capabilities as signed entry parts, so a set
     /// larger than one packet (many tools, inline schemas, hundreds of
-    /// services) reaches peers instead of being refused. Off by default
-    /// in this release; the whole-set announcement still goes out beside
-    /// the parts while it fits one packet, for peers that predate parts.
-    /// See `MeshNodeConfig::capability_parts`.
+    /// services) reaches peers instead of being refused. On by default
+    /// (the transition release); the whole-set announcement still goes out
+    /// beside the parts while it fits one packet, for peers that predate
+    /// parts. `false` restores the one-packet announcement, refused when it
+    /// does not fit. See `MeshNodeConfig::capability_parts`.
     pub fn capability_parts(mut self, enable: bool) -> Self {
         self.capability_parts = Some(enable);
         self

@@ -133,8 +133,10 @@ defer node.Shutdown()
 err = node.AnnounceCapabilities(net.CapabilitySet{
     Tags: []string{"gpu", "inference", "region:eu-west"},
 })
-// A set over a budget (the tag caps, or one packet unless CapabilityParts
-// is on) is errors.Is(err, net.ErrCapabilityRefused); nothing was changed.
+// A set over a budget (the tag caps; with capability parts — on by
+// default — an entry or the per-origin budget; with MeshConfig.CapabilityParts
+// off, one packet) is errors.Is(err, net.ErrCapabilityRefused); nothing
+// was changed.
 ```
 
 **Discover** — by capability, or by listing the tools peers are serving:

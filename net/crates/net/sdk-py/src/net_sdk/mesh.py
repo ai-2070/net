@@ -204,7 +204,8 @@ class MeshNode:
           ``identity_seed``, for ``net.sensing_provide``.
         - ``capability_parts``: announce this node's capabilities as signed
           entry parts, so a set larger than one packet can be published.
-          ``None`` = the native default (off in this release).
+          ``None`` = the native default (on since the transition release;
+          ``False`` restores the one-packet announcement).
 
         ``tests/test_sdk_mesh_ctor_parity.py`` (in the binding's test
         suite) fails if this signature drifts from the native one.

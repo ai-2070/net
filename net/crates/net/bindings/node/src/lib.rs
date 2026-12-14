@@ -1360,7 +1360,8 @@ mod mesh_bindings {
         pub require_signed_capabilities: Option<bool>,
         /// Announce this node's capabilities as signed entry parts
         /// (capability parts), so a set larger than one packet can be
-        /// published. Unset = the core default (off in this release).
+        /// published. Unset = the core default (on since the transition
+        /// release; `false` restores the one-packet announcement).
         pub capability_parts: Option<bool>,
         /// Pin this node to a specific subnet. Defaults to
         /// `SubnetId::GLOBAL` (no restriction). Visibility checks on

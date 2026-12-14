@@ -295,7 +295,8 @@ export interface MeshNodeConfig {
   /**
    * Announce this node's capabilities as signed entry parts (capability
    * parts), so a set larger than one packet can be published. Omitted =
-   * the core default (off in this release).
+   * the core default (on since the transition release; `false` restores
+   * the one-packet announcement).
    */
   capabilityParts?: boolean;
   /**

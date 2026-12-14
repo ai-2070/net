@@ -1593,8 +1593,9 @@ mod mesh_bindings {
             sensing_incarnation_path: Option<&str>,
             // capability_parts: announce this node's capabilities as
             // signed entry parts, so a set larger than one packet can
-            // be published. None = the core default (off in this
-            // release).
+            // be published. None = the core default (on since the
+            // transition release; False restores the one-packet
+            // announcement).
             capability_parts: Option<bool>,
         ) -> PyResult<Self> {
             let addr: std::net::SocketAddr = bind_addr

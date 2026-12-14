@@ -501,7 +501,8 @@ struct MeshNewConfig {
     /// Defaults to the core's default (`true`).
     require_signed_capabilities: Option<bool>,
     /// Announce capabilities as signed entry parts
-    /// (`MeshNodeConfig::capability_parts`). Unset = the core's default.
+    /// (`MeshNodeConfig::capability_parts`). Unset = the core's default
+    /// (on since the transition release).
     capability_parts: Option<bool>,
     /// 1–4 bytes, each 0–255. Leave unset for `SubnetId::GLOBAL`.
     subnet: Option<Vec<u32>>,
