@@ -30411,8 +30411,16 @@ impl MeshNode {
             .unwrap_or_else(|| Duration::from_secs(10));
         let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
+            let mut last_prune = Instant::now();
             while !shutdown.load(Ordering::Acquire) {
                 let next = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+                // NRTC-02: sender rows that hold nothing go once their
+                // rate window has expired, at most once per window.
+                let now = Instant::now();
+                if now.duration_since(last_prune) >= super::rtc::BUDGET_WINDOW {
+                    rtc_budget.lock().prune_idle(now);
+                    last_prune = now;
+                }
                 // Deadlines are checked on every turn, including the
                 // idle ones — an attempt that never gets another
                 // frame is exactly the case `ice_deadline` exists
