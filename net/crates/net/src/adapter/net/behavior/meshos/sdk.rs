@@ -343,6 +343,31 @@ impl<D: ActionDispatcher> ActionDispatcher for SdkRoutingDispatcher<D> {
             inner.dispatch(action).await
         })
     }
+
+    /// Broadcast the cluster-backpressure edge to every registered
+    /// daemon (`BackpressureOn { level: 1.0 }` on assert,
+    /// `BackpressureOff` on release), then forward it to the inner
+    /// dispatcher. The executor reports only the edge, not a depth,
+    /// so the assert carries the full level: the queue has crossed
+    /// its high-water mark.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-05: this wrapper took the trait's
+    /// no-op default, so the transitions reached neither the daemons
+    /// nor the user's dispatcher.
+    fn on_cluster_backpressure(&self, change: super::backpressure::ClusterBackpressureChange) {
+        use super::backpressure::ClusterBackpressureChange;
+        match change {
+            ClusterBackpressureChange::Asserted => {
+                self.router
+                    .broadcast(DaemonControl::BackpressureOn { level: 1.0 });
+            }
+            ClusterBackpressureChange::Released => {
+                self.router.broadcast(DaemonControl::BackpressureOff);
+            }
+            ClusterBackpressureChange::Steady => {}
+        }
+        self.inner.on_cluster_backpressure(change);
+    }
 }
 
 fn translate_to_control(router: &DaemonControlRouter, action: &MeshOsAction) {
@@ -1025,6 +1050,37 @@ mod tests {
         // Second push exceeds capacity 1 → drop.
         router.route(99, DaemonControl::BackpressureOn { level: 0.8 });
         assert_eq!(router.total_dropped(), 1);
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-05: the SDK's routing dispatcher passes
+    /// cluster-backpressure edges on, to every registered daemon and to
+    /// the user's dispatcher.
+    #[tokio::test]
+    async fn routing_dispatcher_passes_cluster_backpressure_on() {
+        use crate::adapter::net::behavior::meshos::backpressure::ClusterBackpressureChange;
+        let router = DaemonControlRouter::new();
+        let mut a = router.register(1, 4);
+        let mut b = router.register(2, 4);
+        let inner = Arc::new(LoggingDispatcher::new());
+        let routed = SdkRoutingDispatcher::new(Arc::clone(&inner), router.clone());
+
+        routed.on_cluster_backpressure(ClusterBackpressureChange::Asserted);
+        routed.on_cluster_backpressure(ClusterBackpressureChange::Released);
+
+        for rx in [&mut a, &mut b] {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonControl::BackpressureOn { level }) if level == 1.0
+            ));
+            assert!(matches!(rx.try_recv(), Ok(DaemonControl::BackpressureOff)));
+        }
+        assert_eq!(
+            inner.backpressure_log(),
+            vec![
+                ClusterBackpressureChange::Asserted,
+                ClusterBackpressureChange::Released
+            ]
+        );
     }
 
     #[tokio::test]
