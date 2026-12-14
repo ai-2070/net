@@ -61,6 +61,12 @@ install time.
   `9007199254740993.0.0`). A component past `u64::MAX` now makes the version
   unparseable, and the leaf false, as in Rust. Ordinary versions are
   unaffected.
+- **`tagFromString` keeps an empty axis key or value as an axis tag.**
+  `hardware.cpu_cores=` is now `{ kind: 'axisValue', value: '' }`, and
+  `hardware.` is `{ kind: 'axisPresent', key: '' }`, as in the substrate's
+  parser; they used to be `legacy` tags. So `validateCapabilities` reports an
+  empty typed value as a `type_mismatch` error, not a `legacy_tag` warning,
+  and `isReportValid` refuses it. An empty key is an `unknown_key` warning.
 
 ### Added
 

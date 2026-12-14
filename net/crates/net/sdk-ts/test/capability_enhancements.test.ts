@@ -28,6 +28,7 @@ import {
   requireTag,
   RPC_WHERE_HEADER,
   standardPlacement,
+  Tag,
   tagFromString,
   tagFromUserString,
   tagKey,
@@ -235,6 +236,29 @@ describe('typed taxonomy', () => {
       separator: ':',
     });
     expect(tagToString(colon)).toBe('dataforts.region:us-east');
+  });
+
+  // TSDK-05: the substrate's `parse_axis_body` keeps an empty key or
+  // value as an axis tag; reclassifying it as legacy hid the malformed
+  // value from schema validation.
+  it('keeps empty axis keys and values as axis tags, as the substrate does', () => {
+    const cases: Array<[string, Tag]> = [
+      [
+        'hardware.cpu_cores=',
+        { kind: 'axisValue', axis: 'hardware', key: 'cpu_cores', value: '', separator: '=' },
+      ],
+      [
+        'hardware.cpu_cores:',
+        { kind: 'axisValue', axis: 'hardware', key: 'cpu_cores', value: '', separator: ':' },
+      ],
+      ['hardware.=5', { kind: 'axisValue', axis: 'hardware', key: '', value: '5', separator: '=' }],
+      ['hardware.', { kind: 'axisPresent', axis: 'hardware', key: '' }],
+    ];
+    for (const [wire, expected] of cases) {
+      const tag = tagFromString(wire);
+      expect(tag, wire).toEqual(expected);
+      expect(tagToString(tag)).toBe(wire);
+    }
   });
 
   it('routes reserved prefixes into the Reserved variant', () => {

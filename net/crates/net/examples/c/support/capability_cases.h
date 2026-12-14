@@ -91,6 +91,9 @@ static const cu_validation_case cu_validation_cases[] = {
     {"legacy_tag_emits_warning", "{\"tags\":[\"myteam-tag\"],\"metadata\":{}}", 0, 1, "", "legacy_tag"},
     {"reserved_prefix_tag_passes_unchecked", "{\"tags\":[\"scope:tenant:foo\",\"causal:abc123\",\"fork-of:def456\",\"heat:hot\"],\"metadata\":{}}", 0, 0, "", ""},
     {"combined_errors_and_warnings_sort_canonically", "{\"tags\":[\"hardware.gpu\",\"hardware.memory_gb=lots\",\"hardware.experimental_field=42\",\"myteam-tag\"],\"metadata\":{}}", 1, 2, "type_mismatch", "legacy_tag,unknown_key"},
+    {"type_mismatch_number_key_with_empty_value", "{\"tags\":[\"hardware.memory_gb=\"],\"metadata\":{}}", 1, 0, "type_mismatch", ""},
+    {"type_mismatch_bool_key_with_empty_colon_value", "{\"tags\":[\"software.model.0.loaded:\"],\"metadata\":{}}", 1, 0, "type_mismatch", ""},
+    {"empty_axis_key_is_unknown_key_not_legacy", "{\"tags\":[\"hardware.=5\",\"hardware.\"],\"metadata\":{}}", 0, 2, "", "unknown_key,unknown_key"},
 };
 #define CU_VALIDATION_CASES_N (sizeof cu_validation_cases / sizeof cu_validation_cases[0])
 

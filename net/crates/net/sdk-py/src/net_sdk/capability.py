@@ -153,9 +153,12 @@ def tag_from_string(s: str) -> Tag:
     axis = s[:dot]
     if axis not in TAXONOMY_AXES:
         return TagLegacy(raw=s)
+    # TSDK-05: an empty body, key or value stays an axis tag, as in the
+    # substrate's ``parse_axis_body``. Reclassifying it as legacy turned
+    # a malformed typed value (``hardware.cpu_cores=``) into a legacy-tag
+    # warning, so an errors-only validity check passed what Rust refuses
+    # with a type error.
     body = s[dot + 1:]
-    if not body:
-        return TagLegacy(raw=s)
     eq = body.find("=")
     colon = body.find(":")
     sep_idx = -1
@@ -173,8 +176,6 @@ def tag_from_string(s: str) -> Tag:
         return TagAxisPresent(axis=axis, key=body)  # type: ignore[arg-type]
     key = body[:sep_idx]
     value = body[sep_idx + 1:]
-    if not key or not value:
-        return TagLegacy(raw=s)
     return TagAxisValue(axis=axis, key=key, value=value, separator=sep)  # type: ignore[arg-type]
 
 

@@ -156,10 +156,12 @@ export function tagFromString(s: string): Tag {
   if (!axis) {
     return { kind: 'legacy', raw: s };
   }
+  // TSDK-05: an empty body, key or value stays an axis tag, as in the
+  // substrate's `parse_axis_body`. Reclassifying it as legacy turned a
+  // malformed typed value (`hardware.cpu_cores=`) into a legacy-tag
+  // WARNING, so `isReportValid` passed what Rust refuses with a type
+  // error.
   const body = s.slice(dot + 1);
-  if (!body) {
-    return { kind: 'legacy', raw: s };
-  }
   // Pick the earliest of `=` / `:` so `key=value` wins over a
   // later `:`. Mirrors the substrate's `parse_axis_body`.
   const eq = body.indexOf('=');
@@ -186,11 +188,6 @@ export function tagFromString(s: string): Tag {
   }
   const key = body.slice(0, sepIdx);
   const value = body.slice(sepIdx + 1);
-  if (!key || !value) {
-    // Empty key or value — fall back to legacy so the substrate's
-    // round-trip stays lossless.
-    return { kind: 'legacy', raw: s };
-  }
   return { kind: 'axisValue', axis, key, value, separator: sep };
 }
 
