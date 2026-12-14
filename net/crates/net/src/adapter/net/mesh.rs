@@ -48922,7 +48922,13 @@ impl MeshNode {
                 // Sequential; stop on first error. Concurrency isn't
                 // meaningful here because we'd be discarding in-flight
                 // results anyway.
+                //
+                // CHAN-03: `attempted` counts the sends actually started,
+                // as `PublishReport` documents — not every eligible
+                // recipient, most of which a fail-fast stop never tries.
+                report.attempted = 0;
                 for peer_id in &subscribers {
+                    report.attempted += 1;
                     match self
                         .publish_to_peer(*peer_id, channel_hash, stream_id, reliable, events)
                         .await
@@ -58647,6 +58653,34 @@ mod fold_publisher_helpers_tests {
             .expect_err("the published set fits; the self-indexed one does not");
         assert!(err.to_string().contains("self-indexed"), "{err}");
         assert_eq!(announce_state(&node), before, "nothing changed");
+    }
+
+    /// CHAN-03: a fail-fast publish that stops at its first failed send
+    /// reports only the sends it started as attempted.
+    #[tokio::test]
+    async fn fail_fast_reports_only_the_sends_it_attempted() {
+        use crate::adapter::net::channel::{OnFailure, PublishConfig};
+        let node = build_node_for_test().await;
+        let name = ChannelName::new("chan03.failfast").unwrap();
+        let channel = ChannelId::new(name.clone());
+        // Three rostered, admitted subscribers with no session: every
+        // send fails.
+        for peer in [0xC3_01u64, 0xC3_02, 0xC3_03] {
+            node.roster.add(channel.clone(), peer);
+            node.auth_guard
+                .allow_channel(subscriber_principal(peer), &name);
+        }
+        let publisher = node.channel_publisher(
+            name,
+            PublishConfig::default().with_on_failure(OnFailure::FailFast),
+        );
+        let report = node
+            .publish(&publisher, Bytes::from_static(b"x"))
+            .await
+            .expect("fail-fast returns its partial report");
+        assert_eq!(report.errors.len(), 1, "it stopped at the first failure");
+        assert_eq!(report.attempted, 1, "only one send was started");
+        assert_eq!(report.delivered, 0);
     }
 
     /// Slice 6: a local producer gets a meaningful refusal for an
