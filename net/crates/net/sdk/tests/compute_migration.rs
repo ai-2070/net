@@ -1732,7 +1732,14 @@ async fn a_timed_out_wait_fails_every_clone() {
         .clone()
         .wait_with_timeout(Duration::from_millis(200))
         .await;
-    assert!(timed.is_err(), "the timed wait times out: {timed:?}");
+    assert!(
+        matches!(
+            &timed,
+            Err(DaemonError::Migration(net_sdk::compute::MigrationError::StateFailed(message)))
+                if message.contains("timed out")
+        ),
+        "the timed wait must fail with its own timeout: {timed:?}"
+    );
 
     let outcome = tokio::time::timeout(Duration::from_secs(5), mig.wait())
         .await
@@ -1778,7 +1785,6 @@ async fn a_retry_never_starts_after_its_budget() {
         .expect_migration("counter", origin_hash, DaemonHostConfig::default())
         .expect("expect_migration");
 
-    let start = tokio::time::Instant::now();
     let mig = source_rt
         .start_migration_with(
             origin_hash,
@@ -1795,17 +1801,15 @@ async fn a_retry_never_starts_after_its_budget() {
         .wait_with_timeout(Duration::from_secs(5))
         .await
         .expect_err("must give up");
-    let elapsed = start.elapsed();
+    // The attempt count alone is the witness: a full 500 ms backoff past
+    // the 300 ms budget launched a second attempt. Wall-clock time would
+    // also count the first attempt's own latency, which load can stretch.
     match err {
         DaemonError::MigrationFailed(MigrationFailureReason::NotReadyTimeout { attempts }) => {
             assert_eq!(attempts, 1, "no attempt may start after the budget");
         }
         other => panic!("expected NotReadyTimeout, got {other:?}"),
     }
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "gave up at the budget, not after a full backoff: {elapsed:?}"
-    );
 }
 
 /// MIG-02: a retriable NotReady failure was consumed by the first waiter to

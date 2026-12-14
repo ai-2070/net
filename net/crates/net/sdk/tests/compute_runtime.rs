@@ -964,26 +964,36 @@ async fn factory_is_invoked_once_per_spawn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_starts_install_one_handler() {
     let rt = runtime().await;
-    rt.set_start_stall_ms(300);
+    // Long enough that the second start below always lands inside it.
+    rt.set_start_stall_ms(1_000);
 
     let first = {
         let rt = rt.clone();
         tokio::spawn(async move { rt.start().await })
     };
-    // The first start has installed its handler and is stalled before
-    // its state flip.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let installed = rt
-        .mesh()
-        .inner()
-        .installed_migration_handler()
-        .expect("fixture: the first start installed a handler");
+    // Wait for the first start to install its handler; it then stalls
+    // before its state flip.
+    let installed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(handler) = rt.mesh().inner().installed_migration_handler() {
+                return handler;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fixture: the first start installs a handler");
 
-    // A second start, still in `Registering`, installs too.
+    // A second start, while the first is still in `Registering`.
     let second = {
         let rt = rt.clone();
         tokio::spawn(async move { rt.start().await })
     };
+    tokio::task::yield_now().await;
+    assert!(
+        !first.is_finished(),
+        "the first start finished before the second began: the race was not run"
+    );
     first.await.unwrap().expect("first start");
     second.await.unwrap().expect("second start");
 
