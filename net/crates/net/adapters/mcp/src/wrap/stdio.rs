@@ -47,8 +47,19 @@ pub struct StdioMcpClient {
 /// pipe in tests.
 type ServerStdin = Box<dyn AsyncWrite + Send + Unpin>;
 
-/// In-flight requests, keyed by the id we assigned, awaiting a response.
-type PendingTable = parking_lot::Mutex<HashMap<i64, oneshot::Sender<Result<Value, JsonRpcError>>>>;
+/// In-flight requests, and whether any more can be answered.
+#[derive(Default)]
+struct Pending {
+    /// Set when the reader exits. No response can arrive after that, so a
+    /// request is refused instead of registered (MCP-07). Under the same
+    /// lock as `waiting`, so no request registers after the reader's final
+    /// clear.
+    closed: bool,
+    /// Keyed by the id we assigned, awaiting a response.
+    waiting: HashMap<i64, oneshot::Sender<Result<Value, JsonRpcError>>>,
+}
+
+type PendingTable = parking_lot::Mutex<Pending>;
 
 /// Shared state the client methods and the reader task both touch.
 struct Inner {
@@ -135,7 +146,7 @@ impl StdioMcpClient {
     {
         let inner = Arc::new(Inner {
             stdin: Mutex::new(Box::new(stdin)),
-            pending: parking_lot::Mutex::new(HashMap::new()),
+            pending: parking_lot::Mutex::new(Pending::default()),
             next_id: AtomicI64::new(1),
             list_changed_tx: broadcast::channel(LIST_CHANGED_CAP).0,
             closed_tx: watch::channel(false).0,
@@ -234,7 +245,18 @@ impl StdioMcpClient {
     async fn request_raw(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().insert(id, tx);
+        {
+            let mut pending = self.inner.pending.lock();
+            // MCP-07: once the reader has gone, nothing can answer. A
+            // request written to a server that closed its stdout but
+            // still reads its stdin used to wait forever.
+            if pending.closed {
+                return Err(McpError::Transport(
+                    "connection closed: the server's stdout has ended".into(),
+                ));
+            }
+            pending.waiting.insert(id, tx);
+        }
         // MCP-05: the slot owns the entry from here on, so every way out of
         // this future releases it: an error, an answer, and a caller that
         // times out or drops the call before or after it was written. Only
@@ -270,7 +292,7 @@ struct PendingSlot<'a> {
 
 impl Drop for PendingSlot<'_> {
     fn drop(&mut self) {
-        self.pending.lock().remove(&self.id);
+        self.pending.lock().waiting.remove(&self.id);
     }
 }
 
@@ -312,8 +334,14 @@ async fn read_loop<R: AsyncRead + Unpin>(inner: Arc<Inner>, stdout: R) {
         }
     }
     // Fail every outstanding request: dropping the senders resolves each
-    // awaiting `rx` to a transport error rather than hanging forever.
-    inner.pending.lock().clear();
+    // awaiting `rx` to a transport error rather than hanging forever. Close
+    // the table in the same critical section, so a request that has not
+    // registered yet is refused rather than left waiting (MCP-07).
+    {
+        let mut pending = inner.pending.lock();
+        pending.closed = true;
+        pending.waiting.clear();
+    }
     // Signal closure so a driver can withdraw the wrapped tools. Use
     // `send_replace`, not `send`: `send` drops the value when there are no
     // receivers, so if the server exits before anyone calls `closed()` the
@@ -421,7 +449,7 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
         // Response to one of our requests (id, no method).
         (None, Some(id)) => match id.as_i64() {
             Some(id) => {
-                let answered = inner.pending.lock().remove(&id);
+                let answered = inner.pending.lock().waiting.remove(&id);
                 if let Some(tx) = answered {
                     let payload = match msg.error {
                         Some(err) => Err(err),
@@ -436,7 +464,7 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
             // protocol violation. It can never match a pending call, so that
             // call would hang forever waiting for its real reply — fail every
             // in-flight call instead (each `rx` resolves to a transport error).
-            None => inner.pending.lock().clear(),
+            None => inner.pending.lock().waiting.clear(),
         },
         // Neither method nor id — malformed; ignore.
         (None, None) => {}
@@ -583,7 +611,7 @@ mod transport_tests {
     }
 
     fn pending(client: &StdioMcpClient) -> usize {
-        client.inner.pending.lock().len()
+        client.inner.pending.lock().waiting.len()
     }
 
     /// MCP-05: a request whose caller gives up leaves nothing behind, whether
@@ -621,6 +649,35 @@ mod transport_tests {
         server.answer(&request).await;
         let (client, tools) = next.await.expect("the caller ran");
         assert!(tools.expect("answered").is_empty());
+        assert_eq!(pending(&client), 0);
+    }
+
+    /// MCP-07: a request made after the server's stdout ended fails at once.
+    /// A server that closes stdout but keeps reading stdin used to accept
+    /// the request and leave its caller waiting forever: the only reader had
+    /// exited, and its final clear had already run.
+    #[tokio::test]
+    async fn a_request_after_stdout_closed_fails_instead_of_hanging() {
+        let (client, server) = connect(64 * 1024);
+        let Server { stdin, stdout } = server;
+        // Still reading: the request's write would succeed.
+        let _draining = tokio::spawn(async move {
+            let mut lines = stdin.lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+        drop(stdout);
+        tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("the client saw stdout close");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
+            .await
+            .expect("a request after stdout closed must not hang");
+        assert!(
+            matches!(outcome, Err(McpError::Transport(_))),
+            "expected a transport error, got {:?}",
+            outcome.map(|tools| tools.len())
+        );
         assert_eq!(pending(&client), 0);
     }
 }
