@@ -225,6 +225,13 @@ struct Inner {
     /// node — cutting off the daemon whose join had just been acked (code
     /// review 2026-10-11, RUST-3). Held across the wire call; async.
     membership: tokio::sync::Mutex<()>,
+    /// The tokio runtime [`DaemonRuntime::start`] ran on, captured there
+    /// so work started from a synchronous entry point can still spawn.
+    /// A group's `scale_to` is sync and the Go (cgo thread) and Python
+    /// (`py.detach`) bindings call it from threads with no current
+    /// runtime, where `Handle::try_current()` fails.
+    #[cfg_attr(not(feature = "groups"), allow(dead_code))]
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// Test-only knob: when set to `true`, the readiness callback
     /// reports "not ready" even when the runtime is in `Ready`.
     /// Lets integration tests drive the `NotReady` retry path
@@ -336,6 +343,7 @@ impl DaemonRuntime {
                 target_handler,
                 recent_failures: Mutex::new(HashMap::new()),
                 membership: tokio::sync::Mutex::new(()),
+                runtime: std::sync::OnceLock::new(),
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
                 start_stall_ms: std::sync::atomic::AtomicU32::new(0),
@@ -580,6 +588,10 @@ impl DaemonRuntime {
         // is only invoked from `pub async fn start`, which always
         // runs inside a tokio runtime.
         let rt = tokio::runtime::Handle::current();
+        // Kept for sync entry points that spawn later (group shrink
+        // teardown, CGRP-10). First `start` wins; a racing second
+        // `start` runs on the same runtime in practice.
+        let _ = self.inner.runtime.set(rt.clone());
         let inner_for_rebind = self.inner.clone();
         let rt_for_rebind = rt.clone();
         let post_restore: PostRestoreCallback = Arc::new(move |origin_hash: u64| {
@@ -1822,25 +1834,42 @@ impl DaemonRuntime {
     /// ledgers, so this node stayed on the publishers' rosters, and
     /// kept receiving the traffic, after the last interested member was
     /// gone.
+    ///
+    /// The teardown runs on the runtime `start` captured, not on
+    /// whatever runtime is current: `scale_to` is sync, and the Go and
+    /// Python bindings call it from threads that have none.
     #[cfg(feature = "groups")]
     pub(crate) fn teardown_removed_members(&self, removed: Vec<(u64, Vec<SubscriptionBinding>)>) {
-        for (origin, bindings) in removed {
-            if bindings.is_empty() || self.inner.registry.contains(origin) {
-                continue;
-            }
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    let inner = self.inner.clone();
-                    handle.spawn(async move {
-                        teardown_subscriptions(inner, origin, bindings).await;
-                    });
-                }
-                Err(_) => eprintln!(
+        let removed: Vec<_> = removed
+            .into_iter()
+            .filter(|(origin, bindings)| {
+                !bindings.is_empty() && !self.inner.registry.contains(*origin)
+            })
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let Some(handle) = self
+            .inner
+            .runtime
+            .get()
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            for (origin, _) in removed {
+                eprintln!(
                     "group scale-down: no tokio runtime to leave the channels of daemon {origin:#x}; \
                      the publishers' session timeout will drop this node"
-                ),
+                );
             }
-        }
+            return;
+        };
+        let inner = self.inner.clone();
+        handle.spawn(async move {
+            for (origin, bindings) in removed {
+                teardown_subscriptions(inner.clone(), origin, bindings).await;
+            }
+        });
     }
 
     /// Look up a factory closure by kind. Used by group constructors

@@ -553,6 +553,126 @@ async fn a_delivery_nested_in_a_standby_members_processing_is_refused() {
     rt.shutdown().await.expect("shutdown");
 }
 
+/// Two handshaken meshes: `rt` runs on the local one, with a `"noop"`
+/// factory and three filler peers for placement; the publisher owns a
+/// global channel. Shared by the CGRP-10 scale-down tests.
+struct ShrinkFixture {
+    rt: DaemonRuntime,
+    publisher: net_sdk::mesh::Mesh,
+    channel: net_sdk::ChannelName,
+    channel_id: net_sdk::ChannelId,
+    pub_id: u64,
+    node: u64,
+}
+
+impl ShrinkFixture {
+    async fn new(channel: &str) -> Self {
+        use net_sdk::mesh::Mesh;
+        use net_sdk::{ChannelConfig, ChannelId, ChannelName, Visibility};
+        use std::time::Duration;
+
+        async fn handshake(a: &Mesh, b: &Mesh) {
+            let addr_b = b.inner().local_addr();
+            let pub_b = *b.inner().public_key();
+            let nid_b = b.inner().node_id();
+            let nid_a = a.inner().node_id();
+            let (r1, r2) = tokio::join!(b.inner().accept(nid_a), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                a.inner().connect(addr_b, &pub_b, nid_b).await
+            });
+            r1.expect("accept");
+            r2.expect("connect");
+        }
+
+        let local = MeshBuilder::new("127.0.0.1:0", &PSK)
+            .unwrap()
+            .build()
+            .await
+            .expect("local mesh");
+        let publisher = MeshBuilder::new("127.0.0.1:0", &PSK)
+            .unwrap()
+            .build()
+            .await
+            .expect("publisher mesh");
+        handshake(&local, &publisher).await;
+        let filler_eid = EntityId::from_bytes([0u8; 32]);
+        for i in 0..3u64 {
+            local
+                .inner()
+                .test_inject_capability_announcement(CapabilityAnnouncement::new(
+                    0x1000_0000_0000_0000u64 + i + 1,
+                    filler_eid.clone(),
+                    1,
+                    CapabilitySet::new(),
+                ));
+        }
+        let rt = DaemonRuntime::new(Arc::new(local));
+        rt.register_factory("noop", || Box::new(NoopDaemon))
+            .expect("register factory");
+        rt.start().await.expect("start runtime");
+        rt.mesh().start().expect("local start");
+        publisher.start().expect("publisher start");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let channel = ChannelName::new(channel).unwrap();
+        let channel_id = ChannelId::new(channel.clone());
+        publisher.register_channel(
+            ChannelConfig::new(channel_id.clone()).with_visibility(Visibility::Global),
+        );
+        let pub_id = publisher.inner().node_id();
+        let node = rt.mesh().inner().node_id();
+        Self {
+            rt,
+            publisher,
+            channel,
+            channel_id,
+            pub_id,
+            node,
+        }
+    }
+
+    fn on_roster(&self) -> bool {
+        self.publisher
+            .inner()
+            .roster()
+            .members(&self.channel_id)
+            .contains(&self.node)
+    }
+
+    /// Spawn a two-member group and subscribe member 1 to the channel;
+    /// returns the group and member 1's origin.
+    async fn group_with_subscribed_trailer(&self, seed: u8) -> (ReplicaGroup, u64) {
+        let group = ReplicaGroup::spawn(&self.rt, "noop", replica_config(2, seed)).expect("spawn");
+        let trailing = member_origin(&group, 1);
+        self.rt
+            .subscribe_channel(trailing, self.pub_id, self.channel.clone(), None)
+            .await
+            .expect("subscribe");
+        assert!(self.on_roster());
+        (group, trailing)
+    }
+
+    /// Poll for up to 2 s until the node has left the roster.
+    async fn left_roster(&self) -> bool {
+        for _ in 0..40 {
+            if !self.on_roster() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+}
+
+fn member_origin(group: &ReplicaGroup, index: u8) -> u64 {
+    group
+        .replicas()
+        .into_iter()
+        .find(|m| m.index == index)
+        .unwrap_or_else(|| panic!("member {index}"))
+        .origin_hash
+}
+
 /// BUG_AUDIT_2026_11_14 CGRP-10: shrinking a group leaves the channels
 /// its removed members subscribed to, as `stop` does for a single
 /// daemon. Before, the trailing member was unregistered in core with its
@@ -562,91 +682,39 @@ async fn a_delivery_nested_in_a_standby_members_processing_is_refused() {
 /// not enable it, so this runs locally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scale_down_leaves_the_removed_members_channels() {
-    use net_sdk::mesh::Mesh;
-    use net_sdk::{ChannelConfig, ChannelId, ChannelName, Visibility};
-    use std::time::Duration;
-
-    async fn handshake(a: &Mesh, b: &Mesh) {
-        let addr_b = b.inner().local_addr();
-        let pub_b = *b.inner().public_key();
-        let nid_b = b.inner().node_id();
-        let nid_a = a.inner().node_id();
-        let (r1, r2) = tokio::join!(b.inner().accept(nid_a), async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            a.inner().connect(addr_b, &pub_b, nid_b).await
-        });
-        r1.expect("accept");
-        r2.expect("connect");
-    }
-
-    let local = MeshBuilder::new("127.0.0.1:0", &PSK)
-        .unwrap()
-        .build()
-        .await
-        .expect("local mesh");
-    let publisher = MeshBuilder::new("127.0.0.1:0", &PSK)
-        .unwrap()
-        .build()
-        .await
-        .expect("publisher mesh");
-    handshake(&local, &publisher).await;
-    let filler_eid = EntityId::from_bytes([0u8; 32]);
-    for i in 0..3u64 {
-        local
-            .inner()
-            .test_inject_capability_announcement(CapabilityAnnouncement::new(
-                0x1000_0000_0000_0000u64 + i + 1,
-                filler_eid.clone(),
-                1,
-                CapabilitySet::new(),
-            ));
-    }
-    let rt = DaemonRuntime::new(Arc::new(local));
-    rt.register_factory("noop", || Box::new(NoopDaemon))
-        .expect("register factory");
-    rt.start().await.expect("start runtime");
-    rt.mesh().start().expect("local start");
-    publisher.start().expect("publisher start");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let channel = ChannelName::new("sensors/group-shrink").unwrap();
-    let channel_id = ChannelId::new(channel.clone());
-    publisher.register_channel(
-        ChannelConfig::new(channel_id.clone()).with_visibility(Visibility::Global),
-    );
-    let pub_id = publisher.inner().node_id();
-    let node = rt.mesh().inner().node_id();
-
-    let group = ReplicaGroup::spawn(&rt, "noop", replica_config(2, 0x5A)).expect("spawn");
-    let trailing = group
-        .replicas()
-        .into_iter()
-        .find(|m| m.index == 1)
-        .expect("member 1")
-        .origin_hash;
-    rt.subscribe_channel(trailing, pub_id, channel.clone(), None)
-        .await
-        .expect("subscribe");
-    let on_roster = || {
-        publisher
-            .inner()
-            .roster()
-            .members(&channel_id)
-            .contains(&node)
-    };
-    assert!(on_roster());
+    let fx = ShrinkFixture::new("sensors/group-shrink").await;
+    let (group, _) = fx.group_with_subscribed_trailer(0x5A).await;
 
     group.scale_to(1).expect("scale down");
-    let mut left = false;
-    for _ in 0..40 {
-        if !on_roster() {
-            left = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     assert!(
-        left,
+        fx.left_roster().await,
         "the removed member was the last subscriber: the node must leave the roster"
+    );
+}
+
+/// Review of #1598: the CGRP-10 teardown needed a current tokio runtime,
+/// and the Go (cgo thread) and Python (`py.detach`) bindings call the
+/// sync `scale_to` from threads that have none, so it skipped the
+/// teardown with an `eprintln!` and the node stayed on the roster. It
+/// now spawns on the runtime `start` captured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scale_down_from_a_thread_without_a_runtime_leaves_channels() {
+    let fx = ShrinkFixture::new("sensors/group-shrink-ffi").await;
+    let (group, _) = fx.group_with_subscribed_trailer(0x5B).await;
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "the call must come from a thread with no runtime, as cgo's does"
+            );
+            group.scale_to(1).expect("scale down");
+        })
+        .join()
+        .expect("scale thread");
+    });
+    assert!(
+        fx.left_roster().await,
+        "a scale-down from a runtime-less thread must still leave the channel"
     );
 }
