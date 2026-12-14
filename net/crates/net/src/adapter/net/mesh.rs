@@ -639,9 +639,22 @@ fn retire_session_receive_lifetime(
     reassembly: &super::rtc::RtcReassembly,
     session: &Arc<NetSession>,
 ) {
+    retire_session_lifetime(session);
+    reassembly.retire_session(session.session_id(), std::time::Instant::now());
+}
+
+/// The transport-independent half of [`retire_session_receive_lifetime`]:
+/// end the incarnation's receive lifetime and mark it not live.
+///
+/// Every build needs this, not only `webrtc` ones (NHS-06). The ingress
+/// retirement guard runs unconditionally, but the displacement paths
+/// called the retiring helper only under `webrtc`, so in a default native
+/// build a frame captured under a session that was then replaced passed
+/// the guard and dispatched old-key data after the successor was
+/// installed. Only the RTC reassembly disposal is `webrtc`-specific.
+fn retire_session_lifetime(session: &Arc<NetSession>) {
     session.retire_receive_lifetime();
     session.deactivate();
-    reassembly.retire_session(session.session_id(), std::time::Instant::now());
 }
 
 /// Capability gate for `StreamAckRanges` emission (STREAM_ACK_BATCHING
@@ -28076,6 +28089,8 @@ impl MeshNode {
             // relying on a fence that expires in two seconds.
             #[cfg(feature = "webrtc")]
             retire_session_receive_lifetime(&self.rtc_reassembly, &old.session);
+            #[cfg(not(feature = "webrtc"))]
+            retire_session_lifetime(&old.session);
             // C4 hygiene (`NAT_TRAVERSAL_V2_PLAN.md`): drop the
             // displaced session's OWNED address when it differs from
             // the new one (a relay→direct swap leaves the old address
@@ -33151,6 +33166,8 @@ impl MeshNode {
                                         &ctx.rtc_reassembly,
                                         &displaced,
                                     );
+                                    #[cfg(not(feature = "webrtc"))]
+                                    retire_session_lifetime(&displaced);
                                     let session = Arc::new(NetSession::with_binding(
                                         keys,
                                         handshake_hash,
@@ -37068,6 +37085,8 @@ impl MeshNode {
                                     &rtc_reassembly_evict,
                                     &old_info.session,
                                 );
+                                #[cfg(not(feature = "webrtc"))]
+                                retire_session_lifetime(&old_info.session);
                                 // Identity readiness, same lockstep.
                                 // A reconnect under this node_id must
                                 // re-authenticate its entity rather
@@ -60116,6 +60135,37 @@ mod heartbeat_aead_tests {
             1,
             "exactly one reverse-index entry per live peer session"
         );
+    }
+
+    /// NHS-06: replacing a peer's session retires the displaced
+    /// session's receive lifetime in EVERY build. The retiring helper
+    /// ran only under `webrtc`, so in a default native build an ingress
+    /// task still holding the old session `Arc` passed the retirement
+    /// guard and dispatched old-key data after the successor's install.
+    #[tokio::test]
+    async fn a_replaced_session_is_retired_in_every_build() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x2Bu8; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let peer_id = 0xFEED_F00Eu64;
+        let peer_addr: PeerAddr = PeerAddr::Udp("10.2.2.3:9100".parse().unwrap());
+
+        let (first_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, first_keys, None, None);
+        // What an ingress task captured before the replacement.
+        let captured = node.peers.get(&peer_id).unwrap().session.clone();
+        assert!(!captured.is_receive_lifetime_retired());
+
+        let (second_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, second_keys, None, None);
+        assert!(
+            captured.is_receive_lifetime_retired(),
+            "the displaced incarnation must be retired so captured frames are refused"
+        );
+        let live = node.peers.get(&peer_id).unwrap().session.clone();
+        assert!(!live.is_receive_lifetime_retired(), "the successor is live");
     }
 
     /// Direct-path upgrade C2: `install_peer_cas` refuses to overwrite
