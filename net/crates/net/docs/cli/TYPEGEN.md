@@ -129,7 +129,35 @@ generated/
 
 Tool ids usually contain `/`; writers map every character outside
 `[A-Za-z0-9_]` to `_` for file/module names and keep the original id in the
-generated metadata + call helper.
+generated metadata + call helper. A Python package name that would be a
+reserved word gets a trailing `_` (tool `from` → package `from_`, helper
+`call_from_`). Two ids that map to one module name, or (TypeScript) to one
+type prefix (`a_b` / `a__b` → `AB…`), are refused before anything is
+written.
+
+### Generated names
+
+- Types are `{Prefix}Request` / `{Prefix}Response`, and each `$defs` entry
+  is `{Prefix}{Name}`. The input and output schemas are separate
+  namespaces: a definition both define *differently* becomes
+  `{Prefix}Input{Name}` and `{Prefix}Output{Name}`; one defined
+  identically in both is declared once.
+- A name already in use — another definition that sanitizes alike
+  (`foo-bar` / `foo_bar`), a generated name (`Request`), a hoisted Python
+  class, or (TypeScript) another tool's export in the shared `index.ts` —
+  is never rebound: the later symbol takes `{Name}2`, `{Name}3`, ….
+- Python fields keep the wire name as the attribute when Pydantic can use
+  it. Otherwise the attribute is sanitized and the wire name kept as
+  `Field(alias=…)`: invalid identifiers, keywords, a leading underscore
+  (`_id` → `id`), `model_*` names and `BaseModel` attributes
+  (`model_config` → `field_model_config`, `json` → `json_`), and names of
+  types the annotations use (`str` → `str_`). Two properties never share
+  an attribute (`a-b` beside `a_b` → `a_b_2`).
+- The Python call helper sends what the caller set: unset fields are
+  omitted, an explicit `None` is sent as `null`. A non-object request or
+  response (a string, an array, a union) goes through a Pydantic
+  `TypeAdapter` of its declared type, and the structural client takes and
+  returns JSON values.
 
 The mesh-client interface used by the call helpers is **structural** (TS:
 `{ call(tool, input): Promise<unknown> }`; Python: a `Protocol`), so the
@@ -222,6 +250,15 @@ properties in the generated type" (most tool schemas omit the keyword
 without intending an open object); only an explicit `true` / typed schema
 opens it (TS index signature, Python `ConfigDict(extra="allow")`), and
 `false` closes it.
+
+`enum` / `const` members that Python's `Literal` cannot hold become their
+base type in Python: a float → `float`, an array → `list[Any]`, an object
+→ `dict[str, Any]` (unioned with a `Literal` of the remaining members).
+
+A local `$ref` is a JSON Pointer: `#/$defs/a~1b` names the definition
+`a/b` (`~1` is `/`, `~0` is `~`, and percent-escapes are decoded). A
+reference to a definition the schema does not carry, or into a
+definition's subschema, is an unsupported construct.
 
 Out of scope: external `$ref` URIs, `not`,
 `if`/`then`/`else`, `dependentSchemas` / `dependentRequired`,
