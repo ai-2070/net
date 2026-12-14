@@ -1479,13 +1479,16 @@ async fn a_decision_opens_only_on_the_incarnation_it_names() {
         "a decision opened on a replacement record: {stale:?}"
     );
 
-    match journal.open_decision(&b, 1, now).await.expect("open") {
+    // The decision is closed with the record it opened, as the serving
+    // path's hold does: that record names the decision.
+    let opened = match journal.open_decision(&b, 1, now).await.expect("open") {
         DecisionOutcome::Open(open) => {
             assert_eq!(open.generation, b.generation);
             assert!(open.deciding);
+            *open
         }
         other => panic!("expected an open decision, got {other:?}"),
-    }
+    };
     // A competing task finds the slot held...
     assert!(
         matches!(
@@ -1513,7 +1516,7 @@ async fn a_decision_opens_only_on_the_incarnation_it_names() {
     // The control: once the decision closes, the slot is available —
     // otherwise the two `Busy` rows above proved nothing.
     journal
-        .close_decision(&b, later)
+        .close_decision(&opened, later)
         .await
         .expect("close the decision");
     assert!(

@@ -556,6 +556,19 @@ pub struct AdmissionRecord {
     /// belongs to the owner that took it.
     #[serde(default)]
     pub deciding: bool,
+    /// Which decision holds the record: bumped by every
+    /// [`open_decision`](AdmissionStore::open_decision), carried by the
+    /// record that call returns, and required to match by
+    /// [`close_decision`](AdmissionStore::close_decision).
+    ///
+    /// The incarnation alone does not tell two decisions apart: a same-id
+    /// retry reopens the same incarnation. A refusal whose release write
+    /// failed retries it in the background, and that late release used to
+    /// clear the retry's own hold, so work could be admitted over
+    /// capacity (A2A-03 review). `0` on a record no decision has opened
+    /// and on a row written before this field existed.
+    #[serde(default)]
+    pub decision: u64,
 }
 
 impl AdmissionRecord {
@@ -597,6 +610,7 @@ impl AdmissionRecord {
             // own incarnation number.
             generation: 0,
             deciding: false,
+            decision: 0,
         }
     }
 
@@ -1423,6 +1437,7 @@ impl StoreState {
         // and one that ends without a financial state is lapsed again —
         // its next submit re-acquires through this same check.
         found.deciding = true;
+        found.decision = found.decision.wrapping_add(1);
         let opened = Box::new(found.clone());
         // This IS an acquisition, whether the row was still live or had
         // lapsed and just took its slot back, so the service's floor
@@ -1438,13 +1453,17 @@ impl StoreState {
             .records
             .get_mut(&key(identity.owner, &identity.task_id))
         {
-            Some(found) if identity.matches(found) && found.deciding => {
+            Some(found)
+                if identity.matches(found)
+                    && found.deciding
+                    && found.decision == admission.decision =>
+            {
                 found.deciding = false;
                 true
             }
             // Nothing of this decision's to release: the write that ended
-            // it already cleared the hold, or the row is no longer this
-            // incarnation and the hold (if any) is not ours.
+            // it already cleared the hold, the row is no longer this
+            // incarnation, or a later decision on it holds the hold now.
             _ => false,
         }
     }

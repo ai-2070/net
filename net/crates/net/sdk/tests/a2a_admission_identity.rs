@@ -1490,13 +1490,16 @@ async fn a_decision_opens_only_on_the_incarnation_it_names() {
         "a decision opened on a replacement record: {stale:?}"
     );
 
-    match journal.open_decision(&b, 1, now).await.expect("open") {
+    // The decision is closed with the record it opened, as the serving
+    // path's hold does: that record names the decision.
+    let opened = match journal.open_decision(&b, 1, now).await.expect("open") {
         DecisionOutcome::Open(open) => {
             assert_eq!(open.generation, b.generation);
             assert!(open.deciding);
+            *open
         }
         other => panic!("expected an open decision, got {other:?}"),
-    }
+    };
     // A competing task finds the slot held...
     assert!(
         matches!(
@@ -1524,7 +1527,7 @@ async fn a_decision_opens_only_on_the_incarnation_it_names() {
     // The control: once the decision closes, the slot is available —
     // otherwise the two `Busy` rows above proved nothing.
     journal
-        .close_decision(&b, later)
+        .close_decision(&opened, later)
         .await
         .expect("close the decision");
     assert!(
@@ -2309,5 +2312,57 @@ async fn an_unreadable_journal_is_an_error_not_an_absent_task() {
     assert!(
         unreadable.is_err(),
         "an unreadable journal must not read as an absent task: {unreadable:?}"
+    );
+}
+
+/// A2A-03 review: a refusal whose release write failed retries it in the
+/// background, and the decision is matched by incarnation alone. A same-id
+/// retry reopens that same incarnation, so the late release cleared the
+/// retry's own hold and left its decision holding no slot: work could then
+/// be admitted over capacity. A release now names the decision it ends.
+#[tokio::test]
+async fn a_late_release_spares_a_reopened_decision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let journal = journal_at(&dir.path().join("late-release.json")).await;
+    let free = narrow_free();
+    let t = now_secs();
+
+    let a = admit(&journal, inline_candidate("retry-A", &free, t), 1, t).await;
+    let first = match journal.open_decision(&a, 1, t).await.expect("open") {
+        DecisionOutcome::Open(open) => *open,
+        DecisionOutcome::Busy => panic!("nothing else holds the slot"),
+    };
+    // The first decision ends (its release lands), and a same-id retry
+    // opens a new decision on the same incarnation.
+    journal.close_decision(&first, t).await.expect("release");
+    let second = match journal.open_decision(&a, 1, t).await.expect("reopen") {
+        DecisionOutcome::Open(open) => *open,
+        DecisionOutcome::Busy => panic!("the slot was released"),
+    };
+    assert!(second.deciding);
+
+    // The first decision's background retry of its release lands late.
+    journal
+        .close_decision(&first, t)
+        .await
+        .expect("a stale release is a no-op");
+    let now = journal
+        .lookup(owner(), "retry-A")
+        .await
+        .expect("lookup")
+        .expect("record");
+    assert!(
+        now.deciding,
+        "the retry's decision still holds its slot after the stale release"
+    );
+    journal.close_decision(&second, t).await.expect("release");
+    assert!(
+        !journal
+            .lookup(owner(), "retry-A")
+            .await
+            .expect("lookup")
+            .expect("record")
+            .deciding,
+        "its own release still ends it"
     );
 }

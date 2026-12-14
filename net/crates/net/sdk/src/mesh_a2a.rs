@@ -2152,6 +2152,15 @@ impl ConfiguredA2a {
             }
         }
 
+        // This check is the launch point. A cancel acknowledged before it
+        // is answered here, as a pre-launch refusal. One acknowledged after
+        // it, even before the claim below is written, is a cancel of
+        // launched work. The launched task sees the tripped token and never
+        // starts the executor, and the terminal hook records
+        // `Launched → Terminal(Cancelled)`, exactly as for a cancel a moment
+        // after the executor started. The journal has no `Launched →
+        // Reconcile` edge, by design: the launch ledger is never rewritten.
+        //
         // A cancel acknowledged while the payment was redeemed (or with a
         // payment already on record) is not launched. The record is `Paid`
         // now, so it goes to `Reconcile` with that reason, re-read from the
