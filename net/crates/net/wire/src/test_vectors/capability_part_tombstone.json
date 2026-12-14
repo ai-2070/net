@@ -1,0 +1,43 @@
+{
+  "description": "A diff (revision 1) carrying a tombstone for huge_tool and an upsert of the region meta entry, forwarded twice: hop_count 2 is outside the signed bytes.",
+  "parts": [
+    {
+      "header": {
+        "era": 1765700000123,
+        "expiry": 1765700300,
+        "flags": 0,
+        "hop_count": 2,
+        "part_count": 1,
+        "part_number": 0,
+        "revision": 1,
+        "scope": 0
+      },
+      "hex": "020100ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd300007bd9eb1b9b0100000100000000000100cc723e69020109687567655f746f6f6c00000000050006726567696f6e160000007b2276616c7565223a2265752d63656e7472616c227db1ba2b1919f4fb6af1af0a9f372991617c8234c406a18b663963cf54859add5153f86da747c30aeba2417442ce03332c78ce631e2d87167474736f14a4225100",
+      "records": [
+        {
+          "body": null,
+          "entry_key_hex": "86bba5656bb9cfce",
+          "id": "huge_tool",
+          "kind": "tool",
+          "kind_code": 2,
+          "tombstone": true
+        },
+        {
+          "body": "{\"value\":\"eu-central\"}",
+          "entry_key_hex": "df00270a79266485",
+          "id": "region",
+          "kind": "meta",
+          "kind_code": 5,
+          "tombstone": false
+        }
+      ],
+      "signature_hex": "b1ba2b1919f4fb6af1af0a9f372991617c8234c406a18b663963cf54859add5153f86da747c30aeba2417442ce03332c78ce631e2d87167474736f14a4225100",
+      "signing_message_hex": "6e65742e6361702e706172742e76310100ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd300007bd9eb1b9b0100000100000000000100cc723e69020109687567655f746f6f6c00000000050006726567696f6e160000007b2276616c7565223a2265752d63656e7472616c227d"
+    }
+  ],
+  "signing_key": {
+    "entity_id_hex": "ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd3",
+    "node_id": "4942191705720757670",
+    "seed_hex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+  }
+}

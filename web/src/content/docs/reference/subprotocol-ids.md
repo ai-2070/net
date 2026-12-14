@@ -36,6 +36,8 @@ The space is 16 bits — 65,536 IDs. The substrate has carved out the first `0x2
 | `0x0C02`           | Sensing interest — capability-sensing interest registration; never emitted unless `enable_sensing_coalescing` is on (0.33) |
 | `0x0C03`           | Readiness attestation — the provider-signed reply to a sensing interest; same flag gate as `0x0C02` (0.33) |
 | `0x0C04`           | Scoped capability announcement — the **encrypted** owner-scoped / granted-audience form of `0x0C00` (0.34) |
+| `0x0C05`           | Capability announcement part — one signed datagram of whole capability entries (reserved; not yet sent) |
+| `0x0C06`           | Capability part repair — `Want` / `NotHeld` re-requests for missing parts (reserved; not yet sent) |
 | `0x0D00`           | NAT-traversal reflex                                       |
 | `0x0D01`           | NAT-traversal rendezvous                                   |
 | `0x0E00`           | RedEX distributed replication                              |

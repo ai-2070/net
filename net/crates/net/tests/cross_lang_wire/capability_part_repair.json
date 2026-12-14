@@ -1,0 +1,33 @@
+{
+  "description": "Capability-part repair messages on 0x0C06 (§7): a Want naming part 0 and parts 2..=5 of one (origin, scope, era, revision), and a NotHeld naming what the holder does hold. Little-endian; not signed (they ride an authenticated session). `origin` is the node id, as a decimal string.",
+  "not_held": {
+    "held_era": 1765700060123,
+    "held_revision": 3,
+    "hex": "02a61d5ee72b31964400007bd9eb1b9b01000000000000dbc3ec1b9b01000003000000",
+    "target": {
+      "era": 1765700000123,
+      "origin": "4942191705720757670",
+      "revision": 0,
+      "scope": 0
+    }
+  },
+  "want": {
+    "hex": "01a61d5ee72b31964400007bd9eb1b9b01000000000000020000000002000500",
+    "ranges": [
+      [
+        0,
+        0
+      ],
+      [
+        2,
+        5
+      ]
+    ],
+    "target": {
+      "era": 1765700000123,
+      "origin": "4942191705720757670",
+      "revision": 0,
+      "scope": 0
+    }
+  }
+}

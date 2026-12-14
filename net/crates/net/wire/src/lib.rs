@@ -35,6 +35,11 @@
 //!   [`clock::Clock`].
 //! - [`event`] — `StoredEvent`, the element of the session's inbound
 //!   queue.
+//! - [`cap_part`] — capability announcements as signed entry parts
+//!   (`0x0C05`) and their repair messages (`0x0C06`): the part codec and
+//!   the sans-IO receiver state of
+//!   `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`,
+//!   shared by the core and the leaf. Entry bodies stay opaque bytes.
 //! - `test_vectors` (feature `test-vectors`) — the golden vectors the
 //!   crate's own tests and the core's `cross_lang_wire` test share,
 //!   carried inside the package so an unpacked `.crate` still builds.
@@ -49,6 +54,7 @@
 pub mod aead;
 pub mod atomic64;
 pub mod batch;
+pub mod cap_part;
 pub mod carrier;
 pub mod channel;
 pub mod clock;

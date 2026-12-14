@@ -176,7 +176,9 @@ jobs:
           reliability::tests::adaptive_rto_rfc6298_and_clamps
           session::tests::a_refused_seal_does_not_consume_a_hop_sequence
           route_codec::tests::test_regression_routing_discriminator_survives_magic_collision_node_id
-          route_hop::tests::a_duplicate_exactly_one_window_behind_is_refused"
+          route_hop::tests::a_duplicate_exactly_one_window_behind_is_refused
+          cap_part::tests::the_capability_part_vectors_decode_and_re_encode_byte_for_byte
+          cap_part::tests::want_bounds_are_enforced"
           missing=0
           for name in $REQUIRED; do
             # A here-string, not `printf | grep -q`: under pipefail, grep -q
@@ -7626,6 +7628,7 @@ jobs:
           the_leaf_announcement_vector_replays_inside_wasm
           the_nrpc_frame_vector_replays_inside_wasm
           the_enrollment_request_replays_inside_wasm
+          the_capability_part_vectors_replay_inside_wasm
           "
           LEADER_WITNESSES="
           a_cancelled_bootstraps_real_rtc_connection_is_closed_before_the_lock_moves

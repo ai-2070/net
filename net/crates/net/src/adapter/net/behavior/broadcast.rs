@@ -43,6 +43,15 @@ pub const SUBPROTOCOL_ROUTE_WITHDRAW: u16 = 0x0C01;
 /// degradation identical to [`SUBPROTOCOL_ROUTE_WITHDRAW`]).
 pub const SUBPROTOCOL_SCOPED_CAPABILITY_ANN: u16 = 0x0C04;
 
+/// Subprotocol ids of capability announcements as signed entry parts
+/// (`0x0C05`) and their repair messages, `Want` / `NotHeld` (`0x0C06`):
+/// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`. The codec and the
+/// receiver state live in [`net_wire::cap_part`], shared with the leaf.
+/// Reserved: nothing sends or handles them yet (slices 4 and 5 of that
+/// plan), so a frame on either is dropped at the dispatch loop's
+/// unknown-subprotocol guard, like any unknown id.
+pub use net_wire::cap_part::{SUBPROTOCOL_CAPABILITY_PART, SUBPROTOCOL_CAPABILITY_REPAIR};
+
 /// Poison-reverse route withdrawal: the SENDER declares "I no longer
 /// forward toward `dest`". The `via` leg is implicit and
 /// authenticated — it is always the session peer the packet arrived
