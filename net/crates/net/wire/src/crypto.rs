@@ -9,7 +9,7 @@ use crate::aead::AeadKey;
 use crate::atomic64::AtomicU64;
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
-use snow::{params::NoiseParams, Builder, HandshakeState};
+use snow::{params::NoiseParams, HandshakeState};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -161,7 +161,7 @@ impl StaticKeypair {
         reason = "NOISE_PATTERN is a compile-time-constant string, parses infallibly; the Noise builder generates keypairs deterministically from valid patterns"
     )]
     pub fn generate() -> Self {
-        let builder = Builder::new(
+        let builder = crate::noise_resolver::noise_builder(
             NOISE_PATTERN
                 .parse()
                 .expect("static noise pattern is valid"),
@@ -239,7 +239,7 @@ impl NoiseHandshake {
             .parse()
             .map_err(|e| CryptoError::Handshake(format!("invalid noise params: {}", e)))?;
 
-        let state = Builder::new(params)
+        let state = crate::noise_resolver::noise_builder(params)
             .psk(0, psk)
             .map_err(|e| CryptoError::Handshake(format!("failed to set psk: {}", e)))?
             .prologue(prologue)
@@ -275,7 +275,7 @@ impl NoiseHandshake {
             .parse()
             .map_err(|e| CryptoError::Handshake(format!("invalid noise params: {}", e)))?;
 
-        let state = Builder::new(params)
+        let state = crate::noise_resolver::noise_builder(params)
             .psk(0, psk)
             .map_err(|e| CryptoError::Handshake(format!("failed to set psk: {}", e)))?
             .prologue(prologue)

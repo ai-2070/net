@@ -33,7 +33,12 @@ crate-type = ["cdylib", "rlib"]
 missing_docs = "warn"
 
 [features]
-default = []
+default = ["precomputed-tables"]
+# curve25519-dalek's precomputed basepoint tables, for faster Ed25519
+# signing and X25519 key generation. On by default; a flash-constrained
+# build (ESP32) turns default features off and saves ~38 KiB of
+# rodata, measured on riscv32imac-esp-espidf, for slower signing.
+precomputed-tables = ["ed25519-dalek/fast", "x25519-dalek/precomputed-tables"]
 # The in-memory, genuinely anchorless `ControlPlane` used by the wasm
 # test runner (Stage 5 slice 6). Test-only: it is not compiled into a
 # shipped bundle, so a mock cannot become a production code path by
@@ -67,8 +72,8 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 # the `0x0D02` envelope, X25519 for the Noise static half. Same
 # majors the core resolves, so a credential minted by a native node
 # verifies here byte for byte.
-ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
-x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 # `EntityId::origin_hash` / `node_id` are keyed BLAKE2s-MAC over the
 # public key. Same derivation as the core's, or this leaf's packets
 # would carry an origin hash no native node could map back.

@@ -54,6 +54,7 @@ pub mod channel;
 pub mod clock;
 pub mod crypto;
 pub mod event;
+pub mod noise_resolver;
 pub mod parsed_packet;
 pub mod peer_addr;
 pub mod pool;
