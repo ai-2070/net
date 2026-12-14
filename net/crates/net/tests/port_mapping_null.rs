@@ -165,8 +165,10 @@ async fn mapping_targets_the_bound_port_not_the_configured_zero() {
         protocol: Protocol::NatPmp,
     }));
     let handle = node.spawn_port_mapping_loop(Box::new(Arc::clone(&mock)));
+    // Wait on the value under test itself, not on a different relaxed
+    // atomic (the stats flag) that carries no ordering for it.
     for _ in 0..50 {
-        if node.traversal_stats().port_mapping_active {
+        if mock.last_install_internal_port().is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
