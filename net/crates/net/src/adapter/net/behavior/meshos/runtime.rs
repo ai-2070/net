@@ -548,10 +548,8 @@ impl MeshOsRuntime {
             .with_executor_failures(exec.recent_failures_handle())
             .with_executor_unapplied(unapplied)
             .with_desired_view(desired_view)
-            .with_executor_failure_writer(
-                exec.failure_seq_handle(),
-                exec.failure_appender_handle(),
-            );
+            .with_executor_failure_writer(exec.failure_seq_handle(), exec.failure_appender_handle())
+            .with_executor_failure_order(exec.failure_order_handle());
         if let Some(sink) = control_sink {
             mesh_loop = mesh_loop.with_control_sink(sink);
         }

@@ -280,6 +280,13 @@ pub struct ActionExecutor<D: ActionDispatcher> {
     /// counter, loop-recorded failures would collide with
     /// executor-recorded ones at the SDK dedup gate.
     failure_seq: Arc<AtomicU64>,
+    /// Orders failure records across the executor's and the loop's
+    /// writers: each allocates its sequence, appends to the chain and
+    /// pushes to the ring under this lock, so both grow in sequence
+    /// order (MOS-11) while the ring itself is write-locked only for
+    /// the push, never across the appender's I/O. Shared with the loop
+    /// through [`Self::failure_order_handle`].
+    failure_order: Arc<Mutex<()>>,
     /// Failure chain appender. Production deployments wire a
     /// `TypedRedexFile<FailureRecord>` here so the failure
     /// ring's bounded history extends to cluster-lifetime
@@ -320,6 +327,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                 RECENT_FAILURES_CAPACITY,
             ))),
             failure_seq: Arc::new(AtomicU64::new(0)),
+            failure_order: Arc::new(Mutex::new(())),
             failure_appender: super::failure_chain::no_op_arc(),
             stats: Arc::new(ExecutorStats::default()),
             chain_appender: Arc::new(NoOpActionChainAppender),
@@ -405,6 +413,14 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
     /// colliding `seq` values.
     pub fn failure_seq_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.failure_seq)
+    }
+
+    /// Clone the lock that orders failure records across the executor
+    /// and the loop. Give it to
+    /// [`MeshOsLoop::with_executor_failure_order`](super::event_loop::MeshOsLoop::with_executor_failure_order);
+    /// the runtime does.
+    pub fn failure_order_handle(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.failure_order)
     }
 
     /// Clone the shared failure-chain appender. The loop side
@@ -766,13 +782,16 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         // BUG_AUDIT_2026_11_14 MOS-11: the sequence is allocated and
-        // published under the ring's write lock, which the loop's
-        // writer (`record_runtime_failure`) takes the same way, so the
-        // ring only ever grows in sequence order. Before, a writer
-        // could allocate N, pause, and push N after another writer had
-        // pushed N+1 and a snapshot had exposed it: the failure
-        // stream's watermark had passed N, and N was skipped for good.
-        let mut ring = self.recent_failures.write();
+        // published under the order lock, which the loop's writer
+        // (`record_runtime_failure`) takes the same way, so the ring
+        // and the chain only ever grow in sequence order. Before, a
+        // writer could allocate N, pause, and push N after another
+        // writer had pushed N+1 and a snapshot had exposed it: the
+        // failure stream's watermark had passed N, and N was skipped
+        // for good. The ring's own lock is held only for the push, so
+        // a slow chain append does not block snapshot readers (MOS-11
+        // review).
+        let _order = self.failure_order.lock();
         let seq = self.failure_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let record = FailureRecord {
             seq,
@@ -791,6 +810,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                 "failure-chain append failed — record kept on in-memory ring only",
             );
         }
+        let mut ring = self.recent_failures.write();
         if ring.len() >= RECENT_FAILURES_CAPACITY {
             ring.pop_front();
         }
@@ -1291,6 +1311,34 @@ mod tests {
             .read()
             .iter()
             .any(|r| r.source == "action-id:9" && r.reason.contains("superseded")));
+    }
+
+    /// MOS-11 review: a slow failure-chain append does not hold the
+    /// shared ring's lock, so snapshot readers are not blocked by it.
+    #[test]
+    fn a_slow_chain_append_does_not_block_ring_readers() {
+        use super::super::failure_chain::{FailureAppendError, FailureChainAppender};
+        struct SlowAppend;
+        impl FailureChainAppender for SlowAppend {
+            fn append(&self, _record: &FailureRecord) -> Result<(), FailureAppendError> {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            }
+        }
+        let (_tx, rx) = mpsc::channel(4);
+        let mut exec = ActionExecutor::new(rx, fast_cfg(), Arc::new(LoggingDispatcher::new()))
+            .with_failure_appender(Arc::new(SlowAppend));
+        let ring = exec.recent_failures_handle();
+        let writer = std::thread::spawn(move || {
+            exec.record_failure("executor".into(), "slow".into());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            ring.try_read().is_some(),
+            "the ring is readable while the chain append runs"
+        );
+        writer.join().unwrap();
+        assert_eq!(ring.read().len(), 1);
     }
 
     #[tokio::test]

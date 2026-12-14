@@ -207,6 +207,10 @@ pub struct MeshOsLoop {
     /// SDK consumers' dedup gate sees a single monotonic
     /// sequence across both writers.
     executor_failure_seq: Option<Arc<AtomicU64>>,
+    /// The executor's failure-order lock (MOS-11 review). Without it
+    /// the loop's writer orders itself by holding the ring's write lock
+    /// across its chain append instead.
+    executor_failure_order: Option<Arc<parking_lot::Mutex<()>>>,
     /// Shared failure-chain appender — same instance the
     /// executor uses. The loop dual-writes runtime-side
     /// failures to the durable chain via this so chain
@@ -636,6 +640,7 @@ impl MeshOsLoop {
             desired_view: None,
             published_desired_generation: 0,
             executor_failure_seq: None,
+            executor_failure_order: None,
             executor_failure_appender: None,
             control_sink: None,
             last_local_maintenance: MaintenanceDiscriminant::Active,
@@ -763,6 +768,15 @@ impl MeshOsLoop {
     ) -> Self {
         self.executor_failure_seq = Some(seq);
         self.executor_failure_appender = Some(appender);
+        self
+    }
+
+    /// Attach the executor's failure-order lock
+    /// ([`ActionExecutor::failure_order_handle`](super::executor::ActionExecutor::failure_order_handle)),
+    /// so the loop's failure records are ordered with the executor's
+    /// without holding the shared ring's lock across a chain append.
+    pub fn with_executor_failure_order(mut self, order: Arc<parking_lot::Mutex<()>>) -> Self {
+        self.executor_failure_order = Some(order);
         self
     }
 
@@ -1508,7 +1522,12 @@ impl MeshOsLoop {
         // MOS-11: allocate and publish under the shared ring's write
         // lock, as the executor's writer does, so the two writers'
         // records reach the ring (and the chain) in sequence order.
-        let mut ring = self.executor_failures.as_ref().map(|r| r.write());
+        let order = self.executor_failure_order.as_ref().map(|m| m.lock());
+        let mut ring = if order.is_none() {
+            self.executor_failures.as_ref().map(|r| r.write())
+        } else {
+            None
+        };
         let seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let record = FailureRecord {
             seq,
@@ -1525,6 +1544,9 @@ impl MeshOsLoop {
                     "failure-chain append failed — record kept on in-memory ring only",
                 );
             }
+        }
+        if ring.is_none() {
+            ring = self.executor_failures.as_ref().map(|r| r.write());
         }
         if let Some(g) = ring.as_mut() {
             if g.len() >= super::snapshot::RECENT_FAILURES_CAPACITY {
@@ -2204,10 +2226,8 @@ mod tests {
         let ring = exec.recent_failures_handle();
         let lp = lp
             .with_executor_failures(Arc::clone(&ring))
-            .with_executor_failure_writer(
-                exec.failure_seq_handle(),
-                exec.failure_appender_handle(),
-            );
+            .with_executor_failure_writer(exec.failure_seq_handle(), exec.failure_appender_handle())
+            .with_executor_failure_order(exec.failure_order_handle());
 
         let first = std::thread::spawn(move || {
             exec.record_failure("executor".into(), "first".into());
