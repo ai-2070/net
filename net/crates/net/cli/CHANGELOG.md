@@ -13,6 +13,12 @@ and output shape.
 - `--no-color` also turns off ANSI colour in the diagnostics on stderr
   (warnings, and the logs `-v` enables). It used to reach table and text
   output only; `NO_COLOR` already covered both (CINF-02).
+- `anchor serve --acme-directory` orders its certificate for the host of
+  `--url` alone. A port (`https://anchor.example.com:8443`), user info, a
+  path or a query used to reach the directory as part of the domain and
+  fail the order. With ACME configured, a `--url` that is not `https://`,
+  or whose host is empty or an IP literal, is refused at startup (exit 2)
+  (TLS-01).
 
 ## Unreleased — local file-safety fixes
 
