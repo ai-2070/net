@@ -157,7 +157,10 @@ pub struct ExecuteOptions {
     /// Skip cache lookup AND writeback. Default `false`.
     pub bypass_cache: bool,
     /// Cache policy for this query. Default
-    /// `CachePolicy::TimeBound { ttl: 5s }`.
+    /// `CachePolicy::TimeBound { ttl: 5s }`. It governs both the
+    /// entry this query writes back and the entries it accepts: a
+    /// `TimeBound { ttl }` query is not served a cached result older
+    /// than `ttl` (see `CachedResult::is_fresh_for`).
     pub cache_policy: super::cache::CachePolicy,
 }
 
@@ -267,7 +270,14 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
             // Discovered) yield `None` here; we bypass the
             // cache entirely rather than panic.
             if let Some(key) = super::cache::CacheKey::for_plan(&plan, version) {
-                if let Some(cached) = cache.get(&key) {
+                // An entry older than this request's own TTL is a
+                // miss, however long its stored policy keeps it
+                // (BUG_AUDIT_2026_11_14 MDB-07). The re-run below
+                // replaces it.
+                if let Some(cached) = cache
+                    .get(&key)
+                    .filter(|c| c.is_fresh_for(options.cache_policy))
+                {
                     let handle = QueryHandle::new(self.allocate_id());
                     let rows = stream_from_vec(cached.rows, handle.clone());
                     return Ok(RunningQuery { handle, rows });
@@ -1460,6 +1470,54 @@ mod tests {
         let key =
             super::super::cache::CacheKey::for_plan(&plan, 0).expect("postcard-encodable plan");
         assert!(cache.get(&key).is_some(), "permanent never expires by time");
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-07: a cache hit honours the requesting
+    // call's freshness bound, not only the policy the entry was stored
+    // under. Pre-fix a `TimeBound { ttl: 0 }` request was served the
+    // entry a `Permanent` request had stored, missing the newer row.
+    #[tokio::test]
+    async fn cache_hit_honours_the_requests_own_ttl() {
+        use super::super::cache::{CachePolicy, LruResultCache, ResultCache};
+        use std::time::Duration;
+
+        let reader = Arc::new(InMemoryChainReader::default());
+        reader.append(0xAA, SeqNum(1), b"v1".to_vec());
+        let cache: Arc<dyn ResultCache> = Arc::new(LruResultCache::default());
+        let version_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 0);
+        let executor =
+            LocalMeshQueryExecutor::with_cache(reader.clone(), cache.clone(), version_fn);
+        let plan = atomic_plan(OperatorPlan::BetweenRead {
+            origin: 0xAA,
+            start: SeqNum(1),
+            end: SeqNum(10),
+        });
+        let run = |policy| {
+            let executor = &executor;
+            let plan = plan.clone();
+            async move {
+                let opts = ExecuteOptions {
+                    bypass_cache: false,
+                    cache_policy: policy,
+                };
+                collect_rows(executor.execute_with(plan, opts).await.unwrap().rows)
+                    .await
+                    .len()
+            }
+        };
+
+        assert_eq!(run(CachePolicy::Permanent).await, 1);
+        reader.append(0xAA, SeqNum(2), b"v2".to_vec());
+        // An entry younger than the request's TTL is still served.
+        let an_hour = CachePolicy::TimeBound {
+            ttl: Duration::from_secs(3600),
+        };
+        assert_eq!(run(an_hour).await, 1, "a fresh-enough entry is a hit");
+        // A zero TTL accepts no cached entry: the query re-runs.
+        let zero = CachePolicy::TimeBound {
+            ttl: Duration::ZERO,
+        };
+        assert_eq!(run(zero).await, 2, "an entry older than the TTL is a miss");
     }
 
     #[tokio::test]

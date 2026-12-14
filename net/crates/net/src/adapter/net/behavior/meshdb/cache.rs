@@ -73,7 +73,9 @@ pub enum CachePolicy {
     /// capability-index-version mismatch.
     Permanent,
     /// TTL-bounded; entry expires after `ttl` regardless of
-    /// the capability-index version.
+    /// the capability-index version. On a request it is also the
+    /// freshness bound: a cached result older than `ttl` is not
+    /// served to that request, whatever policy stored it.
     TimeBound {
         /// Wall-clock duration after which the entry is treated
         /// as stale.
@@ -164,9 +166,24 @@ impl CachedResult {
     /// Whether the entry has aged past its TTL. `Permanent`
     /// never expires by time.
     pub fn is_expired(&self) -> bool {
-        match self.policy {
+        Self::aged_past(self.inserted_at, self.policy)
+    }
+
+    /// Whether this entry may answer a request made under
+    /// `requested`: it has not expired under the policy it was
+    /// stored with, and it is no older than the request's own TTL.
+    /// A `Permanent` request accepts any unexpired entry; a
+    /// `TimeBound { ttl }` request refuses an entry older than
+    /// `ttl`, however long the policy it was stored under would
+    /// keep it (BUG_AUDIT_2026_11_14 MDB-07).
+    pub fn is_fresh_for(&self, requested: CachePolicy) -> bool {
+        !self.is_expired() && !Self::aged_past(self.inserted_at, requested)
+    }
+
+    fn aged_past(inserted_at: Instant, policy: CachePolicy) -> bool {
+        match policy {
             CachePolicy::Permanent => false,
-            CachePolicy::TimeBound { ttl } => self.inserted_at.elapsed() >= ttl,
+            CachePolicy::TimeBound { ttl } => inserted_at.elapsed() >= ttl,
         }
     }
 

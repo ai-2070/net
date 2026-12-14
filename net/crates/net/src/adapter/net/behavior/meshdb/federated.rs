@@ -181,7 +181,13 @@ impl<T: MeshDbTransport + 'static> MeshQueryExecutor for FederatedMeshQueryExecu
             // Discovered) yield `None` here; we bypass the
             // cache entirely rather than panic.
             if let Some(key) = super::cache::CacheKey::for_plan(&plan, version) {
-                if let Some(cached) = cache.get(&key) {
+                // An entry older than this request's own TTL is a
+                // miss (BUG_AUDIT_2026_11_14 MDB-07); the re-run
+                // below replaces it.
+                if let Some(cached) = cache
+                    .get(&key)
+                    .filter(|c| c.is_fresh_for(options.cache_policy))
+                {
                     let rows = stream_results_cancellable(
                         cached.rows.into_iter().map(Ok).collect(),
                         handle.clone(),
@@ -1622,6 +1628,49 @@ mod tests {
         assert_eq!(unmatched, 1);
         // The unmatched-left row must always have left=Some.
         assert!(decoded.iter().all(|j| j.left.is_some()));
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-07, federated path: the federated
+    // cache honours the requesting call's TTL too.
+    #[tokio::test]
+    async fn federated_cache_hit_honours_the_requests_own_ttl() {
+        use super::super::cache::{CachePolicy, LruResultCache, ResultCache};
+        use super::super::executor::ExecuteOptions;
+        use std::time::Duration;
+
+        let a = 0xAAAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        reader.append(a, SeqNum(1), b"v1".to_vec());
+        let transport = Arc::new(LoopbackTransport::new());
+        transport.register(0xA, Arc::new(LocalMeshQueryExecutor::new(reader.clone())));
+        let cache: Arc<dyn ResultCache> = Arc::new(LruResultCache::default());
+        let fed = FederatedMeshQueryExecutor::with_cache(transport, cache, Arc::new(|| 0));
+
+        let run = |policy| {
+            let fed = &fed;
+            async move {
+                let opts = ExecuteOptions {
+                    bypass_cache: false,
+                    cache_policy: policy,
+                };
+                let running = fed
+                    .execute_with(plan_between(a, 1, 10, vec![0xA]), opts)
+                    .await
+                    .unwrap();
+                collect_rows(running.rows).await.len()
+            }
+        };
+
+        assert_eq!(run(CachePolicy::Permanent).await, 1);
+        reader.append(a, SeqNum(2), b"v2".to_vec());
+        let an_hour = CachePolicy::TimeBound {
+            ttl: Duration::from_secs(3600),
+        };
+        assert_eq!(run(an_hour).await, 1, "a fresh-enough entry is a hit");
+        let zero = CachePolicy::TimeBound {
+            ttl: Duration::ZERO,
+        };
+        assert_eq!(run(zero).await, 2, "an entry older than the TTL is a miss");
     }
 
     /// A federated `HashJoin` over two remote `BetweenRead` leaves,
