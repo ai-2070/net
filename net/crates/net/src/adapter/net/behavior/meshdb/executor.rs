@@ -1166,13 +1166,17 @@ pub(super) fn execute_aggregate_numeric(
     acc.finish(kind)
 }
 
+/// A group's map key (the encoded key bytes) and its [`GroupKey`]
+/// (`None` for the single ungrouped bucket).
+type GroupEntryKey = (Vec<u8>, Option<GroupKey>);
+
 /// The group a row folds into: its encoded key and [`GroupKey`],
 /// or the single empty-key bucket when ungrouped. `None` when the
 /// row has no key under `group_by` (it joins no group).
 fn group_entry_key(
     row: &ResultRow,
     group_by: Option<&JoinKeyMode>,
-) -> Result<Option<(Vec<u8>, Option<GroupKey>)>, MeshError> {
+) -> Result<Option<GroupEntryKey>, MeshError> {
     match group_by {
         None => Ok(Some((Vec::new(), None))),
         Some(mode) => {
