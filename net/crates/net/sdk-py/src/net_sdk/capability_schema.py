@@ -318,6 +318,11 @@ def _axis_entry(schema: AxisSchema, axis: TaxonomyAxis) -> AxisEntry:
     raise ValueError(f"unknown axis: {axis!r}")
 
 
+# SCODE-04: always applied with ``fullmatch``. With ``match``, ``$``
+# also matches just before a final newline, so ``"64\n"`` passed and
+# ``int()`` then stripped the newline, while Rust's full-string parse
+# refuses it.
+#
 # R4: ASCII-only digits + optional leading `+`. Mirrors Rust's
 # `u64::from_str` accepted-set:
 #
@@ -382,7 +387,7 @@ def _check_value(
         #     Indic) which Rust rejects (ASCII-only).
         # Use an ASCII-digit + optional-`+` regex to lock the
         # accepted-set to exactly what Rust parses.
-        if observed_value and _U64_LITERAL.match(observed_value):
+        if observed_value and _U64_LITERAL.fullmatch(observed_value):
             try:
                 parsed = int(observed_value)
                 parses = 0 <= parsed <= 0xFFFF_FFFF_FFFF_FFFF
@@ -433,7 +438,7 @@ def _validate_axis_key(
             # digit runs; both diverge from Rust. Mirror the
             # `_U64_LITERAL`-style accepted-set with an explicit
             # `u32::MAX` ceiling so cross-binding fixture rows agree.
-            if not _U64_LITERAL.match(idx) or int(idx) > 0xFFFF_FFFF:
+            if not _U64_LITERAL.fullmatch(idx) or int(idx) > 0xFFFF_FFFF:
                 errors.append(
                     SchemaErrorIndexMalformed(
                         axis=axis, prefix=shape.prefix, index=idx, tag=tag_wire

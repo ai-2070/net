@@ -161,6 +161,42 @@
       "expected_warnings": []
     },
     {
+      "name": "type_mismatch_number_with_trailing_newline",
+      "summary": "SCODE-04: a Number value is the whole value. `64\\n` is not a u64 literal (Rust `value.parse::<u64>()` rejects it) → TypeMismatch. Python's `re.match` with `$` accepted the final newline and `int()` then stripped it.",
+      "caps": {
+        "tags": ["hardware.memory_gb=64\n"],
+        "metadata": {}
+      },
+      "expected_errors": [
+        {
+          "kind": "type_mismatch",
+          "axis": "hardware",
+          "key": "memory_gb",
+          "expected": "number",
+          "actual": "64\n"
+        }
+      ],
+      "expected_warnings": []
+    },
+    {
+      "name": "index_malformed_trailing_newline_index",
+      "summary": "SCODE-04: `software.model.<i>.<sub>` requires `<i>` to parse as `u32`; `0\\n` does not → IndexMalformed. Python's `re.match` with `$` accepted the final newline.",
+      "caps": {
+        "tags": ["software.model.0\n.id=example"],
+        "metadata": {}
+      },
+      "expected_errors": [
+        {
+          "kind": "index_malformed",
+          "axis": "software",
+          "prefix": "model.",
+          "index": "0\n",
+          "tag": "software.model.0\n.id=example"
+        }
+      ],
+      "expected_warnings": []
+    },
+    {
       "name": "type_mismatch_number_negative",
       "summary": "N-5 regression: substrate `ValueType::Number` is unsigned u64 (Rust `value.parse::<u64>()`, CR-15). Negative values surface as TypeMismatch. Pre-fix the Go reference impl admitted leading `-` via an `isIntegerLiteral` helper.",
       "caps": {
