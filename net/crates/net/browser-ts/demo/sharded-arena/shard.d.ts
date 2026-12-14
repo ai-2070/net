@@ -75,7 +75,11 @@ export interface ShardHostOptions<E extends Placed, I> {
      * restored keeps its record.
      */
     read?(npc: string): NpcPath | undefined;
-    /** Snapshots keep sending a path NPC this long after the switch, ms. Default 1000. */
+    /**
+     * Snapshots keep sending a path NPC this long after the switch, and to
+     * a newly joined player this long after its first snapshot, ms.
+     * Default 1000.
+     */
     readonly announceMs?: number;
   };
   /** Handoff outcomes: `moved` at the source is when the lobby raises the epoch (S5). */

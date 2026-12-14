@@ -46,7 +46,9 @@
  * - **NPC paths** (N2, `options.paths`): `setNpcPath(npc, points)` puts an
  *   NPC on a route published once to the lobby store; the host drives it
  *   along the route, announces the switch in snapshots for `announceMs`,
- *   then stops sending it to players. Other HOSTS keep receiving it every
+ *   then stops sending it to players — except to a player in its own first
+ *   `announceMs`, which needs one entry to draw the NPC from the record
+ *   (it joined after the switch). Other HOSTS keep receiving it every
  *   tick, and so does this host's own rewind history: a path NPC stays
  *   hittable, can shoot, and can be restored if its host is lost (it comes
  *   back live). `setNpcLive(npc)` switches back. Every switch bumps the
@@ -120,9 +122,17 @@ export function shardHost(lib, options) {
   // NPCs on a path: their points, since when (for the announce window),
   // and the mode version and interest key their record was written with.
   const routes = new Map();
-  // Path NPCs past their announce window, as of this tick: not sent to players.
+  // Path NPCs past their announce window, as of this tick: not sent to
+  // players past their own (`servedSince`).
   let pathHidden = new Set();
   const announceMs = options.paths?.announceMs ?? 1000;
+  // When each connected player was first sent a snapshot, and this tick's
+  // time. A path NPC is announced to a player for its first `announceMs`
+  // as well: a player that joins after the switch has no entry to build
+  // the path pose on otherwise, and never draws the NPC (NC-06). A player
+  // the netcode timed out is forgotten here too, and announced to afresh.
+  const servedSince = new Map();
+  let snapshotAt = 0;
 
   // The world: this shard's own entities, as a handoff region.
   let region = lib.regionState(regionOf(shard), options.initial ?? {});
@@ -328,11 +338,15 @@ export function shardHost(lib, options) {
       // for PLAYERS (`visible`). It stays in what this returns, so the
       // rewind history and the other hosts still have it every tick.
       const hidden = new Set();
+      snapshotAt = now();
       if (routes.size > 0) {
-        const at = now();
-        for (const [npc, { since }] of routes) if (at - since >= announceMs) hidden.add(npc);
+        for (const [npc, { since }] of routes) if (snapshotAt - since >= announceMs) hidden.add(npc);
       }
       pathHidden = hidden;
+      if (servedSince.size > 0) {
+        const connected = new Set(netcode.players());
+        for (const peer of servedSince.keys()) if (!connected.has(peer)) servedSince.delete(peer);
+      }
       if (departing.size === 0) return region.entities;
       const shown = { ...region.entities };
       for (const [id, state] of departing) {
@@ -343,7 +357,12 @@ export function shardHost(lib, options) {
     },
     visible: (peer, id, entity) => {
       if (hosts.has(peer)) return true;
-      if (pathHidden.has(id)) return false;
+      let since = servedSince.get(peer);
+      if (since === undefined) {
+        since = snapshotAt;
+        servedSince.set(peer, since);
+      }
+      if (pathHidden.has(id) && snapshotAt - since >= announceMs) return false;
       if (fog === Infinity) return true;
       const viewer = whereIs(peer);
       if (viewer === undefined) return false;

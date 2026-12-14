@@ -38,6 +38,12 @@ the README on why it is a sibling package rather than a sub-path.
   sends its set again. A page reloaded under the same identity numbers its
   set above the version the host kept for the page before it, which the
   host would otherwise ignore as stale.
+- **A late player draws a path NPC** (the sharded-arena shard host
+  recipe). After a path NPC's announce window the recipe stopped sending
+  it to players, so a player that joined later had no snapshot entry for
+  `npcModes` to build the path pose on, and never drew it. The recipe now
+  also sends it to each player for that player's first `announceMs`. A
+  game that copied the recipe should copy this too.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

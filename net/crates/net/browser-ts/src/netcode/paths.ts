@@ -22,6 +22,12 @@
  * renderLoop(() => draw(modes.resolve(match.view(), lobbyReplica.getState().paths, id => match.hostNow(ownerOf(id)))));
  * ```
  *
+ * A path pose is built on a snapshot entry of the NPC (its other fields: hp
+ * and the rest), so a player needs at least one entry: an owner that stops
+ * sending a path NPC to players must still send it to a player that joins
+ * later, as the shard host recipe does for each player's first
+ * `announceMs`.
+ *
  * An NPC whose position is secret (fog) never uses a path: a record goes to
  * every reader of the store. The shard host recipe refuses to put such an
  * NPC on a path.

@@ -37,9 +37,11 @@ with `joinShards`. This is slice S2 of
   never left live nowhere, nor admitted twice.
 - **NPC paths** (`options.paths`). After the announce window a path NPC
   leaves players' snapshots but not the other hosts' or the rewind
-  history, so it can still be hit, shoot, and be restored if its host is
-  lost (it comes back live). A refused path write switches it back to
-  live. When it dies, or is lost with nothing to restore it from, its
+  history. A player that joins later is still sent it for its own first
+  `announceMs`: the client builds the path pose on one snapshot entry, and
+  has none otherwise. A path NPC can still be hit, shoot, and be restored
+  if its host is lost (it comes back live). A refused path write switches
+  it back to live. When it dies, or is lost with nothing to restore it from, its
   record is retired (`mode: 'live'`, no points) and clients stop drawing
   it.
 

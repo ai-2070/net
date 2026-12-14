@@ -26,6 +26,8 @@ const lib = { hostNetcode, joinNetcode, handoffLink, regionHandoffs, regionState
 const LABEL = 'arena.move';
 const A = '00000000000000a0';
 const P = '00000000000000e1';
+/** A second player, admitted by the roster, that joins late. */
+const Q = '00000000000000e2';
 const NPC = 'npc-1';
 const DELAY_MS = 100;
 /** The NPC walks +1 x a tick at 20 Hz: 20 units/s, live or on its path. */
@@ -65,7 +67,7 @@ function arena(seed: number, options: { fogRadius?: number; npcs?: number; defau
     label: LABEL,
     assignment: { epoch: 1, hosts: { s0: A }, owner: Object.fromEntries(npcIds.map(id => [id, 's0'])) },
     shard: 's0',
-    roster: [P],
+    roster: [P, Q],
     initial: Object.fromEntries(npcIds.map((id, i) => [id, { x: 0, z: i, mv: 0, mode: 'live' as const }])),
     apply: body => body,
     advance: entities => {
@@ -118,7 +120,13 @@ function arena(seed: number, options: { fogRadius?: number; npcs?: number; defau
     client.close();
     host.close();
   };
-  return { host, client, modes, draw, truthAt, onward, records, written, sentBytes: () => sentBytes, close };
+  /** Another player, joining now: its own client and resolver over the same store. */
+  const latePlayer = () => {
+    const late = joinNetcode<Npc, never>({ transport: net.node(Q), host: A, label: LABEL, interpolationDelayMs: DELAY_MS, ...clock });
+    const lateModes = npcModes<Npc>({ interpolationDelayMs: DELAY_MS, ...clock });
+    return { client: late, draw: () => lateModes.resolve(late.view(), records, () => late.hostNow()) };
+  };
+  return { host, client, modes, draw, truthAt, onward, latePlayer, records, written, sentBytes: () => sentBytes, close };
 }
 
 describe('NPC paths', () => {
@@ -210,6 +218,31 @@ describe('NPC paths', () => {
     const drawn = m.draw()[NPC];
     expect(drawn).toMatchObject({ mv: 2, mode: 'live' });
     expect(Math.abs(drawn!.x - x)).toBeLessThan(SPEED * 0.3);
+    m.close();
+  });
+
+  it('a player that joins after the announce window still draws a path NPC (NC-06)', async () => {
+    const m = arena(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    m.host.setNpcPath(NPC, m.onward());
+    // Well past the announce window: snapshots to P no longer carry it.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(m.client.latest()?.entities[NPC]).toBeUndefined();
+    const late = m.latePlayer();
+    await vi.advanceTimersByTimeAsync(500);
+    // In the late player's own window: one entry to build the pose on.
+    expect(m.records[NPC]?.mode).toBe('path');
+    expect(late.draw()[NPC]).toMatchObject({ mv: 1, mode: 'path' });
+    // Past it, the record alone carries the NPC — along its route.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(late.client.latest()?.entities[NPC]).toBeUndefined();
+    const drawn = late.draw()[NPC];
+    const truth = m.truthAt(Date.now() - DELAY_MS);
+    expect(drawn).toBeDefined();
+    expect(Math.hypot(drawn!.x - truth.x, drawn!.z - truth.z)).toBeLessThan(SPEED * 0.3);
+    // P, there since before the switch, was not sent it again.
+    expect(m.client.latest()?.entities[NPC]).toBeUndefined();
+    late.client.close();
     m.close();
   });
 
