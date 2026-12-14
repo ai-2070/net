@@ -1463,18 +1463,20 @@ impl MeshOsLoop {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let seq = match self.executor_failure_seq.as_ref() {
-            Some(s) => s.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
-            None => {
-                tracing::warn!(
-                    target: "meshos",
-                    source = %source,
-                    reason = %reason,
-                    "runtime-side failure surfaced but executor handles aren't wired",
-                );
-                return;
-            }
+        let Some(seq_counter) = self.executor_failure_seq.as_ref() else {
+            tracing::warn!(
+                target: "meshos",
+                source = %source,
+                reason = %reason,
+                "runtime-side failure surfaced but executor handles aren't wired",
+            );
+            return;
         };
+        // MOS-11: allocate and publish under the shared ring's write
+        // lock, as the executor's writer does, so the two writers'
+        // records reach the ring (and the chain) in sequence order.
+        let mut ring = self.executor_failures.as_ref().map(|r| r.write());
+        let seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let record = FailureRecord {
             seq,
             source,
@@ -1491,8 +1493,7 @@ impl MeshOsLoop {
                 );
             }
         }
-        if let Some(ring) = self.executor_failures.as_ref() {
-            let mut g = ring.write();
+        if let Some(g) = ring.as_mut() {
             if g.len() >= super::snapshot::RECENT_FAILURES_CAPACITY {
                 g.pop_front();
             }
@@ -2084,6 +2085,56 @@ mod tests {
             )),
             "the default deadline fails a drain that cannot finish: {emitted:?}"
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-11: the executor's and the loop's
+    /// failure writers reach the shared ring in sequence order. The
+    /// executor's first record is held up in its chain append; the
+    /// loop's record, allocated after it, must not overtake it. Before,
+    /// the loop's N+1 reached the ring first, and a failure stream that
+    /// had read N+1 skipped N for good.
+    #[test]
+    fn failure_records_from_both_writers_reach_the_ring_in_sequence_order() {
+        use super::super::executor::{ActionExecutor, LoggingDispatcher};
+        use super::super::failure_chain::{FailureAppendError, FailureChainAppender};
+        use std::sync::atomic::AtomicBool;
+
+        struct SlowFirstAppend(AtomicBool);
+        impl FailureChainAppender for SlowFirstAppend {
+            fn append(&self, _record: &FailureRecord) -> Result<(), FailureAppendError> {
+                if !self.0.swap(true, Ordering::SeqCst) {
+                    std::thread::sleep(StdDuration::from_millis(300));
+                }
+                Ok(())
+            }
+        }
+
+        let cfg = fast_test_config();
+        let (_actions_tx, actions_rx) = mpsc::channel(4);
+        let mut exec = ActionExecutor::new(
+            actions_rx,
+            Arc::new(cfg.clone()),
+            Arc::new(LoggingDispatcher::new()),
+        )
+        .with_failure_appender(Arc::new(SlowFirstAppend(AtomicBool::new(false))));
+        let MeshOsLoopParts { mesh_loop: lp, .. } = MeshOsLoop::new(cfg);
+        let ring = exec.recent_failures_handle();
+        let lp = lp
+            .with_executor_failures(Arc::clone(&ring))
+            .with_executor_failure_writer(
+                exec.failure_seq_handle(),
+                exec.failure_appender_handle(),
+            );
+
+        let first = std::thread::spawn(move || {
+            exec.record_failure("executor".into(), "first".into());
+        });
+        std::thread::sleep(StdDuration::from_millis(100));
+        lp.record_runtime_failure("loop".into(), "second".into());
+        first.join().unwrap();
+
+        let seqs: Vec<u64> = ring.read().iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "the ring grows in sequence order");
     }
 
     /// MOS-03 follow-up: two force-evictions queued for one chain both

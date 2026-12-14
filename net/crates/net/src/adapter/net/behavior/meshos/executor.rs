@@ -698,11 +698,21 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
         }
     }
 
-    fn record_failure(&mut self, source: String, reason: String) {
+    /// `pub(super)` for the event loop's MOS-11 witness, which races
+    /// this writer against the loop's own.
+    pub(super) fn record_failure(&mut self, source: String, reason: String) {
         let recorded_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // BUG_AUDIT_2026_11_14 MOS-11: the sequence is allocated and
+        // published under the ring's write lock, which the loop's
+        // writer (`record_runtime_failure`) takes the same way, so the
+        // ring only ever grows in sequence order. Before, a writer
+        // could allocate N, pause, and push N after another writer had
+        // pushed N+1 and a snapshot had exposed it: the failure
+        // stream's watermark had passed N, and N was skipped for good.
+        let mut ring = self.recent_failures.write();
         let seq = self.failure_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let record = FailureRecord {
             seq,
@@ -710,9 +720,9 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             reason,
             recorded_at_ms,
         };
-        // Dual-write: chain first, ring second. The chain
-        // append is non-fatal — a hiccup there must never
-        // wedge the executor's dispatch loop.
+        // Dual-write: chain first, ring second, both in sequence
+        // order. The chain append is non-fatal — a hiccup there must
+        // never wedge the executor's dispatch loop.
         if let Err(err) = self.failure_appender.append(&record) {
             tracing::warn!(
                 target: "meshos",
@@ -721,7 +731,6 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                 "failure-chain append failed — record kept on in-memory ring only",
             );
         }
-        let mut ring = self.recent_failures.write();
         if ring.len() >= RECENT_FAILURES_CAPACITY {
             ring.pop_front();
         }
