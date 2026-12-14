@@ -392,7 +392,10 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
                 .unwrap_or_else(|| format!("Request body for `{}`.", d.tool_id)),
         ),
     );
-    let has_request_model = matches!(input.root, Schema::Object(_));
+    // Model-ness comes from what the root lowers to, not its variant: a
+    // root `$ref` to an object is an alias of a model class, and an
+    // `allOf` root is a class, both needing dump / validate.
+    let has_request_model = b.lowers_to_model(&input.root, 0);
 
     let has_response_model = match &output {
         Some(o) => {
@@ -406,7 +409,7 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
                         .unwrap_or_else(|| format!("Response body for `{}`.", d.tool_id)),
                 ),
             );
-            matches!(o.root, Schema::Object(_))
+            b.lowers_to_model(&o.root, 0)
         }
         None => {
             b.needs_any = true;
@@ -1392,6 +1395,27 @@ mod tests {
         assert_eq!(
             b.literal(&serde_json::from_str::<Vec<serde_json::Value>>(r#"[1, 2.5, "a"]"#).unwrap()),
             r#"Literal["a"] | float"#
+        );
+    }
+
+    #[test]
+    fn model_valued_roots_are_dumped_and_validated() {
+        // TG-10: only a literal object root counted as a model, so a root
+        // `$ref` to an object (or an `allOf` root) was passed to the client
+        // as a model instance and the raw response returned unvalidated.
+        let d = descriptor(
+            r##"{"$ref":"#/$defs/P","$defs":{"P":{"type":"object","properties":{"q":{"type":"string"}}}}}"##,
+            Some(
+                r##"{"allOf":[{"$ref":"#/$defs/R"}],"$defs":{"R":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}"##,
+            ),
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        assert!(t.call_py.contains("input.model_dump("), "{}", t.call_py);
+        assert!(
+            t.call_py
+                .contains("AcmeWebSearchResponse.model_validate(raw)"),
+            "{}",
+            t.call_py
         );
     }
 

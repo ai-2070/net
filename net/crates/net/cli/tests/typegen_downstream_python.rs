@@ -712,3 +712,30 @@ for missing in [{"b": "y", "inner": wire["inner"]},
 "#,
     );
 }
+
+/// TG-10: a root `$ref` to an object (input) and an `allOf` root (output)
+/// are models: the helper dumps the request and validates the response.
+/// Before the fix only a literal object root counted, so the helper handed
+/// the client a model instance (not JSON-serializable) and returned the
+/// raw response dict despite its model annotation.
+#[test]
+fn model_valued_roots_are_dumped_and_validated() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"$ref":"#/$defs/Payload","$defs":{"Payload":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}"##;
+    let output = r##"{"allOf":[{"$ref":"#/$defs/Base"},{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}],
+        "$defs":{"Base":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}"##;
+    let work = generate_package(json!([descriptor("tg/ten", input, Some(output))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_ten import TgTenRequest, TgTenResponse, call_tg_ten
+sent, reply = call(call_tg_ten, TgTenRequest(q="x"), {"ok": True, "n": 3})
+assert sent == {"q": "x"}, sent
+assert isinstance(reply, TgTenResponse) and reply.ok and reply.n == 3, reply
+"#,
+    );
+}
