@@ -225,6 +225,13 @@ struct Inner {
     /// node — cutting off the daemon whose join had just been acked (code
     /// review 2026-10-11, RUST-3). Held across the wire call; async.
     membership: tokio::sync::Mutex<()>,
+    /// The tokio runtime [`DaemonRuntime::start`] ran on, captured there
+    /// so work started from a synchronous entry point can still spawn.
+    /// A group's `scale_to` is sync and the Go (cgo thread) and Python
+    /// (`py.detach`) bindings call it from threads with no current
+    /// runtime, where `Handle::try_current()` fails.
+    #[cfg_attr(not(feature = "groups"), allow(dead_code))]
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// Test-only knob: when set to `true`, the readiness callback
     /// reports "not ready" even when the runtime is in `Ready`.
     /// Lets integration tests drive the `NotReady` retry path
@@ -342,6 +349,7 @@ impl DaemonRuntime {
                 target_handler,
                 recent_failures: Mutex::new(HashMap::new()),
                 membership: tokio::sync::Mutex::new(()),
+                runtime: std::sync::OnceLock::new(),
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
                 start_stall_ms: std::sync::atomic::AtomicU32::new(0),
@@ -587,6 +595,10 @@ impl DaemonRuntime {
         // is only invoked from `pub async fn start`, which always
         // runs inside a tokio runtime.
         let rt = tokio::runtime::Handle::current();
+        // Kept for sync entry points that spawn later (group shrink
+        // teardown, CGRP-10). First `start` wins; a racing second
+        // `start` runs on the same runtime in practice.
+        let _ = self.inner.runtime.set(rt.clone());
         let inner_for_rebind = self.inner.clone();
         let rt_for_rebind = rt.clone();
         let post_restore: PostRestoreCallback = Arc::new(move |origin_hash: u64| {
@@ -1084,7 +1096,7 @@ impl DaemonRuntime {
         match self.inner.registry.unregister(origin_hash) {
             Ok(_) => {
                 self.inner.factory_registry.remove(origin_hash);
-                leave_unheld_channels(&self.inner, origin_hash, bindings).await;
+                leave_unheld_channels(&self.inner, Some(origin_hash), bindings).await;
                 drop(membership);
                 Ok(())
             }
@@ -1286,7 +1298,7 @@ impl DaemonRuntime {
         // same (publisher, channel) — otherwise one daemon's unsubscribe
         // silently cut off its co-located siblings (SDK audit 2026-10-11).
         let _membership = self.inner.membership.lock().await;
-        if !subscription_held_elsewhere(&self.inner, origin_hash, publisher, &channel) {
+        if !subscription_held_elsewhere(&self.inner, Some(origin_hash), publisher, &channel) {
             self.inner
                 .mesh
                 .inner()
@@ -1830,25 +1842,42 @@ impl DaemonRuntime {
     /// ledgers, so this node stayed on the publishers' rosters, and
     /// kept receiving the traffic, after the last interested member was
     /// gone.
+    ///
+    /// The teardown runs on the runtime `start` captured, not on
+    /// whatever runtime is current: `scale_to` is sync, and the Go and
+    /// Python bindings call it from threads that have none.
     #[cfg(feature = "groups")]
     pub(crate) fn teardown_removed_members(&self, removed: Vec<(u64, Vec<SubscriptionBinding>)>) {
-        for (origin, bindings) in removed {
-            if bindings.is_empty() || self.inner.registry.contains(origin) {
-                continue;
-            }
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    let inner = self.inner.clone();
-                    handle.spawn(async move {
-                        teardown_subscriptions(inner, origin, bindings).await;
-                    });
-                }
-                Err(_) => eprintln!(
+        let removed: Vec<_> = removed
+            .into_iter()
+            .filter(|(origin, bindings)| {
+                !bindings.is_empty() && !self.inner.registry.contains(*origin)
+            })
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let Some(handle) = self
+            .inner
+            .runtime
+            .get()
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            for (origin, _) in removed {
+                eprintln!(
                     "group scale-down: no tokio runtime to leave the channels of daemon {origin:#x}; \
                      the publishers' session timeout will drop this node"
-                ),
+                );
             }
-        }
+            return;
+        };
+        let inner = self.inner.clone();
+        handle.spawn(async move {
+            for (origin, bindings) in removed {
+                teardown_removed_member(&inner, origin, bindings).await;
+            }
+        });
     }
 
     /// Look up a factory closure by kind. Used by group constructors
@@ -1994,16 +2023,37 @@ async fn teardown_subscriptions(
 ) {
     // Against a sibling's in-flight subscribe (see `Inner::membership`).
     let _membership = inner.membership.lock().await;
-    leave_unheld_channels(&inner, leaving, bindings).await;
+    leave_unheld_channels(&inner, Some(leaving), bindings).await;
+}
+
+/// Leave the channels a group member removed by a shrink held
+/// (CGRP-10), under `Inner::membership`.
+///
+/// Whether the member is gone is decided again here, under the lock:
+/// replica and fork members derive their origin from their index, so a
+/// shrink quickly followed by a grow re-registers the same origin, and
+/// its new incarnation may have subscribed before this task ran. Its
+/// ledger then counts as a holder like any other daemon's, so a channel
+/// it holds is kept.
+#[cfg(feature = "groups")]
+async fn teardown_removed_member(inner: &Inner, origin: u64, bindings: Vec<SubscriptionBinding>) {
+    let _membership = inner.membership.lock().await;
+    let except = (!inner.registry.contains(origin)).then_some(origin);
+    leave_unheld_channels(inner, except, bindings).await;
 }
 
 /// [`teardown_subscriptions`]'s body, for a caller already holding
-/// `Inner::membership`.
-async fn leave_unheld_channels(inner: &Inner, leaving: u64, bindings: Vec<SubscriptionBinding>) {
+/// `Inner::membership`. A binding is kept while any daemon other than
+/// `except` still holds it.
+async fn leave_unheld_channels(
+    inner: &Inner,
+    except: Option<u64>,
+    bindings: Vec<SubscriptionBinding>,
+) {
     for sub in bindings {
         // Node-level membership: keep it while a co-located daemon still
         // holds the same subscription.
-        if subscription_held_elsewhere(inner, leaving, sub.publisher, &sub.channel) {
+        if subscription_held_elsewhere(inner, except, sub.publisher, &sub.channel) {
             continue;
         }
         if let Err(e) = inner
@@ -2023,13 +2073,13 @@ async fn leave_unheld_channels(inner: &Inner, leaving: u64, bindings: Vec<Subscr
     }
 }
 
-/// Whether a daemon OTHER than `except` on this runtime still has
-/// `(publisher, channel)` in its subscription ledger. Channel membership is
-/// per node on the wire, so the node must stay on the publisher's roster
-/// while any local daemon still wants it.
+/// Whether a daemon OTHER than `except` (any daemon, for `None`) on this
+/// runtime still has `(publisher, channel)` in its subscription ledger.
+/// Channel membership is per node on the wire, so the node must stay on
+/// the publisher's roster while any local daemon still wants it.
 fn subscription_held_elsewhere(
     inner: &Inner,
-    except: u64,
+    except: Option<u64>,
     publisher: u64,
     channel: &ChannelName,
 ) -> bool {
@@ -2037,7 +2087,7 @@ fn subscription_held_elsewhere(
         .registry
         .list()
         .into_iter()
-        .filter(|(origin, _)| *origin != except)
+        .filter(|(origin, _)| Some(*origin) != except)
         .any(|(origin, _)| {
             inner
                 .registry
