@@ -526,3 +526,29 @@ TgFiveRequest.model_validate({k: v for k, v in wire.items() if k != "str"})
 "#,
     );
 }
+
+/// TG-07: a definition that is an alias of a later definition's class
+/// (`A = array of Z`, `Z` an object) imports. Before the fix `A` was
+/// assigned before `class Z` existed, a NameError at import.
+#[test]
+fn aliases_declared_before_their_dependencies_import() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"required":["a"],
+        "$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/Z"}},
+                 "Z":{"type":"object","properties":{"z":{"type":"string"}},"required":["z"]}}}"##;
+    let work = generate_package(json!([descriptor("tg/seven", input, Some(input))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_seven import TgSevenRequest, call_tg_seven
+wire = {"a": [{"z": "one"}, {"z": "two"}]}
+sent, reply = call(call_tg_seven, TgSevenRequest.model_validate(wire), wire)
+assert sent == wire, sent
+assert reply.a[1].z == "two", reply
+"#,
+    );
+}

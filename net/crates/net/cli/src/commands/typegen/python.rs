@@ -328,6 +328,7 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
         }
     };
 
+    b.decls = order_decls(std::mem::take(&mut b.decls));
     let models_py = render_models_py(d, meta, &b);
     let models_pyi = render_models_pyi(&b);
     let call_py = render_call_py(
@@ -345,6 +346,91 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
         call_py,
         init_py,
     })
+}
+
+/// Reorder `decls` so every name an alias or a class base uses at import
+/// time is declared first. `$defs` are lowered in source order, so a
+/// definition `A = list[Z]` could precede `class Z`: an assignment and a
+/// base list are evaluated immediately (`from __future__ import
+/// annotations` defers only annotations), so that raised NameError on
+/// import. Field annotations are not ordering edges — they stay deferred
+/// and Pydantic resolves them when the model is first used — so mutually
+/// referencing classes still work. A cycle among aliases themselves has no
+/// valid order; the source order is kept for it.
+fn order_decls(decls: Vec<Decl>) -> Vec<Decl> {
+    let names: std::collections::BTreeMap<String, usize> = decls
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (decl_name(d).to_string(), i))
+        .collect();
+    let deps: Vec<Vec<usize>> = decls
+        .iter()
+        .map(|d| {
+            let exprs: Vec<&str> = match d {
+                Decl::Alias(a) => vec![a.ty.as_str()],
+                Decl::Class(c) => c.bases.iter().map(String::as_str).collect(),
+            };
+            exprs
+                .into_iter()
+                .flat_map(py_identifiers)
+                .filter_map(|ident| names.get(ident).copied())
+                .collect()
+        })
+        .collect();
+
+    fn visit(i: usize, deps: &[Vec<usize>], state: &mut [u8], order: &mut Vec<usize>) {
+        // 0 = unvisited, 1 = in progress (a cycle edge is skipped), 2 = done.
+        if state[i] != 0 {
+            return;
+        }
+        state[i] = 1;
+        for &dep in &deps[i] {
+            visit(dep, deps, state, order);
+        }
+        state[i] = 2;
+        order.push(i);
+    }
+    let mut state = vec![0u8; decls.len()];
+    let mut order = Vec::with_capacity(decls.len());
+    for i in 0..decls.len() {
+        visit(i, &deps, &mut state, &mut order);
+    }
+    let mut slots: Vec<Option<Decl>> = decls.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+fn decl_name(d: &Decl) -> &str {
+    match d {
+        Decl::Class(c) => &c.name,
+        Decl::Alias(a) => &a.name,
+    }
+}
+
+/// The identifiers in a generated Python type expression, skipping the
+/// contents of string literals (`Literal["Name"]` is not a reference).
+fn py_identifiers(expr: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(&expr[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn emit_defs(b: &mut Builder, parsed: &ParsedSchema) {
@@ -1153,6 +1239,27 @@ mod tests {
         assert_eq!(
             py_field_names(["_id", "id"].into_iter()),
             vec![("id_2".into(), Some("_id".into())), ("id".into(), None)]
+        );
+    }
+
+    #[test]
+    fn aliases_follow_the_declarations_they_use() {
+        // TG-07: `$defs` in source order put `A = list[Z]` before `class Z`,
+        // a NameError when the module is imported.
+        let d = descriptor(
+            r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"required":["a"],"$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/Z"}},"Z":{"type":"object","properties":{"z":{"type":"string"}}}}}"##,
+            None,
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        let py = &t.models_py;
+        let z = py.find("class AcmeWebSearchZ(").expect("class Z");
+        let a = py
+            .find("AcmeWebSearchA = list[AcmeWebSearchZ]")
+            .expect("alias A");
+        assert!(z < a, "{py}");
+        assert_eq!(
+            py_identifiers(r#"Literal["Tool\"X", "Y"] | list[ToolZ]"#),
+            vec!["Literal", "list", "ToolZ"]
         );
     }
 
