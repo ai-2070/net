@@ -643,6 +643,14 @@ impl PortMapperClient for NatPmpMapper {
     async fn renew(&self, mapping: &PortMapping) -> Result<PortMapping, PortMappingError> {
         // Renewal is a fresh map request with the same internal
         // port — NAT-PMP has no distinct renewal op (§3.2).
+        //
+        // The map response carries only the port, so the external
+        // IP comes from the cache. Re-query it first: a router whose
+        // WAN address changed keeps accepting renewals, and pairing
+        // the fresh port with the address cached at probe time would
+        // advertise the old IP indefinitely (NAT-02). A failed query
+        // fails the renewal, which the task retries and counts.
+        self.probe().await?;
         self.install(mapping.internal_port, mapping.ttl).await
     }
 
@@ -853,36 +861,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decode_result_code_variants() {
-        assert_eq!(ResultCode::from_u16(0), ResultCode::Success);
-        assert_eq!(ResultCode::from_u16(1), ResultCode::UnsupportedVersion);
-        assert_eq!(ResultCode::from_u16(2), ResultCode::NotAuthorized);
-        assert_eq!(ResultCode::from_u16(3), ResultCode::NetworkFailure);
-        assert_eq!(ResultCode::from_u16(4), ResultCode::OutOfResources);
-        assert_eq!(ResultCode::from_u16(5), ResultCode::UnsupportedOpcode);
-        assert_eq!(ResultCode::from_u16(42), ResultCode::Unknown(42));
-    }
-
-    #[test]
-    fn decode_rejects_wrong_version() {
-        let mut buf = vec![0u8; EXTERNAL_RESPONSE_LEN];
-        buf[0] = 2; // PCP, not NAT-PMP
-        buf[1] = OP_EXTERNAL_ADDRESS + RESPONSE_OP_OFFSET;
-        assert!(decode_response(&buf).is_none());
-    }
-
-    #[test]
-    fn decode_rejects_request_opcode() {
-        // Server responses MUST have op >= 128. A packet with
-        // op=0 (request) should decode as None — could be a
-        // spoofed echo or a misconfigured stack.
-        let mut buf = vec![0u8; EXTERNAL_RESPONSE_LEN];
-        buf[0] = NATPMP_VERSION;
-        buf[1] = OP_EXTERNAL_ADDRESS; // no +128
-        assert!(decode_response(&buf).is_none());
-    }
-
     /// NAT-13: a positive sub-second TTL passed the old
     /// `Duration::is_zero` check, then truncated to lifetime=0 on
     /// the wire, which is the RFC 6886 delete. The refusal is now on
@@ -933,6 +911,77 @@ mod tests {
         let mut buf = vec![0u8; 12];
         buf[0] = NATPMP_VERSION;
         buf[1] = OP_MAP_UDP + RESPONSE_OP_OFFSET;
+        assert!(decode_response(&buf).is_none());
+    }
+
+    /// NAT-02: only `probe` refreshed the cached WAN IP, and renewal
+    /// called `install` alone, so after the router's WAN address
+    /// changed every successful renewal still advertised the old
+    /// one. Renewal now re-reads the external address.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renew_reports_the_routers_current_wan_ip() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        let first = Ipv4Addr::new(198, 51, 100, 1);
+        let second = Ipv4Addr::new(203, 0, 113, 9);
+        let wan = Arc::new(AtomicU32::new(u32::from(first)));
+        let wan_gw = Arc::clone(&wan);
+        let (port, gw) = spawn_mock_gateway(move |req| match req {
+            r if r == [NATPMP_VERSION, OP_EXTERNAL_ADDRESS] => Some(encode_external_success(
+                Ipv4Addr::from(wan_gw.load(Ordering::SeqCst)),
+            )),
+            r if r.len() == MAP_REQUEST_LEN && r[1] == OP_MAP_UDP => {
+                let internal = u16::from_be_bytes([r[4], r[5]]);
+                Some(encode_map_success(internal, internal, 3600))
+            }
+            _ => None,
+        })
+        .await;
+        let mapper = NatPmpMapper::new_for_test(Ipv4Addr::LOCALHOST, port);
+        mapper.probe().await.unwrap();
+        let mapping = mapper
+            .install(9001, Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(mapping.external.ip(), IpAddr::V4(first));
+
+        wan.store(u32::from(second), Ordering::SeqCst);
+        let renewed = mapper.renew(&mapping).await.unwrap();
+        assert_eq!(
+            renewed.external,
+            SocketAddr::new(IpAddr::V4(second), 9001),
+            "renewal must carry the router's current WAN IP, not the probe-time one",
+        );
+        gw.abort();
+    }
+
+    #[test]
+    fn decode_result_code_variants() {
+        assert_eq!(ResultCode::from_u16(0), ResultCode::Success);
+        assert_eq!(ResultCode::from_u16(1), ResultCode::UnsupportedVersion);
+        assert_eq!(ResultCode::from_u16(2), ResultCode::NotAuthorized);
+        assert_eq!(ResultCode::from_u16(3), ResultCode::NetworkFailure);
+        assert_eq!(ResultCode::from_u16(4), ResultCode::OutOfResources);
+        assert_eq!(ResultCode::from_u16(5), ResultCode::UnsupportedOpcode);
+        assert_eq!(ResultCode::from_u16(42), ResultCode::Unknown(42));
+    }
+
+    #[test]
+    fn decode_rejects_wrong_version() {
+        let mut buf = vec![0u8; EXTERNAL_RESPONSE_LEN];
+        buf[0] = 2; // PCP, not NAT-PMP
+        buf[1] = OP_EXTERNAL_ADDRESS + RESPONSE_OP_OFFSET;
+        assert!(decode_response(&buf).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_request_opcode() {
+        // Server responses MUST have op >= 128. A packet with
+        // op=0 (request) should decode as None — could be a
+        // spoofed echo or a misconfigured stack.
+        let mut buf = vec![0u8; EXTERNAL_RESPONSE_LEN];
+        buf[0] = NATPMP_VERSION;
+        buf[1] = OP_EXTERNAL_ADDRESS; // no +128
         assert!(decode_response(&buf).is_none());
     }
 
