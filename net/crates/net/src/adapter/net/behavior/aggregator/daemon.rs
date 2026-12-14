@@ -597,7 +597,7 @@ impl AggregatorDaemon {
         let mut new_vec: Vec<SummaryAnnouncement> = (**slot).clone();
         for s in batch {
             if new_vec.len() >= LATEST_SUMMARIES_CAP {
-                new_vec.remove(0);
+                new_vec.remove(eviction_index(&new_vec));
             }
             new_vec.push(s);
         }
@@ -729,6 +729,27 @@ impl AggregatorDaemon {
     pub fn config(&self) -> &AggregatorConfig {
         &self.config
     }
+}
+
+/// Which entry of the full latest buffer to evict: the oldest one that
+/// a later entry of the same identity `(fold_kind, source_subnet)`
+/// supersedes, and only when every entry is its identity's current
+/// value, the oldest outright.
+///
+/// BUG_AUDIT_2026_11_14 AGG-06: plain FIFO eviction let frequent
+/// changes of one identity evict another identity's only (current)
+/// summary, and `LatestSummary` / v2 queries answered an empty success
+/// for a known fold until the next tick republished it.
+fn eviction_index(buffer: &[SummaryAnnouncement]) -> usize {
+    buffer
+        .iter()
+        .enumerate()
+        .position(|(i, s)| {
+            buffer[i + 1..].iter().any(|later| {
+                later.fold_kind == s.fold_kind && later.source_subnet == s.source_subnet
+            })
+        })
+        .unwrap_or(0)
 }
 
 /// Aborts the task if dropped while still holding it (AGG-10).
@@ -1396,6 +1417,40 @@ mod tests {
             .with_fold_kind(CapabilityFold::KIND_ID)
             .with_visibility(Visibility::ParentVisible);
         assert!(AggregatorDaemon::new(cfg, mesh).is_ok());
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-06: a stream of changes to one identity
+    /// does not evict another identity's only summary from the latest
+    /// buffer.
+    #[tokio::test]
+    async fn history_eviction_keeps_every_identity_current_value() {
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_secs(60));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        let row = |kind: u16, count: u64| SummaryAnnouncement {
+            source_subnet: SubnetId::GLOBAL,
+            fold_kind: kind,
+            generation: count,
+            buckets: vec![("idle".to_string(), count)],
+        };
+        // The reservation summary lands once, then the capability one
+        // changes far more often than the buffer holds.
+        agg.append_to_latest(vec![row(0x0003, 7)]);
+        for i in 0..(LATEST_SUMMARIES_CAP as u64 * 2) {
+            agg.append_to_latest(vec![row(CapabilityFold::KIND_ID, i)]);
+        }
+        let latest = agg.latest_summaries();
+        assert_eq!(latest.len(), LATEST_SUMMARIES_CAP);
+        assert!(
+            latest.iter().any(|s| s.fold_kind == 0x0003),
+            "the only reservation summary is still current and must stay"
+        );
+        assert_eq!(
+            latest.last().map(|s| s.generation),
+            Some(LATEST_SUMMARIES_CAP as u64 * 2 - 1)
+        );
     }
 
     #[tokio::test]
