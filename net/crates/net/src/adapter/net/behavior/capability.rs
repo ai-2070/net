@@ -1719,28 +1719,34 @@ impl CapabilitySet {
         })
     }
 
-    /// First `AxisValue` tag matching `(axis, key)`, returning its
-    /// value if present. Linear in `tags` count with early return.
+    /// The value the decoded projection reads for `(axis, key)`: of
+    /// every tag on that axis key (any separator, presence included —
+    /// a presence tag reads as the empty value), the greatest in `Tag`
+    /// order, which is the one the projection decoders' sorted,
+    /// last-wins pass keeps. `None` when no tag names the key.
     ///
     /// Phase A.5.N.3 fast-path helper for single-field predicates
-    /// (`CapabilityFilter::matches` memory / VRAM checks). Avoids
-    /// forcing the full `HardwareCapabilities` decode via
+    /// (`CapabilityFilter::matches` memory / VRAM / vendor checks).
+    /// Avoids forcing the full `HardwareCapabilities` decode via
     /// `views().hardware()` when only one tag is needed. See
     /// `docs/internal/misc/PERF_AUDIT_2026_05_28_CAPABILITY.md` fix #2.
+    ///
+    /// SCODE-02: it used to return the FIRST matching value in
+    /// `HashSet` iteration order. A set carrying two values for one key
+    /// then gave the filter whichever the hasher visited first, while
+    /// the projection (and folded discovery) deterministically took
+    /// the greatest: `with_min_memory(32)` could refuse a node the
+    /// projection reports at 64 GB.
     pub(crate) fn axis_value(
         &self,
         axis: crate::adapter::net::behavior::tag::TaxonomyAxis,
         key: &str,
     ) -> Option<&str> {
-        self.tags.iter().find_map(|tag| match tag {
-            Tag::AxisValue {
-                axis: a,
-                key: k,
-                value,
-                ..
-            } if *a == axis && k == key => Some(value.as_str()),
-            _ => None,
-        })
+        self.tags
+            .iter()
+            .filter(|tag| tag.axis_key_ref() == Some((axis, key)))
+            .max()
+            .map(|tag| tag.value().unwrap_or(""))
     }
 
     /// Get all model IDs.
@@ -3401,6 +3407,27 @@ pub trait CardinalityProvider {
 
 #[cfg(test)]
 mod tests {
+
+    /// SCODE-02: with two values for one hardware scalar, the filter's
+    /// fast path reads the same value the decoded projection does — on
+    /// every `HashSet` instance, whatever its iteration order.
+    #[test]
+    fn scalar_hardware_filters_agree_with_the_projection() {
+        use super::*;
+        for _ in 0..64 {
+            let mut caps = CapabilitySet::new();
+            for tag in ["hardware.memory_gb=16", "hardware.memory_gb=64"] {
+                caps.tags.insert(Tag::parse(tag).unwrap());
+            }
+            let projected = caps.views().hardware().memory_gb;
+            assert_eq!(projected, 64);
+            assert!(
+                CapabilityFilter::new().with_min_memory(32).matches(&caps),
+                "the projection reports {projected} GB"
+            );
+            assert!(!CapabilityFilter::new().with_min_memory(65).matches(&caps));
+        }
+    }
 
     /// A `NaN` placement weight must not survive into a requirement.
     ///
