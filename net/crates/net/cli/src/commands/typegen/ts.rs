@@ -226,8 +226,9 @@ fn render_type(schema: &Schema, ctx: &Ctx) -> String {
         },
         Schema::Array(inner) => {
             let t = render_type(inner, ctx);
-            // Parenthesize unions so `(A | B)[]` parses as an array.
-            if matches!(**inner, Schema::Union(_) | Schema::Intersection(_)) {
+            // Parenthesize compound element types so `(A | B)[]` parses as
+            // an array of the union, not `A | B[]`.
+            if is_compound(inner) {
                 format!("({t})[]")
             } else {
                 format!("{t}[]")
@@ -311,8 +312,10 @@ fn union(branches: &[Schema], ctx: &Ctx, sep: &str) -> String {
         .iter()
         .map(|s| {
             let t = render_type(s, ctx);
-            // Parenthesize nested object literals for readability.
-            if matches!(s, Schema::Object(o) if !o.properties.is_empty()) {
+            // Parenthesize compound operands so precedence follows the
+            // schema (`A & (B | C)`, not `A & B | C`), and nested object
+            // literals for readability.
+            if is_compound(s) || matches!(s, Schema::Object(o) if !o.properties.is_empty()) {
                 format!("({t})")
             } else {
                 t
@@ -320,6 +323,17 @@ fn union(branches: &[Schema], ctx: &Ctx, sep: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(sep)
+}
+
+/// Whether `schema` renders as a top-level `|` / `&` type expression,
+/// which needs parentheses as an array element or a composition operand.
+/// A multi-member enum renders as a union of literals.
+fn is_compound(schema: &Schema) -> bool {
+    match schema {
+        Schema::Union(parts) | Schema::Intersection(parts) => parts.len() > 1,
+        Schema::Enum(values) => values.len() > 1,
+        _ => false,
+    }
 }
 
 /// A JSON literal as a TS literal type.
@@ -464,6 +478,24 @@ mod tests {
             ty(r#"{"type":"array","items":{"oneOf":[{"type":"string"},{"type":"integer"}]}}"#),
             "(string | number)[]"
         );
+    }
+
+    #[test]
+    fn compound_operands_keep_their_precedence() {
+        // TG-01: an enum element type rendered `"a" | "b"[]` (a scalar or an
+        // array of "b"), and a union inside allOf lost its grouping.
+        assert_eq!(
+            ty(r#"{"type":"array","items":{"enum":["a","b"]}}"#),
+            r#"("a" | "b")[]"#
+        );
+        assert_eq!(
+            ty(
+                r##"{"allOf":[{"$ref":"#/$defs/Base"},{"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}]}"##
+            ),
+            "XBase & (XA | XB)"
+        );
+        // A single-member enum needs no parentheses.
+        assert_eq!(ty(r#"{"type":"array","items":{"enum":["a"]}}"#), r#""a"[]"#);
     }
 
     #[test]

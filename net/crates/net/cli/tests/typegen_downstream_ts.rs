@@ -165,3 +165,147 @@ export async function run(): Promise<AcmeWebSearchResponse> {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+// ── per-defect fixtures (bug audit TG-*) ────────────────────────────
+//
+// Each fixture generates modules from tool descriptors and runs `tsc
+// --strict` over a consumer that assigns values the schema accepts and,
+// under `@ts-expect-error`, values it rejects: a generated type that is too
+// loose turns the directive into an "unused" error, one that is too strict
+// rejects the valid assignment. Skips when no `tsc` ≥ 5 is found.
+
+/// A snapshot descriptor for `tool_id` with the given input / output schema.
+fn descriptor(tool_id: &str, input: &str, output: Option<&str>) -> serde_json::Value {
+    json!({
+        "tool_id": tool_id, "name": tool_id, "version": "1.0.0",
+        "description": "fixture", "input_schema": input, "output_schema": output,
+        "requires": [], "estimated_time_ms": 0, "stateless": true,
+        "streaming": false, "tags": [], "node_count": 1
+    })
+}
+
+/// Generate `descriptors` into `generated/` and type-check `consumer` (which
+/// imports from `./generated/index`) under `tsc --strict`.
+fn typecheck(descriptors: serde_json::Value, consumer: &str) {
+    let Some((tsc, tsc_args)) = find_tsc() else {
+        eprintln!("skipping: no tsc found (set TYPEGEN_TSC or install typescript)");
+        return;
+    };
+    let home = TempDir::new().expect("home");
+    let work = TempDir::new().expect("work");
+    let snap = work.path().join("tools.snapshot");
+    let snapshot = json!({
+        "format_version": 1,
+        "captured_at": "2026-06-04T10:00:00Z",
+        "source_query": { "tags": [], "tools": [] },
+        "descriptors": descriptors,
+    });
+    std::fs::write(&snap, serde_json::to_vec_pretty(&snapshot).expect("ser")).expect("snap");
+    let out = work.path().join("generated");
+    let generated = AssertCommand::cargo_bin("net-mesh")
+        .expect("cargo_bin")
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args([
+            "typegen",
+            "generate",
+            "--language",
+            "ts",
+            "--from-snapshot",
+            snap.to_str().expect("snap"),
+            "--out",
+            out.to_str().expect("out"),
+        ])
+        .output()
+        .expect("invoke net-mesh");
+    let stderr = String::from_utf8_lossy(&generated.stderr);
+    assert!(generated.status.success(), "generate failed: {stderr}");
+    assert!(
+        !stderr.contains("skipped"),
+        "a fixture tool was skipped: {stderr}"
+    );
+    std::fs::write(
+        work.path().join("tsconfig.json"),
+        r#"{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "es2020",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["es2020"],
+    "skipLibCheck": true,
+    "types": []
+  },
+  "include": ["consumer.ts", "generated/**/*.ts"]
+}
+"#,
+    )
+    .expect("write tsconfig");
+    std::fs::write(work.path().join("consumer.ts"), consumer).expect("consumer");
+    let output = Command::new(&tsc)
+        .args(&tsc_args)
+        .args(["-p", "tsconfig.json"])
+        .current_dir(work.path())
+        .output()
+        .expect("run tsc");
+    assert!(
+        output.status.success(),
+        "tsc --strict rejected the generated TypeScript:\nstdout:\n{}\nstderr:\n{}\nmodules:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        dump_modules(&out)
+    );
+}
+
+/// Every generated `.ts` file's contents, for a failure message.
+fn dump_modules(out: &std::path::Path) -> String {
+    let mut s = String::new();
+    let mut stack = vec![out.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "ts") {
+                s.push_str(&format!(
+                    "--- {}\n{}\n",
+                    path.display(),
+                    std::fs::read_to_string(&path).unwrap_or_default()
+                ));
+            }
+        }
+    }
+    s
+}
+
+/// TG-01: an array of enum members and a union inside `allOf` keep their
+/// precedence. Before the fix `tags` rendered `"a" | "b"[]` (rejecting
+/// `["a"]`, accepting `"a"`) and `pick` rendered `Base & A | B` (accepting
+/// a bare `B` without the intersected `Base`).
+#[test]
+fn compound_element_and_operand_types_keep_precedence() {
+    let input = r##"{"type":"object","properties":{
+        "tags":{"type":"array","items":{"enum":["a","b"]}},
+        "pick":{"allOf":[{"$ref":"#/$defs/Base"},{"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}]}
+    },"required":["tags","pick"],"$defs":{
+        "Base":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},
+        "A":{"type":"object","properties":{"a":{"type":"number"}},"required":["a"]},
+        "B":{"type":"object","properties":{"b":{"type":"number"}},"required":["b"]}
+    }}"##;
+    typecheck(
+        json!([descriptor("tg/one", input, None)]),
+        r#"import type { TgOneRequest } from "./generated/index";
+
+export const ok: TgOneRequest = { tags: ["a", "b"], pick: { id: "x", a: 1 } };
+// @ts-expect-error a scalar member is not an array of members
+export const scalar: TgOneRequest = { tags: "a", pick: { id: "x", a: 1 } };
+// @ts-expect-error a union member alone lacks the intersected Base
+export const noBase: TgOneRequest = { tags: [], pick: { b: 1 } };
+"#,
+    );
+}
