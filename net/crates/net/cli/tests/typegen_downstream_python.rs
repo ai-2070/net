@@ -645,3 +645,33 @@ assert reply.model_dump(by_alias=True) == wire, reply
 "#,
     );
 }
+
+/// TG-12: object and array `const` / `enum` members. Before the fix
+/// `{"const":{"ok":true}}` became `Literal[{"ok":true}]` — `true` is not a
+/// Python name, so the module failed to import — and container enum
+/// members were equally invalid `Literal` members.
+#[test]
+fn container_enum_and_const_values_import_and_validate() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r#"{"type":"object","properties":{
+        "c":{"const":{"ok":true}},
+        "e":{"enum":[[1,2],{"a":null},"x"]},
+        "f":{"enum":[0.5,"half"]}
+    },"required":["c","e","f"]}"#;
+    let work = generate_package(json!([descriptor("tg/twelve", input, Some(input))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_twelve import TgTwelveRequest, call_tg_twelve
+for e, f in [([1, 2], 0.5), ({"a": None}, "half"), ("x", 0.5)]:
+    wire = {"c": {"ok": True}, "e": e, "f": f}
+    sent, reply = call(call_tg_twelve, TgTwelveRequest.model_validate(wire), wire)
+    assert sent == wire, sent
+    assert reply.model_dump(by_alias=True) == wire, reply
+"#,
+    );
+}

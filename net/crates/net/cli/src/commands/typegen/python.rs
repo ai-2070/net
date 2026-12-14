@@ -158,13 +158,7 @@ impl Builder {
                 name
             }
             Schema::Enum(values) => self.literal(values),
-            // PEP 586 forbids float members in `Literal[...]`; a float const
-            // degrades to the base `float` type.
-            Schema::Const(v) if is_float_value(v) => "float".into(),
-            Schema::Const(v) => {
-                self.needs_literal = true;
-                format!("Literal[{}]", py_literal(v))
-            }
+            Schema::Const(v) => self.literal(std::slice::from_ref(v)),
             Schema::Union(branches) => {
                 if branches.is_empty() {
                     self.needs_any = true;
@@ -191,23 +185,49 @@ impl Builder {
         }
     }
 
+    /// The type of a closed value set (`enum`, or `const` as one member).
+    ///
+    /// `typing.Literal` accepts only str / int / bool / None members (PEP
+    /// 586): a float is not allowed, and an array or object is not an
+    /// expression `Literal` can hold (JSON `true` inside one is not even
+    /// Python). Those members degrade to their base type — `float`,
+    /// `list[Any]`, `dict[str, Any]` — unioned with a `Literal` of the
+    /// rest; integer members fold into `float` when one is present.
     fn literal(&mut self, values: &[serde_json::Value]) -> String {
+        use serde_json::Value;
         if values.is_empty() {
             self.needs_any = true;
             return "Any".into();
         }
-        // PEP 586 forbids float members in `Literal[...]`. If any value is a
-        // float, degrade: all-numeric → `float`, otherwise → `Any`.
-        if values.iter().any(is_float_value) {
-            if values.iter().all(serde_json::Value::is_number) {
-                return "float".into();
+        let has_float = values.iter().any(is_float_value);
+        let mut members: Vec<String> = Vec::new();
+        let mut bases: Vec<&str> = Vec::new();
+        for v in values {
+            let base = match v {
+                Value::Number(_) if has_float => Some("float"),
+                Value::Array(_) => Some("list[Any]"),
+                Value::Object(_) => Some("dict[str, Any]"),
+                _ => None,
+            };
+            match base {
+                Some(base) => {
+                    if base != "float" {
+                        self.needs_any = true;
+                    }
+                    if !bases.contains(&base) {
+                        bases.push(base);
+                    }
+                }
+                None => members.push(py_literal(v)),
             }
-            self.needs_any = true;
-            return "Any".into();
         }
-        self.needs_literal = true;
-        let lits: Vec<String> = values.iter().map(py_literal).collect();
-        format!("Literal[{}]", lits.join(", "))
+        let mut parts: Vec<String> = Vec::new();
+        if !members.is_empty() {
+            self.needs_literal = true;
+            parts.push(format!("Literal[{}]", members.join(", ")));
+        }
+        parts.extend(bases.into_iter().map(str::to_string));
+        parts.join(" | ")
     }
 
     /// Build a class for `obj` and push it (children first via `ty`).
@@ -1295,6 +1315,34 @@ mod tests {
         assert_eq!(
             py_identifiers(r#"Literal["Tool\"X", "Y"] | list[ToolZ]"#),
             vec!["Literal", "list", "ToolZ"]
+        );
+    }
+
+    #[test]
+    fn container_enum_and_const_members_degrade_from_literal() {
+        // TG-12: `{"const":{"ok":true}}` became `Literal[{"ok":true}]`, not
+        // a Python expression nor a valid Literal member.
+        let d = descriptor(
+            r#"{"type":"object","properties":{"c":{"const":{"ok":true}}},"required":["c"]}"#,
+            None,
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        assert!(
+            t.models_py.contains("c: dict[str, Any]\n"),
+            "{}",
+            t.models_py
+        );
+        let mut b = Builder::new(DefSymbols::default(), Namespace::default());
+        assert_eq!(
+            b.literal(
+                &serde_json::from_str::<Vec<serde_json::Value>>(r#"["x",[1],{"a":1},null]"#)
+                    .unwrap()
+            ),
+            r#"Literal["x", None] | list[Any] | dict[str, Any]"#
+        );
+        assert_eq!(
+            b.literal(&serde_json::from_str::<Vec<serde_json::Value>>(r#"[1, 2.5, "a"]"#).unwrap()),
+            r#"Literal["a"] | float"#
         );
     }
 
