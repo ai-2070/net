@@ -45820,12 +45820,23 @@ impl MeshNode {
         let Some(tx) = ctx.rtc_signal_tx.as_ref() else {
             return;
         };
+        let dialog = msg.dialog();
         if tx.try_send((from_node, msg)).is_err() {
             // The engine is gone or saturated. Counted, like every
             // other bounded input in this transport — but as OUR
             // failure to keep up, not as the sender exceeding a
             // budget it was in fact inside.
             stats.note_signal_engine_full();
+            // NRTC-01: an Offer that took a NEW reservation above, and
+            // that the engine never received, has no dialog row to
+            // expire it — the slot would be held for the session's
+            // lifetime, and four such drops exhaust the peer's
+            // allowance. Roll back only what THIS frame acquired: a
+            // duplicate Offer for a dialog someone already owns
+            // (`OpenDialog`) must not release that owner's slot.
+            if matches!(admitted, super::rtc::SignalAdmit::NewDialog) {
+                budget.lock().end_dialog(from_node, dialog);
+            }
         }
     }
 
@@ -73481,6 +73492,68 @@ impl super::behavior::gang::QuorumTransport for MeshNode {
                     .await;
             }
         });
+    }
+}
+
+/// Native RTC ownership witnesses (NRTC-01/03/04/05, PART-03): a dialog
+/// reservation, an early inbox or a detector record exists only while
+/// something owns it.
+#[cfg(all(test, feature = "webrtc"))]
+mod rtc_signal_budget_tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    async fn rtc_node() -> Arc<MeshNode> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let mut cfg = MeshNodeConfig::new(addr, [0x5Cu8; 32]);
+        cfg.rtc = Some(
+            super::super::rtc::RtcConfig::new()
+                .with_bind_addr("127.0.0.1:0".parse().expect("rtc addr")),
+        );
+        Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        )
+    }
+
+    /// NRTC-01: an Offer admitted against the peer's budget (a NEW
+    /// reservation) and then dropped because the engine queue was full
+    /// left the reservation with no engine row to expire it. Four such
+    /// drops exhausted the peer's dialog allowance for the session's
+    /// lifetime. The failed enqueue now rolls back what it acquired.
+    #[tokio::test]
+    async fn an_offer_the_engine_never_received_releases_its_reservation() {
+        let node = rtc_node().await;
+        let mut ctx = node.dispatch_ctx();
+        // An engine queue that is already full.
+        let (full_tx, _full_rx) = tokio::sync::mpsc::channel(1);
+        full_tx
+            .try_send((
+                1,
+                super::super::rtc::RtcSignalMsg::Reject {
+                    dialog: 0,
+                    reason: super::super::rtc::RtcRejectReason::Declined,
+                },
+            ))
+            .unwrap();
+        ctx.rtc_signal_tx = Some(full_tx);
+
+        let peer = 0x0FFE_0000_0000_0001u64;
+        for dialog in 1..=8u64 {
+            let offer = super::super::rtc::RtcSignalMsg::Offer {
+                dialog,
+                sdp: "v=0".into(),
+            }
+            .to_bytes()
+            .unwrap();
+            MeshNode::handle_rtc_signal(&offer, peer, &ctx);
+        }
+        assert_eq!(
+            node.rtc_signal_budget.lock().open_dialogs(peer),
+            0,
+            "an Offer no engine row owns must not keep a dialog reservation"
+        );
     }
 }
 
