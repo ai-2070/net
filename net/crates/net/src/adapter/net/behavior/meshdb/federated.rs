@@ -1671,6 +1671,88 @@ mod tests {
         );
     }
 
+    // MDB-09 review: a peer's options reach the server's cache, so a
+    // peer looping `TimeBound { ttl: 0 }` requests used to replace the
+    // server's entry for a plan (here a local caller's `Permanent` one)
+    // with an already expired one each time, and every local caller
+    // missed. The entry now keeps its life and local callers still hit.
+    #[tokio::test]
+    async fn a_peers_zero_ttl_does_not_evict_the_servers_entry() {
+        use super::super::cache::{CachePolicy, LruResultCache};
+        use super::super::executor::ExecuteOptions;
+        use std::sync::atomic::{AtomicU64, Ordering as AOrdering};
+        use std::time::Duration;
+
+        /// Counts the remote's reads, so a local hit is observable.
+        struct Counting {
+            inner: InMemoryChainReader,
+            reads: AtomicU64,
+        }
+        impl ChainReader for Counting {
+            fn read_one(&self, origin: u64, seq: SeqNum) -> Option<Vec<u8>> {
+                self.reads.fetch_add(1, AOrdering::SeqCst);
+                self.inner.read_one(origin, seq)
+            }
+            fn for_each_in_range(
+                &self,
+                origin: u64,
+                start: SeqNum,
+                end: SeqNum,
+                visit: &mut dyn FnMut(SeqNum, &[u8]) -> std::ops::ControlFlow<()>,
+            ) {
+                self.reads.fetch_add(1, AOrdering::SeqCst);
+                self.inner.for_each_in_range(origin, start, end, visit)
+            }
+            fn latest_seq(&self, origin: u64) -> Option<SeqNum> {
+                self.inner.latest_seq(origin)
+            }
+        }
+
+        let a = 0xAAAA;
+        let inner = InMemoryChainReader::default();
+        inner.append(a, SeqNum(1), b"v1".to_vec());
+        let reader = Arc::new(Counting {
+            inner,
+            reads: AtomicU64::new(0),
+        });
+        let server = Arc::new(LocalMeshQueryExecutor::with_cache(
+            reader.clone(),
+            Arc::new(LruResultCache::default()),
+            Arc::new(|| 0),
+        ));
+        let transport = Arc::new(LoopbackTransport::new());
+        transport.register(0xA, server.clone());
+        let peer = FederatedMeshQueryExecutor::new(transport);
+        let plan = || plan_between(a, 0, 10, vec![0xA]);
+        let local = ExecuteOptions {
+            bypass_cache: false,
+            cache_policy: CachePolicy::Permanent,
+        };
+
+        // A local caller fills the server's cache.
+        collect_rows(server.execute_with(plan(), local).await.unwrap().rows).await;
+        // A peer loops zero-TTL requests for the same plan.
+        let zero = ExecuteOptions {
+            bypass_cache: false,
+            cache_policy: CachePolicy::TimeBound {
+                ttl: Duration::ZERO,
+            },
+        };
+        for _ in 0..5 {
+            let running = peer.execute_with(plan(), zero).await.unwrap();
+            assert_eq!(collect_rows(running.rows).await.len(), 1);
+        }
+        // Local callers, Permanent and default, still hit.
+        let before = reader.reads.load(AOrdering::SeqCst);
+        collect_rows(server.execute_with(plan(), local).await.unwrap().rows).await;
+        collect_rows(server.execute(plan()).await.unwrap().rows).await;
+        assert_eq!(
+            reader.reads.load(AOrdering::SeqCst),
+            before,
+            "a peer's zero-TTL requests evicted the server's cached entry"
+        );
+    }
+
     /// MDB-09: the loopback transport hands a request's options to the
     /// registered executor, for an atomic plan and for every leaf of a
     /// composite one.

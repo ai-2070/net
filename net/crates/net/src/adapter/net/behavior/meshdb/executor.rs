@@ -180,22 +180,31 @@ pub trait ChainReader: Send + Sync {
 /// A federated caller sends its options with each request
 /// ([`super::protocol::MeshDbRequest::Execute`]), and the server
 /// runs the plan with them as received (BUG_AUDIT_2026_11_14
-/// MDB-09). Neither field lets a peer do more than it already can
-/// by choosing its plan, so neither is clamped:
+/// MDB-09). Each field was checked for what a peer can do with it:
 ///
 /// - `bypass_cache` only skips the server cache's lookup and
 ///   writeback for this one query. The work it forces is the work
 ///   of any cache miss, which a peer can already cause by sending a
 ///   plan the cache has not seen.
-/// - `cache_policy` sets how long the entry this query writes back
-///   survives, and how old an entry this query will accept. The
-///   entry's rows are always the server's own result, and every
-///   other request applies its own freshness bound on lookup
-///   ([`super::cache::CachedResult::is_fresh_for`]), so a long or
-///   `Permanent` policy cannot make anyone else read older rows
-///   than they asked for; the LRU's entry and byte bounds still
-///   apply. Any `ttl` is safe, `Duration::MAX` included: expiry
-///   compares an elapsed time against it and never adds to it.
+/// - `cache_policy` sets how old an entry this query accepts and how
+///   long the entry it writes back lives. Taken alone, a short TTL
+///   was not harmless: a `TimeBound { ttl: 0 }` request missed, and
+///   its write-back replaced the entry (a local caller's `Permanent`
+///   one included) with one already expired, so a peer looping it
+///   kept that plan uncached for every caller. The cache now never
+///   lets a write-back shorten a live entry's life, nor stores a dead
+///   entry on its own ([`super::cache::ResultCache::insert`]); this
+///   holds for local callers too. So a short TTL costs only the
+///   requester's own re-runs, the cost `bypass_cache` already has,
+///   and it refreshes the entry's rows. A long or `Permanent` policy
+///   cannot make anyone else read older rows than they asked for:
+///   the rows are always the server's own, and every request applies
+///   its own freshness bound on lookup
+///   ([`super::cache::CachedResult::is_fresh_for`]). The LRU's entry
+///   and byte bounds still apply. Any `ttl` is safe, `Duration::MAX`
+///   included: expiry compares an elapsed time against the TTL, and
+///   the one place that adds a TTL to an `Instant` checks for
+///   overflow.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecuteOptions {
     /// Skip cache lookup AND writeback. Default `false`.
