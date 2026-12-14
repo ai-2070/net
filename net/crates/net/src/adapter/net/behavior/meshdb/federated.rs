@@ -626,10 +626,6 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::planner::CostEstimate;
-        use super::query::{
-            AggregateRowPayload, AggregateValue, GroupKey, NumericAggregateKind, SeqNum,
-        };
-        use std::collections::BTreeMap;
 
         let OperatorPlan::AggregateNumeric {
             input,
@@ -655,82 +651,18 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             return Err(MeshError::QueryCancelled);
         }
 
-        let mut acc: BTreeMap<Vec<u8>, (Option<GroupKey>, f64, u64)> = BTreeMap::new();
-        for row in &rows {
-            let Some(value) = super::row::extract_numeric(row, &field_path) else {
-                continue;
-            };
-            let (key_bytes, group) = match &group_by {
-                None => (Vec::new(), None),
-                Some(mode) => {
-                    let Some(bytes) = try_encode_join_key_federated(row, mode) else {
-                        continue;
-                    };
-                    let group = match mode {
-                        super::planner::JoinKeyMode::Origin => GroupKey::Origin(row.origin),
-                        super::planner::JoinKeyMode::Seq => GroupKey::Seq(row.seq),
-                        super::planner::JoinKeyMode::OriginSeq => GroupKey::OriginSeq {
-                            origin: row.origin,
-                            seq: row.seq,
-                        },
-                        super::planner::JoinKeyMode::Field(_) => unreachable!(
-                            "JoinKeyMode::Field reached federated_aggregate_numeric; payload-keyed group_by is not supported",
-                        ),
-                    };
-                    (bytes, Some(group))
-                }
-            };
-            let entry = acc.entry(key_bytes).or_insert((group, 0.0, 0));
-            entry.1 += value;
-            entry.2 = entry.2.saturating_add(1);
-        }
-
-        let mut out: Vec<Result<ResultRow, MeshError>> = Vec::new();
-        let mk_value = |sum: f64, count: u64| match kind {
-            NumericAggregateKind::Sum => AggregateValue::Sum(sum),
-            NumericAggregateKind::Avg => {
-                if count == 0 {
-                    AggregateValue::Avg(None)
-                } else {
-                    AggregateValue::Avg(Some(sum / count as f64))
-                }
-            }
-        };
-        if group_by.is_none() {
-            let (sum, count) = acc
-                .get(&Vec::<u8>::new())
-                .map(|(_, s, c)| (*s, *c))
-                .unwrap_or((0.0, 0));
-            let payload = postcard::to_allocvec(&AggregateRowPayload {
-                group: None,
-                value: mk_value(sum, count),
-            })
-            .map_err(|e| MeshError::ExecutorError {
-                node: 0,
-                detail: format!("encode AggregateRowPayload: {e}"),
-            })?;
-            out.push(Ok(ResultRow {
-                origin: 0,
-                seq: SeqNum(0),
-                payload,
-            }));
-        } else {
-            for (_, (group, sum, count)) in acc {
-                let payload = postcard::to_allocvec(&AggregateRowPayload {
-                    group,
-                    value: mk_value(sum, count),
-                })
-                .map_err(|e| MeshError::ExecutorError {
-                    node: 0,
-                    detail: format!("encode AggregateRowPayload: {e}"),
-                })?;
-                out.push(Ok(ResultRow {
-                    origin: 0,
-                    seq: SeqNum(0),
-                    payload,
-                }));
-            }
-        }
+        // The local executor's accumulator, which also charges each
+        // group's entry (BUG_AUDIT_2026_11_14 MDB-10).
+        let out: Vec<Result<ResultRow, MeshError>> = super::executor::execute_aggregate_numeric(
+            &rows,
+            group_by.as_ref(),
+            &field_path,
+            kind,
+            super::executor::AGGREGATE_MEMORY_BYTES,
+        )?
+        .into_iter()
+        .map(Ok)
+        .collect();
 
         let rows_out = stream_results_cancellable(out, handle.clone());
         Ok(RunningQuery {
@@ -748,8 +680,6 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::planner::CostEstimate;
-        use super::query::{AggregateRowPayload, AggregateValue, GroupKey, SeqNum};
-        use std::collections::BTreeMap;
 
         let OperatorPlan::AggregateCount { input, group_by } = plan.root.operator else {
             unreachable!("execute_aggregate_count_federated dispatched on non-AggregateCount");
@@ -771,60 +701,16 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             return Err(MeshError::QueryCancelled);
         }
 
-        let mut out: Vec<Result<ResultRow, MeshError>> = Vec::new();
-        match group_by {
-            None => {
-                let payload = postcard::to_allocvec(&AggregateRowPayload {
-                    group: None,
-                    value: AggregateValue::Count(rows.len() as u64),
-                })
-                .map_err(|e| MeshError::ExecutorError {
-                    node: 0,
-                    detail: format!("encode AggregateRowPayload: {e}"),
-                })?;
-                out.push(Ok(ResultRow {
-                    origin: 0,
-                    seq: SeqNum(0),
-                    payload,
-                }));
-            }
-            Some(mode) => {
-                let mut counts: BTreeMap<Vec<u8>, (GroupKey, u64)> = BTreeMap::new();
-                for row in &rows {
-                    let Some(key_bytes) = try_encode_join_key_federated(row, &mode) else {
-                        continue;
-                    };
-                    let key = match &mode {
-                        super::planner::JoinKeyMode::Origin => GroupKey::Origin(row.origin),
-                        super::planner::JoinKeyMode::Seq => GroupKey::Seq(row.seq),
-                        super::planner::JoinKeyMode::OriginSeq => GroupKey::OriginSeq {
-                            origin: row.origin,
-                            seq: row.seq,
-                        },
-                        super::planner::JoinKeyMode::Field(_) => unreachable!(
-                            "JoinKeyMode::Field reached federated_aggregate_count; payload-keyed group_by is not supported",
-                        ),
-                    };
-                    let entry = counts.entry(key_bytes).or_insert((key, 0));
-                    entry.1 = entry.1.saturating_add(1);
-                }
-                for (_, (group, count)) in counts {
-                    let payload = postcard::to_allocvec(&AggregateRowPayload {
-                        group: Some(group),
-                        value: AggregateValue::Count(count),
-                    })
-                    .map_err(|e| MeshError::ExecutorError {
-                        node: 0,
-                        detail: format!("encode AggregateRowPayload: {e}"),
-                    })?;
-                    out.push(Ok(ResultRow {
-                        origin: 0,
-                        seq: SeqNum(0),
-                        payload,
-                    }));
-                }
-            }
-        }
+        // The local executor's accumulator, which also charges each
+        // group's entry (BUG_AUDIT_2026_11_14 MDB-10).
+        let out: Vec<Result<ResultRow, MeshError>> = super::executor::execute_aggregate_count(
+            &rows,
+            group_by.as_ref(),
+            super::executor::AGGREGATE_MEMORY_BYTES,
+        )?
+        .into_iter()
+        .map(Ok)
+        .collect();
 
         let rows_out = stream_results_cancellable(out, handle.clone());
         Ok(RunningQuery {
@@ -843,15 +729,15 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
 /// millions of rows OOM'd the aggregator before the grouped
 /// processing surfaced any output. The cap lands on the consumer
 /// side rather than the producer so a misestimating planner can
-/// be caught at runtime. The local executor caps an exact
-/// aggregate's input at the same figure
-/// ([`super::executor::AGGREGATE_MEMORY_BYTES`]); a local count,
-/// sum or average folds its input instead.
+/// be caught at runtime. The local executor does not keep an
+/// aggregate's input at all (it folds it as it is read), and caps
+/// what a query does keep from its reader at the same figure
+/// ([`super::executor::READ_MEMORY_BYTES`]).
 const AGGREGATE_MAX_BYTES: usize = super::executor::AGGREGATE_MEMORY_BYTES as usize;
 
 /// Approximate byte cost of a single `ResultRow`: the payload plus
-/// 64 bytes for the fixed-shape header. The local aggregate input
-/// cap uses the same measure.
+/// 64 bytes for the fixed-shape header. The local read budget uses
+/// the same measure.
 fn approximate_row_bytes(row: &ResultRow) -> usize {
     super::executor::approximate_row_bytes(row) as usize
 }
@@ -906,16 +792,6 @@ fn stream_results_cancellable(
         }
     });
     Box::pin(stream)
-}
-
-/// The local executor's key encoder, so local and federated group
-/// and probe keys are byte-identical by construction rather than by
-/// a hand-kept copy.
-fn try_encode_join_key_federated(
-    row: &ResultRow,
-    mode: &super::planner::JoinKeyMode,
-) -> Option<Vec<u8>> {
-    super::executor::try_encode_join_key(row, mode)
 }
 
 /// Translate a [`MeshDbResponse`] stream into the row stream
@@ -1143,18 +1019,22 @@ mod tests {
             self.chains.lock().unwrap().get(&origin)?.get(&seq).cloned()
         }
 
-        fn read_range(&self, origin: u64, start: SeqNum, end: SeqNum) -> Vec<(SeqNum, Vec<u8>)> {
-            self.chains
-                .lock()
-                .unwrap()
-                .get(&origin)
-                .map(|chain| {
-                    chain
-                        .range(start..end)
-                        .map(|(s, p)| (*s, p.clone()))
-                        .collect()
-                })
-                .unwrap_or_default()
+        fn for_each_in_range(
+            &self,
+            origin: u64,
+            start: SeqNum,
+            end: SeqNum,
+            visit: &mut dyn FnMut(SeqNum, &[u8]) -> std::ops::ControlFlow<()>,
+        ) {
+            let chains = self.chains.lock().unwrap();
+            let Some(chain) = chains.get(&origin) else {
+                return;
+            };
+            for (seq, payload) in chain.range(start..end) {
+                if visit(*seq, payload).is_break() {
+                    return;
+                }
+            }
         }
 
         fn latest_seq(&self, origin: u64) -> Option<SeqNum> {

@@ -310,6 +310,15 @@ pub struct JoinKey {
 /// `Percentile`) use canonical encodings (HLL p=14,
 /// T-Digest compression=100) so cross-node merges are
 /// deterministic.
+///
+/// Every aggregate folds its input as it is read and keeps none of
+/// it. What it does keep, its per-group state, is bounded by the
+/// executor's aggregate working-memory budget
+/// ([`super::executor::AGGREGATE_MEMORY_BYTES`], across all groups),
+/// and the query fails with `MeshError::QueryBudgetExceeded` past
+/// it. For `Count`, `Sum` and `Avg` that state is one accumulator
+/// per group, so only a grouping with very many groups (by seq, say)
+/// can reach it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AggregateFn {

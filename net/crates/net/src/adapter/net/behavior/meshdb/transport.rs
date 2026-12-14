@@ -1236,13 +1236,22 @@ mod tests {
         fn read_one(&self, origin: u64, seq: SeqNum) -> Option<Vec<u8>> {
             self.chains.lock().unwrap().get(&origin)?.get(&seq).cloned()
         }
-        fn read_range(&self, origin: u64, start: SeqNum, end: SeqNum) -> Vec<(SeqNum, Vec<u8>)> {
-            self.chains
-                .lock()
-                .unwrap()
-                .get(&origin)
-                .map(|c| c.range(start..end).map(|(s, p)| (*s, p.clone())).collect())
-                .unwrap_or_default()
+        fn for_each_in_range(
+            &self,
+            origin: u64,
+            start: SeqNum,
+            end: SeqNum,
+            visit: &mut dyn FnMut(SeqNum, &[u8]) -> std::ops::ControlFlow<()>,
+        ) {
+            let chains = self.chains.lock().unwrap();
+            let Some(chain) = chains.get(&origin) else {
+                return;
+            };
+            for (seq, payload) in chain.range(start..end) {
+                if visit(*seq, payload).is_break() {
+                    return;
+                }
+            }
         }
         fn latest_seq(&self, origin: u64) -> Option<SeqNum> {
             self.chains
