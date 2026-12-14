@@ -65,7 +65,8 @@ await view.act('fire', input);       // to the region the player is in
 - `act` goes to the region the player is in, and rejects if that region is not
   ready. `currentRegion()` names it; `regions()` reports each held region's
   phase: `looking`, `unhosted`, `ambiguous`, `joining`, `ready` or `failed`
-  (retried every `retryMs`, default 2000).
+  (retried every `retryMs`, default 2000). A ready region whose host's store
+  closes or restarts goes back to `failed` and is joined again the same way.
 - **No pop at borders.** An entity two regions briefly both hold shows once:
   `positionOf` picks the copy from the region that contains it. One that
   vanishes from a region the view still holds lingers at its last state for

@@ -294,3 +294,34 @@ describe('joinWorld announces the player before it connects', () => {
     expect(announced.at(-1)).toEqual(['my-game:player']);
   });
 });
+
+describe('WORLD-06: a ready region follows its replica to a terminal status', () => {
+  it('a region whose host store restarts at the same node is joined again, and actions reach the new store', async () => {
+    const mesh = createLocalMesh();
+    const first = region(mesh, H1, 'r:0:0');
+    stops.push(announceRegions(nodeOf(mesh, H1), WORLD, ['r:0:0']));
+    const view = joinWorld<Region, Actions, Record<string, never>, Ship>({
+      node: nodeOf(mesh, PLAYER),
+      world: WORLD,
+      definition,
+      collection: 'ships',
+      position: { x: 50, z: 50 },
+      size: SIZE,
+      radius: 0,
+      key: 'player',
+      maxEventBytes: 8104,
+      retryMs: 50,
+    });
+    views.push(view);
+    await until(() => view.regions()[0]?.phase === 'ready', 'the region ready');
+    expect(Object.keys(view.getState()).sort()).toEqual(['r:0:0/a', 'r:0:0/b']);
+    // The host's store closes and starts again, at the same node and name,
+    // holding other ships.
+    hosts.splice(hosts.indexOf(first), 1);
+    await first.close();
+    region(mesh, H1, 'r:0:0', { newcomer: { x: 30, z: 30 } });
+    await until(() => view.getState().newcomer !== undefined, 'the restarted store in the view', 3000);
+    expect(view.regions()[0]?.phase).toBe('ready');
+    expect(await view.act('poke', {})).toEqual({ region: 'r:0:0' });
+  });
+});

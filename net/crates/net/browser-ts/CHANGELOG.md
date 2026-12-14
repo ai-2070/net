@@ -53,6 +53,12 @@ the README on why it is a sibling package rather than a sub-path.
   now state the sender's `everyMs` (`e`), and the receiver holds them for
   five of the sender's rounds (a stated cadence is capped at 10 s). A
   frame from an older sender, which states none, is judged as before.
+- **A world region follows its host's restart.** A ready region whose
+  replica turned terminal (its host's store closed, or restarted at the
+  same node) stayed `ready` with an empty view, and `act` went to the dead
+  replica until the player moved away and back. It now goes to `failed`,
+  and is looked up and joined again every `retryMs`. An action in flight
+  on the old replica is settled by its close, not re-sent.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
