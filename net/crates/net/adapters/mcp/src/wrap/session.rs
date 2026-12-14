@@ -934,8 +934,8 @@ pub struct PublicationHandle {
     /// This publication's quote authority. FIRST, so it is withdrawn before
     /// the handlers below are released (see [`PublishedOffers`]).
     offers: PublishedOffers,
-    /// The connected client. Held so the wrapped process outlives the
-    /// publication; dropping it kills the child.
+    /// The connected client. Held so the wrapped process lives as long as
+    /// the publication; the handle's `Drop` shuts it down (MCP-03).
     client: Arc<StdioMcpClient>,
     /// `tool_id -> serve handle`. Dropping a handle reverses its `serve_rpc`.
     /// Keyed so [`refresh`](Self::refresh) can reconcile against the new set.
@@ -979,6 +979,10 @@ impl PublicationHandle {
     }
 
     /// The wrapped client (e.g. to subscribe to `tools/list_changed`).
+    ///
+    /// A clone of it does not keep the wrapped server running: withdrawing
+    /// or dropping the publication shuts the client down (see
+    /// [`StdioMcpClient::shutdown`]), and calls through a clone then fail.
     pub fn client(&self) -> &Arc<StdioMcpClient> {
         &self.client
     }
@@ -1116,10 +1120,21 @@ impl PublicationHandle {
         shared.remove(self.registration.id);
         let result = shared.sync_mesh(&mesh).await;
         shared.drop_describe_if_idle();
-        // `self` drops here: tool handles reverse their serve_rpc, the client
-        // kills the wrapped process, and the Registration drop is a no-op
-        // (already de-registered).
+        // `self` drops here: the client is shut down (the wrapped process
+        // killed, its calls failed), tool handles reverse their serve_rpc,
+        // and the Registration drop is a no-op (already de-registered).
         result
+    }
+}
+
+impl Drop for PublicationHandle {
+    /// Stop the wrapped server with the publication (MCP-03). Dropping the
+    /// handle's own `Arc` is not enough: every served tool handler holds
+    /// one, a call hung inside a handler keeps it, and so does any clone of
+    /// [`PublicationHandle::client`]. The child, its pending calls and its
+    /// credentials outlived the withdrawal for as long as any of those did.
+    fn drop(&mut self) {
+        self.client.shutdown();
     }
 }
 

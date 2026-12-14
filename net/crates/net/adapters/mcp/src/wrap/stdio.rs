@@ -31,20 +31,23 @@ use crate::spec::{
 /// "something changed, re-read `tools/list`", not a lossless event log.
 const LIST_CHANGED_CAP: usize = 16;
 
-/// A running, connected stdio MCP server. Dropping it kills the child
-/// process (via `kill_on_drop`), which closes stdout and ends the reader.
+/// A running, connected stdio MCP server. Dropping it, or calling
+/// [`shutdown`](Self::shutdown), kills the child process and ends the reader
+/// and writer tasks.
 pub struct StdioMcpClient {
     inner: Arc<Inner>,
     client_info: Implementation,
-    /// Reader task handle. Detached on drop; it ends on stdout EOF.
-    _reader: JoinHandle<()>,
-    /// Writer task handle. Detached on drop; it ends when the last frame
-    /// sender (held by [`Inner`]) is gone, or on a write error.
-    _writer: JoinHandle<()>,
-    /// Kept so the child lives as long as the client. `kill_on_drop(true)`
-    /// tears it down when this struct drops. `None` only for a client built
-    /// over in-memory pipes in tests.
-    _child: Option<Child>,
+    /// Reader task handle. Aborted by [`Self::shutdown`]; otherwise it ends
+    /// on stdout EOF.
+    reader: JoinHandle<()>,
+    /// Writer task handle. Aborted by [`Self::shutdown`]; otherwise it ends
+    /// when the last frame sender (held by [`Inner`]) is gone, or on a write
+    /// error.
+    writer: JoinHandle<()>,
+    /// Kept so the child lives as long as the client, and killed by
+    /// [`Self::shutdown`] (and by `kill_on_drop` with this struct). `None`
+    /// only for a client built over in-memory pipes in tests.
+    child: parking_lot::Mutex<Option<Child>>,
 }
 
 /// One framed message for the writer task, and where it reports the write.
@@ -87,6 +90,29 @@ struct Inner {
 }
 
 impl Inner {
+    /// The connection is over: fail every outstanding request (dropping the
+    /// senders resolves each awaiting `rx` to a transport error rather than
+    /// hanging forever), refuse new ones, and signal closure.
+    ///
+    /// The table is closed in the same critical section as it is cleared,
+    /// so a request that has not registered yet is refused rather than left
+    /// waiting (MCP-07).
+    fn close(&self) {
+        {
+            let mut pending = self.pending.lock();
+            pending.closed = true;
+            pending.waiting.clear();
+        }
+        // Signal closure so a driver can withdraw the wrapped tools. Use
+        // `send_replace`, not `send`: `send` drops the value when there are no
+        // receivers, so if the server exits before anyone calls `closed()` the
+        // stored value would stay `false` and a later `closed()` would wait on
+        // `changed()` forever (the sender lives as long as the client, so it
+        // never resolves). `send_replace` always stores `true`, so a later
+        // `subscribe()` observes it immediately.
+        self.closed_tx.send_replace(true);
+    }
+
     /// Write one framed JSON message (line + `\n`) to the server's stdin.
     ///
     /// The writer task performs the write (MCP-04). A caller cancelled while
@@ -175,9 +201,9 @@ impl StdioMcpClient {
         Self {
             inner,
             client_info,
-            _reader: reader,
-            _writer: writer,
-            _child: child,
+            reader,
+            writer,
+            child: parking_lot::Mutex::new(child),
         }
     }
 
@@ -241,6 +267,27 @@ impl StdioMcpClient {
         // Resolves when the reader sends `true` on exit, or (defensively) if
         // the sender is dropped.
         let _ = rx.changed().await;
+    }
+
+    /// Stop the wrapped server now, however many references to this client
+    /// remain (MCP-03): kill the child, fail every outstanding request with
+    /// a transport error, refuse new ones, and end the reader and writer
+    /// tasks. [`closed`](Self::closed) resolves. Idempotent.
+    ///
+    /// Dropping the last reference does the same. A publication's tool
+    /// handlers, and any clone a caller took through
+    /// [`PublicationHandle::client`](super::PublicationHandle::client), keep
+    /// the client alive, so withdrawing or dropping the publication calls
+    /// this rather than relying on the last reference: a hung call held one
+    /// for as long as it hung.
+    pub fn shutdown(&self) {
+        if let Some(child) = self.child.lock().as_mut() {
+            // Best effort: an error means the child has already exited.
+            let _ = child.start_kill();
+        }
+        self.reader.abort();
+        self.writer.abort();
+        self.inner.close();
     }
 
     /// Send a fire-and-forget notification (no response expected).
@@ -321,6 +368,12 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, McpError> {
     serde_json::to_value(v).map_err(McpError::Decode)
 }
 
+impl Drop for StdioMcpClient {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// The error for a frame the writer will never write: its task has ended,
 /// after a write error or with the client.
 fn stdin_closed() -> McpError {
@@ -386,23 +439,7 @@ async fn read_loop<R: AsyncRead + Unpin>(inner: Arc<Inner>, stdout: R) {
             Ok(None) | Err(_) => break,
         }
     }
-    // Fail every outstanding request: dropping the senders resolves each
-    // awaiting `rx` to a transport error rather than hanging forever. Close
-    // the table in the same critical section, so a request that has not
-    // registered yet is refused rather than left waiting (MCP-07).
-    {
-        let mut pending = inner.pending.lock();
-        pending.closed = true;
-        pending.waiting.clear();
-    }
-    // Signal closure so a driver can withdraw the wrapped tools. Use
-    // `send_replace`, not `send`: `send` drops the value when there are no
-    // receivers, so if the server exits before anyone calls `closed()` the
-    // stored value would stay `false` and a later `closed()` would wait on
-    // `changed()` forever (the sender lives as long as the client, so it never
-    // resolves). `send_replace` always stores `true`, so a later `subscribe()`
-    // observes it immediately.
-    inner.closed_tx.send_replace(true);
+    inner.close();
 }
 
 /// Read one `\n`-terminated line (newline stripped) into `buf`, buffering at
@@ -763,5 +800,35 @@ mod transport_tests {
             .expect("the next request is answered")
             .expect("the caller ran");
         assert!(tools.expect("answered").is_empty());
+    }
+
+    /// MCP-03: `shutdown` ends the connection whatever else holds the
+    /// client: a call waiting on a server that never answers (and never
+    /// closes its stdout) fails at once, and later calls are refused.
+    #[tokio::test]
+    async fn shutdown_fails_a_hung_call_and_refuses_new_ones() {
+        let (client, mut server) = connect(64 * 1024);
+        let client = Arc::new(client);
+        let hung = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.call_tool("slow", serde_json::json!({})).await }
+        });
+        let request = server.read_request().await;
+        assert_eq!(request["method"], spec::method::TOOLS_CALL);
+
+        client.shutdown();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), hung)
+            .await
+            .expect("the hung call ends with the shutdown")
+            .expect("the caller ran");
+        assert!(matches!(outcome, Err(McpError::Transport(_))));
+        tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("closed() resolves");
+        assert!(matches!(
+            client.list_tools().await,
+            Err(McpError::Transport(_))
+        ));
+        assert_eq!(pending(&client), 0);
     }
 }
