@@ -835,6 +835,12 @@ struct BreakerInner {
     /// period's counter and could re-trip a breaker that had just closed
     /// (cubic review of PR #1228).
     closed_generation: u64,
+    /// Identity of the HalfOpen probe that owns `probe_in_flight`. A new
+    /// probe admission takes the next value, and `reset()` bumps it, so a
+    /// probe admitted before a reset or before a later failure/recovery
+    /// cycle no longer owns the breaker: its completion or drop changes
+    /// nothing (bug audit 2026-11-14 RESIL-01).
+    probe_id: u64,
 }
 
 impl CircuitBreaker {
@@ -849,6 +855,7 @@ impl CircuitBreaker {
                 opened_at: None,
                 probe_in_flight: false,
                 closed_generation: 0,
+                probe_id: 0,
             }),
         }
     }
@@ -886,6 +893,9 @@ impl CircuitBreaker {
         g.opened_at = None;
         g.probe_in_flight = false;
         g.closed_generation = g.closed_generation.wrapping_add(1);
+        // A probe still pending from before the reset no longer owns
+        // anything; its outcome must not reopen the reset breaker.
+        g.probe_id = g.probe_id.wrapping_add(1);
     }
 
     /// Wrap an async call. Returns:
@@ -912,7 +922,7 @@ impl CircuitBreaker {
         let admitted_as = self.try_admit();
         let admitted_as = match admitted_as {
             AdmissionOutcome::Closed(generation) => Admission::Closed(generation),
-            AdmissionOutcome::HalfOpenProbe => Admission::HalfOpenProbe,
+            AdmissionOutcome::HalfOpenProbe(id) => Admission::HalfOpenProbe(id),
             AdmissionOutcome::Reject => return Err(BreakerError::Open),
         };
 
@@ -947,7 +957,9 @@ impl CircuitBreaker {
                     g.consecutive_failures = 0;
                 }
             }
-            (Ok(_), Admission::HalfOpenProbe) => {
+            // A probe counts only while it is still the breaker's probe.
+            (Ok(_), Admission::HalfOpenProbe(id)) if !g.owns_probe(id) => {}
+            (Ok(_), Admission::HalfOpenProbe(_)) => {
                 g.probe_in_flight = false;
                 g.consecutive_successes = g.consecutive_successes.saturating_add(1);
                 if g.consecutive_successes >= self.config.success_threshold.max(1) {
@@ -958,9 +970,10 @@ impl CircuitBreaker {
                     g.closed_generation = g.closed_generation.wrapping_add(1);
                 }
             }
+            (Err(_), Admission::HalfOpenProbe(id)) if !g.owns_probe(id) => {}
             (Err(e), admission) => {
                 let counts = (self.config.failure_predicate)(e);
-                if matches!(admission, Admission::HalfOpenProbe) {
+                if matches!(admission, Admission::HalfOpenProbe(_)) {
                     g.probe_in_flight = false;
                 }
                 if counts {
@@ -976,7 +989,7 @@ impl CircuitBreaker {
                                 g.consecutive_successes = 0;
                             }
                         }
-                        Admission::HalfOpenProbe => {
+                        Admission::HalfOpenProbe(_) => {
                             // Single bad probe → re-open with a
                             // fresh cooldown.
                             g.state = BreakerState::Open;
@@ -1011,7 +1024,8 @@ impl CircuitBreaker {
                     g.state = BreakerState::HalfOpen;
                     g.consecutive_successes = 0;
                     g.probe_in_flight = true;
-                    AdmissionOutcome::HalfOpenProbe
+                    g.probe_id = g.probe_id.wrapping_add(1);
+                    AdmissionOutcome::HalfOpenProbe(g.probe_id)
                 } else {
                     AdmissionOutcome::Reject
                 }
@@ -1021,7 +1035,8 @@ impl CircuitBreaker {
                     AdmissionOutcome::Reject
                 } else {
                     g.probe_in_flight = true;
-                    AdmissionOutcome::HalfOpenProbe
+                    g.probe_id = g.probe_id.wrapping_add(1);
+                    AdmissionOutcome::HalfOpenProbe(g.probe_id)
                 }
             }
         }
@@ -1052,8 +1067,13 @@ impl Drop for ProbeGuard<'_> {
         // AND re-open with a fresh cooldown (a panicking probe is
         // a failed probe — same semantic as a probe that returned
         // a counted error).
-        if matches!(self.admission, Admission::HalfOpenProbe) {
+        if let Admission::HalfOpenProbe(id) = self.admission {
             let mut g = self.breaker.lock_inner();
+            // A probe that no longer owns the breaker (reset, or a later
+            // probe took over) leaves it alone.
+            if !g.owns_probe(id) {
+                return;
+            }
             g.probe_in_flight = false;
             g.state = BreakerState::Open;
             g.opened_at = Some(std::time::Instant::now());
@@ -1067,7 +1087,8 @@ impl Drop for ProbeGuard<'_> {
 enum AdmissionOutcome {
     /// Admitted while Closed, in this Closed generation.
     Closed(u64),
-    HalfOpenProbe,
+    /// Admitted as the HalfOpen probe with this `probe_id`.
+    HalfOpenProbe(u64),
     Reject,
 }
 
@@ -1075,5 +1096,13 @@ enum AdmissionOutcome {
 enum Admission {
     /// Admitted while Closed, in this Closed generation.
     Closed(u64),
-    HalfOpenProbe,
+    /// Admitted as the HalfOpen probe with this `probe_id`.
+    HalfOpenProbe(u64),
+}
+
+impl BreakerInner {
+    /// Whether the probe admitted as `id` is still the breaker's probe.
+    fn owns_probe(&self, id: u64) -> bool {
+        self.state == BreakerState::HalfOpen && self.probe_in_flight && self.probe_id == id
+    }
 }
