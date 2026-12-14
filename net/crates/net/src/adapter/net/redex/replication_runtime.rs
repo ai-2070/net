@@ -137,6 +137,19 @@ pub trait ReplicationInboundRouter: Send + Sync {
     /// the sole caller and runs in a synchronous critical
     /// section).
     fn try_route(&self, channel_id: ChannelId, inbound: Inbound) -> Result<(), Inbound>;
+
+    /// Whether this router owns `channel_id`: whether it, and no router
+    /// beside it on the same mesh, is where that channel's events go
+    /// (REPL-04). A mesh with several routers hands each event to the
+    /// first that owns its channel and stops there, so a full inbox is
+    /// backpressure on its owner, not a reason to try another runtime.
+    ///
+    /// The default, `true`, is for a router that cannot tell: it claims
+    /// every channel, so no router after it on the same mesh is reached.
+    fn owns(&self, channel_id: ChannelId) -> bool {
+        let _ = channel_id;
+        true
+    }
 }
 
 #[async_trait::async_trait]

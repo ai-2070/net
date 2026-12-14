@@ -35,7 +35,10 @@
 //! - Runtime inbox full — at [`RUNTIME_INBOX_CAPACITY`] (1024 per
 //!   plan §3 cardinality budget): `try_route` returns
 //!   `Err(inbound)`. Same drop-silently shape; reliable-stream /
-//!   heartbeat cycle recovers observable state.
+//!   heartbeat cycle recovers observable state. The mesh does not
+//!   offer the event to another `Redex`'s router: a router
+//!   [owns](ReplicationInboundRouter::owns) exactly the channels it
+//!   has registered, and only the owner is asked.
 
 use std::sync::Arc;
 
@@ -116,6 +119,10 @@ impl ReplicationInboundRouter for RedexReplicationRouter {
             Some(handle) => handle.value().try_dispatch(inbound),
             None => Err(inbound),
         }
+    }
+
+    fn owns(&self, channel_id: ChannelId) -> bool {
+        self.runtimes.contains_key(&channel_id)
     }
 }
 

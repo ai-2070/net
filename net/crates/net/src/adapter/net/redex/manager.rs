@@ -1626,6 +1626,75 @@ mod tests {
         assert!(mesh.test_route_replication(b_id, nack(b_id)).is_err());
     }
 
+    /// A frame goes to its channel's owner and no further. The router set
+    /// used to offer it to each router in turn until one accepted, so a
+    /// full inbox on the owning runtime sent the frame to another runtime
+    /// opened on the same channel: one channel's stream split across two
+    /// runtimes, and its backpressure slipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_owner_inbox_does_not_spill_to_another_router() {
+        use super::super::replication::{SyncNack, SyncNackError};
+        use super::super::{Inbound, ReplicationInboundRouter};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Router {
+            owned: ChannelId,
+            full: bool,
+            routed: AtomicUsize,
+        }
+        impl ReplicationInboundRouter for Router {
+            fn try_route(&self, _: ChannelId, inbound: Inbound) -> Result<(), Inbound> {
+                if self.full {
+                    return Err(inbound);
+                }
+                self.routed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn owns(&self, channel_id: ChannelId) -> bool {
+                channel_id == self.owned
+            }
+        }
+
+        let mesh = build_mesh_for_test().await;
+        let channel = ChannelId::from_name(&cn("repl/shared"));
+        let other = ChannelId::from_name(&cn("repl/other"));
+        let router = |owned, full| {
+            Arc::new(Router {
+                owned,
+                full,
+                routed: AtomicUsize::new(0),
+            })
+        };
+        let bystander = router(other, false);
+        let owner = router(channel, true);
+        let second = router(channel, false);
+        mesh.add_replication_inbound_router(bystander.clone());
+        mesh.add_replication_inbound_router(owner.clone());
+        mesh.add_replication_inbound_router(second.clone());
+
+        let nack = Inbound::SyncNack {
+            from: 7,
+            msg: SyncNack {
+                channel_id: channel,
+                since_seq: 0,
+                error_code: SyncNackError::NotLeader,
+                leader_first_retained_seq: 0,
+                detail: String::new(),
+                request_id: 0,
+            },
+        };
+        assert!(
+            mesh.test_route_replication(channel, nack).is_err(),
+            "the owner's full inbox is the answer"
+        );
+        assert_eq!(
+            second.routed.load(Ordering::SeqCst),
+            0,
+            "the frame did not spill to a second runtime on the channel"
+        );
+        assert_eq!(bystander.routed.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn enable_replication_is_idempotent() {
         let mesh = build_mesh_for_test().await;
