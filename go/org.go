@@ -1015,6 +1015,7 @@ func (c *OrgClient) CallDuplex(ctx context.Context, service string) (*DuplexCall
 		return nil, orgStreamConstructError(ctx, err)
 	}
 	call := newDuplexCallFromOrg(unsafe.Pointer(outHandle), sc)
+	call.ctx = ctx
 	call.cancel, call.watcherDone = spawnCtxCancelWatcher(ctx, call.guard)
 	return call, nil
 }

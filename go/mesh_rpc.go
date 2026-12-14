@@ -2184,6 +2184,10 @@ type DuplexCall struct {
 	guard       *streamHandleGuard
 	cancel      context.CancelFunc
 	watcherDone chan struct{}
+	// sc fires the call's cancel token and ctx is the caller's; Split
+	// hands both to the halves' shared lifetime (splitLife).
+	sc  *streamCancel
+	ctx context.Context
 	// Split/Recv handshake (sequentially consistent atomics): Split raises
 	// splitting, then backs out if a Recv is in flight; a Recv counts
 	// itself in, then backs out if a Split has started. One of the two
@@ -2245,6 +2249,8 @@ func (r *MeshRpc) CallDuplex(
 		handle: outHandle,
 		callID: uint64(C.net_rpc_duplex_call_id(outHandle)),
 		guard:  guard,
+		sc:     sc,
+		ctx:    ctx,
 	}
 	runtime.SetFinalizer(call, (*DuplexCall).finalize)
 
@@ -2366,6 +2372,10 @@ func (d *DuplexCall) Split() (*DuplexSink, *DuplexStream, error) {
 		return nil, nil, ErrStreamDone
 	}
 	runtime.SetFinalizer(d, nil)
+	// The halves' shared lifetime takes its own reference on the call's
+	// cancel capability BEFORE the original guard can free (and release
+	// the original's reference) below.
+	d.sc.retain()
 	var outSink *C.DuplexSinkHandleC
 	var outStream *C.DuplexStreamHandleC
 	var outErr *C.char
@@ -2380,6 +2390,7 @@ func (d *DuplexCall) Split() (*DuplexSink, *DuplexStream, error) {
 		d.cancel()
 	}
 	if code != 0 {
+		d.sc.release()
 		msg := readCError(outErr)
 		switch code {
 		case -6:
@@ -2393,24 +2404,91 @@ func (d *DuplexCall) Split() (*DuplexSink, *DuplexStream, error) {
 	// blocking Recv/Send cgo call, and the free never runs while an op
 	// is in flight (same #1 use-after-free fix as DuplexCall).
 	sinkHandle := outSink
+	streamHandle := outStream
+	life := &splitLife{
+		sc:     d.sc,
+		sink:   newStreamHandleGuard(func() { C.net_rpc_duplex_sink_free(sinkHandle) }),
+		stream: newStreamHandleGuard(func() { C.net_rpc_duplex_stream_free(streamHandle) }),
+	}
+	life.open.Store(2)
+	life.watch(d.ctx)
 	sink := &DuplexSink{
 		rpc:       d.rpc,
 		handle:    outSink,
 		callID:    d.callID,
 		orgErrors: d.orgErrors,
-		guard:     newStreamHandleGuard(func() { C.net_rpc_duplex_sink_free(sinkHandle) }),
+		guard:     life.sink,
+		life:      life,
 	}
-	streamHandle := outStream
 	stream := &DuplexStream{
 		rpc:       d.rpc,
 		handle:    outStream,
 		callID:    d.callID,
 		orgErrors: d.orgErrors,
-		guard:     newStreamHandleGuard(func() { C.net_rpc_duplex_stream_free(streamHandle) }),
+		guard:     life.stream,
+		life:      life,
 	}
 	runtime.SetFinalizer(sink, (*DuplexSink).finalize)
 	runtime.SetFinalizer(stream, (*DuplexStream).finalize)
 	return sink, stream, nil
+}
+
+// splitLife is what the two halves of a split duplex call share: the call's
+// cancel capability and the caller's ctx, which outlive either half alone.
+//
+// Split used to free the original wrapper, stop its ctx watcher and give
+// the halves neither a watcher nor a wake (bug audit 2026-11-14 GRPC-01).
+// A ctx cancelled after Split never reached the native token, and closing
+// both halves while a Recv was parked left that Recv (and the stream half's
+// free) waiting for the server. Now a ctx cancel marks both halves torn
+// down and fires the token; and when the last half closes with an op still
+// in flight, the token fires so that op returns and its half frees. Closing
+// ONE half fires nothing: the call lives on in the other, and the native
+// side cancels only when both halves are gone.
+//
+// The watcher goroutine captures only this struct and the guards, never the
+// halves, so their finalizers stay live.
+type splitLife struct {
+	sc           *streamCancel // nil when the call has no token
+	sink, stream *streamHandleGuard
+	open         atomic.Int32 // halves not yet closed (or finished)
+	stopWatch    context.CancelFunc
+}
+
+// watch arms the caller's ctx for the halves. No-op when ctx cannot fire.
+func (l *splitLife) watch(ctx context.Context) {
+	if ctx == nil || ctx.Done() == nil {
+		return
+	}
+	watchCtx, stop := context.WithCancel(ctx)
+	l.stopWatch = stop
+	l.sc.retain() // the watcher's own reference
+	go func() {
+		defer l.sc.release()
+		<-watchCtx.Done()
+		if ctx.Err() == nil {
+			return // stopped because both halves closed
+		}
+		l.sink.requestFreeByCtx()
+		l.stream.requestFreeByCtx()
+		l.sc.fire() // wake an op parked in either half
+	}()
+}
+
+// halfDone records that one half was closed or finished; each half calls it
+// once. The last one stops the ctx watch, wakes any op still in flight, and
+// drops the shared reference on the cancel capability.
+func (l *splitLife) halfDone() {
+	if l.open.Add(-1) != 0 {
+		return
+	}
+	if l.stopWatch != nil {
+		l.stopWatch()
+	}
+	if l.sink.busy() || l.stream.busy() {
+		l.sc.fire()
+	}
+	l.sc.release()
 }
 
 // Close releases the call. Idempotent.
@@ -2438,6 +2516,10 @@ type DuplexSink struct {
 	// guard serializes Send/Finish against the FFI free without holding
 	// a lock across the blocking cgo call. See streamHandleGuard.
 	guard *streamHandleGuard
+	// life is shared with the stream half; done latches this half's
+	// one halfDone call.
+	life *splitLife
+	done atomic.Bool
 }
 
 // CallID returns the server-assigned id.
@@ -2480,6 +2562,10 @@ func (s *DuplexSink) Finish() error {
 	// op (and any racing Send) has left — never while one is in flight.
 	s.guard.requestFree()
 	s.guard.leave()
+	// Finished is this half's end; nothing calls Close for it after this.
+	if !s.done.Swap(true) {
+		s.life.halfDone()
+	}
 	switch code {
 	case 0:
 		return nil
@@ -2497,6 +2583,9 @@ func (s *DuplexSink) Finish() error {
 func (s *DuplexSink) Close() {
 	runtime.SetFinalizer(s, nil)
 	s.guard.requestFree()
+	if !s.done.Swap(true) {
+		s.life.halfDone()
+	}
 }
 
 func (s *DuplexSink) finalize() { s.Close() }
@@ -2512,6 +2601,10 @@ type DuplexStream struct {
 	// guard serializes Recv against the FFI free without holding a lock
 	// across the blocking cgo call. See streamHandleGuard.
 	guard *streamHandleGuard
+	// life is shared with the sink half; done latches this half's one
+	// halfDone call.
+	life *splitLife
+	done atomic.Bool
 }
 
 // CallID returns the server-assigned id.
@@ -2552,6 +2645,9 @@ func (s *DuplexStream) Recv() ([]byte, error) {
 func (s *DuplexStream) Close() {
 	runtime.SetFinalizer(s, nil)
 	s.guard.requestFree()
+	if !s.done.Swap(true) {
+		s.life.halfDone()
+	}
 }
 
 func (s *DuplexStream) finalize() { s.Close() }
@@ -3081,6 +3177,7 @@ func newDuplexCallFromOrg(p unsafe.Pointer, sc *streamCancel) *DuplexCall {
 		handle:    handle,
 		callID:    uint64(C.net_rpc_duplex_call_id(handle)),
 		guard:     guard,
+		sc:        sc,
 		orgErrors: true,
 	}
 	runtime.SetFinalizer(call, (*DuplexCall).finalize)

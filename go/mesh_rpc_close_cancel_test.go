@@ -545,7 +545,7 @@ func TestMeshRpc_StreamTeardownWakesARecvAfterItsMeshRpcCloses(t *testing.T) {
 				recvDone <- err
 			}()
 			time.Sleep(300 * time.Millisecond) // let Recv park in native code
-			rpcA.Close()                        // the parent goes first
+			rpcA.Close()                       // the parent goes first
 			if viaClose {
 				stream.Close()
 			} else {
@@ -558,6 +558,85 @@ func TestMeshRpc_StreamTeardownWakesARecvAfterItsMeshRpcCloses(t *testing.T) {
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("parked Recv was not woken after its MeshRpc closed")
+			}
+		})
+	}
+}
+
+// Bug audit 2026-11-14 GRPC-01: Split stopped the call's ctx watcher and gave
+// the halves no wake, so neither a ctx cancel after Split nor closing both
+// halves reached a Recv parked on the stream half.
+func TestMeshRpc_SplitHalvesKeepCtxCancelAndTeardownWakes(t *testing.T) {
+	for _, viaClose := range []bool{false, true} {
+		name := "ctx-cancel"
+		if viaClose {
+			name = "close-both-halves"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, b, cleanup := meshHandshakePair(t)
+			defer cleanup()
+			rpcA, err := NewMeshRpc(a)
+			if err != nil {
+				t.Fatalf("NewMeshRpc(a): %v", err)
+			}
+			defer rpcA.Close()
+			rpcB, err := NewMeshRpc(b)
+			if err != nil {
+				t.Fatalf("NewMeshRpc(b): %v", err)
+			}
+			defer rpcB.Close()
+
+			release := make(chan struct{})
+			defer close(release)
+			serve, err := rpcB.ServeDuplex("audit.split.silent", func(_ *RequestStreamRecv, _ *ResponseSinkSend) error {
+				<-release // reads nothing, answers nothing while the test runs
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("ServeDuplex: %v", err)
+			}
+			defer serve.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			call, err := rpcA.CallDuplex(ctx, b.NodeID(), "audit.split.silent", DuplexOptions{})
+			if err != nil {
+				t.Fatalf("CallDuplex: %v", err)
+			}
+			if err := call.Send([]byte("open")); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			sink, stream, err := call.Split()
+			if err != nil {
+				t.Fatalf("Split: %v", err)
+			}
+			recvDone := make(chan error, 1)
+			go func() {
+				_, err := stream.Recv()
+				recvDone <- err
+			}()
+			time.Sleep(300 * time.Millisecond) // let Recv park in native code
+			if viaClose {
+				sink.Close()
+				stream.Close()
+			} else {
+				cancel()
+			}
+			select {
+			case err := <-recvDone:
+				if err == nil {
+					t.Fatal("Recv returned a chunk from a silent server")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("a Recv parked on a split stream half was not woken")
+			}
+			if !viaClose {
+				// A ctx cancel tears both halves down.
+				if err := sink.Send([]byte("late")); err == nil {
+					t.Fatal("Send on a split sink after its ctx was cancelled succeeded")
+				}
+				sink.Close()
+				stream.Close()
 			}
 		})
 	}
