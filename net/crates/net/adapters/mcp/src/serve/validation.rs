@@ -168,10 +168,26 @@ fn json_type_is(type_name: &str, value: &Value) -> bool {
         // JSON Schema distinguishes `integer` from `number`: an integer must
         // have no fractional part. `number` accepts any JSON number.
         "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "integer" => is_json_integer(value),
         // Unrecognised type keyword — do not reject on something we don't model.
         _ => true,
     }
+}
+
+/// Is `value` a JSON Schema `integer`: a number with no fractional part?
+///
+/// JSON Schema defines the type by value, not by spelling, so `1.0` and `1e3`
+/// are integers just as `1` and `1000` are. serde_json stores those spellings
+/// as an `f64`, so they are accepted when the float is finite and integral. A
+/// value that serde_json kept as an `i64`/`u64` is checked first, so integers
+/// past 2^53 are never routed through `f64` and rounded.
+fn is_json_integer(value: &Value) -> bool {
+    if value.is_i64() || value.is_u64() {
+        return true;
+    }
+    value
+        .as_f64()
+        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
 }
 
 /// The JSON type name of a value, for error messages.
@@ -245,6 +261,43 @@ mod tests {
         assert!(validate_args(&json!({ "message": "x", "count": 2 }), &schema()).is_ok());
         let err = validate_args(&json!({ "message": "x", "count": 2.5 }), &schema()).unwrap_err();
         assert_eq!(err.field.as_deref(), Some("count"));
+    }
+
+    /// MCP-06: JSON Schema's `integer` is any number without a fractional
+    /// part, whatever its spelling. `1.0` and `1e3` parse to an `f64` in
+    /// serde_json; the gate rejected them as non-integers before the call
+    /// reached the provider.
+    #[test]
+    fn integer_accepts_integral_float_spellings() {
+        for raw in [
+            r#"{"message":"x","count":1.0}"#,
+            r#"{"message":"x","count":1e3}"#,
+            r#"{"message":"x","count":-2.0E0}"#,
+            r#"{"message":"x","count":1e20}"#,
+        ] {
+            let args: Value = serde_json::from_str(raw).unwrap();
+            assert!(
+                args["count"].is_f64(),
+                "{raw}: the witness needs serde_json to store an f64"
+            );
+            assert!(
+                validate_args(&args, &schema()).is_ok(),
+                "{raw} is a JSON Schema integer and must pass"
+            );
+        }
+        // Integer-range spellings still go through the integer path, and a
+        // fractional float is still refused.
+        let big: Value =
+            serde_json::from_str(r#"{"message":"x","count":18446744073709551615}"#).unwrap();
+        assert!(validate_args(&big, &schema()).is_ok());
+        for raw in [
+            r#"{"message":"x","count":1.5}"#,
+            r#"{"message":"x","count":1e-3}"#,
+        ] {
+            let args: Value = serde_json::from_str(raw).unwrap();
+            let err = validate_args(&args, &schema()).unwrap_err();
+            assert_eq!(err.field.as_deref(), Some("count"), "{raw}");
+        }
     }
 
     #[test]
