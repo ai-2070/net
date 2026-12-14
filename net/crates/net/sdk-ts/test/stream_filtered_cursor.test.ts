@@ -115,3 +115,52 @@ describe('EventStream stop', () => {
     expect((await pending).done).toBe(true);
   });
 });
+
+// Code review on PR #1599: `cursor` moved past a fetched batch before the
+// batch's first event was yielded, so a stream stopped (or broken out of)
+// partway through it resumed after the batch and lost the rest. It now
+// moves as the batch's last event is yielded.
+describe('EventStream cursor across a stop', () => {
+  const batches = () =>
+    bus((cursor) =>
+      cursor === 'k1'
+        ? { events: [ev('d')], nextId: 'k2', hasMore: false }
+        : { events: [ev('a'), ev('b'), ev('c')], nextId: 'k1', hasMore: false },
+    );
+
+  it('stays at the batch when stop lands mid-batch, and a resume loses none of it', async () => {
+    const b = batches();
+    const first = new EventStream(b as never, { ...opts, cursor: 'k0' });
+    const it = first[Symbol.asyncIterator]();
+    expect((await it.next()).value?.raw).toBe('a');
+    first.stop();
+    expect((await it.next()).done).toBe(true);
+    expect(first.cursor).toBe('k0');
+
+    const seen: string[] = [];
+    for await (const e of new EventStream(b as never, { ...opts, cursor: first.cursor })) {
+      seen.push(e.raw);
+      if (seen.length === 4) break;
+    }
+    expect(seen).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('stays at the batch after a break mid-batch', async () => {
+    const stream = new EventStream(batches() as never, { ...opts, cursor: 'k0' });
+    for await (const e of stream) {
+      expect(e.raw).toBe('a');
+      break;
+    }
+    expect(stream.cursor).toBe('k0');
+  });
+
+  it('moves with the last event of the batch', async () => {
+    const stream = new EventStream(batches() as never, { ...opts, cursor: 'k0' });
+    const it = stream[Symbol.asyncIterator]();
+    await it.next();
+    await it.next();
+    expect(stream.cursor).toBe('k0');
+    expect((await it.next()).value?.raw).toBe('c');
+    expect(stream.cursor).toBe('k1');
+  });
+});

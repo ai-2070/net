@@ -48,10 +48,13 @@ export class EventStream implements AsyncIterable<StoredEvent> {
   }
 
   /**
-   * The resume point after the batch this stream most recently FETCHED —
-   * pass it as `SubscribeOpts.cursor` to start a new stream there instead
-   * of from the beginning. Batch-granular: events of that batch not yet
-   * yielded when the stream stopped are not re-delivered.
+   * The resume point — pass it as `SubscribeOpts.cursor` to start a new
+   * stream there instead of from the beginning. Batch-granular, and never
+   * past an event this stream has not yielded: it moves past a fetched
+   * batch as the batch's LAST event is yielded. A stream that stopped (or
+   * was broken out of) partway through a batch resumes at the start of that
+   * batch, so the events of it already yielded come again: at-least-once,
+   * never lossy.
    */
   get cursor(): string | undefined {
     return this.position;
@@ -60,7 +63,8 @@ export class EventStream implements AsyncIterable<StoredEvent> {
   /**
    * Stop the stream. Takes effect at once: no event is yielded after
    * `stop()`, neither the rest of a batch already fetched nor the response
-   * of a poll in flight (and, per `cursor`, those are not re-delivered).
+   * of a poll in flight. Neither is lost: `cursor` stays before both, so a
+   * stream resumed from it delivers them.
    */
   stop(): void {
     this.aborted = true;
@@ -86,17 +90,26 @@ export class EventStream implements AsyncIterable<StoredEvent> {
       // the same window forever, so a filtered subscription behind a run of
       // non-matching events never delivered (SDK audit 2026-10-11). A null
       // `nextId` keeps the current cursor rather than restarting.
-      if (response.nextId != null) {
-        this.position = response.nextId;
-      }
+      //
+      // A batch's cursor is adopted as its LAST event is yielded, not
+      // before its first: a stop or `break` mid-batch must not move
+      // `cursor` past events never yielded (code review on PR #1599).
+      const adopt = () => {
+        if (response.nextId != null) {
+          this.position = response.nextId;
+        }
+      };
+      if (response.events.length === 0) adopt();
 
       if (response.events.length > 0) {
         backoff = this.opts.pollIntervalMs;
 
-        for (const event of response.events) {
+        const last = response.events.length - 1;
+        for (const [i, event] of response.events.entries()) {
           // Checked before every yield: a stop between two events of one
           // batch ends the stream there.
           if (this.aborted) return;
+          if (i === last) adopt();
           yield {
             id: event.id,
             raw: event.raw,

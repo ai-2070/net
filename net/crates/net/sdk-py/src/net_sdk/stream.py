@@ -68,10 +68,21 @@ class EventStream:
 
         Takes effect at once: no event is yielded after ``stop()``, neither
         the rest of a batch already fetched nor the response of a poll in
-        flight. Those events are not re-delivered by a stream resumed from
-        the batch-granular cursor.
+        flight. Neither is lost: the stream adopts a batch's cursor only as
+        it yields that batch's last event, so a stop (or a ``break``) before
+        then leaves the cursor at the start of the batch, and iterating the
+        stream again re-delivers the whole batch, the events already yielded
+        included. Delivery across a stop is at-least-once, never lossy.
         """
         self._stopped = True
+
+    def _adopt_cursor(self, response) -> None:
+        # Adopt the core's cursor on EVERY poll: a filtered poll whose
+        # whole window was filtered out still advances ``next_id`` past it
+        # (and sets ``has_more``). Dropping it re-read the same window
+        # forever (SDK audit 2026-10-11). ``None`` keeps the cursor.
+        if response.next_id is not None:
+            self._cursor = response.next_id
 
     def _poll(self):
         return self._bus.poll(
@@ -104,21 +115,25 @@ class EventStream:
             if self._stopped:
                 return
 
-            # Adopt the core's cursor on EVERY poll: a filtered poll whose
-            # whole window was filtered out still advances ``next_id`` past
-            # it (and sets ``has_more``). Dropping it re-read the same window
-            # forever (SDK audit 2026-10-11). ``None`` keeps the cursor.
-            if response.next_id is not None:
-                self._cursor = response.next_id
+            # A batch's cursor is adopted as its LAST event is yielded, not
+            # before its first: a stop or ``break`` mid-batch must not move
+            # the cursor past events never yielded (code review on PR
+            # #1599). The events already yielded come again on the next
+            # iteration; none is skipped.
+            if len(response) == 0:
+                self._adopt_cursor(response)
 
             if len(response) > 0:
                 backoff = poll_interval
 
-                for event in response:
+                last = len(response) - 1
+                for i, event in enumerate(response):
                     # Checked before every yield: a stop between two
                     # events of one batch ends the stream there.
                     if self._stopped:
                         return
+                    if i == last:
+                        self._adopt_cursor(response)
                     yield event
 
                 # Partial-batch sleep: a poll that returned fewer than
@@ -160,21 +175,25 @@ class EventStream:
             if self._stopped:
                 return
 
-            # Adopt the core's cursor on EVERY poll: a filtered poll whose
-            # whole window was filtered out still advances ``next_id`` past
-            # it (and sets ``has_more``). Dropping it re-read the same window
-            # forever (SDK audit 2026-10-11). ``None`` keeps the cursor.
-            if response.next_id is not None:
-                self._cursor = response.next_id
+            # A batch's cursor is adopted as its LAST event is yielded, not
+            # before its first: a stop or ``break`` mid-batch must not move
+            # the cursor past events never yielded (code review on PR
+            # #1599). The events already yielded come again on the next
+            # iteration; none is skipped.
+            if len(response) == 0:
+                self._adopt_cursor(response)
 
             if len(response) > 0:
                 backoff = poll_interval
 
-                for event in response:
+                last = len(response) - 1
+                for i, event in enumerate(response):
                     # Checked before every yield: a stop between two
                     # events of one batch ends the stream there.
                     if self._stopped:
                         return
+                    if i == last:
+                        self._adopt_cursor(response)
                     yield event
 
                 if len(response) < self._opts.limit:
