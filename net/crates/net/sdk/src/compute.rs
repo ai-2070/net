@@ -2161,7 +2161,7 @@ impl MigrationHandle {
                     // mid-backoff), it hands the failure back for another
                     // waiter to claim.
                     let claim = RetryClaim {
-                        handle: &self,
+                        handle: self.clone(),
                         reason: Some(reason),
                     };
                     let now = tokio::time::Instant::now();
@@ -2196,15 +2196,37 @@ impl MigrationHandle {
                     // been cleaned up by the dispatcher's
                     // MigrationFailed handler, so this starts a new
                     // attempt from phase 0.
-                    match self.reinitiate_attempt().await {
-                        // The new attempt's record exists: release the
-                        // claim and poll it like everyone else.
-                        Ok(()) => claim.settle(None),
+                    //
+                    // The re-initiation runs as its own task, which owns
+                    // the claim and settles it. Run inline, a waiter
+                    // cancelled after the orchestrator had created the new
+                    // record but before its first message was sent dropped
+                    // the claim, which handed the old `NotReady` back: the
+                    // record nothing would ever drive stayed, every clone
+                    // polled it, and a clone that claimed the reason found
+                    // the origin already migrating. Cancelling this waiter
+                    // now only stops it waiting.
+                    let reinit = tokio::spawn(async move {
+                        let result = claim.handle.reinitiate_attempt().await;
+                        match &result {
+                            // The new attempt's record exists: release the
+                            // claim and poll it like everyone else.
+                            Ok(()) => claim.settle(None),
+                            Err(e) => claim.settle(Some(MigrationFailureReason::StateFailed(
+                                format!("NotReady retry failed: {e}"),
+                            ))),
+                        }
+                        result
+                    });
+                    match reinit.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => return Err(e),
+                        // The task panicked: its claim's drop handed the
+                        // failure back for another waiter.
                         Err(e) => {
-                            claim.settle(Some(MigrationFailureReason::StateFailed(format!(
-                                "NotReady retry failed: {e}"
-                            ))));
-                            return Err(e);
+                            return Err(DaemonError::Migration(MigrationError::StateFailed(
+                                format!("NotReady retry task failed: {e}"),
+                            )))
                         }
                     }
                     // Loop; poll this new attempt's outcome.
@@ -2334,6 +2356,8 @@ impl MigrationHandle {
             .orchestrator
             .start_migration(self.origin_hash, self.source_node, self.target_node)
             .map_err(DaemonError::Migration)?;
+        #[cfg(feature = "fixtures")]
+        retry_hold::pause(self.origin_hash).await;
 
         let msgs = if self.opts.transport_identity {
             match self
@@ -2528,23 +2552,66 @@ enum Gone {
 /// A retriable failure one waiter claimed, owning its re-initiation
 /// (MIG-02). Settle it on every way out; dropped unsettled, it hands the
 /// failure back so another waiter can claim it instead of every clone
-/// waiting on a retry nobody will make.
-struct RetryClaim<'a> {
-    handle: &'a MigrationHandle,
+/// waiting on a retry nobody will make. It owns a clone of the handle so
+/// the re-initiation task can carry it.
+struct RetryClaim {
+    handle: MigrationHandle,
     reason: Option<MigrationFailureReason>,
 }
 
-impl RetryClaim<'_> {
+impl RetryClaim {
     fn settle(mut self, terminal: Option<MigrationFailureReason>) {
         self.reason = None;
         self.handle.settle_retry(terminal);
     }
 }
 
-impl Drop for RetryClaim<'_> {
+impl Drop for RetryClaim {
     fn drop(&mut self) {
         if let Some(reason) = self.reason.take() {
             self.handle.settle_retry(Some(reason));
+        }
+    }
+}
+
+/// Test seam (fixtures only): hold a migration's next NotReady
+/// re-initiation just after the orchestrator has created the new attempt's
+/// record, before anything is sent, so a test can cancel its waiter there.
+#[cfg(feature = "fixtures")]
+#[doc(hidden)]
+pub mod retry_hold {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::Notify;
+
+    /// One held re-initiation: `paused` fires when it reaches the hold,
+    /// and it continues once `release` is notified.
+    #[derive(Default)]
+    pub struct RetryHold {
+        /// Notified when the re-initiation reaches the hold.
+        pub paused: Notify,
+        /// Notify to let the re-initiation continue.
+        pub release: Notify,
+    }
+
+    fn holds() -> &'static Mutex<HashMap<u64, Arc<RetryHold>>> {
+        static HOLDS: OnceLock<Mutex<HashMap<u64, Arc<RetryHold>>>> = OnceLock::new();
+        HOLDS.get_or_init(Default::default)
+    }
+
+    /// Hold the next re-initiation of `origin_hash`'s migration.
+    pub fn hold_next(origin_hash: u64) -> Arc<RetryHold> {
+        let hold = Arc::new(RetryHold::default());
+        holds().lock().insert(origin_hash, hold.clone());
+        hold
+    }
+
+    pub(super) async fn pause(origin_hash: u64) {
+        let hold = holds().lock().remove(&origin_hash);
+        if let Some(hold) = hold {
+            hold.paused.notify_one();
+            hold.release.notified().await;
         }
     }
 }

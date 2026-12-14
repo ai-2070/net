@@ -1878,3 +1878,78 @@ async fn a_clone_waits_out_another_clones_retry() {
         );
     }
 }
+
+/// MIG-02 (review): the retry owner re-initiated inline, so a waiter
+/// cancelled after the orchestrator had created the new attempt's record,
+/// but before its first message went out, dropped its claim and handed the
+/// old `NotReady` back. The record nothing would ever drive stayed: every
+/// clone polled it, and one that claimed the reason found the origin
+/// already migrating. The re-initiation now runs as its own task, so the
+/// retry goes ahead without its waiter and a clone sees it complete.
+#[cfg(feature = "fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_retry_owner_does_not_strand_the_retry() {
+    use net_sdk::compute::retry_hold;
+
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    target_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+    target_rt.simulate_not_ready(true);
+
+    let identity = Identity::generate();
+    let origin_hash = identity.keypair().origin_hash();
+    let _handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .expect_migration("counter", origin_hash, DaemonHostConfig::default())
+        .expect("expect_migration");
+
+    let hold = retry_hold::hold_next(origin_hash);
+    let mig = source_rt
+        .start_migration_with(
+            origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+            MigrationOpts {
+                retry_not_ready: Some(Duration::from_secs(20)),
+                ..MigrationOpts::default()
+            },
+        )
+        .await
+        .expect("start_migration_with");
+
+    // The first waiter claims the NotReady failure and reaches the hold.
+    let owner = tokio::spawn(mig.clone().wait());
+    tokio::time::timeout(Duration::from_secs(10), hold.paused.notified())
+        .await
+        .expect("the retry reaches the hold");
+    owner.abort();
+    let _ = owner.await;
+
+    // The new attempt can now succeed; let the re-initiation continue.
+    target_rt.simulate_not_ready(false);
+    hold.release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), mig.wait())
+        .await
+        .expect("a clone's wait returns");
+    assert!(
+        outcome.is_ok(),
+        "the retry went ahead without its cancelled waiter: {outcome:?}"
+    );
+}
