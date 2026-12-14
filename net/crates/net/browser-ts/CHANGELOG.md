@@ -25,6 +25,12 @@ the README on why it is a sibling package rather than a sub-path.
   assignment that added a shard without replacing one let a pending
   `ready()` resolve once the old shards had delivered, though the new one
   had sent nothing.
+- **A removed entity is no longer predicted.** A complete snapshot without
+  the player's own entity (despawned, or filtered out by `visible` or
+  interest) ends its local prediction, so `view()` stops drawing it and
+  `input()` no longer moves it; a later snapshot that carries it predicts
+  it again. A snapshot that lost the entity's chunk, or its binary name,
+  is not read as a removal.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

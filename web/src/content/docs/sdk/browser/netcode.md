@@ -104,6 +104,9 @@ function frame() {
 - **`view()`** is everyone else interpolated at `hostNow − interpolationDelayMs`,
   and your own entity predicted. `predict` must be the host's own rule, or every
   snapshot corrects you; `stats().corrections` counts how often that happens.
+  A complete snapshot without your entity (despawned, or no longer visible to
+  you) ends the prediction until a snapshot carries it again; one that lost
+  your entity's chunk does not.
 - **Corrections blend in.** When reconciliation moves your entity, the view
   blends from where it was drawn to where the host puts it over
   `correctionSmoothingMs` (default 100; `0` snaps). Inputs keep applying during

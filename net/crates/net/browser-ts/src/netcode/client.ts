@@ -92,9 +92,15 @@ interface Assembly<E> {
   ack: number;
   readonly of: number;
   readonly parts: Map<number, Readonly<Record<string, E>>>;
+  /** A part arrived with entities whose binary names were unknown. */
+  unnamed: boolean;
 }
 
-/** Your own entity, predicted locally. */
+/**
+ * Your own entity, predicted locally: from the host's state of it, with the
+ * unacknowledged inputs replayed. A complete snapshot that does not carry
+ * it ends the prediction, until one carries it again.
+ */
 export interface LocalEntity<E, I> {
   /** Its id in the host's snapshots (usually your node id). */
   readonly id: string;
@@ -554,6 +560,8 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
     readonly of?: number;
     readonly iv?: number;
     readonly ep?: number;
+    /** Binary, with entities left out because their names were unknown. */
+    readonly unnamed?: boolean;
   }): void {
     lastSnapshotAt = now();
     if (frame.ep !== undefined && frame.tick >= epochTick) {
@@ -566,7 +574,8 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
     }
     if (frame.iv !== undefined && frame.iv > interestAcked) interestAcked = frame.iv;
     if (frame.of === undefined || frame.c === undefined) {
-      accept(frame.tick, frame.t, frame.ack, frame.e, frame.e);
+      const whole = frame.unnamed !== true;
+      accept(frame.tick, frame.t, frame.ack, frame.e, frame.e, () => whole);
       return;
     }
     // A chunk. Older assemblies still open when a newer tick shows up are
@@ -577,11 +586,12 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
     let assembly = assemblies.get(frame.tick);
     if (assembly === undefined) {
       if (newestTick !== null && frame.tick <= newestTick) return; // already finished
-      assembly = { t: frame.t, ack: frame.ack, of: frame.of, parts: new Map() };
+      assembly = { t: frame.t, ack: frame.ack, of: frame.of, parts: new Map(), unnamed: false };
       assemblies.set(frame.tick, assembly);
     }
     if (assembly.of !== frame.of) return;
     assembly.parts.set(frame.c, frame.e);
+    if (frame.unnamed === true) assembly.unnamed = true;
     assembly.ack = Math.max(assembly.ack, frame.ack);
     if (assembly.parts.size === assembly.of) finish(frame.tick, assembly);
   }
@@ -669,6 +679,7 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
       ...(decoded.iv === undefined ? {} : { iv: decoded.iv }),
       ...(decoded.ep === undefined ? {} : { ep: decoded.ep }),
       ...(decoded.of === undefined ? {} : { c: decoded.c!, of: decoded.of }),
+      ...(unknown.length > 0 ? { unnamed: true } : {}),
     });
   }
 
@@ -695,16 +706,23 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
     }
     // Reconciled against what the host actually sent this tick: a local
     // entity carried over from a lost chunk is not the host's word.
-    accept(tick, assembly.t, assembly.ack, entities, received);
+    // An id is known absent only if its chunk arrived, whole.
+    const covered = (id: string) => !assembly.unnamed && assembly.parts.has(chunkOf(id, assembly.of));
+    accept(tick, assembly.t, assembly.ack, entities, received, covered);
   }
 
-  /** One snapshot, whole or assembled: buffered, and reconciled against. */
+  /**
+   * One snapshot, whole or assembled: buffered, and reconciled against.
+   * `covered(id)`: whether this snapshot is the host's word on `id`, so an
+   * absent `id` was removed rather than lost with a chunk or a name.
+   */
   function accept(
     tick: number,
     time: number,
     ack: number,
     entities: Readonly<Record<string, E>>,
     sent: Readonly<Record<string, E>>,
+    covered: (id: string) => boolean,
   ): void {
     snapshotsSeen += 1;
     const newest = snapshots.latest();
@@ -751,6 +769,12 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
           if (smoothing > 0) correcting = { from: drawnLocal() ?? predicted, at: now() };
         }
         predicted = replayed;
+      } else if (covered(options.local.id)) {
+        // The host's complete word, without the local entity: it was
+        // removed (despawned, or no longer visible). The prediction goes
+        // with it, until a snapshot carries the entity again (NC-04).
+        predicted = null;
+        correcting = null;
       }
     }
   }

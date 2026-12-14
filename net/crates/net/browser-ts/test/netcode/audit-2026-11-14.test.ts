@@ -267,3 +267,99 @@ describe('NC-07: an outstanding shard ready() waits on a shard added while it wa
     b.close();
   });
 });
+
+describe('NC-04: local prediction ends with the authoritative removal of the entity', () => {
+  /** Wrap a node so `drop` decides, per outgoing payload, whether it is lost. */
+  const lossy = (node: NetcodeTransport, drop: (payload: Uint8Array) => boolean): NetcodeTransport => ({
+    nodeIdHex: () => node.nodeIdHex(),
+    onEvent: handler => node.onEvent(handler),
+    openStream: options => {
+      const inner = node.openStream(options) as { send(p: Uint8Array): unknown; close(): unknown };
+      return {
+        send: (payload: Uint8Array) => (drop(payload) ? undefined : inner.send(payload)),
+        close: () => inner.close(),
+      };
+    },
+  });
+  const game = (transport: NetcodeTransport, extra: { maxFrameBytes?: number } = {}) => {
+    const world = new Map<string, Ship>([[ALICE, { x: 0 }]]);
+    for (let k = 0; k < 20; k += 1) world.set(`rock-${k}`, { x: k });
+    const host = hostNetcode<Ship, Move>({
+      transport,
+      label: LABEL,
+      now: () => Date.now(),
+      step: ({ inputs }) => {
+        for (const [peer, list] of inputs) {
+          const ship = world.get(peer);
+          if (ship === undefined) continue; // despawned: inputs do nothing
+          for (const { data } of list) world.set(peer, { x: ship.x + data.dx });
+        }
+      },
+      snapshot: () => Object.fromEntries(world),
+      ...extra,
+    });
+    return { host, world };
+  };
+  const alice = (transport: NetcodeTransport) =>
+    joinNetcode<Ship, Move>({
+      transport,
+      host: HOST,
+      label: LABEL,
+      now: () => Date.now(),
+      local: { id: ALICE, predict: (ship, input) => ({ x: ship.x + input.dx }) },
+    });
+
+  it('a despawned local entity leaves the view, and later inputs do not bring it back', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    const { host, world } = game(net.node(HOST));
+    const player = alice(net.node(ALICE));
+    await vi.advanceTimersByTimeAsync(500);
+    player.input({ dx: 1 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(player.view()[ALICE]).toEqual({ x: 1 });
+    world.delete(ALICE);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(player.view()[ALICE]).toBeUndefined();
+    player.input({ dx: 1 });
+    expect(player.view()[ALICE]).toBeUndefined();
+    // Respawned: predicted again from the host's state.
+    world.set(ALICE, { x: 50 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(player.view()[ALICE]).toBeDefined();
+    expect(player.view()[ALICE]).toEqual(player.latest()!.entities[ALICE]);
+    player.close();
+    host.close();
+  });
+
+  it('an entity whose chunk was lost is not read as removed', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    let dropOwn = false;
+    const own = utf8(ALICE);
+    const carries = (payload: Uint8Array) => {
+      outer: for (let i = 0; i + own.length <= payload.length; i += 1) {
+        for (let j = 0; j < own.length; j += 1) if (payload[i + j] !== own[j]) continue outer;
+        return true;
+      }
+      return false;
+    };
+    const { host } = game(
+      lossy(net.node(HOST), payload => dropOwn && carries(payload)),
+      { maxFrameBytes: 256 },
+    );
+    const player = alice(net.node(ALICE));
+    await vi.advanceTimersByTimeAsync(500);
+    player.input({ dx: 1 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(player.view()[ALICE]).toEqual({ x: 1 });
+    // Every chunk carrying the local entity is lost; the others arrive.
+    dropOwn = true;
+    const before = player.stats().partialSnapshots;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(player.stats().partialSnapshots).toBeGreaterThan(before);
+    // Still predicted: an input moves it at once.
+    player.input({ dx: 1 });
+    expect(player.view()[ALICE]).toEqual({ x: 2 });
+    player.close();
+    host.close();
+  });
+});
