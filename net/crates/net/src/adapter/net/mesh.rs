@@ -6798,9 +6798,11 @@ impl PeerTransitions {
 
     /// Run `f` as ONE peer-state transition for `node_id`.
     ///
-    /// Control path only. Nothing on the packet path takes it, and
-    /// because `parking_lot` guards are not `Send` the compiler
-    /// refuses any attempt to hold one across an `.await`.
+    /// Control path only. Nothing on the data path takes it (the one
+    /// packet-side taker is a verified heartbeat, one frame per peer
+    /// per heartbeat interval: PART-02), and because `parking_lot`
+    /// guards are not `Send` the compiler refuses any attempt to hold
+    /// one across an `.await`.
     fn with<R>(&self, node_id: u64, f: impl FnOnce() -> R) -> R {
         let _guard = self.shards[install_lock_shard(node_id)].lock();
         f()
@@ -31997,6 +31999,44 @@ impl MeshNode {
     /// - Handshake packets are ignored (handled during connect/accept)
     /// - Heartbeat packets update the failure detector
     /// - Data packets are decrypted if local, forwarded if not
+    /// Record one authenticated heartbeat as liveness for the EXACT
+    /// incarnation it authenticated under — and only while that
+    /// incarnation is still the peer's installed session (PART-02).
+    ///
+    /// Dispatch clones the session out of the peer lookup and releases
+    /// it before verifying. A replacement installed in that gap made
+    /// the delayed old-session heartbeat overwrite the detector's
+    /// incarnation with the dead one; later verdicts then named the
+    /// old session, so guarded rerouting refused to act on the failed
+    /// current one. Session ids are random, not ordered, so the stale
+    /// stamp cannot be recognised afterwards: the check has to be made
+    /// against the installed session, under the same peer-transition
+    /// fence that replacement takes, so no replacement can land
+    /// between the check and the record. Heartbeats are one frame per
+    /// peer per heartbeat interval, so the fence stays off the data
+    /// path.
+    fn publish_heartbeat_liveness(
+        ctx: &DispatchCtx,
+        peer_node_id: u64,
+        source: PeerAddr,
+        session: &Arc<NetSession>,
+    ) {
+        let session_id = session.session_id();
+        ctx.peer_transitions.with(peer_node_id, || {
+            let current = ctx
+                .peers
+                .get(&peer_node_id)
+                .is_some_and(|p| p.session.session_id() == session_id);
+            if current {
+                // Stamp the INCARNATION this heartbeat authenticated
+                // under, so a later failure verdict names the session
+                // that actually died.
+                ctx.failure_detector
+                    .heartbeat_for_incarnation(peer_node_id, source, session_id);
+            }
+        });
+    }
+
     fn dispatch_packet(data: Bytes, source: PeerAddr, ctx: &DispatchCtx) {
         // Partition filter: silently drop packets from blocked peers
         if ctx.partition_filter.contains(&source) {
@@ -32284,7 +32324,6 @@ impl MeshNode {
         let local_node_id = ctx.local_node_id;
         let peers = &ctx.peers;
         let router = &ctx.router;
-        let failure_detector = &ctx.failure_detector;
         // Distinguish routed packets from direct packets.
         //
         // Bytes 0-1 of a direct Net packet are [`MAGIC`] (`0x4E45`);
@@ -32593,14 +32632,15 @@ impl MeshNode {
             // The failure-detector callback is mesh-specific
             // (legacy adapter has no such observer) and stays
             // here, after a successful verify.
+            // A retired incarnation's frames are refused before verify,
+            // as on the data path.
+            if session.is_receive_lifetime_retired() {
+                return;
+            }
             if !session.verify_and_touch_heartbeat(&parsed) {
                 return;
             }
-            // Stamp the INCARNATION this heartbeat authenticated under,
-            // so a later failure verdict names the session that
-            // actually died rather than whatever is installed when the
-            // callback happens to run.
-            failure_detector.heartbeat_for_incarnation(peer_node_id, source, session.session_id());
+            Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session);
             return;
         }
 
@@ -60166,6 +60206,45 @@ mod heartbeat_aead_tests {
         );
         let live = node.peers.get(&peer_id).unwrap().session.clone();
         assert!(!live.is_receive_lifetime_retired(), "the successor is live");
+    }
+
+    /// PART-02: a heartbeat verified under incarnation E1 but recorded
+    /// after E2 replaced E1 must not re-stamp the detector with E1. The
+    /// stale stamp made later verdicts name the dead session, so
+    /// guarded rerouting refused to act on the current failed one.
+    #[tokio::test]
+    async fn a_delayed_old_session_heartbeat_cannot_restamp_the_detector() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x2Du8; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let peer_id = 0xFEED_F00Fu64;
+        let peer_addr: PeerAddr = PeerAddr::Udp("10.2.2.4:9100".parse().unwrap());
+
+        let (first_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, first_keys, None, None);
+        // Dispatch cloned E1 out of the peer lookup...
+        let e1 = node.peers.get(&peer_id).unwrap().session.clone();
+        // ...and E2 replaced it before E1's heartbeat was recorded.
+        let (second_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, second_keys, None, None);
+        let e2 = node.peers.get(&peer_id).unwrap().session.clone();
+
+        let ctx = node.dispatch_ctx();
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e2);
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e1);
+
+        // The detector still names E2: an incarnation-exact removal for
+        // E2 finds its record.
+        let before = node.failure_detector.node_count();
+        node.failure_detector
+            .remove_for_incarnation(peer_id, e2.session_id());
+        assert_eq!(
+            node.failure_detector.node_count(),
+            before - 1,
+            "the detector's incarnation must still be E2, not the delayed E1"
+        );
     }
 
     /// Direct-path upgrade C2: `install_peer_cas` refuses to overwrite
