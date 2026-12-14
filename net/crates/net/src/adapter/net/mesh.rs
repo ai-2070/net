@@ -40972,7 +40972,17 @@ impl MeshNode {
                     // admission's rowless branches read back as the
                     // refused request) and pushed it upstream
                     // anyway.
-                    let branch_demands: Vec<(u64, Duration)> = registration
+                    //
+                    // SENSE-05: the Leader row's lifetime is the SHARED
+                    // demand's — the latest absolute expiry among the
+                    // consumer rows on the branch — not the registering
+                    // consumer's own ttl. Overwriting it with each
+                    // registrant's ttl let a short-lived consumer cut a
+                    // longer-lived one's demand short: the row expired
+                    // with the short consumer, provider emissions stopped,
+                    // and the long-lived consumer read Unknown until its
+                    // next refresh.
+                    let branch_demands: Vec<(u64, Duration, Duration)> = registration
                         .admitted_branches
                         .iter()
                         .filter_map(|provider| {
@@ -40980,11 +40990,18 @@ impl MeshNode {
                                 registration.interest.clone(),
                                 *provider,
                             );
-                            leader
+                            let strictest = leader.relay.table.aggregate(&branch, now)?;
+                            let shared_ttl = leader
                                 .relay
                                 .table
-                                .aggregate(&branch, now)
-                                .map(|strictest| (*provider, strictest))
+                                .downstreams(&branch, now)
+                                .into_iter()
+                                .filter_map(|downstream| {
+                                    leader.relay.table.downstream_entry(&branch, downstream)
+                                })
+                                .map(|row| row.expires_at.saturating_duration_since(now))
+                                .max()?;
+                            Some((*provider, strictest, shared_ttl))
                         })
                         .collect();
                     // Piece-3: the interest's admitted seed carries the authority
@@ -41004,8 +41021,9 @@ impl MeshNode {
                     let Ok(spec) = frame.validated_spec(&ctx.sensing_counters) else {
                         return;
                     };
-                    let ttl = (*soft_state_ttl).min(ctx.sensing_interest_ttl);
-                    for (provider, strictest_demand) in branch_demands {
+                    let _ = soft_state_ttl;
+                    for (provider, strictest_demand, shared_ttl) in branch_demands {
+                        let ttl = shared_ttl.min(ctx.sensing_interest_ttl);
                         let key = sensing::ProviderInterestKey::new(
                             registration.interest.clone(),
                             provider,

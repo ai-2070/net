@@ -1450,3 +1450,84 @@ async fn suppressed_in_window_fold_change_reconciles_at_the_window_boundary() {
     r.shutdown().await.expect("shutdown R");
     p.shutdown().await.expect("shutdown P");
 }
+
+/// SENSE-05: a short-lived consumer cannot cut a longer-lived consumer's
+/// shared leader demand short. A registers once with a 30 s ttl, B once
+/// with a 1 s ttl; the leader's own (Leader) row keeps the latest expiry
+/// among its consumers — A's — instead of being overwritten with B's.
+#[tokio::test]
+async fn a_short_lived_consumer_does_not_truncate_shared_leader_demand() {
+    let owner_kp = EntityKeypair::generate();
+    let owner = AudienceScopeCommitment::owner_root(owner_kp.entity_id());
+    let mk = |kp: EntityKeypair, incarnation: Option<Incarnation>| async move {
+        let mut cfg = base_config()
+            .with_sensing_coalescing(true)
+            .with_sensing_owner_root(owner);
+        if let Some(incarnation) = incarnation {
+            cfg = cfg.with_sensing_incarnation(incarnation);
+        }
+        Arc::new(MeshNode::new(kp, cfg).await.expect("MeshNode::new"))
+    };
+    let a = mk(EntityKeypair::generate(), None).await;
+    let b = mk(EntityKeypair::generate(), None).await;
+    // R is leader, provider and owner (the v1 single-owner shape).
+    let r = mk(owner_kp, Some(Incarnation::new(1))).await;
+    r.register_readiness_evaluator(CapabilityId::new("print.document"), Arc::new(AlwaysReady))
+        .expect("evaluator registers");
+    connect_pair(&a, &r).await;
+    connect_pair(&b, &r).await;
+    for node in [&a, &b, &r] {
+        node.start();
+    }
+    for node in [&a, &b] {
+        node.announce_capabilities(CapabilitySet::new())
+            .await
+            .expect("announce");
+    }
+    r.announce_capabilities(CapabilitySet::new().add_tag("print.document"))
+        .await
+        .expect("announce R");
+    let (a_id, b_id, r_id) = (a.node_id(), b.node_id(), r.node_id());
+    await_condition(Duration::from_secs(5), "entity pins established", || {
+        r.peer_entity_id(a_id).is_some() && r.peer_entity_id(b_id).is_some()
+    })
+    .await;
+    assert!(r.assume_sensing_leader(), "leader role installs at R");
+    let cap = CapabilityId::new("print.document");
+    await_condition(
+        Duration::from_secs(5),
+        "R's snapshot authorizes itself",
+        || {
+            r.sensing_candidate_snapshot(&cap)
+                .iter()
+                .any(|candidate| candidate.node_id == r_id && candidate.authorized)
+        },
+    )
+    .await;
+
+    let spec = shared_spec(owner);
+    let branch = ProviderInterestKey::new(spec.key(), r_id);
+    let interval = Duration::from_millis(500);
+    a.register_capability_interest(&spec, r_id, interval, Duration::from_secs(30))
+        .expect("A registers");
+    await_condition(Duration::from_secs(10), "Leader row at R", || {
+        r.sensing_downstreams(&branch) == vec![DownstreamId::Leader]
+    })
+    .await;
+    b.register_capability_interest(&spec, r_id, interval, Duration::from_secs(1))
+        .expect("B registers");
+    // Past B's ttl (and long enough for B's frame to land).
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let leader_row = r
+        .sensing_downstream_entry(&branch, DownstreamId::Leader)
+        .expect("the Leader row survives B's expiry");
+    assert!(
+        leader_row.expires_at > std::time::Instant::now() + Duration::from_secs(20),
+        "the Leader row carries A's expiry, not B's"
+    );
+    assert_eq!(r.sensing_downstreams(&branch), vec![DownstreamId::Leader]);
+
+    a.shutdown().await.expect("shutdown A");
+    b.shutdown().await.expect("shutdown B");
+    r.shutdown().await.expect("shutdown R");
+}
