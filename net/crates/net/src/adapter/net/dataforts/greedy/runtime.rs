@@ -159,9 +159,31 @@ pub struct GreedyRuntime {
     inner: Arc<GreedyRuntimeInner>,
 }
 
+/// How the runtime reaches the manager its cache files live in.
+///
+/// A runtime installed by [`Redex::enable_greedy_dataforts`] holds the
+/// manager weakly (PLMT-01): the manager owns the runtime through its
+/// greedy wiring, so a strong handle back made a cycle, and dropping an
+/// enabled manager without disabling greedy first retained the files,
+/// the mesh and the gravity task forever. A runtime built standalone
+/// ([`GreedyRuntime::new`]) keeps the strong handle it was given.
+enum RedexHandle {
+    Strong(Arc<Redex>),
+    Weak(std::sync::Weak<Redex>),
+}
+
+impl RedexHandle {
+    fn get(&self) -> Option<Arc<Redex>> {
+        match self {
+            Self::Strong(redex) => Some(redex.clone()),
+            Self::Weak(redex) => redex.upgrade(),
+        }
+    }
+}
+
 struct GreedyRuntimeInner {
     config: GreedyConfig,
-    redex: Arc<Redex>,
+    redex: RedexHandle,
     sink: Arc<dyn ChainTagSink>,
     cache: Mutex<GreedyCacheRegistry>,
     budget: Mutex<BandwidthBudget>,
@@ -365,6 +387,41 @@ impl GreedyRuntime {
     pub fn new(
         config: GreedyConfig,
         redex: Arc<Redex>,
+        sink: Arc<dyn ChainTagSink>,
+        local_caps: Arc<CapabilitySet>,
+        intent_registry: IntentRegistry,
+    ) -> Self {
+        Self::with_redex_handle(
+            config,
+            RedexHandle::Strong(redex),
+            sink,
+            local_caps,
+            intent_registry,
+        )
+    }
+
+    /// [`Self::new`] for the manager's own wiring: holds `redex` weakly
+    /// (PLMT-01, see [`RedexHandle`]). Once the manager is gone the
+    /// runtime opens and closes nothing.
+    pub(crate) fn new_for_manager(
+        config: GreedyConfig,
+        redex: &Arc<Redex>,
+        sink: Arc<dyn ChainTagSink>,
+        local_caps: Arc<CapabilitySet>,
+        intent_registry: IntentRegistry,
+    ) -> Self {
+        Self::with_redex_handle(
+            config,
+            RedexHandle::Weak(Arc::downgrade(redex)),
+            sink,
+            local_caps,
+            intent_registry,
+        )
+    }
+
+    fn with_redex_handle(
+        config: GreedyConfig,
+        redex: RedexHandle,
         sink: Arc<dyn ChainTagSink>,
         local_caps: Arc<CapabilitySet>,
         intent_registry: IntentRegistry,
@@ -844,7 +901,11 @@ impl GreedyRuntime {
                 drop(cache);
                 let cfg = RedexFileConfig::default()
                     .with_retention_max_bytes(self.inner.config.per_channel_cap_bytes);
-                let (opened, created) = match self.inner.redex.open_file_created(channel, cfg) {
+                let Some(redex) = self.inner.redex.get() else {
+                    // The manager is gone (PLMT-01): nothing to cache into.
+                    return DispatchOutcome::AppendFailed;
+                };
+                let (opened, created) = match redex.open_file_created(channel, cfg) {
                     Ok(f) => f,
                     Err(e) => {
                         tracing::trace!(
@@ -1053,10 +1114,14 @@ impl GreedyRuntime {
             return DetachedRefs::default();
         }
         {
+            let redex = self.inner.redex.get();
             let mut owned = self.inner.owned_files.lock();
             for e in evicted {
-                if let Some(file) = owned.remove(&e.channel) {
-                    if let Err(err) = self.inner.redex.close_file_if(&e.channel, &file) {
+                let Some(file) = owned.remove(&e.channel) else {
+                    continue;
+                };
+                if let Some(redex) = redex.as_ref() {
+                    if let Err(err) = redex.close_file_if(&e.channel, &file) {
                         tracing::trace!(
                             channel = e.channel.as_str(),
                             error = ?err,

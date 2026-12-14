@@ -412,9 +412,10 @@ impl Redex {
             return Ok(());
         }
         let sink = mesh.clone() as Arc<dyn super::ChainTagSink>;
-        let runtime = Arc::new(super::super::dataforts::GreedyRuntime::new(
+        // Weakly held (PLMT-01): `self` owns the runtime through `greedy`.
+        let runtime = Arc::new(super::super::dataforts::GreedyRuntime::new_for_manager(
             config,
-            self.clone(),
+            self,
             sink,
             local_caps,
             intent_registry,
@@ -1734,6 +1735,32 @@ mod tests {
         // Disable greedy — wiring drops, Drop uninstalls.
         r.disable_greedy_dataforts();
         assert!(!mesh.has_greedy_observer());
+    }
+
+    /// PLMT-01: dropping an enabled manager without disabling greedy
+    /// first releases it and its wiring — the runtime no longer holds the
+    /// manager strongly, so there is no ownership cycle.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_greedy_enabled_manager_releases_it() {
+        use super::super::super::dataforts::GreedyConfig;
+        let mesh = build_mesh_for_test().await;
+        let r = Arc::new(Redex::new());
+        r.enable_greedy_dataforts(
+            mesh.clone(),
+            GreedyConfig::default(),
+            Arc::new(crate::adapter::net::behavior::capability::CapabilitySet::default()),
+            crate::adapter::net::behavior::placement::IntentRegistry::defaults(),
+        )
+        .expect("greedy enable");
+        assert!(mesh.has_greedy_observer());
+        let weak = Arc::downgrade(&r);
+        drop(r);
+        assert!(weak.upgrade().is_none(), "the manager was freed");
+        assert!(
+            !mesh.has_greedy_observer(),
+            "its wiring was dropped and uninstalled the observer"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
