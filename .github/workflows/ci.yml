@@ -179,7 +179,11 @@ jobs:
           route_hop::tests::a_duplicate_exactly_one_window_behind_is_refused"
           missing=0
           for name in $REQUIRED; do
-            printf '%s\n' "$roster" | grep -qF "$name: test" || {
+            # A here-string, not `printf | grep -q`: under pipefail, grep -q
+            # exiting at its first match can SIGPIPE the printf still writing
+            # a ~25 KB roster, and the pipeline then reports a present test as
+            # missing (seen on PR #1599 for a test that ran and passed).
+            grep -qF "$name: test" <<<"$roster" || {
               echo "::error::required net-mesh-wire test missing from the roster: $name"
               missing=1
             }
