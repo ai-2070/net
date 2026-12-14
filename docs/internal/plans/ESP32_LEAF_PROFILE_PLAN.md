@@ -27,7 +27,7 @@ Everything device-specific is opt-in, so native and browser builds are unchanged
 | Switch | Where | What it does |
 |---|---|---|
 | `cfg(target_os = "espidf")` | `wire/Cargo.toml`, `wire/src/aead.rs` | Pure-Rust packet encryption (RustCrypto `chacha20poly1305`), as on wasm. snow is limited to the algorithms the handshake uses. The clock stays `std::time`. |
-| `cfg(not(target_has_atomic = "64"))` | `wire/src/atomic64.rs` | `AtomicU64` from `portable-atomic`'s lock-based fallback, plus the `update` method `core` has and it lacks. |
+| `cfg(not(target_has_atomic = "64"))` | `wire/src/atomic64.rs` | `AtomicU64` with `core`'s API over a blocking `std::sync::Mutex<u64>` (a FreeRTOS mutex with priority inheritance on ESP-IDF). Not `portable-atomic`'s spinning fallback: see "64-bit atomics" below. |
 | `cfg(any(target_os = "espidf", target_arch = "wasm32"))` | `wire/src/noise_resolver.rs` | `NarrowResolver`, which offers BLAKE2s only, so snow cannot link BLAKE2b. The browser build uses it too (decision 1). |
 | `precomputed-tables` (default on) | leaf | curve25519-dalek's basepoint tables. Firmware turns default features off to drop them. |
 | `compact-collections` | leaf | `collections::{Map, Set}` become vector-backed instead of hashed. |
@@ -54,6 +54,19 @@ net-mesh-leaf = { version = "…", default-features = false, features = ["embedd
    Size, release `net_leaf.wasm` before `wasm-bindgen`: −35 132 B raw, −9 733 B gzipped (2 179 842 → 2 144 710 B).
 2. **Pre-warm one builder per session in the browser as well (`POOL_SIZE` 1)?** **Recommendation: no.** The browser is not short of memory, and the current value was chosen deliberately (comment at `leaf/src/session.rs:46`).
    **Decided 2026-12-14: no; the browser keeps four.** One pre-warmed builder stays `compact-buffers`-only. A browser tab has the heap to spare. The two per-builder savings that cost nothing landed for every target in E5: the Noise scratch sized to the message, and the heartbeat scratch allocated on first use. Revisit only if a browser heap profile shows the pool mattering.
+
+
+### 64-bit atomics: a blocking mutex, not a spinlock
+
+**Fixed after review (PR #1610).** E1 first took `AtomicU64` from `portable-atomic`'s `fallback` feature. That guards every 64-bit atomic with a spinning seqlock from a global table indexed by address. Under FreeRTOS a higher-priority task that preempts a lock holder and then touches an atomic hashing to the same lock spins forever, since the holder never runs again: on a single-core ESP32-C3/C6, a watchdog reset. The exposed atomics were the per-session TX nonce counter and the `NEXT_INCARNATION` and `NEXT_POOL_ID` statics.
+
+Options weighed:
+
+- **`portable-atomic`'s `critical-section` feature.** Does not apply: it replaces CAS only on targets with *no* CAS. The ESP32 chips have 32-bit CAS, so their 64-bit atomics stay on the spinning fallback whatever the feature (`portable-atomic` 1.15 `src/imp/mod.rs`: "no core 64-bit atomic & has CAS => use lock-base fallback"). It would also have made the application provide a `critical-section` implementation.
+- **`unsafe-assume-single-core`.** Also CAS-less targets only, and unsound on the dual-core ESP32 and ESP32-S3.
+- **A `std::sync::Mutex<u64>` per atomic. Chosen.** On ESP-IDF `std`'s mutex is a pthread mutex, which ESP-IDF implements as a FreeRTOS mutex: a contender blocks, and the holder inherits its priority until it unlocks. Nothing spins. The application provides nothing, and `portable-atomic` leaves the dependency graph. Cost: one FreeRTOS mutex per atomic, allocated on first lock (on the leaf's path, the TX nonce counter per session and the two statics, so roughly 100 B per session; not measured on a device), and a lock per operation. None of these atomics is touched from an ISR.
+
+**Proof:** `atomic64::tests` compare the locked type with `core`'s `AtomicU64` operation by operation, and under contention from eight threads (no lost update, no duplicated `fetch_add` value); the whole `net-mesh-wire` suite also passes against it on the host with `RUSTFLAGS="--cfg net_wire_atomic64_locked"`. That preemption cannot deadlock is a property of FreeRTOS mutexes; it cannot be tested on the host and is for E8 to observe.
 
 ## The slices
 
@@ -164,7 +177,7 @@ A small UDP loop on ESP-IDF: bind `std::net::UdpSocket`, feed `on_datagram`, sen
 
 ### E9: Xtensa (ESP32, ESP32-S3) — open
 
-The stock toolchain has no Xtensa backend. Install `espup` and repeat E2 for `xtensa-esp32s3-espidf`. Xtensa code is usually about the same size as RISC-V. On a dual-core S3, `dashmap` and `portable-atomic`'s lock fallback still apply.
+The stock toolchain has no Xtensa backend. Install `espup` and repeat E2 for `xtensa-esp32s3-espidf`. Xtensa code is usually about the same size as RISC-V. On a dual-core S3, `dashmap` still applies, and `atomic64`'s mutexes are contended across cores for real.
 
 ### E10: commit the measurement harnesses — open
 

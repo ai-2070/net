@@ -16,6 +16,10 @@ path = "src/lib.rs"
 
 [lints.rust]
 missing_docs = "warn"
+# `atomic64.rs`: selects the lock-backed `AtomicU64` (the ESP32 one) on a
+# host that has `core`'s, so the suite can run against it:
+# `RUSTFLAGS="--cfg net_wire_atomic64_locked" cargo test -p net-mesh-wire`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(net_wire_atomic64_locked)"] }
 
 [features]
 default = []
@@ -87,11 +91,6 @@ snow = { version = "0.10.0", default-features = false, features = [
     "risky-raw-split",
 ] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
-
-[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
-# `atomic64.rs`: the ESP32 cores have 32-bit atomics only. `fallback`
-# is the lock-based 64-bit implementation.
-portable-atomic = { version = "1", features = ["fallback"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-time = "1.1"

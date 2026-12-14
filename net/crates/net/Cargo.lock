@@ -3421,7 +3421,6 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.4",
  "parking_lot 0.13.0",
- "portable-atomic",
  "ring",
  "serde",
  "serde_json",
