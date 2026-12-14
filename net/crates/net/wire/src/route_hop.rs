@@ -469,12 +469,12 @@ pub struct SharedHopReplayWindow {
     /// claim is an immediate drop, not a spin.
     claimed: core::sync::atomic::AtomicBool,
     started: core::sync::atomic::AtomicBool,
-    highest: core::sync::atomic::AtomicU64,
+    highest: crate::atomic64::AtomicU64,
     /// The 128-bit `seen` bitmap, split into halves — no 128-bit
     /// atomic exists on the supported targets, and the claim already
     /// makes the pair single-writer.
-    seen_lo: core::sync::atomic::AtomicU64,
-    seen_hi: core::sync::atomic::AtomicU64,
+    seen_lo: crate::atomic64::AtomicU64,
+    seen_hi: crate::atomic64::AtomicU64,
 }
 
 impl Default for SharedHopReplayWindow {
@@ -502,7 +502,8 @@ impl SharedHopReplayWindow {
     /// Empty window. `const`, so a session embeds it inline — no
     /// first-packet (or any-packet) allocation.
     pub const fn new() -> Self {
-        use core::sync::atomic::{AtomicBool, AtomicU64};
+        use crate::atomic64::AtomicU64;
+        use core::sync::atomic::AtomicBool;
         Self {
             claimed: AtomicBool::new(false),
             started: AtomicBool::new(false),

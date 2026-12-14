@@ -41,6 +41,7 @@ pub mod announce;
 pub mod bootstrap;
 pub mod channel;
 pub mod clock;
+pub mod collections;
 pub mod control_plane;
 pub mod counters;
 pub mod dispatch;

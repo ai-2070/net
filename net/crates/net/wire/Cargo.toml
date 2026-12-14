@@ -16,6 +16,10 @@ path = "src/lib.rs"
 
 [lints.rust]
 missing_docs = "warn"
+# `atomic64.rs`: selects the lock-backed `AtomicU64` (the ESP32 one) on a
+# host that has `core`'s, so the suite can run against it:
+# `RUSTFLAGS="--cfg net_wire_atomic64_locked" cargo test -p net-mesh-wire`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(net_wire_atomic64_locked)"] }
 
 [features]
 default = []
@@ -30,6 +34,10 @@ test-vectors = []
 # wire layer names an endpoint, the core drives the transport. Stage 3
 # of BROWSER_NATIVE_WEBRTC_TRANSPORT_PLAN.md.
 webrtc = []
+# `PacketBuilder` starts with an MTU-sized packet buffer instead of a
+# full 8 KiB one (`pool.rs`, `PACKET_BUFFER_CAPACITY`): for heap-bound
+# firmware. Buffers still grow to whatever a packet needs.
+compact-buffers = []
 
 [dependencies]
 # Versions track what the workspace already resolves (Cargo.lock);
@@ -57,7 +65,7 @@ tracing = "0.1"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 serde_json = { version = "1", features = ["raw_value"], optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "espidf")))'.dependencies]
 # Native packet AEAD, byte-identical to the pre-extraction behaviour.
 ring = "0.17"
 # `risky-raw-split` exposes `HandshakeState::dangerously_get_raw_split`:
@@ -66,6 +74,23 @@ ring = "0.17"
 # it the only post-handshake value reachable is the handshake hash,
 # which is public transcript material and must not key anything (NHS-01).
 snow = { version = "0.10.0", features = ["risky-raw-split"] }
+
+[target.'cfg(target_os = "espidf")'.dependencies]
+# ESP32 (the ESP-IDF std targets). `ring` does not build for Xtensa or
+# ESP RISC-V without the ESP C toolchain, so the crypto takes the same
+# pure-Rust path the browser does. The clock stays `std::time` — ESP-IDF
+# has one — which is why this is its own section, not the wasm32 one.
+# Only the primitives `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` uses:
+# `default-resolver-crypto` would also link AES-GCM and SHA-2, which
+# measured ~60 KiB of flash on riscv32imac-esp-espidf for nothing.
+snow = { version = "0.10.0", default-features = false, features = [
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-curve25519",
+    "use-getrandom",
+    "risky-raw-split",
+] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-time = "1.1"

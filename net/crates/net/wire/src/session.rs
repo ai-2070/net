@@ -3,10 +3,11 @@
 //! This module manages session state after Noise handshake completion,
 //! including per-stream state for multiplexing.
 
+use crate::atomic64::AtomicU64;
 use bytes::Bytes;
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -306,6 +307,25 @@ pub struct NetSession {
 /// clean.
 pub const CONTROL_STREAM_ID: u64 = u64::MAX;
 
+/// A per-session `DashMap`.
+///
+/// `DashMap::new()` sizes its shard count from the host's CPU count
+/// (four per CPU, as cache-padded locks): 8 KiB per map on a 32-thread
+/// host, two maps per session. Under `compact-buffers` (firmware, one
+/// or two cores, one thread driving the node) the count is pinned to
+/// four, the minimum that still shards, so a session's footprint does
+/// not depend on the machine.
+fn session_map<K: Eq + std::hash::Hash, V>() -> DashMap<K, V> {
+    #[cfg(feature = "compact-buffers")]
+    {
+        DashMap::with_shard_amount(4)
+    }
+    #[cfg(not(feature = "compact-buffers"))]
+    {
+        DashMap::new()
+    }
+}
+
 impl NetSession {
     /// Create a new session from handshake results.
     ///
@@ -339,7 +359,7 @@ impl NetSession {
             handshake_binding: None,
             peer_addr,
             rx_cipher,
-            streams: DashMap::new(),
+            streams: session_map(),
             inorder_held: AtomicUsize::new(0),
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
@@ -349,7 +369,7 @@ impl NetSession {
             active: AtomicBool::new(true),
             receive_lifetime_retired: AtomicBool::new(false),
             stream_epoch_counter: AtomicU64::new(1),
-            recently_closed: DashMap::new(),
+            recently_closed: session_map(),
             receive_terminals: parking_lot::Mutex::new(Vec::new()),
             send_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),
             recv_failed: parking_lot::Mutex::new(std::collections::HashSet::new()),

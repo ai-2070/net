@@ -34,8 +34,9 @@
 //! through [`ServeRegistry::take_outbound`], time in through
 //! `advance(now)`. No timers, no runtime, no `unsafe`.
 
+use crate::collections::{Map, PeerMap, Set};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bytes::Bytes;
@@ -487,13 +488,16 @@ pub enum ServeError {
 /// pumps.
 pub struct ServeRegistry {
     origin_hash: u64,
-    services: HashMap<String, ServeOptions>,
-    handlers: HashMap<String, ServeHandler>,
+    services: Map<String, ServeOptions>,
+    handlers: Map<String, ServeHandler>,
     /// §3's opening reservations: keys held BEFORE any signature work
     /// and released on every refusal (the replay record, if one was
     /// inserted, stays consumed — Owner Q4).
-    openings: HashSet<(NodeId, u64, u64)>,
-    calls: HashMap<(NodeId, u64, u64), ServeCallState>,
+    openings: Set<(NodeId, u64, u64)>,
+    /// Hashed under every feature set ([`PeerMap`]): an admitted caller
+    /// opens as many calls as it likes, and every request first asks
+    /// whether its key is live.
+    calls: PeerMap<(NodeId, u64, u64), ServeCallState>,
     /// §6's failed-admission throttle (core's
     /// `MeshNode::admission_rate_limiter`): consulted BEFORE the
     /// signature work and charged on every denial except
@@ -521,10 +525,10 @@ impl ServeRegistry {
     pub fn new(origin_hash: u64) -> Self {
         Self {
             origin_hash,
-            services: HashMap::new(),
-            handlers: HashMap::new(),
-            openings: HashSet::new(),
-            calls: HashMap::new(),
+            services: Map::new(),
+            handlers: Map::new(),
+            openings: Set::new(),
+            calls: PeerMap::new(),
             failure_limiter: AdmissionFailureLimiter::with_defaults(),
             live_key_refusals: 0,
             out: VecDeque::new(),
@@ -1449,4 +1453,24 @@ fn extract_proof_facts(shape: RpcCallShape, proof: Option<&[u8]>) -> Option<Proo
             grant.as_ref().and_then(|g| secs(g.not_after)),
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The server's live-call table is keyed by the caller's
+    /// `(peer, incarnation, call id)`, and an admitted caller opens as
+    /// many calls as it likes (a server-streaming call lives up to
+    /// [`MAX_LIVE_NS`]). Every inbound request first asks whether its
+    /// key is live, so as a linear `VecMap` under `compact-collections`
+    /// that check would scan every live call. It stays hashed;
+    /// `node::tests::peer_growable_tables_stay_hashed` pins the node's
+    /// own peer-keyed tables the same way.
+    #[test]
+    fn live_call_table_stays_hashed() {
+        fn hashed_map<K, V>(_: &std::collections::HashMap<K, V>) {}
+        let registry = ServeRegistry::new(0x1234);
+        hashed_map(&registry.calls);
+    }
 }

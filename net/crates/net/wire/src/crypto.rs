@@ -6,10 +6,11 @@
 //! - Key derivation for session keys
 
 use crate::aead::AeadKey;
+use crate::atomic64::AtomicU64;
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
-use snow::{params::NoiseParams, Builder, HandshakeState};
-use std::sync::atomic::{AtomicU64, Ordering};
+use snow::{params::NoiseParams, HandshakeState};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::protocol::{NONCE_SIZE, TAG_SIZE};
@@ -20,6 +21,14 @@ use crate::protocol::{NONCE_SIZE, TAG_SIZE};
 /// - K: Responder's static key is known to initiator
 /// - psk0: Pre-shared key mixed at start
 const NOISE_PATTERN: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
+
+/// The Noise spec's message-size ceiling.
+const NOISE_MAX_MESSAGE: usize = 65_535;
+
+/// Bytes a handshake message adds to its payload, rounded up: at most
+/// an ephemeral key (32), an encrypted static key (32 + 16-byte tag)
+/// and the payload's own tag (16) for a 25519/ChaChaPoly pattern.
+const HANDSHAKE_MESSAGE_OVERHEAD: usize = 128;
 
 /// Domain-separated Noise prologue binding `(src_node_id, dest_node_id)`
 /// into the handshake transcript.
@@ -160,7 +169,7 @@ impl StaticKeypair {
         reason = "NOISE_PATTERN is a compile-time-constant string, parses infallibly; the Noise builder generates keypairs deterministically from valid patterns"
     )]
     pub fn generate() -> Self {
-        let builder = Builder::new(
+        let builder = crate::noise_resolver::noise_builder(
             NOISE_PATTERN
                 .parse()
                 .expect("static noise pattern is valid"),
@@ -238,7 +247,7 @@ impl NoiseHandshake {
             .parse()
             .map_err(|e| CryptoError::Handshake(format!("invalid noise params: {}", e)))?;
 
-        let state = Builder::new(params)
+        let state = crate::noise_resolver::noise_builder(params)
             .psk(0, psk)
             .map_err(|e| CryptoError::Handshake(format!("failed to set psk: {}", e)))?
             .prologue(prologue)
@@ -274,7 +283,7 @@ impl NoiseHandshake {
             .parse()
             .map_err(|e| CryptoError::Handshake(format!("invalid noise params: {}", e)))?;
 
-        let state = Builder::new(params)
+        let state = crate::noise_resolver::noise_builder(params)
             .psk(0, psk)
             .map_err(|e| CryptoError::Handshake(format!("failed to set psk: {}", e)))?
             .prologue(prologue)
@@ -343,7 +352,11 @@ impl NoiseHandshake {
     ///
     /// Returns the message to send to the peer.
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut buf = vec![0u8; 65535];
+        // Sized to the message, not to the Noise maximum: a 64 KiB
+        // buffer per handshake message was the largest single
+        // allocation an ESP32 node made (measured).
+        let mut buf =
+            vec![0u8; (payload.len() + HANDSHAKE_MESSAGE_OVERHEAD).min(NOISE_MAX_MESSAGE)];
         let len = self
             .state
             .write_message(payload, &mut buf)
@@ -356,7 +369,9 @@ impl NoiseHandshake {
     ///
     /// Returns the decrypted payload from the peer.
     pub fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut buf = vec![0u8; 65535];
+        // The payload a message carries is never longer than the
+        // message itself.
+        let mut buf = vec![0u8; message.len().min(NOISE_MAX_MESSAGE)];
         let len = self
             .state
             .read_message(message, &mut buf)
