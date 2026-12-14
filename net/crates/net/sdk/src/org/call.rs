@@ -1842,14 +1842,17 @@ impl OrgClient {
         // providers after the first direct one cannot change which earlier
         // candidate `plan` selects.
         //
-        // Direct means a LIVE session whose pin is this provider (OLB-01). The
-        // pin alone outlives the session: an RTC endpoint closing evicts the
-        // peer while its unexpired discovery and identity pin remain, and the
-        // selector then chose that provider, first in order, over a still
-        // connected one, failing until cleanup or a reconnect.
+        // Direct means a LIVE, DIRECT session whose pin is this provider
+        // (OLB-01). The pin alone outlives the session: an RTC endpoint
+        // closing evicts the peer while its unexpired discovery and identity
+        // pin remain, and the selector then chose that provider, first in
+        // order, over a still connected one, failing until cleanup or a
+        // reconnect. And a session that terminates through a relay is live
+        // but not direct: protected org RPC is direct-only, so a provider
+        // reached that way would deny the call.
         for candidate in &mut candidates {
             let node_id = candidate.provider.node_id();
-            candidate.direct = self.node.peer_endpoint(node_id).is_some()
+            candidate.direct = self.node.peer_is_direct(node_id)
                 && self.node.peer_entity_id(node_id).as_ref() == Some(&candidate.provider);
         }
         Ok(candidates)

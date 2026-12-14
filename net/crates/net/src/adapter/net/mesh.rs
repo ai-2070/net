@@ -22750,15 +22750,44 @@ impl MeshNode {
     #[doc(hidden)]
     #[cfg(any(test, feature = "fixtures"))]
     pub fn test_install_session(&self, node_id: u64, session_id: u64) {
+        let addr: std::net::SocketAddr = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        self.install_test_session(
+            node_id,
+            session_id,
+            PeerTransport::Direct {
+                owned: PeerAddr::Udp(addr),
+            },
+        );
+    }
+
+    /// Test-only helper — as [`Self::test_install_session`], but the
+    /// session is ROUTED: it terminates through a relay, so it is a live
+    /// session that is not an authenticated adjacency
+    /// ([`Self::peer_is_direct`] is false).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn test_install_routed_session(&self, node_id: u64, session_id: u64) {
+        let relay: std::net::SocketAddr = std::net::SocketAddr::from(([127, 0, 0, 1], 10));
+        self.install_test_session(
+            node_id,
+            session_id,
+            PeerTransport::Routed {
+                relay: PeerAddr::Udp(relay),
+                adjacent_relay_identity: None,
+                transit: true,
+            },
+        );
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    fn install_test_session(&self, node_id: u64, session_id: u64, transport: PeerTransport) {
         use crate::adapter::net::crypto::SessionKeys;
         let addr: std::net::SocketAddr = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
         self.peers.insert(
             node_id,
             PeerInfo {
                 node_id,
-                transport: PeerTransport::Direct {
-                    owned: PeerAddr::Udp(addr),
-                },
+                transport,
                 session: Arc::new(NetSession::new(
                     SessionKeys {
                         tx_key: [0x11; 32],

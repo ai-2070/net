@@ -49,9 +49,6 @@ fn copy_secret(s: &OrgAudienceSecret) -> OrgAudienceSecret {
     OrgAudienceSecret::decode_config(&s.encode_config()).expect("decode config")
 }
 
-/// Inject an OWNER-scoped announcement from a same-org provider, through the
-/// real ingest path (outer signature, owner cert, audience selection, AEAD,
-/// descriptor validation all run).
 /// Model a live direct session to `provider`: its identity pin AND a session.
 /// The pin alone is not reachability (OLB-01): it outlives an evicted session.
 fn make_direct(mesh: &Mesh, provider: &net::adapter::net::identity::EntityId) {
@@ -60,6 +57,9 @@ fn make_direct(mesh: &Mesh, provider: &net::adapter::net::identity::EntityId) {
     mesh.node().test_install_session(provider.node_id(), 1);
 }
 
+/// Inject an OWNER-scoped announcement from a same-org provider, through the
+/// real ingest path (outer signature, owner cert, audience selection, AEAD,
+/// descriptor validation all run).
 fn inject_owner_envelope(mesh: &Mesh, owner: &OrgKeypair, provider: &EntityKeypair, tags: &[&str]) {
     let authority = mesh.node().node_authority().expect("authority");
     let cert = OrgMembershipCert::try_issue(owner, provider.entity_id().clone(), 1, 3600)
@@ -554,6 +554,44 @@ async fn a_retained_pin_without_a_live_session_is_not_direct() {
     let intent = client
         .plan("internal.reindex", 0)
         .expect("the connected provider is reachable");
+    assert_eq!(&intent.provider, higher.entity_id());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OLB-01 review: a live session that terminates through a relay was read as
+/// direct (any endpoint counted), so a relayed provider, first in order, was
+/// selected over a directly connected one, and protected RPC, which is
+/// direct-only, denied the call. A routed session is not direct.
+#[tokio::test]
+async fn a_relayed_session_is_not_direct() {
+    let a = org_a();
+    let (mesh, identity, dir) = mesh_with_authority("plan-relayed", Some(&a)).await;
+    let p1 = EntityKeypair::generate();
+    let p2 = EntityKeypair::generate();
+    inject_owner_envelope(&mesh, &a, &p1, &["nrpc:internal.reindex"]);
+    inject_owner_envelope(&mesh, &a, &p2, &["nrpc:internal.reindex"]);
+    let (lower, higher) = if p1.entity_id() < p2.entity_id() {
+        (&p1, &p2)
+    } else {
+        (&p2, &p1)
+    };
+    // The lower provider is pinned and live, but only through a relay.
+    mesh.node()
+        .test_pin_peer_entity(lower.entity_id().node_id(), lower.entity_id().clone());
+    mesh.node()
+        .test_install_routed_session(lower.entity_id().node_id(), 1);
+    make_direct(&mesh, higher.entity_id());
+
+    let client = bind(&mesh, &a, &identity, vec![]);
+    let (candidates, _) = client
+        .authorized_candidates(&cap("nrpc:internal.reindex"))
+        .expect("authority decision");
+    assert_eq!(&candidates[0].provider, lower.entity_id());
+    assert!(!candidates[0].direct, "a relayed session is not direct");
+    assert!(candidates[1].direct);
+    let intent = client
+        .plan("internal.reindex", 0)
+        .expect("the directly connected provider is reachable");
     assert_eq!(&intent.provider, higher.entity_id());
     let _ = std::fs::remove_dir_all(&dir);
 }
