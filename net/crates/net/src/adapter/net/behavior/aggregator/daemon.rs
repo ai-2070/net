@@ -67,6 +67,13 @@ pub enum AggregatorError {
     /// on a zero period, which would kill the spawned background
     /// task, so the daemon refuses to construct with one.
     ZeroInterval,
+    /// `summary_visibility` is [`Visibility::Exported`]. The daemon
+    /// cannot install `summary_targets` into the gateway export table
+    /// (exports are configured through the mesh's signed export
+    /// authority) or into query admission, so an exported aggregator
+    /// would reach none of its intended subscribers. The standalone
+    /// daemon refuses `exported` for the same reason (AGG-03).
+    ExportedVisibilityUnsupported,
 }
 
 impl std::fmt::Display for AggregatorError {
@@ -83,6 +90,12 @@ impl std::fmt::Display for AggregatorError {
                 "AggregatorConfig::summary_interval is zero; \
                  it must be a non-zero Duration (tokio::time::interval \
                  panics on a zero period)"
+            ),
+            Self::ExportedVisibilityUnsupported => write!(
+                f,
+                "AggregatorConfig::summary_visibility is Exported, which the aggregator \
+                 cannot honour: its summary_targets reach neither the gateway export \
+                 table nor query admission; use SubnetLocal, ParentVisible or Global"
             ),
         }
     }
@@ -243,6 +256,16 @@ impl AggregatorDaemon {
         // "validation at construction rejects this" note holds).
         if config.summary_interval.is_zero() {
             return Err(AggregatorError::ZeroInterval);
+        }
+        // BUG_AUDIT_2026_11_14 AGG-03: `summary_targets` was stored and
+        // never applied: channel registration installs visibility only,
+        // fan-out reads destinations from the gateway export table, and
+        // query admission passes no export targets. An exported
+        // aggregator therefore refused its intended subscribers and
+        // query callers while looking configured. Refused here, as the
+        // standalone daemon's config already refuses it.
+        if config.summary_visibility == Visibility::Exported {
+            return Err(AggregatorError::ExportedVisibilityUnsupported);
         }
         let mut summarizers: HashMap<u16, Arc<dyn Summarizer>> = HashMap::new();
         for kind in &config.fold_kinds {
@@ -1352,6 +1375,27 @@ mod tests {
             vec![ReservationFold::KIND_ID],
             "the next tick retries only the failed kind"
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-03: an exported aggregator, whose
+    /// targets would reach neither fan-out nor query admission, is
+    /// refused at construction.
+    #[tokio::test]
+    async fn exported_summary_visibility_is_refused_at_construction() {
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::new(&[3]))
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_visibility(Visibility::Exported)
+            .with_targets(vec![SubnetId::new(&[4])]);
+        match AggregatorDaemon::new(cfg, mesh.clone()) {
+            Err(AggregatorError::ExportedVisibilityUnsupported) => {}
+            Err(other) => panic!("expected ExportedVisibilityUnsupported, got {other:?}"),
+            Ok(_) => panic!("an exported aggregator must be refused"),
+        }
+        let cfg = AggregatorConfig::new(SubnetId::new(&[3]))
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_visibility(Visibility::ParentVisible);
+        assert!(AggregatorDaemon::new(cfg, mesh).is_ok());
     }
 
     #[tokio::test]
