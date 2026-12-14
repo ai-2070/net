@@ -118,7 +118,42 @@ pub fn parse(schema_json: &str) -> Result<ParsedSchema, SchemaError> {
             }
         }
     }
-    Ok(ParsedSchema { root, defs, doc })
+    let parsed = ParsedSchema { root, defs, doc };
+    check_refs(&parsed)?;
+    Ok(parsed)
+}
+
+/// Every `$ref` must name a definition this schema carries. A dangling
+/// reference would otherwise be rendered as an undefined symbol.
+fn check_refs(parsed: &ParsedSchema) -> Result<(), SchemaError> {
+    fn walk<'a>(schema: &'a Schema, out: &mut Vec<&'a str>) {
+        match schema {
+            Schema::Ref(name) => out.push(name),
+            Schema::Array(inner) => walk(inner, out),
+            Schema::Tuple(items) | Schema::Union(items) | Schema::Intersection(items) => {
+                items.iter().for_each(|s| walk(s, out))
+            }
+            Schema::Object(obj) => {
+                obj.properties.iter().for_each(|(_, s)| walk(s, out));
+                if let Additional::Typed(t) = &obj.additional {
+                    walk(t, out);
+                }
+            }
+            Schema::Primitive(_) | Schema::Enum(_) | Schema::Const(_) | Schema::Unknown => {}
+        }
+    }
+    let mut refs = Vec::new();
+    walk(&parsed.root, &mut refs);
+    parsed.defs.iter().for_each(|(_, s)| walk(s, &mut refs));
+    match refs
+        .into_iter()
+        .find(|r| !parsed.defs.iter().any(|(name, _)| name == r))
+    {
+        Some(missing) => Err(SchemaError::Unsupported(format!(
+            "$ref to undefined definition `{missing}`"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Parse a single schema node (recursively).
@@ -251,13 +286,69 @@ fn parse_array(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaErr
 }
 
 /// Resolve a `$ref` to a local definition name, or error for external refs.
+///
+/// The fragment is a URI-encoded JSON Pointer (RFC 6901 §6): it is
+/// percent-decoded, split on `/`, and each segment unescaped (`~1` → `/`,
+/// `~0` → `~`). `#/$defs/a~1b` therefore names the definition `a/b`. A
+/// pointer into a definition's subschema (more than one segment after
+/// `$defs`) is not a definition and is refused.
 fn parse_ref(r: &str) -> Result<Schema, SchemaError> {
-    for prefix in ["#/$defs/", "#/definitions/"] {
-        if let Some(name) = r.strip_prefix(prefix) {
-            return Ok(Schema::Ref(name.to_string()));
+    let Some(fragment) = r.strip_prefix('#') else {
+        return Err(SchemaError::ExternalRef(r.to_string()));
+    };
+    let pointer = percent_decode(fragment)
+        .ok_or_else(|| SchemaError::Unsupported(format!("malformed $ref `{r}`")))?;
+    for prefix in ["/$defs/", "/definitions/"] {
+        if let Some(segment) = pointer.strip_prefix(prefix) {
+            if segment.contains('/') {
+                return Err(SchemaError::Unsupported(format!(
+                    "$ref into a definition's subschema: `{r}`"
+                )));
+            }
+            let name = unescape_pointer_segment(segment)
+                .ok_or_else(|| SchemaError::Unsupported(format!("malformed $ref `{r}`")))?;
+            return Ok(Schema::Ref(name));
         }
     }
     Err(SchemaError::ExternalRef(r.to_string()))
+}
+
+/// Percent-decode a URI fragment; `None` on a malformed escape or
+/// non-UTF-8 result.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Unescape one JSON Pointer reference token: `~1` → `/`, `~0` → `~`. Any
+/// other `~` sequence is malformed.
+fn unescape_pointer_segment(segment: &str) -> Option<String> {
+    let mut out = String::with_capacity(segment.len());
+    let mut chars = segment.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' {
+            match chars.next()? {
+                '0' => out.push('~'),
+                '1' => out.push('/'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
 fn primitive(name: &str) -> Result<Primitive, SchemaError> {
@@ -368,6 +459,36 @@ mod tests {
         assert_eq!(o.properties[0].1, Schema::Ref("Child".into()));
         assert_eq!(parsed.defs.len(), 1);
         assert_eq!(parsed.defs[0].0, "Child");
+    }
+
+    #[test]
+    fn local_ref_pointer_segments_are_decoded() {
+        // TG-13: the raw suffix `a~1b` was kept as the name, so it never
+        // matched the definition `a/b`.
+        let parsed = parse(
+            r##"{"type":"object","properties":{"x":{"$ref":"#/$defs/a~1b"},"y":{"$ref":"#/$defs/c~0d"},"z":{"$ref":"#/$defs/sp%20ace"}},"$defs":{"a/b":{"type":"string"},"c~d":{"type":"integer"},"sp ace":{"type":"boolean"}}}"##,
+        )
+        .expect("parse");
+        let Schema::Object(o) = &parsed.root else {
+            panic!()
+        };
+        assert_eq!(o.properties[0].1, Schema::Ref("a/b".into()));
+        assert_eq!(o.properties[1].1, Schema::Ref("c~d".into()));
+        assert_eq!(o.properties[2].1, Schema::Ref("sp ace".into()));
+        // A dangling or malformed pointer is an error, not an undefined
+        // symbol in generated code.
+        assert!(matches!(
+            parse(r##"{"$ref":"#/$defs/Missing"}"##),
+            Err(SchemaError::Unsupported(_))
+        ));
+        assert!(matches!(
+            parse(r##"{"$ref":"#/$defs/a~2b","$defs":{"a~2b":{}}}"##),
+            Err(SchemaError::Unsupported(_))
+        ));
+        assert!(matches!(
+            parse(r##"{"$ref":"#/$defs/A/properties/x","$defs":{"A":{}}}"##),
+            Err(SchemaError::Unsupported(_))
+        ));
     }
 
     #[test]

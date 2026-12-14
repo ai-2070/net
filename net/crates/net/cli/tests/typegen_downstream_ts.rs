@@ -309,3 +309,25 @@ export const noBase: TgOneRequest = { tags: [], pick: { b: 1 } };
 "#,
     );
 }
+
+/// TG-13: escaped JSON Pointer refs resolve to the generated definitions.
+/// Before the fix the ref rendered `TgThirteenA1b`, which no declaration
+/// defines.
+#[test]
+fn escaped_json_pointer_refs_resolve() {
+    let input = r##"{"type":"object","properties":{
+        "x":{"$ref":"#/$defs/a~1b"},"y":{"$ref":"#/$defs/c~0d"}
+    },"required":["x","y"],"$defs":{
+        "a/b":{"type":"object","properties":{"v":{"type":"string"}},"required":["v"]},
+        "c~d":{"type":"array","items":{"type":"integer"}}
+    }}"##;
+    typecheck(
+        json!([descriptor("tg/thirteen", input, None)]),
+        r#"import type { TgThirteenRequest } from "./generated/index";
+
+export const ok: TgThirteenRequest = { x: { v: "s" }, y: [1, 2] };
+// @ts-expect-error `y` is an array of integers
+export const bad: TgThirteenRequest = { x: { v: "s" }, y: "no" };
+"#,
+    );
+}

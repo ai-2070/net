@@ -552,3 +552,33 @@ assert reply.a[1].z == "two", reply
 "#,
     );
 }
+
+/// TG-13: local refs whose pointer escapes a definition name
+/// (`#/$defs/a~1b` names `a/b`, `#/$defs/c~0d` names `c~d`) resolve to the
+/// generated definition. Before the fix the raw suffix was turned into a
+/// symbol (`A1b`) that was never defined: NameError at import.
+#[test]
+fn escaped_json_pointer_refs_resolve() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"type":"object","properties":{
+        "x":{"$ref":"#/$defs/a~1b"},"y":{"$ref":"#/$defs/c~0d"}
+    },"required":["x","y"],"$defs":{
+        "a/b":{"type":"object","properties":{"v":{"type":"string"}},"required":["v"]},
+        "c~d":{"type":"array","items":{"type":"integer"}}
+    }}"##;
+    let work = generate_package(json!([descriptor("tg/thirteen", input, Some(input))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_thirteen import TgThirteenRequest, call_tg_thirteen
+wire = {"x": {"v": "s"}, "y": [1, 2]}
+sent, reply = call(call_tg_thirteen, TgThirteenRequest.model_validate(wire), wire)
+assert sent == wire, sent
+assert reply.x.v == "s" and reply.y == [1, 2], reply
+"#,
+    );
+}

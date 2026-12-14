@@ -422,8 +422,11 @@ fn render_meta_json(meta: &GenMeta, modules: &[String]) -> String {
 mod tests {
     use super::*;
 
+    /// Render one node. Parsed with `parse_node`, so a fragment may name
+    /// `$defs` it does not carry.
     fn ty(json: &str) -> String {
-        let root = schema::parse(json).expect("parse").root;
+        let value: serde_json::Value = serde_json::from_str(json).expect("json");
+        let root = schema::parse_node(&value).expect("parse");
         render_type(&root, &Ctx { prefix: "X" })
     }
 
