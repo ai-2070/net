@@ -352,3 +352,33 @@ def test_a_string_slots_declaration_is_one_slot() -> None:
             self.value = value
 
     assert _to_dict(One(5)) == {"value": 5}
+
+
+# --- 5. Custom parsers get the payload, not the envelope (SDK-03) -----
+
+
+@pytest.mark.parametrize("event", [42, "s", [1, 2], {"_value": 42}, {"a": 1}])
+def test_custom_parser_receives_the_published_payload(event: object) -> None:
+    """Bug audit 2026-11-14 SDK-03: a scalar or list travels as
+    `{"_value": x}` and an object whose only key is `_value` is wrapped
+    once more. The default path unwraps that envelope once; a custom
+    `parse=` callable used to receive it, so `parse=json.loads` saw
+    `{"_value": 42}` for a published `42`."""
+    bus = _RecordingBus()
+    ch = TypedChannel(bus, "metrics/x", parse=json.loads)
+    ch.publish(event)
+    assert _parse_fn(ch)(bus.ingested[0]) == event
+
+
+def test_model_path_also_unwraps_an_escaped_object() -> None:
+    """The model path builds `model(**payload)`; an object whose only key
+    is `_value` must reach it as `{"_value": ...}`, not double-wrapped."""
+
+    @dataclass
+    class Valued:
+        _value: int
+
+    bus = _RecordingBus()
+    ch = TypedChannel(bus, "metrics/x", model=Valued)
+    ch.publish({"_value": 42})
+    assert _parse_fn(ch)(bus.ingested[0]) == Valued(42)

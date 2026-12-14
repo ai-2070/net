@@ -154,27 +154,40 @@ def _channel_payload(event: Any) -> dict:
     return data
 
 
-def _strip_channel_tag(raw: str) -> str:
-    """Remove the `_channel` routing tag from a raw JSON event.
+def _decode_payload(raw: str) -> Any:
+    """The published payload of a raw channel event.
 
-    Custom `parse=` callables receive payload-only JSON, the same shape
-    the model and default paths hand back. Otherwise a strict Pydantic
-    model (`extra="forbid"`) passed through
-    `parse=lambda raw: Model.model_validate_json(raw)` would reject
-    every event on the channel purely because of routing metadata it
-    never declared.
+    Removes the `_channel` routing tag and then exactly one transport
+    envelope: a scalar or list travels as `{"_value": x}`, and an object
+    whose only key is `_value` is wrapped once more (`_channel_payload`).
+    Every subscribe path (custom `parse=`, `model=`, default) starts from
+    this, so each sees what the publisher passed in.
+    """
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        data.pop(CHANNEL_TAG_KEY, None)
+        if data.keys() == {"_value"}:
+            return data["_value"]
+    return data
+
+
+def _payload_json(raw: str) -> str:
+    """`_decode_payload` re-serialized, for a custom `parse=` callable.
+
+    Custom parsers receive payload-only JSON, the same value the model and
+    default paths hand back. A strict Pydantic model (`extra="forbid"`)
+    passed through `parse=lambda raw: Model.model_validate_json(raw)` would
+    otherwise reject every event on the channel for routing metadata it
+    never declared, and `parse=json.loads` would see the `{"_value": x}`
+    envelope instead of a published scalar (bug audit 2026-11-14 SDK-03).
 
     The substring guard keeps the common case to one scan instead of a
-    parse/re-serialize round trip. Any standard JSON serializer writes
-    the key literally, so a miss means the key is genuinely absent.
+    parse/re-serialize round trip. Any standard JSON serializer writes the
+    keys literally, so a miss means neither is present.
     """
-    if f'"{CHANNEL_TAG_KEY}"' not in raw:
+    if f'"{CHANNEL_TAG_KEY}"' not in raw and '"_value"' not in raw:
         return raw
-    data = json.loads(raw)
-    if not isinstance(data, dict) or CHANNEL_TAG_KEY not in data:
-        return raw
-    data.pop(CHANNEL_TAG_KEY)
-    return json.dumps(data)
+    return json.dumps(_decode_payload(raw))
 
 
 class TypedChannel(Generic[T]):
@@ -266,27 +279,19 @@ class TypedChannel(Generic[T]):
 
             def parse_fn(raw: str) -> T:
                 # Payload-only JSON, matching the model and default
-                # paths below. A custom parser used to be the one path
-                # that still saw `_channel`, so a strict Pydantic model
-                # rejected every event on the channel.
-                return user_parse(_strip_channel_tag(raw))
+                # paths below: no `_channel` tag, no transport envelope.
+                return user_parse(_payload_json(raw))
         elif self._model is not None:
             model = self._model
 
             def parse_fn(raw: str) -> T:
-                data = json.loads(raw)
-                data.pop(CHANNEL_TAG_KEY, None)
-                return model(**data)  # type: ignore[return-value]
+                return model(**_decode_payload(raw))  # type: ignore[return-value]
         else:
 
             def parse_fn(raw: str) -> T:
-                data = json.loads(raw)
-                data.pop(CHANNEL_TAG_KEY, None)
                 # A scalar / list event travels as {"_value": x}
                 # (`_to_dict`); hand back x, as the TS SDK does.
-                if isinstance(data, dict) and data.keys() == {"_value"}:
-                    return data["_value"]  # type: ignore[no-any-return]
-                return data  # type: ignore[return-value]
+                return _decode_payload(raw)  # type: ignore[no-any-return]
 
         return TypedEventStream(self._bus, parse_fn, merged)
 
