@@ -702,19 +702,7 @@ pub async fn boot(cli: Cli) -> Result<BootedDaemon, DaemonError> {
     // `LifecycleGroup::spawn`), but groups themselves were
     // sequential. Boot of N groups of M replicas now takes
     // ~max(per-replica start latency) instead of N × max.
-    let spawn_futures = config.groups.iter().map(|group_cfg| {
-        let registry = registry.clone();
-        let mesh = mesh.clone();
-        async move {
-            let res = spawn_group(&registry, &mesh, group_cfg, scope).await;
-            (group_cfg.name.clone(), res)
-        }
-    });
-    let results = futures::future::join_all(spawn_futures).await;
-    for (name, res) in results {
-        res?;
-        tracing::info!(name, "group spawned + registered");
-    }
+    spawn_static_groups(&registry, &mesh, &config.groups, scope).await?;
 
     // NOTE: the mesh's receive loop is NOT started here.
     // Callers (`run()`, integration tests) call
@@ -936,9 +924,23 @@ async fn spawn_and_register(
         }
     };
     let monitor_interval = Duration::from_millis(spec.summary_interval_ms.saturating_mul(4));
-    registry
-        .register_with_monitor(spec.name.clone(), group, monitor_factory, monitor_interval)
-        .map_err(|e| SpawnAndRegisterError::RegisterFailed(format!("{e}")))
+    // A refused registration consumes the group without stopping it;
+    // its replicas' background loops would run on with no owner (AGDA-01).
+    let replicas = group.replicas();
+    match registry.register_with_monitor(
+        spec.name.clone(),
+        group,
+        monitor_factory,
+        monitor_interval,
+    ) {
+        Ok(entry) => Ok(entry),
+        Err(e) => {
+            for replica in replicas {
+                net::adapter::net::behavior::lifecycle::LifecycleDaemon::on_stop(&*replica).await;
+            }
+            Err(SpawnAndRegisterError::RegisterFailed(format!("{e}")))
+        }
+    }
 }
 
 /// Internal error from [`spawn_and_register`]. Each variant
@@ -948,6 +950,59 @@ async fn spawn_and_register(
 enum SpawnAndRegisterError {
     SpawnFailed(String),
     RegisterFailed(String),
+}
+
+/// Spawn and register every static `[[group]]`, all or none.
+///
+/// BUG_AUDIT_2026_11_14 AGDA-01: boot started every group with
+/// `join_all` and then returned on the first error, leaving the groups
+/// that had succeeded registered and running: their monitors, publishers
+/// and the mesh (whose socket is bound exclusively) outlived the failed
+/// boot, and an embedder that kept its runtime alive could not boot a
+/// corrected config on the same address. Every spec is now resolved
+/// before anything starts, and a later failure stops and unregisters
+/// the groups this call registered before the error is returned.
+async fn spawn_static_groups(
+    registry: &Arc<AggregatorRegistry>,
+    mesh: &Arc<MeshNode>,
+    groups: &[GroupConfig],
+    scope: scope::Scope,
+) -> Result<(), DaemonError> {
+    for group_cfg in groups {
+        AggregatorSpec::from_group(group_cfg, scope)?;
+    }
+    let spawn_futures = groups.iter().map(|group_cfg| {
+        let registry = registry.clone();
+        let mesh = mesh.clone();
+        async move {
+            let res = spawn_group(&registry, &mesh, group_cfg, scope).await;
+            (group_cfg.name.clone(), res)
+        }
+    });
+    let results = futures::future::join_all(spawn_futures).await;
+    let mut started = Vec::new();
+    let mut first_error = None;
+    for (name, res) in results {
+        match res {
+            Ok(()) => {
+                tracing::info!(name, "group spawned + registered");
+                started.push(name);
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    let Some(error) = first_error else {
+        return Ok(());
+    };
+    for name in started {
+        match registry.unregister(&name).await {
+            Ok(group) => group.stop().await,
+            Err(e) => tracing::warn!(name, error = %e, "rollback could not unregister group"),
+        }
+    }
+    Err(error)
 }
 
 async fn spawn_group(
@@ -1760,6 +1815,40 @@ psk_hex = \"{SENTINEL}\" trailing
             }
             other => panic!("expected AggregatorConfig, got {other:?}"),
         }
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-01: when one static group fails, the
+    /// groups already registered are stopped and unregistered, and a
+    /// group refused by spec validation starts nothing at all.
+    #[tokio::test]
+    async fn a_failed_static_boot_leaves_no_group_running() {
+        let mesh = test_mesh().await;
+        let registry = Arc::new(AggregatorRegistry::new());
+        // Same name twice: one registers, the other is refused.
+        let mut second = group(vec![3]);
+        second.replica_count = 1;
+        let err = spawn_static_groups(&registry, &mesh, &[group(vec![1]), second], global_scope())
+            .await
+            .expect_err("the duplicate registration fails boot");
+        assert!(matches!(err, DaemonError::Registry(_)), "{err:?}");
+        assert!(
+            registry.names().is_empty(),
+            "the group that registered is rolled back: {:?}",
+            registry.names()
+        );
+
+        // A spec error starts nothing.
+        let mut bad = group(vec![3]);
+        bad.name = "bad".into();
+        bad.replica_count = 0;
+        let err = spawn_static_groups(&registry, &mesh, &[group(vec![1]), bad], global_scope())
+            .await
+            .expect_err("replica_count 0 fails boot");
+        assert!(
+            matches!(err, DaemonError::AggregatorConfig { .. }),
+            "{err:?}"
+        );
+        assert!(registry.names().is_empty());
     }
 }
 
