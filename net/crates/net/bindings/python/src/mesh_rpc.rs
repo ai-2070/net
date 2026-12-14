@@ -3156,9 +3156,14 @@ pub struct PyAsyncMeshRpc {
     /// The parent NetMesh's `Arc<GuardedRuntime>`. Streaming-serve handler
     /// shims (`PyAsyncRpcClientStreamingHandler` etc.) pass it down
     /// to `PyRequestStreamRecv` so the sync `__next__` block_ons on
-    /// the same runtime the substrate stream is bound to. Unary
-    /// paths drive futures via the bridge runtime and don't read
-    /// this field.
+    /// the same runtime the substrate stream is bound to.
+    ///
+    /// Every awaitable this class returns, and every handle one resolves
+    /// to, holds a clone too. The bridge drives futures on its own
+    /// process-global runtime, so the node alone kept nothing of the mesh's
+    /// reactor alive: release the `NetMesh` and this object and the last
+    /// runtime owner went with them, stopping the socket tasks a live call
+    /// still needed (bug audit 2026-11-14 BIND-01).
     runtime: Arc<GuardedRuntime>,
 }
 
@@ -3382,9 +3387,11 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
+                let _runtime = runtime; // BIND-01: the mesh reactor outlives the call
                 node.call(target_node_id, &service, req_bytes, inner_opts)
                     .await
                     .map(|reply| crate::async_bridge::BytesReply(reply.body))
@@ -3408,9 +3415,11 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
+                let _runtime = runtime; // BIND-01: the mesh reactor outlives the call
                 node.call_service(&service, req_bytes, inner_opts)
                     .await
                     .map(|reply| crate::async_bridge::BytesReply(reply.body))
@@ -3443,6 +3452,7 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let node = self.node.clone();
         let mesh_for_call = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3456,6 +3466,7 @@ impl PyAsyncMeshRpc {
                     inner: Arc::new(TokioMutex::new(Some(inner))),
                     closed: Arc::new(AtomicBool::new(false)),
                     mesh: mesh_for_call,
+                    runtime,
                     cancel_token: token,
                     call_id_cached,
                     flow_controlled_cached,
@@ -3482,6 +3493,7 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let node = self.node.clone();
         let mesh_for_call = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3495,6 +3507,7 @@ impl PyAsyncMeshRpc {
                     inner: Arc::new(TokioMutex::new(Some(inner))),
                     closed: Arc::new(AtomicBool::new(false)),
                     mesh: mesh_for_call,
+                    runtime,
                     cancel_token: token,
                     call_id_cached,
                     flow_controlled_cached,
@@ -3529,6 +3542,7 @@ impl PyAsyncMeshRpc {
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
         let mesh_for_stream = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3540,6 +3554,7 @@ impl PyAsyncMeshRpc {
                     inner: Arc::new(TokioMutex::new(Some(stream))),
                     closed: Arc::new(AtomicBool::new(false)),
                     mesh: mesh_for_stream,
+                    runtime,
                     cancel_token: token,
                     org_errors: false,
                 })
@@ -3568,6 +3583,7 @@ impl PyAsyncMeshRpc {
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
         let mesh_for_stream = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3579,6 +3595,7 @@ impl PyAsyncMeshRpc {
                     inner: Arc::new(TokioMutex::new(Some(stream))),
                     closed: Arc::new(AtomicBool::new(false)),
                     mesh: mesh_for_stream,
+                    runtime,
                     cancel_token: token,
                     org_errors: false,
                 })
@@ -3611,6 +3628,10 @@ pub struct PyAsyncRpcStream {
     /// closure — `inner: None` is just storage cleanup.
     closed: Arc<AtomicBool>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     /// Error vocabulary — see [`handle_error`].
     org_errors: bool,
@@ -3622,12 +3643,14 @@ impl PyAsyncRpcStream {
     pub(crate) fn from_org_stream(
         inner: InnerRpcStream,
         mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
         cancel_token: u64,
     ) -> Self {
         Self {
             inner: Arc::new(TokioMutex::new(Some(inner))),
             closed: Arc::new(AtomicBool::new(false)),
             mesh,
+            runtime,
             cancel_token,
             org_errors: true,
         }
@@ -3733,6 +3756,10 @@ pub struct PyAsyncClientStreamCall {
     inner: Arc<TokioMutex<Option<InnerClientStreamCallRaw>>>,
     closed: Arc<AtomicBool>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     flow_controlled_cached: bool,
@@ -3746,6 +3773,7 @@ impl PyAsyncClientStreamCall {
     pub(crate) fn from_org_stream(
         inner: InnerClientStreamCallRaw,
         mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
         cancel_token: u64,
     ) -> Self {
         let call_id_cached = inner.call_id();
@@ -3754,6 +3782,7 @@ impl PyAsyncClientStreamCall {
             inner: Arc::new(TokioMutex::new(Some(inner))),
             closed: Arc::new(AtomicBool::new(false)),
             mesh,
+            runtime,
             cancel_token,
             call_id_cached,
             flow_controlled_cached,
@@ -3871,6 +3900,10 @@ pub struct PyAsyncDuplexCall {
     inner: Arc<TokioMutex<Option<InnerDuplexCallRaw>>>,
     closed: Arc<AtomicBool>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     flow_controlled_cached: bool,
@@ -3884,6 +3917,7 @@ impl PyAsyncDuplexCall {
     pub(crate) fn from_org_stream(
         inner: InnerDuplexCallRaw,
         mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
         cancel_token: u64,
     ) -> Self {
         let call_id_cached = inner.call_id();
@@ -3892,6 +3926,7 @@ impl PyAsyncDuplexCall {
             inner: Arc::new(TokioMutex::new(Some(inner))),
             closed: Arc::new(AtomicBool::new(false)),
             mesh,
+            runtime,
             cancel_token,
             call_id_cached,
             flow_controlled_cached,
@@ -4019,6 +4054,7 @@ impl PyAsyncDuplexCall {
                 inner: Arc::new(TokioMutex::new(Some(sink))),
                 closed: Arc::new(AtomicBool::new(false)),
                 mesh: self.mesh.clone(),
+                runtime: self.runtime.clone(),
                 cancel_token: self.cancel_token,
                 call_id_cached: call_id,
                 flow_controlled_cached: flow_controlled,
@@ -4028,6 +4064,7 @@ impl PyAsyncDuplexCall {
                 inner: Arc::new(TokioMutex::new(Some(stream))),
                 closed: Arc::new(AtomicBool::new(false)),
                 mesh: self.mesh.clone(),
+                runtime: self.runtime.clone(),
                 cancel_token: self.cancel_token,
                 call_id_cached: call_id,
                 org_errors: self.org_errors,
@@ -4066,6 +4103,10 @@ pub struct PyAsyncDuplexSink {
     inner: Arc<TokioMutex<Option<InnerDuplexSink>>>,
     closed: Arc<AtomicBool>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     flow_controlled_cached: bool,
@@ -4156,6 +4197,10 @@ pub struct PyAsyncDuplexStream {
     inner: Arc<TokioMutex<Option<InnerDuplexStream>>>,
     closed: Arc<AtomicBool>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     /// Error vocabulary — see [`handle_error`].

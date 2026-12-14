@@ -453,3 +453,70 @@ def test_async_netmesh_shares_handshake_with_sync_netmesh(mesh_pair) -> None:
     # node_id getters also pass through.
     assert amesh_a.node_id == a.node_id
     assert amesh_b.node_id == b.node_id
+
+
+# ---------------------------------------------------------------------------
+# Bug audit 2026-11-14: async RPC handle lifecycle (BIND-01/02/03).
+# ---------------------------------------------------------------------------
+
+
+def _connected_pair(next_port):
+    """`mesh_pair` without the fixture: the caller owns both meshes, so a
+    test can release one of them."""
+    import threading
+    import time
+
+    def _mesh():
+        return NetMesh(
+            bind_addr=next_port(),
+            psk="42" * 32,
+            heartbeat_interval_ms=200,
+            permissive_channels=True,
+        )
+
+    a, b = _mesh(), _mesh()
+    t = threading.Thread(target=lambda: b.accept(a.node_id), daemon=True)
+    t.start()
+    time.sleep(0.05)
+    a.connect(b.local_addr, b.public_key, b.node_id)
+    t.join(timeout=5)
+    assert not t.is_alive(), "handshake did not finish"
+    a.start()
+    b.start()
+    return a, b
+
+
+def test_an_async_stream_keeps_its_mesh_reactor_alive(next_port) -> None:
+    """BIND-01: an opened async stream held only the node, not the mesh's
+    runtime. Released by its helper with the NetMesh and AsyncMeshRpc that
+    opened it, the last runtime owner went away and took the socket
+    reactor with it: the stream never saw the chunk the server sent."""
+    import gc
+    import time as _time
+
+    holder: dict = {}
+    # No local name for the caller's mesh: only `holder` refers to it.
+    holder["a"], b = _connected_pair(next_port)
+    srv = MeshRpc(b)
+
+    def _late(_req: bytes, sink) -> None:
+        _time.sleep(0.5)
+        sink.send(b"late")
+
+    h = srv.serve_streaming("outlive", _late, 60_000)
+
+    async def _open():
+        acli = AsyncMeshRpc(holder.pop("a"))
+        await asyncio.sleep(0.5)
+        return await acli.call_streaming(b.node_id, "outlive", b"go")
+
+    async def _run() -> bytes:
+        stream = await _open()
+        gc.collect()  # the NetMesh and AsyncMeshRpc are gone now
+        return await asyncio.wait_for(stream.__anext__(), timeout=5.0)
+
+    try:
+        assert asyncio.run(_run()) == b"late"
+    finally:
+        h.close()
+        b.shutdown()
