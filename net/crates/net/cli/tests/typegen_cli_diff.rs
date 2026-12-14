@@ -167,3 +167,42 @@ fn diff_exit_code_zero_when_no_breaking_change() {
         "non-breaking diff should exit 0 even with --exit-code"
     );
 }
+
+/// Run `typegen diff --exit-code` over two descriptor lists and return the
+/// exit status code and the printed report.
+fn gate(old: serde_json::Value, new: serde_json::Value) -> (Option<i32>, String) {
+    let home = TempDir::new().expect("home");
+    let work = TempDir::new().expect("work");
+    let from = work.path().join("old.snapshot");
+    let to = work.path().join("new.snapshot");
+    std::fs::write(&from, snapshot(old)).expect("old");
+    std::fs::write(&to, snapshot(new)).expect("new");
+    let out = cli(&home)
+        .args([
+            "typegen",
+            "diff",
+            "--from",
+            from.to_str().expect("from"),
+            "--to",
+            to.to_str().expect("to"),
+            "--output",
+            "text",
+            "--exit-code",
+        ])
+        .output()
+        .expect("invoke");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+/// TG-16: removing the only advertised tool must trip the gate. Before the
+/// fix the removal was listed but not counted, so `--exit-code` exited 0.
+#[test]
+fn diff_exit_code_trips_when_a_tool_is_removed() {
+    let input = r#"{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}"#;
+    let (code, report) = gate(json!([tool("acme/search", "1.0.0", input)]), json!([]));
+    assert_eq!(code, Some(14), "removal must trip the gate:\n{report}");
+    assert!(report.contains("Removed tools (1):"), "{report}");
+}

@@ -180,9 +180,10 @@ $ net-mesh typegen diff --from committed.snapshot --to fresh.snapshot --exit-cod
 ```
 
 **What `[BREAKING]` means** (conservative — anything that could plausibly
-break a caller): a required field added, an optional field made required, a
-field's type changed, an enum value removed, a nullable field made
-non-nullable, or an output field removed. Enum *widening* and
+break a caller): a tool removed, a required field added, an optional field
+made required, a field's type changed, an enum value removed, a nullable
+field made non-nullable, or an output field removed. Each removed tool
+counts once toward the BREAKING total. Enum *widening* and
 required→optional are listed but not flagged.
 
 **Depth caveat:** inline nested objects are compared recursively (a change

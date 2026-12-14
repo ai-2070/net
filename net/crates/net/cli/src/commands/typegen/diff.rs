@@ -3,9 +3,9 @@
 //! that could break existing callers.
 //!
 //! BREAKING heuristics (conservative — anything that could plausibly break
-//! a caller): a required field added, an optional field made required, a
-//! field's type changed, an enum value removed, a nullable field made
-//! non-nullable, an output field removed.
+//! a caller): a tool removed, a required field added, an optional field
+//! made required, a field's type changed, an enum value removed, a nullable
+//! field made non-nullable, an output field removed.
 
 use serde::Serialize;
 
@@ -88,11 +88,14 @@ pub(super) fn diff(from: &TypegenSnapshot, to: &TypegenSnapshot) -> DiffReport {
     removed.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
     changed.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
 
-    let breaking_count = changed
-        .iter()
-        .flat_map(|c| &c.changes)
-        .filter(|c| c.breaking)
-        .count() as u64;
+    // A removed tool breaks every caller that still invokes it, so each
+    // removal counts toward the gate alongside surviving tools' changes.
+    let breaking_count = removed.len() as u64
+        + changed
+            .iter()
+            .flat_map(|c| &c.changes)
+            .filter(|c| c.breaking)
+            .count() as u64;
 
     DiffReport {
         added,
@@ -430,7 +433,10 @@ pub(super) fn render_text(report: &DiffReport) -> String {
     if !report.removed.is_empty() {
         s.push_str(&format!("Removed tools ({}):\n", report.removed.len()));
         for t in &report.removed {
-            s.push_str(&format!("  - {} v{}\n", t.tool_id, t.version));
+            s.push_str(&format!(
+                "  - {} v{}          [BREAKING]\n",
+                t.tool_id, t.version
+            ));
         }
         s.push('\n');
     }
@@ -512,6 +518,23 @@ mod tests {
         assert_eq!(r.added[0].tool_id, "a/new");
         assert_eq!(r.removed.len(), 1);
         assert_eq!(r.removed[0].tool_id, "a/gone");
+    }
+
+    #[test]
+    fn removed_tool_counts_as_breaking() {
+        // TG-16: removing the only advertised tool leaves no surviving
+        // change, so a count over `changed` alone stayed at zero and the
+        // `--exit-code` gate passed although old callers lost the tool.
+        let from = snap(vec![tool("a/gone", "1.0.0", None, None)]);
+        let to = snap(vec![]);
+        let r = diff(&from, &to);
+        assert_eq!(r.removed.len(), 1);
+        assert_eq!(r.breaking_count, 1, "{r:?}");
+        assert!(
+            render_text(&r).contains("a/gone v1.0.0          [BREAKING]"),
+            "{}",
+            render_text(&r)
+        );
     }
 
     #[test]
