@@ -413,6 +413,13 @@ impl LruInner {
         self.detach(idx);
         self.by_key.remove(&key);
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        // Release the rows now. The slot stays allocated for reuse,
+        // and pre-fix its value kept every row until the slot was
+        // reused or the cache cleared, so an evicted or expired
+        // result stayed resident outside the byte accounting
+        // (BUG_AUDIT_2026_11_14 MDB-08).
+        self.nodes[idx].value.rows = Vec::new();
+        self.nodes[idx].bytes = 0;
         self.free.push(idx);
     }
 
@@ -562,6 +569,50 @@ mod tests {
         cache.insert(key(2, 0), make_result(make_rows(1), CachePolicy::Permanent));
         // Bound forces one eviction.
         assert!(cache.len() <= 1);
+    }
+
+    /// Rows still held by slots that no live entry owns.
+    fn rows_held_by_free_slots(cache: &LruResultCache) -> usize {
+        let g = cache.inner.lock();
+        g.free
+            .iter()
+            .map(|&idx| g.nodes[idx].value.rows.capacity())
+            .sum()
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-08: an evicted or expired entry
+    // releases its rows when it leaves the cache, not when its slot
+    // is next reused. Pre-fix the freed slot kept the whole result.
+    #[test]
+    fn removed_entries_release_their_rows() {
+        // Byte pressure: the second insert evicts the first.
+        let one_entry = make_result(make_rows(64), CachePolicy::Permanent).approx_bytes();
+        let cache = LruResultCache::new(usize::MAX, one_entry);
+        cache.insert(
+            key(1, 0),
+            make_result(make_rows(64), CachePolicy::Permanent),
+        );
+        cache.insert(
+            key(2, 0),
+            make_result(make_rows(64), CachePolicy::Permanent),
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.inner.lock().free.len(), 1, "one slot freed");
+        assert_eq!(rows_held_by_free_slots(&cache), 0, "evicted rows released");
+
+        // Lazy TTL expiry on lookup.
+        let cache = LruResultCache::default();
+        let stale = CachedResult::new(
+            make_rows(64),
+            Instant::now(),
+            CachePolicy::TimeBound {
+                ttl: Duration::ZERO,
+            },
+        );
+        cache.insert(key(3, 0), stale);
+        assert!(cache.get(&key(3, 0)).is_none());
+        assert_eq!(cache.inner.lock().free.len(), 1, "one slot freed");
+        assert_eq!(rows_held_by_free_slots(&cache), 0, "expired rows released");
     }
 
     #[test]
