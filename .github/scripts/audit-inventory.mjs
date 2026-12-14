@@ -10,9 +10,11 @@
 // `BLOB-01, -04`, `NRTC-01..05`.
 //
 // That rule over-counts in one known way: a document can name a finding only
-// to say it is open. Those are listed in NAMED_BUT_OPEN, with where they are
-// named, and each phase of the Mediums plan re-checks its findings at head
-// anyway (its rule 1). This script is the starting list, not a verdict.
+// to say it is open. A line of a fix round that says so ("not fixed", "still
+// open", "unchanged") is skipped (see `NOT_FIXED_LINE`); the remediation
+// plan's few such names are listed in NAMED_BUT_OPEN, with where they are
+// named. Each phase of the Mediums plan re-checks its findings at head anyway
+// (its rule 1). This script is the starting list, not a verdict.
 //
 // Usage:
 //   node .github/scripts/audit-inventory.mjs              counts, then the open list by area
@@ -24,7 +26,7 @@
 // No dependencies: plain Node (18 or later).
 
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -76,8 +78,12 @@ export function mentionedIds(text) {
   return ids;
 }
 
-// The fix-round text with every `Left open` section cut out: a round names
-// what it left open under that heading, and those are not fixed.
+// A fix-round line that names findings to say they are still open: "ORG-04:
+// not fixed", "... CONSENT-04 and MCP-11 are unchanged".
+const NOT_FIXED_LINE = /\bnot fixed\b|\bstill open\b|\b(?:is|are) unchanged\b/i;
+
+// The fix-round text with every `Left open` section cut out, and every line
+// that says the findings it names are still open: neither is a fix.
 export function withoutLeftOpen(text) {
   const out = [];
   let skipLevel = 0;
@@ -91,7 +97,7 @@ export function withoutLeftOpen(text) {
         continue;
       }
     }
-    if (!skipLevel) out.push(line);
+    if (!skipLevel && !NOT_FIXED_LINE.test(line)) out.push(line);
   }
   return out.join("\n");
 }
@@ -147,6 +153,10 @@ function selfTest() {
     "## Round\n- **A-01** fixed\n### Left open\n- **B-01** open\n### Behaviour changes\n- C-01\n",
   );
   eq(mentionedIds(cut), ["A-01", "C-01"], "left open cut");
+  const said = withoutLeftOpen(
+    "## Round\n- **A-01** fixed\n3. **B-01: not fixed.** Choose.\n- C-01 and D-01 are unchanged.\n",
+  );
+  eq(mentionedIds(said), ["A-01"], "a line that says not fixed");
   const audit = [
     "### A-01 — one",
     "- **Severity / status:** Medium; source-confirmed.",
@@ -198,4 +208,8 @@ function main(argv) {
   }
 }
 
-main(process.argv.slice(2));
+// Run only as a script: importing the helpers (a test, a sibling tool) must
+// not read the repository or print.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2));
+}
