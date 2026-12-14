@@ -3205,6 +3205,46 @@ mod tests {
         assert_eq!(rows[0].payload, b"p-2");
     }
 
+    // BUG_AUDIT_2026_11_14 MDB-06: a payload field named like an
+    // intrinsic does not shadow it, and the tag and metadata surfaces
+    // agree. Envelope seq 42 with payload `{"seq":1}`: pre-fix a tag
+    // predicate `seq == 1` matched (the payload's value rode along as
+    // a second tag) while a metadata predicate `seq == 42` did not
+    // (the payload's value overwrote the metadata entry).
+    #[test]
+    fn filter_payload_field_cannot_shadow_intrinsic_seq() {
+        use crate::adapter::net::behavior::predicate::Predicate;
+        use crate::adapter::net::behavior::tag::{TagKey, TaxonomyAxis};
+
+        let row = json_row(0xCAFE, 42, r#"{"seq":1,"origin":"payload"}"#);
+        let tag_eq = |key: &str, value: &str| {
+            Predicate::Equals {
+                key: TagKey {
+                    axis: TaxonomyAxis::Dataforts,
+                    key: key.to_string(),
+                },
+                value: value.to_string(),
+            }
+            .to_wire()
+        };
+        let meta_eq = |key: &str, value: &str| Predicate::metadata_equals(key, value).to_wire();
+        let keeps = |wire| !execute_filter(vec![row.clone()], &wire).unwrap().is_empty();
+
+        assert!(keeps(tag_eq("seq", "42")), "tag seq == envelope seq");
+        assert!(keeps(meta_eq("seq", "42")), "metadata seq == envelope seq");
+        assert!(
+            !keeps(tag_eq("seq", "1")),
+            "tag seq must not see the payload"
+        );
+        assert!(
+            !keeps(meta_eq("seq", "1")),
+            "metadata seq must not see the payload"
+        );
+        assert!(keeps(meta_eq("origin", "000000000000cafe")));
+        assert!(!keeps(tag_eq("origin", "payload")));
+        assert!(!keeps(meta_eq("origin", "payload")));
+    }
+
     #[tokio::test]
     async fn filter_numeric_at_least_on_seq_keeps_upper_rows() {
         use crate::adapter::net::behavior::predicate::Predicate;
