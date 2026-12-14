@@ -470,7 +470,14 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
    * peers.
    */
   const arrivesOn = new Map<string, string>();
+  /**
+   * The peers holding a handle, kept current by membership changes, so
+   * the per-emission reclaim check below costs a lookup rather than a
+   * walk of every handle.
+   */
+  let livePeers: ReadonlySet<string> = new Set();
   const stopPinPruning = owner.onMembership(() => {
+    livePeers = new Set(owner.peers());
     // A peer's reply stream goes with its last handle (STORE-12) — a
     // turn later, so the frame the departure itself provoked (an
     // expiry notice, the answer to a `leave`) is already on its way
@@ -480,9 +487,7 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
         for (const peer of [...replies.keys()]) reclaimIfIdle(peer);
       });
     }
-    if (arrivesOn.size === 0) return;
-    const live = new Set(owner.peers());
-    for (const peer of [...arrivesOn.keys()]) if (!live.has(peer)) arrivesOn.delete(peer);
+    for (const peer of [...arrivesOn.keys()]) if (!livePeers.has(peer)) arrivesOn.delete(peer);
   });
   const pendingReplies = new Map<string, Promise<TransportStream>>();
   /**
@@ -582,7 +587,7 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
   function reclaimIfIdle(peer: string): void {
     if (closed || (sending.get(peer) ?? 0) > 0) return;
     const stream = replies.get(peer);
-    if (stream === undefined || owner.peers().includes(peer)) return;
+    if (stream === undefined || livePeers.has(peer)) return;
     replies.delete(peer);
     try {
       stream.close();
