@@ -1842,17 +1842,26 @@ impl OrgClient {
         // providers after the first direct one cannot change which earlier
         // candidate `plan` selects.
         //
-        // Direct means a LIVE, DIRECT session whose pin is this provider
-        // (OLB-01). The pin alone outlives the session: an RTC endpoint
-        // closing evicts the peer while its unexpired discovery and identity
-        // pin remain, and the selector then chose that provider, first in
-        // order, over a still connected one, failing until cleanup or a
-        // reconnect. And a session that terminates through a relay is live
-        // but not direct: protected org RPC is direct-only, so a provider
-        // reached that way would deny the call.
+        // Direct means a LIVE session with this provider whose pin is this
+        // provider (OLB-01). The pin alone outlives the session: an RTC
+        // endpoint closing evicts the peer while its unexpired discovery and
+        // identity pin remain, and the selector then chose that provider,
+        // first in order, over a still connected one, failing until cleanup
+        // or a reconnect.
+        //
+        // "Direct" is OA2-E0.3's sense: an end-to-end session between this
+        // node and the provider, whatever path its packets take. The
+        // provider authenticates a protected call as the last-hop SESSION
+        // peer (`resolve_direct_caller`), and a session routed through a
+        // relay still terminates at this node, so the caller is
+        // authenticated. What the provider refuses is a call another node
+        // forwards on its own session. `peer_is_direct` (an authenticated UDP
+        // adjacency) is the wrong test: it refuses the routed session a
+        // `connect_via` installs, so a reachable provider was reported
+        // `ProviderNotDirect`.
         for candidate in &mut candidates {
             let node_id = candidate.provider.node_id();
-            candidate.direct = self.node.peer_is_direct(node_id)
+            candidate.direct = self.node.peer_endpoint(node_id).is_some()
                 && self.node.peer_entity_id(node_id).as_ref() == Some(&candidate.provider);
         }
         Ok(candidates)
