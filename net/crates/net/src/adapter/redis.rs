@@ -730,9 +730,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// BACK-07: the adapter opened the default connection manager, which
-    /// ignored `connect_timeout` and failed commands at its own 500 ms
-    /// response timeout, well inside a longer `command_timeout`.
     /// BACK-07 (review): `pool_size` had no upper bound, so a value such as
     /// `usize::MAX` reached `Vec::with_capacity` at `init` and panicked.
     #[test]
@@ -750,6 +747,9 @@ mod tests {
         }
     }
 
+    /// BACK-07: the adapter opened the default connection manager, which
+    /// ignored `connect_timeout` and failed commands at its own 500 ms
+    /// response timeout, well inside a longer `command_timeout`.
     #[test]
     fn the_configured_timeouts_reach_the_connection_manager() {
         let adapter = RedisAdapter::new(
