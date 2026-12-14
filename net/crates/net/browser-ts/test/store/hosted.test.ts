@@ -868,6 +868,46 @@ describe('a joiner installs the host’s world', () => {
     await sibling.close();
   });
 
+  it('leaves the name free when construction fails, so a corrected retry can host it (STORE-10)', async () => {
+    const net = mesh();
+    const time = timeline();
+    const transport = net.node(HOST_NODE);
+    const strict = defineStore<Ship, Actions, Inputs>({
+      ...ship,
+      state: value => {
+        const parsed = ship.state(value);
+        if (parsed.hull < 0) throw new Error('hull below zero');
+        return parsed;
+      },
+    });
+    const common = {
+      definition: strict,
+      transport,
+      maxEventBytes: MAX_EVENT_BYTES,
+      authorize: () => true,
+      project: (state: Ship) => state,
+      actions: { fire: (_input: Actions['fire']['input'], context: { getState: () => Ship }) => ({ shot: context.getState().hull }) },
+      inputs: { helm: () => {} },
+      now: time.now,
+      schedule: time.schedule,
+    };
+    // The initial state fails the validator: no handle comes back, so
+    // nothing could ever release a name it had taken.
+    expect(() => hostStore<Ship, Actions, Inputs>({ ...common, initialState: { ...FULL, hull: -1 } })).toThrow(
+      expect.objectContaining({ code: 'invalid-data' }),
+    );
+
+    const corrected = hostStore<Ship, Actions, Inputs>({ ...common, initialState: FULL });
+    net.inject(
+      HOST_NODE,
+      OTHER_NODE,
+      encodeMessage({ k: 'join', q: 'e'.repeat(16) as Hex, def: 'ship', ver: 1, store: 'ship', key: 'x', aud: ['crew'] }),
+    );
+    await flush();
+    expect(corrected.counts().handles).toBe(1);
+    await corrected.close();
+  });
+
   it('lets a sibling of another definition answer, and says nothing itself', async () => {
     // A node hosting `app.chat` and `app.world`. An ordinary joiner
     // of one used to have the OTHER reject it first — loudly, with

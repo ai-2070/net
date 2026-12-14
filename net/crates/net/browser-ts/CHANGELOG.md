@@ -47,6 +47,10 @@ the README on why it is a sibling package rather than a sub-path.
   a fresh view. Nothing is re-sent on its own. Before, a host that
   vanished without a goodbye left the replica `ready` and not stale for
   good.
+- **A failed `hostStore` no longer keeps its name.** When construction
+  threw (say, an initial state the validator refuses), the store's name
+  stayed taken on that transport, and a corrected retry was refused as
+  `already hosted`. The name is now taken only once construction succeeds.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

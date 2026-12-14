@@ -394,8 +394,6 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
         'one definition, or a join for that name is ambiguous',
     );
   }
-  taken.add(address);
-  addressesByTransport.set(options.transport, taken);
 
   const owner = new StoreOwner<S, A, I>({
     definition: options.definition,
@@ -438,6 +436,14 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
     }
   }
   owner.commit(options.initialState);
+  // The name is taken only now, once nothing above can throw (STORE-10).
+  // Taken first, a failed construction — an initial state the validator
+  // refuses — kept it for the life of the transport: no handle came
+  // back to release it, and the corrected retry was refused as
+  // `already hosted`. Nothing between the check and here awaits, so no
+  // second store can take the name in between.
+  taken.add(address);
+  addressesByTransport.set(options.transport, taken);
 
   const replies = new Map<string, TransportStream>();
   /**
