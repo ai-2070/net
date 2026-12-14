@@ -249,3 +249,26 @@ fn diff_exit_code_trips_when_enum_widens_but_loses_null() {
     );
     assert!(report.contains("nullable → non-nullable"), "{report}");
 }
+
+/// A committed snapshot whose schema has a `$ref` generation refuses (into
+/// a definition's subschema, or dangling) still diffs structurally: an edit
+/// to the schema's description is not a BREAKING change. When `diff` parsed
+/// with generation's ref checks, it fell back to the coarse "schema changed"
+/// and `--exit-code` exited 14.
+#[test]
+fn diff_exit_code_ignores_text_edits_beside_refs_generation_refuses() {
+    let old = r##"{"description":"v1","type":"object","properties":{
+        "x":{"$ref":"#/$defs/A/properties/x"},"y":{"$ref":"#/$defs/Missing"}
+    },"$defs":{"A":{"type":"object","properties":{"x":{"type":"string"}}}}}"##;
+    let new = old.replace(r#""description":"v1""#, r#""description":"v2""#);
+    let (code, report) = gate(
+        json!([tool("acme/search", "1.0.0", old)]),
+        json!([tool("acme/search", "1.0.0", &new)]),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "a description edit must not trip the gate:\n{report}"
+    );
+    assert!(!report.contains("not structurally compared"), "{report}");
+}

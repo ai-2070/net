@@ -226,6 +226,12 @@ doesn't expand `$defs`) and the element type of an *array of objects* — a
 change there isn't surfaced. Bump the tool `version` when evolving a `$def` or
 array element so the change is visible.
 
+`diff` does not resolve references, so a schema that generation refuses
+for its `$ref` (to a definition it does not carry, into a definition's
+subschema, or a malformed pointer) is still compared structurally: an edit
+elsewhere in it, or reordered keys, is not reported as a coarse BREAKING
+"schema changed". Such a ref compares by its raw text.
+
 ---
 
 ## 5. Schema coverage

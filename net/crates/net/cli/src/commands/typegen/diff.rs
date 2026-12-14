@@ -177,7 +177,7 @@ fn diff_schema_field(
             breaking: false,
         }),
         (Some(o), Some(n)) => {
-            let (Ok(op), Ok(np)) = (schema::parse(o), schema::parse(n)) else {
+            let (Ok(op), Ok(np)) = (schema::parse_for_diff(o), schema::parse_for_diff(n)) else {
                 // Unparseable on either side — report a coarse change.
                 if o != n {
                     out.push(Change {
@@ -811,6 +811,70 @@ mod tests {
             "reordered union diffed: {:?}",
             r.changed
         );
+    }
+
+    #[test]
+    fn refs_generation_refuses_still_diff_structurally() {
+        // A snapshot whose schema carries a ref into a definition's
+        // subschema, a dangling ref, a malformed pointer escape, or a `$ref`
+        // beside a `type` that does not parse, parsed before refs were
+        // checked. If `diff` refuses it, any edit to the schema text (here
+        // its description, then its key order) falls back to the coarse
+        // "schema changed" and is reported BREAKING.
+        let old = r##"{"description":"v1","type":"object","properties":{
+            "x":{"$ref":"#/$defs/A/properties/x"},
+            "y":{"$ref":"#/$defs/Missing"},
+            "z":{"$ref":"#/$defs/a~2b"},
+            "w":{"$ref":"#/$defs/A","type":"date"}
+        },"$defs":{"A":{"type":"object","properties":{"x":{"type":"string"}}}}}"##;
+        let described = old.replace(r#""description":"v1""#, r#""description":"v2""#);
+        let reordered = r##"{"$defs":{"A":{"properties":{"x":{"type":"string"}},"type":"object"}},
+            "properties":{"w":{"type":"date","$ref":"#/$defs/A"},"z":{"$ref":"#/$defs/a~2b"},
+            "y":{"$ref":"#/$defs/Missing"},"x":{"$ref":"#/$defs/A/properties/x"}},
+            "type":"object","description":"v1"}"##;
+        for (new, label) in [
+            (described.as_str(), "description"),
+            (reordered, "key order"),
+        ] {
+            for input in [true, false] {
+                let (o, n) = if input {
+                    (
+                        tool("t", "1", Some(old), None),
+                        tool("t", "1", Some(new), None),
+                    )
+                } else {
+                    (
+                        tool("t", "1", None, Some(old)),
+                        tool("t", "1", None, Some(new)),
+                    )
+                };
+                let r = diff(&snap(vec![o]), &snap(vec![n]));
+                assert_eq!(r.breaking_count, 0, "{label} edit (input={input}): {r:?}");
+                assert!(r.changed.is_empty(), "{label} edit (input={input}): {r:?}");
+            }
+        }
+        // A real change behind such a ref is still compared.
+        let narrowed = old.replace(r##""#/$defs/Missing"}"##, r##""#/$defs/Other"}"##);
+        let r = diff(
+            &snap(vec![tool("t", "1", None, Some(old))]),
+            &snap(vec![tool("t", "1", None, Some(&narrowed))]),
+        );
+        assert_eq!(r.breaking_count, 1, "{r:?}");
+        assert!(
+            render_text(&r).contains("ref:Missing → ref:Other"),
+            "{}",
+            render_text(&r)
+        );
+        // Generation still refuses each of them.
+        for bad in [
+            r##"{"$ref":"#/$defs/A/properties/x","$defs":{"A":{}}}"##,
+            r##"{"$ref":"#/$defs/Missing"}"##,
+            r##"{"$ref":"#/$defs/a~2b","$defs":{"a~2b":{}}}"##,
+            r##"{"$ref":"#/$defs/A","type":"date","$defs":{"A":{}}}"##,
+        ] {
+            assert!(schema::parse(bad).is_err(), "{bad}");
+            assert!(schema::parse_for_diff(bad).is_ok(), "{bad}");
+        }
     }
 
     #[test]

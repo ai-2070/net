@@ -104,22 +104,52 @@ pub struct ParsedSchema {
     pub doc: Option<String>,
 }
 
-/// Parse a JSON Schema string into a [`ParsedSchema`].
+/// How strictly a schema is parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// For code generation: every `$ref` must name a definition the schema
+    /// carries, as a well-formed pointer to the definition itself, so no
+    /// generated symbol is undefined.
+    Generate,
+    /// For `typegen diff`, which compares structure rather than emitting
+    /// symbols: a reference that generation refuses (dangling, into a
+    /// definition's subschema, malformed escape) is kept as an opaque name,
+    /// and a node's own `type` that does not parse beside a composition is
+    /// left out, as it was before siblings were combined. A snapshot that
+    /// diffed structurally before still does.
+    Compare,
+}
+
+/// Parse a JSON Schema string into a [`ParsedSchema`] for code generation.
+/// Every `$ref` must resolve to a definition the schema carries.
 pub fn parse(schema_json: &str) -> Result<ParsedSchema, SchemaError> {
+    parse_with(schema_json, Mode::Generate)
+}
+
+/// Parse a JSON Schema string for structural comparison (`typegen diff`).
+/// References are not resolved, so a schema generation refuses for a
+/// dangling or nested `$ref` still parses (see [`Mode`]'s `Compare`).
+pub fn parse_for_diff(schema_json: &str) -> Result<ParsedSchema, SchemaError> {
+    parse_with(schema_json, Mode::Compare)
+}
+
+fn parse_with(schema_json: &str, mode: Mode) -> Result<ParsedSchema, SchemaError> {
     let value: Value =
         serde_json::from_str(schema_json).map_err(|e| SchemaError::NotJson(e.to_string()))?;
-    let root = parse_node(&value)?;
+    let root = node(&value, mode)?;
     let doc = string_field(&value, "description").or_else(|| string_field(&value, "title"));
     let mut defs = Vec::new();
     for key in ["$defs", "definitions"] {
         if let Some(Value::Object(map)) = value.get(key) {
             for (name, def) in map {
-                defs.push((name.clone(), parse_node(def)?));
+                defs.push((name.clone(), node(def, mode)?));
             }
         }
     }
     let parsed = ParsedSchema { root, defs, doc };
-    check_refs(&parsed)?;
+    if mode == Mode::Generate {
+        check_refs(&parsed)?;
+    }
     Ok(parsed)
 }
 
@@ -156,8 +186,13 @@ fn check_refs(parsed: &ParsedSchema) -> Result<(), SchemaError> {
     }
 }
 
-/// Parse a single schema node (recursively).
+/// Parse a single schema node (recursively), as for code generation.
+#[cfg(test)]
 pub fn parse_node(value: &Value) -> Result<Schema, SchemaError> {
+    node(value, Mode::Generate)
+}
+
+fn node(value: &Value, mode: Mode) -> Result<Schema, SchemaError> {
     // Booleans are valid schemas in 2020-12: `true` = anything, `false` =
     // nothing. Treat both as "unknown" (no useful type to emit).
     let obj = match value {
@@ -198,20 +233,27 @@ pub fn parse_node(value: &Value) -> Result<Schema, SchemaError> {
     } else if let Some(Value::Array(values)) = obj.get("enum") {
         parts.push(Schema::Enum(values.clone()));
     } else {
-        parts.push(parse_typed(obj)?);
+        match parse_typed(obj, mode) {
+            Ok(own) => parts.push(own),
+            Err(_) if mode == Mode::Compare && has_composition(obj) => {}
+            Err(e) => return Err(e),
+        }
     }
     if let Some(Value::String(r)) = obj.get("$ref") {
-        parts.push(parse_ref(r)?);
+        parts.push(parse_ref(r, mode)?);
     }
     for key in ["oneOf", "anyOf"] {
         if let Some(Value::Array(branches)) = obj.get(key) {
-            let parsed = branches.iter().map(parse_node).collect::<Result<_, _>>()?;
+            let parsed = branches
+                .iter()
+                .map(|b| node(b, mode))
+                .collect::<Result<_, _>>()?;
             parts.push(Schema::Union(parsed));
         }
     }
     if let Some(Value::Array(all)) = obj.get("allOf") {
         for part in all {
-            parts.push(parse_node(part)?);
+            parts.push(node(part, mode)?);
         }
     }
     // A bare `type: object` (no properties, `required` or
@@ -244,6 +286,12 @@ fn combine(parts: Vec<Schema>) -> Schema {
     }
 }
 
+fn has_composition(obj: &serde_json::Map<String, Value>) -> bool {
+    ["$ref", "oneOf", "anyOf", "allOf"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+}
+
 fn admits_anything(schema: &Schema) -> bool {
     match schema {
         Schema::Unknown => true,
@@ -259,7 +307,7 @@ fn is_bare_object(schema: &Schema) -> bool {
 }
 
 /// Parse a node that carries an explicit (or array-of) `type`.
-fn parse_typed(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaError> {
+fn parse_typed(obj: &serde_json::Map<String, Value>, mode: Mode) -> Result<Schema, SchemaError> {
     match obj.get("type") {
         // `type: ["string", "null"]` → union of the listed primitives.
         Some(Value::Array(types)) => {
@@ -273,8 +321,8 @@ fn parse_typed(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaErr
             Ok(Schema::Union(branches))
         }
         Some(Value::String(t)) => match t.as_str() {
-            "object" => Ok(Schema::Object(parse_object(obj)?)),
-            "array" => parse_array(obj),
+            "object" => Ok(Schema::Object(parse_object(obj, mode)?)),
+            "array" => parse_array(obj, mode),
             scalar => Ok(Schema::Primitive(primitive(scalar)?)),
         },
         // No `type`: infer object when an object keyword is present, else
@@ -283,7 +331,7 @@ fn parse_typed(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaErr
             .iter()
             .any(|k| obj.contains_key(*k)) =>
         {
-            Ok(Schema::Object(parse_object(obj)?))
+            Ok(Schema::Object(parse_object(obj, mode)?))
         }
         None => Ok(Schema::Unknown),
         Some(other) => Err(SchemaError::Unsupported(format!(
@@ -292,11 +340,14 @@ fn parse_typed(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaErr
     }
 }
 
-fn parse_object(obj: &serde_json::Map<String, Value>) -> Result<ObjectSchema, SchemaError> {
+fn parse_object(
+    obj: &serde_json::Map<String, Value>,
+    mode: Mode,
+) -> Result<ObjectSchema, SchemaError> {
     let mut properties = Vec::new();
     if let Some(Value::Object(props)) = obj.get("properties") {
         for (name, prop) in props {
-            properties.push((name.clone(), parse_node(prop)?));
+            properties.push((name.clone(), node(prop, mode)?));
         }
     }
     let required = match obj.get("required") {
@@ -310,7 +361,7 @@ fn parse_object(obj: &serde_json::Map<String, Value>) -> Result<ObjectSchema, Sc
         None => Additional::Unspecified,
         Some(Value::Bool(true)) => Additional::Allowed,
         Some(Value::Bool(false)) => Additional::Denied,
-        Some(schema) => Additional::Typed(Box::new(parse_node(schema)?)),
+        Some(schema) => Additional::Typed(Box::new(node(schema, mode)?)),
     };
     Ok(ObjectSchema {
         properties,
@@ -319,14 +370,17 @@ fn parse_object(obj: &serde_json::Map<String, Value>) -> Result<ObjectSchema, Sc
     })
 }
 
-fn parse_array(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaError> {
+fn parse_array(obj: &serde_json::Map<String, Value>, mode: Mode) -> Result<Schema, SchemaError> {
     // `prefixItems` (2020-12) → tuple.
     if let Some(Value::Array(prefix)) = obj.get("prefixItems") {
-        let items = prefix.iter().map(parse_node).collect::<Result<_, _>>()?;
+        let items = prefix
+            .iter()
+            .map(|i| node(i, mode))
+            .collect::<Result<_, _>>()?;
         return Ok(Schema::Tuple(items));
     }
     match obj.get("items") {
-        Some(items) => Ok(Schema::Array(Box::new(parse_node(items)?))),
+        Some(items) => Ok(Schema::Array(Box::new(node(items, mode)?))),
         // Itemless array → array of unknown.
         None => Ok(Schema::Array(Box::new(Schema::Unknown))),
     }
@@ -339,22 +393,38 @@ fn parse_array(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaErr
 /// `~0` → `~`). `#/$defs/a~1b` therefore names the definition `a/b`. A
 /// pointer into a definition's subschema (more than one segment after
 /// `$defs`) is not a definition and is refused.
-fn parse_ref(r: &str) -> Result<Schema, SchemaError> {
+///
+/// For comparison ([`Mode`]'s `Compare`) a local pointer generation would
+/// refuse is kept as the raw text after its `$defs` prefix, the name it
+/// had before pointers were decoded, so two snapshots that both carry it
+/// still compare structurally.
+fn parse_ref(r: &str, mode: Mode) -> Result<Schema, SchemaError> {
     let Some(fragment) = r.strip_prefix('#') else {
         return Err(SchemaError::ExternalRef(r.to_string()));
     };
-    let pointer = percent_decode(fragment)
-        .ok_or_else(|| SchemaError::Unsupported(format!("malformed $ref `{r}`")))?;
+    let raw_local = || {
+        ["#/$defs/", "#/definitions/"]
+            .iter()
+            .find_map(|p| r.strip_prefix(p))
+    };
+    let refuse = |e: SchemaError| match (mode, raw_local()) {
+        (Mode::Compare, Some(raw)) => Ok(Schema::Ref(raw.to_string())),
+        _ => Err(e),
+    };
+    let Some(pointer) = percent_decode(fragment) else {
+        return refuse(SchemaError::Unsupported(format!("malformed $ref `{r}`")));
+    };
     for prefix in ["/$defs/", "/definitions/"] {
         if let Some(segment) = pointer.strip_prefix(prefix) {
             if segment.contains('/') {
-                return Err(SchemaError::Unsupported(format!(
+                return refuse(SchemaError::Unsupported(format!(
                     "$ref into a definition's subschema: `{r}`"
                 )));
             }
-            let name = unescape_pointer_segment(segment)
-                .ok_or_else(|| SchemaError::Unsupported(format!("malformed $ref `{r}`")))?;
-            return Ok(Schema::Ref(name));
+            return match unescape_pointer_segment(segment) {
+                Some(name) => Ok(Schema::Ref(name)),
+                None => refuse(SchemaError::Unsupported(format!("malformed $ref `{r}`"))),
+            };
         }
     }
     Err(SchemaError::ExternalRef(r.to_string()))
