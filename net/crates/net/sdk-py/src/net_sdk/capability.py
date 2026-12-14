@@ -153,9 +153,12 @@ def tag_from_string(s: str) -> Tag:
     axis = s[:dot]
     if axis not in TAXONOMY_AXES:
         return TagLegacy(raw=s)
+    # TSDK-05: an empty body, key or value stays an axis tag, as in the
+    # substrate's ``parse_axis_body``. Reclassifying it as legacy turned
+    # a malformed typed value (``hardware.cpu_cores=``) into a legacy-tag
+    # warning, so an errors-only validity check passed what Rust refuses
+    # with a type error.
     body = s[dot + 1:]
-    if not body:
-        return TagLegacy(raw=s)
     eq = body.find("=")
     colon = body.find(":")
     sep_idx = -1
@@ -173,8 +176,6 @@ def tag_from_string(s: str) -> Tag:
         return TagAxisPresent(axis=axis, key=body)  # type: ignore[arg-type]
     key = body[:sep_idx]
     value = body[sep_idx + 1:]
-    if not key or not value:
-        return TagLegacy(raw=s)
     return TagAxisValue(axis=axis, key=key, value=value, separator=sep)  # type: ignore[arg-type]
 
 
@@ -1004,6 +1005,14 @@ def _adapt_placement_filter(fn: PlacementFilterFn) -> PlacementFilterFn:
 _NUMERIC_RE = __import__("re").compile(r"^-?\d+(\.\d+)?$")
 
 
+# Rust's ``f64::from_str`` grammar: an optional sign, then either a
+# decimal (digits with an optional fraction, or a leading-dot fraction;
+# an optional exponent with at least one digit) or one of the special
+# literals, case-insensitively. ``[0-9]`` is ASCII-only in ``re``.
+_RUST_F64_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_RUST_F64_SPECIAL = re.compile(r"[+-]?(?:inf|infinity|nan)", re.IGNORECASE)
+
+
 def _try_parse_float(s: str) -> Optional[float]:
     """Parse a tag/metadata value as f64, matching Rust's
     ``value.parse::<f64>()`` semantics. Accepts decimal,
@@ -1034,9 +1043,12 @@ def _try_parse_float(s: str) -> Optional[float]:
     # (``float("1_000") == 1000.0``); Rust's ``f64::from_str``
     # rejects them. A peer announcing ``hardware.cpu_cores=1_000``
     # then evaluated NumericAtLeast differently across bindings.
-    # Hex floats aren't a Python concern (``float("0x1p3")`` already
-    # raises ValueError) but underscores need the explicit gate.
-    if "_" in s:
+    #
+    # TSDK-03: ``float()`` also reads non-ASCII decimal digits
+    # (``float("١٠٠") == 100.0``), which Rust rejects. Gate on Rust's
+    # whole grammar — the TS evaluator's ``RUST_F64_DECIMAL`` gate —
+    # rather than on the characters known to differ.
+    if not (_RUST_F64_DECIMAL.fullmatch(s) or _RUST_F64_SPECIAL.fullmatch(s)):
         return None
     try:
         return float(s)
@@ -1068,6 +1080,12 @@ def _parse_semver(s: str) -> Optional[Tuple[int, int, int]]:
     # schema-side accepted-sets agree.
     if not _SEMVER_COMPONENT.match(parts[0]):
         return None
+    # TSDK-04 review: a component is a peer-announced tag value. More than
+    # 20 significant digits is past ``u64::MAX``; refuse it before ``int``
+    # converts it (quadratic in the digit count). Leading zeros (and the
+    # ``+`` Rust accepts) are not significant.
+    if any(len(c.lstrip("+").lstrip("0")) > _U64_MAX_DIGITS for c in parts):
+        return None
     try:
         major = int(parts[0])
         if len(parts) > 1:
@@ -1084,6 +1102,11 @@ def _parse_semver(s: str) -> Optional[Tuple[int, int, int]]:
             patch = 0
     except ValueError:
         return None
+    # TSDK-04: Rust parses each component as a u64, so a component past
+    # ``u64::MAX`` makes the version unparseable. Python's ``int`` is
+    # unbounded and accepted it.
+    if max(major, minor, patch) > _U64_MAX:
+        return None
     return (major, minor, patch)
 
 
@@ -1091,6 +1114,8 @@ def _parse_semver(s: str) -> Optional[Tuple[int, int, int]]:
 # Defined here so the predicate-side parser doesn't pull a
 # circular import from the schema module.
 _SEMVER_COMPONENT = re.compile(r"^\+?[0-9]+$")
+_U64_MAX = 0xFFFF_FFFF_FFFF_FFFF
+_U64_MAX_DIGITS = 20  # len("18446744073709551615")
 
 
 def _semver_compatible(lhs: Tuple[int, int, int], rhs: Tuple[int, int, int]) -> bool:
@@ -1119,36 +1144,41 @@ def _semver_compatible(lhs: Tuple[int, int, int], rhs: Tuple[int, int, int]) -> 
     return rhs[0] == lhs[0]
 
 
-def _axis_tag_value(tags: Sequence[str], key: TagKey) -> Optional[str]:
-    """Return the matched ``AxisValue`` tag's value, or ``None`` if
-    no value-bearing tag matches the (axis, key) pair.
+def _match_axis_tag(
+    tags: Sequence[str],
+    key: TagKey,
+    value_pred: Callable[[str], bool],
+) -> bool:
+    """True if ANY ``AxisValue`` tag for the (axis, key) pair has a
+    value satisfying ``value_pred``. Mirrors the Rust substrate's
+    ``match_axis_tag``, which is existential over every value tag
+    under the key.
 
-    Q2: pre-fix this also returned ``""`` for ``AxisPresent`` tags,
-    which let value predicates (Equals, NumericAtLeast, StringPrefix,
-    SemverAtLeast, …) match presence-only tags. The Rust substrate
-    requires ``Tag::AxisValue`` for those predicates and never
-    pretends a presence tag has an empty value. Use
+    Q2: ``AxisPresent`` tags are skipped. Feeding them through as
+    ``""`` would let value predicates (Equals, NumericAtLeast,
+    StringPrefix, SemverAtLeast, …) match presence-only tags; use
     :func:`_axis_tag_present` for `Exists` semantics.
 
-    A node may carry BOTH an AxisPresent and an AxisValue tag for
-    the same (axis, key); the value scan continues past presence
-    matches so the value form wins. Mirrors the Rust substrate's
-    full-tag-list iteration.
+    TSDK-02: this used to return the FIRST matching value and test
+    only that. A key may carry several values
+    (``software.runtime.python=3.10`` and ``=3.12``), so a predicate
+    the second value satisfies was false here and true in Rust,
+    depending on tag order.
     """
     prefix = f"{key[0]}.{key[1]}"
     for wire in tags:
         if len(wire) <= len(prefix) or not wire.startswith(prefix):
             continue
         sep = wire[len(prefix)]
-        if sep == "=" or sep == ":":
-            return wire[len(prefix) + 1:]
-    return None
+        if (sep == "=" or sep == ":") and value_pred(wire[len(prefix) + 1:]):
+            return True
+    return False
 
 
 def _axis_tag_present(tags: Sequence[str], key: TagKey) -> bool:
     """True if any ``AxisPresent`` or ``AxisValue`` tag matches the
     (axis, key) pair. Used by `Exists` predicates which match either
-    form. Q2: split out from ``_axis_tag_value`` so the latter can
+    form. Q2: split out from ``_match_axis_tag`` so the latter can
     correctly skip AxisPresent for value predicates.
     """
     prefix = f"{key[0]}.{key[1]}"
@@ -1162,6 +1192,23 @@ def _axis_tag_present(tags: Sequence[str], key: TagKey) -> bool:
     return False
 
 
+def _float_at_least(v: str, bound: float) -> bool:
+    n = _try_parse_float(v)
+    return n is not None and n >= bound
+
+
+def _float_at_most(v: str, bound: float) -> bool:
+    n = _try_parse_float(v)
+    return n is not None and n <= bound
+
+
+def _semver_holds(
+    v: str, test: Callable[[Tuple[int, int, int]], bool]
+) -> bool:
+    lhs = _parse_semver(v)
+    return lhs is not None and test(lhs)
+
+
 def _eval_leaf(
     pred: Predicate,
     tags: Sequence[str],
@@ -1170,59 +1217,38 @@ def _eval_leaf(
     if isinstance(pred, _PredExists):
         return _axis_tag_present(tags, pred.key)
     if isinstance(pred, _PredEquals):
-        v = _axis_tag_value(tags, pred.key)
-        return v is not None and v == pred.value
+        return _match_axis_tag(tags, pred.key, lambda v: v == pred.value)
     if isinstance(pred, _PredNumericAtLeast):
-        v = _axis_tag_value(tags, pred.key)
-        if v is None:
-            return False
-        n = _try_parse_float(v)
-        return n is not None and n >= pred.threshold
+        return _match_axis_tag(tags, pred.key, lambda v: _float_at_least(v, pred.threshold))
     if isinstance(pred, _PredNumericAtMost):
-        v = _axis_tag_value(tags, pred.key)
-        if v is None:
-            return False
-        n = _try_parse_float(v)
-        return n is not None and n <= pred.threshold
+        return _match_axis_tag(tags, pred.key, lambda v: _float_at_most(v, pred.threshold))
     if isinstance(pred, _PredNumericInRange):
-        v = _axis_tag_value(tags, pred.key)
-        if v is None:
-            return False
-        n = _try_parse_float(v)
-        return n is not None and pred.min <= n <= pred.max
+        return _match_axis_tag(
+            tags,
+            pred.key,
+            lambda v: _float_at_least(v, pred.min) and _float_at_most(v, pred.max),
+        )
     if isinstance(pred, _PredSemverAtLeast):
         rhs = _parse_semver(pred.version)
         if rhs is None:
             return False
-        v = _axis_tag_value(tags, pred.key)
-        if v is None:
-            return False
-        lhs = _parse_semver(v)
-        return lhs is not None and lhs >= rhs
+        return _match_axis_tag(tags, pred.key, lambda v: _semver_holds(v, lambda lhs: lhs >= rhs))
     if isinstance(pred, _PredSemverAtMost):
         rhs = _parse_semver(pred.version)
         if rhs is None:
             return False
-        v = _axis_tag_value(tags, pred.key)
-        if v is None:
-            return False
-        lhs = _parse_semver(v)
-        return lhs is not None and lhs <= rhs
+        return _match_axis_tag(tags, pred.key, lambda v: _semver_holds(v, lambda lhs: lhs <= rhs))
     if isinstance(pred, _PredSemverCompatible):
         rhs = _parse_semver(pred.version)
         if rhs is None:
             return False
-        v = _axis_tag_value(tags, pred.key)
-        if v is None:
-            return False
-        lhs = _parse_semver(v)
-        return lhs is not None and _semver_compatible(lhs, rhs)
+        return _match_axis_tag(
+            tags, pred.key, lambda v: _semver_holds(v, lambda lhs: _semver_compatible(lhs, rhs))
+        )
     if isinstance(pred, _PredStringPrefix):
-        v = _axis_tag_value(tags, pred.key)
-        return v is not None and v.startswith(pred.prefix)
+        return _match_axis_tag(tags, pred.key, lambda v: v.startswith(pred.prefix))
     if isinstance(pred, _PredStringMatches):
-        v = _axis_tag_value(tags, pred.key)
-        return v is not None and pred.pattern in v
+        return _match_axis_tag(tags, pred.key, lambda v: pred.pattern in v)
     if isinstance(pred, _PredMetadataExists):
         return pred.key in metadata
     if isinstance(pred, _PredMetadataEquals):

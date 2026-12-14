@@ -44,6 +44,31 @@ install time.
   `if (await saving.flush())`. In a world `regionHandoffs` `persist` hook, write
   `persist: async () => { await saving.flush(); }`: the old
   `() => { saving.flush(); }` returned before the snapshot was durable.
+- **`evaluatePredicate` value leaves test every value under a key.** A key
+  can carry several values (`software.runtime.python=3.10` and `=3.12`).
+  `equals`, the numeric, semver and string leaves read only the first value
+  and could reject a capability set the substrate matches, depending on tag
+  order. They now match when any value satisfies the leaf, as in Rust. The
+  trace and debug-report helpers share the change.
+- **Numeric predicates refuse JavaScript-only number syntax.** A tag or
+  metadata value written `0x100`, `0o777` or `0b1111111` is no longer read
+  as a number; Rust's `f64` parse refuses it, so a numeric leaf on it is
+  false, as in the substrate. Decimal, exponent, `inf` and `nan` forms are
+  unchanged.
+- **Semver predicates compare components exactly, up to `u64::MAX`.**
+  Components were JavaScript numbers, so versions past 2^53 could compare
+  equal when they differ (`9007199254740992.0.0` passed `semverAtLeast`
+  `9007199254740993.0.0`). A component past `u64::MAX` now makes the version
+  unparseable, and the leaf false, as in Rust. Ordinary versions are
+  unaffected. A component with more than 20 significant digits is refused
+  before it is converted, so a peer announcing a huge digit string costs a
+  length check, not a big-integer parse; leading zeros still parse.
+- **`tagFromString` keeps an empty axis key or value as an axis tag.**
+  `hardware.cpu_cores=` is now `{ kind: 'axisValue', value: '' }`, and
+  `hardware.` is `{ kind: 'axisPresent', key: '' }`, as in the substrate's
+  parser; they used to be `legacy` tags. So `validateCapabilities` reports an
+  empty typed value as a `type_mismatch` error, not a `legacy_tag` warning,
+  and `isReportValid` refuses it. An empty key is an `unknown_key` warning.
 
 ### Added
 

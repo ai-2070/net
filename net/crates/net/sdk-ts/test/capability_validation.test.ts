@@ -191,6 +191,27 @@ describe('helper predicates', () => {
       }),
     ).toBe(false);
   });
+
+  // TSDK-05: the audit's trigger. An empty typed-axis value was
+  // reclassified as a legacy tag, so the report carried only a warning
+  // and `isReportValid` passed a set the substrate refuses.
+  it('isReportValid refuses an empty typed-axis value', () => {
+    const report = validateCapabilities({
+      tags: ['hardware.cpu_cores='],
+      metadata: {},
+    });
+    expect(report.warnings).toEqual([]);
+    expect(report.errors).toEqual([
+      {
+        kind: 'type_mismatch',
+        axis: 'hardware',
+        key: 'cpu_cores',
+        expected: 'number',
+        actual: '',
+      },
+    ]);
+    expect(isReportValid(report)).toBe(false);
+  });
 });
 
 describe('default schema usage', () => {

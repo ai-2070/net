@@ -672,6 +672,188 @@
       "tags": ["hardware.cpu_cores=1_000"],
       "metadata": {},
       "expected": false
+    },
+    {
+      "name": "equals_multi_valued_key_matches_any_value",
+      "summary": "TSDK-02: a key may carry several values. Value leaves are existential over every `AxisValue` tag under the key (`match_axis_tag`), so equality to the second value matches. Pre-fix the TS and Python evaluators read only the first value under the key and returned false.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "equals",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "value": "3.12"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=3.10", "software.runtime.python=3.12"],
+      "metadata": {},
+      "expected": true
+    },
+    {
+      "name": "semver_at_least_multi_valued_key_matches_any_value",
+      "summary": "TSDK-02: the semver leaf is existential over every value under the key, as every value leaf is. Only the second value satisfies `>= 3.12`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "3.12"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=3.10", "software.runtime.python=3.12"],
+      "metadata": {},
+      "expected": true
+    },
+    {
+      "name": "numeric_at_least_multi_valued_key_matches_any_value",
+      "summary": "TSDK-02: the numeric leaf is existential over every value under the key. Only the second value satisfies `>= 64`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 64.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=32", "hardware.memory_gb=128"],
+      "metadata": {},
+      "expected": true
+    },
+    {
+      "name": "numeric_rejects_js_hex_integer_literal",
+      "summary": "TSDK-03: Rust `f64::from_str` rejects `0x100`. JavaScript's `Number()` reads it as 256; pre-fix the TS evaluator then passed `>= 100`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 100.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=0x100"],
+      "metadata": {},
+      "expected": false
+    },
+    {
+      "name": "numeric_rejects_js_octal_integer_literal",
+      "summary": "TSDK-03: Rust `f64::from_str` rejects `0o777`. JavaScript's `Number()` reads it as 511.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_in_range",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "min": 1.0,
+            "max": 1000.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=0o777"],
+      "metadata": {},
+      "expected": false
+    },
+    {
+      "name": "metadata_numeric_rejects_js_binary_integer_literal",
+      "summary": "TSDK-03: the metadata numeric leaf shares the parser. Rust `f64::from_str` rejects `0b1111111`; JavaScript's `Number()` reads it as 127.",
+      "wire": {
+        "nodes": [{ "kind": "metadata_numeric_at_least", "key": "capacity", "threshold": 100.0 }],
+        "root_idx": 0
+      },
+      "tags": [],
+      "metadata": { "capacity": "0b1111111" },
+      "expected": false
+    },
+    {
+      "name": "numeric_accepts_leading_dot_with_exponent",
+      "summary": "TSDK-03 control: the canonical decimal grammar still admits a leading-dot fraction with an exponent (`.128e3` is 128).",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 128.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=.128e3"],
+      "metadata": {},
+      "expected": true
+    },
+    {
+      "name": "numeric_rejects_non_ascii_decimal_digits",
+      "summary": "TSDK-03: Rust `f64::from_str` takes ASCII digits only. Python's `float()` reads Arabic-Indic `١٠٠` as 100; pre-fix the Python evaluator then passed `>= 100`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 100.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=١٠٠"],
+      "metadata": {},
+      "expected": false
+    },
+    {
+      "name": "semver_at_least_keeps_u64_precision",
+      "summary": "TSDK-04: semver components are u64s. `9007199254740992` is below `9007199254740993`; an f64 rounds both to 2^53, so pre-fix the TS evaluator found them equal and passed `>=`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "9007199254740993.0.0"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=9007199254740992.0.0"],
+      "metadata": {},
+      "expected": false
+    },
+    {
+      "name": "semver_component_past_u64_max_is_unparseable",
+      "summary": "TSDK-04: a component past `u64::MAX` (18446744073709551615) does not parse in Rust, so the leaf is false. Pre-fix the TS (f64) and Python (unbounded int) evaluators parsed it and passed `>= 1.0.0`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "1.0.0"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=18446744073709551616.0.0"],
+      "metadata": {},
+      "expected": false
+    },
+    {
+      "name": "semver_at_most_u64_max_component_parses",
+      "summary": "TSDK-04 control: `u64::MAX` itself is a valid component, and it compares exactly: `18446744073709551615.0.0` is above `18446744073709551614.0.0`, which an f64 cannot tell apart.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_most",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "18446744073709551614.0.0"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=18446744073709551615.0.0"],
+      "metadata": {},
+      "expected": false
     }
   ]
 }

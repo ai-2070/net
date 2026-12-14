@@ -561,3 +561,22 @@ def test_predicate_eval_fixture_via_placement_filter_callback(
         metadata=dict(case["metadata"]),
     )
     assert filt.fn(candidate) is case["expected"]
+
+
+def test_semver_component_length_is_bounded_before_int() -> None:
+    """TSDK-04 review: a peer-announced component with more than 20
+    significant digits is past u64::MAX and refused before ``int`` converts
+    it; leading zeros are not significant (Rust's u64 parse accepts them)."""
+    from net_sdk.capability import _parse_semver
+
+    key = tag_key("software", "runtime.python")
+    assert _parse_semver("9" * 60_000) is None
+    assert _parse_semver("1" + "0" * 20 + ".0.0") is None
+    assert _parse_semver("0" * 500 + "2.0.0") == (2, 0, 0)
+    assert _parse_semver("1." + "0" * 30 + "7") == (1, 7, 0)
+    assert _parse_semver("18446744073709551615.0.0") == (18446744073709551615, 0, 0)
+    assert evaluate_predicate(
+        p.semver_at_least(key, "1.0.0"),
+        ["software.runtime.python=" + "9" * 60_000],
+        {},
+    ) is False

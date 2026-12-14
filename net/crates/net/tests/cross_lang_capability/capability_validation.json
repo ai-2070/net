@@ -320,6 +320,55 @@
           "key": "experimental_field"
         }
       ]
+    },
+    {
+      "name": "type_mismatch_number_key_with_empty_value",
+      "summary": "TSDK-05: `hardware.memory_gb=` is an AxisValue tag with an empty value, not a legacy tag. The empty value fails the Number parse: a TypeMismatch error with `actual: \"\"`. Pre-fix the TS and Python parsers reclassified it as legacy, so validation emitted only a LegacyTag warning and an errors-only validity check passed.",
+      "caps": {
+        "tags": ["hardware.memory_gb="],
+        "metadata": {}
+      },
+      "expected_errors": [
+        {
+          "kind": "type_mismatch",
+          "axis": "hardware",
+          "key": "memory_gb",
+          "expected": "number",
+          "actual": ""
+        }
+      ],
+      "expected_warnings": []
+    },
+    {
+      "name": "type_mismatch_bool_key_with_empty_colon_value",
+      "summary": "TSDK-05: the `:` separator classifies the same way. `software.model.0.loaded:` is an AxisValue tag with an empty value, which is not a Bool.",
+      "caps": {
+        "tags": ["software.model.0.loaded:"],
+        "metadata": {}
+      },
+      "expected_errors": [
+        {
+          "kind": "type_mismatch",
+          "axis": "software",
+          "key": "loaded",
+          "expected": "bool",
+          "actual": ""
+        }
+      ],
+      "expected_warnings": []
+    },
+    {
+      "name": "empty_axis_key_is_unknown_key_not_legacy",
+      "summary": "TSDK-05: an axis prefix with an empty key stays an axis tag, as in the substrate's `parse_axis_body`: `hardware.=5` (empty key, with a value) and `hardware.` (empty presence key) are UnknownKey warnings on the key `\"\"`, not LegacyTag warnings.",
+      "caps": {
+        "tags": ["hardware.=5", "hardware."],
+        "metadata": {}
+      },
+      "expected_errors": [],
+      "expected_warnings": [
+        { "kind": "unknown_key", "axis": "hardware", "key": "" },
+        { "kind": "unknown_key", "axis": "hardware", "key": "" }
+      ]
     }
   ]
 }

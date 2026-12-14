@@ -156,10 +156,12 @@ export function tagFromString(s: string): Tag {
   if (!axis) {
     return { kind: 'legacy', raw: s };
   }
+  // TSDK-05: an empty body, key or value stays an axis tag, as in the
+  // substrate's `parse_axis_body`. Reclassifying it as legacy turned a
+  // malformed typed value (`hardware.cpu_cores=`) into a legacy-tag
+  // WARNING, so `isReportValid` passed what Rust refuses with a type
+  // error.
   const body = s.slice(dot + 1);
-  if (!body) {
-    return { kind: 'legacy', raw: s };
-  }
   // Pick the earliest of `=` / `:` so `key=value` wins over a
   // later `:`. Mirrors the substrate's `parse_axis_body`.
   const eq = body.indexOf('=');
@@ -186,11 +188,6 @@ export function tagFromString(s: string): Tag {
   }
   const key = body.slice(0, sepIdx);
   const value = body.slice(sepIdx + 1);
-  if (!key || !value) {
-    // Empty key or value — fall back to legacy so the substrate's
-    // round-trip stays lossless.
-    return { kind: 'legacy', raw: s };
-  }
   return { kind: 'axisValue', axis, key, value, separator: sep };
 }
 
@@ -1105,7 +1102,44 @@ export function placementFilterFromFn(
 // Pinned across bindings by `tests/cross_lang_capability/predicate_eval.json`.
 // ============================================================================
 
-type SemverTriple = readonly [number, number, number];
+/**
+ * `(major, minor, patch)` as `bigint`s, matching the substrate's
+ * `(u64, u64, u64)`. TSDK-04: these were `number`s, which hold
+ * integers exactly only up to 2^53: `9007199254740992.0.0` and
+ * `9007199254740993.0.0` compared equal, so `semverAtLeast` accepted
+ * a version below its bound, and a component past `u64::MAX` parsed
+ * where Rust refuses it.
+ */
+type SemverTriple = readonly [bigint, bigint, bigint];
+
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Parse one semver component the way Rust's `str::parse::<u64>` does,
+ * losslessly: ASCII digits only, at most `u64::MAX`. (Rust also takes
+ * a leading `+`, but `parseSemver` cuts the string at the first `+` as
+ * build metadata, so no component can carry one.) Missing components
+ * default to 0, as in the substrate.
+ *
+ * The component is a tag value a remote peer announced, so its length
+ * is attacker-chosen. A value with more than 20 significant digits is
+ * past `u64::MAX` (20 digits) and refused before `BigInt` sees it:
+ * converting a huge digit string is superlinear, and every semver leaf
+ * re-parses every value under its key for every candidate. Leading
+ * zeros are skipped first, since Rust's parse accepts any number of them.
+ */
+function parseSemverComponent(s: string | undefined): bigint | undefined {
+  if (s === undefined) return 0n;
+  if (!/^[0-9]+$/.test(s)) return undefined;
+  let start = 0;
+  while (start < s.length - 1 && s.charCodeAt(start) === 0x30) start++;
+  if (s.length - start > U64_MAX_DIGITS) return undefined;
+  const n = BigInt(s.slice(start));
+  return n <= U64_MAX ? n : undefined;
+}
+
+/** Decimal digits in `u64::MAX` (18446744073709551615). */
+const U64_MAX_DIGITS = 20;
 
 function parseSemver(s: string): SemverTriple | undefined {
   // Drop pre-release / build suffix.
@@ -1123,32 +1157,27 @@ function parseSemver(s: string): SemverTriple | undefined {
   }
   const parts = core.split('.').map((p) => p.trim());
   if (parts.length === 0 || parts.length > 3) return undefined;
-  const major = Number.parseInt(parts[0], 10);
-  if (!Number.isFinite(major) || parts[0] === '' || /[^0-9]/.test(parts[0])) {
+  const major = parseSemverComponent(parts[0]);
+  const minor = parseSemverComponent(parts[1]);
+  const patch = parseSemverComponent(parts[2]);
+  if (major === undefined || minor === undefined || patch === undefined) {
     return undefined;
   }
-  const parsePart = (s: string | undefined): number | undefined => {
-    if (s === undefined) return 0;
-    if (s === '' || /[^0-9]/.test(s)) return undefined;
-    const n = Number.parseInt(s, 10);
-    return Number.isFinite(n) ? n : undefined;
-  };
-  const minor = parsePart(parts[1]);
-  const patch = parsePart(parts[2]);
-  if (minor === undefined || patch === undefined) return undefined;
   return [major, minor, patch];
 }
 
 function semverCmp(a: SemverTriple, b: SemverTriple): number {
-  if (a[0] !== b[0]) return a[0] - b[0];
-  if (a[1] !== b[1]) return a[1] - b[1];
-  return a[2] - b[2];
+  for (let i = 0; i < 3; i++) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
 }
 
 function semverCompatible(lhs: SemverTriple, rhs: SemverTriple): boolean {
   if (semverCmp(lhs, rhs) < 0) return false;
-  if (rhs[0] === 0) {
-    if (rhs[1] === 0) {
+  if (rhs[0] === 0n) {
+    if (rhs[1] === 0n) {
       // P2-F: 0.0.x — patch is the compatibility band; anything
       // other than the exact tuple is a breaking change. Combined
       // with the `lhs >= rhs` guard above this collapses to
@@ -1161,28 +1190,31 @@ function semverCompatible(lhs: SemverTriple, rhs: SemverTriple): boolean {
     // `lhs >= rhs` guard passes since 1 > 0, then minors match).
     // 1.x.y is NOT `^0.2.3`-compatible per Cargo: 0.x.y treats
     // minor as the band IFF the band itself is 0.x.y.
-    return lhs[0] === 0 && rhs[1] === lhs[1];
+    return lhs[0] === 0n && rhs[1] === lhs[1];
   }
   return rhs[0] === lhs[0];
 }
 
 /**
- * Find the value of an `AxisValue` tag in the wire-format tag list,
- * if any. Mirrors the substrate's `match_axis_tag`
- * (`predicate.rs:1749-1757`), which explicitly skips `AxisPresent`
- * tags for value predicates: feeding `""` through `value_pred` would
- * let an empty-string `Equals` / `StringPrefix` / `StringMatches`
- * predicate spuriously match a presence-only tag. Use
- * {@link axisTagPresent} for the `exists` predicate path.
+ * Test whether ANY `AxisValue` tag for `key` in the wire-format tag
+ * list has a value satisfying `valuePred`. Mirrors the substrate's
+ * `match_axis_tag` (`predicate.rs`), which is existential over every
+ * value tag under the key and skips `AxisPresent` tags: feeding `""`
+ * through `valuePred` would let an empty-string `Equals` /
+ * `StringPrefix` / `StringMatches` predicate spuriously match a
+ * presence-only tag. Use {@link axisTagPresent} for the `exists`
+ * predicate path.
  *
- * Returns the matched value string for AxisValue tags, or
- * `undefined` if no AxisValue tag matches (including the case where
- * only an AxisPresent tag for the same key exists).
+ * TSDK-02: this used to return the FIRST matching value and test only
+ * that. A key may carry several values (`software.runtime.python=3.10`
+ * and `=3.12`), so a predicate the second value satisfies was false
+ * here and true in Rust, depending on tag order.
  */
-function axisTagValue(
+function matchAxisTag(
   tags: readonly string[],
   key: TagKey,
-): string | undefined {
+  valuePred: (value: string) => boolean,
+): boolean {
   const prefix = `${key.axis}.${key.key}`;
   for (const wire of tags) {
     // Match `<axis>.<key>=<value>` or `<axis>.<key>:<value>`. Reject
@@ -1192,11 +1224,11 @@ function axisTagValue(
     if (wire.length <= prefix.length) continue;
     if (!wire.startsWith(prefix)) continue;
     const sep = wire.charAt(prefix.length);
-    if (sep === '=' || sep === ':') {
-      return wire.slice(prefix.length + 1);
+    if ((sep === '=' || sep === ':') && valuePred(wire.slice(prefix.length + 1))) {
+      return true;
     }
   }
-  return undefined;
+  return false;
 }
 
 /**
@@ -1227,14 +1259,22 @@ function parseRustF64(s: string): number | undefined {
     return lower.startsWith('-') ? -Infinity : Infinity;
   }
   if (stripped === 'nan') return Number.NaN;
-  // `Number()` accepts the rest of f64::from_str's grammar (decimal,
-  // scientific, leading `+`/`-`, `.5`, `1.`). It also accepts `""`
-  // and whitespace-only as `0` — both already rejected above. Any
-  // other input that Rust's parse rejects falls through to NaN here
-  // (e.g. `"abc"`, `"1abc"`, `"0x1p3"`).
-  const n = Number(s);
-  return Number.isNaN(n) ? undefined : n;
+  // TSDK-03: gate on the rest of f64::from_str's grammar before
+  // `Number()` sees the string. `Number()` also accepts JavaScript-only
+  // integer literals (`0x100`, `0b11`, `0o17`), so a metadata value
+  // `capacity=0x100` passed `>= 100` here as 256 while Rust's parse
+  // rejected it.
+  if (!RUST_F64_DECIMAL.test(s)) return undefined;
+  return Number(s);
 }
+
+/**
+ * The decimal part of Rust's `f64::from_str` grammar: an optional sign,
+ * digits with an optional fraction (`1`, `1.`, `1.5`, `.5`, never a
+ * bare `.`), and an optional exponent (`e`/`E`, optional sign, at
+ * least one digit). The special literals are handled before this test.
+ */
+const RUST_F64_DECIMAL = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
 /**
  * Test whether the wire-format tag list carries any tag for `key` —
@@ -1265,58 +1305,55 @@ function evalLeaf(
       return axisTagPresent(tags, pred.key);
     }
     case 'equals': {
-      const v = axisTagValue(tags, pred.key);
-      return v !== undefined && v === pred.value;
+      return matchAxisTag(tags, pred.key, (v) => v === pred.value);
     }
     case 'numericAtLeast': {
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const n = parseRustF64(v);
-      return n !== undefined && n >= pred.threshold;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const n = parseRustF64(v);
+        return n !== undefined && n >= pred.threshold;
+      });
     }
     case 'numericAtMost': {
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const n = parseRustF64(v);
-      return n !== undefined && n <= pred.threshold;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const n = parseRustF64(v);
+        return n !== undefined && n <= pred.threshold;
+      });
     }
     case 'numericInRange': {
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const n = parseRustF64(v);
-      return n !== undefined && n >= pred.min && n <= pred.max;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const n = parseRustF64(v);
+        return n !== undefined && n >= pred.min && n <= pred.max;
+      });
     }
     case 'semverAtLeast': {
       const rhs = parseSemver(pred.version);
       if (rhs === undefined) return false;
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const lhs = parseSemver(v);
-      return lhs !== undefined && semverCmp(lhs, rhs) >= 0;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const lhs = parseSemver(v);
+        return lhs !== undefined && semverCmp(lhs, rhs) >= 0;
+      });
     }
     case 'semverAtMost': {
       const rhs = parseSemver(pred.version);
       if (rhs === undefined) return false;
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const lhs = parseSemver(v);
-      return lhs !== undefined && semverCmp(lhs, rhs) <= 0;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const lhs = parseSemver(v);
+        return lhs !== undefined && semverCmp(lhs, rhs) <= 0;
+      });
     }
     case 'semverCompatible': {
       const rhs = parseSemver(pred.version);
       if (rhs === undefined) return false;
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const lhs = parseSemver(v);
-      return lhs !== undefined && semverCompatible(lhs, rhs);
+      return matchAxisTag(tags, pred.key, (v) => {
+        const lhs = parseSemver(v);
+        return lhs !== undefined && semverCompatible(lhs, rhs);
+      });
     }
     case 'stringPrefix': {
-      const v = axisTagValue(tags, pred.key);
-      return v !== undefined && v.startsWith(pred.prefix);
+      return matchAxisTag(tags, pred.key, (v) => v.startsWith(pred.prefix));
     }
     case 'stringMatches': {
-      const v = axisTagValue(tags, pred.key);
-      return v !== undefined && v.includes(pred.pattern);
+      return matchAxisTag(tags, pred.key, (v) => v.includes(pred.pattern));
     }
     case 'metadataExists': {
       return Object.prototype.hasOwnProperty.call(metadata, pred.key);
