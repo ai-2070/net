@@ -377,19 +377,26 @@ impl PyCachePolicy {
     /// 5 s when neither this nor `permanent()` is specified;
     /// pass `seconds = 0` for an effectively-no-cache mode
     /// (cache writes succeed but every lookup misses).
+    ///
+    /// A negative or non-finite `seconds` falls back to 5 s. A finite
+    /// value too large for a duration raises `ValueError`; it used to
+    /// panic inside the conversion (bug audit 2026-11-14 BIND-04).
     #[staticmethod]
     #[pyo3(signature = (seconds=5.0))]
-    fn time_bound(seconds: f64) -> Self {
+    fn time_bound(seconds: f64) -> PyResult<Self> {
         let secs = if seconds.is_finite() && seconds >= 0.0 {
             seconds
         } else {
             5.0
         };
-        Self {
-            inner: CachePolicy::TimeBound {
-                ttl: std::time::Duration::from_secs_f64(secs),
-            },
-        }
+        let ttl = std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "CachePolicy.time_bound: {seconds} seconds is too large for a TTL"
+            ))
+        })?;
+        Ok(Self {
+            inner: CachePolicy::TimeBound { ttl },
+        })
     }
 
     fn __repr__(&self) -> String {

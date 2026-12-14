@@ -2426,7 +2426,9 @@ class CachePolicy:
         ...
     @staticmethod
     def time_bound(seconds: float = 5.0) -> "CachePolicy":
-        """TTL expiry. Defaults to 5 s."""
+        """TTL expiry. Defaults to 5 s; a negative or non-finite value falls
+        back to 5 s. Raises ``ValueError`` for a value too large for a
+        duration."""
         ...
     def __repr__(self) -> str: ...
 

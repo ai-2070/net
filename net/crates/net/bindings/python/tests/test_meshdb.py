@@ -99,6 +99,16 @@ def test_cache_policy_factories_round_trip() -> None:
     assert "0.100" in repr(CachePolicy.time_bound(0.1))
 
 
+def test_an_oversized_ttl_is_refused_not_a_panic() -> None:
+    """Bug audit 2026-11-14 BIND-04: a finite TTL past `Duration`'s range
+    reached the panicking `Duration::from_secs_f64`."""
+    with pytest.raises(ValueError, match="too large"):
+        CachePolicy.time_bound(1e30)
+    # The existing fallback for a negative or non-finite value stands.
+    assert "5.000" in repr(CachePolicy.time_bound(float("inf")))
+    assert "5.000" in repr(CachePolicy.time_bound(-1.0))
+
+
 def test_execute_options_constructor_defaults() -> None:
     opts = ExecuteOptions()
     assert opts.bypass_cache is False
