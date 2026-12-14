@@ -120,6 +120,8 @@ function mesh() {
    * a node-wide flag cannot express "A is gone, B is fine".
    */
   const permanentTo = new Set<string>();
+  /** `sender->target` pairs whose frames are refused one by one, session alive. */
+  const refusing = new Set<string>();
   const neverSettles = new Set<string>();
   /** Nodes whose next send is HELD, to be settled by the test. */
   const holding = new Set<string>();
@@ -261,6 +263,11 @@ function mesh() {
               // wording, which a new stream on it cannot repair.
               throw new Error(`session: no session with 0x${target}`);
             }
+            if (refusing.has(`${self}->${target}`)) {
+              // A refusal of THIS FRAME on a live session: the stream is
+              // fine, the payload is not (or not now).
+              throw new Error(`event too large: ${String(bytes.byteLength)} bytes exceeds this transport's ceiling`);
+            }
             if (stale.get(self) === generation) {
               // The real refusal's shape: the leaf rejects a stream
               // opened on a session that has been replaced.
@@ -359,6 +366,14 @@ function mesh() {
     /** Fail every send from `node` to `peer`, permanently. */
     failPermanently: (node: string, peer: string) => {
       permanentTo.add(`${node}->${peer}`);
+    },
+    /** Refuse every FRAME from `node` to `peer`, on a live session. */
+    refuseFrames: (node: string, peer: string) => {
+      refusing.add(`${node}->${peer}`);
+    },
+    /** Stop refusing frames from `node` to `peer`. */
+    acceptFrames: (node: string, peer: string) => {
+      refusing.delete(`${node}->${peer}`);
     },
     /** Accept every send from `node` to `peer` and never settle it. */
     neverSettle: (node: string, peer: string) => {
@@ -1457,6 +1472,44 @@ describe('an action round trip', () => {
     expect(joined.input('helm', { heading: 9 }).type).toBe('queued');
     await flush(20);
     expect(host.getState().crew['heading']).toBe(9);
+    await joined.close();
+  });
+
+  it('refuses an action or input too large for one message without touching the view (STORE-14 review)', async () => {
+    // An oversized payload is that call's failure, never the session's:
+    // it is refused before it is sent, and the replica stays current.
+    const { net, host, joined } = wired();
+    await joined.ready();
+    const pad = 'x'.repeat(MAX_EVENT_BYTES);
+
+    await expect(joined.act('fire', { power: 1, pad } as never)).rejects.toMatchObject({ code: 'capacity' });
+    expect(joined.input('helm', { heading: 1, pad } as never)).toEqual({ type: 'dropped', reason: 'capacity' });
+    await flush(20);
+
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'act' || kind === 'in')).toHaveLength(0);
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false, error: null });
+    // Neither took a sequence: the next of each is the first the host sees.
+    await expect(joined.act('fire', { power: 1 })).resolves.toEqual({ shot: 9 });
+    expect(joined.input('helm', { heading: 2 }).type).toBe('queued');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(2);
+    await joined.close();
+  });
+
+  it('does not sever the replica for a frame the transport refuses on a live session (STORE-14 review)', async () => {
+    const { net, host, joined } = wired();
+    await joined.ready();
+    net.refuseFrames(CALLER_NODE, HOST_NODE);
+
+    await expect(joined.act('fire', { power: 1 })).rejects.toThrow('event too large');
+    expect(joined.input('helm', { heading: 1 }).type).toBe('queued');
+    await flush(20);
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false, error: null });
+    net.acceptFrames(CALLER_NODE, HOST_NODE);
+    expect(joined.input('helm', { heading: 2 }).type).toBe('queued');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(2);
     await joined.close();
   });
 });

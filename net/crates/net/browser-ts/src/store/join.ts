@@ -23,7 +23,7 @@
  */
 
 import { StoreCore } from './core.js';
-import { isStaleStream, StoreError } from './errors.js';
+import { isFrameRefusal, isStaleStream, StoreError } from './errors.js';
 import { nodeHexOf, peerHexOf, type StoreTransport, type TransportFrame, type TransportStream } from './host.js';
 import { StoreReplica, type Request } from './replica.js';
 import type {
@@ -439,8 +439,10 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       outstanding.delete(q);
       waiter.reject(reason);
     }
-    // And the view is no longer known to be current (STORE-14).
-    if (!closed) replica.sever(reason);
+    // And the view is no longer known to be current (STORE-14) — unless
+    // the transport refused this one frame, which says nothing about the
+    // session (see `isFrameRefusal`).
+    if (!closed && !isFrameRefusal(error)) replica.sever(reason);
   }
 
   /** Send, and report a failure to whoever is waiting. */
@@ -477,6 +479,10 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
         // the lost session's, and so is its failure.
         if (inputSlots.get(name) !== slot) return;
         inputSlots.delete(name);
+        // A frame the transport refused on its own account is a lost
+        // input, and loss is not an error: nothing waits on an input,
+        // and nothing about the session is known from it.
+        if (isFrameRefusal(error)) return;
         fail(error, epoch);
       },
     );
@@ -768,7 +774,9 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       if (outstanding.size >= MAX_OUTSTANDING) {
         throw new StoreError('capacity', 'too many requests are already outstanding');
       }
-      sequence += 1n;
+      // Taken only once the frame is known to be sendable: a refused
+      // action takes no sequence.
+      const s = sequence + 1n;
       const q = (options.newQ ?? (() => randomHex(8) as Hex))();
       let frame: string;
       try {
@@ -776,7 +784,7 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
           k: 'act',
           q,
           h,
-          s: sequence.toString(),
+          s: s.toString(),
           name,
           in: input as never,
         });
@@ -789,6 +797,13 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
           cause: error,
         });
       }
+      // Refused HERE, like `setInterest`'s: a frame over the event budget
+      // is one no stream can carry and no host would decode, and handing
+      // it to the transport made its refusal look like a lost session.
+      if (utf8Length(frame) > options.maxEventBytes) {
+        throw new StoreError('capacity', `the input for '${name}' does not fit one message`);
+      }
+      sequence = s;
       const answered = correlate<unknown>(q);
       // Observed now: a refusal that lands while `send` is still pending
       // (a native mesh answers inside it) rejected `answered` with no
@@ -803,8 +818,11 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       } catch (error) {
         // The caller hears the transport's own error, and the view stops
         // claiming to be current (STORE-14) — unless the failure is the
-        // session's `reconnect()` has since replaced (see `fail`).
-        if (!closed && epoch === openEpoch) replica.sever(transportError(error));
+        // session's `reconnect()` has since replaced (see `fail`), or the
+        // transport refused this one frame (see `isFrameRefusal`).
+        if (!closed && epoch === openEpoch && !isFrameRefusal(error)) {
+          replica.sever(transportError(error));
+        }
         throw error;
       }
       return (await answered) as never;
@@ -816,7 +834,6 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       // Monotone per name, and fire-and-forget: there is no promise to
       // hand back and loss is not an error.
       const next = (inputSequences.get(name) ?? 0n) + 1n;
-      inputSequences.set(name, next);
       let frame: string;
       try {
         frame = encodeMessage({
@@ -832,6 +849,10 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
           cause: error,
         });
       }
+      // A value no message can carry is dropped here, as `act` refuses
+      // one: sent, the transport's refusal looked like a lost session.
+      if (utf8Length(frame) > options.maxEventBytes) return { type: 'dropped', reason: 'capacity' };
+      inputSequences.set(name, next);
       // Coalesced per name (STORE-06): one in flight, one waiting. A value
       // that replaces a waiting one is dropped, so the work a burst of
       // calls costs is two frames, not one per call; and `replaced` means

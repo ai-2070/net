@@ -99,3 +99,25 @@ export function isStaleStream(error: unknown): boolean {
   return message.includes('stale stream handle');
 }
 
+/**
+ * Whether a send was refused for a reason that belongs to the FRAME and
+ * says nothing about the session it rode: too large for the transport,
+ * or refused for want of send credit or retransmit room right now (the
+ * leaf's `Backpressure` — "backpressure: …" — and `ReliableWindowFull` —
+ * "reliable window full: …").
+ *
+ * A replica marks its view stale when a send fails (STORE-14), and these
+ * must not do that: one action whose payload the transport refuses is
+ * that action's failure, not evidence the host is gone, and it severed
+ * the whole replica. Anything this does not recognise is read as the
+ * session's failure, deliberately: a sever now heals itself with a
+ * resync once the replica's deadline passes, while a missed one leaves a
+ * view claiming to be current under a host that is gone — and a stream
+ * that truly cannot get through ends `failed terminally`, which is not
+ * on this list.
+ */
+export function isFrameRefusal(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /too large|backpressure|reliable window full/i.test(message);
+}
+
