@@ -1537,7 +1537,13 @@ jobs:
       # witnesses carry the security properties: a spliced, forged,
       # relabelled or older-era part is refused at the first hop and never
       # forwarded, and a session's parts past the verification budget are
-      # dropped before any signature is checked. `--min` counts every case.
+      # dropped before any signature is checked. `--min` counts every case:
+      # the 8 slice-4 receive witnesses plus the 10 slice-5 emission ones
+      # (an over-one-packet set and large sets two hops away, a one-tool
+      # change as one diff, compaction without flicker, the keep-alive as
+      # one refresh part, a restart's higher era, the origin answering
+      # `Want`s for its own parts, a direct late attacher's whole era, the
+      # dual emission to a node that predates parts, and parts off).
       # The `--test` target is spelled literally for the pin guard.
       - name: Capability announcement parts
         if: ${{ !cancelled() }}
@@ -1554,7 +1560,7 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_entry_parts \
-            --min 8 \
+            --min 18 \
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 
@@ -1722,6 +1728,23 @@ jobs:
           --test queue_group_dispatch
           --test aggregator_fold_query
           --test aggregator_registry_rpc
+
+      # Capability announcement parts, slice 5: the second matrix arm of the
+      # two announce-contract binaries, with every node announcing as parts
+      # (`NET_TEST_CAPABILITY_PARTS=1` turns `MeshNodeConfig::capability_parts`
+      # on by default, read only under `fixtures`). The whole-set copy still
+      # goes out beside the parts for these small sets, and the receivers
+      # read the parts and ignore it (decision 11), so this proves the
+      # serve_tool / re-announce contracts hold on the parts path. Same
+      # feature graph as the step above: no extra compile.
+      - name: CortEX tool announce + re-announce baseline (capability parts on)
+        if: ${{ !cancelled() }}
+        env:
+          NET_TEST_CAPABILITY_PARTS: "1"
+        run: >
+          cargo nextest run --no-fail-fast --no-tests=fail --features "cortex tool fixtures"
+          --test integration_tool_announce
+          --test serve_rpc_reannounce_baseline
 
       # === Sensing (SENSING_INTEREST_COALESCING_PLAN) =====================
       # The SI-* sensing-interest suite. Reuses the CortEX crate build:

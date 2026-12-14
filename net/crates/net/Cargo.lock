@@ -3173,6 +3173,7 @@ dependencies = [
  "net-mesh",
  "net-mesh-mcp",
  "net-mesh-sdk",
+ "net-mesh-wire",
  "parking_lot 0.13.0",
  "portable-pty",
  "postcard",

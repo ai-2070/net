@@ -876,6 +876,57 @@ pub fn entries_from_set(
     Ok(out)
 }
 
+/// Why [`era_parts`] could not build an era.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EraPartsError {
+    /// The announcement does not split into valid entries.
+    #[error(transparent)]
+    Entry(#[from] EntryError),
+    /// The entries do not encode as parts.
+    #[error("the entries do not encode as parts: {0}")]
+    Part(#[from] net_wire::cap_part::PartError),
+}
+
+/// The signed parts of one full era of `ann`'s public stream: its entries
+/// ([`entries_from_announcement`], the `node` entry first) as revision 0
+/// of `era`, each part valid until `expiry` (unix seconds) and signed by
+/// `sign` (the Ed25519 signature of a part's signing message, by the key
+/// whose `entity_id` the announcement carries). This is the emission a
+/// node with `MeshNodeConfig::capability_parts` on makes when it starts an
+/// era, and what `net-mesh cap announce --parts-dir` writes.
+pub fn era_parts(
+    ann: &CapabilityAnnouncement,
+    era: u64,
+    expiry: u32,
+    sign: &dyn Fn(&[u8]) -> [u8; 64],
+) -> Result<Vec<Vec<u8>>, EraPartsError> {
+    use net_wire::cap_part::{pack_records, EntryRecord, PartError, PartHeader};
+    let entries = entries_from_announcement(ann)?;
+    let bodies: Vec<Vec<u8>> = entries.iter().map(CapabilityEntry::encode_body).collect();
+    let records: Vec<EntryRecord<'_>> = entries
+        .iter()
+        .zip(&bodies)
+        .map(|(entry, body)| EntryRecord::upsert(entry.kind, &entry.id, body))
+        .collect();
+    let packed = pack_records(0, &records)?;
+    let count = u16::try_from(packed.len()).map_err(|_| PartError::PartNumberOutOfRange)?;
+    let mut out = Vec::with_capacity(packed.len());
+    for (number, payload) in packed.iter().enumerate() {
+        let header = PartHeader {
+            hop_count: 0,
+            entity_id: ann.entity_id.0,
+            scope: 0,
+            era,
+            revision: 0,
+            part_number: number as u16,
+            part_count: count,
+            expiry,
+        };
+        out.push(payload.encode(&header)?.sign_with(sign));
+    }
+    Ok(out)
+}
+
 /// `true` when `group` (positional tags with their index normalized to
 /// `0`) renders exactly as `reencoded` (the group's decoded tool or model
 /// encoded at index `0`).

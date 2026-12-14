@@ -261,6 +261,8 @@ pub struct MeshBuilder {
     #[cfg(feature = "port-mapping")]
     try_port_mapping: bool,
     announce_noise_key: bool,
+    /// `None` keeps the core's default.
+    capability_parts: Option<bool>,
     #[cfg(feature = "nat-traversal")]
     auto_direct_upgrade: bool,
 }
@@ -295,6 +297,7 @@ impl MeshBuilder {
             #[cfg(feature = "port-mapping")]
             try_port_mapping: false,
             announce_noise_key: false,
+            capability_parts: None,
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
         })
@@ -541,6 +544,17 @@ impl MeshBuilder {
         self
     }
 
+    /// Announce this node's capabilities as signed entry parts, so a set
+    /// larger than one packet (many tools, inline schemas, hundreds of
+    /// services) reaches peers instead of being refused. Off by default
+    /// in this release; the whole-set announcement still goes out beside
+    /// the parts while it fits one packet, for peers that predate parts.
+    /// See `MeshNodeConfig::capability_parts`.
+    pub fn capability_parts(mut self, enable: bool) -> Self {
+        self.capability_parts = Some(enable);
+        self
+    }
+
     /// Enable the background direct-path upgrade: once a session
     /// to a peer is established via a relay, the mesh
     /// opportunistically re-handshakes over a direct path and
@@ -642,6 +656,9 @@ impl MeshBuilder {
         }
         if self.announce_noise_key {
             config = config.with_announce_noise_key(true);
+        }
+        if let Some(enable) = self.capability_parts {
+            config = config.with_capability_parts(enable);
         }
         #[cfg(feature = "port-mapping")]
         if self.try_port_mapping {

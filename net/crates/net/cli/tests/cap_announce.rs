@@ -433,3 +433,69 @@ fn cap_announce_refuses_an_announcement_over_one_packet() {
         .success();
     assert!(std::fs::read(&out_path).unwrap().len() <= limit);
 }
+
+/// Capability announcement parts, slice 5: `cap announce --parts-dir`
+/// writes the set the witness above refuses — one file per signed part,
+/// one full era — and every part decodes, belongs to the same era and
+/// origin, and verifies under the operator's key.
+#[test]
+fn cap_announce_writes_an_over_one_packet_set_as_parts() {
+    use net::adapter::net::identity::EntityId;
+    use net_wire::cap_part::Part;
+
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = generate_identity(&dir);
+    let parts_dir = dir.path().join("parts");
+
+    let mut command = Command::cargo_bin("net-mesh").unwrap();
+    command
+        .args(["cap", "announce"])
+        .arg("--key")
+        .arg(&key_path);
+    for i in 0..40 {
+        command.args(["--tag", &format!("slice0.big.{i:02}.{}", "x".repeat(220))]);
+    }
+    command
+        .arg("--parts-dir")
+        .arg(&parts_dir)
+        .assert()
+        .success();
+
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&parts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert!(files.len() > 1, "9 KB of tags is more than one part");
+    let mut era = None;
+    for (i, path) in files.iter().enumerate() {
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            format!("part-{i:05}.bin")
+        );
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() <= net_wire::cap_part::MAX_PART_BYTES);
+        let part = Part::decode(&bytes).expect("a well-formed part");
+        assert_eq!(part.header.part_number as usize, i);
+        assert_eq!(part.header.part_count as usize, files.len());
+        assert_eq!(part.header.revision, 0);
+        assert_eq!(*era.get_or_insert(part.header.era), part.header.era);
+        EntityId::from_bytes(part.header.entity_id)
+            .verify_bytes(&part.signing_message(), &part.signature())
+            .expect("signed by the operator's key");
+    }
+
+    // `--out` and `--parts-dir` are two outputs of one announcement.
+    Command::cargo_bin("net-mesh")
+        .unwrap()
+        .args(["cap", "announce"])
+        .arg("--key")
+        .arg(&key_path)
+        .args(["--tag", "x"])
+        .arg("--out")
+        .arg(dir.path().join("a.json"))
+        .arg("--parts-dir")
+        .arg(&parts_dir)
+        .assert()
+        .failure();
+}
