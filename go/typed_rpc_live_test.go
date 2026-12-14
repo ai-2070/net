@@ -442,3 +442,31 @@ func TestTypedRpcLive_TypedCallCtxCancelReturnsContextCanceled(t *testing.T) {
 		t.Fatal("TypedCall did not return after cancel()")
 	}
 }
+
+// Bug audit 2026-11-14 GRPC-06: a positive HandlerTimeout under a
+// millisecond truncated to 0, which selects the native 60 s default, so a
+// slow handler ran to completion instead of being cut off.
+func TestTypedRpcLive_SubMillisecondHandlerTimeoutIsHonoured(t *testing.T) {
+	_, b, rpcA, rpcB := typedRpcPair(t)
+	h, err := rpcB.Raw().ServeWithOptions("subms.timeout", func(req []byte) ([]byte, error) {
+		time.Sleep(500 * time.Millisecond)
+		return req, nil
+	}, ServeOptions{HandlerTimeout: 500 * time.Microsecond})
+	if err != nil {
+		t.Fatalf("ServeWithOptions: %v", err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	body, err := rpcA.Raw().Call(ctx, b.NodeID(), "subms.timeout", []byte("x"))
+	if err == nil {
+		t.Fatalf("Call = %q, want the handler cut off by its sub-millisecond timeout", body)
+	}
+	if !strings.Contains(err.Error(), "did not respond within 1") {
+		t.Fatalf("err = %v, want the 1 ms handler-timeout error", err)
+	}
+	if got := serveTimeoutMs(500 * time.Microsecond); got != 1 {
+		t.Fatalf("serveTimeoutMs(500µs) = %d, want 1", got)
+	}
+}

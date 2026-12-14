@@ -1759,8 +1759,25 @@ type ServeOptions struct {
 	// N ms" so the in-flight slot doesn't leak. Zero means
 	// "use default" (60s); set to a large value to disable
 	// effectively (not recommended — a stuck handler holds a
-	// runtime worker indefinitely).
+	// runtime worker indefinitely). A positive value is rounded up
+	// to whole milliseconds, so a sub-millisecond timeout is 1 ms,
+	// never the default.
 	HandlerTimeout time.Duration
+}
+
+// serveTimeoutMs converts ServeOptions.HandlerTimeout to the native
+// millisecond cap, where 0 selects the 60 s default. A positive timeout
+// under a millisecond rounds UP to 1 ms: truncating it to 0 swapped a
+// short cap for the default (bug audit 2026-11-14 GRPC-06).
+func serveTimeoutMs(d time.Duration) uint64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := d.Milliseconds()
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	return uint64(ms)
 }
 
 // Serve registers `handler` for `service` with binding defaults.
@@ -1797,14 +1814,7 @@ func (r *MeshRpc) ServeWithOptions(service string, handler Handler, opts ServeOp
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
 
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 
 	var outErr *C.char
 	var handle *C.ServeHandleC
@@ -2874,14 +2884,7 @@ func (r *MeshRpc) ServeStreamingWithOptions(service string, handler StreamingHan
 	handlerRegistry.Store(hID, handler)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
@@ -2928,14 +2931,7 @@ func (r *MeshRpc) ServeClientStreamWithOptions(service string, handler ClientStr
 	handlerRegistry.Store(hID, handler)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
@@ -2979,14 +2975,7 @@ func (r *MeshRpc) ServeDuplexWithOptions(service string, handler DuplexHandler, 
 	handlerRegistry.Store(hID, handler)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
