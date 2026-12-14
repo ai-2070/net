@@ -110,30 +110,59 @@ def _to_dict(event: Any) -> dict:
         # dataclasses, which `dict(__dict__)` did not.
         return dataclasses.asdict(event)
     elif hasattr(event, "__dict__"):
-        return dict(event.__dict__)
+        # A class can declare slots AND `__dict__`; its fields are both.
+        fields = _slot_fields(event)
+        fields.update(event.__dict__)
+        return fields
     elif isinstance(event, _JSON_SCALARS) or isinstance(event, (list, tuple)):
         return {"_value": list(event) if isinstance(event, tuple) else event}
     elif hasattr(type(event), "__slots__"):
         # Plain (non-dataclass) slotted class. Same failure mode as
         # above; gather the declared slots instead of guessing.
-        slots: dict[str, Any] = {}
-        for cls in type(event).__mro__:
-            declared = getattr(cls, "__slots__", ())
-            # `__slots__ = "name"` declares ONE slot; iterating the string
-            # walked it character by character and the event serialized as
-            # `{}` (cubic review of PR #1228).
-            if isinstance(declared, str):
-                declared = (declared,)
-            for slot in declared:
-                if slot not in slots and hasattr(event, slot):
-                    slots[slot] = getattr(event, slot)
-        return slots
+        return _slot_fields(event)
     else:
         raise TypeError(
             f"cannot serialize {type(event).__name__} to a channel event: "
             "pass a dict, a dataclass, a Pydantic model, or an object with "
             "__dict__/__slots__"
         )
+
+
+# Slots Python synthesizes rather than fields the class declared.
+_SYNTHETIC_SLOTS = frozenset({"__dict__", "__weakref__"})
+
+
+def _slot_fields(event: Any) -> dict:
+    """The values of the slots `event`'s classes declare.
+
+    Each class's own declaration is read (not an inherited `__slots__`
+    attribute), so a private `__name` slot is looked up under the name
+    Python mangled it to in THAT class (`_Class__name`) and reported under
+    its declared name. `__dict__` and `__weakref__` are skipped: they are
+    not fields, and a live weak reference is not JSON (bug audit
+    2026-11-14 SDK-04). An unset slot is left out.
+    """
+    fields: dict[str, Any] = {}
+    for cls in type(event).__mro__:
+        declared = cls.__dict__.get("__slots__", ())
+        # `__slots__ = "name"` declares ONE slot; iterating the string
+        # walked it character by character and the event serialized as
+        # `{}` (cubic review of PR #1228).
+        if isinstance(declared, str):
+            declared = (declared,)
+        for slot in declared:
+            if slot in _SYNTHETIC_SLOTS or slot in fields:
+                continue
+            attr = slot
+            if slot.startswith("__") and not slot.endswith("__"):
+                owner = cls.__name__.lstrip("_")
+                if owner:  # a name of only underscores is not mangled
+                    attr = f"_{owner}{slot}"
+            try:
+                fields[slot] = getattr(event, attr)
+            except AttributeError:
+                continue
+    return fields
 
 
 def _channel_payload(event: Any) -> dict:
