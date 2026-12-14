@@ -28574,7 +28574,20 @@ impl MeshNode {
             // configured value is 0 and the mapper could not point at the
             // socket the OS allocated (NAT-03).
             let internal_port = self.local_addr().port();
-            let bind_ip = self.local_addr().ip();
+            // A `::` socket receives IPv4 only when it is dual-stack
+            // (IPV6_V6ONLY off); then it is mapped like `0.0.0.0`, and a
+            // v6-only one is not mapped at all (NAT-04 review).
+            let bind_ip = match self.local_addr().ip() {
+                std::net::IpAddr::V6(v6)
+                    if v6.is_unspecified()
+                        && socket2::SockRef::from(self.socket.socket())
+                            .only_v6()
+                            .is_ok_and(|v6_only| !v6_only) =>
+                {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                }
+                ip => ip,
+            };
             let renewal = self.traversal_config.port_mapping_renewal;
             Some(tokio::spawn(async move {
                 // NAT-04: map the interface the socket is bound to. A

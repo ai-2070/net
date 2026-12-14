@@ -319,18 +319,23 @@ pub async fn sequential_mapper_from_os_for(
 /// Where a mapping for a socket bound to some address should point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LanSource {
-    /// Bound to a wildcard: any interface works, so take the one the
-    /// default route uses.
+    /// Bound to the IPv4 wildcard: any interface works, so take the one
+    /// the default route uses.
     DefaultRoute,
     /// Bound to this concrete IPv4: the mapping must point here.
     Bound(Ipv4Addr),
     /// Bound to an address no IPv4 gateway can forward to (loopback,
-    /// link-local or a concrete IPv6).
+    /// link-local, a concrete IPv6, or the IPv6 wildcard `::`).
     Unmappable,
 }
 
 pub(crate) fn lan_source_for_bind(bind_ip: IpAddr) -> LanSource {
-    if bind_ip.is_unspecified() {
+    // Only the IPv4 wildcard means "any IPv4 interface". `::` is the IPv6
+    // wildcard: whether it also receives IPv4 depends on the socket's
+    // IPV6_V6ONLY (off by default on Linux, on by default on Windows and
+    // the BSDs), which this address cannot tell. A caller that knows its
+    // `::` socket is dual-stack passes `0.0.0.0` instead (NAT-04 review).
+    if matches!(bind_ip, IpAddr::V4(v4) if v4.is_unspecified()) {
         return LanSource::DefaultRoute;
     }
     match bind_ip {
@@ -340,10 +345,12 @@ pub(crate) fn lan_source_for_bind(bind_ip: IpAddr) -> LanSource {
 }
 
 /// [`sequential_mapper_from_os_for`] for a socket bound to `bind_ip`
-/// (NAT-04). A wildcard bind keeps the default-route choice; a concrete
-/// IPv4 bind maps that address ([`SequentialMapper::new_for_bound`]);
-/// a loopback, link-local or concrete IPv6 bind returns `None`, since
-/// no gateway can forward to it.
+/// (NAT-04). The IPv4 wildcard `0.0.0.0` keeps the default-route choice;
+/// a concrete IPv4 bind maps that address
+/// ([`SequentialMapper::new_for_bound`]); a loopback, link-local or IPv6
+/// bind (the `::` wildcard included) returns `None`, since no IPv4
+/// gateway can forward to it. A caller whose `::` socket is dual-stack
+/// should pass `0.0.0.0`.
 pub async fn sequential_mapper_for_bind(
     bind_ip: IpAddr,
     transport: super::MapTransport,
@@ -418,6 +425,9 @@ mod tests {
             LanSource::DefaultRoute
         );
         for unmappable in [
+            // The IPv6 wildcard may be v6-only (NAT-04 review): the
+            // dual-stack decision is the caller's, not the address's.
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
             "2001:db8::1".parse().unwrap(),
