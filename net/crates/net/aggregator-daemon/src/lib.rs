@@ -780,6 +780,7 @@ impl AggregatorSpec {
         for kind in &group_cfg.fold_kinds {
             check_known_fold_kind(*kind, &group_cfg.name)?;
         }
+        check_no_duplicate_fold_kinds(&group_cfg.fold_kinds, &group_cfg.name)?;
         let group_seed = match &group_cfg.group_seed {
             Some(s) => decode_seed(s).map_err(|e| DaemonError::GroupSeedInvalid {
                 name: group_cfg.name.clone(),
@@ -854,6 +855,26 @@ fn check_known_fold_kind(kind: u16, name: &str) -> Result<(), DaemonError> {
             ),
         }),
     }
+}
+
+/// Refuse a fold-kind list that names a kind twice.
+///
+/// BUG_AUDIT_2026_11_14 AGDA-03: duplicates were accepted, the daemon
+/// config deduplicated them (`AggregatorConfig::with_fold_kind`), and
+/// Scale compared that deduplicated live list with the template's raw
+/// one, so scaling a group spawned from `fold_kinds = [1, 1]` with the
+/// same template failed with "fold_kinds differ". Refused at load for
+/// templates and static groups alike.
+fn check_no_duplicate_fold_kinds(kinds: &[u16], name: &str) -> Result<(), DaemonError> {
+    for (i, kind) in kinds.iter().enumerate() {
+        if kinds[..i].contains(kind) {
+            return Err(DaemonError::AggregatorConfig {
+                name: name.to_string(),
+                error: format!("fold_kinds lists {kind:#06x} more than once"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Shared lifecycle-spawn + register-with-monitor path used by
@@ -993,6 +1014,7 @@ fn validate_template(tpl: &TemplateConfig, mesh: &Arc<MeshNode>) -> Result<(), D
     for kind in &tpl.fold_kinds {
         check_known_fold_kind(*kind, &tpl.name)?;
     }
+    check_no_duplicate_fold_kinds(&tpl.fold_kinds, &tpl.name)?;
     // Dry-build the AggregatorConfig + AggregatorDaemon::new to
     // catch anything the field-wise checks miss. The throwaway
     // daemon is dropped before returning; `new` doesn't mutate
@@ -1649,6 +1671,31 @@ psk_hex = \"{SENTINEL}\" trailing
             other => panic!("expected AggregatorConfig, got {other:?}"),
         }
         assert!(AggregatorSpec::from_group(&group(vec![1]), global_scope()).is_ok());
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-03: a fold kind listed twice is refused
+    /// at load, for templates and static groups, rather than accepted and
+    /// then failing every Scale with "fold_kinds differ".
+    #[tokio::test]
+    async fn duplicate_fold_kinds_are_refused_at_load() {
+        let tpl = TemplateConfig {
+            name: "dup".into(),
+            source_subnet: "3.7".into(),
+            fold_kinds: vec![1, 1],
+            summary_interval_ms: 50,
+        };
+        let mesh = test_mesh().await;
+        match validate_template(&tpl, &mesh) {
+            Err(DaemonError::AggregatorConfig { name, error }) => {
+                assert_eq!(name, "dup");
+                assert!(error.contains("more than once"), "msg was: {error}");
+            }
+            other => panic!("expected AggregatorConfig, got {other:?}"),
+        }
+        assert!(matches!(
+            AggregatorSpec::from_group(&group(vec![1, 1]), global_scope()),
+            Err(DaemonError::AggregatorConfig { .. })
+        ));
     }
 
     #[tokio::test]
