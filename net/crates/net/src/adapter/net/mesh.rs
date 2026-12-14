@@ -27613,14 +27613,18 @@ impl MeshNode {
     /// it. Everything else — application streams, unacked reliable
     /// data — still defers, which is the C3 decision
     /// `attempt_direct_upgrade` makes.
+    ///
+    /// NRTC-04: this is the shared control-aware gate. RTC used to
+    /// exclude only its own `0x0D02` stream, so the stream state an
+    /// ordinary capability announcement (or identity proof, subnet
+    /// admission, ...) leaves behind made the incumbent "busy" and
+    /// refused the upgrade for as long as control traffic flowed. Every
+    /// control subprotocol stream is excluded, as for the ordinary
+    /// re-handshake gate; unacked reliable data and application
+    /// streams still defer.
     #[cfg(feature = "webrtc")]
     fn session_is_busy(info: &PeerInfo) -> bool {
-        let signalling_stream = super::rtc::SUBPROTOCOL_RTC_SIGNAL as u64;
-        info.session
-            .stream_ids()
-            .iter()
-            .any(|id| *id != signalling_stream)
-            || info.session.has_unacked()
+        session_is_busy(&info.session)
     }
 
     /// Take the install fence for this endpoint (R3-E, H2).
@@ -73519,7 +73523,23 @@ impl super::behavior::gang::QuorumTransport for MeshNode {
 #[cfg(all(test, feature = "webrtc"))]
 mod rtc_signal_budget_tests {
     use super::*;
+    use crate::adapter::net::crypto::{NoiseHandshake, SessionKeys, StaticKeypair};
     use std::net::SocketAddr;
+
+    fn make_session_keys() -> (SessionKeys, SessionKeys) {
+        let psk = [0x42u8; 32];
+        let responder_kp = StaticKeypair::generate();
+        let mut initiator = NoiseHandshake::initiator(&psk, &responder_kp.public).unwrap();
+        let mut responder = NoiseHandshake::responder(&psk, &responder_kp).unwrap();
+        let msg1 = initiator.write_message(&[]).unwrap();
+        responder.read_message(&msg1).unwrap();
+        let msg2 = responder.write_message(&[]).unwrap();
+        initiator.read_message(&msg2).unwrap();
+        (
+            initiator.into_session_keys().unwrap(),
+            responder.into_session_keys().unwrap(),
+        )
+    }
 
     async fn rtc_node() -> Arc<MeshNode> {
         let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
@@ -73602,6 +73622,37 @@ mod rtc_signal_budget_tests {
             node.rtc_dialogs.lock().await.open_for(peer),
             0,
             "no engine dialog may be allocated for an offer that cannot correlate"
+        );
+    }
+
+    /// NRTC-04: the RTC upgrade's busy gate excluded only its own
+    /// signalling stream, so the stream state a capability
+    /// announcement leaves behind made an otherwise idle incumbent
+    /// "busy" and refused the upgrade. Control streams alone are not
+    /// application state; an application stream still is.
+    #[tokio::test]
+    async fn control_streams_alone_do_not_make_the_rtc_incumbent_busy() {
+        let node = rtc_node().await;
+        let peer = 0x0FFE_0000_0000_0003u64;
+        let (keys, _) = make_session_keys();
+        node.install_direct(
+            peer,
+            PeerAddr::Udp("10.3.3.3:9100".parse().unwrap()),
+            keys,
+            None,
+            None,
+        );
+        let info = node.peers.get(&peer).expect("installed");
+        // Capability announcements ride stream 0x0C00.
+        drop(info.session.get_or_create_stream(0x0C00));
+        assert!(
+            !MeshNode::session_is_busy(&info),
+            "a control-plane stream is not application state"
+        );
+        drop(info.session.get_or_create_stream(0x7777));
+        assert!(
+            MeshNode::session_is_busy(&info),
+            "an application stream still defers the upgrade"
         );
     }
 }
