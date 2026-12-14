@@ -101,6 +101,12 @@ const STORE_INFLIGHT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 /// file use the parallelism a directory of small files already gets.
 pub const MAX_CHUNKS_IN_FLIGHT_PER_FILE: usize = 8;
 
+/// The largest directory manifest [`fetch_dir`] materializes (BLOB-11).
+/// The manifest is fetched whole into memory before it is decoded, so a
+/// reference advertising more is refused before anything is requested.
+/// 64 MiB holds a manifest of several hundred thousand entries.
+pub const MAX_DIR_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How many times a chunk fetch is attempted before the directory fetch
 /// fails. Chunks are content-addressed, so a retry is always safe; it
 /// rides out a holder that gave up on one stream under backpressure.
@@ -653,6 +659,14 @@ pub async fn fetch_dir_with(
     dest: &Path,
     options: FetchDirOptions,
 ) -> Result<DirStats, DirError> {
+    // BLOB-11: bounded before anything is fetched or allocated.
+    if manifest_ref.size() > MAX_DIR_MANIFEST_BYTES {
+        return Err(DirError::Manifest(format!(
+            "the directory manifest advertises {} bytes; at most {MAX_DIR_MANIFEST_BYTES} are \
+             fetched",
+            manifest_ref.size()
+        )));
+    }
     let manifest_bytes = transfer_fetch_blob(node, source, manifest_ref).await?;
     let manifest = DirManifest::decode(&manifest_bytes)?;
     check_unique_entry_paths(&manifest.entries)?;
@@ -992,7 +1006,11 @@ async fn transfer_fetch_blob(
     match blob_ref {
         BlobRef::Small { hash, .. } => fetch_chunk_with_retry(node, source, *hash).await,
         BlobRef::Manifest { chunks, .. } => {
-            let mut buf = BytesMut::with_capacity(blob_ref.size() as usize);
+            // BLOB-11: grow with verified bytes. Reserving the advertised
+            // total up front asked the allocator for up to 16 GiB on the
+            // say-so of an unverified reference, before its first chunk
+            // was fetched or checked.
+            let mut buf = BytesMut::with_capacity(initial_blob_capacity(blob_ref.size()));
             for chunk in chunks {
                 let bytes = fetch_chunk_with_retry(node, source, chunk.hash).await?;
                 buf.put_slice(&bytes);
@@ -1003,6 +1021,12 @@ async fn transfer_fetch_blob(
             "dir transfer: BlobRef::Tree not supported by the directory wrapper".into(),
         ))),
     }
+}
+
+/// The buffer reserved before a multi-chunk blob's first chunk arrives:
+/// at most one chunk, whatever the reference advertises (BLOB-11).
+fn initial_blob_capacity(advertised: u64) -> usize {
+    advertised.min(BLOB_CHUNK_SIZE_BYTES) as usize
 }
 
 /// Fetch one chunk, attempting it up to [`CHUNK_FETCH_ATTEMPTS`] times
@@ -1482,6 +1506,47 @@ fn hex(hash: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BLOB-11: an unverified reference's advertised size is never
+    /// reserved up front, and a directory manifest larger than the bound
+    /// is refused before any fetch.
+    #[tokio::test]
+    async fn an_advertised_manifest_size_is_not_trusted_before_verification() {
+        assert_eq!(
+            initial_blob_capacity(16 * 1024 * 1024 * 1024),
+            BLOB_CHUNK_SIZE_BYTES as usize
+        );
+        assert_eq!(initial_blob_capacity(10), 10);
+
+        let chunk = ChunkRef {
+            hash: [0xB1; 32],
+            size: BLOB_CHUNK_SIZE_BYTES as u32,
+        };
+        let count = (MAX_DIR_MANIFEST_BYTES / BLOB_CHUNK_SIZE_BYTES) as usize + 1;
+        let huge = BlobRef::manifest("mesh://huge", Encoding::Replicated, vec![chunk; count])
+            .expect("a well-formed reference");
+        assert!(huge.size() > MAX_DIR_MANIFEST_BYTES);
+        let node = Arc::new(
+            MeshNode::new(
+                crate::adapter::net::identity::EntityKeypair::generate(),
+                crate::adapter::net::MeshNodeConfig::new(
+                    "127.0.0.1:0".parse().unwrap(),
+                    [0x11; 32],
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        let dest = std::env::temp_dir().join(format!("blob11-{}", std::process::id()));
+        let err = fetch_dir_with(&node, 0xB11, &huge, &dest, FetchDirOptions::default())
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(err, DirError::Manifest(ref m) if m.contains("advertises")),
+            "{err}"
+        );
+        assert!(!dest.exists());
+    }
 
     /// SEC-04 / LINUX-01. `DirEntry::File.mode` is whatever the
     /// manifest publisher wrote, and it used to reach
