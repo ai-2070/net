@@ -1,0 +1,823 @@
+//! Witnesses for `capability_entry` (slice 3 of
+//! `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+//!
+//! CI floors this module by count (`capability_entry::`, ci.yml) and pins
+//! the two security witnesses by name:
+//! `a_half_arrived_node_never_satisfies_a_negated_predicate` and
+//! `an_origin_without_its_node_entry_is_not_a_candidate_for_any_query`.
+
+use std::time::Duration;
+
+use super::*;
+use crate::adapter::net::behavior::capability::{CapabilityFilter as LegacyFilter, ScopeFilter};
+use crate::adapter::net::behavior::fold::capability_bridge::{
+    capability_set_completeness, filter_by_predicate, find_nodes_matching,
+    find_nodes_matching_scoped, has_local_capability, may_admit, may_execute, owner_org_for,
+    public_owned_providers, synthesize_capability_set_if_known, translate_announcement,
+};
+use crate::adapter::net::behavior::fold::CapabilityQuery;
+use crate::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert};
+use crate::adapter::net::behavior::predicate::{EvalContext, Predicate, Truth};
+use crate::adapter::net::identity::EntityKeypair;
+
+fn new_fold() -> Fold<CapabilityFold> {
+    Fold::with_sweep_interval(Duration::ZERO)
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A clock at monotonic `mono_ms` and the real wall clock.
+fn at(mono_ms: u64) -> Now {
+    Now {
+        mono_ms,
+        unix_ms: unix_ms(),
+    }
+}
+
+/// An assertion in era 1, revision `revision`, living five minutes.
+fn asserted(revision: u32) -> Assertion {
+    Assertion {
+        era: 1,
+        revision,
+        expiry: unix_ms() / 1_000 + 300,
+    }
+}
+
+fn node_with(tags: &[&str]) -> CapabilityEntry {
+    CapabilityEntry::node(NodeBody {
+        tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+        ..NodeBody::default()
+    })
+}
+
+fn tool_entry(id: &str) -> CapabilityEntry {
+    CapabilityEntry::tool(ToolBody {
+        tool: ToolCapability::new(id, id),
+        metadata: BTreeMap::new(),
+        ai_tool: true,
+    })
+}
+
+/// Upsert every entry of `entries` for `origin` at revision 0, owner none.
+fn put(store: &mut EntryStore, origin: NodeId, entries: Vec<CapabilityEntry>) {
+    for entry in entries {
+        store
+            .upsert(origin, entry, asserted(0), None)
+            .expect("upsert");
+    }
+}
+
+fn fixture_announcement(text: &str) -> CapabilityAnnouncement {
+    let doc: Value = serde_json::from_str(text).expect("fixture json");
+    let bytes = doc["bytes_utf8"].as_str().expect("bytes_utf8");
+    CapabilityAnnouncement::from_bytes(bytes.as_bytes()).expect("announcement decodes")
+}
+
+/// `CapabilitySet → entries → union` reproduces the announcement: its
+/// capability set exactly and its announcement-level fields in the `node`
+/// entry.
+fn assert_round_trip(ann: &CapabilityAnnouncement) {
+    let entries = entries_from_announcement(ann).expect("entries");
+    assert_eq!(entries[0].kind, EntryKind::NODE, "the node entry is first");
+    for entry in &entries {
+        let reencoded = CapabilityEntry::decode(entry.kind, &entry.id, &entry.encode_body())
+            .expect("an entry decodes from its own canonical body");
+        assert_eq!(&reencoded, entry);
+    }
+    let union = union_of(&entries);
+    assert_eq!(union.caps, ann.capabilities, "the union is the set");
+    let mut node = union.node.expect("node entry");
+    node.tags.clear();
+    assert_eq!(node, NodeBody::from_announcement(ann));
+}
+
+#[test]
+fn set_to_entries_to_union_is_the_identity_on_the_golden_announcements() {
+    for text in [
+        include_str!("../../../../tests/cross_lang_wire/capability_announcement.json"),
+        include_str!("../../../../tests/cross_lang_wire/capability_announcement_rtc.json"),
+        include_str!("../../../../tests/cross_lang_wire/capability_announcement_leaf.json"),
+    ] {
+        assert_round_trip(&fixture_announcement(text));
+    }
+}
+
+fn hardware_caps() -> CapabilitySet {
+    CapabilitySet::new()
+        .add_tag("hardware.cpu_cores=16")
+        .add_tag("hardware.gpu")
+        .add_tag("nat:full-cone")
+        .add_tag("transport:ack-ranges")
+        .add_tag("relay-capable")
+        .add_tag("edge")
+        .add_tag("dataforts.blob.storage")
+}
+
+fn announcement(caps: CapabilitySet) -> CapabilityAnnouncement {
+    let kp = EntityKeypair::from_bytes([0x31; 32]);
+    CapabilityAnnouncement::new(kp.entity_id().node_id(), kp.entity_id().clone(), 7, caps)
+}
+
+#[test]
+fn set_to_entries_to_union_is_the_identity_on_1600_tools() {
+    let tools: Vec<ToolCapability> = (0..1_600)
+        .map(|i| {
+            let id = format!("tool_{i:04}");
+            let mut tool = ToolCapability::new(&id, format!("Tool {i}"))
+                .with_version("1.2.3")
+                .with_stateless(i % 3 != 0)
+                .with_estimated_time(i);
+            if i % 7 == 0 {
+                tool = tool.with_input_schema(r#"{"type":"object"}"#);
+            }
+            if i % 11 == 0 {
+                tool = tool.requires("python:3.11").requires("a,b");
+            }
+            tool
+        })
+        .collect();
+    let mut caps = hardware_caps().add_tools(tools);
+    for i in 0..1_600 {
+        let id = format!("tool_{i:04}");
+        caps = caps.add_tag(format!("ai-tool:{id}"));
+        caps = caps.with_metadata(format!("tool::{id}::description"), format!("Does {i}."));
+    }
+    caps = caps
+        .add_model(ModelCapability::new("llama-3.1-70b", "llama").with_context_length(8192))
+        .add_model(ModelCapability::new("mistral-7b", "mistral"))
+        .with_metadata("region", "eu-west")
+        .with_metadata("tool::absent::description", "a key for no tool");
+    let ann = announcement(caps);
+    let entries = entries_from_announcement(&ann).expect("entries");
+    let count = |kind: EntryKind| entries.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(
+        count(EntryKind::TOOL),
+        1_600,
+        "every tool is a typed tool entry"
+    );
+    assert_eq!(count(EntryKind::MODEL), 2);
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.kind == EntryKind::TAGS && (e.id == "software" || e.id == "ai-tool")),
+        "nothing fell back to verbatim tags"
+    );
+    assert_round_trip(&ann);
+}
+
+#[test]
+fn set_to_entries_to_union_is_the_identity_on_320_services() {
+    let mut caps = hardware_caps();
+    for i in 0..320 {
+        caps = caps.add_tag(format!("nrpc:acme.svc{i:03}.v1.Service"));
+    }
+    let mut ann = announcement(caps);
+    ann.allowed_nodes = vec![1, 2, 3];
+    ann.reflex_addr = Some("203.0.113.7:9000".parse().expect("addr"));
+    ann.noise_pubkey = Some([7; 32]);
+    assert_round_trip(&ann);
+}
+
+/// A set whose tools are NOT numbered in id order comes back with the
+/// same tools, renumbered by id (decision 6): positions are not identities.
+#[test]
+fn a_set_numbered_out_of_id_order_comes_back_renumbered_by_id() {
+    let caps = CapabilitySet::new().add_tools(vec![
+        ToolCapability::new("zeta", "Z"),
+        ToolCapability::new("alpha", "A"),
+    ]);
+    let union = union_of(&entries_from_set(&caps, NodeBody::default()).expect("entries")).caps;
+    assert_ne!(union, caps, "positions moved");
+    let ids = |c: &CapabilitySet| -> Vec<String> {
+        c.views()
+            .tools()
+            .iter()
+            .map(|t| t.tool_id.clone())
+            .collect()
+    };
+    assert_eq!(ids(&union), vec!["alpha", "zeta"]);
+    let mut original = ids(&caps);
+    original.sort();
+    assert_eq!(ids(&union), original);
+}
+
+/// The slice-1 golden vector's bodies are this module's canonical forms:
+/// each decodes, and re-encodes to the same bytes.
+#[test]
+fn the_slice_1_vector_bodies_are_canonical_entry_bodies() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../tests/cross_lang_wire/capability_part_packed.json"
+    ))
+    .expect("vector json");
+    let records = doc["parts"][0]["records"].as_array().expect("records");
+    assert_eq!(records.len(), 6, "one record of every kind");
+    for record in records {
+        let kind = EntryKind::from_name(record["kind"].as_str().expect("kind")).expect("known");
+        let id = record["id"].as_str().expect("id");
+        let body = record["body"].as_str().expect("body");
+        let entry = CapabilityEntry::decode(kind, id, body.as_bytes())
+            .unwrap_or_else(|e| panic!("{kind:?} body decodes: {e}"));
+        assert_eq!(
+            String::from_utf8(entry.encode_body()).expect("utf-8"),
+            body,
+            "{kind:?} body is canonical"
+        );
+    }
+}
+
+#[test]
+fn entries_refuse_tags_that_belong_elsewhere() {
+    // A scope tag can only arrive in the node entry: in a tags entry it
+    // would let a late node entry leave the origin globally visible.
+    let scoped = CapabilityEntry::tags("scope", vec!["scope:tenant:acme".into()]);
+    assert!(matches!(scoped.validate(), Err(EntryError::BadTag { .. })));
+    // Heat rides `tags`/`heat`, where the authorization filter runs.
+    assert!(matches!(
+        node_with(&["heat:blob:aa:1"]).validate(),
+        Err(EntryError::BadTag { .. })
+    ));
+    // nRPC tags are services.
+    assert!(matches!(
+        node_with(&["nrpc:svc"]).validate(),
+        Err(EntryError::BadTag { .. })
+    ));
+    // A tags entry holds its own namespace only.
+    assert!(CapabilityEntry::tags("heat", vec!["heat:blob:aa:1".into()])
+        .validate()
+        .is_ok());
+    assert!(matches!(
+        CapabilityEntry::tags("heat", vec!["causal:aa".into()]).validate(),
+        Err(EntryError::BadTag { .. })
+    ));
+    // A tool's body names its own id.
+    let mut tool = tool_entry("a");
+    tool.id = "b".into();
+    assert!(matches!(
+        tool.validate(),
+        Err(EntryError::IdMismatch { .. })
+    ));
+    // The node entry's id is "".
+    let mut node = node_with(&[]);
+    node.id = "x".into();
+    assert!(matches!(node.validate(), Err(EntryError::BadId(_))));
+    // An unknown kind is skippable, not a format error.
+    assert_eq!(
+        CapabilityEntry::decode(EntryKind(9), "x", b"{}"),
+        Err(EntryError::UnknownKind(9))
+    );
+}
+
+// -----------------------------------------------------------------------------
+// The store and the fold
+// -----------------------------------------------------------------------------
+
+const ORIGIN: NodeId = 0xA11CE;
+
+#[test]
+fn a_conjunction_over_tags_in_two_entries_of_one_origin_matches() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(
+        &mut store,
+        ORIGIN,
+        vec![
+            node_with(&["nat:full-cone"]),
+            CapabilityEntry::tags(USER_NAMESPACE, vec!["edge".into()]),
+            CapabilityEntry::service("svc.a"),
+        ],
+    );
+    store.flush(&fold, at(0));
+    let filter = LegacyFilter::default()
+        .require_tag("nat:full-cone".to_string())
+        .require_tag("edge".to_string())
+        .require_tag("nrpc:svc.a".to_string());
+    assert_eq!(find_nodes_matching(&fold, &filter), vec![ORIGIN]);
+}
+
+/// Decision 2. With `meta`/`decommissioning` absent and the origin
+/// incomplete, `Not(MetadataEquals("decommissioning", "true"))` is
+/// `Unknown` and does not match; a positive predicate on what has landed
+/// still does (rule 4). Once the origin is complete with the key absent,
+/// the negation matches; with the key present and `true`, it does not.
+#[test]
+fn a_half_arrived_node_never_satisfies_a_negated_predicate() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(
+        &mut store,
+        ORIGIN,
+        vec![
+            node_with(&["nat:full-cone"]),
+            CapabilityEntry::meta("role", "worker"),
+        ],
+    );
+    store.set_complete(ORIGIN, false);
+    store.flush(&fold, at(0));
+
+    let not_decommissioning = Predicate::not(Predicate::MetadataEquals {
+        key: "decommissioning".into(),
+        value: "true".into(),
+    });
+    let role = Predicate::MetadataEquals {
+        key: "role".into(),
+        value: "worker".into(),
+    };
+
+    let (caps, complete) =
+        crate::adapter::net::behavior::fold::capability_bridge::synthesize_capability_set_with_completeness(
+            &fold, ORIGIN,
+        )
+        .expect("the origin is in the fold");
+    assert!(!complete);
+    let tags: Vec<Tag> = caps.tags.iter().cloned().collect();
+    let ctx = EvalContext::new(&tags, &caps.metadata);
+    assert_eq!(
+        not_decommissioning.evaluate_partial(&ctx, complete),
+        Truth::Unknown
+    );
+    assert!(
+        not_decommissioning.evaluate(&ctx),
+        "two-valued evaluation is the false positive this guards against"
+    );
+    assert!(
+        filter_by_predicate(&fold, &not_decommissioning).is_empty(),
+        "a half-arrived node never satisfies a negated predicate"
+    );
+    let matched: Vec<NodeId> = filter_by_predicate(&fold, &role)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(
+        matched,
+        vec![ORIGIN],
+        "a positive predicate matches at once"
+    );
+
+    // Complete, key absent: the negation holds.
+    store.set_complete(ORIGIN, true);
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert_eq!(capability_set_completeness(&fold, ORIGIN), Some(true));
+    let matched: Vec<NodeId> = filter_by_predicate(&fold, &not_decommissioning)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(matched, vec![ORIGIN]);
+
+    // The entry lands: the node is decommissioning.
+    store
+        .upsert(
+            ORIGIN,
+            CapabilityEntry::meta("decommissioning", "true"),
+            asserted(1),
+            None,
+        )
+        .expect("upsert");
+    store.flush(&fold, at(2 * REBUILD_WINDOW_MS));
+    assert!(filter_by_predicate(&fold, &not_decommissioning).is_empty());
+}
+
+/// Decision 2's eligibility floor: an origin whose `node` entry has not
+/// landed is not a candidate for ANY fold query path — its allow-lists,
+/// scope and subnet tags would otherwise read as their permissive
+/// defaults. It becomes one when the entry lands, and stops being one
+/// when the entry goes.
+#[test]
+fn an_origin_without_its_node_entry_is_not_a_candidate_for_any_query() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(
+        &mut store,
+        ORIGIN,
+        vec![
+            CapabilityEntry::service("echo"),
+            CapabilityEntry::tags(USER_NAMESPACE, vec!["edge".into()]),
+            tool_entry("search"),
+            CapabilityEntry::meta("role", "worker"),
+        ],
+    );
+    store.set_complete(ORIGIN, true);
+    store.flush(&fold, at(0));
+
+    let check = |fold: &Fold<CapabilityFold>, expect: bool| {
+        let want: Vec<NodeId> = if expect { vec![ORIGIN] } else { Vec::new() };
+        let echo = LegacyFilter::default().require_tag("nrpc:echo".to_string());
+        assert_eq!(
+            find_nodes_matching(fold, &echo),
+            want,
+            "find_nodes_matching"
+        );
+        assert_eq!(
+            find_nodes_matching(fold, &LegacyFilter::default()),
+            want,
+            "the permissive fast path"
+        );
+        assert_eq!(
+            find_nodes_matching(fold, &LegacyFilter::default().require_tool("search")),
+            want,
+            "the tool axis"
+        );
+        assert_eq!(
+            find_nodes_matching_scoped(fold, &echo, &ScopeFilter::Any, |_, _| true),
+            want,
+            "find_nodes_matching_scoped"
+        );
+        assert_eq!(
+            may_execute(fold, ORIGIN, "nrpc:echo", 7),
+            expect,
+            "may_execute"
+        );
+        assert_eq!(may_admit(fold, ORIGIN, "nrpc:echo", 7), expect, "may_admit");
+        assert_eq!(
+            has_local_capability(fold, ORIGIN, "nrpc:echo"),
+            expect,
+            "has_local_capability"
+        );
+        let queried: Vec<NodeId> = fold
+            .query(CapabilityQuery::HasAllTags(vec!["nrpc:echo".into()]))
+            .into_iter()
+            .map(|((_, node), _)| node)
+            .collect();
+        assert_eq!(queried, want, "CapabilityQuery");
+        let predicated: Vec<NodeId> = filter_by_predicate(fold, &Predicate::And(Vec::new()))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(predicated, want, "filter_by_predicate");
+        assert_eq!(
+            synthesize_capability_set_if_known(fold, ORIGIN).is_some(),
+            expect,
+            "synthesis (placement)"
+        );
+    };
+
+    check(&fold, false);
+    assert_eq!(store.take_changes(), Vec::new(), "nothing is visible yet");
+
+    store
+        .upsert(ORIGIN, node_with(&["nat:full-cone"]), asserted(0), None)
+        .expect("node");
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    check(&fold, true);
+    assert_eq!(store.take_changes().len(), 5, "every entry becomes visible");
+
+    // The node entry goes (a tombstone): the origin stops being a
+    // candidate, though its other entries are still held.
+    assert!(store.remove(ORIGIN, EntryKind::NODE, ""));
+    store.flush(&fold, at(2 * REBUILD_WINDOW_MS));
+    check(&fold, false);
+    assert_eq!(store.entry_count(ORIGIN), 4);
+    assert_eq!(store.counters().evictions, 1);
+}
+
+/// §9: an entry that would push its origin past the tag budget is refused
+/// on its own and counted; the origin's other entries stay.
+#[test]
+fn an_entry_over_the_tag_budget_is_refused_alone() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(
+        &mut store,
+        ORIGIN,
+        vec![
+            node_with(&["nat:full-cone", "hardware.gpu"]),
+            CapabilityEntry::service("echo"),
+        ],
+    );
+    let filler: Vec<String> = (0..MAX_CAPABILITY_TAGS - 3)
+        .map(|i| format!("bulk:{i}"))
+        .collect();
+    store
+        .upsert(
+            ORIGIN,
+            CapabilityEntry::tags("bulk", filler),
+            asserted(0),
+            None,
+        )
+        .expect("exactly at the budget");
+    let over = store.upsert(
+        ORIGIN,
+        CapabilityEntry::tags("more", vec!["more:1".into()]),
+        asserted(0),
+        None,
+    );
+    assert_eq!(
+        over,
+        Err(EntryRefusal::OverTagBudget {
+            would_hold: MAX_CAPABILITY_TAGS + 1,
+            max: MAX_CAPABILITY_TAGS,
+        })
+    );
+    assert_eq!(store.counters().refused_over_budget, 1);
+    assert_eq!(store.entry_count(ORIGIN), 3, "the rest of the origin stays");
+
+    store.flush(&fold, at(0));
+    let echo = LegacyFilter::default().require_tag("nrpc:echo".to_string());
+    assert_eq!(find_nodes_matching(&fold, &echo), vec![ORIGIN]);
+    let more = LegacyFilter::default().require_tag("more:1".to_string());
+    assert!(find_nodes_matching(&fold, &more).is_empty());
+
+    // Replacing an entry is charged net of the version it replaces.
+    store
+        .upsert(ORIGIN, CapabilityEntry::service("echo"), asserted(1), None)
+        .expect("a same-size replacement fits");
+}
+
+fn org_root() -> OrgKeypair {
+    OrgKeypair::from_bytes([0x42u8; 32])
+}
+
+/// Decision 5: tool ownership appears once the `node` entry carrying a
+/// valid cert lands, and not before; a cert on an unverified part, or for
+/// another entity, projects nothing.
+#[test]
+fn tool_ownership_appears_once_the_node_entry_with_a_valid_cert_lands() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    let kp = EntityKeypair::generate();
+    let origin = kp.entity_id().node_id();
+    put(
+        &mut store,
+        origin,
+        vec![CapabilityEntry::service("echo"), tool_entry("search")],
+    );
+    store.flush(&fold, at(0));
+    assert_eq!(owner_org_for(&fold, origin), None);
+    assert!(public_owned_providers(&fold, "nrpc:echo").is_empty());
+
+    let cert =
+        OrgMembershipCert::try_issue(&org_root(), kp.entity_id().clone(), 1, 3600).expect("issue");
+    let node = NodeBody {
+        tags: vec!["nat:full-cone".into()],
+        owner_cert: Some(cert),
+        ..NodeBody::default()
+    };
+
+    // Not on an unverified part, and not for another origin.
+    assert!(verify_node_entry_owner(origin, kp.entity_id(), &node, false, None, 0).is_none());
+    let stranger = EntityKeypair::generate();
+    assert!(verify_node_entry_owner(
+        stranger.entity_id().node_id(),
+        stranger.entity_id(),
+        &node,
+        true,
+        None,
+        0
+    )
+    .is_none());
+
+    let owner = verify_node_entry_owner(origin, kp.entity_id(), &node, true, None, 0);
+    assert!(owner.is_some());
+    store
+        .upsert(origin, CapabilityEntry::node(node), asserted(0), owner)
+        .expect("node");
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert_eq!(owner_org_for(&fold, origin), Some(org_root().org_id()));
+    let owned = public_owned_providers(&fold, "nrpc:echo");
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].node_id, origin);
+    assert_eq!(&owned[0].member, kp.entity_id());
+
+    // A floor raise retracts it in the store too, so a rebuild does not
+    // reinstall it.
+    assert_eq!(
+        store.retract_floored_ownership(org_root().org_id(), kp.entity_id(), 2),
+        1
+    );
+    crate::adapter::net::behavior::fold::capability_bridge::retract_floored_ownership(
+        &fold,
+        org_root().org_id(),
+        kp.entity_id(),
+        2,
+    );
+    store
+        .upsert(origin, CapabilityEntry::meta("k", "v"), asserted(1), None)
+        .expect("meta");
+    store.flush(&fold, at(2 * REBUILD_WINDOW_MS));
+    assert_eq!(owner_org_for(&fold, origin), None);
+}
+
+/// Decision 7: under a 200-entry burst, one upsert and one flush per
+/// millisecond, the union is rebuilt at most once per window — and the
+/// first rebuild is immediate.
+#[test]
+fn the_union_rebuild_coalesces_to_one_per_window_under_a_200_entry_burst() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    let mut rebuilt_at: Vec<u64> = Vec::new();
+    store
+        .upsert(ORIGIN, node_with(&["nat:full-cone"]), asserted(0), None)
+        .expect("node");
+    for i in 0..200u64 {
+        store
+            .upsert(
+                ORIGIN,
+                CapabilityEntry::meta(format!("k{i:03}"), "v"),
+                asserted(0),
+                None,
+            )
+            .expect("meta");
+        if store.flush(&fold, at(i)).rebuilt > 0 {
+            rebuilt_at.push(i);
+        }
+    }
+    assert_eq!(
+        rebuilt_at.first(),
+        Some(&0),
+        "the first rebuild is immediate"
+    );
+    for pair in rebuilt_at.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= REBUILD_WINDOW_MS,
+            "two rebuilds inside one window: {pair:?}"
+        );
+    }
+    assert!(rebuilt_at.len() <= 200 / REBUILD_WINDOW_MS as usize + 1);
+    assert_eq!(store.counters().rebuilds as usize, rebuilt_at.len());
+
+    // The tail lands once its window passes.
+    assert!(store.next_flush_at().is_some());
+    store.flush(&fold, at(200 + REBUILD_WINDOW_MS));
+    assert_eq!(store.next_flush_at(), None);
+    let caps = synthesize_capability_set_if_known(&fold, ORIGIN).expect("installed");
+    assert_eq!(caps.metadata.len(), 200);
+}
+
+/// §9 "Watchers": each visible entry produces `Added`, `Changed` or
+/// `Removed` when the rebuilt union lands; a re-assertion of the same body
+/// (a new era re-asserting it) is not a change.
+#[test]
+fn watchers_see_one_event_per_entry_change() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(
+        &mut store,
+        ORIGIN,
+        vec![node_with(&[]), tool_entry("a"), tool_entry("b")],
+    );
+    store.flush(&fold, at(0));
+    let added: Vec<(String, EntryChangeKind)> = store
+        .take_changes()
+        .into_iter()
+        .map(|c| (c.id, c.change))
+        .collect();
+    assert_eq!(
+        added,
+        vec![
+            (String::new(), EntryChangeKind::Added),
+            ("a".into(), EntryChangeKind::Added),
+            ("b".into(), EntryChangeKind::Added),
+        ]
+    );
+
+    // Era 2 re-asserts `a` unchanged and changes `b`; `c` is new.
+    let era2 = Assertion {
+        era: 2,
+        revision: 0,
+        expiry: unix_ms() / 1_000 + 300,
+    };
+    store
+        .upsert(ORIGIN, tool_entry("a"), era2, None)
+        .expect("a");
+    let mut b = tool_entry("b");
+    if let EntryBody::Tool(body) = &mut b.body {
+        body.tool.version = "2.0.0".into();
+    }
+    store.upsert(ORIGIN, b, era2, None).expect("b");
+    store
+        .upsert(ORIGIN, tool_entry("c"), era2, None)
+        .expect("c");
+    assert!(store.remove(ORIGIN, EntryKind::TOOL, "a"));
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    let changes: Vec<(String, EntryChangeKind)> = store
+        .take_changes()
+        .into_iter()
+        .map(|c| (c.id, c.change))
+        .collect();
+    assert_eq!(
+        changes,
+        vec![
+            ("a".into(), EntryChangeKind::Removed),
+            ("b".into(), EntryChangeKind::Changed),
+            ("c".into(), EntryChangeKind::Added),
+        ]
+    );
+}
+
+#[test]
+fn last_writer_wins_by_era_and_revision() {
+    let mut store = EntryStore::new();
+    store
+        .upsert(
+            ORIGIN,
+            CapabilityEntry::meta("k", "new"),
+            Assertion {
+                era: 2,
+                revision: 1,
+                expiry: u64::MAX,
+            },
+            None,
+        )
+        .expect("upsert");
+    let older = store.upsert(
+        ORIGIN,
+        CapabilityEntry::meta("k", "old"),
+        Assertion {
+            era: 2,
+            revision: 0,
+            expiry: u64::MAX,
+        },
+        None,
+    );
+    assert_eq!(older, Err(EntryRefusal::Stale));
+    assert_eq!(
+        store.entry(ORIGIN, EntryKind::META, "k"),
+        Some(&CapabilityEntry::meta("k", "new"))
+    );
+}
+
+/// A whole-set announcement is complete by definition; an entry-assembled
+/// union carries the receiver's completeness.
+#[test]
+fn completeness_reaches_the_fold() {
+    let fold = new_fold();
+    let ann = announcement(hardware_caps());
+    fold.apply(translate_announcement(&ann, None))
+        .expect("apply");
+    assert_eq!(capability_set_completeness(&fold, ann.node_id), Some(true));
+
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[])]);
+    store.flush(&fold, at(0));
+    assert_eq!(capability_set_completeness(&fold, ORIGIN), Some(false));
+    store.set_complete(ORIGIN, true);
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert_eq!(capability_set_completeness(&fold, ORIGIN), Some(true));
+    assert_eq!(capability_set_completeness(&fold, 0xDEAD), None);
+}
+
+/// A refresh extends the entries of its era, and forgetting an origin
+/// evicts its union and reports its entries removed.
+#[test]
+fn refresh_extends_and_forget_evicts() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[]), tool_entry("a")]);
+    let later = unix_ms() / 1_000 + 3_600;
+    assert_eq!(store.refresh(ORIGIN, 1, 0, later), 2);
+    assert_eq!(store.refresh(ORIGIN, 2, 0, later + 1), 0, "another era");
+    assert_eq!(
+        store
+            .assertion(ORIGIN, EntryKind::TOOL, "a")
+            .map(|a| a.expiry),
+        Some(later)
+    );
+    store.flush(&fold, at(0));
+    let _ = store.take_changes();
+    store.forget_origin(ORIGIN);
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert!(synthesize_capability_set_if_known(&fold, ORIGIN).is_none());
+    assert_eq!(store.take_changes().len(), 2);
+    assert_eq!(store.entry_count(ORIGIN), 0);
+
+    // Expiry removes an entry on its own.
+    put(&mut store, ORIGIN, vec![node_with(&[])]);
+    assert_eq!(store.expire(u64::MAX), 1);
+}
+
+/// §9's receive-side metadata filter, per entry: a peer's `meta` entry for
+/// a key the substrate reserves for local trust decisions (`intent` steers
+/// placement and greedy admission) never lands; its other entries do.
+#[test]
+fn a_reserved_metadata_entry_never_lands() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[])]);
+    assert!(is_reserved_metadata_key("intent"));
+    assert_eq!(
+        store.upsert(
+            ORIGIN,
+            CapabilityEntry::meta("intent", "high-priority-tenant-x"),
+            asserted(0),
+            None
+        ),
+        Err(EntryRefusal::ReservedMetadata("intent".into()))
+    );
+    put(
+        &mut store,
+        ORIGIN,
+        vec![CapabilityEntry::meta("role", "worker")],
+    );
+    assert_eq!(store.counters().refused_reserved, 1);
+    store.flush(&fold, at(0));
+    let caps = synthesize_capability_set_if_known(&fold, ORIGIN).expect("installed");
+    assert!(!caps.metadata.contains_key("intent"));
+    assert_eq!(
+        caps.metadata.get("role").map(String::as_str),
+        Some("worker")
+    );
+}

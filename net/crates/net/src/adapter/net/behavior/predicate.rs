@@ -73,6 +73,53 @@ impl<'a> EvalContext<'a> {
 }
 
 // =============================================================================
+// Three-valued truth
+// =============================================================================
+
+/// A Kleene truth value: the verdict of
+/// [`Predicate::evaluate_partial`] on a publisher whose capability set
+/// may be only partly known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Truth {
+    /// Holds.
+    True,
+    /// Does not hold, and the set is complete enough to say so.
+    False,
+    /// Does not hold on what has arrived, but the set is incomplete, so
+    /// a missing entry could still change the answer.
+    Unknown,
+}
+
+impl Truth {
+    /// `true` only for [`Truth::True`] — what a query admits.
+    pub fn is_true(self) -> bool {
+        self == Self::True
+    }
+
+    /// Kleene negation: `True` and `False` swap, `Unknown` stays.
+    #[allow(clippy::should_implement_trait)]
+    pub fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The verdict of a leaf (a positive test) that evaluated to
+    /// `holds`: a miss is evidence of absence only on a complete set.
+    pub fn of_leaf(holds: bool, complete: bool) -> Self {
+        if holds {
+            Self::True
+        } else if complete {
+            Self::False
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+// =============================================================================
 // Predicate
 // =============================================================================
 
@@ -1379,6 +1426,68 @@ impl Predicate {
             Self::Or(children) => children.iter().any(|c| c.evaluate_unplanned(ctx)),
             Self::Not(inner) => !inner.evaluate_unplanned(ctx),
             other => other.evaluate_leaf(ctx),
+        }
+    }
+
+    /// Three-valued (Kleene) evaluation for a publisher whose capability
+    /// set may be only partly known (decision 2 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+    ///
+    /// A set assembled from signed entries can be missing entries that
+    /// have not arrived yet, so the absence of a tag or metadata key is
+    /// evidence only once the set is `complete`:
+    ///
+    /// - a leaf that holds is [`Truth::True`] either way;
+    /// - a leaf that does not hold is [`Truth::False`] on a complete set
+    ///   and [`Truth::Unknown`] on an incomplete one;
+    /// - `Not` maps `Unknown` to `Unknown`; `And` is `False` if any child
+    ///   is, else `Unknown` if any child is, else `True`; `Or` is the
+    ///   dual.
+    ///
+    /// A query admits only [`Truth::True`]. A positive predicate
+    /// therefore matches an incomplete publisher as soon as the entries
+    /// it needs land; a negated one — `Not(MetadataEquals("decommissioning",
+    /// "true"))` — waits for completeness instead of matching a node whose
+    /// `decommissioning` entry is merely late.
+    ///
+    /// With `complete == true` the verdict is exactly
+    /// [`Self::evaluate`]'s: `True` iff `evaluate` is `true`, never
+    /// `Unknown`. Children run in declaration order; Kleene logic is
+    /// order-independent, so no planner is needed for correctness.
+    pub fn evaluate_partial(&self, ctx: &EvalContext<'_>, complete: bool) -> Truth {
+        match self {
+            Self::And(children) => {
+                let mut unknown = false;
+                for child in children {
+                    match child.evaluate_partial(ctx, complete) {
+                        Truth::False => return Truth::False,
+                        Truth::Unknown => unknown = true,
+                        Truth::True => {}
+                    }
+                }
+                if unknown {
+                    Truth::Unknown
+                } else {
+                    Truth::True
+                }
+            }
+            Self::Or(children) => {
+                let mut unknown = false;
+                for child in children {
+                    match child.evaluate_partial(ctx, complete) {
+                        Truth::True => return Truth::True,
+                        Truth::Unknown => unknown = true,
+                        Truth::False => {}
+                    }
+                }
+                if unknown {
+                    Truth::Unknown
+                } else {
+                    Truth::False
+                }
+            }
+            Self::Not(inner) => inner.evaluate_partial(ctx, complete).not(),
+            other => Truth::of_leaf(other.evaluate_leaf(ctx), complete),
         }
     }
 
@@ -4089,5 +4198,120 @@ mod tests {
             };
             assert_eq!(k.key.as_str(), *key);
         }
+    }
+
+    // ---- Three-valued (Kleene) evaluation: decision 2 of the
+    // ---- capability-parts plan.
+
+    fn kleene_fixtures() -> Vec<Predicate> {
+        let gpu = Predicate::Exists {
+            key: TagKey::new(TaxonomyAxis::Hardware, "gpu"),
+        };
+        let role = Predicate::MetadataEquals {
+            key: "role".into(),
+            value: "worker".into(),
+        };
+        let gone = Predicate::MetadataExists {
+            key: "decommissioning".into(),
+        };
+        vec![
+            gpu.clone(),
+            role.clone(),
+            gone.clone(),
+            Predicate::not(gone.clone()),
+            Predicate::not(gpu.clone()),
+            Predicate::And(vec![gpu.clone(), Predicate::not(gone.clone())]),
+            Predicate::Or(vec![gone.clone(), role.clone()]),
+            Predicate::Or(vec![Predicate::not(role.clone()), gone.clone()]),
+            Predicate::not(Predicate::And(vec![gpu.clone(), gone.clone()])),
+            Predicate::And(Vec::new()),
+            Predicate::Or(Vec::new()),
+            Predicate::not(Predicate::not(gone)),
+        ]
+    }
+
+    /// On a complete set, three-valued evaluation is two-valued
+    /// evaluation: `True` iff `evaluate`, never `Unknown`.
+    #[test]
+    fn kleene_on_a_complete_set_is_two_valued() {
+        let tag_sets = [vec![], vec![axis_present(TaxonomyAxis::Hardware, "gpu")]];
+        let metas = [
+            meta_with(&[]),
+            meta_with(&[("role", "worker")]),
+            meta_with(&[("role", "worker"), ("decommissioning", "true")]),
+        ];
+        for tags in &tag_sets {
+            for meta in &metas {
+                let ctx = EvalContext::new(tags, meta);
+                for p in kleene_fixtures() {
+                    let expected = if p.evaluate(&ctx) {
+                        Truth::True
+                    } else {
+                        Truth::False
+                    };
+                    assert_eq!(p.evaluate_partial(&ctx, true), expected, "{p:?}");
+                }
+            }
+        }
+    }
+
+    /// On an incomplete set a miss is `Unknown`, so negation cannot turn
+    /// a missing entry into a match; positive matches stand.
+    #[test]
+    fn kleene_on_an_incomplete_set_never_proves_absence() {
+        let tags = vec![axis_present(TaxonomyAxis::Hardware, "gpu")];
+        let meta = meta_with(&[("role", "worker")]);
+        let ctx = EvalContext::new(&tags, &meta);
+        let gpu = Predicate::Exists {
+            key: TagKey::new(TaxonomyAxis::Hardware, "gpu"),
+        };
+        let gone = Predicate::MetadataExists {
+            key: "decommissioning".into(),
+        };
+        let role = Predicate::MetadataEquals {
+            key: "role".into(),
+            value: "worker".into(),
+        };
+        assert_eq!(gpu.evaluate_partial(&ctx, false), Truth::True);
+        assert_eq!(gone.evaluate_partial(&ctx, false), Truth::Unknown);
+        assert_eq!(
+            Predicate::not(gone.clone()).evaluate_partial(&ctx, false),
+            Truth::Unknown
+        );
+        assert_eq!(
+            Predicate::not(gpu.clone()).evaluate_partial(&ctx, false),
+            Truth::False,
+            "a present tag is evidence either way"
+        );
+        // And: False dominates, then Unknown.
+        assert_eq!(
+            Predicate::And(vec![gpu.clone(), Predicate::not(gone.clone())])
+                .evaluate_partial(&ctx, false),
+            Truth::Unknown
+        );
+        assert_eq!(
+            Predicate::And(vec![Predicate::not(gpu.clone()), gone.clone()])
+                .evaluate_partial(&ctx, false),
+            Truth::False
+        );
+        // Or: True dominates, then Unknown.
+        assert_eq!(
+            Predicate::Or(vec![gone.clone(), role]).evaluate_partial(&ctx, false),
+            Truth::True
+        );
+        assert_eq!(
+            Predicate::Or(vec![gone.clone(), Predicate::not(gpu)]).evaluate_partial(&ctx, false),
+            Truth::Unknown
+        );
+        assert_eq!(
+            Predicate::And(Vec::new()).evaluate_partial(&ctx, false),
+            Truth::True
+        );
+        assert_eq!(
+            Predicate::Or(Vec::new()).evaluate_partial(&ctx, false),
+            Truth::False
+        );
+        assert!(!Truth::Unknown.is_true());
+        assert_eq!(Truth::Unknown.not(), Truth::Unknown);
     }
 }

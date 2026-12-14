@@ -14575,6 +14575,7 @@ mod roster_fallback_tests {
                 allowed_groups: vec![],
                 metadata: std::collections::BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             },
         )
         .expect("sign restrictive D");

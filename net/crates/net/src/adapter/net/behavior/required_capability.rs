@@ -61,6 +61,26 @@ pub enum RequiredCapability {
 }
 
 impl RequiredCapability {
+    /// Three-valued [`Self::evaluate`] for a candidate whose capability
+    /// set may be only partly known: the `Predicate` variant runs
+    /// [`Predicate::evaluate_partial`]; every other variant is a positive
+    /// test, so a miss on an incomplete set is `Unknown` rather than
+    /// `False`. With `complete == true` it is `True` iff
+    /// [`Self::evaluate`] holds.
+    pub fn evaluate_partial(
+        &self,
+        ctx: &EvalContext<'_>,
+        complete: bool,
+    ) -> crate::adapter::net::behavior::predicate::Truth {
+        match self {
+            Self::Predicate(p) => p.evaluate_partial(ctx, complete),
+            other => crate::adapter::net::behavior::predicate::Truth::of_leaf(
+                other.evaluate(ctx),
+                complete,
+            ),
+        }
+    }
+
     /// Evaluate against a candidate's `(tags, metadata)`. Pure
     /// function; reuses [`Predicate::evaluate`] for the
     /// `Predicate` variant.

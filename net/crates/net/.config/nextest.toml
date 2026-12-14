@@ -134,6 +134,16 @@ retries = 0
 filter = 'binary(stream_send_admission) or test(/^adapter::net::mesh::send_admission_tests::/)'
 retries = 0
 
+# Capability entry witnesses (slice 3 of
+# CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md) get NO retries: the
+# eligibility floor and three-valued evaluation are security properties of
+# what fold consumers can see, and the module is deterministic — a retry could
+# only hide a defect. CI's floor step (`Capability entry witnesses`) runs them
+# with `cargo test`, which never retries; this keeps local nextest runs honest.
+[[profile.default.overrides]]
+filter = 'test(/^adapter::net::behavior::capability_entry::/)'
+retries = 0
+
 # Machine-readable results for the named-witness gates.
 #
 # Several CI steps pin security- and ordering-critical tests BY NAME and must

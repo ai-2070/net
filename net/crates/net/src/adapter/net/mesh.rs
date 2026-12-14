@@ -60138,6 +60138,7 @@ mod fold_publisher_helpers_tests {
             allowed_groups: Vec::new(),
             metadata: std::collections::BTreeMap::new(),
             owner: None,
+            incomplete: false,
         };
         assert!(node
             .publish_capability_membership(membership)
@@ -60230,6 +60231,7 @@ mod fold_publisher_helpers_tests {
                 allowed_groups: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             })
             .await;
         assert!(result.is_ok());

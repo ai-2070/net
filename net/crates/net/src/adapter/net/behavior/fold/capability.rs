@@ -197,6 +197,30 @@ pub struct CapabilityMembership {
     /// never admission evidence. Decode always yields `None`.
     #[serde(skip)]
     pub owner: Option<VerifiedOwner>,
+    /// `true` while the publisher's capability set is only partly
+    /// known: it is assembled from signed entries
+    /// ([`crate::adapter::net::behavior::capability_entry`]) and the
+    /// receiver has not yet seen every part of the origin's current era
+    /// and revisions. Absence is not evidence for such a publisher, so
+    /// three-valued predicate evaluation reads a false leaf on it as
+    /// `Unknown` ([`Predicate::evaluate_partial`](super::super::predicate::Predicate::evaluate_partial)).
+    ///
+    /// `false` — complete — for every whole-set announcement (a
+    /// single-packet announcement carries the whole set by definition)
+    /// and for every payload decoded from the wire or a snapshot.
+    /// `#[serde(skip)]` for the same reason as `owner`: the fold payload
+    /// rides `SUBPROTOCOL_FOLD` as positional postcard, and completeness
+    /// is a local fact of the receiving node.
+    #[serde(skip)]
+    pub incomplete: bool,
+}
+
+impl CapabilityMembership {
+    /// `true` unless the publisher's set is only partly known (see
+    /// [`Self::incomplete`]).
+    pub fn is_complete(&self) -> bool {
+        !self.incomplete
+    }
 }
 
 /// An ingest-verified ownership projection: WHICH ENTITY published,
@@ -1670,6 +1694,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             }
         };
         let build = |order: &mut dyn Iterator<Item = u64>| {
@@ -1840,6 +1865,7 @@ mod tests {
                     allowed_groups: Vec::new(),
                     metadata: BTreeMap::new(),
                     owner: None,
+                    incomplete: false,
                 };
                 assert_eq!(
                     derive_synthetic_index_tags(&payload),
@@ -1908,6 +1934,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             },
         )
         .expect("sign succeeds")
@@ -2125,6 +2152,7 @@ mod tests {
             allowed_groups: Vec::new(),
             metadata: BTreeMap::new(),
             owner: None,
+            incomplete: false,
         };
         assert!(
             <CapabilityIndexInner as super::super::FoldIndex<CapabilityFold>>::index_payload_equivalent(&base, &base.clone()),
@@ -2218,6 +2246,7 @@ mod tests {
                     allowed_groups: Vec::new(),
                     metadata: BTreeMap::new(),
                     owner: None,
+                    incomplete: false,
                 },
             )
             .expect("sign succeeds")
@@ -2894,6 +2923,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             },
         )
         .unwrap();

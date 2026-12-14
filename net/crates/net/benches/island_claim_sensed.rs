@@ -243,6 +243,7 @@ fn seed_gang_capability(node: &Arc<MeshNode>, signer: &EntityKeypair, host_id: u
         allowed_groups: Vec::new(),
         metadata: BTreeMap::new(),
         owner: None,
+        incomplete: false,
     };
     let ann = SignedAnnouncement::sign(
         signer,

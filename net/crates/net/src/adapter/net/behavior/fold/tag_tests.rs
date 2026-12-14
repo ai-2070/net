@@ -56,6 +56,7 @@ fn membership(class: u64, tags: &[&str]) -> CapabilityMembership {
         allowed_groups: Vec::new(),
         metadata: BTreeMap::new(),
         owner: None,
+        incomplete: false,
     }
 }
 

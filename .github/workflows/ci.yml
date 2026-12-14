@@ -990,6 +990,48 @@ jobs:
           fi
           echo "organization sensing demand + refresh: $n witness(es) listed, $required_n pinned by name, all green"
 
+      # Capability announcement parts, slice 3
+      # (docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md):
+      # the entry model, the per-entry store and the per-origin union it
+      # installs into the capability fold. The floor counts every
+      # `capability_entry::` witness (the #[cfg(test)] module
+      # src/adapter/net/behavior/capability_entry_tests.rs); the two named
+      # witnesses carry the security properties of decision 2 — a half-arrived
+      # node never satisfies a negated predicate, and an origin whose `node`
+      # entry (allow-lists, scope, subnet) has not landed is a candidate for no
+      # fold query path at all. `cargo test` runs them once (no retries), and
+      # `.config/nextest.toml` pins the module to `retries = 0` for local runs.
+      # The floor rises with each later slice that adds witnesses here.
+      - name: Capability entry witnesses
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          MIN=17
+          out=$(cargo test --lib --features "$UNIT_FEATURES" \
+                  behavior::capability_entry:: 2>&1 | tee /dev/stderr)
+          n=$(printf '%s\n' "$out" \
+                | grep -oE 'test result: ok\. [0-9]+ passed' \
+                | grep -oE '[0-9]+' | head -1)
+          if [ -z "$n" ] || [ "$n" -lt "$MIN" ]; then
+            echo "::error::expected >= $MIN capability entry witnesses, ran ${n:-0}."
+            echo "The module is src/adapter/net/behavior/capability_entry_tests.rs."
+            echo "If witnesses were intentionally removed, lower MIN in this step in"
+            echo "the same commit — do not let the gate pass vacuously."
+            exit 1
+          fi
+          REQUIRED="a_half_arrived_node_never_satisfies_a_negated_predicate
+          an_origin_without_its_node_entry_is_not_a_candidate_for_any_query"
+          # Same run-record anchor and must-fail matrix as the routing
+          # steps above: printed names and `test <name>::helper ... ok`
+          # must fail it.
+          for required in $REQUIRED; do
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$" <<<"$out"; then
+              echo "::error::required capability entry witness missing: $required"
+              exit 1
+            fi
+          done
+          echo "capability entry witnesses: $n passed (min $MIN); all named security witnesses present"
+
       # Doctests live in `///` comment blocks across `src/` and `sdk/src/`.
       # `cargo test --lib` does not execute them — they need a separate
       # `cargo test --doc` invocation. Same broad feature set so doc

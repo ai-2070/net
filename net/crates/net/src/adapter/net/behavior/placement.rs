@@ -541,8 +541,13 @@ impl<'a> PlacementFilter for StandardPlacement<'a> {
         // `synthesize_capability_set_if_known` folds both into a
         // single `with_state` that returns `None` on the
         // known-check miss path.
-        let target_caps =
-            capability_bridge::synthesize_capability_set_if_known(self.fold, *target)?;
+        //
+        // The completeness flag comes from the same read: a target whose
+        // set is assembled from signed entries may be only partly known,
+        // and the negative checks below (the unhealthy-blob tag, negated
+        // intent requirements) must not read a late entry as an absent one.
+        let (target_caps, target_complete) =
+            capability_bridge::synthesize_capability_set_with_completeness(self.fold, *target)?;
         (|target_caps: &CapabilitySet| -> Option<f32> {
             // Hard-constraint check: artifact's `required` caps
             // must be a subset of the target's tag set. `Chain`
@@ -576,7 +581,9 @@ impl<'a> PlacementFilter for StandardPlacement<'a> {
                 if !blob_caps.storage {
                     return None;
                 }
-                if is_blob_storage_unhealthy(target_caps) {
+                // An incomplete target cannot prove the unhealthy tag absent:
+                // it rides an entry that may simply not have arrived yet.
+                if is_blob_storage_unhealthy(target_caps) || !target_complete {
                     return None;
                 }
                 let required_gb = size_bytes.div_ceil(1 << 30);
@@ -605,7 +612,7 @@ impl<'a> PlacementFilter for StandardPlacement<'a> {
             // in). Each takes the borrowed `&CapabilitySet`.
             let scope = self.score_scope_axis(target_caps);
             let proximity = self.score_proximity_axis(target);
-            let intent = self.score_intent_axis(target_caps, artifact);
+            let intent = self.score_intent_axis_partial(target_caps, target_complete, artifact);
             let colocation = self.score_colocation_axis(target_caps, artifact);
             let resource = self.score_resource_axis(target_caps, artifact);
             let anti_affinity = self.score_anti_affinity_axis(target);
@@ -746,7 +753,23 @@ impl<'a> StandardPlacement<'a> {
     ///   score `1.0` iff the target satisfies *any* intent's
     ///   required-caps list, `0.0` if none. Useful for "is this
     ///   node generally capable" gating.
+    #[cfg(test)]
     fn score_intent_axis(&self, target_caps: &CapabilitySet, artifact: &Artifact<'_>) -> f32 {
+        self.score_intent_axis_partial(target_caps, true, artifact)
+    }
+
+    /// The intent axis (`score_intent_axis`, the complete-set form the
+    /// tests drive) for a target whose capability set may
+    /// be only partly known (`complete == false`): each requirement is
+    /// evaluated three-valued and passes only on `True`, so a negated
+    /// requirement never passes on a late entry. With `complete == true`
+    /// it is exactly the two-valued axis.
+    fn score_intent_axis_partial(
+        &self,
+        target_caps: &CapabilitySet,
+        complete: bool,
+        artifact: &Artifact<'_>,
+    ) -> f32 {
         match self.intent_match {
             IntentMatchPolicy::Disabled => 1.0,
             IntentMatchPolicy::Strict => {
@@ -764,7 +787,7 @@ impl<'a> StandardPlacement<'a> {
                     return 1.0;
                 };
 
-                evaluate_required_caps(target_caps, reqs)
+                evaluate_required_caps(target_caps, reqs, complete)
             }
             IntentMatchPolicy::AnyOfLocalCapabilities => {
                 // CR-22: empty registry → axis-disabled (1.0), not
@@ -787,7 +810,8 @@ impl<'a> StandardPlacement<'a> {
                 // per candidate.
                 let tags: Vec<Tag> = target_caps.tags.iter().cloned().collect();
                 let any_satisfied = self.intent_registry.iter().any(|(_, reqs)| {
-                    evaluate_required_caps_with_tags(&tags, &target_caps.metadata, reqs) >= 1.0
+                    evaluate_required_caps_with_tags(&tags, &target_caps.metadata, reqs, complete)
+                        >= 1.0
                 });
                 if any_satisfied {
                     1.0
@@ -1266,7 +1290,11 @@ fn target_holds_chain(target_caps: &CapabilitySet, chain_hash: &str) -> bool {
 /// `(tags, metadata)`. Returns `1.0` iff every requirement passes,
 /// `0.0` if any fails. Used by the intent axis (and reused by
 /// future axes that need the same all-pass-or-fail semantics).
-fn evaluate_required_caps(target_caps: &CapabilitySet, reqs: &[RequiredCapability]) -> f32 {
+fn evaluate_required_caps(
+    target_caps: &CapabilitySet,
+    reqs: &[RequiredCapability],
+    complete: bool,
+) -> f32 {
     if reqs.is_empty() {
         return 1.0;
     }
@@ -1281,7 +1309,7 @@ fn evaluate_required_caps(target_caps: &CapabilitySet, reqs: &[RequiredCapabilit
     // fields) on every iteration — O(intents × tags) String
     // allocations per candidate.
     let tags: Vec<Tag> = target_caps.tags.iter().cloned().collect();
-    evaluate_required_caps_with_tags(&tags, &target_caps.metadata, reqs)
+    evaluate_required_caps_with_tags(&tags, &target_caps.metadata, reqs, complete)
 }
 
 /// Pre-materialized-tags variant of [`evaluate_required_caps`].
@@ -1290,16 +1318,28 @@ fn evaluate_required_caps(target_caps: &CapabilitySet, reqs: &[RequiredCapabilit
 /// a loop, vs paying the O(tags) clone per evaluation.
 ///
 /// Per PERF_AUDIT §4.3.
+///
+/// `complete == false` evaluates each requirement three-valued
+/// ([`RequiredCapability::evaluate_partial`]) and passes only on `True`;
+/// `complete == true` is the two-valued check.
 fn evaluate_required_caps_with_tags(
     tags: &[Tag],
     metadata: &std::collections::BTreeMap<String, String>,
     reqs: &[RequiredCapability],
+    complete: bool,
 ) -> f32 {
     if reqs.is_empty() {
         return 1.0;
     }
     let ctx = crate::adapter::net::behavior::predicate::EvalContext::new(tags, metadata);
-    if reqs.iter().all(|r| r.evaluate(&ctx)) {
+    let holds = |r: &RequiredCapability| {
+        if complete {
+            r.evaluate(&ctx)
+        } else {
+            r.evaluate_partial(&ctx, false).is_true()
+        }
+    };
+    if reqs.iter().all(holds) {
         1.0
     } else {
         0.0
@@ -3433,6 +3473,65 @@ mod tests {
         assert_eq!(placement.placement_score(&0x1111, &blob), None);
     }
 
+    /// Decision 2: an entry-assembled target that is not yet complete
+    /// cannot prove `dataforts:blob-storage-unhealthy` absent — the tag
+    /// rides an entry that may simply be late — so it is not a blob
+    /// candidate until complete.
+    #[test]
+    fn an_incomplete_target_is_not_a_blob_candidate() {
+        use crate::adapter::net::behavior::capability_entry::{
+            Assertion, CapabilityEntry, EntryStore, NodeBody, Now,
+        };
+        let fold = Fold::<CapabilityFold>::with_sweep_interval(std::time::Duration::ZERO);
+        let mut store = EntryStore::new();
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let assertion = Assertion {
+            era: 1,
+            revision: 0,
+            expiry: unix_ms / 1_000 + 300,
+        };
+        for entry in [
+            CapabilityEntry::node(NodeBody::default()),
+            CapabilityEntry::tags(
+                "dataforts",
+                vec![
+                    "dataforts.blob.disk_free_gb=100".into(),
+                    "dataforts.blob.disk_total_gb=100".into(),
+                    "dataforts.blob.storage".into(),
+                ],
+            ),
+        ] {
+            store
+                .upsert(0x1111, entry, assertion, None)
+                .expect("upsert");
+        }
+        store.flush(
+            &fold,
+            Now {
+                mono_ms: 0,
+                unix_ms,
+            },
+        );
+        let placement = StandardPlacement::new(&fold);
+        let blob = Artifact::Blob {
+            blob_hash: [0xDE; 32],
+            size_bytes: 1024,
+        };
+        assert_eq!(placement.placement_score(&0x1111, &blob), None);
+        store.set_complete(0x1111, true);
+        store.flush(
+            &fold,
+            Now {
+                mono_ms: 1_000,
+                unix_ms,
+            },
+        );
+        assert_eq!(placement.placement_score(&0x1111, &blob), Some(1.0));
+    }
+
     #[test]
     fn standard_blob_placement_rejects_unhealthy_node() {
         // Target advertises `dataforts.blob.storage` + ample disk, but
@@ -3703,5 +3802,40 @@ mod tests {
                 "reentrant custom filter must complete without deadlock",
             );
         });
+    }
+    /// Decision 2 on the placement intent axis: a negated requirement
+    /// passes a target only once its capability set is complete — a
+    /// late entry is not an absent one. On a complete set it is the
+    /// two-valued check.
+    #[test]
+    fn a_negated_intent_requirement_waits_for_a_complete_target() {
+        use crate::adapter::net::behavior::predicate::Predicate;
+        let reqs = vec![RequiredCapability::Predicate(Predicate::not(
+            Predicate::MetadataExists {
+                key: "decommissioning".into(),
+            },
+        ))];
+        let tags: Vec<Tag> = Vec::new();
+        let meta = std::collections::BTreeMap::new();
+        assert_eq!(
+            evaluate_required_caps_with_tags(&tags, &meta, &reqs, true),
+            1.0
+        );
+        assert_eq!(
+            evaluate_required_caps_with_tags(&tags, &meta, &reqs, false),
+            0.0
+        );
+        let positive = vec![RequiredCapability::Predicate(Predicate::MetadataExists {
+            key: "role".into(),
+        })];
+        let meta: std::collections::BTreeMap<String, String> =
+            [("role".to_string(), "worker".to_string())]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            evaluate_required_caps_with_tags(&tags, &meta, &positive, false),
+            1.0,
+            "a positive requirement passes as soon as its entry lands"
+        );
     }
 }

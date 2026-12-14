@@ -153,6 +153,7 @@ fn fixture(
             allowed_groups: Vec::new(),
             metadata,
             owner: None,
+            incomplete: false,
         };
         caps.apply(
             SignedAnnouncement::sign(

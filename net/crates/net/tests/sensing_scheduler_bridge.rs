@@ -120,6 +120,7 @@ fn announce_gang_capability(node: &Arc<MeshNode>, kp: &EntityKeypair, node_id: u
         allowed_groups: Vec::new(),
         metadata: BTreeMap::new(),
         owner: None,
+        incomplete: false,
     };
     let ann = SignedAnnouncement::sign(
         kp,

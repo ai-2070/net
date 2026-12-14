@@ -82,6 +82,7 @@ fn prime_gpu(node: &MeshNode) {
         allowed_groups: Vec::new(),
         metadata: BTreeMap::new(),
         owner: None,
+        incomplete: false,
     };
     node.capability_fold()
         .apply(
