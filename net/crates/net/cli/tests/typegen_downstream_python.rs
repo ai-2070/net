@@ -396,3 +396,32 @@ assert TgEightRequest.__doc__ == 'a description that ends in a quote"', TgEightR
 "#,
     );
 }
+
+/// TG-09: explicitly supplied nulls reach the wire — a required nullable
+/// field, an optional nullable one and one inside a nested object — while
+/// a field never set stays absent. Before the fix the helper dumped with
+/// `exclude_none=True` and sent `{"nested": {}}`.
+#[test]
+fn call_helper_sends_explicit_nulls_and_omits_unset_fields() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r#"{"type":"object","properties":{
+        "x":{"type":["string","null"]},
+        "opt":{"type":["integer","null"]},
+        "nested":{"type":"object","properties":{"y":{"type":["string","null"]}},"required":["y"]},
+        "skip":{"type":"string"}
+    },"required":["x","nested"]}"#;
+    let work = generate_package(json!([descriptor("tg/nine", input, None)]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_nine import TgNineRequest, call_tg_nine
+request = TgNineRequest.model_validate({"x": None, "opt": None, "nested": {"y": None}})
+sent, _ = call(call_tg_nine, request)
+assert sent == {"x": None, "opt": None, "nested": {"y": None}}, sent
+"#,
+    );
+}

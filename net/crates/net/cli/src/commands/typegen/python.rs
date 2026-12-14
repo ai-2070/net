@@ -531,8 +531,11 @@ fn render_call_py(
     has_response_model: bool,
 ) -> String {
     let fn_name = format!("call_{}", module_basename(&d.tool_id));
+    // `exclude_unset`, not `exclude_none`: a field the caller never set is
+    // omitted, but an explicitly supplied null (valid for a nullable field)
+    // reaches the wire.
     let dump = if has_request_model {
-        "input.model_dump(exclude_none=True, by_alias=True)".to_string()
+        "input.model_dump(exclude_unset=True, by_alias=True)".to_string()
     } else {
         "input".to_string()
     };
@@ -979,6 +982,24 @@ mod tests {
             "{}",
             t.models_py
         );
+    }
+
+    #[test]
+    fn call_helper_keeps_explicit_nulls() {
+        // TG-09: `exclude_none=True` dropped every None, including an
+        // explicitly supplied valid null.
+        let d = descriptor(
+            r#"{"type":"object","properties":{"x":{"type":["string","null"]}},"required":["x"]}"#,
+            None,
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        assert!(
+            t.call_py
+                .contains("input.model_dump(exclude_unset=True, by_alias=True)"),
+            "{}",
+            t.call_py
+        );
+        assert!(!t.call_py.contains("exclude_none"), "{}", t.call_py);
     }
 
     #[test]
