@@ -821,3 +821,48 @@ fn a_reserved_metadata_entry_never_lands() {
         Some("worker")
     );
 }
+
+/// Slice 4's receive-side heat filter (§9): chain heat (`heat:<hex>=…`)
+/// is kept only for a chain the origin also claims (`causal:<hex>`), and
+/// the rule runs on the union, so it does not matter which of the two
+/// entries (`tags`/`heat`, `tags`/`causal`) landed first. Blob heat is
+/// kept (its count is bounded per entry on receive).
+#[test]
+fn chain_heat_needs_a_causal_claim_anywhere_in_the_union() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(
+        &mut store,
+        ORIGIN,
+        vec![
+            node_with(&[]),
+            CapabilityEntry::tags(
+                "heat",
+                vec![
+                    "heat:abc=0.9".into(),
+                    "heat:def=0.8".into(),
+                    format!("heat:blob:{}=0.5", "ab".repeat(32)),
+                ],
+            ),
+        ],
+    );
+    store.flush(&fold, at(0));
+    let caps = synthesize_capability_set_if_known(&fold, ORIGIN).expect("installed");
+    let rendered: Vec<String> = caps.tags.iter().map(ToString::to_string).collect();
+    assert!(!rendered.iter().any(|t| t.starts_with("heat:abc")));
+    assert!(!rendered.iter().any(|t| t.starts_with("heat:def")));
+    assert!(rendered.iter().any(|t| t.starts_with("heat:blob:")));
+
+    // The claim lands later, in another entry: the chain it names is
+    // visible from the next rebuild on, and only that chain.
+    put(
+        &mut store,
+        ORIGIN,
+        vec![CapabilityEntry::tags("causal", vec!["causal:abc".into()])],
+    );
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    let caps = synthesize_capability_set_if_known(&fold, ORIGIN).expect("installed");
+    let rendered: Vec<String> = caps.tags.iter().map(ToString::to_string).collect();
+    assert!(rendered.iter().any(|t| t == "heat:abc=0.9"));
+    assert!(!rendered.iter().any(|t| t.starts_with("heat:def")));
+}

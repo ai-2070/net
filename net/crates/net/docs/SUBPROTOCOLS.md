@@ -27,8 +27,8 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0A03` | Session incumbency probe (`SUBPROTOCOL_SESSION_PROBE`, NHS-02): Probe / Ack, 9 bytes (kind, nonce), on the session being asked about |
 | `0x0B00` | Stream-window flow control |
 | `0x0C00` | Capability announcement |
-| `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — **reserved**, not yet sent or handled (`docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`; codec in `net_wire::cap_part`) |
-| `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — **reserved**, as `0x0C05` |
+| `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — handled since slice 4, not yet sent (see the note below; codec in `net_wire::cap_part`) |
+| `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — handled since slice 4 (see the note below) |
 | `0x0D00` | NAT-traversal reflex |
 | `0x0D01` | NAT-traversal rendezvous |
 | `0x0D02` | RTC signalling (`RtcSignalMsg`: Offer / Answer / Candidate / Reject) — `webrtc` feature |
@@ -49,6 +49,29 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 > `traversal/mod.rs` previously carried a comment-only reservation of
 > `0x0D02` for port-mapping metadata that was never allocated and never
 > appeared in this table; port-mapping now reserves **`0x0D03`** instead.
+
+> **`0x0C05` / `0x0C06` are capability announcement parts**
+> (`docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+> A part is one event of at most 1,144 bytes (a 1,232-byte datagram), one
+> per packet, on the stream of the same id. Every part is independently
+> Ed25519-signed by its origin over `"net.cap.part.v1" ‖ part[1 .. end−64]`
+> — every byte but the first (`hop_count`, which forwarders bump) and the
+> signature — and the origin's node id is derived from the `entity_id` it
+> carries. A receiver drops a part it has already verified, and a part over
+> its session's budget of 2,000 verifications a second, **before**
+> verifying; a direct part (`hop_count == 0`) must come from its origin's
+> own session. A verified part is forwarded at once and verbatim but for
+> `hop_count` (split horizon, hop limit 16, partition and tenant filters, as
+> for `0x0C00`), kept in a 64 MiB relay cache of each origin's current era,
+> and replayed from it to a newly attached peer. `0x0C06` carries `Want`
+> (`origin, scope, era, revision` and at most 16 part ranges / 64 parts) and
+> `NotHeld` (what the holder holds instead): any holder answers a `Want`
+> from its cache, at most 256 parts a second per peer, because the parts
+> are signed. A receiver asks 500 ms after a revision's last part arrived,
+> from the peers that delivered it first, then the origin. During the
+> transition release a node still reads `0x0C00`, but not from an origin
+> whose parts it has verified. Nothing sends `0x0C05` before slice 5, and
+> then only behind `MeshNodeConfig::capability_parts` (off by default).
 
 > **`0x0601` was reclaimed.** Handshake relay originally consumed a
 > subprotocol ID. It no longer does: a relayed Noise NKpsk0 handshake rides as

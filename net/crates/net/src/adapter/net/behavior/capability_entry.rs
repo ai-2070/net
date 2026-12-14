@@ -973,6 +973,51 @@ pub fn union_of<'a>(entries: impl IntoIterator<Item = &'a CapabilityEntry>) -> U
     UnionView { caps, node }
 }
 
+/// Drop every chain-heat tag (`heat:<hex>=<rate>`) of `caps` whose chain
+/// the same set does not claim to hold with a `causal:<hex>…` tag: a peer
+/// may annotate heat only for chains it advertises, or it could steer
+/// every other node's gravity decisions for any chain. Blob heat
+/// (`heat:blob:<hash>=<rate>`) rides a separate trust model and is kept;
+/// its count is bounded where it is received.
+///
+/// The one implementation of the rule, shared by the whole-set
+/// announcement path (`MeshNode::filter_unauthorized_heat_tags`) and the
+/// per-entry union ([`EntryStore`]).
+pub fn strip_unclaimed_chain_heat(caps: &mut CapabilitySet) {
+    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for tag in &caps.tags {
+        if let Tag::Reserved { prefix, body } = tag {
+            if prefix == "causal:" {
+                // The hex is the body up to the first ':' or '['.
+                let hex_end = body
+                    .bytes()
+                    .position(|b| b == b':' || b == b'[')
+                    .unwrap_or(body.len());
+                claimed.insert(body[..hex_end].to_string());
+            }
+        }
+    }
+    caps.tags.retain(|tag| match tag {
+        Tag::Reserved { prefix, body } if prefix == "heat:" => {
+            if body.starts_with("blob:") {
+                return true;
+            }
+            // Chain heat: `<hex>=<rate>`; the hex is everything before '='.
+            let hex_end = body.bytes().position(|b| b == b'=').unwrap_or(body.len());
+            claimed.contains(&body[..hex_end])
+        }
+        _ => true,
+    });
+}
+
+/// How many blob-heat tags (`heat:blob:…`) `tags` carries — the count a
+/// receiver bounds per announcement, and per `tags`/`heat` entry.
+pub fn blob_heat_tag_count<'a>(tags: impl IntoIterator<Item = &'a str>) -> usize {
+    tags.into_iter()
+        .filter(|tag| tag.starts_with("heat:blob:"))
+        .count()
+}
+
 // =============================================================================
 // Ownership
 // =============================================================================
@@ -1586,7 +1631,12 @@ impl EntryStore {
         self.counters.rebuilds += 1;
 
         let new_visible: HashMap<(EntryKind, String), u64> = if state.has_node() {
-            let union = union_of(state.entries.values().map(|held| &held.entry));
+            let mut union = union_of(state.entries.values().map(|held| &held.entry));
+            // The receive-side heat filter (§9), on the union because the
+            // claim it checks (`causal:<hex>`, in `tags`/`causal`) and the
+            // heat it gates (`tags`/`heat`) are different entries: applied
+            // per entry, the outcome would depend on which landed first.
+            strip_unclaimed_chain_heat(&mut union.caps);
             let node = union.node.clone().unwrap_or_default();
             let owner = state
                 .entries

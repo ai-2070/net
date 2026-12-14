@@ -1006,7 +1006,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          MIN=17
+          MIN=18
           out=$(cargo test --lib --features "$UNIT_FEATURES" \
                   behavior::capability_entry:: 2>&1 | tee /dev/stderr)
           n=$(printf '%s\n' "$out" \
@@ -1522,6 +1522,41 @@ jobs:
             exit 1
           }
           echo "org_scoped_cross_process: 1 passing + 1 ignored (floor held)"
+
+      # === Capability announcement parts (slice 4) ========================
+      # `tests/capability_entry_parts.rs`: the `0x0C05` part handler, cut-
+      # through forwarding, the relay part cache answering `0x0C06` `Want`s
+      # and replaying to late attachers, the repair client and the
+      # transition rule for `0x0C00`, over real loopback UDP
+      # (CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md). Same feature graph
+      # as the capability step above (`default + fixtures`, the forward-drop
+      # seam is fixtures-gated), so it reuses that compile. `--retries 0`, and
+      # `.config/nextest.toml` pins the binary to `retries = 0` as well: the
+      # repair witness asserts EXACT counts (one `Want`, one resent part),
+      # which a retry could only turn from a defect into green. The two named
+      # witnesses carry the security properties: a spliced, forged,
+      # relabelled or older-era part is refused at the first hop and never
+      # forwarded, and a session's parts past the verification budget are
+      # dropped before any signature is checked. `--min` counts every case.
+      # The `--test` target is spelled literally for the pin guard.
+      - name: Capability announcement parts
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          CHECK="$GITHUB_WORKSPACE/.github/scripts/check-witness-results.py"
+          python3 "$CHECK" --self-test || exit 1
+
+          rm -f target/nextest/default/junit.xml
+          cargo nextest run --color never --no-fail-fast --no-tests=fail --retries 0 \
+            --features fixtures --test capability_entry_parts \
+            || { echo "::error::capability_entry_parts did not pass as a whole"; exit 1; }
+
+          python3 "$CHECK" \
+            --junit target/nextest/default/junit.xml \
+            --suite capability_entry_parts \
+            --min 8 \
+            a_spliced_or_replayed_part_is_refused \
+            the_verification_budget_drops_before_verifying
 
   # --- Family B: NAT traversal + port mapping + RedEX ------------------
   integration-nat-redex:

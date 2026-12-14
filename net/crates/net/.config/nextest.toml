@@ -144,6 +144,17 @@ retries = 0
 filter = 'test(/^adapter::net::behavior::capability_entry::/)'
 retries = 0
 
+# Capability announcement parts (slice 4 of
+# CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md) get NO retries: the binary
+# asserts exact repair counts (one `Want`, one resent part) and that forged,
+# spliced or over-budget parts are refused before they are forwarded or even
+# verified — "it passed on the second try" would hide exactly those defects.
+# The in-crate unit witnesses (`mesh::capability_parts::`) are deterministic
+# and get the same rule.
+[[profile.default.overrides]]
+filter = 'binary(capability_entry_parts) or test(/^adapter::net::mesh::capability_parts::/)'
+retries = 0
+
 # Machine-readable results for the named-witness gates.
 #
 # Several CI steps pin security- and ordering-critical tests BY NAME and must

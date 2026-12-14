@@ -1,0 +1,620 @@
+//! Unit witnesses for the capability-part plane (slice 4 of
+//! `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`):
+//! the pre-verification dedup and budget, the relay part cache, the
+//! repair client's timing and source order, and the store feed. The
+//! end-to-end witnesses over real UDP are `tests/capability_entry_parts.rs`.
+
+use std::collections::BTreeMap;
+
+use net_wire::cap_part::{
+    encode_records_part, encode_refresh_part, EntryRecord, PartHeader, PartRange, RevisionId,
+};
+
+use super::*;
+use crate::adapter::net::behavior::capability::ToolCapability;
+use crate::adapter::net::behavior::capability_entry::{NodeBody, ToolBody};
+use crate::adapter::net::behavior::fold::capability_bridge::{
+    capability_set_completeness, synthesize_capability_set_if_known,
+};
+use crate::adapter::net::identity::EntityKeypair;
+
+fn at(mono_ms: u64) -> Now {
+    Now {
+        mono_ms,
+        unix_ms: unix_ms(),
+    }
+}
+
+fn new_fold() -> Fold<CapabilityFold> {
+    Fold::with_sweep_interval(Duration::ZERO)
+}
+
+/// An era within the receiver's future-skew allowance.
+fn era() -> u64 {
+    unix_ms()
+}
+
+fn header(
+    kp: &EntityKeypair,
+    era: u64,
+    revision: u32,
+    part_number: u16,
+    part_count: u16,
+) -> PartHeader {
+    PartHeader {
+        hop_count: 0,
+        entity_id: kp.entity_id().0,
+        scope: 0,
+        era,
+        revision,
+        part_number,
+        part_count,
+        expiry: (unix_ms() / 1_000 + 300) as u32,
+    }
+}
+
+fn node_entry() -> CapabilityEntry {
+    CapabilityEntry::node(NodeBody {
+        tags: vec!["hardware.cpu_cores=8".into()],
+        ..NodeBody::default()
+    })
+}
+
+fn tool_entry(id: &str) -> CapabilityEntry {
+    CapabilityEntry::tool(ToolBody {
+        tool: ToolCapability::new(id, id),
+        metadata: BTreeMap::new(),
+        ai_tool: true,
+    })
+}
+
+fn sign(kp: &EntityKeypair, unsigned: net_wire::cap_part::UnsignedPart) -> Vec<u8> {
+    unsigned.sign_with(|message| kp.sign(message).to_bytes())
+}
+
+fn records_part(kp: &EntityKeypair, header: &PartHeader, entries: &[CapabilityEntry]) -> Vec<u8> {
+    let bodies: Vec<Vec<u8>> = entries.iter().map(CapabilityEntry::encode_body).collect();
+    let records: Vec<EntryRecord<'_>> = entries
+        .iter()
+        .zip(&bodies)
+        .map(|(entry, body)| EntryRecord::upsert(entry.kind, &entry.id, body))
+        .collect();
+    sign(kp, encode_records_part(header, &records).expect("encode"))
+}
+
+fn refresh_part(kp: &EntityKeypair, header: &PartHeader) -> Vec<u8> {
+    sign(kp, encode_refresh_part(header).expect("encode"))
+}
+
+/// What the handler does with a part short of the mesh: admit, verify,
+/// ingest. `None` when it was not admitted.
+fn feed(parts: &CapabilityParts, from: u64, bytes: &[u8], now: Now) -> Option<Ingest> {
+    let part = Part::decode(bytes).expect("decode");
+    let entity = EntityId::from_bytes(part.header.entity_id);
+    let origin = entity.node_id();
+    let key = PartKey::of(origin, &part.header, part.is_refresh());
+    if parts.admit(from, &key, now) != Admit::Verify {
+        return None;
+    }
+    entity
+        .verify_bytes(&part.signing_message(), &part.signature())
+        .expect("verifies");
+    #[allow(clippy::let_unit_value)]
+    let tenant: Tenant = Default::default();
+    Some(parts.ingest(from, origin, &entity, &part, now, None, tenant))
+}
+
+fn key(origin: u64, revision: u32, part_number: u16) -> PartKey {
+    PartKey {
+        origin,
+        scope: 0,
+        era: 1,
+        revision,
+        part_number,
+        refresh_expiry: None,
+    }
+}
+
+fn no_session(_: u64) -> bool {
+    false
+}
+
+#[test]
+fn the_verification_budget_admits_its_rate_then_drops_before_verifying() {
+    let parts = CapabilityParts::new();
+    for i in 0..2_000u16 {
+        assert_eq!(parts.admit(7, &key(1, 0, i), at(0)), Admit::Verify);
+    }
+    // The 2,001st within the same second is dropped unverified.
+    assert_eq!(parts.admit(7, &key(1, 1, 0), at(0)), Admit::OverBudget);
+    // The budget is per session.
+    assert_eq!(parts.admit(8, &key(1, 1, 0), at(0)), Admit::Verify);
+    // Half a second refills half the budget, and no more.
+    for i in 0..1_000u16 {
+        assert_eq!(parts.admit(7, &key(1, 2, i), at(500)), Admit::Verify);
+    }
+    assert_eq!(parts.admit(7, &key(1, 3, 0), at(500)), Admit::OverBudget);
+    let stats = parts.stats();
+    assert_eq!(stats.verifications, 3_001);
+    assert_eq!(stats.parts_over_verify_budget, 2);
+}
+
+#[test]
+fn a_verified_part_is_dropped_before_verification_the_next_time() {
+    let kp = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let bytes = records_part(&kp, &header(&kp, era(), 0, 0, 1), &[node_entry()]);
+    assert!(feed(&parts, 7, &bytes, at(0)).is_some());
+    // Another peer delivering the same part: no second verification, so
+    // no second forward either.
+    assert!(feed(&parts, 8, &bytes, at(1)).is_none());
+    let stats = parts.stats();
+    assert_eq!(stats.verifications, 1);
+    assert_eq!(stats.parts_duplicate, 1);
+}
+
+#[test]
+fn a_refresh_is_keyed_apart_from_part_zero() {
+    let kp = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let era = era();
+    let part0 = records_part(&kp, &header(&kp, era, 0, 0, 2), &[node_entry()]);
+    assert!(feed(&parts, 7, &part0, at(0)).is_some());
+    // A refresh names part 0 of the same (era, revision): it is not a
+    // duplicate of the real part 0.
+    let mut refresh_header = header(&kp, era, 0, 0, 2);
+    refresh_header.expiry += 10;
+    let refresh = refresh_part(&kp, &refresh_header);
+    let ingest = feed(&parts, 7, &refresh, at(1)).expect("a refresh is admitted");
+    assert_eq!(ingest.verdict, PartVerdict::Accepted);
+    // The same refresh again is.
+    assert!(feed(&parts, 7, &refresh, at(2)).is_none());
+    // The next keep-alive (a later expiry) is not.
+    refresh_header.expiry += 10;
+    assert!(feed(&parts, 7, &refresh_part(&kp, &refresh_header), at(3)).is_some());
+}
+
+#[test]
+fn entries_reach_the_fold_through_the_store_and_the_origin_then_speaks_parts() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    assert!(!parts.speaks_parts(origin));
+    let bytes = records_part(
+        &kp,
+        &header(&kp, era(), 0, 0, 1),
+        &[node_entry(), tool_entry("summarize")],
+    );
+    let ingest = feed(&parts, origin, &bytes, at(0)).expect("admitted");
+    assert!(ingest.forward);
+    assert!(ingest.store_changed);
+    assert!(parts.speaks_parts(origin));
+    let pass = parts.housekeeping(at(1), &fold, &no_session, false);
+    assert!(pass.rebuilt);
+    assert_eq!(pass.changed_origins, vec![origin]);
+    let caps = synthesize_capability_set_if_known(&fold, origin).expect("installed");
+    assert!(caps
+        .tags
+        .iter()
+        .any(|t| t.to_string() == "ai-tool:summarize"));
+    assert_eq!(capability_set_completeness(&fold, origin), Some(true));
+    assert_eq!(parts.entry_count(origin), 2);
+}
+
+#[test]
+fn a_refresh_extends_the_store_so_the_union_outlives_its_first_expiry() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let era = era();
+    let first = header(&kp, era, 0, 0, 1);
+    feed(
+        &parts,
+        origin,
+        &records_part(&kp, &first, &[node_entry()]),
+        at(0),
+    );
+    parts.housekeeping(at(1), &fold, &no_session, false);
+    let mut refresh = first;
+    refresh.expiry += 600;
+    let ingest = feed(&parts, origin, &refresh_part(&kp, &refresh), at(2)).expect("admitted");
+    assert!(ingest.store_changed, "the store's entries were extended");
+    let inner = parts.inner.lock();
+    let assertion = inner
+        .store
+        .assertion(origin, EntryKind::NODE, "")
+        .expect("held");
+    assert_eq!(assertion.expiry, u64::from(refresh.expiry));
+}
+
+#[test]
+fn an_over_cap_heat_entry_is_refused_whole() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let heat: Vec<String> = (0..=MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE)
+        .map(|i| format!("heat:blob:{i:064x}=0.5"))
+        .collect();
+    let entry = CapabilityEntry::tags("heat", heat);
+    let body = entry.encode_body();
+    // Too large for one part: send it as slices.
+    let record = EntryRecord::upsert(entry.kind, &entry.id, &body);
+    let packed = net_wire::cap_part::pack_records(0, &[record]).expect("pack");
+    let count = packed.len() as u16;
+    let era = era();
+    for (i, payload) in packed.iter().enumerate() {
+        let bytes = sign(
+            &kp,
+            payload
+                .encode(&header(&kp, era, 0, i as u16, count))
+                .expect("encode"),
+        );
+        feed(&parts, origin, &bytes, at(i as u64));
+    }
+    let stats = parts.stats();
+    assert_eq!(stats.entries_refused, 1);
+    assert_eq!(parts.entry_count(origin), 0);
+}
+
+#[test]
+fn the_relay_cache_answers_a_want_and_names_what_it_holds_otherwise() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let era = era();
+    for i in 0..3u16 {
+        let bytes = records_part(
+            &kp,
+            &header(&kp, era, 0, i, 3),
+            &[tool_entry(&format!("t{i}"))],
+        );
+        feed(&parts, origin, &bytes, at(u64::from(i)));
+    }
+    let target = RevisionId {
+        origin,
+        scope: 0,
+        era,
+        revision: 0,
+    };
+    let want = Want::new(target, vec![PartRange::single(1)]).expect("want");
+    match parts.serve(9, &want, at(10), &|_| true) {
+        Served::Parts(answer) => {
+            assert_eq!(answer.len(), 1);
+            let part = Part::decode(&answer[0]).expect("decode");
+            assert_eq!(part.header.part_number, 1);
+            assert_eq!(part.header.hop_count, 1, "served as a forward");
+        }
+        other => panic!("expected the part, got {other:?}"),
+    }
+    let newer = Want::new(
+        RevisionId {
+            era: era + 1,
+            ..target
+        },
+        vec![PartRange::single(0)],
+    )
+    .expect("want");
+    match parts.serve(9, &newer, at(11), &|_| true) {
+        Served::NotHeld(not_held) => {
+            assert_eq!((not_held.held_era, not_held.held_revision), (era, 0));
+        }
+        other => panic!("expected NotHeld, got {other:?}"),
+    }
+    let unknown = Want::new(
+        RevisionId {
+            origin: 42,
+            ..target
+        },
+        vec![PartRange::single(0)],
+    )
+    .expect("want");
+    match parts.serve(9, &unknown, at(12), &|_| true) {
+        Served::NotHeld(not_held) => {
+            assert_eq!((not_held.held_era, not_held.held_revision), (0, 0));
+        }
+        other => panic!("expected NotHeld, got {other:?}"),
+    }
+    let stats = parts.stats();
+    assert_eq!(stats.parts_served, 1);
+    assert_eq!(stats.not_held_sent, 2);
+}
+
+#[test]
+fn the_serve_budget_bounds_what_one_peer_can_draw() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts =
+        CapabilityParts::with_budgets(PART_VERIFY_BUDGET_PER_SEC, 4, RELAY_PART_CACHE_BYTES);
+    let era = era();
+    for i in 0..8u16 {
+        let bytes = records_part(
+            &kp,
+            &header(&kp, era, 0, i, 8),
+            &[tool_entry(&format!("t{i}"))],
+        );
+        feed(&parts, origin, &bytes, at(u64::from(i)));
+    }
+    let want = Want::new(
+        RevisionId {
+            origin,
+            scope: 0,
+            era,
+            revision: 0,
+        },
+        vec![PartRange::new(0, 7)],
+    )
+    .expect("want");
+    let Served::Parts(answer) = parts.serve(9, &want, at(20), &|_| true) else {
+        panic!("expected parts");
+    };
+    assert_eq!(answer.len(), 4, "four tokens a second");
+    assert!(matches!(
+        parts.serve(9, &want, at(21), &|_| true),
+        Served::Nothing
+    ));
+    // Another peer has its own bucket.
+    assert!(matches!(
+        parts.serve(10, &want, at(21), &|_| true),
+        Served::Parts(_)
+    ));
+    assert_eq!(parts.stats().serve_over_budget, 4 + 8 + 4);
+}
+
+#[test]
+fn the_relay_cache_keeps_one_era_and_evicts_the_least_recently_used_origin() {
+    let a = EntityKeypair::generate();
+    let b = EntityKeypair::generate();
+    let era = era();
+    let part_a = records_part(&a, &header(&a, era, 0, 0, 1), &[tool_entry("a")]);
+    let part_a2 = records_part(&a, &header(&a, era + 1, 0, 0, 1), &[tool_entry("a2")]);
+    let big: Vec<CapabilityEntry> = (0..4)
+        .map(|i| tool_entry(&format!("b-tool-{i:04}")))
+        .collect();
+    let part_b = records_part(&b, &header(&b, era, 0, 0, 1), &big);
+    // Room for either origin's part, not both.
+    let budget = part_a2.len() + part_b.len() + 2 * CACHED_PART_OVERHEAD - 1;
+    let parts = CapabilityParts::with_budgets(PART_VERIFY_BUDGET_PER_SEC, 256, budget);
+    feed(&parts, a.node_id(), &part_a, at(0));
+    assert_eq!(parts.stats().cache_streams, 1);
+    // A newer era replaces the stream's cached parts.
+    feed(&parts, a.node_id(), &part_a2, at(1));
+    {
+        let inner = parts.inner.lock();
+        let held = inner
+            .cache
+            .streams
+            .get(&StreamId {
+                origin: a.node_id(),
+                scope: 0,
+            })
+            .expect("cached");
+        assert_eq!(held.era, era + 1);
+        assert_eq!(held.revisions.values().map(BTreeMap::len).sum::<usize>(), 1);
+    }
+    // Another origin's part pushes the cache over its budget: the least
+    // recently used origin (a) goes.
+    feed(&parts, b.node_id(), &part_b, at(2));
+    let stats = parts.stats();
+    assert_eq!(stats.cache_evictions, 1);
+    assert_eq!(stats.cache_streams, 1);
+    let inner = parts.inner.lock();
+    assert!(inner.cache.streams.contains_key(&StreamId {
+        origin: b.node_id(),
+        scope: 0
+    }));
+}
+
+/// Three parts of revision 0; parts 0 and 2 arrive (from peers 11 and 12)
+/// at t = 1,000 ms; part 1 is lost.
+fn one_part_lost(kp: &EntityKeypair, parts: &CapabilityParts) -> u64 {
+    let era = era();
+    let p0 = records_part(kp, &header(kp, era, 0, 0, 3), &[node_entry()]);
+    let p2 = records_part(kp, &header(kp, era, 0, 2, 3), &[tool_entry("t2")]);
+    feed(parts, 11, &p0, at(1_000));
+    feed(parts, 12, &p2, at(1_000));
+    era
+}
+
+#[test]
+fn the_repair_client_waits_for_quiet_then_asks_each_source_in_order() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let era = one_part_lost(&kp, &parts);
+    let has_origin = |node: u64| node == origin;
+    // Within the quiet period: nothing.
+    assert!(parts
+        .housekeeping(at(1_400), &fold, &has_origin, false)
+        .wants
+        .is_empty());
+    // After it: one Want, to the peer that delivered parts of the
+    // revision first, naming exactly the lost part.
+    let wants = parts
+        .housekeeping(at(1_500), &fold, &has_origin, false)
+        .wants;
+    assert_eq!(wants.len(), 1);
+    let (peer, want) = &wants[0];
+    assert_eq!(*peer, 11);
+    assert_eq!(want.target.era, era);
+    assert_eq!(want.ranges, vec![PartRange::single(1)]);
+    // `NotHeld` moves to the next source at once: the other deliverer,
+    // then the origin (a session peer).
+    let target = want.target;
+    let not_held = |held_era| NotHeld {
+        target,
+        held_era,
+        held_revision: 0,
+    };
+    parts.note_not_held(11, &not_held(era), at(1_510));
+    let wants = parts
+        .housekeeping(at(1_520), &fold, &has_origin, false)
+        .wants;
+    assert_eq!(wants.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![12]);
+    parts.note_not_held(12, &not_held(era), at(1_530));
+    let wants = parts
+        .housekeeping(at(1_540), &fold, &has_origin, false)
+        .wants;
+    assert_eq!(
+        wants.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        vec![origin]
+    );
+    // Every source said NotHeld: wait for the stream to move.
+    parts.note_not_held(origin, &not_held(era), at(1_550));
+    assert!(parts
+        .housekeeping(at(1_560), &fold, &has_origin, false)
+        .wants
+        .is_empty());
+    assert!(parts
+        .housekeeping(at(30_000), &fold, &has_origin, false)
+        .wants
+        .is_empty());
+    // A refresh from the origin (the next keep-alive) starts a new round
+    // after its quiet period.
+    let mut refresh = header(&kp, era, 0, 0, 3);
+    refresh.expiry += 60;
+    feed(&parts, origin, &refresh_part(&kp, &refresh), at(31_000));
+    assert!(parts
+        .housekeeping(at(31_100), &fold, &has_origin, false)
+        .wants
+        .is_empty());
+    let wants = parts
+        .housekeeping(at(31_500), &fold, &has_origin, false)
+        .wants;
+    assert_eq!(wants.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![11]);
+}
+
+#[test]
+fn the_repair_client_backs_off_to_the_window_then_waits_for_the_next_refresh() {
+    let kp = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    one_part_lost(&kp, &parts);
+    let mut rounds = Vec::new();
+    let mut t = 1_000;
+    while t <= 20_000 {
+        for (peer, _) in parts.housekeeping(at(t), &fold, &no_session, false).wants {
+            rounds.push((t, peer));
+        }
+        t += 50;
+    }
+    // Rounds at 1.5 s, then backing off (1 s, 2 s, ...), alternating the
+    // two deliverers, and none once the 5 s window from the first is past.
+    let times: Vec<u64> = rounds.iter().map(|(t, _)| *t).collect();
+    assert_eq!(times, vec![1_500, 2_500, 4_500]);
+    assert_eq!(
+        rounds.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
+        vec![11, 12, 11]
+    );
+    // The answer lands: nothing more to ask, and the state is dropped.
+    let p1 = records_part(
+        &kp,
+        &header(&kp, era_of(&parts, kp.node_id()), 0, 1, 3),
+        &[tool_entry("t1")],
+    );
+    let ingest = feed(&parts, 11, &p1, at(20_100)).expect("a re-requested part is admitted");
+    assert_eq!(ingest.verdict, PartVerdict::Accepted);
+    assert!(parts
+        .housekeeping(at(21_000), &fold, &no_session, false)
+        .wants
+        .is_empty());
+    assert!(parts.inner.lock().repairs.is_empty());
+}
+
+fn era_of(parts: &CapabilityParts, origin: u64) -> u64 {
+    parts
+        .inner
+        .lock()
+        .receiver
+        .era(StreamId { origin, scope: 0 })
+        .expect("known")
+        .0
+}
+
+#[test]
+fn a_part_marked_missing_again_is_admitted_when_asked_for() {
+    let kp = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let era = era();
+    // One entry of three slices; slices 0 and 1 arrive, slice 2 is lost.
+    let entry = CapabilityEntry::meta("notes", "x".repeat(2_500));
+    let body = entry.encode_body();
+    let record = EntryRecord::upsert(entry.kind, &entry.id, &body);
+    let packed = net_wire::cap_part::pack_records(0, &[record]).expect("pack");
+    assert_eq!(packed.len(), 3);
+    let slices: Vec<Vec<u8>> = packed
+        .iter()
+        .enumerate()
+        .map(|(i, payload)| {
+            sign(
+                &kp,
+                payload
+                    .encode(&header(&kp, era, 0, i as u16, 3))
+                    .expect("encode"),
+            )
+        })
+        .collect();
+    feed(&parts, 11, &slices[0], at(0)).expect("admitted");
+    feed(&parts, 11, &slices[1], at(0)).expect("admitted");
+    // Held: a copy is dropped before verification.
+    assert!(feed(&parts, 13, &slices[0], at(10)).is_none());
+    // The multi-part window passes: the partial expires without a trace
+    // and its parts are missing again, so the Want names all three...
+    let wants = parts
+        .housekeeping(at(6_000), &fold, &no_session, false)
+        .wants;
+    assert_eq!(wants.len(), 1);
+    assert_eq!(wants[0].1.ranges, vec![PartRange::new(0, 2)]);
+    // ...and the answers are not dropped as duplicates of the parts this
+    // node held before.
+    for slice in &slices {
+        let ingest = feed(&parts, 11, slice, at(6_100)).expect("an asked-for part is admitted");
+        assert_eq!(ingest.verdict, PartVerdict::Accepted);
+    }
+    assert_eq!(parts.entry_count(kp.node_id()), 1);
+}
+
+#[test]
+fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own() {
+    let a = EntityKeypair::generate();
+    let b = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let era = era();
+    for i in 0..3u16 {
+        let bytes = records_part(
+            &a,
+            &header(&a, era, 0, i, 3),
+            &[tool_entry(&format!("a{i}"))],
+        );
+        feed(&parts, a.node_id(), &bytes, at(u64::from(i)));
+    }
+    let mut refresh = header(&a, era, 0, 0, 3);
+    refresh.expiry += 30;
+    feed(&parts, a.node_id(), &refresh_part(&a, &refresh), at(5));
+    let b_part = records_part(&b, &header(&b, era, 0, 0, 1), &[tool_entry("b")]);
+    feed(&parts, b.node_id(), &b_part, at(6));
+
+    let full = parts.replay_for(99, false, &|_| true);
+    assert_eq!(
+        full.len(),
+        3 + 1 + 1,
+        "a's three parts and refresh, b's part"
+    );
+    assert!(full.iter().all(|p| p[0] == 1), "replayed as forwards");
+    // Never echo a peer's own parts back to it.
+    let to_b = parts.replay_for(b.node_id(), false, &|_| true);
+    assert_eq!(to_b.len(), 4);
+    let beacons = parts.replay_for(99, true, &|_| true);
+    assert_eq!(beacons.len(), 2);
+    let a_beacon = beacons
+        .iter()
+        .map(|p| Part::decode(p).expect("decode"))
+        .find(|p| p.header.entity_id == a.entity_id().0)
+        .expect("a's beacon");
+    assert!(a_beacon.is_refresh(), "the latest refresh is the beacon");
+    // A tenant filter that refuses everything sends nothing.
+    assert!(parts.replay_for(99, false, &|_| false).is_empty());
+}
