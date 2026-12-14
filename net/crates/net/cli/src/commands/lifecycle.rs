@@ -3235,10 +3235,11 @@ async fn control_session(
                                 continue;
                             }
                             // After any supervisor subscribe in flight
-                            // (CLINK-02): it is then either recorded in
-                            // `subscribed` or was never sent.
+                            // (CLINK-02). Not only the recorded flag: a pass
+                            // that sent its Subscribe and then saw the leave
+                            // did not record it (CLINK-02 review).
                             let _ops = c.life.quiesce().await;
-                            if c.link.lock().subscribed != Some(true) {
+                            if !c.life.may_hold_subscription(&c.link) {
                                 continue;
                             }
                             let acked = matches!(
