@@ -151,12 +151,8 @@ pub fn membership_passes_range_filter(
     // model tags the payload keeps. Without this a text-only or
     // short-context node (or one with no model at all) matched
     // `with_min_context` / `require_modality` on every fold-backed path.
-    if (legacy.min_context_length.is_some() || !legacy.require_modalities.is_empty())
-        && !legacy.passes_model_predicates(&caps_from_membership_tags(membership))
-    {
-        return false;
-    }
-    true
+    let needs_models = legacy.min_context_length.is_some() || !legacy.require_modalities.is_empty();
+    !needs_models || legacy.passes_model_predicates(&caps_from_membership_tags(membership))
 }
 
 /// The canonical tags of `membership` as a [`CapabilitySet`], for the
