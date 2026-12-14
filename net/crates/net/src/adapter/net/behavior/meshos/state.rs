@@ -299,11 +299,16 @@ impl MeshOsState {
             MaintenanceState::DrainFailed { .. } => MaintenanceMirror::DrainFailed,
             MaintenanceState::Recovery { .. } => MaintenanceMirror::Recovery,
         };
-        self.maintenance.insert(node, mirror);
         if node == this_node {
             // Forward-only transitions. A late-arriving observed
             // event for an older state (e.g. a replay anomaly
             // pushing Recovery back to Maintenance) is dropped.
+            //
+            // BUG_AUDIT_2026_11_14 MOS-08: checked before either
+            // projection changes. The peer mirror used to be written
+            // first, so a rejected transition still moved this node's
+            // public mirror, and the snapshot's peer and local states
+            // contradicted each other until another update.
             if !self.local_maintenance.is_valid_successor(&state) {
                 tracing::warn!(
                     target: "meshos",
@@ -313,7 +318,10 @@ impl MeshOsState {
                 );
                 return;
             }
+            self.maintenance.insert(node, mirror);
             self.local_maintenance = state;
+        } else {
+            self.maintenance.insert(node, mirror);
         }
     }
 
@@ -859,6 +867,49 @@ mod tests {
             state.local_maintenance,
             MaintenanceState::ExitingMaintenance { .. }
         ));
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-08: a transition the successor guard
+    /// rejects leaves this node's public mirror alone too, so the
+    /// snapshot's peer and local states agree. Before, the mirror was
+    /// overwritten before the guard ran.
+    #[test]
+    fn a_rejected_local_transition_leaves_the_mirror_alone() {
+        const THIS_NODE: NodeId = 42;
+        let mut state = MeshOsState::default();
+        let base = Instant::now();
+        state.local_maintenance = MaintenanceState::Recovery { since: base };
+        state
+            .maintenance
+            .insert(THIS_NODE, MaintenanceMirror::Recovery);
+        state.apply(
+            &MeshOsEvent::MaintenanceTransitionObserved {
+                node: THIS_NODE,
+                state: MaintenanceState::Maintenance { since: base },
+            },
+            THIS_NODE,
+        );
+        assert!(matches!(
+            state.local_maintenance,
+            MaintenanceState::Recovery { .. }
+        ));
+        assert_eq!(
+            state.maintenance.get(&THIS_NODE).copied(),
+            Some(MaintenanceMirror::Recovery),
+            "the rejected Maintenance must not reach the mirror"
+        );
+        // A remote node's mirror still follows what it reports.
+        state.apply(
+            &MeshOsEvent::MaintenanceTransitionObserved {
+                node: 7,
+                state: MaintenanceState::Maintenance { since: base },
+            },
+            THIS_NODE,
+        );
+        assert_eq!(
+            state.maintenance.get(&7).copied(),
+            Some(MaintenanceMirror::Maintenance)
+        );
     }
 
     #[test]
