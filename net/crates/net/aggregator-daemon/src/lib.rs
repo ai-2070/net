@@ -766,6 +766,17 @@ impl AggregatorSpec {
                 error: "summary_interval_ms must be >= 10".into(),
             });
         }
+        // BUG_AUDIT_2026_11_14 AGDA-02: an empty list passed here and
+        // reached the per-replica factory, whose
+        // `AggregatorDaemon::new(..).expect(..)` panicked on
+        // `NoFoldKinds` instead of boot returning this typed error.
+        // Templates get the same refusal from their dry construction.
+        if group_cfg.fold_kinds.is_empty() {
+            return Err(DaemonError::AggregatorConfig {
+                name: group_cfg.name.clone(),
+                error: "fold_kinds must not be empty".into(),
+            });
+        }
         for kind in &group_cfg.fold_kinds {
             check_known_fold_kind(*kind, &group_cfg.name)?;
         }
@@ -1606,6 +1617,38 @@ psk_hex = \"{SENTINEL}\" trailing
             }
             other => panic!("expected AggregatorConfig, got {other:?}"),
         }
+    }
+
+    fn group(fold_kinds: Vec<u16>) -> GroupConfig {
+        GroupConfig {
+            name: "g".into(),
+            source_subnet: String::new(),
+            fold_kinds,
+            replica_count: 2,
+            summary_interval_ms: 50,
+            group_seed: None,
+        }
+    }
+
+    fn global_scope() -> scope::Scope {
+        scope::Scope {
+            subnet: net::adapter::net::SubnetId::GLOBAL,
+            summary_visibility: net::adapter::net::Visibility::ParentVisible,
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-02: a static group with no fold kinds
+    /// is a typed configuration error, not a factory panic at boot.
+    #[test]
+    fn a_static_group_with_no_fold_kinds_is_refused() {
+        match AggregatorSpec::from_group(&group(vec![]), global_scope()) {
+            Err(DaemonError::AggregatorConfig { name, error }) => {
+                assert_eq!(name, "g");
+                assert!(error.contains("fold_kinds"), "msg was: {error}");
+            }
+            other => panic!("expected AggregatorConfig, got {other:?}"),
+        }
+        assert!(AggregatorSpec::from_group(&group(vec![1]), global_scope()).is_ok());
     }
 
     #[tokio::test]
