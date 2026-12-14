@@ -47,7 +47,8 @@ use crate::adapter::net::behavior::fold::reservation::ReservationFold;
 use crate::adapter::net::behavior::fold::FoldKind;
 use crate::adapter::net::behavior::lifecycle::{LifecycleDaemon, LifecycleError, ReplicaHealth};
 use crate::adapter::net::{
-    AdapterError, ChannelConfig, ChannelId, ChannelName, MeshNode, PublishConfig, Visibility,
+    AdapterError, ChannelConfig, ChannelId, ChannelName, MeshNode, PublishConfig, SubnetId,
+    Visibility,
 };
 
 /// Configuration-validation error.
@@ -212,16 +213,21 @@ pub struct AggregatorDaemon {
     /// earlier `Mutex<Option<Instant>>` that took 3 write-locks
     /// per tick to compute the same answer.
     start_instant: std::time::Instant,
+    /// Identities `(fold_kind, source_subnet)` whose last publish
+    /// reached only some subscribers. They are republished by the next
+    /// tick even when unchanged (AGG-01).
+    owed: parking_lot::Mutex<std::collections::HashSet<(u16, SubnetId)>>,
     /// Test seam: when set, `publish_summary` returns this instead of
     /// publishing on the mesh.
     #[cfg(test)]
     publish_hook: parking_lot::Mutex<Option<PublishHook>>,
 }
 
-/// See `AggregatorDaemon::publish_hook`.
+/// See `AggregatorDaemon::publish_hook`. `Ok(false)` is a partial
+/// delivery.
 #[cfg(test)]
 type PublishHook =
-    Arc<dyn Fn(&SummaryAnnouncement) -> Result<(), AggregatorPublishError> + Send + Sync>;
+    Arc<dyn Fn(&SummaryAnnouncement) -> Result<bool, AggregatorPublishError> + Send + Sync>;
 
 impl AggregatorDaemon {
     /// Construct an aggregator bound to a live `MeshNode`. Fails
@@ -257,6 +263,7 @@ impl AggregatorDaemon {
             shutdown: Arc::new(AtomicBool::new(false)),
             background: parking_lot::Mutex::new(None),
             start_instant: std::time::Instant::now(),
+            owed: parking_lot::Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             publish_hook: parking_lot::Mutex::new(None),
         })
@@ -397,9 +404,12 @@ impl AggregatorDaemon {
                 // local view stays consistent.
                 break;
             }
-            if let Err(e) = self.publish_summary(&summary).await {
-                failure = Some(e);
-                break;
+            match self.publish_summary(&summary).await {
+                Ok(full) => self.note_delivery(&summary, full),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
             }
             kept.push(summary);
         }
@@ -441,7 +451,11 @@ impl AggregatorDaemon {
         let novel = self.filter_novel(self.produce_summaries());
         let mut published = novel.len();
         for (i, summary) in novel.iter().enumerate() {
-            if let Err(e) = self.publish_summary(summary).await {
+            let outcome = self.publish_summary(summary).await;
+            if let Ok(full) = outcome {
+                self.note_delivery(summary, full);
+            }
+            if let Err(e) = outcome {
                 tracing::warn!(
                     error = %e,
                     source_subnet = %self.config.source_subnet,
@@ -476,9 +490,19 @@ impl AggregatorDaemon {
             return batch;
         }
         let latest = self.latest_summaries_arc();
+        let owed = self.owed.lock().clone();
         batch
             .into_iter()
             .filter(|summary| {
+                // BUG_AUDIT_2026_11_14 AGG-01: a summary that reached
+                // only some subscribers stays novel until a publish of
+                // its identity is fully delivered. It used to enter the
+                // dedup baseline on any success (BestEffort succeeds
+                // when one subscriber receives), so the subscribers it
+                // missed stayed stale until the fold changed again.
+                if owed.contains(&(summary.fold_kind, summary.source_subnet)) {
+                    return true;
+                }
                 let prev = latest.iter().rev().find(|s| {
                     s.fold_kind == summary.fold_kind && s.source_subnet == summary.source_subnet
                 });
@@ -565,7 +589,7 @@ impl AggregatorDaemon {
     async fn publish_summary(
         &self,
         summary: &SummaryAnnouncement,
-    ) -> Result<(), AggregatorPublishError> {
+    ) -> Result<bool, AggregatorPublishError> {
         #[cfg(test)]
         if let Some(hook) = self.publish_hook.lock().clone() {
             return hook(summary);
@@ -576,11 +600,35 @@ impl AggregatorDaemon {
             .channel_publisher(channel, PublishConfig::default());
         let bytes = postcard::to_allocvec(summary)
             .map_err(|e| AggregatorPublishError::Encode(e.to_string()))?;
-        self.mesh
+        let report = self
+            .mesh
             .publish(&publisher, Bytes::from(bytes))
             .await
             .map_err(AggregatorPublishError::Publish)?;
-        Ok(())
+        if !report.all_delivered() {
+            tracing::warn!(
+                source_subnet = %summary.source_subnet,
+                fold_kind = summary.fold_kind,
+                attempted = report.attempted,
+                delivered = report.delivered,
+                failed = report.errors.len(),
+                "aggregator: summary reached only some subscribers; the next tick republishes it",
+            );
+        }
+        Ok(report.all_delivered())
+    }
+
+    /// Record whether `summary` reached every subscriber (AGG-01). One
+    /// that did not stays owed: [`Self::filter_novel`] treats its
+    /// identity as novel until a publish of it is fully delivered.
+    fn note_delivery(&self, summary: &SummaryAnnouncement, full: bool) {
+        let identity = (summary.fold_kind, summary.source_subnet);
+        let mut owed = self.owed.lock();
+        if full {
+            owed.remove(&identity);
+        } else {
+            owed.insert(identity);
+        }
     }
 
     /// Canonical summary channel name for `fold_kind`. Same as the free
@@ -1217,6 +1265,47 @@ mod tests {
         assert_eq!(agg.latest_summaries().len(), LATEST_SUMMARIES_CAP);
     }
 
+    /// BUG_AUDIT_2026_11_14 AGG-01: a summary that reached only some
+    /// subscribers is published again by the next tick, though
+    /// unchanged, until a publish of it reaches them all; then the dedup
+    /// suppresses it as before.
+    #[tokio::test]
+    async fn a_partially_delivered_summary_is_republished_until_delivered() {
+        let mesh = build_mesh().await;
+        let kp = EntityKeypair::generate();
+        mesh.capability_fold()
+            .apply(sign_cap(&kp, 0xA, 1, NodeState::Idle))
+            .unwrap();
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_secs(60));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        let full = Arc::new(AtomicBool::new(false));
+        let flag = full.clone();
+        *agg.publish_hook.lock() = Some(Arc::new(move |_s: &SummaryAnnouncement| {
+            Ok(flag.load(Ordering::SeqCst))
+        }));
+
+        assert_eq!(agg.tick_and_publish().await.unwrap(), 1, "partial delivery");
+        assert_eq!(agg.latest_summaries().len(), 1, "queries see it");
+        assert_eq!(
+            agg.tick_and_publish().await.unwrap(),
+            1,
+            "unchanged, but owed to the subscribers it missed"
+        );
+        full.store(true, Ordering::SeqCst);
+        assert_eq!(
+            agg.tick_and_publish().await.unwrap(),
+            1,
+            "now fully delivered"
+        );
+        assert_eq!(
+            agg.tick_and_publish().await.unwrap(),
+            0,
+            "delivered and unchanged: suppressed"
+        );
+    }
+
     /// BUG_AUDIT_2026_11_14 AGG-02: when a later kind's publish fails,
     /// the kinds already published reach the latest buffer, are not
     /// republished by the next tick, and the failed one is retried.
@@ -1240,7 +1329,7 @@ mod tests {
             if s.fold_kind == ReservationFold::KIND_ID {
                 Err(AggregatorPublishError::Encode("injected".into()))
             } else {
-                Ok(())
+                Ok(true)
             }
         }));
 
