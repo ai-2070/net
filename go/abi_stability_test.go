@@ -817,6 +817,159 @@ func TestABIStabilityWriteTokenCarriesTheChannel(t *testing.T) {
 // unknownCodeKind is the forward-compat fallback kind, `unknown-<code>`.
 var unknownCodeKind = regexp.MustCompile(`^unknown-\d+$`)
 
+// TestABIStabilityViewSurfaceMatchesRust pins the declarative-view surface
+// (the net_view_* family) three ways: every symbol is declared in
+// go/net_cortex.h, defined in src/ffi/cortex.rs with the same number of
+// parameters, and listed in both export baselines. cgo checks only the
+// header, so a Rust parameter added or dropped would link and then read
+// garbage; and a symbol missing from a baseline fails the export check
+// only on the lane that builds that flavour.
+func TestABIStabilityViewSurfaceMatchesRust(t *testing.T) {
+	requireCrateTree(t)
+	src, err := os.ReadFile("../net/crates/net/src/ffi/cortex.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"net_view_adapter_open":               7,
+		"net_view_adapter_open_from_snapshot": 11,
+		"net_view_adapter_close":              1,
+		"net_view_adapter_free":               1,
+		"net_view_channel_hash":               2,
+		"net_view_is_running":                 1,
+		"net_view_ingest":                     3,
+		"net_view_get":                        4,
+		"net_view_list":                       4,
+		"net_view_count":                      2,
+		"net_view_stats":                      3,
+		"net_view_config_json":                3,
+		"net_view_snapshot":                   5,
+		"net_view_free_snapshot":              2,
+		"net_view_wait_for_seq":               3,
+		"net_view_wait_for_token":             5,
+		"net_view_watch":                      3,
+		"net_view_watch_next":                 4,
+		"net_view_watch_free":                 1,
+	}
+	h := parseHeader(t, "net_cortex.h")
+	declared := 0
+	for name := range h.fns {
+		if strings.HasPrefix(name, "net_view_") {
+			declared++
+			if _, ok := want[name]; !ok {
+				t.Errorf("%s is declared in go/net_cortex.h but not pinned here", name)
+			}
+		}
+	}
+	if declared != len(want) {
+		t.Errorf("go/net_cortex.h declares %d net_view_* functions, the pin table has %d", declared, len(want))
+	}
+	baselines := map[string]string{}
+	for _, name := range []string{"exports.baseline", "exports.shipped.baseline"} {
+		data, err := os.ReadFile("../net/crates/net/bindings/go/net-ffi/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baselines[name] = "\n" + strings.ReplaceAll(string(data), "\r\n", "\n")
+	}
+	for name, arity := range want {
+		params, ok := h.fns[name]
+		if !ok {
+			t.Errorf("%s is not declared in go/net_cortex.h", name)
+			continue
+		}
+		if got := strings.Count(params, ",") + 1; got != arity {
+			t.Errorf("%s: header declares %d parameters, want %d", name, got, arity)
+		}
+		def := regexp.MustCompile(`pub unsafe extern "C" fn ` + name + `\(([^)]*)\)\s*(?:->\s*([^{]+?))?\s*\{`).FindStringSubmatch(string(src))
+		if def == nil {
+			t.Errorf("%s is not defined in src/ffi/cortex.rs", name)
+			continue
+		}
+		var rustTypes []string
+		for _, p := range strings.Split(def[1], ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				colon := strings.Index(p, ":")
+				rustTypes = append(rustTypes, viewRustTypeToC(t, name, strings.TrimSpace(p[colon+1:])))
+			}
+		}
+		if len(rustTypes) != arity {
+			t.Errorf("%s: Rust definition takes %d parameters, want %d", name, len(rustTypes), arity)
+		}
+		// Types, not just counts: cgo reads the header, so a width or
+		// pointer-depth change on either side links and then misreads.
+		var headerTypes []string
+		for _, p := range strings.Split(params, ",") {
+			headerTypes = append(headerTypes, viewHeaderParamType(p))
+		}
+		if strings.Join(rustTypes, ", ") != strings.Join(headerTypes, ", ") {
+			t.Errorf("%s parameter types differ:\n  rust:   (%s)\n  header: (%s)",
+				name, strings.Join(rustTypes, ", "), strings.Join(headerTypes, ", "))
+		}
+		rustRet := "void"
+		if r := strings.TrimSpace(def[2]); r != "" {
+			rustRet = viewRustTypeToC(t, name, r)
+		}
+		if headerRet := strings.Join(strings.Fields(h.rets[name]), " "); headerRet != rustRet {
+			t.Errorf("%s return type differs: rust %q, header %q", name, rustRet, headerRet)
+		}
+		for file, text := range baselines {
+			if !strings.Contains(text, "\n"+name+"\n") {
+				t.Errorf("%s is not listed in %s", name, file)
+			}
+		}
+	}
+}
+
+// viewRustTypeToC spells a Rust FFI parameter or return type the way
+// net_cortex.h does, for the view surface's types.
+func viewRustTypeToC(t *testing.T, fn, rust string) string {
+	t.Helper()
+	base := map[string]string{
+		"u8": "uint8_t", "u32": "uint32_t", "u64": "uint64_t", "usize": "size_t",
+		"c_int": "int", "c_char": "char",
+		"RedexHandle":       "net_redex_t",
+		"ViewAdapterHandle": "net_view_adapter_t",
+		"ViewWatchHandle":   "net_view_watch_t",
+	}
+	stars, innerConst := 0, false
+	for {
+		switch {
+		case strings.HasPrefix(rust, "*mut "):
+			rust, stars, innerConst = strings.TrimSpace(rust[5:]), stars+1, false
+			continue
+		case strings.HasPrefix(rust, "*const "):
+			rust, stars, innerConst = strings.TrimSpace(rust[7:]), stars+1, true
+			continue
+		}
+		break
+	}
+	c, ok := base[rust]
+	if !ok {
+		t.Fatalf("%s: no C spelling for Rust type %q; add it to viewRustTypeToC", fn, rust)
+	}
+	if innerConst {
+		c = "const " + c
+	}
+	return c + strings.Repeat("*", stars)
+}
+
+// viewHeaderParamType drops the parameter name from one header
+// parameter ("const char* channel" -> "const char*").
+func viewHeaderParamType(param string) string {
+	fields := strings.Fields(strings.TrimSpace(param))
+	if len(fields) < 2 {
+		return strings.Join(fields, " ")
+	}
+	typ := strings.Join(fields[:len(fields)-1], " ")
+	name := fields[len(fields)-1]
+	// "char **out" style: stars written against the name belong to the type.
+	for strings.HasPrefix(name, "*") {
+		typ, name = typ+"*", name[1:]
+	}
+	return strings.ReplaceAll(typ, " *", "*")
+}
+
 func TestABIStabilityAggregatorPreambleMatchesCanonicalHeader(t *testing.T) {
 	requireCrateTree(t)
 	canonical := parseHeader(t, "../net/crates/net/include/net.h")

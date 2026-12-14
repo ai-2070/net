@@ -45,6 +45,7 @@ import {
   WorkflowAdapter as NapiWorkflowAdapter,
   ShardGroup as NapiShardGroup,
   TriggerEngine as NapiTriggerEngine,
+  ViewAdapter as NapiViewAdapter,
   TaskStatus,
   TasksOrderBy,
   MemoriesOrderBy,
@@ -119,7 +120,7 @@ export type WorkflowTaskStatus =
 // without a second package path. `classifyError` is what the wrappers
 // below use internally.
 export { CortexError, NetDbError } from '@net-mesh/core/errors';
-import { classifyError } from '@net-mesh/core/errors';
+import { classifyError, CortexError as CortexErrorClass } from '@net-mesh/core/errors';
 
 import { napiMeshOf } from './_internal.js';
 import type { MeshNode } from './mesh.js';
@@ -943,6 +944,326 @@ export class MemoriesAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// Views — a keyed read model described as data
+// ---------------------------------------------------------------------------
+
+/**
+ * A condition on one event. `path` is a JSON Pointer into the event
+ * (`/status`) or one of the reserved names `$seq`, `$origin`,
+ * `$dispatch`. A path that does not resolve makes `equals` and `in`
+ * false.
+ */
+export type ViewPredicate =
+  | { path: string; equals: unknown }
+  | { path: string; in: unknown[] }
+  | { path: string; exists: boolean }
+  | { not: ViewPredicate }
+  | { all: ViewPredicate[] }
+  | { any: ViewPredicate[] };
+
+/** What one field of a row accumulates. */
+export type ViewField =
+  | { op: 'last' | 'first' | 'min' | 'max'; path: string; when?: ViewPredicate }
+  | { op: 'count'; when?: ViewPredicate }
+  | { op: 'sum'; path: string; as?: 'int' | 'float'; when?: ViewPredicate }
+  | { op: 'append' | 'set'; path: string; cap: number; when?: ViewPredicate };
+
+/**
+ * The description of a view. It is data, shared by every language
+ * binding, so its member names are the wire names (`delete_when`,
+ * `on_error`). It is validated strictly when the view opens: an
+ * unknown member or `op` rejects.
+ */
+export interface ViewConfig {
+  /** Path, or paths, whose values name the row. Omit for a single row. */
+  key?: string | string[];
+  /** Only events matching this reach the view. */
+  when?: ViewPredicate;
+  /** The row's fields, by name. */
+  fields: Record<string, ViewField>;
+  /** An event matching this removes its row; no field runs for it. */
+  delete_when?: ViewPredicate;
+  /**
+   * `'skip'` (default) counts a bad event in {@link ViewStats} and
+   * carries on; `'stop'` halts the view on the first one.
+   */
+  on_error?: 'skip' | 'stop';
+  /**
+   * `'cortex'` (default) for events written through {@link ViewAdapter.ingest}
+   * or another CortEX ingest; `'raw'` to fold a log written with a plain
+   * {@link RedexFile.append} of JSON.
+   */
+  envelope?: 'cortex' | 'raw';
+}
+
+/** What a view has counted about events it could not apply. */
+export interface ViewStats {
+  /** Events that matched the view and resolved a key, whether or not they changed a field. A delete counts. */
+  applied: bigint;
+  /** Events whose payload was not JSON, or failed its checksum. */
+  payloadErrors: bigint;
+  /** Events whose key did not resolve to a string or an integer. */
+  keyErrors: bigint;
+  /** Field updates skipped for a value of the wrong type. */
+  typeErrors: bigint;
+  /** Field updates skipped because a count or sum would overflow. */
+  overflowErrors: bigint;
+  /** Values a full `set` field had no room for. */
+  capDrops: bigint;
+  /** Sequence of the most recent event counted above, or `null`. */
+  lastErrorSeq: bigint | null;
+}
+
+/** One row of a view, with its key (one string per key component). */
+export interface ViewRow<R = Record<string, unknown>> {
+  key: string[];
+  row: R;
+}
+
+/** A row key: one string, or one string per component of a composite key. */
+export type ViewKey = string | readonly string[];
+
+function viewKey(key: ViewKey | undefined): string[] {
+  if (key === undefined) return [];
+  return typeof key === 'string' ? [key] : [...key];
+}
+
+function viewConfigJson(config: ViewConfig | string): string {
+  return typeof config === 'string' ? config : JSON.stringify(config);
+}
+
+/**
+ * A keyed view over a channel of JSON events: a read model you describe
+ * instead of program. Rust folds the log; no callback of yours runs
+ * inside it.
+ *
+ * ```ts
+ * const orders = await ViewAdapter.open(redex, 'app/orders', originHash, {
+ *   key: '/order',
+ *   fields: {
+ *     status: { op: 'last', path: '/status' },
+ *     total: { op: 'sum', path: '/amount' },
+ *   },
+ * });
+ * const seq = orders.ingest({ order: 'o1', status: 'placed', amount: 40 });
+ * await orders.waitForToken(orders.token(seq), 1000);
+ * orders.get('o1'); // { status: 'placed', total: 40 }
+ * ```
+ *
+ * Rows come back through `JSON.parse`, so every integer in a row (from any
+ * field: `sum`, `last`, `first`, `min`, `max`, `append`, `set`) arrives
+ * as a JS number, and one beyond `Number.MAX_SAFE_INTEGER` loses precision on
+ * the way out. The view itself stays exact. Carry 64-bit identifiers as
+ * strings in your events.
+ */
+export class ViewAdapter<R = Record<string, unknown>> {
+  /** @internal */
+  readonly napi: NapiViewAdapter;
+
+  constructor(inner: NapiViewAdapter) {
+    this.napi = inner;
+  }
+
+  /**
+   * Open a view on `channel`, replaying what is already in it. Resolves
+   * once the view has caught up. Rejects with {@link CortexError} if
+   * `config` is not a valid view config.
+   */
+  static async open<R = Record<string, unknown>>(
+    redex: Redex,
+    channel: string,
+    originHash: bigint,
+    config: ViewConfig | string,
+    opts?: { persistent?: boolean },
+  ): Promise<ViewAdapter<R>> {
+    try {
+      const inner = await NapiViewAdapter.open(
+        redex.napi,
+        channel,
+        originHash,
+        viewConfigJson(config),
+        opts?.persistent ?? null,
+      );
+      return new ViewAdapter<R>(inner);
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /**
+   * Open from a {@link snapshot} of the same channel, replaying only what
+   * was appended after it. `config` must be the one the snapshot was
+   * taken under; a different one rejects.
+   */
+  static async openFromSnapshot<R = Record<string, unknown>>(
+    redex: Redex,
+    channel: string,
+    originHash: bigint,
+    config: ViewConfig | string,
+    snapshot: CortexSnapshot,
+    opts?: { persistent?: boolean },
+  ): Promise<ViewAdapter<R>> {
+    try {
+      const inner = await NapiViewAdapter.openFromSnapshot(
+        redex.napi,
+        channel,
+        originHash,
+        viewConfigJson(config),
+        snapshot.stateBytes,
+        snapshot.lastSeq ?? null,
+        opts?.persistent ?? null,
+      );
+      return new ViewAdapter<R>(inner);
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /** Append one event (anything `JSON.stringify` accepts). Returns its sequence. */
+  ingest(event: unknown): bigint {
+    const json = JSON.stringify(event);
+    if (json === undefined) {
+      throw new CortexErrorClass('cortex: ingest failed: event is not JSON-serializable');
+    }
+    try {
+      return this.napi.ingest(json);
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /** The row at `key`, or `null`. Omit `key` for a view without one. */
+  get(key?: ViewKey): R | null {
+    try {
+      const row = this.napi.get(viewKey(key));
+      return row === null ? null : (JSON.parse(row) as R);
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /**
+   * Rows in key order. `prefix` keeps rows whose key starts with those
+   * components; `after` resumes strictly after a key (pass the last key of
+   * the previous page); `limit` caps the count.
+   */
+  list(opts?: { prefix?: ViewKey; after?: ViewKey; limit?: number }): ViewRow<R>[] {
+    try {
+      return this.napi
+        .list(
+          opts?.prefix === undefined ? null : viewKey(opts.prefix),
+          opts?.after === undefined ? null : viewKey(opts.after),
+          opts?.limit ?? null,
+        )
+        .map((r) => ({ key: r.key, row: JSON.parse(r.row) as R }));
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /** Number of rows. */
+  count(): number {
+    return this.napi.count();
+  }
+
+  /** The view's error counters. Watch these: under `'skip'` they are the only trace a bad event leaves. */
+  stats(): ViewStats {
+    const s = this.napi.stats();
+    return { ...s, lastErrorSeq: s.lastErrorSeq ?? null };
+  }
+
+  /** The config in canonical form: defaults filled in, keys sorted. */
+  configJson(): string {
+    return this.napi.configJson();
+  }
+
+  /**
+   * Follow one row. Yields the row as it is now (`null` if absent), then
+   * again each time it changes; a delete yields `null`. A slow consumer
+   * misses intermediate rows but always ends on the latest.
+   */
+  async watch(key?: ViewKey): Promise<WatchIterable<R | null>> {
+    try {
+      const raw = await this.napi.watch(viewKey(key));
+      // Each emission is boxed so that an absent row (`row: null`) is not
+      // mistaken for the end of the iterator.
+      const boxed = wrapWatchIter<{ row: R | null }>({
+        next: async () => {
+          const ev = await raw.next();
+          return ev === null ? null : { row: ev.row == null ? null : (JSON.parse(ev.row) as R) };
+        },
+        close: () => raw.close(),
+      });
+      return {
+        close: () => boxed.close(),
+        async *[Symbol.asyncIterator](): AsyncGenerator<R | null> {
+          try {
+            for await (const ev of boxed) yield ev.row;
+          } finally {
+            boxed.close();
+          }
+        },
+      };
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /** Capture the view's state and the log position it reflects. */
+  snapshot(): CortexSnapshot {
+    try {
+      return this.napi.snapshot();
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  async waitForSeq(seq: bigint): Promise<void> {
+    try {
+      return await this.napi.waitForSeq(seq);
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /** Hash of this view's channel: the `channelHash` of every token it issues. */
+  channelHash(): bigint {
+    return this.napi.channelHash();
+  }
+
+  /** The {@link WriteToken} naming the write that returned `seq` on this view. */
+  token(seq: bigint): WriteToken {
+    return this.napi.token(seq);
+  }
+
+  /**
+   * Read-your-writes wait: resolve once the write `token` names is visible
+   * to {@link get} and {@link list}, or reject after `deadlineMs`.
+   */
+  async waitForToken(token: WriteToken, deadlineMs: number): Promise<void> {
+    try {
+      return await this.napi.waitForToken(token, deadlineMs);
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /** Stop the view's fold task. Idempotent. */
+  close(): void {
+    try {
+      this.napi.close();
+    } catch (e) {
+      throw classifyError(e);
+    }
+  }
+
+  /** Whether the fold is running: `false` after {@link close}, or after `on_error: 'stop'` halted it. */
+  isRunning(): boolean {
+    return this.napi.isRunning();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // NetDb facade
 // ---------------------------------------------------------------------------
 
@@ -1349,6 +1670,7 @@ const everyMemoriesMethodIsWrapped: AllWrapped<
   Unwrapped<NapiMemoriesAdapter, MemoriesAdapter, 'watchMemories' | 'snapshotAndWatchMemories'>
 > = true;
 const everyNetDbMethodIsWrapped: AllWrapped<Unwrapped<NapiNetDb, NetDb>> = true;
+const everyViewMethodIsWrapped: AllWrapped<Unwrapped<NapiViewAdapter, ViewAdapter>> = true;
 const everyWorkflowMethodIsWrapped: AllWrapped<Unwrapped<NapiWorkflowAdapter, WorkflowAdapter>> =
   true;
 const everyShardGroupMethodIsWrapped: AllWrapped<Unwrapped<NapiShardGroup, ShardGroup>> = true;
@@ -1360,6 +1682,7 @@ void [
   everyTasksMethodIsWrapped,
   everyMemoriesMethodIsWrapped,
   everyNetDbMethodIsWrapped,
+  everyViewMethodIsWrapped,
   everyWorkflowMethodIsWrapped,
   everyShardGroupMethodIsWrapped,
   everyTriggerEngineMethodIsWrapped,

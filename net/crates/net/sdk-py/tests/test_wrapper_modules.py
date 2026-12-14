@@ -40,6 +40,58 @@ def test_cortex_module_imports_with_documented_surface() -> None:
         assert hasattr(cortex, name), f"net_sdk.cortex.{name} missing"
 
 
+def test_view_cm_forwards_the_native_signature_and_closes() -> None:
+    """cortex.view_cm opens with exactly ``ViewAdapter.open(redex,
+    channel, origin_hash, config, persistent=False)`` and closes on
+    scope exit, error or not."""
+    import pytest
+
+    cortex = importlib.import_module("net_sdk.cortex")
+    assert {"ViewAdapter", "ViewWatchIter", "view_cm"} <= set(cortex.__all__)
+
+    class _StubView:
+        def __init__(self, args: tuple) -> None:
+            self.args = args
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    captured: list[_StubView] = []
+
+    # Exactly the native signature, so a wrapper that forwards a name
+    # the binding does not take fails here.
+    def fake_open(
+        redex: object,
+        channel: str,
+        origin_hash: int,
+        config: object,
+        persistent: bool = False,
+    ) -> _StubView:
+        v = _StubView((redex, channel, origin_hash, config, persistent))
+        captured.append(v)
+        return v
+
+    original = getattr(cortex.ViewAdapter, "open", None)
+    cortex.ViewAdapter.open = fake_open  # type: ignore[method-assign,assignment]
+    try:
+        redex, config = object(), {"fields": {"n": {"op": "count"}}}
+        with cortex.view_cm(
+            redex, "app/v", origin_hash=7, config=config, persistent=True
+        ) as view:
+            assert view.args == (redex, "app/v", 7, config, True)
+        with pytest.raises(RuntimeError):
+            with cortex.view_cm(redex, "app/v", origin_hash=7, config=config):
+                raise RuntimeError("boom")
+    finally:
+        if original is not None:
+            cortex.ViewAdapter.open = original  # type: ignore[method-assign,assignment]
+        else:
+            del cortex.ViewAdapter.open  # type: ignore[attr-defined]
+
+    assert [v.close_calls for v in captured] == [1, 1]
+
+
 def test_netdb_module_imports_with_documented_surface() -> None:
     netdb = importlib.import_module("net_sdk.netdb")
 

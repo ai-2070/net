@@ -269,7 +269,47 @@
       },
       "domain": "event-bus"
     },
+    "CortEX custom folds — your own fold code": {
+      "bindings": {
+        "C": {
+          "status": "not exposed"
+        },
+        "Go": {
+          "status": "not exposed"
+        },
+        "Node / TS": {
+          "status": "not exposed"
+        },
+        "Python": {
+          "status": "not exposed"
+        },
+        "Rust": {
+          "status": "supported"
+        }
+      },
+      "domain": "event-bus"
+    },
     "CortEX folds / NetDB": {
+      "bindings": {
+        "C": {
+          "status": "partial"
+        },
+        "Go": {
+          "status": "supported"
+        },
+        "Node / TS": {
+          "status": "supported"
+        },
+        "Python": {
+          "status": "supported"
+        },
+        "Rust": {
+          "status": "supported"
+        }
+      },
+      "domain": "event-bus"
+    },
+    "CortEX views — a keyed read model described as data": {
       "bindings": {
         "C": {
           "status": "partial"

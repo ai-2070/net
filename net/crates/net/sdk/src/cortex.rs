@@ -79,6 +79,27 @@ pub use ::net::adapter::net::cortex::{
     RywMetricsSnapshot, WaitForTokenError, EVENT_META_SIZE,
 };
 
+// ---- Custom folds ----------------------------------------------------------
+//
+// The pieces a user needs to fold a RedEX log into their own state: implement
+// `RedexFold<State>` and hand it to `CortexAdapter::open`. The typed adapters
+// below are built from exactly these. Without them an SDK user could write a
+// custom fold only by depending on the core crate directly.
+
+pub use ::net::adapter::net::channel::ChannelName;
+pub use ::net::adapter::net::cortex::{
+    ChangeEvent, CortexAdapter, CortexAdapterConfig, FoldErrorPolicy, StartPosition,
+};
+pub use ::net::adapter::net::redex::{RedexEntry, RedexFold};
+
+/// A keyed view over JSON events, described as data and folded in
+/// Rust: a custom read model without writing a fold. Parse a
+/// [`ViewConfig`] and hand it to [`ViewAdapter::open`].
+pub use ::net::adapter::net::cortex::view::{
+    ViewAdapter, ViewConfig, ViewConfigError, ViewEnvelope, ViewListOptions, ViewOnError, ViewRow,
+    ViewState, ViewStats, DISPATCH_VIEW_EVENT,
+};
+
 pub use ::net::adapter::net::cortex::tasks::{
     Task, TaskId, TaskStatus, TasksAdapter, TasksFilter, TasksQuery, TasksState, TasksWatcher,
     DISPATCH_TASK_COMPLETED, DISPATCH_TASK_CREATED, DISPATCH_TASK_DELETED, DISPATCH_TASK_RENAMED,
