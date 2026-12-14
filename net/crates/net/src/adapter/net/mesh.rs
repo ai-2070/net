@@ -1364,6 +1364,13 @@ struct PeerEvictionCtx {
     /// a closed peer's held bytes.
     rtc_reassembly: Arc<super::rtc::RtcReassembly>,
     peer_transitions: PeerTransitions,
+    /// The failure detector, so an evicted peer's record for the exact
+    /// incarnation that ended goes with it (PART-03). Without it the
+    /// later timeout sweep skipped the absent peer (and with it the
+    /// detector removal), so records and scan cost grew with every
+    /// closed RTC identity, and removed peers could still raise
+    /// failure callbacks.
+    failure_detector: Arc<FailureDetector>,
 }
 
 #[cfg(feature = "webrtc")]
@@ -1427,6 +1434,9 @@ impl PeerEvictionCtx {
                     // retired, so a frame captured under it is
                     // refused at dispatch however long it was held.
                     retire_session_receive_lifetime(&self.rtc_reassembly, &old_info.session);
+                    // PART-03: this incarnation's detector record.
+                    self.failure_detector
+                        .remove_for_incarnation(node_id, session_id);
                     true
                 });
                 (evicted, evicted)
@@ -1464,6 +1474,9 @@ impl PeerEvictionCtx {
                     self.provisional_endpoints.remove(&old_info.addr());
                     // N3 + NR3, on the exact-session path.
                     retire_session_receive_lifetime(&self.rtc_reassembly, &old_info.session);
+                    // PART-03, on the exact-session path.
+                    self.failure_detector
+                        .remove_for_incarnation(node_id, session_id);
                     true
                 });
                 (evicted, evicted)
@@ -1512,6 +1525,9 @@ impl PeerEvictionCtx {
                     self.provisional_endpoints.remove(&addr);
                     // N3 + NR3, on the ordinary close path.
                     retire_session_receive_lifetime(&self.rtc_reassembly, &old_info.session);
+                    // PART-03, on the ordinary close path.
+                    self.failure_detector
+                        .remove_for_incarnation(node_id, old_session_id);
                     true
                 });
                 (evicted, evicted)
@@ -27469,6 +27485,7 @@ impl MeshNode {
             provisional_endpoints: Arc::clone(&self.provisional_endpoints),
             rtc_reassembly: Arc::clone(&self.rtc_reassembly),
             peer_transitions: self.peer_transitions.clone(),
+            failure_detector: Arc::clone(&self.failure_detector),
         }
     }
 
@@ -73653,6 +73670,31 @@ mod rtc_signal_budget_tests {
         assert!(
             MeshNode::session_is_busy(&info),
             "an application stream still defers the upgrade"
+        );
+    }
+
+    /// PART-03: closing a peer's endpoint removed its peer, address
+    /// and session indexes but not its failure-detector record; the
+    /// later timeout sweep skips absent peers, so the record (and its
+    /// scan cost, and possible failure callbacks) outlived the peer.
+    /// Eviction now removes the exact incarnation's record.
+    #[tokio::test]
+    async fn an_evicted_endpoint_takes_its_detector_record_with_it() {
+        let node = rtc_node().await;
+        let peer = 0x0FFE_0000_0000_0004u64;
+        let addr = PeerAddr::Udp("10.4.4.4:9100".parse().unwrap());
+        let (keys, _) = make_session_keys();
+        node.install_direct(peer, addr, keys, None, None);
+        let session_id = node.peers.get(&peer).unwrap().session.session_id();
+        node.failure_detector
+            .heartbeat_for_incarnation(peer, addr, session_id);
+        let tracked = node.failure_detector.node_count();
+
+        assert_eq!(node.peer_eviction_ctx().evict_endpoint(addr), Some(peer));
+        assert_eq!(
+            node.failure_detector.node_count(),
+            tracked - 1,
+            "the closed peer's detector record must go with it"
         );
     }
 }
