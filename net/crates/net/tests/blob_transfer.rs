@@ -222,3 +222,52 @@ async fn transfer_fetch_chunk_not_found() {
         .expect_err("unheld chunk must error");
     assert!(matches!(err, BlobError::NotFound(_)), "got {err:?}");
 }
+
+/// Bug audit 2026-11-14 FABI-01: reinstalling the transfer engine (which
+/// the C header allows) started an empty pending map. A fetch in flight
+/// kept waiting on the old engine while its reply went to the new one,
+/// which dropped the stream it did not know, so a healthy response never
+/// settled the fetch. The replacement now takes over the pending fetches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reinstalling_the_engine_keeps_an_in_flight_fetch_answerable() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_b, &node_a).await;
+    let a_id = node_a.node_id();
+
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    let adapter_b = Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    let first = node_b.serve_blob_transfer(adapter_b.clone());
+
+    // Large enough to be in flight for a while (window refills).
+    let bytes = payload(2 * 1024 * 1024);
+    let (hash, blob_ref) = small_ref(&bytes);
+    adapter_a.store(&blob_ref, &bytes).await.expect("A store");
+
+    let fetch = {
+        let node_b = node_b.clone();
+        tokio::spawn(async move { node_b.transfer_fetch_chunk(a_id, hash).await })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while first.list_pending().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fetch never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Reinstall the same adapter mid-fetch.
+    let second = node_b.serve_blob_transfer(adapter_b.clone());
+    assert!(
+        fetch.is_finished() || !second.list_pending().is_empty(),
+        "the replacement engine must take over the in-flight fetch"
+    );
+    let got = tokio::time::timeout(Duration::from_secs(20), fetch)
+        .await
+        .expect("the fetch must settle, not wait out its timeout")
+        .expect("fetch task panicked")
+        .expect("the fetch must succeed across the reinstall");
+    assert_eq!(got.len(), bytes.len());
+    assert_eq!(got.as_ref(), bytes.as_slice());
+}

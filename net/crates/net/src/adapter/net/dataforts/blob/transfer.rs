@@ -331,7 +331,9 @@ pub struct TransferStatus {
 pub struct BlobTransferEngine {
     mesh: Weak<MeshNode>,
     adapter: Arc<MeshBlobAdapter>,
-    pending: DashMap<u64, PendingInbound>,
+    /// Shared with the engine this one replaced, if any (see
+    /// [`Self::replacing`]).
+    pending: Arc<DashMap<u64, PendingInbound>>,
 }
 
 impl BlobTransferEngine {
@@ -340,7 +342,29 @@ impl BlobTransferEngine {
         Self {
             mesh: Arc::downgrade(mesh),
             adapter,
-            pending: DashMap::new(),
+            pending: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// An engine that replaces `previous` on the node and takes over its
+    /// requester-side pending transfers.
+    ///
+    /// Reinstalling the engine (which the C header allows) used to start an
+    /// empty pending map. A fetch in flight still waited on the OLD engine,
+    /// while its reply was routed to the new one, which ignored the stream
+    /// it did not know: a healthy response never settled the fetch, which
+    /// timed out (bug audit 2026-11-14 FABI-01). Sharing the map keeps every
+    /// outstanding fetch answerable, and keeps an introspection RPC built
+    /// over the old engine (list / status / cancel) looking at live state.
+    pub fn replacing(
+        mesh: &Arc<MeshNode>,
+        adapter: Arc<MeshBlobAdapter>,
+        previous: &BlobTransferEngine,
+    ) -> Self {
+        Self {
+            mesh: Arc::downgrade(mesh),
+            adapter,
+            pending: Arc::clone(&previous.pending),
         }
     }
 

@@ -51732,7 +51732,8 @@ impl MeshNode {
     /// fetches (the `SUBPROTOCOL_BLOB_TRANSFER` control branch + the
     /// transfer-stream data divert route to the engine) and can issue
     /// them via [`Self::transfer_fetch_chunk`]. Idempotent — re-install
-    /// replaces the engine.
+    /// replaces the engine, and the replacement takes over the fetches in
+    /// flight on the engine it replaces.
     ///
     /// Returns the installed engine handle — the same one stored on the
     /// node — so callers (e.g. the `blob.transfers` RPC install) can serve
@@ -51741,10 +51742,15 @@ impl MeshNode {
         self: &Arc<Self>,
         adapter: Arc<super::dataforts::blob::MeshBlobAdapter>,
     ) -> Arc<super::dataforts::blob::transfer::BlobTransferEngine> {
-        let engine = Arc::new(super::dataforts::blob::transfer::BlobTransferEngine::new(
-            self, adapter,
-        ));
-        *self.blob_transfer_engine.write() = Some(engine.clone());
+        use super::dataforts::blob::transfer::BlobTransferEngine;
+        let mut slot = self.blob_transfer_engine.write();
+        // A replacement takes over the fetches still waiting on the engine
+        // it replaces, so their replies still land (FABI-01).
+        let engine = Arc::new(match slot.as_ref() {
+            Some(previous) => BlobTransferEngine::replacing(self, adapter, previous),
+            None => BlobTransferEngine::new(self, adapter),
+        });
+        *slot = Some(engine.clone());
         engine
     }
 
