@@ -34,16 +34,42 @@
 //! response payloads riding inside [`ResultBatch::rows`] stay
 //! postcard-compatible — the [`ResultRow`] type is `#[derive]`
 //! Serialize so the wire format is stable.
+//!
+//! # Wire version
+//!
+//! An encoded [`MeshDbFrame`] is one [`MESHDB_WIRE_VERSION`] byte
+//! followed by the postcard-encoded frame, with nothing after it.
+//! [`MeshDbFrame::decode`] refuses another version and trailing
+//! bytes, so a peer on a different wire version fails to decode
+//! every frame instead of reading a frame of the other version as
+//! one of its own (postcard alone ignores trailing bytes, so a
+//! field appended to a variant would be dropped silently).
 
 use serde::{Deserialize, Serialize};
 
 use super::error::MeshError;
+use super::executor::ExecuteOptions;
 use super::planner::ExecutionPlan;
 use super::query::ResultRow;
 
 /// Subprotocol identifier for MeshDB query traffic. Sits in the
 /// next free slot after RedEX replication (`0x0E00`).
 pub const SUBPROTOCOL_MESHDB: u16 = 0x0F00;
+
+/// The MeshDB wire version this build speaks: the first byte of
+/// every encoded [`MeshDbFrame`].
+///
+/// - Version 1 had no version byte: a frame was the bare postcard
+///   encoding, whose first byte is the [`MeshDbFrame`] tag (`0` or
+///   `1`), and [`MeshDbRequest::Execute`] carried no options.
+/// - Version 2 adds this byte and [`MeshDbRequest::Execute`]'s
+///   `options` (BUG_AUDIT_2026_11_14 MDB-09).
+///
+/// A version-1 peer reads `2` as an unknown frame tag and refuses
+/// the frame; this build refuses a frame that does not start with
+/// `2`. Versions are not negotiated: both ends must run the same
+/// one. Start any future version above 2 for the same reason.
+pub const MESHDB_WIRE_VERSION: u8 = 2;
 
 /// Opaque continuation token. Returned by an executor that
 /// surfaced [`MeshError::PartialResult`]; the caller hands it
@@ -137,6 +163,12 @@ pub enum MeshDbRequest {
         call_id: u64,
         /// Plan to execute.
         plan: ExecutionPlan,
+        /// The caller's execution options. The server runs the
+        /// plan with them, so a `bypass_cache` read is not served
+        /// from, or written to, the server's result cache either
+        /// (BUG_AUDIT_2026_11_14 MDB-09). See [`ExecuteOptions`]
+        /// for why every field is safe to take from a peer.
+        options: ExecuteOptions,
     },
     /// Resume a previously-paused query. The executor either
     /// continues streaming rows or surfaces a fresh
@@ -219,15 +251,54 @@ pub enum MeshDbFrame {
 }
 
 impl MeshDbFrame {
-    /// Encode to the wire (postcard).
+    /// Encode to the wire: the [`MESHDB_WIRE_VERSION`] byte, then
+    /// the frame (postcard).
     pub fn encode(&self) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(self)
+        postcard::to_extend(self, vec![MESHDB_WIRE_VERSION])
     }
 
-    /// Decode from the wire (postcard).
-    pub fn decode(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+    /// Decode from the wire. Refuses a frame of another
+    /// [`MESHDB_WIRE_VERSION`], and bytes left over after the
+    /// frame.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MeshDbFrameError> {
+        let (&version, body) = bytes.split_first().ok_or(MeshDbFrameError::Empty)?;
+        if version != MESHDB_WIRE_VERSION {
+            return Err(MeshDbFrameError::WireVersion {
+                got: version,
+                expected: MESHDB_WIRE_VERSION,
+            });
+        }
+        let (frame, rest) = postcard::take_from_bytes(body)?;
+        if !rest.is_empty() {
+            return Err(MeshDbFrameError::TrailingBytes(rest.len()));
+        }
+        Ok(frame)
     }
+}
+
+/// Why [`MeshDbFrame::decode`] refused a frame.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MeshDbFrameError {
+    /// No bytes at all.
+    #[error("empty meshdb frame")]
+    Empty,
+    /// The frame is of another wire version: the peer runs a
+    /// different MeshDB wire (see [`MESHDB_WIRE_VERSION`]).
+    #[error("meshdb wire version {got}; this node speaks version {expected}")]
+    WireVersion {
+        /// The version byte the frame carried.
+        got: u8,
+        /// [`MESHDB_WIRE_VERSION`].
+        expected: u8,
+    },
+    /// The frame body does not decode.
+    #[error("meshdb frame body: {0}")]
+    Body(#[from] postcard::Error),
+    /// The frame decoded with bytes left over, which this version
+    /// does not read.
+    #[error("{0} trailing bytes after the meshdb frame")]
+    TrailingBytes(usize),
 }
 
 #[cfg(test)]
@@ -264,6 +335,9 @@ mod tests {
         // Pinned. Bumping this is a wire-incompat change and
         // requires a Phase note in MESHDB_PLAN.md.
         assert_eq!(SUBPROTOCOL_MESHDB, 0x0F00);
+        // Pinned too. A version-1 peer must read this byte as an
+        // unknown frame tag (its tags are 0 and 1).
+        assert_eq!(MESHDB_WIRE_VERSION, 2);
     }
 
     #[test]
@@ -310,6 +384,7 @@ mod tests {
         let req = MeshDbRequest::Execute {
             call_id: 0x1234_5678_9ABC_DEF0,
             plan: sample_plan(),
+            options: ExecuteOptions::default(),
         };
         let bytes = postcard::to_allocvec(&req).expect("encode");
         let decoded: MeshDbRequest = postcard::from_bytes(&bytes).expect("decode");
@@ -421,6 +496,7 @@ mod tests {
         let session = vec![MeshDbRequest::Execute {
             call_id: 1,
             plan: sample_plan(),
+            options: ExecuteOptions::default(),
         }];
         let responses = vec![
             MeshDbResponse::Batch {
@@ -451,6 +527,7 @@ mod tests {
         let request_frame = MeshDbFrame::Request(MeshDbRequest::Execute {
             call_id: 0xDEAD_BEEF,
             plan: sample_plan(),
+            options: ExecuteOptions::default(),
         });
         let bytes = request_frame.encode().expect("encode request frame");
         let decoded = MeshDbFrame::decode(&bytes).expect("decode request frame");
@@ -465,6 +542,78 @@ mod tests {
         assert_eq!(decoded, response_frame);
     }
 
+    /// MDB-09: the caller's options travel in `Execute`, every
+    /// field intact, including a TTL no real caller would pick.
+    #[test]
+    fn request_execute_carries_its_options() {
+        use super::super::cache::CachePolicy;
+        use std::time::Duration;
+
+        for options in [
+            ExecuteOptions {
+                bypass_cache: true,
+                cache_policy: CachePolicy::default(),
+            },
+            ExecuteOptions {
+                bypass_cache: false,
+                cache_policy: CachePolicy::Permanent,
+            },
+            ExecuteOptions {
+                bypass_cache: false,
+                cache_policy: CachePolicy::TimeBound {
+                    ttl: Duration::new(u64::MAX, 999_999_999),
+                },
+            },
+        ] {
+            let frame = MeshDbFrame::Request(MeshDbRequest::Execute {
+                call_id: 3,
+                plan: sample_plan(),
+                options,
+            });
+            let decoded = MeshDbFrame::decode(&frame.encode().expect("encode")).expect("decode");
+            assert_eq!(decoded, frame);
+        }
+    }
+
+    /// An encoded frame starts with the wire version, and a frame of
+    /// version 1 (the bare postcard encoding, no version byte) is
+    /// refused by version rather than read as one of this version.
+    #[test]
+    fn frame_carries_and_checks_the_wire_version() {
+        let frame = MeshDbFrame::Response(MeshDbResponse::End { call_id: 5 });
+        let bytes = frame.encode().expect("encode");
+        assert_eq!(bytes[0], MESHDB_WIRE_VERSION);
+        assert_eq!(MeshDbFrame::decode(&bytes).expect("decode"), frame);
+
+        let v1 = postcard::to_allocvec(&frame).expect("v1 encode");
+        assert!(matches!(
+            MeshDbFrame::decode(&v1),
+            Err(MeshDbFrameError::WireVersion {
+                got: 1,
+                expected: MESHDB_WIRE_VERSION
+            })
+        ));
+        assert!(matches!(
+            MeshDbFrame::decode(&[]),
+            Err(MeshDbFrameError::Empty)
+        ));
+    }
+
+    /// A frame with bytes after it is refused. Postcard alone would
+    /// ignore them, which is how a field appended to a variant by a
+    /// newer peer would be dropped without notice.
+    #[test]
+    fn frame_decode_refuses_trailing_bytes() {
+        let mut bytes = MeshDbFrame::Response(MeshDbResponse::End { call_id: 5 })
+            .encode()
+            .expect("encode");
+        bytes.push(0);
+        assert!(matches!(
+            MeshDbFrame::decode(&bytes),
+            Err(MeshDbFrameError::TrailingBytes(1))
+        ));
+    }
+
     #[test]
     fn frame_decode_rejects_garbage() {
         // A handful of garbage byte sequences must not match
@@ -473,6 +622,9 @@ mod tests {
         // to a decode error rather than silent acceptance.
         let result = MeshDbFrame::decode(&[0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(result.is_err());
+        // The right version byte in front of garbage is still refused.
+        let result = MeshDbFrame::decode(&[MESHDB_WIRE_VERSION, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(matches!(result, Err(MeshDbFrameError::Body(_))));
     }
 
     #[test]
@@ -482,6 +634,7 @@ mod tests {
         let req = MeshDbRequest::Execute {
             call_id: 1,
             plan: sample_plan(),
+            options: ExecuteOptions::default(),
         };
         let json = serde_json::to_string(&req).expect("json encode");
         let _: MeshDbRequest = serde_json::from_str(&json).expect("json decode");

@@ -75,7 +75,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::error::MeshError;
 use super::executor::MeshQueryExecutor;
 use super::federated::{MeshDbTransport, ResponseStream, TransportError};
-use super::protocol::{MeshDbFrame, MeshDbRequest, MeshDbResponse, ResultBatch};
+use super::protocol::{MeshDbFrame, MeshDbFrameError, MeshDbRequest, MeshDbResponse, ResultBatch};
 
 /// Maximum number of `MeshDbResponse`s buffered per in-flight
 /// caller before the dispatcher's `try_route` reports the inbox
@@ -110,8 +110,8 @@ pub const MESHDB_SERVER_BATCH_ROWS: usize = 64;
 pub const MESHDB_MAX_FRAME_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
 
 /// Upper bound on a `Response::Batch` frame's bytes outside its rows:
-/// the two enum tags, the `call_id` and row-count varints (at most 10
-/// bytes each) and the `final` flag. Rows are postcard-encoded back to
+/// the wire-version byte, the two enum tags, the `call_id` and
+/// row-count varints (at most 10 bytes each) and the `final` flag. Rows are postcard-encoded back to
 /// back, so a batch's encoded size is at most this plus the sum of its
 /// rows' encoded sizes.
 const BATCH_FRAME_OVERHEAD: usize = 32;
@@ -172,10 +172,10 @@ pub trait MeshDbInboundRouter: Send + Sync {
 #[derive(Debug)]
 pub enum MeshDbRouteError {
     /// The `from_node` sent bytes that don't decode as a
-    /// `MeshDbFrame`. Either the peer is on a different protocol
-    /// version, or this is a stray frame from a different
-    /// subprotocol leak.
-    Decode(postcard::Error),
+    /// `MeshDbFrame`: the peer runs another wire version
+    /// ([`MeshDbFrameError::WireVersion`]), or the frame is
+    /// malformed or a stray from a different subprotocol.
+    Decode(MeshDbFrameError),
     /// Frame exceeded [`MESHDB_MAX_INBOUND_FRAME_BYTES`]. Rejected
     /// before any decode work. Carries the observed length so
     /// dashboards can flag misbehaving peers.
@@ -730,7 +730,11 @@ impl MeshDbServer {
         sender: Arc<dyn MeshDbWireSender>,
     ) {
         match request {
-            MeshDbRequest::Execute { call_id, plan } => {
+            MeshDbRequest::Execute {
+                call_id,
+                plan,
+                options,
+            } => {
                 // Cover the UDP-reorder window: if a `Cancel` for
                 // this (peer, call_id) was parked before the
                 // `Execute` landed, drain it and short-circuit
@@ -800,7 +804,10 @@ impl MeshDbServer {
                 let executor = self.executor.clone();
                 let inflight = self.inflight.clone();
                 tokio::spawn(async move {
-                    run_server_call(peer, call_id, plan, executor, sender, cancel, inflight).await;
+                    run_server_call(
+                        peer, call_id, plan, options, executor, sender, cancel, inflight,
+                    )
+                    .await;
                 });
             }
             MeshDbRequest::Cancel { call_id } => {
@@ -856,10 +863,15 @@ impl MeshDbServer {
 /// batches and ships them as `MeshDbResponse::Batch` frames;
 /// terminates with `End` on clean drain, `Error` on executor
 /// failure or `Cancel` notification.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one per-call task's whole state, moved in once"
+)]
 async fn run_server_call(
     peer: u64,
     call_id: u64,
     plan: super::planner::ExecutionPlan,
+    options: super::executor::ExecuteOptions,
     executor: Arc<dyn MeshQueryExecutor>,
     sender: Arc<dyn MeshDbWireSender>,
     cancel: Arc<Notify>,
@@ -883,7 +895,10 @@ async fn run_server_call(
         inflight,
     };
 
-    let running = match executor.execute(plan).await {
+    // The caller's options, as received: a `bypass_cache` read
+    // neither hits nor fills this server's cache (MDB-09). See
+    // `ExecuteOptions` for why no field needs clamping.
+    let running = match executor.execute_with(plan, options).await {
         Ok(r) => r,
         Err(err) => {
             let _ = sender
@@ -1136,7 +1151,7 @@ mod tests {
     )]
     use super::*;
     use crate::adapter::net::behavior::meshdb::executor::{
-        ChainReader, LocalMeshQueryExecutor, MeshQueryExecutor,
+        ChainReader, ExecuteOptions, LocalMeshQueryExecutor, MeshQueryExecutor,
     };
     use crate::adapter::net::behavior::meshdb::planner::{
         CostEstimate, ExecutionPlan, OperatorNode, OperatorPlan,
@@ -1285,10 +1300,12 @@ mod tests {
         let req1 = MeshDbRequest::Execute {
             call_id: 0x1234,
             plan: plan.clone(),
+            options: ExecuteOptions::default(),
         };
         let req2 = MeshDbRequest::Execute {
             call_id: 0x1234, // same id — the collision under test
             plan,
+            options: ExecuteOptions::default(),
         };
 
         // First send registers the caller and returns a stream.
@@ -1387,6 +1404,107 @@ mod tests {
         assert_eq!(server_b.inflight_calls(), 0);
     }
 
+    /// BUG_AUDIT_2026_11_14 MDB-09, through the encoded wire: the
+    /// caller's `bypass_cache` reaches the server, which neither
+    /// serves the query from its cache nor writes the result back.
+    /// Before, the server ran every request with default options.
+    #[tokio::test]
+    async fn server_runs_the_request_with_the_callers_options() {
+        use crate::adapter::net::behavior::meshdb::cache::{
+            CachePolicy, LruResultCache, ResultCache,
+        };
+        use crate::adapter::net::behavior::meshdb::federated::FederatedMeshQueryExecutor;
+        use futures::StreamExt;
+
+        let wire = Arc::new(InMemoryWire::default());
+        let dispatcher_a = Arc::new(MeshDbWireDispatcher::new(Arc::new(SenderTo {
+            wire: wire.clone(),
+            local_node: 0xA,
+        })));
+        wire.register(0xA, dispatcher_a.clone());
+
+        let reader_b = Arc::new(InMemoryChainReader::default());
+        reader_b.append(0xCAFE, SeqNum(1), b"v1".to_vec());
+        let cache_b = Arc::new(LruResultCache::default());
+        let executor_b: Arc<dyn MeshQueryExecutor> = Arc::new(LocalMeshQueryExecutor::with_cache(
+            reader_b.clone(),
+            cache_b.clone(),
+            Arc::new(|| 0),
+        ));
+        let dispatcher_b = Arc::new(MeshDbWireDispatcher::new(Arc::new(SenderTo {
+            wire: wire.clone(),
+            local_node: 0xB,
+        })));
+        dispatcher_b.set_server(Some(MeshDbServer::new(
+            executor_b,
+            MeshDbAccessPolicy::AllPeersMayReadEveryChain,
+        )));
+        wire.register(0xB, dispatcher_b);
+
+        let fed_a = FederatedMeshQueryExecutor::new(dispatcher_a.transport());
+        let latest = |bypass_cache| {
+            let fed_a = &fed_a;
+            async move {
+                let options = ExecuteOptions {
+                    bypass_cache,
+                    cache_policy: CachePolicy::Permanent,
+                };
+                let running = fed_a
+                    .execute_with(
+                        atomic_plan(OperatorPlan::LatestRead { origin: 0xCAFE }),
+                        options,
+                    )
+                    .await
+                    .expect("federated execute over the wire");
+                let mut seqs = Vec::new();
+                let mut stream = running.rows;
+                while let Some(item) = stream.next().await {
+                    seqs.push(item.expect("row").seq);
+                }
+                seqs
+            }
+        };
+
+        assert_eq!(latest(true).await, vec![SeqNum(1)]);
+        assert_eq!(cache_b.len(), 0, "a bypass read filled the server cache");
+
+        assert_eq!(latest(false).await, vec![SeqNum(1)]);
+        assert_eq!(cache_b.len(), 1);
+        reader_b.append(0xCAFE, SeqNum(2), b"v2".to_vec());
+
+        assert_eq!(
+            latest(true).await,
+            vec![SeqNum(2)],
+            "a bypass read was served from the server cache"
+        );
+        assert_eq!(
+            latest(false).await,
+            vec![SeqNum(1)],
+            "a bypass read wrote back to the server cache"
+        );
+    }
+
+    /// A version-1 frame (no version byte) is refused by version at
+    /// the dispatcher, not read as a version-2 frame.
+    #[tokio::test]
+    async fn wire_dispatcher_refuses_a_frame_of_another_wire_version() {
+        let wire = Arc::new(InMemoryWire::default());
+        let dispatcher = Arc::new(MeshDbWireDispatcher::new(Arc::new(SenderTo {
+            wire,
+            local_node: 0xA,
+        })));
+        let v1 = postcard::to_allocvec(&MeshDbFrame::Response(MeshDbResponse::End { call_id: 1 }))
+            .expect("encode");
+        let err = dispatcher.try_route(0xB, &v1).expect_err("v1 frame");
+        assert!(
+            matches!(
+                err,
+                MeshDbRouteError::Decode(MeshDbFrameError::WireVersion { got: 1, .. })
+            ),
+            "got {err:?}"
+        );
+    }
+
     // Review follow-up to #22: `run_server_call` must terminate a
     // complete result with a `final = true` batch even when the row
     // count is an EXACT multiple of `MESHDB_SERVER_BATCH_ROWS` (so the
@@ -1431,6 +1549,7 @@ mod tests {
             0xB,
             42,
             plan,
+            ExecuteOptions::default(),
             executor,
             sender.clone(),
             Arc::new(Notify::new()),
@@ -1499,6 +1618,7 @@ mod tests {
             0xB,
             42,
             plan,
+            ExecuteOptions::default(),
             executor,
             sender.clone(),
             Arc::new(Notify::new()),
@@ -1574,6 +1694,7 @@ mod tests {
         let frame = MeshDbFrame::Request(MeshDbRequest::Execute {
             call_id: 42,
             plan: atomic_plan(OperatorPlan::LatestRead { origin: 1 }),
+            options: ExecuteOptions::default(),
         });
         let err = dispatcher
             .try_route(0xB, &frame.encode().unwrap())
@@ -1822,7 +1943,11 @@ mod tests {
         // never driven; a single `QueryCancelled` reaches A.
         server.dispatch_request(
             node_a,
-            MeshDbRequest::Execute { call_id, plan },
+            MeshDbRequest::Execute {
+                call_id,
+                plan,
+                options: ExecuteOptions::default(),
+            },
             server_sender,
         );
 
@@ -1895,6 +2020,7 @@ mod tests {
                 MeshDbRequest::Execute {
                     call_id: plan_call_id,
                     plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xCAFE }),
+                    options: ExecuteOptions::default(),
                 },
             )
             .await
@@ -1959,6 +2085,7 @@ mod tests {
                 MeshDbRequest::Execute {
                     call_id,
                     plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xAA }),
+                    options: ExecuteOptions::default(),
                 },
             )
             .await
@@ -2007,6 +2134,7 @@ mod tests {
                 MeshDbRequest::Execute {
                     call_id,
                     plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xAA }),
+                    options: ExecuteOptions::default(),
                 },
             )
             .await

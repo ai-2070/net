@@ -53,6 +53,7 @@
 //! Phase F locked decision: 1024 entries / 256 MiB.
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -67,7 +68,10 @@ use super::query::ResultRow;
 /// snapshot of moving state and want `TimeBound` freshness.
 ///
 /// The default is `TimeBound { ttl: 5s }`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Serializable because it travels in
+/// [`super::protocol::MeshDbRequest::Execute`]'s options.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CachePolicy {
     /// Hold until LRU eviction. No staleness deadline beyond
     /// capability-index-version mismatch.

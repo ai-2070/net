@@ -152,7 +152,29 @@ pub trait ChainReader: Send + Sync {
 /// (`At` / bounded `Between`). [`Self::bypass_cache`] skips
 /// both lookup and writeback for diagnostics + authoritative
 /// reads.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+///
+/// # Received from a peer
+///
+/// A federated caller sends its options with each request
+/// ([`super::protocol::MeshDbRequest::Execute`]), and the server
+/// runs the plan with them as received (BUG_AUDIT_2026_11_14
+/// MDB-09). Neither field lets a peer do more than it already can
+/// by choosing its plan, so neither is clamped:
+///
+/// - `bypass_cache` only skips the server cache's lookup and
+///   writeback for this one query. The work it forces is the work
+///   of any cache miss, which a peer can already cause by sending a
+///   plan the cache has not seen.
+/// - `cache_policy` sets how long the entry this query writes back
+///   survives, and how old an entry this query will accept. The
+///   entry's rows are always the server's own result, and every
+///   other request applies its own freshness bound on lookup
+///   ([`super::cache::CachedResult::is_fresh_for`]), so a long or
+///   `Permanent` policy cannot make anyone else read older rows
+///   than they asked for; the LRU's entry and byte bounds still
+///   apply. Any `ttl` is safe, `Duration::MAX` included: expiry
+///   compares an elapsed time against it and never adds to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecuteOptions {
     /// Skip cache lookup AND writeback. Default `false`.
     pub bypass_cache: bool,

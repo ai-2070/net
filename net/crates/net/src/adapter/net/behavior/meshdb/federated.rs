@@ -52,7 +52,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::error::MeshError;
-use super::executor::{MeshQueryExecutor, QueryHandle, ResultStream, RunningQuery};
+use super::executor::{ExecuteOptions, MeshQueryExecutor, QueryHandle, ResultStream, RunningQuery};
 use super::planner::{ExecutionPlan, OperatorPlan};
 use super::protocol::{MeshDbRequest, MeshDbResponse};
 use super::query::ResultRow;
@@ -162,7 +162,7 @@ impl<T: MeshDbTransport + 'static> MeshQueryExecutor for FederatedMeshQueryExecu
     async fn execute_with(
         &self,
         plan: ExecutionPlan,
-        options: super::executor::ExecuteOptions,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         // One outer handle is allocated here and threaded
         // through every sub-fetch + final stream wrapper so
@@ -199,7 +199,7 @@ impl<T: MeshDbTransport + 'static> MeshQueryExecutor for FederatedMeshQueryExecu
                 // sub-plan executes don't try to cache too), then
                 // drain + cache the top-level rows.
                 let drained = self
-                    .execute_uncached_with_handle(plan.clone(), handle.clone())
+                    .execute_uncached_with_handle(plan.clone(), handle.clone(), options)
                     .await?;
                 let collected = drain_rows(drained.rows).await?;
                 if handle.is_cancelled() {
@@ -221,7 +221,8 @@ impl<T: MeshDbTransport + 'static> MeshQueryExecutor for FederatedMeshQueryExecu
             }
             // Encode bypass — fall through.
         }
-        self.execute_uncached_with_handle(plan, handle).await
+        self.execute_uncached_with_handle(plan, handle, options)
+            .await
     }
 }
 
@@ -236,6 +237,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         &self,
         plan: ExecutionPlan,
         handle: QueryHandle,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         if handle.is_cancelled() {
             return Err(MeshError::QueryCancelled);
@@ -265,22 +267,30 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 return Ok(RunningQuery { handle, rows });
             }
             OperatorPlan::HashJoin { .. } => {
-                return self.execute_hash_join_federated(plan, handle).await;
+                return self
+                    .execute_hash_join_federated(plan, handle, options)
+                    .await;
             }
             OperatorPlan::AggregateCount { .. } => {
-                return self.execute_aggregate_count_federated(plan, handle).await;
+                return self
+                    .execute_aggregate_count_federated(plan, handle, options)
+                    .await;
             }
             OperatorPlan::AggregateNumeric { .. } => {
-                return self.execute_aggregate_numeric_federated(plan, handle).await;
+                return self
+                    .execute_aggregate_numeric_federated(plan, handle, options)
+                    .await;
             }
             OperatorPlan::AggregateReduction { .. } | OperatorPlan::AggregateDistinct { .. } => {
-                return self.execute_aggregate_e4_federated(plan, handle).await;
+                return self
+                    .execute_aggregate_e4_federated(plan, handle, options)
+                    .await;
             }
             OperatorPlan::Window { .. } => {
-                return self.execute_window_federated(plan, handle).await;
+                return self.execute_window_federated(plan, handle, options).await;
             }
             OperatorPlan::Filter { .. } => {
-                return self.execute_filter_federated(plan, handle).await;
+                return self.execute_filter_federated(plan, handle, options).await;
             }
             OperatorPlan::NotYetImplemented { detail, .. } => {
                 return Err(MeshError::PlannerError {
@@ -307,9 +317,14 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         // id failed the second input. Cancellation stays shared through
         // the handle, which every leaf's response stream watches.
         let call_id = self.allocate_id();
+        // The caller's options ride the request, so the server runs
+        // the leaf with them: a `bypass_cache` read skips the
+        // server's cache too, not only this executor's
+        // (BUG_AUDIT_2026_11_14 MDB-09).
         let request = MeshDbRequest::Execute {
             call_id,
             plan: plan.clone(),
+            options,
         };
 
         // Try each target in proximity order. NoRoute falls
@@ -364,6 +379,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         &self,
         plan: ExecutionPlan,
         handle: QueryHandle,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::planner::CostEstimate;
 
@@ -403,6 +419,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                     total_cost: CostEstimate::default(),
                 },
                 handle.clone(),
+                options,
             )),
             Box::pin(self.execute_uncached_with_handle(
                 ExecutionPlan {
@@ -410,6 +427,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                     total_cost: CostEstimate::default(),
                 },
                 handle.clone(),
+                options,
             )),
         )?;
         if handle.is_cancelled() {
@@ -448,6 +466,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         &self,
         plan: ExecutionPlan,
         handle: QueryHandle,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::planner::CostEstimate;
         use crate::adapter::net::behavior::predicate::EvalContext;
@@ -462,6 +481,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 total_cost: CostEstimate::default(),
             },
             handle.clone(),
+            options,
         ))
         .await?;
         let rows = drain_rows(inner.rows).await?;
@@ -494,6 +514,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         &self,
         plan: ExecutionPlan,
         handle: QueryHandle,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::executor::execute_window;
         use super::planner::CostEstimate;
@@ -507,6 +528,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 total_cost: CostEstimate::default(),
             },
             handle.clone(),
+            options,
         ))
         .await?;
         let rows = drain_rows(inner.rows).await?;
@@ -528,6 +550,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         &self,
         plan: ExecutionPlan,
         handle: QueryHandle,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::executor::{
             execute_aggregate_distinct, execute_aggregate_reduction, AGGREGATE_MEMORY_BYTES,
@@ -547,6 +570,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                         total_cost: CostEstimate::default(),
                     },
                     handle.clone(),
+                    options,
                 ))
                 .await?;
                 let rows = drain_rows(inner.rows).await?;
@@ -572,6 +596,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                         total_cost: CostEstimate::default(),
                     },
                     handle.clone(),
+                    options,
                 ))
                 .await?;
                 let rows = drain_rows(inner.rows).await?;
@@ -598,6 +623,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         &self,
         plan: ExecutionPlan,
         handle: QueryHandle,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::planner::CostEstimate;
         use super::query::{
@@ -621,6 +647,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 total_cost: CostEstimate::default(),
             },
             handle.clone(),
+            options,
         ))
         .await?;
         let rows = drain_rows(inner.rows).await?;
@@ -718,6 +745,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         &self,
         plan: ExecutionPlan,
         handle: QueryHandle,
+        options: ExecuteOptions,
     ) -> Result<RunningQuery, MeshError> {
         use super::planner::CostEstimate;
         use super::query::{AggregateRowPayload, AggregateValue, GroupKey, SeqNum};
@@ -735,6 +763,7 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 total_cost: CostEstimate::default(),
             },
             handle.clone(),
+            options,
         ))
         .await?;
         let rows = drain_rows(inner.rows).await?;
@@ -1015,9 +1044,15 @@ impl MeshDbTransport for LoopbackTransport {
         };
 
         match request {
-            MeshDbRequest::Execute { call_id, plan } => {
+            // The request's options reach the registered executor, as
+            // they reach a wire server's (MDB-09).
+            MeshDbRequest::Execute {
+                call_id,
+                plan,
+                options,
+            } => {
                 let running = exec
-                    .execute(plan)
+                    .execute_with(plan, options)
                     .await
                     .map_err(|e| TransportError::Other(format!("remote execute failed: {e}")))?;
                 let stream = row_stream_to_responses(running.rows, call_id);
@@ -1681,6 +1716,143 @@ mod tests {
             ttl: Duration::ZERO,
         };
         assert_eq!(run(zero).await, 2, "an entry older than the TTL is a miss");
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-09: a federated `bypass_cache` read
+    // bypasses the REMOTE executor's cache too. The remote node here
+    // caches; the federated executor does not, so every answer below
+    // is the remote's.
+    #[tokio::test]
+    async fn federated_bypass_cache_reaches_the_remote_cache() {
+        use super::super::cache::{CachePolicy, LruResultCache, ResultCache};
+        use super::super::executor::ExecuteOptions;
+
+        let a = 0xAAAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        reader.append(a, SeqNum(1), b"v1".to_vec());
+        let remote_cache = Arc::new(LruResultCache::default());
+        let transport = Arc::new(LoopbackTransport::new());
+        transport.register(
+            0xA,
+            Arc::new(LocalMeshQueryExecutor::with_cache(
+                reader.clone(),
+                remote_cache.clone(),
+                Arc::new(|| 0),
+            )),
+        );
+        let fed = FederatedMeshQueryExecutor::new(transport);
+
+        let run = |bypass_cache| {
+            let fed = &fed;
+            async move {
+                let opts = ExecuteOptions {
+                    bypass_cache,
+                    cache_policy: CachePolicy::Permanent,
+                };
+                let running = fed
+                    .execute_with(plan_latest(a, vec![0xA]), opts)
+                    .await
+                    .unwrap();
+                let rows: Vec<_> = collect_rows(running.rows)
+                    .await
+                    .into_iter()
+                    .map(|r| r.unwrap().seq)
+                    .collect();
+                rows
+            }
+        };
+
+        // A bypass read does not fill the remote cache.
+        assert_eq!(run(true).await, vec![SeqNum(1)]);
+        assert_eq!(
+            remote_cache.len(),
+            0,
+            "a bypass read filled the remote cache"
+        );
+
+        // A normal read fills it; the chain then moves on.
+        assert_eq!(run(false).await, vec![SeqNum(1)]);
+        assert_eq!(remote_cache.len(), 1);
+        reader.append(a, SeqNum(2), b"v2".to_vec());
+
+        // The remote holds a stale entry. A bypass read gets the
+        // fresh tip, not that entry...
+        assert_eq!(
+            run(true).await,
+            vec![SeqNum(2)],
+            "a bypass read was served from the remote cache"
+        );
+        // ...and leaves the entry as it was: a normal read is still
+        // served the stale row, so the bypass read wrote nothing back.
+        assert_eq!(
+            run(false).await,
+            vec![SeqNum(1)],
+            "a bypass read wrote back to the remote cache"
+        );
+    }
+
+    /// MDB-09: the loopback transport hands a request's options to the
+    /// registered executor, for an atomic plan and for every leaf of a
+    /// composite one.
+    #[tokio::test]
+    async fn loopback_transport_carries_the_callers_options() {
+        use super::super::cache::CachePolicy;
+        use super::super::executor::ExecuteOptions;
+        use std::time::Duration;
+
+        /// Records the options of every call, then answers with an
+        /// empty stream.
+        #[derive(Default)]
+        struct RecordingExecutor {
+            seen: Mutex<Vec<ExecuteOptions>>,
+        }
+        #[async_trait]
+        impl MeshQueryExecutor for RecordingExecutor {
+            async fn execute_with(
+                &self,
+                _plan: ExecutionPlan,
+                options: ExecuteOptions,
+            ) -> Result<RunningQuery, MeshError> {
+                self.seen.lock().unwrap().push(options);
+                Ok(RunningQuery {
+                    handle: QueryHandle::new(0),
+                    rows: Box::pin(futures::stream::empty()),
+                })
+            }
+        }
+
+        let remote = Arc::new(RecordingExecutor::default());
+        let transport = Arc::new(LoopbackTransport::new());
+        transport.register(0xA, remote.clone());
+        let fed = FederatedMeshQueryExecutor::new(transport);
+        let options = ExecuteOptions {
+            bypass_cache: true,
+            cache_policy: CachePolicy::TimeBound {
+                ttl: Duration::from_millis(1234),
+            },
+        };
+
+        let running = fed
+            .execute_with(plan_latest(0x1, vec![0xA]), options)
+            .await
+            .unwrap();
+        collect_rows(running.rows).await;
+
+        let count = ExecutionPlan {
+            root: OperatorNode {
+                operator: OperatorPlan::AggregateCount {
+                    input: Box::new(plan_between(0x1, 0, 10, vec![0xA]).root),
+                    group_by: None,
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            },
+            total_cost: CostEstimate::default(),
+        };
+        let running = fed.execute_with(count, options).await.unwrap();
+        collect_rows(running.rows).await;
+
+        assert_eq!(*remote.seen.lock().unwrap(), vec![options, options]);
     }
 
     /// A federated `HashJoin` over two remote `BetweenRead` leaves,
