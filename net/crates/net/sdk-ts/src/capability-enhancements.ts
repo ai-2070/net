@@ -1167,22 +1167,25 @@ function semverCompatible(lhs: SemverTriple, rhs: SemverTriple): boolean {
 }
 
 /**
- * Find the value of an `AxisValue` tag in the wire-format tag list,
- * if any. Mirrors the substrate's `match_axis_tag`
- * (`predicate.rs:1749-1757`), which explicitly skips `AxisPresent`
- * tags for value predicates: feeding `""` through `value_pred` would
- * let an empty-string `Equals` / `StringPrefix` / `StringMatches`
- * predicate spuriously match a presence-only tag. Use
- * {@link axisTagPresent} for the `exists` predicate path.
+ * Test whether ANY `AxisValue` tag for `key` in the wire-format tag
+ * list has a value satisfying `valuePred`. Mirrors the substrate's
+ * `match_axis_tag` (`predicate.rs`), which is existential over every
+ * value tag under the key and skips `AxisPresent` tags: feeding `""`
+ * through `valuePred` would let an empty-string `Equals` /
+ * `StringPrefix` / `StringMatches` predicate spuriously match a
+ * presence-only tag. Use {@link axisTagPresent} for the `exists`
+ * predicate path.
  *
- * Returns the matched value string for AxisValue tags, or
- * `undefined` if no AxisValue tag matches (including the case where
- * only an AxisPresent tag for the same key exists).
+ * TSDK-02: this used to return the FIRST matching value and test only
+ * that. A key may carry several values (`software.runtime.python=3.10`
+ * and `=3.12`), so a predicate the second value satisfies was false
+ * here and true in Rust, depending on tag order.
  */
-function axisTagValue(
+function matchAxisTag(
   tags: readonly string[],
   key: TagKey,
-): string | undefined {
+  valuePred: (value: string) => boolean,
+): boolean {
   const prefix = `${key.axis}.${key.key}`;
   for (const wire of tags) {
     // Match `<axis>.<key>=<value>` or `<axis>.<key>:<value>`. Reject
@@ -1192,11 +1195,11 @@ function axisTagValue(
     if (wire.length <= prefix.length) continue;
     if (!wire.startsWith(prefix)) continue;
     const sep = wire.charAt(prefix.length);
-    if (sep === '=' || sep === ':') {
-      return wire.slice(prefix.length + 1);
+    if ((sep === '=' || sep === ':') && valuePred(wire.slice(prefix.length + 1))) {
+      return true;
     }
   }
-  return undefined;
+  return false;
 }
 
 /**
@@ -1265,58 +1268,55 @@ function evalLeaf(
       return axisTagPresent(tags, pred.key);
     }
     case 'equals': {
-      const v = axisTagValue(tags, pred.key);
-      return v !== undefined && v === pred.value;
+      return matchAxisTag(tags, pred.key, (v) => v === pred.value);
     }
     case 'numericAtLeast': {
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const n = parseRustF64(v);
-      return n !== undefined && n >= pred.threshold;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const n = parseRustF64(v);
+        return n !== undefined && n >= pred.threshold;
+      });
     }
     case 'numericAtMost': {
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const n = parseRustF64(v);
-      return n !== undefined && n <= pred.threshold;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const n = parseRustF64(v);
+        return n !== undefined && n <= pred.threshold;
+      });
     }
     case 'numericInRange': {
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const n = parseRustF64(v);
-      return n !== undefined && n >= pred.min && n <= pred.max;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const n = parseRustF64(v);
+        return n !== undefined && n >= pred.min && n <= pred.max;
+      });
     }
     case 'semverAtLeast': {
       const rhs = parseSemver(pred.version);
       if (rhs === undefined) return false;
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const lhs = parseSemver(v);
-      return lhs !== undefined && semverCmp(lhs, rhs) >= 0;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const lhs = parseSemver(v);
+        return lhs !== undefined && semverCmp(lhs, rhs) >= 0;
+      });
     }
     case 'semverAtMost': {
       const rhs = parseSemver(pred.version);
       if (rhs === undefined) return false;
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const lhs = parseSemver(v);
-      return lhs !== undefined && semverCmp(lhs, rhs) <= 0;
+      return matchAxisTag(tags, pred.key, (v) => {
+        const lhs = parseSemver(v);
+        return lhs !== undefined && semverCmp(lhs, rhs) <= 0;
+      });
     }
     case 'semverCompatible': {
       const rhs = parseSemver(pred.version);
       if (rhs === undefined) return false;
-      const v = axisTagValue(tags, pred.key);
-      if (v === undefined) return false;
-      const lhs = parseSemver(v);
-      return lhs !== undefined && semverCompatible(lhs, rhs);
+      return matchAxisTag(tags, pred.key, (v) => {
+        const lhs = parseSemver(v);
+        return lhs !== undefined && semverCompatible(lhs, rhs);
+      });
     }
     case 'stringPrefix': {
-      const v = axisTagValue(tags, pred.key);
-      return v !== undefined && v.startsWith(pred.prefix);
+      return matchAxisTag(tags, pred.key, (v) => v.startsWith(pred.prefix));
     }
     case 'stringMatches': {
-      const v = axisTagValue(tags, pred.key);
-      return v !== undefined && v.includes(pred.pattern);
+      return matchAxisTag(tags, pred.key, (v) => v.includes(pred.pattern));
     }
     case 'metadataExists': {
       return Object.prototype.hasOwnProperty.call(metadata, pred.key);

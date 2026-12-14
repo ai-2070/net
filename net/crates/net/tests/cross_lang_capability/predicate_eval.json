@@ -672,6 +672,57 @@
       "tags": ["hardware.cpu_cores=1_000"],
       "metadata": {},
       "expected": false
+    },
+    {
+      "name": "equals_multi_valued_key_matches_any_value",
+      "summary": "TSDK-02: a key may carry several values. Value leaves are existential over every `AxisValue` tag under the key (`match_axis_tag`), so equality to the second value matches. Pre-fix the TS and Python evaluators read only the first value under the key and returned false.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "equals",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "value": "3.12"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=3.10", "software.runtime.python=3.12"],
+      "metadata": {},
+      "expected": true
+    },
+    {
+      "name": "semver_at_least_multi_valued_key_matches_any_value",
+      "summary": "TSDK-02: the semver leaf is existential over every value under the key, as every value leaf is. Only the second value satisfies `>= 3.12`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "runtime.python" },
+            "version": "3.12"
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["software.runtime.python=3.10", "software.runtime.python=3.12"],
+      "metadata": {},
+      "expected": true
+    },
+    {
+      "name": "numeric_at_least_multi_valued_key_matches_any_value",
+      "summary": "TSDK-02: the numeric leaf is existential over every value under the key. Only the second value satisfies `>= 64`.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 64.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=32", "hardware.memory_gb=128"],
+      "metadata": {},
+      "expected": true
     }
   ]
 }

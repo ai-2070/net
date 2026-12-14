@@ -58,6 +58,9 @@ static const cu_eval_case cu_eval_cases[] = {
     {"semver_strips_build_metadata_with_embedded_dash", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"1.2.3\"}],\"root_idx\":0}", "[\"software.runtime.python=1.2.3+build-1\"]", "{}", 1},
     {"numeric_rejects_hex_float_literal", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"cpu_cores\"},\"threshold\":1.0}],\"root_idx\":0}", "[\"hardware.cpu_cores=0x1p3\"]", "{}", 0},
     {"numeric_rejects_digit_separator_underscore", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"cpu_cores\"},\"threshold\":1.0}],\"root_idx\":0}", "[\"hardware.cpu_cores=1_000\"]", "{}", 0},
+    {"equals_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"equals\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"value\":\"3.12\"}],\"root_idx\":0}", "[\"software.runtime.python=3.10\",\"software.runtime.python=3.12\"]", "{}", 1},
+    {"semver_at_least_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"3.12\"}],\"root_idx\":0}", "[\"software.runtime.python=3.10\",\"software.runtime.python=3.12\"]", "{}", 1},
+    {"numeric_at_least_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":64.0}],\"root_idx\":0}", "[\"hardware.memory_gb=32\",\"hardware.memory_gb=128\"]", "{}", 1},
 };
 #define CU_EVAL_CASES_N (sizeof cu_eval_cases / sizeof cu_eval_cases[0])
 

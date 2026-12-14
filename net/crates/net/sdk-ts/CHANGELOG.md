@@ -44,6 +44,12 @@ install time.
   `if (await saving.flush())`. In a world `regionHandoffs` `persist` hook, write
   `persist: async () => { await saving.flush(); }`: the old
   `() => { saving.flush(); }` returned before the snapshot was durable.
+- **`evaluatePredicate` value leaves test every value under a key.** A key
+  can carry several values (`software.runtime.python=3.10` and `=3.12`).
+  `equals`, the numeric, semver and string leaves read only the first value
+  and could reject a capability set the substrate matches, depending on tag
+  order. They now match when any value satisfies the leaf, as in Rust. The
+  trace and debug-report helpers share the change.
 
 ### Added
 
