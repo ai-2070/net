@@ -188,7 +188,10 @@ answer rather than a second guess.
   `{ type: 'queued' }` when nothing was waiting, `{ type: 'replaced' }` when an
   unsent value of that name was dropped for this one, `{ type: 'dropped',
   reason: 'not-ready' }` when the replica is not ready (before `ready()`, after
-  a failed send until a fresh view installs, or closed). It describes what happened
+  a failed send until a fresh view installs, or closed), and `{ type:
+  'dropped', reason: 'capacity' }` for a value too large for one message (an
+  oversized `act` rejects `capacity` the same way; neither is sent, and neither
+  marks the view stale). It describes what happened
   **locally**, never remote acceptance. Neither takes an options /
   `AbortSignal` argument.
 - **`getStatus()` is the replica's health** — `phase` and `stale`, plus what the
