@@ -264,6 +264,10 @@ struct GreedyRuntimeInner {
     /// its byte accounting.
     #[cfg(test)]
     between_append_and_account: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test seam (BLOB-07): runs once inside `record_blob_ref`, after its
+    /// lock-free table probe and before it takes the shadow lock.
+    #[cfg(all(test, feature = "dataforts"))]
+    before_record_blob_ref: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Bounds the number of in-flight `observe_event` spawn tasks.
     /// `observe_event` is the mesh hot-path entry; without a bound
     /// a flooding peer creates one outstanding task per event
@@ -463,6 +467,8 @@ impl GreedyRuntime {
                 append_accounting: parking_lot::RwLock::new(()),
                 #[cfg(test)]
                 between_append_and_account: Mutex::new(None),
+                #[cfg(all(test, feature = "dataforts"))]
+                before_record_blob_ref: Mutex::new(None),
                 observer_inflight,
             }),
         }
@@ -526,11 +532,15 @@ impl GreedyRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // BLOB-07: the shadow lock first, then the table. Every path that
+        // reads the table to mutate the shadow set reads it under the
+        // shadow lock, so a recorder can never increment one table and
+        // leave its hash in a shadow set balanced against another.
+        let mut shadow = self.inner.chain_blob_refs.lock();
         let mut slot = self.inner.blob_refcount.write();
         if let Some(old) = slot.take() {
             // Balance the outgoing table against everything we
             // previously incremented on it.
-            let mut shadow = self.inner.chain_blob_refs.lock();
             for bucket in shadow.values_mut() {
                 for h in bucket.drain_all() {
                     old.decr(h, now);
@@ -551,9 +561,10 @@ impl GreedyRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // Lock order as in `set_blob_refcount_table` (BLOB-07).
+        let mut shadow = self.inner.chain_blob_refs.lock();
         let mut slot = self.inner.blob_refcount.write();
         if let Some(old) = slot.take() {
-            let mut shadow = self.inner.chain_blob_refs.lock();
             for bucket in shadow.values_mut() {
                 for h in bucket.drain_all() {
                     old.decr(h, now);
@@ -1178,16 +1189,11 @@ impl GreedyRuntime {
         }
         #[cfg(feature = "dataforts")]
         {
-            // The table is read BEFORE `chain_blob_refs` is taken, never under
-            // it: `set_blob_refcount_table` / `clear_blob_refcount_table` take
-            // the table lock and then `chain_blob_refs`, so reading it under
-            // `chain_blob_refs` could deadlock against a swap. Reading it first
-            // is still exact. The evicted channels are out of the cache, and
-            // the caller holds the cache lock, so their buckets gain no entry
-            // after this read. A swap between the read and the drain empties
-            // them against the old table, leaving nothing to release here.
-            let table = self.inner.blob_refcount.read().clone();
+            // The table is read UNDER `chain_blob_refs` (BLOB-07): a swap
+            // takes that lock before the table's, so the buckets drained
+            // here are exactly the ones recorded against this table.
             let mut seen = self.inner.chain_blob_refs.lock();
+            let table = self.inner.blob_refcount.read().clone();
             let mut released = Vec::new();
             for e in evicted {
                 if let Some(mut bucket) = seen.remove(&e.channel) {
@@ -1237,10 +1243,15 @@ impl GreedyRuntime {
     /// surface the refcount table can hold.
     #[cfg(feature = "dataforts")]
     fn record_blob_ref(&self, channel: &ChannelName, blob_ref: &super::super::blob::BlobRef) {
-        let table = match self.inner.blob_refcount.read().clone() {
-            Some(t) => t,
-            None => return,
-        };
+        // Lock-free probe only: the table that is incremented is re-read
+        // under the shadow lock below (BLOB-07).
+        if self.inner.blob_refcount.read().is_none() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.inner.before_record_blob_ref.lock().take() {
+            hook();
+        }
         let hashes: Vec<[u8; 32]> = match blob_ref {
             super::super::blob::BlobRef::Small { hash, .. } => vec![*hash],
             super::super::blob::BlobRef::Manifest { chunks, .. } => {
@@ -1270,6 +1281,14 @@ impl GreedyRuntime {
         }
         let mut seen = self.inner.chain_blob_refs.lock();
         drop(cache);
+        // BLOB-07: the table this shadow set is balanced against, read
+        // under the shadow lock. Captured before it, a replacement could
+        // land in between: this increment went to the old table while its
+        // hash joined a shadow set later released against the new one,
+        // leaking a count on the old table and taking one from the new.
+        let Some(table) = self.inner.blob_refcount.read().clone() else {
+            return;
+        };
         let bucket = seen.entry(channel.clone()).or_default();
         for hash in hashes {
             // Deduplicate per-channel: a chain re-publishing the
@@ -2345,6 +2364,48 @@ mod tests {
     /// Without this, the outgoing table strands +1s on the
     /// currently-cached channels and the eventual eviction
     /// decrements the *new* table instead, drifting accounting.
+    /// BLOB-07: a table replaced while a recorder is between its table
+    /// probe and its shadow-set update leaves both tables balanced: the
+    /// increment lands on the table the shadow entry is balanced against.
+    #[tokio::test]
+    async fn a_table_swap_racing_a_recorder_keeps_both_tables_balanced() {
+        use crate::adapter::net::dataforts::blob::BlobRefcountTable;
+        let cfg =
+            GreedyConfig::default().with_intent_match(super::super::IntentMatchPolicy::Disabled);
+        let (rt, _sink) = build_runtime(cfg);
+        rt.set_local_caps(Arc::new(participating_blob_caps()));
+        let table_a = BlobRefcountTable::new();
+        let table_b = BlobRefcountTable::new();
+        rt.set_blob_refcount_table(table_a.clone());
+        {
+            let rt2 = rt.clone();
+            let table_b = table_b.clone();
+            *rt.inner.before_record_blob_ref.lock() = Some(Box::new(move || {
+                rt2.set_blob_refcount_table(table_b);
+            }));
+        }
+
+        let chain = publisher_mesh_scope_caps();
+        let (encoded, hash) = encode_blob_payload_with_hash(b"swap mid-record");
+        rt.dispatch_event(&cn("test/swap-race"), 0xEE, &chain, &encoded)
+            .await;
+        assert!(
+            rt.inner.before_record_blob_ref.lock().is_none(),
+            "the swap ran"
+        );
+
+        assert_eq!(
+            table_a.get(&hash).map(|e| e.refcount).unwrap_or(0),
+            0,
+            "the replaced table holds no count for a reference recorded after the swap"
+        );
+        assert_eq!(table_b.get(&hash).map(|e| e.refcount), Some(1));
+        // And B's count is the one the shadow set balances: clearing
+        // returns it to zero.
+        rt.clear_blob_refcount_table();
+        assert_eq!(table_b.get(&hash).map(|e| e.refcount), Some(0));
+    }
+
     #[tokio::test]
     async fn swapping_refcount_table_balances_outgoing() {
         use crate::adapter::net::dataforts::blob::BlobRefcountTable;
