@@ -14,6 +14,14 @@ missing method at the call site rather than at install time. Unlike
 `@net-mesh/sdk`, this package never depends on `@net-mesh/core` — see
 the README on why it is a sibling package rather than a sub-path.
 
+## Unreleased — netcode, world and lobby fixes (audit Mediums, H3/H4)
+
+- **A `float32()` value past the float32 range goes as JSON.** A finite
+  number such as `1e39` was written as an infinity, and the player refused
+  the whole snapshot. The writer now refuses it, so that player gets JSON
+  for that tick (`dropped['codec-write-failed']`), as for any value a
+  codec cannot carry.
+
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
 - **`joinWorld` announces the player.** A browser host refuses a relayed

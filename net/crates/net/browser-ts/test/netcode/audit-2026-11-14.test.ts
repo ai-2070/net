@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { decodeFrame, hostNetcode, joinNetcode } from '../../src/netcode/index.js';
+import { decodeFrame, entityCodec, float32, hostNetcode, joinNetcode } from '../../src/netcode/index.js';
 import type { NetcodeTransport } from '../../src/netcode/index.js';
 import { simNetwork } from './sim.js';
 
@@ -195,5 +195,33 @@ describe('NC-05 review follow-up: the snapshot instance field is range-checked',
     for (const bad of [-1, 2 ** 32, 1.5, 'x']) {
       expect(decodeFrame<Ship, Move>(frame(bad), LABEL), String(bad)).toBeNull();
     }
+  });
+});
+
+describe('NC-08: a finite value past the float32 range takes the JSON fallback', () => {
+  it('the writer refuses it, and the player still draws the entity', async () => {
+    const codec = entityCodec<Ship>({ x: float32() });
+    const view = new DataView(new ArrayBuffer(codec.size));
+    expect(() => codec.write({ x: 1e39 }, view, 0)).toThrow(/float32 range/);
+    expect(() => codec.write({ x: -1e39 }, view, 0)).toThrow(/float32 range/);
+    // The largest float32 itself is still written.
+    expect(() => codec.write({ x: 3.4028234663852886e38 }, view, 0)).not.toThrow();
+
+    const net = simNetwork({ latencyMs: 20 });
+    const host = hostNetcode<Ship, Move>({
+      transport: net.node(HOST),
+      label: LABEL,
+      codec,
+      now: () => Date.now(),
+      step: () => undefined,
+      snapshot: () => ({ far: { x: 1e39 }, near: { x: 1.5 } }),
+    });
+    const player = joinNetcode<Ship, Move>({ transport: net.node(ALICE), host: HOST, label: LABEL, codec, now: () => Date.now() });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(host.dropped['codec-write-failed']).toBeGreaterThan(0);
+    expect(player.latest()?.entities.far?.x).toBe(1e39);
+    expect(player.latest()?.entities.near?.x).toBe(1.5);
+    player.close();
+    host.close();
   });
 });
