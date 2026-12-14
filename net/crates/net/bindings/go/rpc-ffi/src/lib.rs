@@ -74,7 +74,7 @@ mod handles;
 pub use handles::{
     spawn_handler_thread, ClientStreamCallHandleC, DuplexCallHandleC, DuplexSinkHandleC,
     DuplexStreamHandleC, ErrWireFn, HandlerJoinError, RpcRequestStreamHandleC,
-    RpcResponseSinkHandleC, RpcStreamHandleC,
+    RpcResponseSinkHandleC, RpcStreamHandleC, ThreadOwned,
 };
 
 // =========================================================================
@@ -3072,20 +3072,14 @@ impl RpcClientStreamingHandler for GoClientStreamingRpcHandler {
         };
         let handler_id = self.handler_id;
         let timeout = self.timeout;
-        let stream_handle = Box::into_raw(Box::new(RpcRequestStreamHandleC::new(requests)));
-        // `*mut T` is not `Send`. Smuggle the raw address through
-        // the closure boundary as a `usize`, then materialize it
-        // back into a pointer inside. Safe because (a) the box
-        // is uniquely owned (we just allocated it), (b) the
-        // address is opaque, (c) we drop the Box at the end of
-        // the closure on the same OS thread that ran the
-        // dispatcher (no cross-thread access during the call).
-        let stream_handle_addr = stream_handle as usize;
+        // Owned by the closure: freed after the dispatcher returns, or on
+        // drop if the handler thread never starts (GOFFI-04).
+        let stream_owned = ThreadOwned::new(RpcRequestStreamHandleC::new(requests));
 
         let join = tokio::time::timeout(
             timeout,
             spawn_handler_thread(move || -> Result<Vec<u8>, String> {
-                let stream_handle = stream_handle_addr as *mut RpcRequestStreamHandleC;
+                let stream_handle = stream_owned.as_ptr();
                 let mut resp_ptr: *mut u8 = std::ptr::null_mut();
                 let mut resp_len: usize = 0;
                 let mut err_ptr: *mut c_char = std::ptr::null_mut();
@@ -3101,7 +3095,7 @@ impl RpcClientStreamingHandler for GoClientStreamingRpcHandler {
                 // Free the per-call request-stream handle. Drops
                 // any unconsumed RequestStream; CANCEL is the
                 // substrate fold's responsibility, not ours.
-                unsafe { drop(Box::from_raw(stream_handle)) };
+                drop(stream_owned);
                 if code == NET_RPC_OK {
                     if resp_ptr.is_null() {
                         return Ok(Vec::new());
@@ -3187,19 +3181,16 @@ impl RpcDuplexHandler for GoDuplexRpcHandler {
         };
         let handler_id = self.handler_id;
         let timeout = self.timeout;
-        let stream_handle = Box::into_raw(Box::new(RpcRequestStreamHandleC::new(requests)));
-        let sink_handle = Box::into_raw(Box::new(RpcResponseSinkHandleC::new(responses)));
-        // Same Send-smuggling pattern as the client-streaming
-        // handler — convert raw pointers to usize so the closure
-        // is Send.
-        let stream_handle_addr = stream_handle as usize;
-        let sink_handle_addr = sink_handle as usize;
+        // Owned by the closure (GOFFI-04): freed after the dispatcher
+        // returns, or on drop if the handler thread never starts.
+        let stream_owned = ThreadOwned::new(RpcRequestStreamHandleC::new(requests));
+        let sink_owned = ThreadOwned::new(RpcResponseSinkHandleC::new(responses));
 
         let join = tokio::time::timeout(
             timeout,
             spawn_handler_thread(move || -> Result<(), String> {
-                let stream_handle = stream_handle_addr as *mut RpcRequestStreamHandleC;
-                let sink_handle = sink_handle_addr as *mut RpcResponseSinkHandleC;
+                let stream_handle = stream_owned.as_ptr();
+                let sink_handle = sink_owned.as_ptr();
                 let mut err_ptr: *mut c_char = std::ptr::null_mut();
                 let code =
                     unsafe { dispatcher(handler_id, stream_handle, sink_handle, &mut err_ptr) };
@@ -3207,8 +3198,8 @@ impl RpcDuplexHandler for GoDuplexRpcHandler {
                 // closes the response mpsc — the substrate fold's
                 // pump drains any final chunks then emits the
                 // terminal frame.
-                unsafe { drop(Box::from_raw(stream_handle)) };
-                unsafe { drop(Box::from_raw(sink_handle)) };
+                drop(stream_owned);
+                drop(sink_owned);
                 if code == NET_RPC_OK {
                     Ok(())
                 } else {
@@ -3367,13 +3358,14 @@ impl ::net::adapter::net::cortex::RpcStreamingHandler for GoStreamingRpcHandler 
         let handler_id = self.handler_id;
         let timeout = self.timeout;
         let req_body = ctx.payload.body;
-        let sink_handle = Box::into_raw(Box::new(RpcResponseSinkHandleC::new(responses)));
-        let sink_handle_addr = sink_handle as usize;
+        // Owned by the closure (GOFFI-04): freed after the dispatcher
+        // returns, or on drop if the handler thread never starts.
+        let sink_owned = ThreadOwned::new(RpcResponseSinkHandleC::new(responses));
 
         let join = tokio::time::timeout(
             timeout,
             spawn_handler_thread(move || -> Result<(), String> {
-                let sink_handle = sink_handle_addr as *mut RpcResponseSinkHandleC;
+                let sink_handle = sink_owned.as_ptr();
                 let mut err_ptr: *mut c_char = std::ptr::null_mut();
                 let code = unsafe {
                     dispatcher(
@@ -3387,7 +3379,7 @@ impl ::net::adapter::net::cortex::RpcStreamingHandler for GoStreamingRpcHandler 
                 // Drop the sink — closes the response mpsc; the
                 // substrate fold's pump drains any final chunks
                 // then emits the terminal frame.
-                unsafe { drop(Box::from_raw(sink_handle)) };
+                drop(sink_owned);
                 if code == NET_RPC_OK {
                     Ok(())
                 } else {
