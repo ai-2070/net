@@ -443,6 +443,61 @@ func TestTypedRpcLive_TypedCallCtxCancelReturnsContextCanceled(t *testing.T) {
 	}
 }
 
+// Bug audit 2026-11-14 GRPC-04: the streaming and duplex bridges built
+// RpcHandlerError::Internal from a handler error directly, so an AppError
+// lost its application status (the unary bridge already parsed it).
+func TestTypedRpcLive_StreamingHandlersKeepAppErrorStatus(t *testing.T) {
+	_, b, rpcA, rpcB := typedRpcPair(t)
+	raw := rpcB.Raw()
+
+	sh, err := raw.ServeStreaming("apperr.stream", func(_ []byte, _ *ResponseSinkSend) error {
+		return AppError(0x8002, []byte("rejected"))
+	})
+	if err != nil {
+		t.Fatalf("ServeStreaming: %v", err)
+	}
+	defer sh.Close()
+	dh, err := raw.ServeDuplex("apperr.duplex", func(_ *RequestStreamRecv, _ *ResponseSinkSend) error {
+		return AppError(0x8002, []byte("rejected"))
+	})
+	if err != nil {
+		t.Fatalf("ServeDuplex: %v", err)
+	}
+	defer dh.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	wantStatus := func(shape string, err error) {
+		t.Helper()
+		var rpcErr *RpcError
+		if !errors.As(err, &rpcErr) || rpcErr.Status == nil || *rpcErr.Status != 0x8002 {
+			t.Fatalf("%s: err = %v, want a server_error with status 0x8002", shape, err)
+		}
+	}
+
+	stream, err := rpcA.Raw().CallStreaming(ctx, b.NodeID(), "apperr.stream", []byte("x"), StreamOptions{})
+	if err != nil {
+		t.Fatalf("CallStreaming: %v", err)
+	}
+	defer stream.Close()
+	_, err = stream.Recv()
+	wantStatus("streaming", err)
+
+	call, err := rpcA.Raw().CallDuplex(ctx, b.NodeID(), "apperr.duplex", DuplexOptions{})
+	if err != nil {
+		t.Fatalf("CallDuplex: %v", err)
+	}
+	defer call.Close()
+	if err := call.Send([]byte("go")); err != nil {
+		t.Fatalf("duplex Send: %v", err)
+	}
+	if err := call.FinishSending(); err != nil {
+		t.Fatalf("duplex FinishSending: %v", err)
+	}
+	_, err = call.Recv()
+	wantStatus("duplex", err)
+}
+
 // Bug audit 2026-11-14 GRPC-06: a positive HandlerTimeout under a
 // millisecond truncated to 0, which selects the native 60 s default, so a
 // slow handler ran to completion instead of being cut off.

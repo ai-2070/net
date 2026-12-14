@@ -3228,7 +3228,10 @@ impl RpcDuplexHandler for GoDuplexRpcHandler {
         .await;
         match join {
             Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(msg))) => Err(RpcHandlerError::Internal(msg)),
+            // Through the shared parser, as the unary and client-streaming
+            // bridges do: a Go `AppError` keeps its application status
+            // instead of becoming Internal (bug audit 2026-11-14 GRPC-04).
+            Ok(Ok(Err(msg))) => Err(handler_error_from_msg(msg)),
             Ok(Err(join_err)) => Err(RpcHandlerError::Internal(format!(
                 "Go duplex handler thread ended without a result: {join_err}"
             ))),
@@ -3404,7 +3407,10 @@ impl ::net::adapter::net::cortex::RpcStreamingHandler for GoStreamingRpcHandler 
         .await;
         match join {
             Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(msg))) => Err(RpcHandlerError::Internal(msg)),
+            // Through the shared parser, as the unary and client-streaming
+            // bridges do: a Go `AppError` keeps its application status
+            // instead of becoming Internal (bug audit 2026-11-14 GRPC-04).
+            Ok(Ok(Err(msg))) => Err(handler_error_from_msg(msg)),
             Ok(Err(join_err)) => Err(RpcHandlerError::Internal(format!(
                 "Go streaming handler thread ended without a result: {join_err}"
             ))),
