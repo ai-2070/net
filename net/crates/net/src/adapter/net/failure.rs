@@ -1039,9 +1039,12 @@ impl RecoveryManager {
         self.failed_nodes
             .entry(node_id)
             .and_modify(|s| {
-                if !alternates.is_empty() {
-                    s.alternates = alternates.clone();
-                }
+                // Refresh the alternates even to EMPTY (PART-08): the
+                // caller is reporting the routes that exist now, and an
+                // empty list means the old reroute disappeared.
+                // Keeping it made `get_action` reroute through the
+                // obsolete path forever, bypassing retry/drop.
+                s.alternates = alternates.clone();
             })
             .or_insert_with(|| FailedNodeState {
                 failed_at: Instant::now(),
@@ -1718,6 +1721,27 @@ mod tests {
             102,
             "the Queue-action counter is unchanged"
         );
+    }
+
+    /// PART-08: a repeat failure reporting NO alternates (the old
+    /// reroute is gone) kept the obsolete alternate, so every later
+    /// `get_action` rerouted through it and never reached retry/drop.
+    #[test]
+    fn an_empty_alternate_update_clears_the_obsolete_reroute() {
+        let mgr = RecoveryManager::new();
+        let node = 0x77u64;
+        assert!(matches!(
+            mgr.on_failure(node, vec![0xA1]),
+            RecoveryAction::Reroute { .. }
+        ));
+        assert!(matches!(
+            mgr.on_failure(node, vec![]),
+            RecoveryAction::Queue
+        ));
+        match mgr.get_action(node, 3) {
+            RecoveryAction::Retry { .. } => {}
+            other => panic!("the vanished alternate must not be rerouted through: {other:?}"),
+        }
     }
 
     /// Pin: a repeat `on_failure` carrying newly-discovered
