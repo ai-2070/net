@@ -434,21 +434,47 @@ fn execute_hash_join<R: ChainReader + ?Sized>(
 ) -> Result<Vec<ResultRow>, MeshError> {
     let left_rows = collect_operator_rows(left, reader)?;
     let right_rows = collect_operator_rows(right, reader)?;
+    join_rows(
+        left_rows,
+        right_rows,
+        key_mode,
+        kind,
+        strategy,
+        "broadcast-hash",
+    )
+}
 
+/// Join two materialized inputs and encode each output pair as a
+/// [`JoinedRowPayload`] row. The one join implementation: the local
+/// executor and the federated executor both call it, so a preserved
+/// outer side keeps its rows (missing key included) under every
+/// strategy on both paths (BUG_AUDIT_2026_11_14 MDB-04: the federated
+/// executor had its own copies of these loops, which dropped them).
+///
+/// `hash_label` names the strategy in a
+/// [`MeshError::JoinMemoryExceeded`] from the hash build side.
+pub(crate) fn join_rows(
+    left_rows: Vec<ResultRow>,
+    right_rows: Vec<ResultRow>,
+    key_mode: &JoinKeyMode,
+    kind: JoinKind,
+    strategy: JoinStrategy,
+    hash_label: &str,
+) -> Result<Vec<ResultRow>, MeshError> {
     match (strategy, kind) {
         (JoinStrategy::HashBroadcast, JoinKind::Inner) => {
-            hash_join_one_sided(left_rows, right_rows, key_mode, false, false)
+            hash_join_one_sided(left_rows, right_rows, key_mode, false, false, hash_label)
         }
         (JoinStrategy::HashBroadcast, JoinKind::LeftOuter) => {
-            hash_join_one_sided(left_rows, right_rows, key_mode, true, false)
+            hash_join_one_sided(left_rows, right_rows, key_mode, true, false, hash_label)
         }
         // RightOuter is symmetric: swap sides, build on right,
         // probe with left, and swap labels back when encoding.
         (JoinStrategy::HashBroadcast, JoinKind::RightOuter) => {
-            hash_join_one_sided(right_rows, left_rows, key_mode, true, true)
+            hash_join_one_sided(right_rows, left_rows, key_mode, true, true, hash_label)
         }
         (JoinStrategy::HashBroadcast, JoinKind::FullOuter) => {
-            hash_join_full_outer(left_rows, right_rows, key_mode)
+            hash_join_full_outer(left_rows, right_rows, key_mode, hash_label)
         }
         (JoinStrategy::SortMerge, k) => sort_merge_join(left_rows, right_rows, key_mode, k),
     }
@@ -467,6 +493,7 @@ fn hash_join_one_sided(
     key_mode: &JoinKeyMode,
     emit_unmatched_build: bool,
     swap: bool,
+    hash_label: &str,
 ) -> Result<Vec<ResultRow>, MeshError> {
     // Extract each build row's join key exactly ONCE. Keyed rows go
     // into the probe table; for OUTER joins (build = the *preserved*
@@ -486,7 +513,7 @@ fn hash_join_one_sided(
             None => {}
         }
     }
-    let mut build = build_hash_join_table_from_keyed(keyed_build, "broadcast-hash")?;
+    let mut build = build_hash_join_table_from_keyed(keyed_build, hash_label)?;
 
     let mut out = Vec::new();
     for p in probe_rows {
@@ -532,13 +559,27 @@ fn hash_join_one_sided(
 }
 
 /// Full-outer hash-join: emits matched pairs + unmatched rows
-/// from both sides.
+/// from both sides, a row with no extractable key included on
+/// either side.
 fn hash_join_full_outer(
     left_rows: Vec<ResultRow>,
     right_rows: Vec<ResultRow>,
     key_mode: &JoinKeyMode,
+    hash_label: &str,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let mut right_map = build_hash_join_table(right_rows, key_mode, "broadcast-hash")?;
+    // A right row with no key matches nothing, but full outer
+    // preserves the right side, so it is carried aside and emitted
+    // unmatched rather than dropped by the table build
+    // (BUG_AUDIT_2026_11_14 MDB-04).
+    let mut keyed_right: Vec<(Vec<u8>, ResultRow)> = Vec::with_capacity(right_rows.len());
+    let mut no_key_right_rows: Vec<ResultRow> = Vec::new();
+    for row in right_rows {
+        match try_encode_join_key(&row, key_mode) {
+            Some(key) => keyed_right.push((key, row)),
+            None => no_key_right_rows.push(row),
+        }
+    }
+    let mut right_map = build_hash_join_table_from_keyed(keyed_right, hash_label)?;
 
     let mut out = Vec::new();
     for l in left_rows {
@@ -567,6 +608,9 @@ fn hash_join_full_outer(
                 out.push(encode_joined_row(None, Some(r))?);
             }
         }
+    }
+    for r in no_key_right_rows {
+        out.push(encode_joined_row(None, Some(r))?);
     }
     Ok(out)
 }
@@ -996,12 +1040,12 @@ pub const HASH_JOIN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// — used by outer-join paths to emit unmatched-build rows.
 pub(crate) type HashJoinTable = std::collections::HashMap<Vec<u8>, Vec<(ResultRow, bool)>>;
 
-/// Build the hash-join probe table from a side of rows.
+/// Build the hash-join probe table from rows whose join key has
+/// ALREADY been extracted. The caller extracts each key first so a
+/// row with no key can be routed aside: an outer join still emits it
+/// on its preserved side, an inner join drops it.
 ///
-/// Shared by the local executor's three hash-join variants
-/// (one-sided / full-outer / payload-keyed) and by the
-/// federated executor's mirror helpers. Encapsulates:
-/// - key extraction (rows with no extractable key are dropped),
+/// Encapsulates:
 /// - per-row approximate-byte accounting against
 ///   [`HASH_JOIN_MEMORY_BYTES`],
 /// - the `Vec<(ResultRow, bool)>` shape carrying the
@@ -1010,23 +1054,6 @@ pub(crate) type HashJoinTable = std::collections::HashMap<Vec<u8>, Vec<(ResultRo
 /// `strategy_label` flows into [`MeshError::JoinMemoryExceeded`]
 /// so the diagnostic identifies the caller (broadcast-hash vs
 /// broadcast-hash-federated).
-pub(crate) fn build_hash_join_table(
-    rows: Vec<ResultRow>,
-    key_mode: &JoinKeyMode,
-    strategy_label: &str,
-) -> Result<HashJoinTable, MeshError> {
-    let keyed: Vec<(Vec<u8>, ResultRow)> = rows
-        .into_iter()
-        .filter_map(|row| try_encode_join_key(&row, key_mode).map(|k| (k, row)))
-        .collect();
-    build_hash_join_table_from_keyed(keyed, strategy_label)
-}
-
-/// Build the probe table from rows whose join key has ALREADY been
-/// extracted, applying the same `HASH_JOIN_MEMORY_BYTES` bound as
-/// [`build_hash_join_table`]. Callers that must inspect each row's key
-/// first (outer joins routing out no-key preserved rows) use this to
-/// avoid extracting the key twice.
 fn build_hash_join_table_from_keyed(
     keyed: Vec<(Vec<u8>, ResultRow)>,
     strategy_label: &str,
@@ -2258,7 +2285,8 @@ mod tests {
         // Right matches the keyed left row.
         let right = vec![json_row(0x200, 9, r#"{"k":"v"}"#)];
 
-        let out = hash_join_one_sided(left, right, &key_mode, true, false).unwrap();
+        let out =
+            hash_join_one_sided(left, right, &key_mode, true, false, "broadcast-hash").unwrap();
         let decoded: Vec<JoinedRowPayload> = out
             .iter()
             .map(|r| postcard::from_bytes(&r.payload).unwrap())
@@ -2296,7 +2324,8 @@ mod tests {
         ];
 
         // RightOuter dispatches as build-on-right with swap=true.
-        let out = hash_join_one_sided(right, left, &key_mode, true, true).unwrap();
+        let out =
+            hash_join_one_sided(right, left, &key_mode, true, true, "broadcast-hash").unwrap();
         let decoded: Vec<JoinedRowPayload> = out
             .iter()
             .map(|r| postcard::from_bytes(&r.payload).unwrap())
@@ -2326,7 +2355,8 @@ mod tests {
         ];
         let right = vec![json_row(0x200, 9, r#"{"k":"v"}"#)];
 
-        let out = hash_join_one_sided(left, right, &key_mode, false, false).unwrap();
+        let out =
+            hash_join_one_sided(left, right, &key_mode, false, false, "broadcast-hash").unwrap();
         let decoded: Vec<JoinedRowPayload> = out
             .iter()
             .map(|r| postcard::from_bytes(&r.payload).unwrap())
@@ -2355,6 +2385,44 @@ mod tests {
         ];
 
         let out = sort_merge_join(left, right, &key_mode, JoinKind::FullOuter).unwrap();
+        let decoded: Vec<JoinedRowPayload> = out
+            .iter()
+            .map(|r| postcard::from_bytes(&r.payload).unwrap())
+            .collect();
+        // matched(v,v) + left-only(seq2) + right-only(seq9) = 3.
+        assert_eq!(decoded.len(), 3, "decoded = {decoded:?}");
+        let left_no_key = decoded
+            .iter()
+            .find(|j| j.left.as_ref().map(|l| l.seq) == Some(SeqNum(2)))
+            .expect("no-key left must be emitted");
+        assert!(left_no_key.right.is_none());
+        let right_no_key = decoded
+            .iter()
+            .find(|j| j.right.as_ref().map(|r| r.seq) == Some(SeqNum(9)))
+            .expect("no-key right must be emitted");
+        assert!(right_no_key.left.is_none());
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-04: the hash full-outer join keeps a
+    // right row whose join field is missing. Pre-fix the right-side
+    // table build dropped it, while the left side's no-key rows were
+    // already kept.
+    #[test]
+    fn hash_join_full_outer_emits_no_key_rows_on_both_sides() {
+        use crate::adapter::net::behavior::meshdb::planner::JoinKeyMode;
+        use crate::adapter::net::behavior::meshdb::query::JoinedRowPayload;
+
+        let key_mode = JoinKeyMode::Field("k".to_string());
+        let left = vec![
+            json_row(0x100, 1, r#"{"k":"v"}"#),
+            json_row(0x100, 2, r#"{"missing":1}"#), // no key
+        ];
+        let right = vec![
+            json_row(0x200, 8, r#"{"k":"v"}"#),
+            json_row(0x200, 9, r#"{"other":1}"#), // no key
+        ];
+
+        let out = hash_join_full_outer(left, right, &key_mode, "broadcast-hash").unwrap();
         let decoded: Vec<JoinedRowPayload> = out
             .iter()
             .map(|r| postcard::from_bytes(&r.payload).unwrap())
