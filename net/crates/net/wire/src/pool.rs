@@ -3,9 +3,10 @@
 //! This module provides pre-allocated buffers for packet construction
 //! to avoid heap allocations on the hot path.
 
+use crate::atomic64::AtomicU64;
 use bytes::{Bytes, BytesMut};
 use crossbeam_queue::ArrayQueue;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::crypto::{session_prefix_from_id, PacketCipher};

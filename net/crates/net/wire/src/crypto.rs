@@ -6,10 +6,11 @@
 //! - Key derivation for session keys
 
 use crate::aead::AeadKey;
+use crate::atomic64::AtomicU64;
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use snow::{params::NoiseParams, Builder, HandshakeState};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::protocol::{NONCE_SIZE, TAG_SIZE};

@@ -19,9 +19,10 @@
 //! handshake. This module takes the key as an argument and never
 //! fetches one.
 
+use net_wire::atomic64::AtomicU64;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;

@@ -3,10 +3,11 @@
 //! This module manages session state after Noise handshake completion,
 //! including per-stream state for multiplexing.
 
+use crate::atomic64::AtomicU64;
 use bytes::Bytes;
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 

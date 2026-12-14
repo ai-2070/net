@@ -57,7 +57,7 @@ tracing = "0.1"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 serde_json = { version = "1", features = ["raw_value"], optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "espidf")))'.dependencies]
 # Native packet AEAD, byte-identical to the pre-extraction behaviour.
 ring = "0.17"
 # `risky-raw-split` exposes `HandshakeState::dangerously_get_raw_split`:
@@ -66,6 +66,28 @@ ring = "0.17"
 # it the only post-handshake value reachable is the handshake hash,
 # which is public transcript material and must not key anything (NHS-01).
 snow = { version = "0.10.0", features = ["risky-raw-split"] }
+
+[target.'cfg(target_os = "espidf")'.dependencies]
+# ESP32 (the ESP-IDF std targets). `ring` does not build for Xtensa or
+# ESP RISC-V without the ESP C toolchain, so the crypto takes the same
+# pure-Rust path the browser does. The clock stays `std::time` — ESP-IDF
+# has one — which is why this is its own section, not the wasm32 one.
+# Only the primitives `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` uses:
+# `default-resolver-crypto` would also link AES-GCM and SHA-2, which
+# measured ~60 KiB of flash on riscv32imac-esp-espidf for nothing.
+snow = { version = "0.10.0", default-features = false, features = [
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-curve25519",
+    "use-getrandom",
+    "risky-raw-split",
+] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+# `atomic64.rs`: the ESP32 cores have 32-bit atomics only. `fallback`
+# is the lock-based 64-bit implementation.
+portable-atomic = { version = "1", features = ["fallback"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-time = "1.1"

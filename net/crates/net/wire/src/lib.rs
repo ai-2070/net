@@ -47,6 +47,7 @@
 #![deny(missing_docs)]
 
 pub mod aead;
+pub mod atomic64;
 pub mod batch;
 pub mod carrier;
 pub mod channel;

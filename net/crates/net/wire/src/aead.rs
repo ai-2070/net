@@ -11,7 +11,8 @@
 //! ChaCha20-Poly1305 and pick the backend per target.
 //!
 //! - native: `ring::aead::LessSafeKey` — byte-identical to today.
-//! - `wasm32`: the pure-Rust `chacha20poly1305` crate (RustCrypto).
+//! - `wasm32` and ESP-IDF: the pure-Rust `chacha20poly1305` crate
+//!   (RustCrypto).
 //!
 //! Both are RFC 8439 ChaCha20-Poly1305 with a 12-byte nonce and a
 //! 16-byte tag, so the wire format is unchanged; the round-trip test
@@ -32,7 +33,7 @@ pub const TAG_LEN: usize = 16;
 /// ChaCha20-Poly1305 nonce length.
 pub const NONCE_LEN: usize = 12;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 mod imp {
     use super::{AeadError, NONCE_LEN, TAG_LEN};
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
@@ -107,7 +108,7 @@ mod imp {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "espidf"))]
 mod imp {
     use super::{AeadError, NONCE_LEN, TAG_LEN};
     use chacha20poly1305::aead::{AeadInOut, KeyInit};

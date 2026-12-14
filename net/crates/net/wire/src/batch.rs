@@ -3,7 +3,8 @@
 //! This module provides dynamic batch sizing based on queue pressure
 //! and latency targets, optimizing throughput for different workload patterns.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::atomic64::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::protocol::MAX_PAYLOAD_SIZE;
 
