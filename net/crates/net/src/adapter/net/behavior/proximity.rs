@@ -291,9 +291,18 @@ pub struct ProximityNode {
     pub load_level: u8,
     /// Health status
     pub health: HealthStatus,
+    /// When the SELECTED path (`addr` / `hops` / `latency_us`) was last
+    /// confirmed by a pingwave that travelled it (SEL-02). `last_seen`
+    /// is origin liveness and is refreshed by any path; this is path
+    /// freshness.
+    path_seen: Instant,
     /// Full capabilities (lazy loaded)
     full_capabilities: RwLock<Option<CapabilitySet>>,
 }
+
+/// How long a selected path may go unconfirmed before a worse path that
+/// IS still delivering replaces it: two default pingwave intervals.
+pub const SELECTED_PATH_STALE: Duration = Duration::from_secs(10);
 
 impl Clone for ProximityNode {
     fn clone(&self) -> Self {
@@ -309,6 +318,7 @@ impl Clone for ProximityNode {
             primary_caps: self.primary_caps,
             load_level: self.load_level,
             health: self.health,
+            path_seen: self.path_seen,
             full_capabilities: RwLock::new(self.full_capabilities.read().clone()),
         }
     }
@@ -339,12 +349,34 @@ impl ProximityNode {
             primary_caps: pw.primary_caps,
             load_level: pw.load_level,
             health: pw.health,
+            path_seen: Instant::now(),
             full_capabilities: RwLock::new(None),
         }
     }
 
     /// Update from new pingwave
     pub fn update_from_pingwave(&mut self, pw: &EnhancedPingwave, addr: PeerAddr) {
+        self.update_from_pingwave_at(pw, addr, Instant::now(), SELECTED_PATH_STALE);
+    }
+
+    /// [`Self::update_from_pingwave`] at `now`, replacing a selected path
+    /// that has gone `path_stale` without confirmation (SEL-02).
+    ///
+    /// A better path learned earlier (B direct) used to stay
+    /// authoritative for ever once lost: worse-path pingwaves (B via C)
+    /// never replaced its address / hops / latency, but did refresh
+    /// `last_seen`, so the node never expired either, and chain-holder
+    /// ranking kept preferring B's former direct latency over a
+    /// genuinely nearer holder. Now a worse path takes over once the
+    /// selected one has gone unconfirmed for `path_stale`; a better or
+    /// equal path still always wins.
+    pub fn update_from_pingwave_at(
+        &mut self,
+        pw: &EnhancedPingwave,
+        addr: PeerAddr,
+        now: Instant,
+        path_stale: Duration,
+    ) {
         // Same `+ 1` overflow concern as `from_pingwave`. Use
         // `saturating_add` here too. The "better path" comparison
         // also uses the saturated value so a 255-hop pingwave
@@ -363,16 +395,17 @@ impl ProximityNode {
         if pw.seq > self.last_seq {
             self.last_seq = pw.seq;
         }
-        if new_hops <= self.hops {
+        if new_hops <= self.hops || now.saturating_duration_since(self.path_seen) >= path_stale {
             self.addr = addr;
             self.hops = new_hops;
             self.latency_us = pw.latency_estimate_us();
+            self.path_seen = now;
         }
 
         // Always update load/health from latest
         self.load_level = pw.load_level;
         self.health = pw.health;
-        self.last_seen = Instant::now();
+        self.last_seen = now;
 
         // Check capability change
         if pw.capability_version > self.capability_version {
@@ -802,7 +835,17 @@ impl ProximityGraph {
         // Update or create node
         self.nodes
             .entry(pw.origin_id)
-            .and_modify(|node| node.update_from_pingwave(&pw, from_addr))
+            .and_modify(|node| {
+                node.update_from_pingwave_at(
+                    &pw,
+                    from_addr,
+                    Instant::now(),
+                    match self.config.pingwave_interval.saturating_mul(2) {
+                        stale if stale.is_zero() => SELECTED_PATH_STALE,
+                        stale => stale,
+                    },
+                )
+            })
             .or_insert_with(|| {
                 self.stats.nodes_discovered.fetch_add(1, Ordering::Relaxed);
                 self.num_nodes.fetch_add(1, Ordering::Relaxed);
@@ -1551,6 +1594,41 @@ mod tests {
             "freshness must still advance"
         );
         assert_eq!(node.last_seq, 9);
+    }
+
+    /// SEL-02, the converse: once the better (direct) path is LOST, the
+    /// worse path that keeps delivering must take over. It used to only
+    /// refresh `last_seen`, so the lost direct path's latency stayed
+    /// authoritative for ever and ranking kept preferring it.
+    #[test]
+    fn a_lost_better_path_stops_being_authoritative() {
+        let mut pw = EnhancedPingwave::new(make_node_id(2), 5, 0);
+        let direct_addr: PeerAddr = PeerAddr::Udp("127.0.0.1:9000".parse().unwrap());
+        let mut node = ProximityNode::from_pingwave(&pw, direct_addr);
+        let t0 = Instant::now();
+        let stale = Duration::from_secs(10);
+
+        // Still inside the window: the worse path refreshes liveness only.
+        let via_c: PeerAddr = PeerAddr::Udp("10.0.0.7:9000".parse().unwrap());
+        pw.seq = 6;
+        pw.hop_count = 2;
+        node.update_from_pingwave_at(&pw, via_c, t0 + Duration::from_secs(5), stale);
+        assert_eq!((node.hops, node.addr), (1, direct_addr));
+
+        // The direct path has gone unconfirmed past the window.
+        pw.seq = 7;
+        node.update_from_pingwave_at(&pw, via_c, t0 + Duration::from_secs(11), stale);
+        assert_eq!(
+            (node.hops, node.addr),
+            (3, via_c),
+            "the delivering path replaces the lost better one"
+        );
+
+        // And a better path that comes back wins again at once.
+        pw.seq = 8;
+        pw.hop_count = 0;
+        node.update_from_pingwave_at(&pw, direct_addr, t0 + Duration::from_secs(12), stale);
+        assert_eq!((node.hops, node.addr), (1, direct_addr));
     }
 
     #[test]
