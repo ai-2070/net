@@ -1591,8 +1591,15 @@ async fn on_inbound(
                 }
                 return;
             }
-            // Run the catch-up helper against our local file.
-            match handle_sync_request(&inputs.file, &msg, inputs.channel_id) {
+            // Run the catch-up helper against our local file, with the
+            // chunk sized to what the request's class can ever be granted:
+            // a larger chunk of several events would be refused by the
+            // gate below on every retry.
+            let class_grant = budget
+                .lock()
+                .max_class_grant(msg.class, inputs.background_fraction);
+            let served = class_sized_request(&msg, class_grant);
+            match handle_sync_request(&inputs.file, &served, inputs.channel_id) {
                 SyncRequestOutcome::Response(resp) => {
                     let byte_estimate = estimate_response_bytes(&resp);
                     // Gate on the bandwidth budget. If the
@@ -2314,6 +2321,31 @@ async fn handle_disk_pressure(
 /// Estimate the wire-cost of a [`SyncResponse`] for budget
 /// accounting. Header + per-event overhead per `replication.rs`'s
 /// `to_bytes` shape.
+/// A sync response's header bytes at most: [`estimate_response_bytes`]'s
+/// fixed part with the `prev_digest` trailer.
+const SYNC_RESPONSE_HEADER_MAX_BYTES: u64 = 47 + 8;
+
+/// `msg` with its `chunk_max` cut to what one response under its class
+/// can ever be granted (`class_grant`, from
+/// [`BandwidthBudget::max_class_grant`]). The replica picks `chunk_max`,
+/// and a chunk of several events larger than its class's largest grant
+/// was refused with `Backpressure` every time while the leader rebuilt
+/// the same chunk for the retry. Sized here, a multi-event chunk always
+/// fits its class; a single event beyond it is still read (a read always
+/// takes the first event) and ships at `Foreground` cost (REPL-02).
+fn class_sized_request(msg: &SyncRequest, class_grant: u64) -> SyncRequest {
+    let room = class_grant
+        .saturating_sub(SYNC_RESPONSE_HEADER_MAX_BYTES)
+        .clamp(1, u64::from(u32::MAX)) as u32;
+    let mut served = msg.clone();
+    // `chunk_max == 0` asks for the leader's ceiling.
+    served.chunk_max = match msg.chunk_max {
+        0 => room,
+        asked => asked.min(room),
+    };
+    served
+}
+
 fn estimate_response_bytes(resp: &SyncResponse) -> u64 {
     // Header: 3 + 32 + 8 + 4 = 47 bytes, plus the optional 8-byte
     // `prev_digest` trailer (REPL-07).
@@ -2323,6 +2355,58 @@ fn estimate_response_bytes(resp: &SyncResponse) -> u64 {
         bytes += 8 + 4 + ev.payload.len() as u64;
     }
     bytes
+}
+
+#[cfg(test)]
+mod class_sizing_tests {
+    use super::*;
+    use crate::adapter::net::channel::ChannelName;
+    use crate::adapter::net::redex::bandwidth::BandwidthClass;
+    use crate::adapter::net::redex::{Redex, RedexFileConfig};
+
+    /// A chunk of several events larger than its class can ever be
+    /// granted was refused on every retry: the replica's `chunk_max`
+    /// sized it, not the class. It is now cut to the class's grant, so
+    /// a full bucket admits it.
+    #[test]
+    fn a_multi_event_chunk_is_sized_to_its_class() {
+        let name = ChannelName::new("repl/class-sized").unwrap();
+        let file = Redex::new()
+            .open_file(&name, RedexFileConfig::default())
+            .unwrap();
+        for _ in 0..50 {
+            file.append(&[7u8; 100]).unwrap();
+        }
+        let channel_id = ChannelId::from_name(&name);
+        let msg = SyncRequest {
+            channel_id,
+            since_seq: 0,
+            chunk_max: 0,
+            request_id: 1,
+            class: BandwidthClass::Realtime,
+            prefix_digest: None,
+        };
+        // 2 000 B/s: Realtime's largest grant is half, 1 000 bytes; the
+        // 50 events are about 5 600.
+        let now = Instant::now();
+        let mut budget = BandwidthBudget::new(1.0, 2_000, now);
+        let grant = budget.max_class_grant(BandwidthClass::Realtime, 0.3);
+        let served = class_sized_request(&msg, grant);
+        let resp = match handle_sync_request(&file, &served, channel_id) {
+            SyncRequestOutcome::Response(resp) => resp,
+            other => panic!("expected a response, got {other:?}"),
+        };
+        assert!(resp.events.len() > 1, "still a multi-event chunk");
+        let bytes = estimate_response_bytes(&resp);
+        assert!(
+            bytes <= grant,
+            "{bytes} bytes within the {grant}-byte grant"
+        );
+        assert!(
+            budget.try_consume_response(bytes, BandwidthClass::Realtime, false, now, 0.3),
+            "a full bucket admits it"
+        );
+    }
 }
 
 #[cfg(test)]

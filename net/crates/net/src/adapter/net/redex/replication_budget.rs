@@ -246,8 +246,9 @@ impl BandwidthBudget {
     /// Admit one sync response under `class`, preserving progress for a
     /// response that is a single, indivisible event (REPL-02).
     ///
-    /// The class caps bound a multi-event chunk, which the leader can
-    /// always build smaller. But one event larger than everything its
+    /// The class caps bound a multi-event chunk, which the leader builds
+    /// no larger than [`Self::max_class_grant`] (the runtime cuts the
+    /// request's `chunk_max` to it before reading). But one event larger than everything its
     /// class can ever grant was refused forever, however full the bucket
     /// (a 7 KiB event under `replication_budget_fraction = 0.0001`). Such
     /// an event is admitted at `Foreground` cost instead, which still
