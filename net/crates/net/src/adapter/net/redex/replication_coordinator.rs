@@ -641,15 +641,28 @@ impl ReplicationCoordinator {
         // observer fires then. (The transition_lock serializes
         // both, so a retried `transition_to` runs the full chain
         // again including the observer.)
+        //
+        // A state-only transition leaves the advertisement as it was. If
+        // that is still stale, the owed events stay owed and this
+        // transition's join them in order: firing them would tell MeshOS
+        // about a holder the mesh cannot discover (a failed `Idle →
+        // Replica` announce, then `Replica → Candidate`). The next
+        // successful sink call or reconciliation fires the lot.
         let at = Instant::now();
-        let mut pending = std::mem::take(&mut *self.pending_events.lock());
-        pending.extend(transition_events(
-            transition.from,
-            transition.to,
-            origin,
-            at,
-        ));
-        for event in pending {
+        let owed = {
+            let mut pending = self.pending_events.lock();
+            pending.extend(transition_events(
+                transition.from,
+                transition.to,
+                origin,
+                at,
+            ));
+            if self.advertisement_stale.load(Ordering::Acquire) {
+                return Ok(Some(transition));
+            }
+            std::mem::take(&mut *pending)
+        };
+        for event in owed {
             self.fire_transition(event);
         }
 
@@ -1232,6 +1245,46 @@ mod tests {
         // Owed once: a further reconcile replays nothing.
         c.reconcile_advertisement().await;
         assert_eq!(recorder.0.lock().len(), 1);
+    }
+
+    /// A state-only transition leaves a stale advertisement stale, so the
+    /// owed notification stays owed. It used to fire there: after a failed
+    /// `Idle → Replica` announce, `Replica → Candidate` told MeshOS about a
+    /// holder the mesh still could not discover.
+    #[tokio::test]
+    async fn a_state_only_transition_keeps_the_owed_notification_owed() {
+        #[derive(Default)]
+        struct Recorder(ParkingMutex<Vec<ReplicaTransitionEvent>>);
+        impl ReplicaTransitionObserver for Recorder {
+            fn observe(&self, event: ReplicaTransitionEvent) {
+                self.0.lock().push(event);
+            }
+        }
+        let (sink, _, c) = build_coordinator();
+        let recorder = Arc::new(Recorder::default());
+        c.set_transition_observer(Some(recorder.clone()));
+
+        sink.arm_failure(AdapterError::Transient("blip".to_string()));
+        c.transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .expect_err("the announce failed");
+        c.transition_to(ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats)
+            .await
+            .expect("a state-only transition");
+        assert!(c.advertisement_is_stale());
+        assert!(
+            recorder.0.lock().is_empty(),
+            "still not advertised, so still not told: {:?}",
+            recorder.0.lock()
+        );
+
+        c.reconcile_advertisement().await;
+        let seen = recorder.0.lock().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(matches!(
+            seen[0],
+            ReplicaTransitionEvent::BecameHolder { .. }
+        ));
     }
 
     /// A failed withdraw is retried as a withdraw.
