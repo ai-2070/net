@@ -128,7 +128,10 @@ duplicate an entity.
   so a player cannot forge an offer or a reply. `refresh` (for example
   `directory.lookup`) re-reads the directory when a region is unknown or a
   sender does not match it; the protocol's retry then succeeds. `dropped`
-  counts what was refused, by reason.
+  counts what was refused, by reason. Two regions on one node (each driver
+  with a link on the same node object and label) reach each other
+  in-process, since a node has no stream to itself and its directory leaves
+  it out.
 - **Timing** (`timing`): `retryMs` (250), `giveUpMs` (60 000) and
   `handledRetentionMs` (600 000), which must exceed `giveUpMs`. A target that
   forgot a decision could admit a late re-offer a second time. Forwarded

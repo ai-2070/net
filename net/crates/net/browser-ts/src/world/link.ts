@@ -98,6 +98,16 @@ export interface HandoffLink<E> {
    * message.
    */
   onMessage(handler: (body: LinkBody<E>, to: string | undefined) => void): () => void;
+  /**
+   * Register `region` as served through this link on this node (a
+   * {@link regionHandoffs} driver does it for its own region). A message
+   * another link on the same transport and label sends to a registered
+   * region is delivered in-process, not through the directory and a
+   * stream: a node has no stream to itself, and its directory leaves
+   * itself out (BUG_AUDIT_2026_11_14 WORLD-02). Returns the cancel.
+   * Optional for a custom link, which then carries every message itself.
+   */
+  serve?(region: string): () => void;
   /** Messages refused, by reason. */
   readonly dropped: Readonly<Record<string, number>>;
   close(): void;
@@ -155,6 +165,26 @@ function isBody(value: unknown): value is LinkBody<unknown> {
  * be attributed only while there is one.
  */
 const openLinks = new WeakMap<object, Map<string, number>>();
+
+/**
+ * Regions served on each transport and label (see {@link HandoffLink.serve}),
+ * each with the in-process receiver of the link serving it.
+ */
+const localRegions = new WeakMap<object, Map<string, Map<string, (payload: Uint8Array) => void>>>();
+
+function localRegionsOf(transport: object, label: string): Map<string, (payload: Uint8Array) => void> {
+  let byLabel = localRegions.get(transport);
+  if (byLabel === undefined) {
+    byLabel = new Map();
+    localRegions.set(transport, byLabel);
+  }
+  let regions = byLabel.get(label);
+  if (regions === undefined) {
+    regions = new Map();
+    byLabel.set(label, regions);
+  }
+  return regions;
+}
 
 function countLink(transport: object, label: string, delta: 1 | -1): void {
   let byLabel = openLinks.get(transport);
@@ -238,11 +268,21 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
     );
   };
 
-  const stop = options.transport.onEvent(event => {
-    if (closed || event.type !== 'stream_data' || event.payload === undefined) return;
+  // Regions served on this node, this transport and label: shared by
+  // every link on them. `served` is the ones this link registered.
+  const here = localRegionsOf(options.transport, label);
+  const served = new Map<string, (payload: Uint8Array) => void>();
+
+  /**
+   * One frame, from the network (`sender`: the authenticated node) or from
+   * another link on this node (`sender`: `'local'`). The same validation
+   * and the same handlers either way.
+   */
+  const receive = (payload: Uint8Array, sender: string | null | 'local') => {
+    if (closed) return;
     let frame: { n?: unknown; b?: unknown; t?: unknown };
     try {
-      frame = JSON.parse(decoder.decode(event.payload)) as { n?: unknown; b?: unknown; t?: unknown };
+      frame = JSON.parse(decoder.decode(payload)) as { n?: unknown; b?: unknown; t?: unknown };
     } catch {
       return; // not ours
     }
@@ -252,10 +292,18 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       return;
     }
     const body = frame.b as LinkBody<E>;
+    if (sender === 'local') {
+      // In-process: the sending region must be one served on this node.
+      if (!here.has(body.from)) {
+        drop('unauthenticated');
+        return;
+      }
+      for (const handler of [...handlers]) handler(body, frame.t as string | undefined);
+      return;
+    }
     // A region speaks only from the node that hosts it: a player (or any
     // other node) cannot offer an entity into a region or settle a
     // handoff on another region's behalf.
-    const sender = typeof event.peerNode === 'string' ? peerHexOf(event.peerNode) : null;
     const expected = options.peerOf(body.from);
     if (sender === null || expected === null || nodeHexOf(expected) !== sender) {
       drop('unauthenticated');
@@ -274,11 +322,26 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       return;
     }
     for (const handler of [...handlers]) handler(body, to);
+  };
+
+  const stop = options.transport.onEvent(event => {
+    if (closed || event.type !== 'stream_data' || event.payload === undefined) return;
+    receive(event.payload, typeof event.peerNode === 'string' ? peerHexOf(event.peerNode) : null);
   });
 
   return {
     send(message) {
       if (closed) return;
+      // A region served on this node: delivered in-process, encoded and
+      // decoded as on the wire (so no state object is shared), on a later
+      // turn (so a step never re-enters another driver). Best effort, as
+      // on the network: the protocol retries.
+      const local = here.get(message.to);
+      if (local !== undefined) {
+        const payload = encoder.encode(JSON.stringify({ n: label, t: message.to, b: message.body }));
+        queueMicrotask(() => local(payload));
+        return;
+      }
       const peer = options.peerOf(message.to);
       const hex = peer === null ? null : nodeHexOf(peer);
       if (hex === null) {
@@ -298,6 +361,18 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
         handlers.delete(handler);
       };
     },
+    serve(region) {
+      const deliver = (payload: Uint8Array) => receive(payload, 'local');
+      if (!closed) {
+        here.set(region, deliver);
+        served.set(region, deliver);
+      }
+      return () => {
+        if (served.get(region) !== deliver) return;
+        served.delete(region);
+        if (here.get(region) === deliver) here.delete(region);
+      };
+    },
     get dropped() {
       return { ...dropped };
     },
@@ -306,6 +381,8 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       closed = true;
       countLink(options.transport, label, -1);
       stop();
+      for (const [region, deliver] of served) if (here.get(region) === deliver) here.delete(region);
+      served.clear();
       for (const [peer, stream] of [...streams]) retire(peer, stream);
     },
   };
@@ -518,6 +595,9 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     throw new RangeError(`actionTiming.giveUpMs may be at most ${MAX_ACTION_HORIZON_MS} ms (a receiver's horizon cap)`);
   }
 
+  // This node serves the region: a colocated region's messages to it are
+  // delivered in-process (WORLD-02).
+  const unserve = options.link.serve?.(options.region);
   const stop = options.link.onMessage((body, to) => {
     if (closed) return;
     // Another region's message on a shared node (WORLD-01). A frame that
@@ -634,6 +714,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       closed = true;
       clearInterval(timer);
       stop();
+      unserve?.();
       for (const [id, pending] of forwarded) {
         forwarded.delete(id);
         pending.reject(new BorderActionError('unresolved', 'the handoff driver closed before an answer'));

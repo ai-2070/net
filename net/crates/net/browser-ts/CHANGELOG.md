@@ -59,6 +59,14 @@ the README on why it is a sibling package rather than a sub-path.
   replica until the player moved away and back. It now goes to `failed`,
   and is looked up and joined again every `retryMs`. An action in flight
   on the old replica is settled by its close, not re-sent.
+- **Two regions on one node can hand off to each other.** The directory
+  leaves the node itself out, so a handoff between colocated regions froze
+  the entity and was dropped as `unknown-region` until it was given up. A
+  `regionHandoffs` driver now registers its region with its link
+  (`HandoffLink.serve`, optional for a custom link), and a message to a
+  region served on the same transport object and label is delivered
+  in-process, through the same validation and step driver. Ghosts and
+  forwarded actions between such regions take the same path.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

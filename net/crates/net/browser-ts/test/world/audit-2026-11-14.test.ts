@@ -1,4 +1,4 @@
-// World fixes from BUG_AUDIT_2026_11_14 (WORLD-01, -03, -04, -05, -07).
+// World fixes from BUG_AUDIT_2026_11_14 (WORLD-01, -02, -03, -04, -05, -07).
 
 import { describe, expect, it } from 'vitest';
 
@@ -389,5 +389,67 @@ describe('review follow-ups: re-offer and action-horizon bounds', () => {
       }),
     ).toThrow(RangeError);
     link.close();
+  });
+});
+
+describe('WORLD-02: two regions on one node hand off through a local carrier', () => {
+  it('a handoff and a forwarded action between colocated regions complete, though the directory leaves the node out', async () => {
+    const mesh = createLocalMesh();
+    const node = mesh.node(A);
+    // The node's own directory: discovery excludes the node itself, so it
+    // places neither of its own regions.
+    const directory: Record<string, string> = {};
+    const west = memoryRegion(node, 'west', directory, { s1: { hp: 7 } });
+    const east = memoryRegion(node, 'east', directory);
+    await west.handoffs.handoff('s1', 'east');
+    await until(() => west.events.some(e => e.type === 'moved'));
+    expect(Object.keys(east.state().entities)).toEqual(['s1']);
+    expect(Object.keys(west.state().entities)).toEqual([]);
+    expect(west.link.dropped['unknown-region']).toBeUndefined();
+    west.close();
+    east.close();
+
+    // Forwarded actions take the same carrier, and are answered.
+    const ran: string[] = [];
+    const serving = (name: string) => {
+      let state: RegionState<Ship> = regionState(name, {});
+      const link = handoffLink<Ship>({ transport: node, label: LABEL, peerOf: () => null });
+      const handoffs = regionHandoffs<Ship>({
+        link,
+        region: name,
+        load: () => state,
+        commit: next => {
+          state = next;
+        },
+        actions: {
+          ping: entities => {
+            ran.push(name);
+            return { entities, output: name };
+          },
+        },
+        tickMs: 20,
+      });
+      return { handoffs, close: () => (handoffs.close(), link.close()) };
+    };
+    const a = serving('a');
+    const b = serving('b');
+    await expect(a.handoffs.forward('b', 'ping', null)).resolves.toBe('b');
+    expect(ran).toEqual(['b']);
+    a.close();
+    b.close();
+  });
+
+  it('a closed region is no longer delivered to in-process', async () => {
+    const mesh = createLocalMesh();
+    const node = mesh.node(A);
+    const west = memoryRegion(node, 'west', {}, { s1: { hp: 7 } });
+    const east = memoryRegion(node, 'east', {});
+    east.close();
+    await west.handoffs.handoff('s1', 'east');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    // Nothing serves east here now, and the directory places it nowhere.
+    expect(west.link.dropped['unknown-region']).toBeGreaterThan(0);
+    expect(Object.keys(east.state().entities)).toEqual([]);
+    west.close();
   });
 });
