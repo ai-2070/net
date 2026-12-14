@@ -44,6 +44,9 @@ the README on why it is a sibling package rather than a sub-path.
   `npcModes` to build the path pose on, and never drew it. The recipe now
   also sends it to each player for that player's first `announceMs`. A
   game that copied the recipe should copy this too.
+- **Every `lobby.close()` waits for the teardown.** A second call while
+  the first was still closing resolved at once, before the store was
+  closed and the lobby withdrawn. Every call now returns the same promise.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
