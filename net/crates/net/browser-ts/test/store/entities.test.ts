@@ -52,7 +52,10 @@ const world = defineStore<World, Actions, Inputs>({
   state: value => {
     calls.state += 1;
     const ships: Record<string, Ship> = {};
-    for (const [id, ship] of Object.entries(record(record(value).ships))) ships[id] = parseShip(ship);
+    // Defined, not assigned, so an id of `__proto__` survives validation.
+    for (const [id, ship] of Object.entries(record(record(value).ships))) {
+      Object.defineProperty(ships, id, { value: parseShip(ship), enumerable: true, writable: true, configurable: true });
+    }
     return { ships, tick: Number(record(value).tick) };
   },
   empty: () => ({ ships: {}, tick: 0 }),
@@ -192,6 +195,27 @@ describe('entity writes', () => {
     const ships = host.getState().ships;
     expect(Object.prototype.hasOwnProperty.call(ships, '__proto__')).toBe(true);
     expect(Object.getPrototypeOf(ships)).toBe(Object.prototype);
+  });
+
+  it('reach an interested replica with an id of __proto__ intact (STORE-15)', async () => {
+    const { mesh, host } = serve();
+    host.setEntity('ships', '__proto__', { x: 6, z: 5 });
+    const near = joinStore<World, Actions, Inputs>({
+      definition: world,
+      transport: mesh.node(NEAR),
+      host: HOST,
+      audience: [],
+      key: 'player',
+      maxEventBytes: MAX_EVENT_BYTES,
+      schedule: never,
+      interest: cellsAround(5, 5, { size: SIZE }),
+    });
+    await near.ready();
+    const ships = near.getState().ships;
+    expect(Object.prototype.hasOwnProperty.call(ships, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(ships)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(ships, '__proto__')?.value).toEqual({ x: 6, z: 5 });
+    await near.close();
   });
 
   it('reach an interested replica as one delta carrying only the written entity', async () => {

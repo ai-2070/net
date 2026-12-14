@@ -237,6 +237,24 @@ describe('visibility rules', () => {
     expect(JSON.stringify(seen)).not.toContain('TOP-SECRET');
   });
 
+  it('keeps an entity whose id is __proto__ as an entry, not a prototype (STORE-15)', () => {
+    // An own `__proto__` key is legal data (the store's parser and writers
+    // keep it). Rebuilding the map by assignment invoked the prototype
+    // setter instead: the entity vanished from the view.
+    const entities = JSON.parse('{"__proto__":{"secret":"s1","name":"odd"},"plain":{"secret":"s2","name":"even"}}') as Record<
+      string,
+      { secret: unknown; name: string }
+    >;
+    const seen = projectVisible({ visibility: { 'entities.*.secret': 'nobody' } }, { entities }, {
+      peer: 'a',
+      audience: [],
+    });
+    expect(Object.prototype.hasOwnProperty.call(seen.entities, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(seen.entities)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(seen.entities, '__proto__')?.value).toEqual({ secret: HIDDEN, name: 'odd' });
+    expect(JSON.stringify(seen)).not.toContain('s1');
+  });
+
   it('takes a preset with overrides', () => {
     const definition = { visibility: { preset: 'card-game', 'players.*.score': 'nobody' } as Visibility };
     const seen = projectVisible(definition, dealt, { peer: ALICE, audience: [] });

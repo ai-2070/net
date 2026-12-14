@@ -1681,9 +1681,11 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       const kept: Record<string, unknown> = {};
       for (const [id, entity] of Object.entries(entities)) {
         const key = this.interestKey(fn, entity, id);
-        if (key === null || wanted.has(key)) kept[id] = entity;
+        // Defined, never assigned: an id of `__proto__` is an entry
+        // (STORE-15).
+        if (key === null || wanted.has(key)) defineEntry(kept, id, entity);
       }
-      out[collection] = kept;
+      defineEntry(out, collection, kept);
     }
     return out as S;
   }
@@ -1819,7 +1821,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
     const collections = new Set(this.interestFns.map(([collection]) => collection));
     const strip = (view: S): JsonObject => {
       const rest: JsonObject = {};
-      for (const [key, value] of Object.entries(view as JsonObject)) if (!collections.has(key)) rest[key] = value;
+      for (const [key, value] of Object.entries(view as JsonObject)) {
+        if (!collections.has(key)) defineEntry(rest, key, value);
+      }
       return rest;
     };
     const rest = shallowDiff(strip(before), strip(after));
@@ -2140,3 +2144,8 @@ function requestOf(message: CallerMessage): Hex | null {
 export { Assembly, AssemblyTable };
 
 export type { Parse };
+
+/** Store a key as data: an id of `__proto__` is an entry, not a prototype (STORE-15). */
+function defineEntry(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}

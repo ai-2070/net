@@ -260,9 +260,17 @@ function rebuild(node: unknown, edits: Edit): unknown {
   for (const [key, child] of Object.entries(node)) {
     const edit = edits.children.get(key);
     const next = edit === undefined ? child : rebuild(child, edit);
-    if (next !== DROP) out[key] = next;
+    // Defined, never assigned: an entity id of `__proto__` is an own
+    // entry, and `out[key] =` would call the prototype setter instead —
+    // the entity vanished from the view (STORE-15).
+    if (next !== DROP) defineEntry(out, key, next);
   }
   return out;
+}
+
+/** Store a key as data: an id of `__proto__` is an entry, not a prototype. */
+function defineEntry(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /**

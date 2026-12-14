@@ -81,6 +81,12 @@ the README on why it is a sibling package rather than a sub-path.
   threw `invalid-data` but had already registered its transport listener
   and three timers, which nothing could release. The join is now encoded
   first.
+- **An entity with the id `__proto__` reaches every view.** Declared
+  `visibility` rules and interest filtering rebuilt entity maps by
+  assignment, which called the prototype setter instead of keeping the
+  entry, so the entity was missing from what a replica received. Your own
+  `state` validator has to keep such an id too (define it rather than
+  assign it) if it rebuilds maps.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
