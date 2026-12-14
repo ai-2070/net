@@ -106,7 +106,9 @@ Measured and **rejected**:
 
 ### E4: collections — done (`216482141`)
 
-`collections.rs` provides `VecMap` and `VecSet`, with the subset of the `HashMap` API the leaf uses (including `entry`). They replace the hash tables in `node`, `frame`, `rpc`, `rpc_serve`, `rpc_stream`, `session` and `retry`. Two tables a remote peer can grow into the thousands stay hashed: the org replay window (`org/replay.rs`, 4 096 peers) and signal de-duplication (`signal.rs`, 4 096).
+`collections.rs` provides `VecMap` and `VecSet`, with the subset of the `HashMap` API the leaf uses (including `entry`). They replace the hash tables in `node`, `frame`, `rpc`, `rpc_serve`, `rpc_stream`, `session` and `retry` that a remote peer cannot grow cheaply: tables capped by the protocol, tables only this leaf writes, and tables with one entry per peer session (each session holds ~11 KiB of heap, so the heap stops them at a few dozen). Tables a remote peer grows at per-message cost stay hashed under every feature set (`collections::PeerMap`/`PeerSet`, or `std`'s types directly): `LeafNode`'s `rx_streams`, `grants_sent`, `acks_sent` and `recv_failed` (keyed by a stream id the peer picks), `channel_subscribers` (a peer's reply channel names an origin it chooses), the server's live-call table (`rpc_serve.rs`), the org replay window (`org/replay.rs`) and signal de-duplication (`signal.rs`). `collections.rs`'s module docs list every table and its class.
+
+**Fixed after review (PR #1610):** the first cut of E4 also switched `rx_streams`, `grants_sent`, `acks_sent`, `recv_failed`, `channel_subscribers` and the server's `calls` to `VecMap`/`VecSet`. A peer sending each packet on a new stream id then made every packet scan every key: O(n²) until the heap ran out, and every legitimate packet paid the scan. `node::tests::peer_growable_tables_stay_hashed` and `rpc_serve::tests::live_call_table_stays_hashed` now pin those tables' types.
 
 −13.8 KiB.
 
@@ -181,7 +183,7 @@ The leaf has no subnet support. Decide which subnet behaviour a leaf needs (like
 ## Risks
 
 - **Tier-3 target, std built from source on stable (`RUSTC_BOOTSTRAP=1`).** A toolchain bump can break it. E6 makes that visible; the fallback is pinning to the esp-rs toolchain.
-- **Linear-time lookups under `compact-collections`.** Lookups are O(n) in tables bounded by protocol caps (8 reassemblies, 256 in-flight calls, 1 024 retransmit stamps) or by the device's heap. The server's live-call table and `rx_streams` have no explicit cap. On a device the heap bounds them to a few hundred entries, which take microseconds to scan. If a deployment needs more, those two tables should stay hashed.
+- **Linear-time lookups under `compact-collections`.** Lookups are O(n) only in tables bounded by protocol caps (8 reassemblies, 256 in-flight calls), by what this leaf itself does, or by the session count. Every table a remote peer grows at per-message cost stays hashed (see E4).
 - **Slower Ed25519 without the precomputed tables.** Not measured on hardware. If signing becomes a bottleneck (for example frequent announcements), re-enable `precomputed-tables` at a cost of 37.8 KiB of flash.
 - **Retained capacity.** Vectors and queues keep their size after a burst: 16 concurrent calls left 12 KiB in use after they finished. This is growth, not a leak (the allocation count returns to its baseline), but heap budgets should use the peak.
 - **Host measurements are not device measurements.** i686 layouts match the ESP32 closely, but not exactly. E8 closes this.

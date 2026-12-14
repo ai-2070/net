@@ -2,7 +2,8 @@
 //!
 //! By default [`Map`] and [`Set`] are `std`'s `HashMap` and `HashSet`.
 //! With the `compact-collections` feature they are [`VecMap`] and
-//! [`VecSet`]: a `Vec` of entries searched linearly.
+//! [`VecSet`]: a `Vec` of entries searched linearly. [`PeerMap`] and
+//! [`PeerSet`] are `std`'s hashed types under every feature set.
 //!
 //! **Why.** Every distinct `HashMap<K, V>` monomorphizes its own copy of
 //! hashbrown's probe, insert and rehash code, plus SipHash. The leaf has
@@ -10,12 +11,34 @@
 //! firmware image (ESP32). A `Vec` of pairs compiles to a fraction of
 //! that per instantiation.
 //!
-//! **The trade.** Lookups are O(n). The tables switched to these types
-//! are bounded by protocol caps (8 reassemblies, 256 in-flight calls,
-//! the 1 024 retransmit stamps) or, on a device, by the heap: a few
-//! hundred entries at most, which is microseconds to scan. Tables a
-//! remote peer can grow into the thousands (the org replay window, the
-//! signal de-duplication set) stay hashed regardless of the feature.
+//! **The trade.** Lookups are O(n), so a table may be [`Map`]/[`Set`]
+//! only if a remote peer cannot grow it cheaply. Each table is in one
+//! of three classes:
+//!
+//! - **Protocol-capped** — [`Map`]: the reassembler's open and completed
+//!   groups (8 each, `frame`), the caller's unary and streaming call
+//!   tables (256 in flight, `rpc`, `rpc_stream`).
+//! - **Locally driven, or one entry per peer session** — [`Map`]/[`Set`]:
+//!   the session table, in-flight and provisional handshakes, retry
+//!   episodes and loss reports, the per-peer RTC addresses and relays,
+//!   pending membership requests, this leaf's own stream and channel
+//!   registrations, reply subscriptions and carriers, served carriers,
+//!   the send-failed latch, the served services and handlers, and the
+//!   server's admission reservations (an entry lives only inside one
+//!   synchronous admission). A peer adds one of these only by running a Noise
+//!   handshake, and each holds or belongs to a whole session (~11 KiB
+//!   of heap), so a device's heap stops them at a few dozen entries.
+//! - **Peer-growable at per-message cost** — [`PeerMap`]/[`PeerSet`],
+//!   hashed whatever the feature: everything keyed by a stream id the
+//!   peer picks (`LeafNode`'s receive cursors, credit and ack
+//!   watermarks, and receive-failed latch), the channels a peer
+//!   subscribed to (its reply channel names an origin it chooses), and
+//!   the server's live calls (an admitted caller opens as many as it
+//!   likes). As a `Vec` each new key scans every existing one: O(n²)
+//!   until the heap is gone, paid by every legitimate packet too.
+//!   The org replay window (`org/replay.rs`) and signal de-duplication
+//!   (`signal.rs`) are peer-growable as well and use `std`'s types
+//!   directly.
 //!
 //! The API is the subset of `HashMap`/`HashSet` the leaf uses, with the
 //! same signatures, so call sites compile unchanged against either
@@ -27,6 +50,14 @@ pub use std::collections::{HashMap as Map, HashSet as Set};
 
 #[cfg(feature = "compact-collections")]
 pub use self::{VecMap as Map, VecSet as Set};
+
+/// A table a remote peer can grow at per-message cost: `std`'s
+/// `HashMap` whatever the features. See the module docs.
+pub type PeerMap<K, V> = std::collections::HashMap<K, V>;
+
+/// A set a remote peer can grow at per-message cost: `std`'s
+/// `HashSet` whatever the features. See the module docs.
+pub type PeerSet<K> = std::collections::HashSet<K>;
 
 use core::borrow::Borrow;
 

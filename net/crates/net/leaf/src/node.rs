@@ -14,7 +14,7 @@
 //! browser is then needed only to prove the transport, which is what
 //! the Playwright matrix and the wasm runner are for.
 
-use crate::collections::{Map, Set};
+use crate::collections::{Map, PeerMap, PeerSet, Set};
 use std::collections::VecDeque;
 
 use bytes::Bytes;
@@ -548,7 +548,11 @@ pub struct LeafNode {
     /// stream id. Keying on the peer would hand a replacement its
     /// predecessor's cursor, and the successor's sequence zero would
     /// be refused as a duplicate.
-    rx_streams: Map<(u64, u64), RxStream>,
+    ///
+    /// Hashed under every feature set ([`PeerMap`]): the peer picks the
+    /// stream ids, so it picks how many keys there are. The same holds
+    /// for `grants_sent`, `acks_sent` and `recv_failed` below.
+    rx_streams: PeerMap<(u64, u64), RxStream>,
     calls: CallTable,
     /// What this leaf has registered each `(peer, stream id)` as.
     stream_kinds: Map<(NodeId, u64), StreamKind>,
@@ -578,13 +582,13 @@ pub struct LeafNode {
     /// consumed-byte count as of the last stream-window frame this
     /// leaf sent, so *credit* is granted on a volume threshold
     /// rather than per packet.
-    grants_sent: Map<(u64, u64), u64>,
+    grants_sent: PeerMap<(u64, u64), u64>,
     /// `(incarnation, stream id)` → the cumulative ack the last
     /// stream-window frame carried. The peer's retransmit window
     /// prunes against this number, and it is not a volume — see
     /// [`LeafNode::maybe_grant`] for why it cannot share the
     /// credit cadence.
-    acks_sent: Map<(u64, u64), u64>,
+    acks_sent: PeerMap<(u64, u64), u64>,
     announcements: AnnouncementStore,
     seen_signals: SeenSignals,
     counters: LeafCounters,
@@ -697,7 +701,7 @@ pub struct LeafNode {
     /// was just reaped. A peer RESET **clears** it — that is the
     /// peer's send half restarting, which is exactly the case a
     /// new receive cursor is correct for.
-    recv_failed: Set<(u64, u64)>,
+    recv_failed: PeerSet<(u64, u64)>,
     /// The org-scoped streaming **caller** half: one sans-IO state
     /// machine per shape, its frames pumped onto the event plane
     /// beside the unary call table ([`crate::rpc_stream`]).
@@ -718,7 +722,7 @@ pub struct LeafNode {
     /// [`Self::is_channel_subscriber`]. The leaf's response path is
     /// peer-addressed `DirectOnly`, so this roster never widens
     /// delivery — it is membership truth, not a fan-out list.
-    channel_subscribers: Set<(NodeId, u64)>,
+    channel_subscribers: PeerSet<(NodeId, u64)>,
     /// This leaf's entity as the org authority sees it
     /// (`AdmissionContext::provider`).
     org_entity: EntityId,
@@ -746,12 +750,12 @@ impl LeafNode {
             provisional: Map::new(),
             verified_admissions: Vec::new(),
             reassembler: Reassembler::new(),
-            rx_streams: Map::new(),
+            rx_streams: PeerMap::new(),
             calls: CallTable::with_seed(call_id_seed),
             stream_kinds: Map::new(),
             channel_claims: Map::new(),
-            grants_sent: Map::new(),
-            acks_sent: Map::new(),
+            grants_sent: PeerMap::new(),
+            acks_sent: PeerMap::new(),
             announcements: AnnouncementStore::new(),
             seen_signals: SeenSignals::new(),
             counters: LeafCounters::new(),
@@ -766,12 +770,12 @@ impl LeafNode {
             reply_subscriptions: Set::new(),
             rpc_reply_carriers: Set::new(),
             send_failed: Set::new(),
-            recv_failed: Set::new(),
+            recv_failed: PeerSet::new(),
             delegation_chain: None,
             org_calls,
             org_serves,
             served_carriers: Map::new(),
-            channel_subscribers: Set::new(),
+            channel_subscribers: PeerSet::new(),
             org_entity,
             org_revocation: crate::org::revocation::RevocationFacts::default(),
             org_replay: crate::org::replay::AdmissionReplayGuard::with_defaults(),
@@ -8578,5 +8582,24 @@ mod tests {
             0,
             "a replay is an attack signal, not corruption"
         );
+    }
+
+    /// The tables a connected peer grows at per-packet cost are keyed by
+    /// ids the PEER picks (a stream id, a channel name), so they must stay
+    /// hashed under `compact-collections`: as a linear `VecMap` each
+    /// packet on a fresh stream id scans every key, O(n²) until the heap
+    /// runs out, and every legitimate packet pays the scan. A type
+    /// assertion, not a timing one: it stops compiling the moment one
+    /// of these goes back to `collections::Map`/`Set`.
+    #[test]
+    fn peer_growable_tables_stay_hashed() {
+        fn hashed_map<K, V>(_: &std::collections::HashMap<K, V>) {}
+        fn hashed_set<K>(_: &std::collections::HashSet<K>) {}
+        let node = LeafNode::new(identity(0x11), 0x1000);
+        hashed_map(&node.rx_streams);
+        hashed_map(&node.grants_sent);
+        hashed_map(&node.acks_sent);
+        hashed_set(&node.recv_failed);
+        hashed_set(&node.channel_subscribers);
     }
 }
