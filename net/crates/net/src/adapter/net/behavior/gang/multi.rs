@@ -86,29 +86,66 @@ pub fn try_acquire_gang(
     islands_sorted: &[IslandId],
     until_unix_us: u64,
 ) -> Result<AcquireAttempt, ClaimError> {
+    try_acquire_gang_with(
+        reservations,
+        keypair,
+        node_id,
+        generation,
+        islands_sorted,
+        until_unix_us,
+        single_island_claim,
+    )
+}
+
+/// [`try_acquire_gang`] over an injected per-island claim, so a test
+/// can make a later island's claim fail after earlier ones were won
+/// (GANG-12). Production passes [`single_island_claim`].
+fn try_acquire_gang_with(
+    reservations: &Fold<ReservationFold>,
+    keypair: &EntityKeypair,
+    node_id: NodeId,
+    generation: &mut u64,
+    islands_sorted: &[IslandId],
+    until_unix_us: u64,
+    mut claim: impl FnMut(
+        &Fold<ReservationFold>,
+        &EntityKeypair,
+        NodeId,
+        u64,
+        IslandId,
+        u64,
+    ) -> Result<ClaimOutcome, ClaimError>,
+) -> Result<AcquireAttempt, ClaimError> {
     let mut held: Vec<IslandId> = Vec::with_capacity(islands_sorted.len());
     for &island in islands_sorted {
         let gen = *generation;
         *generation += 1;
-        match single_island_claim(reservations, keypair, node_id, gen, island, until_unix_us)? {
-            ClaimOutcome::Won => held.push(island),
-            ClaimOutcome::Lost => {
-                // Release everything grabbed this attempt so the gang
-                // never blocks while holding. Reverse order is
-                // cosmetic — releases are independent CAS-es. Best-
-                // effort: a `?` here would short-circuit the rollback on
-                // a (rare) sign/apply error mid-loop and strand the
-                // earlier-grabbed islands, breaking all-or-none. All-or-
-                // none wins; every grabbed island gets a release attempt
-                // (review #8).
-                for &grabbed in held.iter().rev() {
-                    let gen = *generation;
-                    *generation += 1;
-                    let _ = release_island(reservations, keypair, node_id, gen, grabbed);
-                }
-                return Ok(AcquireAttempt::Blocked(island));
-            }
+        let outcome = claim(reservations, keypair, node_id, gen, island, until_unix_us);
+        if let Ok(ClaimOutcome::Won) = outcome {
+            held.push(island);
+            continue;
         }
+        // Lost, or the claim itself failed: release everything grabbed
+        // this attempt so the gang never blocks while holding. Reverse
+        // order is cosmetic — releases are independent CAS-es. Best-
+        // effort: a `?` here would short-circuit the rollback on a
+        // (rare) sign/apply error mid-loop and strand the earlier-
+        // grabbed islands, breaking all-or-none. All-or-none wins;
+        // every grabbed island gets a release attempt (review #8).
+        //
+        // BUG_AUDIT_2026_11_14 GANG-12: an error from a later island's
+        // own claim used to leave through `?` before reaching this
+        // rollback, so the islands already won stayed held. It takes
+        // the same rollback now, and the caller still sees that error.
+        for &grabbed in held.iter().rev() {
+            let gen = *generation;
+            *generation += 1;
+            let _ = release_island(reservations, keypair, node_id, gen, grabbed);
+        }
+        return match outcome {
+            Err(e) => Err(e),
+            Ok(_) => Ok(AcquireAttempt::Blocked(island)),
+        };
     }
     Ok(AcquireAttempt::Held)
 }
@@ -218,6 +255,47 @@ mod tests {
         assert_eq!(holder_of(&fold, 1), None, "island 1 must be released");
         assert_eq!(holder_of(&fold, 2), Some(nb), "B still holds 2");
         assert_eq!(holder_of(&fold, 3), None, "never reached 3");
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-12: a claim that fails (rather than
+    /// loses) on a later island still releases the islands already
+    /// won, and the caller sees that failure.
+    #[test]
+    fn a_later_claim_error_releases_the_islands_already_won() {
+        use crate::adapter::net::behavior::fold::FoldError;
+
+        let fold = new_reservations();
+        let kp = EntityKeypair::generate();
+        let n = kp.entity_id().node_id();
+        let mut g = 1;
+        let failing_on_3 = |res: &Fold<ReservationFold>,
+                            kp: &EntityKeypair,
+                            node: NodeId,
+                            gen: u64,
+                            island: IslandId,
+                            until: u64| {
+            if island == 3 {
+                return Err(ClaimError::Apply(FoldError::InvalidGeneration {
+                    node_id: node,
+                }));
+            }
+            single_island_claim(res, kp, node, gen, island, until)
+        };
+        let r = try_acquire_gang_with(&fold, &kp, n, &mut g, &[1, 2, 3], fresh(), failing_on_3);
+        assert!(
+            matches!(
+                r,
+                Err(ClaimError::Apply(FoldError::InvalidGeneration { .. }))
+            ),
+            "the claim's own error reaches the caller: {r:?}"
+        );
+        for island in [1, 2, 3] {
+            assert_eq!(
+                holder_of(&fold, island),
+                None,
+                "island {island} must not stay held after a failed gang attempt"
+            );
+        }
     }
 
     #[test]
