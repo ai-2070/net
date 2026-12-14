@@ -10625,9 +10625,9 @@ impl std::error::Error for SensingLeaseReleaseRefused {
 
 /// Why [`MeshNode::try_start`] started nothing.
 ///
-/// Every variant is retryable: the node is left stopped, exactly as
-/// before the call, and a later `try_start` proceeds normally once the
-/// condition clears.
+/// The node is left stopped, exactly as before the call.
+/// [`Self::AcceptInFlight`] is retryable: a later `try_start` proceeds
+/// normally once the condition clears. [`Self::ShutDown`] is terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StartRefused {
@@ -10635,6 +10635,9 @@ pub enum StartRefused {
     /// would race the responder for the peer's first handshake message,
     /// so the start was rolled back. Retry after the `accept()` returns.
     AcceptInFlight,
+    /// The node has been shut down (or a shutdown is under way). A
+    /// shut-down node never starts again, so this one is NOT retryable.
+    ShutDown,
 }
 
 impl std::fmt::Display for StartRefused {
@@ -10644,6 +10647,7 @@ impl std::fmt::Display for StartRefused {
                 "start refused: an accept() is in flight; nothing was started \
                  (retry once accept() returns)",
             ),
+            Self::ShutDown => f.write_str("start refused: the node has been shut down"),
         }
     }
 }
@@ -10659,6 +10663,8 @@ enum StartTransition {
     AlreadyStarted,
     /// Rolled back: an `accept()` is in flight.
     RefusedAcceptInFlight,
+    /// Refused: the node is shut down.
+    RefusedShutDown,
 }
 
 /// Everything Phase 1 decided that Phase 2 must still put on the wire.
@@ -15001,6 +15007,17 @@ pub struct MeshNode {
     /// but it made every shutdown-ordering witness racy. It is only ever held
     /// across a `Vec` push or a `mem::take`, never across an await.
     tasks: Arc<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
+    /// Orders a start against shutdown. `start_inner` holds it across its
+    /// shutdown check, the router start, every spawn and the handle
+    /// publication; `shutdown` raises its flag under it. So a start either
+    /// publishes everything before the flag rises (and shutdown stops the
+    /// router and drains those handles), or sees the flag and starts
+    /// nothing. Without it a start that began on a live node could resume
+    /// after shutdown had stopped the router and drained the tasks, set the
+    /// router running again and publish tasks nobody would join (bug audit
+    /// 2026-11-14 FABI-02). A sync lock, never held across an await; taken
+    /// before `tasks` (and the routing slot), never after.
+    lifecycle_mu: parking_lot::Mutex<()>,
     /// Shutdown flag
     shutdown: Arc<AtomicBool>,
     /// Shutdown notifier
@@ -16619,6 +16636,7 @@ impl MeshNode {
             unregistered_warned: Arc::new(AtomicBool::new(false)),
             auth_failures: Arc::new(DashMap::new()),
             tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            lifecycle_mu: parking_lot::Mutex::new(()),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             pending_stream_grants: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -28393,6 +28411,9 @@ impl MeshNode {
     /// [`StartRefused::AcceptInFlight`] means nothing was started
     /// because an `accept()` is mid-handshake. The refusal is
     /// retryable: call again once that `accept()` returns.
+    /// [`StartRefused::ShutDown`] means the node was shut down (or a
+    /// shutdown was under way); nothing was started, and nothing ever
+    /// will be.
     pub fn try_start(self: &Arc<Self>) -> Result<(), StartRefused> {
         // Store the weak BEFORE the loops below are spawned — the
         // re-announce and change-announcer tasks read this holder each
@@ -28417,6 +28438,7 @@ impl MeshNode {
         match transition {
             StartTransition::Started | StartTransition::AlreadyStarted => Ok(()),
             StartTransition::RefusedAcceptInFlight => Err(StartRefused::AcceptInFlight),
+            StartTransition::RefusedShutDown => Err(StartRefused::ShutDown),
         }
     }
 
@@ -28429,6 +28451,11 @@ impl MeshNode {
     /// in-flight `accept()`.
     fn start_inner(&self) -> StartTransition {
         use std::sync::atomic::Ordering as AtOrd;
+        // Held to the end of this function: see `lifecycle_mu` (FABI-02).
+        let _lifecycle = self.lifecycle_mu.lock();
+        if self.shutdown.load(AtOrd::Acquire) {
+            return StartTransition::RefusedShutDown;
+        }
         if self.started.swap(true, AtOrd::SeqCst) {
             return StartTransition::AlreadyStarted;
         }
@@ -57096,7 +57123,13 @@ impl Adapter for MeshNode {
     }
 
     async fn shutdown(&self) -> Result<(), AdapterError> {
-        self.shutdown.store(true, Ordering::Release);
+        // Under `lifecycle_mu`, so a start in progress finishes publishing
+        // before the flag rises (and its router and tasks are stopped and
+        // drained below), and every later start sees it (FABI-02).
+        {
+            let _lifecycle = self.lifecycle_mu.lock();
+            self.shutdown.store(true, Ordering::Release);
+        }
         // Q3/C9 (org-streaming slice 1.4): node shutdown retires every
         // live protected call of this node — typed
         // `ServeHandleDropped` — before the task drain.
@@ -71549,6 +71582,30 @@ mod lifecycle_regression_tests {
             node.try_start(),
             Ok(()),
             "a running node reports Ok — starting is idempotent"
+        );
+    }
+
+    /// Bug audit 2026-11-14 FABI-02: start never looked at the shutdown
+    /// flag, and nothing ordered it against shutdown's drain. A start that
+    /// ran after (or resumed after) a completed shutdown set the router
+    /// running again and published tasks nobody would join, and the router
+    /// loop watches its own running flag, not the node's shutdown. Now
+    /// start and shutdown serialize on `lifecycle_mu`, and a start that
+    /// finds the node shut down starts nothing.
+    #[tokio::test]
+    async fn a_start_after_shutdown_cannot_resurrect_router_work() {
+        let node = node().await;
+        crate::adapter::Adapter::shutdown(&*node)
+            .await
+            .expect("shutdown");
+        assert_eq!(node.try_start(), Err(StartRefused::ShutDown));
+        assert!(
+            !node.router.is_running(),
+            "a start after shutdown must not set the router running"
+        );
+        assert!(
+            node.tasks.lock().is_empty(),
+            "a start after shutdown must not publish tasks nobody joins"
         );
     }
 
