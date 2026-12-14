@@ -123,6 +123,11 @@ pub async fn gated_invoke<G: CapabilityGateway + ?Sized>(
     if let Err(v) = validation::validate_args(&tool_args, &detail.input_schema) {
         return GatedOutcome::ValidationFailed(v.to_string());
     }
+    // The gate admits `1.0` / `1e3` for an `integer` field (JSON Schema
+    // does), but a typed provider's serde cannot decode an f64 into an
+    // integer. Forward — and price — the canonical integer spelling.
+    let mut tool_args = tool_args;
+    validation::canonicalize_integers(&mut tool_args, &detail.input_schema);
 
     // [2] Consent gate — an allowlist entry or an approved pin admits the
     //     capability; otherwise the consent rule stands. The store snapshot is
@@ -360,6 +365,40 @@ mod tests {
             GatedOutcome::Invoked(result) => {
                 assert!(!result.is_error);
                 assert!(result.text().contains("hi"));
+            }
+            other => panic!("expected Invoked, got {other:?}"),
+        }
+    }
+
+    /// MCP-06 review: an integral float the gate admits for an `integer`
+    /// field reaches the provider as an integer. A typed Rust provider's
+    /// serde refuses `1.0` for a `u32`, so forwarding the float spelling
+    /// would fail the call after consent and payment had run.
+    #[tokio::test]
+    async fn an_integral_float_reaches_the_provider_as_an_integer() {
+        let mut d = detail("none");
+        d.input_schema = json!({
+            "type": "object",
+            "properties": {
+                "message": { "type": "string" },
+                "count": { "type": "integer" },
+                "ratio": { "type": "number" }
+            },
+            "required": ["message"],
+        });
+        let gw = StubGateway::new(d, false);
+        let mut consent = ConsentPolicy::new();
+        consent.allow(echo_id());
+        let args: Value =
+            serde_json::from_str(r#"{"message":"hi","count":1e3,"ratio":2.0}"#).unwrap();
+        let out = gated_invoke(&gw, &consent, None, None, &echo_id(), args).await;
+        match out {
+            GatedOutcome::Invoked(result) => {
+                let text = result.text();
+                assert!(text.contains(r#""count":1000"#), "{text}");
+                assert!(!text.contains(r#""count":1000.0"#), "{text}");
+                // A `number` field keeps its spelling.
+                assert!(text.contains(r#""ratio":2.0"#), "{text}");
             }
             other => panic!("expected Invoked, got {other:?}"),
         }
