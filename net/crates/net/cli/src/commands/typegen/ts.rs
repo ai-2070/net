@@ -12,6 +12,7 @@
 use net_sdk::tool::ToolDescriptor;
 
 use super::schema::{self, Additional, ParsedSchema, Primitive, Schema};
+use super::symbols::{DefSymbols, Namespace, Slot};
 use super::{module_basename, pascal_case, GenMeta, GeneratedFile};
 use crate::error::CliError;
 
@@ -26,8 +27,25 @@ pub(super) fn generate(
     let mut files = Vec::new();
     let mut modules: Vec<String> = Vec::new();
 
+    // `index.ts` re-exports every module with `export *`, so all modules
+    // share one namespace. Every tool's fixed exports are bound first;
+    // definitions are then allocated around them and each other. (Two
+    // tools whose ids give the same prefix are refused before rendering.)
+    let mut ns = Namespace::default();
     for d in descriptors {
-        match render_module(d, meta) {
+        let prefix = pascal_case(&d.tool_id);
+        for fixed in [
+            format!("{prefix}Request"),
+            format!("{prefix}Response"),
+            format!("{prefix}Meta"),
+            format!("call{prefix}"),
+        ] {
+            ns.reserve(&fixed);
+        }
+    }
+
+    for d in descriptors {
+        match render_module(d, meta, &mut ns) {
             Ok(contents) => {
                 let base = module_basename(&d.tool_id);
                 files.push(GeneratedFile {
@@ -55,7 +73,7 @@ pub(super) fn generate(
 }
 
 /// Render one tool's `.ts` module, or a human reason it was skipped.
-fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
+fn render_module(d: &ToolDescriptor, meta: &GenMeta, ns: &mut Namespace) -> Result<String, String> {
     let prefix = pascal_case(&d.tool_id);
 
     // Input schema is guaranteed present (mod.rs filtered None away).
@@ -66,7 +84,15 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
         None => None,
     };
 
-    let ctx = Ctx { prefix: &prefix };
+    let defs = DefSymbols::new(&prefix, &input, output.as_ref(), ns);
+    let ctx = Ctx {
+        defs: &defs,
+        slot: Slot::Input,
+    };
+    let out_ctx = Ctx {
+        defs: &defs,
+        slot: Slot::Output,
+    };
     let mut out = String::new();
 
     out.push_str(&header(d, meta));
@@ -75,7 +101,7 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
     // $defs first (request/response may reference them).
     emit_defs(&mut out, &input, &ctx);
     if let Some(o) = &output {
-        emit_defs(&mut out, o, &ctx);
+        emit_defs(&mut out, o, &out_ctx);
     }
 
     // Request.
@@ -100,7 +126,7 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
                 o.doc.as_deref().or(Some("Response body")),
                 d,
                 false,
-                &ctx,
+                &out_ctx,
             ));
         }
         None => {
@@ -119,10 +145,12 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
     Ok(out)
 }
 
-/// Per-tool render context — the PascalCase prefix used to name `$ref`
-/// targets so cross-tool `index.ts` re-exports don't collide.
+/// Per-tool render context: the symbol of every `$def` and the schema slot
+/// being rendered, so a `$ref` resolves within its own input or output
+/// schema.
 struct Ctx<'a> {
-    prefix: &'a str,
+    defs: &'a DefSymbols,
+    slot: Slot,
 }
 
 fn header(d: &ToolDescriptor, meta: &GenMeta) -> String {
@@ -139,11 +167,15 @@ fn header(d: &ToolDescriptor, meta: &GenMeta) -> String {
     )
 }
 
-/// Emit every `$def` of `parsed` as a named interface/type, prefixed with
-/// the tool name to keep `index.ts`'s `export *` collision-free.
+/// Emit every `$def` of `parsed` as a named interface/type under its
+/// allocated symbol. An output definition shared with the input (declared
+/// identically in both) is emitted once, with the input's.
 fn emit_defs(out: &mut String, parsed: &ParsedSchema, ctx: &Ctx) {
     for (name, schema) in &parsed.defs {
-        let ty_name = format!("{}{}", ctx.prefix, pascal_case(name));
+        if ctx.slot == Slot::Output && ctx.defs.is_shared(name) {
+            continue;
+        }
+        let ty_name = ctx.defs.get(ctx.slot, name);
         out.push_str(&render_type_decl(&ty_name, schema, None, ctx));
         out.push('\n');
     }
@@ -174,11 +206,16 @@ fn render_type_decl(name: &str, schema: &Schema, doc: Option<&str>, ctx: &Ctx) -
         Some(d) => format!("/** {} */\n", d.replace("*/", "* /")),
         None => String::new(),
     };
-    match schema {
-        // Empty objects (any `additionalProperties`) fall through to the
-        // `other` arm so a closed empty object renders `Record<string, never>`
-        // — not `interface X {}`, which TS reads as "any non-null value".
-        Schema::Object(obj) if !obj.properties.is_empty() => {
+    // Empty objects (any `additionalProperties`) fall through to a type
+    // alias so a closed empty object renders `Record<string, never>` — not
+    // `interface X {}`, which TS reads as "any non-null value".
+    let rendered = match schema {
+        Schema::Object(obj) => Some(obj.for_codegen()),
+        _ => None,
+    };
+    match rendered {
+        Some(obj) if !obj.properties.is_empty() => {
+            let obj = &obj;
             let mut s = format!("{doc_line}export interface {name} {{\n");
             for (field, prop) in &obj.properties {
                 let optional = if obj.required.contains(field) {
@@ -208,9 +245,9 @@ fn render_type_decl(name: &str, schema: &Schema, doc: Option<&str>, ctx: &Ctx) -
             s.push_str("}\n");
             s
         }
-        other => format!(
+        _ => format!(
             "{doc_line}export type {name} = {};\n",
-            render_type(other, ctx)
+            render_type(schema, ctx)
         ),
     }
 }
@@ -226,8 +263,9 @@ fn render_type(schema: &Schema, ctx: &Ctx) -> String {
         },
         Schema::Array(inner) => {
             let t = render_type(inner, ctx);
-            // Parenthesize unions so `(A | B)[]` parses as an array.
-            if matches!(**inner, Schema::Union(_) | Schema::Intersection(_)) {
+            // Parenthesize compound element types so `(A | B)[]` parses as
+            // an array of the union, not `A | B[]`.
+            if is_compound(inner) {
                 format!("({t})[]")
             } else {
                 format!("{t}[]")
@@ -248,12 +286,13 @@ fn render_type(schema: &Schema, ctx: &Ctx) -> String {
         Schema::Const(v) => literal(v),
         Schema::Union(branches) => union(branches, ctx, " | "),
         Schema::Intersection(parts) => union(parts, ctx, " & "),
-        Schema::Ref(name) => format!("{}{}", ctx.prefix, pascal_case(name)),
+        Schema::Ref(name) => ctx.defs.get(ctx.slot, name),
         Schema::Unknown => "unknown".into(),
     }
 }
 
 fn render_inline_object(obj: &schema::ObjectSchema, ctx: &Ctx) -> String {
+    let obj = &obj.for_codegen();
     if obj.properties.is_empty() {
         return match &obj.additional {
             Additional::Typed(t) => format!("Record<string, {}>", render_type(t, ctx)),
@@ -311,8 +350,10 @@ fn union(branches: &[Schema], ctx: &Ctx, sep: &str) -> String {
         .iter()
         .map(|s| {
             let t = render_type(s, ctx);
-            // Parenthesize nested object literals for readability.
-            if matches!(s, Schema::Object(o) if !o.properties.is_empty()) {
+            // Parenthesize compound operands so precedence follows the
+            // schema (`A & (B | C)`, not `A & B | C`), and nested object
+            // literals for readability.
+            if is_compound(s) || matches!(s, Schema::Object(o) if !o.properties.is_empty()) {
                 format!("({t})")
             } else {
                 t
@@ -320,6 +361,17 @@ fn union(branches: &[Schema], ctx: &Ctx, sep: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(sep)
+}
+
+/// Whether `schema` renders as a top-level `|` / `&` type expression,
+/// which needs parentheses as an array element or a composition operand.
+/// A multi-member enum renders as a union of literals.
+fn is_compound(schema: &Schema) -> bool {
+    match schema {
+        Schema::Union(parts) | Schema::Intersection(parts) => parts.len() > 1,
+        Schema::Enum(values) => values.len() > 1,
+        _ => false,
+    }
 }
 
 /// A JSON literal as a TS literal type.
@@ -408,9 +460,19 @@ fn render_meta_json(meta: &GenMeta, modules: &[String]) -> String {
 mod tests {
     use super::*;
 
+    /// Render one node. Parsed with `parse_node`, so a fragment may name
+    /// `$defs` it does not carry.
     fn ty(json: &str) -> String {
-        let root = schema::parse(json).expect("parse").root;
-        render_type(&root, &Ctx { prefix: "X" })
+        let value: serde_json::Value = serde_json::from_str(json).expect("json");
+        let root = schema::parse_node(&value).expect("parse");
+        let defs = DefSymbols::empty("X");
+        render_type(
+            &root,
+            &Ctx {
+                defs: &defs,
+                slot: Slot::Input,
+            },
+        )
     }
 
     fn descriptor(input: &str, output: Option<&str>) -> ToolDescriptor {
@@ -440,6 +502,36 @@ mod tests {
     }
 
     #[test]
+    fn required_names_without_a_declaration_are_required_fields() {
+        // TG-14 review: `required` naming a property another `allOf` member
+        // declares rendered `Record<string, unknown>`, which requires
+        // nothing.
+        assert_eq!(
+            ty(r##"{"allOf":[{"$ref":"#/$defs/B"}],"required":["b"]}"##),
+            "{ b: unknown; [key: string]: unknown } & XB"
+        );
+        assert_eq!(
+            ty(r#"{"type":"object","required":["k"],"additionalProperties":{"type":"string"}}"#),
+            "{ k: string; [key: string]: string }"
+        );
+    }
+
+    #[test]
+    fn objects_declaring_no_properties_are_open() {
+        // TG-14 review: a branch with only `required` became an object;
+        // one that declares no properties must not read as "no keys".
+        assert_eq!(
+            ty(r#"{"oneOf":[{"required":["url"]},{"required":["path"]}]}"#),
+            "{ url: unknown; [key: string]: unknown } | { path: unknown; [key: string]: unknown }"
+        );
+        assert_eq!(ty(r#"{"type":"object"}"#), "Record<string, unknown>");
+        assert_eq!(
+            ty(r#"{"type":"object","additionalProperties":false}"#),
+            "Record<string, never>"
+        );
+    }
+
+    #[test]
     fn type_translation_rules() {
         assert_eq!(ty(r#"{"type":"string"}"#), "string");
         assert_eq!(ty(r#"{"type":"integer"}"#), "number");
@@ -464,6 +556,24 @@ mod tests {
             ty(r#"{"type":"array","items":{"oneOf":[{"type":"string"},{"type":"integer"}]}}"#),
             "(string | number)[]"
         );
+    }
+
+    #[test]
+    fn compound_operands_keep_their_precedence() {
+        // TG-01: an enum element type rendered `"a" | "b"[]` (a scalar or an
+        // array of "b"), and a union inside allOf lost its grouping.
+        assert_eq!(
+            ty(r#"{"type":"array","items":{"enum":["a","b"]}}"#),
+            r#"("a" | "b")[]"#
+        );
+        assert_eq!(
+            ty(
+                r##"{"allOf":[{"$ref":"#/$defs/Base"},{"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}]}"##
+            ),
+            "XBase & (XA | XB)"
+        );
+        // A single-member enum needs no parentheses.
+        assert_eq!(ty(r#"{"type":"array","items":{"enum":["a"]}}"#), r#""a"[]"#);
     }
 
     #[test]
@@ -495,7 +605,12 @@ mod tests {
         let root = schema::parse(r#"{"type":"object","additionalProperties":false}"#)
             .expect("parse")
             .root;
-        let decl = render_type_decl("Foo", &root, None, &Ctx { prefix: "X" });
+        let defs = DefSymbols::empty("X");
+        let ctx = Ctx {
+            defs: &defs,
+            slot: Slot::Input,
+        };
+        let decl = render_type_decl("Foo", &root, None, &ctx);
         assert_eq!(decl, "export type Foo = Record<string, never>;\n");
     }
 
@@ -515,7 +630,7 @@ mod tests {
                 r##"{"type":"object","properties":{"results":{"type":"array","items":{"$ref":"#/$defs/Result"}}},"$defs":{"Result":{"type":"object","properties":{"url":{"type":"string"},"title":{"type":"string"}},"required":["url","title"]}}}"##,
             ),
         );
-        let m = render_module(&d, &meta()).expect("render module");
+        let m = render_module(&d, &meta(), &mut Namespace::default()).expect("render module");
 
         // Request: required vs optional fields.
         assert!(m.contains("export interface AcmeWebSearchRequest {"), "{m}");
@@ -546,7 +661,7 @@ mod tests {
             r#"{"type":"object","properties":{"q":{"type":"string"}}}"#,
             None,
         );
-        let m = render_module(&d, &meta()).expect("render");
+        let m = render_module(&d, &meta(), &mut Namespace::default()).expect("render");
         assert!(
             m.contains("export type AcmeWebSearchResponse = unknown;"),
             "{m}"

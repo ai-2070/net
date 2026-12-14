@@ -3,13 +3,13 @@
 //! that could break existing callers.
 //!
 //! BREAKING heuristics (conservative — anything that could plausibly break
-//! a caller): a required field added, an optional field made required, a
-//! field's type changed, an enum value removed, a nullable field made
-//! non-nullable, an output field removed.
+//! a caller): a tool removed, a required field added, an optional field
+//! made required, a field's type changed, an enum value removed, a nullable
+//! field made non-nullable, an output field removed.
 
 use serde::Serialize;
 
-use super::schema::{self, ObjectSchema, Schema};
+use super::schema::{self, Additional, ObjectSchema, Schema};
 use super::TypegenSnapshot;
 use net_sdk::tool::ToolDescriptor;
 
@@ -88,11 +88,14 @@ pub(super) fn diff(from: &TypegenSnapshot, to: &TypegenSnapshot) -> DiffReport {
     removed.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
     changed.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
 
-    let breaking_count = changed
-        .iter()
-        .flat_map(|c| &c.changes)
-        .filter(|c| c.breaking)
-        .count() as u64;
+    // A removed tool breaks every caller that still invokes it, so each
+    // removal counts toward the gate alongside surviving tools' changes.
+    let breaking_count = removed.len() as u64
+        + changed
+            .iter()
+            .flat_map(|c| &c.changes)
+            .filter(|c| c.breaking)
+            .count() as u64;
 
     DiffReport {
         added,
@@ -174,7 +177,7 @@ fn diff_schema_field(
             breaking: false,
         }),
         (Some(o), Some(n)) => {
-            let (Ok(op), Ok(np)) = (schema::parse(o), schema::parse(n)) else {
+            let (Ok(op), Ok(np)) = (schema::parse_for_diff(o), schema::parse_for_diff(n)) else {
                 // Unparseable on either side — report a coarse change.
                 if o != n {
                     out.push(Change {
@@ -306,6 +309,77 @@ fn diff_objects(
             });
         }
     }
+
+    // Extra (unnamed) properties: admission and value type.
+    if let Some((detail, breaking)) = additional_change(&old.additional, &new.additional, is_input)
+    {
+        out.push(Change {
+            path: label.to_string(),
+            detail,
+            breaking,
+        });
+    }
+}
+
+/// What an object admits beyond its named properties.
+enum Extras<'a> {
+    /// `additionalProperties: false`.
+    Closed,
+    /// Any extra key with any value: `true`, absent (JSON Schema's default
+    /// is open), or an untyped schema.
+    Open,
+    /// Extra keys whose values must match this schema.
+    Typed(&'a Schema),
+}
+
+fn extras(a: &Additional) -> Extras<'_> {
+    match a {
+        Additional::Denied => Extras::Closed,
+        Additional::Unspecified | Additional::Allowed => Extras::Open,
+        Additional::Typed(t) if matches!(**t, Schema::Unknown) => Extras::Open,
+        Additional::Typed(t) => Extras::Typed(t),
+    }
+}
+
+fn additional_label(a: &Additional) -> String {
+    match a {
+        Additional::Unspecified => "unspecified".into(),
+        Additional::Allowed => "true".into(),
+        Additional::Denied => "false".into(),
+        Additional::Typed(t) => canonical(t),
+    }
+}
+
+/// Describe an `additionalProperties` change, or `None` when unchanged.
+///
+/// Admission is directional. On the input side a narrower admission breaks
+/// callers that send extra keys (open → closed, open → typed, typed →
+/// closed). On the output side a wider one breaks consumers that rely on
+/// the closed shape (a generated Pydantic model with `extra="forbid"`
+/// rejects the new keys). A change of the extras' value type is compared
+/// like a field's type in either direction.
+fn additional_change(old: &Additional, new: &Additional, is_input: bool) -> Option<(String, bool)> {
+    let detail = || {
+        format!(
+            "additionalProperties {} → {}",
+            additional_label(old),
+            additional_label(new)
+        )
+    };
+    let narrowed = match (extras(old), extras(new)) {
+        (Extras::Closed, Extras::Closed) | (Extras::Open, Extras::Open) => {
+            // Same admission; a relabelling (absent ↔ `true`) is listed
+            // but changes nothing for a caller.
+            return (additional_label(old) != additional_label(new)).then(|| (detail(), false));
+        }
+        (Extras::Typed(a), Extras::Typed(b)) => {
+            let (what, breaking) = type_change(a, b)?;
+            return Some((format!("additionalProperties: {what}"), breaking));
+        }
+        (Extras::Open, _) | (Extras::Typed(_), Extras::Closed) => true,
+        (Extras::Closed, _) | (Extras::Typed(_), Extras::Open) => false,
+    };
+    Some((detail(), if is_input { narrowed } else { !narrowed }))
 }
 
 /// Describe a field-type change, or `None` when types are equivalent.
@@ -314,6 +388,11 @@ fn diff_objects(
 fn type_change(old: &Schema, new: &Schema) -> Option<(String, bool)> {
     let (old_base, old_null) = strip_null(old);
     let (new_base, new_null) = strip_null(new);
+
+    // Membership and nullability are accumulated, not returned one at a
+    // time: an enum widened while null is dropped is still BREAKING.
+    let mut details: Vec<String> = Vec::new();
+    let mut breaking = false;
 
     // Enum value set comparison (on the non-null base).
     if let (Schema::Enum(ov), Schema::Enum(nv)) = (old_base, new_base) {
@@ -328,15 +407,12 @@ fn type_change(old: &Schema, new: &Schema) -> Option<(String, bool)> {
             .map(|v| v.to_string())
             .collect();
         if !removed.is_empty() {
-            return Some((
-                format!("enum value(s) removed: {}", removed.join(", ")),
-                true,
-            ));
+            details.push(format!("enum value(s) removed: {}", removed.join(", ")));
+            breaking = true;
         }
         if !added.is_empty() {
-            return Some((format!("enum value(s) added: {}", added.join(", ")), false));
+            details.push(format!("enum value(s) added: {}", added.join(", ")));
         }
-        // identical enum sets; fall through to nullability check.
     } else {
         let oc = canonical(old_base);
         let nc = canonical(new_base);
@@ -346,12 +422,12 @@ fn type_change(old: &Schema, new: &Schema) -> Option<(String, bool)> {
     }
 
     if old_null && !new_null {
-        return Some(("nullable → non-nullable".into(), true));
+        details.push("nullable → non-nullable".into());
+        breaking = true;
+    } else if !old_null && new_null {
+        details.push("non-nullable → nullable".into());
     }
-    if !old_null && new_null {
-        return Some(("non-nullable → nullable".into(), false));
-    }
-    None
+    (!details.is_empty()).then(|| (details.join("; "), breaking))
 }
 
 /// Split a possibly-null union into `(base_schema, is_nullable)`.
@@ -430,7 +506,10 @@ pub(super) fn render_text(report: &DiffReport) -> String {
     if !report.removed.is_empty() {
         s.push_str(&format!("Removed tools ({}):\n", report.removed.len()));
         for t in &report.removed {
-            s.push_str(&format!("  - {} v{}\n", t.tool_id, t.version));
+            s.push_str(&format!(
+                "  - {} v{}          [BREAKING]\n",
+                t.tool_id, t.version
+            ));
         }
         s.push('\n');
     }
@@ -515,6 +594,88 @@ mod tests {
     }
 
     #[test]
+    fn removed_tool_counts_as_breaking() {
+        // TG-16: removing the only advertised tool leaves no surviving
+        // change, so a count over `changed` alone stayed at zero and the
+        // `--exit-code` gate passed although old callers lost the tool.
+        let from = snap(vec![tool("a/gone", "1.0.0", None, None)]);
+        let to = snap(vec![]);
+        let r = diff(&from, &to);
+        assert_eq!(r.removed.len(), 1);
+        assert_eq!(r.breaking_count, 1, "{r:?}");
+        assert!(
+            render_text(&r).contains("a/gone v1.0.0          [BREAKING]"),
+            "{}",
+            render_text(&r)
+        );
+    }
+
+    fn object(additional: &str) -> String {
+        format!(
+            r#"{{"type":"object","properties":{{"q":{{"type":"string"}}}},"additionalProperties":{additional}}}"#
+        )
+    }
+
+    fn breaking(old: &str, new: &str, input: bool) -> u64 {
+        let (old, new) = if input {
+            (
+                tool("t", "1", Some(old), None),
+                tool("t", "1", Some(new), None),
+            )
+        } else {
+            (
+                tool("t", "1", None, Some(old)),
+                tool("t", "1", None, Some(new)),
+            )
+        };
+        diff(&snap(vec![old]), &snap(vec![new])).breaking_count
+    }
+
+    #[test]
+    fn additional_properties_admission_and_type_changes_are_compared() {
+        // TG-17: the named fields are identical in every pair, so before the
+        // fix none of these produced any change at all.
+        let open = object("true");
+        let closed = object("false");
+        let string = object(r#"{"type":"string"}"#);
+        let integer = object(r#"{"type":"integer"}"#);
+        let absent = r#"{"type":"object","properties":{"q":{"type":"string"}}}"#;
+
+        // Input: narrowing admission breaks callers sending extras.
+        assert_eq!(breaking(&open, &closed, true), 1);
+        assert_eq!(breaking(absent, &closed, true), 1);
+        assert_eq!(breaking(&open, &string, true), 1);
+        assert_eq!(breaking(&string, &closed, true), 1);
+        // A typed extra's value type changing breaks either side.
+        assert_eq!(breaking(&string, &integer, true), 1);
+        assert_eq!(breaking(&string, &integer, false), 1);
+        // Input widening is listed, not breaking.
+        assert_eq!(breaking(&closed, &open, true), 0);
+        // Output: widening breaks consumers relying on the closed shape.
+        assert_eq!(breaking(&closed, &open, false), 1);
+        assert_eq!(breaking(&open, &closed, false), 0);
+
+        let r = diff(
+            &snap(vec![tool("t", "1", Some(&open), None)]),
+            &snap(vec![tool("t", "1", Some(&closed), None)]),
+        );
+        assert!(
+            r.changed[0]
+                .changes
+                .iter()
+                .any(|c| c.path == "input" && c.detail == "additionalProperties true → false"),
+            "{:?}",
+            r.changed
+        );
+        // Absent and `true` admit the same keys: listed, not breaking.
+        let r = diff(
+            &snap(vec![tool("t", "1", Some(absent), None)]),
+            &snap(vec![tool("t", "1", Some(&open), None)]),
+        );
+        assert_eq!(r.breaking_count, 0, "{:?}", r.changed);
+    }
+
+    #[test]
     fn flags_required_field_added_and_optional_to_required() {
         let old = r#"{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}"#;
         // `filter` added as required; existing `q` unchanged.
@@ -572,6 +733,30 @@ mod tests {
     }
 
     #[test]
+    fn enum_widening_does_not_hide_nullability_narrowing() {
+        // TG-18: the added-member branch returned "not breaking" before the
+        // nullability check ran, so dropping null went unflagged.
+        let old =
+            r#"{"type":"object","properties":{"mode":{"oneOf":[{"enum":["a"]},{"type":"null"}]}}}"#;
+        let new = r#"{"type":"object","properties":{"mode":{"enum":["a","b"]}}}"#;
+        let r = diff(
+            &snap(vec![tool("t", "1.0.0", Some(old), None)]),
+            &snap(vec![tool("t", "1.1.0", Some(new), None)]),
+        );
+        assert_eq!(r.breaking_count, 1, "{:?}", r.changed);
+        let change = r.changed[0]
+            .changes
+            .iter()
+            .find(|c| c.path == "input.mode")
+            .expect("mode change");
+        assert!(change.breaking, "{change:?}");
+        assert!(
+            change.detail.contains("added") && change.detail.contains("nullable → non-nullable"),
+            "{change:?}"
+        );
+    }
+
+    #[test]
     fn detects_breaking_change_inside_nested_object() {
         // `address` is a nested object; its `zip` goes optional → required.
         let old = r#"{"type":"object","properties":{"address":{"type":"object","properties":{"zip":{"type":"string"}}}}}"#;
@@ -626,6 +811,70 @@ mod tests {
             "reordered union diffed: {:?}",
             r.changed
         );
+    }
+
+    #[test]
+    fn refs_generation_refuses_still_diff_structurally() {
+        // A snapshot whose schema carries a ref into a definition's
+        // subschema, a dangling ref, a malformed pointer escape, or a `$ref`
+        // beside a `type` that does not parse, parsed before refs were
+        // checked. If `diff` refuses it, any edit to the schema text (here
+        // its description, then its key order) falls back to the coarse
+        // "schema changed" and is reported BREAKING.
+        let old = r##"{"description":"v1","type":"object","properties":{
+            "x":{"$ref":"#/$defs/A/properties/x"},
+            "y":{"$ref":"#/$defs/Missing"},
+            "z":{"$ref":"#/$defs/a~2b"},
+            "w":{"$ref":"#/$defs/A","type":"date"}
+        },"$defs":{"A":{"type":"object","properties":{"x":{"type":"string"}}}}}"##;
+        let described = old.replace(r#""description":"v1""#, r#""description":"v2""#);
+        let reordered = r##"{"$defs":{"A":{"properties":{"x":{"type":"string"}},"type":"object"}},
+            "properties":{"w":{"type":"date","$ref":"#/$defs/A"},"z":{"$ref":"#/$defs/a~2b"},
+            "y":{"$ref":"#/$defs/Missing"},"x":{"$ref":"#/$defs/A/properties/x"}},
+            "type":"object","description":"v1"}"##;
+        for (new, label) in [
+            (described.as_str(), "description"),
+            (reordered, "key order"),
+        ] {
+            for input in [true, false] {
+                let (o, n) = if input {
+                    (
+                        tool("t", "1", Some(old), None),
+                        tool("t", "1", Some(new), None),
+                    )
+                } else {
+                    (
+                        tool("t", "1", None, Some(old)),
+                        tool("t", "1", None, Some(new)),
+                    )
+                };
+                let r = diff(&snap(vec![o]), &snap(vec![n]));
+                assert_eq!(r.breaking_count, 0, "{label} edit (input={input}): {r:?}");
+                assert!(r.changed.is_empty(), "{label} edit (input={input}): {r:?}");
+            }
+        }
+        // A real change behind such a ref is still compared.
+        let narrowed = old.replace(r##""#/$defs/Missing"}"##, r##""#/$defs/Other"}"##);
+        let r = diff(
+            &snap(vec![tool("t", "1", None, Some(old))]),
+            &snap(vec![tool("t", "1", None, Some(&narrowed))]),
+        );
+        assert_eq!(r.breaking_count, 1, "{r:?}");
+        assert!(
+            render_text(&r).contains("ref:Missing → ref:Other"),
+            "{}",
+            render_text(&r)
+        );
+        // Generation still refuses each of them.
+        for bad in [
+            r##"{"$ref":"#/$defs/A/properties/x","$defs":{"A":{}}}"##,
+            r##"{"$ref":"#/$defs/Missing"}"##,
+            r##"{"$ref":"#/$defs/a~2b","$defs":{"a~2b":{}}}"##,
+            r##"{"$ref":"#/$defs/A","type":"date","$defs":{"A":{}}}"##,
+        ] {
+            assert!(schema::parse(bad).is_err(), "{bad}");
+            assert!(schema::parse_for_diff(bad).is_ok(), "{bad}");
+        }
     }
 
     #[test]
