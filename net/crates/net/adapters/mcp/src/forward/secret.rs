@@ -93,18 +93,36 @@ impl InMemorySecretBackend {
     }
 
     /// Builder-style value entry (consumes and returns `self`) for setup.
-    #[must_use]
-    pub fn with(mut self, ref_name: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
-        self.set(ref_name, value);
-        self
+    /// Refuses a value [`Self::set`] refuses.
+    pub fn with(
+        mut self,
+        ref_name: impl Into<String>,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<Self, SecretBackendError> {
+        self.set(ref_name, value)?;
+        Ok(self)
     }
 
     /// Enter or replace a value. This is the operator/CLI entry path — never
     /// call it with a model-supplied value.
-    pub fn set(&mut self, ref_name: impl Into<String>, value: impl Into<Vec<u8>>) {
+    ///
+    /// The value is checked here by the rules [`SecretBackend::get`] applies
+    /// (no control characters, at most the header-value limit), as the
+    /// keychain backend's `set` does: a value that could never be read back
+    /// is refused at entry instead of failing at forward time (MCP-09). A
+    /// refused value is scrubbed, and any value already stored stays.
+    pub fn set(
+        &mut self,
+        ref_name: impl Into<String>,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<(), SecretBackendError> {
+        // Owned by the scrubbing wrapper before it is checked, so a refused
+        // value is scrubbed too.
+        let value = StoredSecret(value.into());
+        ForwardedHeaderValue::validate(&value.0)?;
         // Any prior value at this key is dropped here → scrubbed by StoredSecret.
-        self.values
-            .insert(ref_name.into(), StoredSecret(value.into()));
+        self.values.insert(ref_name.into(), value);
+        Ok(())
     }
 
     /// Remove a value. Returns whether one was present.
@@ -217,7 +235,8 @@ mod tests {
     async fn in_memory_backend_get_contains_remove() {
         let mut b = InMemorySecretBackend::new();
         assert!(b.is_empty());
-        b.set("github-token", b"Bearer ghp_secret".to_vec());
+        b.set("github-token", b"Bearer ghp_secret".to_vec())
+            .unwrap();
         assert!(b.contains("github-token").await.unwrap());
         assert!(!b.contains("missing").await.unwrap());
         let v = b.get("github-token").await.unwrap().unwrap();
@@ -227,9 +246,43 @@ mod tests {
         assert!(!b.contains("github-token").await.unwrap());
     }
 
+    /// MCP-09: a value `get` could never return is refused at `set`, as the
+    /// keychain backend refuses it. It used to be stored, reported by
+    /// `contains`, and then fail every resolution.
+    #[tokio::test]
+    async fn in_memory_backend_refuses_a_value_it_could_not_return() {
+        let mut b = InMemorySecretBackend::new();
+        b.set("github-token", b"Bearer ok".to_vec()).unwrap();
+        let oversize = vec![b'a'; super::super::header::MAX_HEADER_VALUE_LEN + 1];
+        for bad in [b"tok\nmore".to_vec(), b"nul\0".to_vec(), oversize] {
+            assert!(matches!(
+                b.set("github-token", bad.clone()),
+                Err(SecretBackendError::Value(_))
+            ));
+            assert!(matches!(
+                b.set("other", bad.clone()),
+                Err(SecretBackendError::Value(_))
+            ));
+            assert!(InMemorySecretBackend::new().with("other", bad).is_err());
+        }
+        // Nothing refused was stored, and the earlier value stands.
+        assert!(!b.contains("other").await.unwrap());
+        assert_eq!(
+            b.get("github-token").await.unwrap().unwrap().expose(),
+            b"Bearer ok"
+        );
+        // The same rules as `get`: HTAB and an empty value are allowed.
+        b.set("tabbed", b"a\tb".to_vec()).unwrap();
+        b.set("empty", Vec::new()).unwrap();
+        assert!(b.get("tabbed").await.unwrap().is_some());
+        assert!(b.get("empty").await.unwrap().is_some());
+    }
+
     #[test]
     fn in_memory_backend_debug_is_redacted() {
-        let b = InMemorySecretBackend::new().with("github-token", b"ghp_SECRET".to_vec());
+        let b = InMemorySecretBackend::new()
+            .with("github-token", b"ghp_SECRET".to_vec())
+            .unwrap();
         let dbg = format!("{b:?}");
         assert!(
             !dbg.contains("SECRET"),
@@ -245,8 +298,9 @@ mod tests {
     #[tokio::test]
     async fn resolve_success_returns_header_and_value() {
         let config = enabled_config();
-        let backend =
-            InMemorySecretBackend::new().with("github-token", b"Bearer ghp_secret".to_vec());
+        let backend = InMemorySecretBackend::new()
+            .with("github-token", b"Bearer ghp_secret".to_vec())
+            .unwrap();
         let (header, value) =
             resolve_secret_send(&config, &backend, "github-token", "node-1", "github.issues")
                 .await
@@ -299,7 +353,9 @@ mod tests {
     async fn resolve_off_switch_denies_globally() {
         let mut config = enabled_config();
         config.enabled = false;
-        let backend = InMemorySecretBackend::new().with("github-token", b"x".to_vec());
+        let backend = InMemorySecretBackend::new()
+            .with("github-token", b"x".to_vec())
+            .unwrap();
         let err = resolve_secret_send(&config, &backend, "github-token", "node-1", "github.x")
             .await
             .unwrap_err();
