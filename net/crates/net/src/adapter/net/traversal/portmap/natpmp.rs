@@ -582,14 +582,17 @@ impl PortMapperClient for NatPmpMapper {
         // creating one, and the renewal loop would then propagate
         // `mapping.ttl = ZERO` and keep sending removes
         // ("succeeding" while the router had nothing mapped).
-        if ttl.is_zero() {
-            return Err(PortMappingError::Transport(
-                "NAT-PMP install with ttl=0 would unmap; \
-                 caller must supply a non-zero lifetime"
-                    .into(),
-            ));
-        }
+        //
+        // The check is on the ENCODED lifetime, not the Duration: the
+        // wire carries whole seconds, so a positive sub-second TTL
+        // (`500ms`) truncates to the same lifetime=0 delete (NAT-13).
         let lifetime = ttl.as_secs().min(u32::MAX as u64) as u32;
+        if lifetime == 0 {
+            return Err(PortMappingError::Transport(format!(
+                "NAT-PMP install with ttl={ttl:?} encodes lifetime=0 (ttl=0), which would \
+                 unmap; caller must supply a lifetime of at least one second"
+            )));
+        }
         let req = NatPmpRequest::map(self.transport, internal_port, internal_port, lifetime);
         let bytes = self.round_trip(encode_request(&req)).await?;
         let resp = decode_response(&bytes)
@@ -878,6 +881,43 @@ mod tests {
         buf[0] = NATPMP_VERSION;
         buf[1] = OP_EXTERNAL_ADDRESS; // no +128
         assert!(decode_response(&buf).is_none());
+    }
+
+    /// NAT-13: a positive sub-second TTL passed the old
+    /// `Duration::is_zero` check, then truncated to lifetime=0 on
+    /// the wire, which is the RFC 6886 delete. The refusal is now on
+    /// the encoded lifetime, and nothing reaches the gateway.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_rejects_subsecond_ttl_that_encodes_a_delete() {
+        use std::sync::Arc;
+        let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen_gw = Arc::clone(&seen);
+        let (port, gw) = spawn_mock_gateway(move |req| {
+            seen_gw.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if req.len() == MAP_REQUEST_LEN && req[1] == OP_MAP_UDP {
+                let internal = u16::from_be_bytes([req[4], req[5]]);
+                let lifetime = u32::from_be_bytes([req[8], req[9], req[10], req[11]]);
+                Some(encode_map_success(internal, internal, lifetime))
+            } else {
+                Some(encode_external_success(Ipv4Addr::new(198, 51, 100, 1)))
+            }
+        })
+        .await;
+        let mapper = NatPmpMapper::new_for_test(Ipv4Addr::LOCALHOST, port);
+        mapper.probe().await.unwrap();
+        let before = seen.load(std::sync::atomic::Ordering::SeqCst);
+
+        let res = mapper.install(9001, Duration::from_millis(500)).await;
+        assert!(
+            matches!(&res, Err(PortMappingError::Transport(msg)) if msg.contains("ttl=0")),
+            "a sub-second ttl encodes the delete and must be refused, got {res:?}",
+        );
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the refused install must not reach the gateway",
+        );
+        gw.abort();
     }
 
     #[test]
