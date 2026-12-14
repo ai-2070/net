@@ -319,15 +319,26 @@ impl SignalBudget {
     /// `UnknownDialog` — leaving our own offer alive until its
     /// timeout. Tracking it here costs the same slot the answer or
     /// candidate would have taken a moment later.
-    pub fn note_outbound_dialog(&mut self, to_node: u64, dialog: u64) {
+    ///
+    /// Fallible (NRTC-05): returns `false`, reserving nothing, when the
+    /// peer already holds [`MAX_DIALOGS_PER_PEER`] dialogs. It used to
+    /// decline silently, so the offer went out anyway and every reply
+    /// to it was refused as `UnknownDialog`. `true` when the dialog is
+    /// reserved now or already was.
+    pub fn note_outbound_dialog(&mut self, to_node: u64, dialog: u64) -> bool {
         let state = self.senders.entry(to_node).or_insert_with(|| SenderState {
             dialogs: Vec::new(),
             window_started: Instant::now(),
             frames_in_window: 0,
         });
-        if !state.dialogs.contains(&dialog) && state.dialogs.len() < MAX_DIALOGS_PER_PEER {
-            state.dialogs.push(dialog);
+        if state.dialogs.contains(&dialog) {
+            return true;
         }
+        if state.dialogs.len() >= MAX_DIALOGS_PER_PEER {
+            return false;
+        }
+        state.dialogs.push(dialog);
+        true
     }
 
     /// End a dialog locally — an `ice_deadline` expiry, or our own
@@ -363,6 +374,22 @@ mod tests {
             dialog,
             sdp: "v=0".to_string(),
         }
+    }
+
+    /// NRTC-05: an outbound reservation over a full budget is refused,
+    /// not declined silently.
+    #[test]
+    fn an_outbound_reservation_over_a_full_budget_is_refused() {
+        let mut b = SignalBudget::new();
+        for dialog in 1..=MAX_DIALOGS_PER_PEER as u64 {
+            assert!(b.note_outbound_dialog(5, dialog));
+        }
+        assert!(
+            b.note_outbound_dialog(5, 1),
+            "an existing reservation stands"
+        );
+        assert!(!b.note_outbound_dialog(5, 100));
+        assert_eq!(b.open_dialogs(5), MAX_DIALOGS_PER_PEER);
     }
 
     /// The bound both ingresses apply is the same bound (R2, round

@@ -30507,15 +30507,33 @@ impl MeshNode {
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ super::current_timestamp();
+        // NRTC-05: reserve the correlation slot BEFORE allocating the
+        // engine dialog or publishing the Offer. With the peer's
+        // budget full the reservation used to be declined silently,
+        // so the Offer went out, the call reported success, and the
+        // Answer/Candidate/Reject for it were refused as unknown while
+        // the driver session sat until expiry. A full budget is now
+        // the caller's error, and nothing is allocated or sent.
+        if !self.register_outbound_dialog(peer_node_id, dialog) {
+            return Err(AdapterError::Connection(format!(
+                "rtc: peer {peer_node_id:#x} already holds {} signalling dialogs",
+                super::rtc::MAX_DIALOGS_PER_PEER
+            )));
+        }
         let offer = {
             let mut table = self.rtc_dialogs.lock().await;
-            super::rtc::start_dialog(driver, &mut table, peer_node_id, dialog, ice_deadline)
+            match super::rtc::start_dialog(driver, &mut table, peer_node_id, dialog, ice_deadline)
                 .await
-                .map_err(AdapterError::Connection)?
+            {
+                Ok(offer) => offer,
+                Err(e) => {
+                    // Nothing owns the slot: give it back.
+                    drop(table);
+                    self.release_signal_budget(peer_node_id, dialog);
+                    return Err(AdapterError::Connection(e));
+                }
+            }
         };
-        // R5: the inbound budget learns about our outbound dialog
-        // here, so the peer's `Reject` for it correlates.
-        self.register_outbound_dialog(peer_node_id, dialog);
         self.send_rtc_signal(peer_node_id, &offer).await?;
         // R4: trickle our own host candidate immediately. On a
         // native pair both sides know their bind address, so the
@@ -31219,10 +31237,10 @@ impl MeshNode {
     /// being refused as unknown — which kept the offer alive until
     /// its timeout.
     #[cfg(feature = "webrtc")]
-    fn register_outbound_dialog(&self, peer_node_id: u64, dialog: u64) {
+    fn register_outbound_dialog(&self, peer_node_id: u64, dialog: u64) -> bool {
         self.rtc_signal_budget
             .lock()
-            .note_outbound_dialog(peer_node_id, dialog);
+            .note_outbound_dialog(peer_node_id, dialog)
     }
 
     /// How many dialogs this peer holds against the inbound budget
@@ -73553,6 +73571,37 @@ mod rtc_signal_budget_tests {
             node.rtc_signal_budget.lock().open_dialogs(peer),
             0,
             "an Offer no engine row owns must not keep a dialog reservation"
+        );
+    }
+
+    /// NRTC-05: with the peer's correlation budget already full, the
+    /// outbound reservation was declined silently — the Offer was
+    /// still allocated an engine dialog (and a driver session) and
+    /// published, but every reply to it would be refused as unknown.
+    /// It is now refused before anything is allocated or sent.
+    #[tokio::test]
+    async fn an_offer_over_a_full_correlation_budget_allocates_nothing() {
+        let node = rtc_node().await;
+        let peer = 0x0FFE_0000_0000_0002u64;
+        {
+            let mut budget = node.rtc_signal_budget.lock();
+            for dialog in 1..=super::super::rtc::MAX_DIALOGS_PER_PEER as u64 {
+                assert!(budget.note_outbound_dialog(peer, dialog));
+            }
+            assert!(
+                !budget.note_outbound_dialog(peer, 99),
+                "a full budget reserves nothing"
+            );
+        }
+        let refused = node.offer_direct_path(peer).await;
+        assert!(
+            refused.is_err(),
+            "a full correlation budget refuses the offer"
+        );
+        assert_eq!(
+            node.rtc_dialogs.lock().await.open_for(peer),
+            0,
+            "no engine dialog may be allocated for an offer that cannot correlate"
         );
     }
 }
