@@ -120,6 +120,8 @@ function mesh() {
    * a node-wide flag cannot express "A is gone, B is fine".
    */
   const permanentTo = new Set<string>();
+  /** `sender->target` pairs whose frames are refused one by one, session alive. */
+  const refusing = new Set<string>();
   const neverSettles = new Set<string>();
   /** Nodes whose next send is HELD, to be settled by the test. */
   const holding = new Set<string>();
@@ -133,7 +135,7 @@ function mesh() {
   /** Nodes whose next OPEN rejects, as a transient failure does. */
   const failingOpen = new Set<string>();
   const closes = new Map<string, number>();
-  const held: { node: string; settle: (fail: boolean) => void }[] = [];
+  const held: { node: string; settle: (fail: boolean | string) => void }[] = [];
   /** Drop the Nth frame a node sends, once. */
   const drops = new Map<string, number>();
   const seen = new Map<string, number>();
@@ -233,10 +235,12 @@ function mesh() {
                 held.push({
                   node: self,
                   settle: fail => {
-                    if (fail) {
+                    if (fail !== false) {
                       reject(
                         new Error(
-                          'session: stale stream handle: opened on incarnation 1; reopen the stream',
+                          typeof fail === 'string'
+                            ? fail
+                            : 'session: stale stream handle: opened on incarnation 1; reopen the stream',
                         ),
                       );
                       return;
@@ -255,9 +259,14 @@ function mesh() {
               return new Promise<void>(() => {});
             }
             if (permanentTo.has(`${self}->${target}`)) {
-              // NOT a stale handle: the leaf's own wording for a
-              // permanent refusal, which a new stream cannot repair.
-              throw new Error('event too large: 9000 bytes exceeds the 8104 ceiling');
+              // NOT a stale handle: the session is gone, in the leaf's own
+              // wording, which a new stream on it cannot repair.
+              throw new Error(`session: no session with 0x${target}`);
+            }
+            if (refusing.has(`${self}->${target}`)) {
+              // A refusal of THIS FRAME on a live session: the stream is
+              // fine, the payload is not (or not now).
+              throw new Error(`event too large: ${String(bytes.byteLength)} bytes exceeds this transport's ceiling`);
             }
             if (stale.get(self) === generation) {
               // The real refusal's shape: the leaf rejects a stream
@@ -358,6 +367,14 @@ function mesh() {
     failPermanently: (node: string, peer: string) => {
       permanentTo.add(`${node}->${peer}`);
     },
+    /** Refuse every FRAME from `node` to `peer`, on a live session. */
+    refuseFrames: (node: string, peer: string) => {
+      refusing.add(`${node}->${peer}`);
+    },
+    /** Stop refusing frames from `node` to `peer`. */
+    acceptFrames: (node: string, peer: string) => {
+      refusing.delete(`${node}->${peer}`);
+    },
     /** Accept every send from `node` to `peer` and never settle it. */
     neverSettle: (node: string, peer: string) => {
       neverSettles.add(`${node}->${peer}`);
@@ -402,8 +419,11 @@ function mesh() {
     holdNextSend: (node: string) => {
       holding.add(node);
     },
-    /** Settle every held send: `fail` rejects it as a stale handle. */
-    settleHeld: (fail: boolean) => {
+    /**
+     * Settle every held send: `true` rejects it as a stale handle, a
+     * string rejects it with that message.
+     */
+    settleHeld: (fail: boolean | string) => {
       const pending = held.splice(0, held.length);
       for (const entry of pending) entry.settle(fail);
       return pending.length;
@@ -868,6 +888,46 @@ describe('a joiner installs the host’s world', () => {
     await sibling.close();
   });
 
+  it('leaves the name free when construction fails, so a corrected retry can host it (STORE-10)', async () => {
+    const net = mesh();
+    const time = timeline();
+    const transport = net.node(HOST_NODE);
+    const strict = defineStore<Ship, Actions, Inputs>({
+      ...ship,
+      state: value => {
+        const parsed = ship.state(value);
+        if (parsed.hull < 0) throw new Error('hull below zero');
+        return parsed;
+      },
+    });
+    const common = {
+      definition: strict,
+      transport,
+      maxEventBytes: MAX_EVENT_BYTES,
+      authorize: () => true,
+      project: (state: Ship) => state,
+      actions: { fire: (_input: Actions['fire']['input'], context: { getState: () => Ship }) => ({ shot: context.getState().hull }) },
+      inputs: { helm: () => {} },
+      now: time.now,
+      schedule: time.schedule,
+    };
+    // The initial state fails the validator: no handle comes back, so
+    // nothing could ever release a name it had taken.
+    expect(() => hostStore<Ship, Actions, Inputs>({ ...common, initialState: { ...FULL, hull: -1 } })).toThrow(
+      expect.objectContaining({ code: 'invalid-data' }),
+    );
+
+    const corrected = hostStore<Ship, Actions, Inputs>({ ...common, initialState: FULL });
+    net.inject(
+      HOST_NODE,
+      OTHER_NODE,
+      encodeMessage({ k: 'join', q: 'e'.repeat(16) as Hex, def: 'ship', ver: 1, store: 'ship', key: 'x', aud: ['crew'] }),
+    );
+    await flush();
+    expect(corrected.counts().handles).toBe(1);
+    await corrected.close();
+  });
+
   it('lets a sibling of another definition answer, and says nothing itself', async () => {
     // A node hosting `app.chat` and `app.world`. An ordinary joiner
     // of one used to have the OTHER reject it first — loudly, with
@@ -1124,6 +1184,62 @@ describe('an action round trip', () => {
     void pending;
   });
 
+  it('never sends an action it refused for capacity (STORE-07)', async () => {
+    // The host hears the caller but its answers are lost, so every
+    // action executes and stays outstanding. The one past the bound is
+    // refused `capacity` — and must not execute anyway.
+    const { net, host, joined } = wired();
+    await joined.ready();
+    net.silence(HOST_NODE);
+    const hull = host.getState().hull;
+
+    const pending: Promise<unknown>[] = [];
+    for (let i = 0; i < MAX_OUTSTANDING; i += 1) {
+      pending.push(joined.act('fire', { power: 1 }).catch((error: { code?: string }) => error.code));
+    }
+    await flush(20);
+    expect(host.getState().hull).toBe(hull - MAX_OUTSTANDING);
+
+    const over = await joined.act('fire', { power: 1 }).catch((error: { code?: string }) => error.code);
+    // An interest change past the bound is refused the same way.
+    const interest = await joined.setInterest(['a']).catch((error: { code?: string }) => error.code);
+    await flush(20);
+
+    expect(over).toBe('capacity');
+    expect(interest).toBe('capacity');
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'act')).toHaveLength(MAX_OUTSTANDING);
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'int')).toHaveLength(0);
+    expect(host.getState().hull).toBe(hull - MAX_OUTSTANDING);
+    void pending;
+    await joined.close();
+  });
+
+  it('does not keep an interest set it refused for capacity (STORE-07 review)', async () => {
+    // Refused `capacity`, the set must change nothing — including what the
+    // next join or resume tells the host.
+    const { net, joined } = wired();
+    await joined.ready();
+    net.silence(HOST_NODE);
+    const pending: Promise<unknown>[] = [];
+    for (let i = 0; i < MAX_OUTSTANDING; i += 1) {
+      pending.push(joined.act('fire', { power: 1 }).catch((error: { code?: string }) => error.code));
+    }
+    await flush(20);
+
+    await expect(joined.setInterest(['a'])).rejects.toMatchObject({ code: 'capacity' });
+    await joined.reconnect();
+    await flush(20);
+
+    const resumes = net.delivered
+      .filter(entry => entry.to === HOST_NODE)
+      .map(entry => JSON.parse(new TextDecoder().decode(entry.bytes)) as Record<string, unknown>)
+      .filter(frame => frame['k'] === 'resume');
+    expect(resumes).toHaveLength(1);
+    expect(resumes[0]!['int']).toBeUndefined();
+    void pending;
+    await joined.close();
+  });
+
   it('drops an input while a transition is in flight', async () => {
     // The handle is known but no view is installed: gameplay needs one
     // to be meaningful (§1.6), and a dropped input is not an error.
@@ -1152,6 +1268,31 @@ describe('an action round trip', () => {
     expect(host.getState().crew['heading']).toBe(20);
   });
 
+  it('coalesces a burst of inputs: one in flight, one replacement (STORE-06)', async () => {
+    const { net, host, joined } = wired();
+    await joined.ready();
+    const sent = () => net.kinds(HOST_NODE).filter(kind => kind === 'in').length;
+
+    const dispositions: string[] = [];
+    for (let heading = 1; heading <= 100; heading += 1) {
+      dispositions.push(joined.input('helm', { heading }).type);
+    }
+    await flush(20);
+
+    // Two frames for a hundred calls, and the newest value wins.
+    expect(sent()).toBe(2);
+    expect(host.getState().crew['heading']).toBe(100);
+    expect(dispositions.slice(0, 2)).toEqual(['queued', 'queued']);
+    expect(dispositions.slice(2).every(type => type === 'replaced')).toBe(true);
+
+    // With nothing waiting, a later call replaced nothing.
+    expect(joined.input('helm', { heading: 5 }).type).toBe('queued');
+    await flush(20);
+    expect(sent()).toBe(3);
+    expect(host.getState().crew['heading']).toBe(5);
+    await joined.close();
+  });
+
   it('sends an input with no reply, and drops it before ready', async () => {
     const { host, joined } = wired();
 
@@ -1164,6 +1305,238 @@ describe('an action round trip', () => {
 
     expect(queued.type).toBe('queued');
     expect(host.getState().crew['heading']).toBe(91);
+  });
+
+  it('stops claiming a current view once a send fails, until the caller reconnects (STORE-14)', async () => {
+    // The host vanishes without a goodbye: nothing arrives to say so,
+    // and the caller's own sends are the only evidence.
+    const { net, host, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+
+    expect(joined.input('helm', { heading: 7 }).type).toBe('queued');
+    await flush(20);
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    expect(joined.getState().hull).toBe(FULL.hull);
+    expect(joined.input('helm', { heading: 8 })).toEqual({ type: 'dropped', reason: 'not-ready' });
+    let ready = false;
+    void joined.ready().then(() => {
+      ready = true;
+    });
+    await flush(20);
+    expect(ready).toBe(false);
+
+    // Explicit recovery: the caller reconnects rather than waiting for
+    // the replica's own clock (below), and only once the resume installs
+    // is the view current and an input admitted again.
+    net.repair(CALLER_NODE);
+    await joined.reconnect();
+    await joined.ready();
+    expect(ready).toBe(true);
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    expect(joined.input('helm', { heading: 9 }).type).not.toBe('dropped');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(9);
+    await joined.close();
+  });
+
+  it('marks the view stale when an action cannot be sent (STORE-14)', async () => {
+    const { net, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+
+    await expect(joined.act('fire', { power: 1 })).rejects.toThrow('no session with');
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    expect(joined.input('helm', { heading: 1 })).toEqual({ type: 'dropped', reason: 'not-ready' });
+    await joined.close();
+  });
+
+  it('heals a severed view on its own clock while the host is alive (STORE-14 review)', async () => {
+    // One send fails once — the session dropped and came back — while the
+    // host keeps committing. Nothing in a game calls `reconnect()`, and
+    // the keep-alives keep the lease, so no `closed` rejoin comes either:
+    // the replica's own clock is the only thing left to recover it.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    net.repair(CALLER_NODE);
+
+    host.setState({ ...host.getState(), hull: 4 });
+    await flush(20);
+    // Severed, so the delta is not applied over a view it may have gaps in.
+    expect(joined.getState().hull).toBe(FULL.hull);
+
+    time.advance(11_000);
+    await flush(40);
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    expect(joined.getState().hull).toBe(4);
+    // The same handle, resynchronized: no fresh join, nothing replayed.
+    expect(net.joins(HOST_NODE)).toHaveLength(1);
+    expect(host.counts().handles).toBe(1);
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'in')).toHaveLength(0);
+    // And the view is live again: later commits arrive as deltas.
+    host.setState({ ...host.getState(), hull: 3 });
+    await flush(20);
+    expect(joined.getState().hull).toBe(3);
+    expect(joined.input('helm', { heading: 9 }).type).toBe('queued');
+    await joined.close();
+  });
+
+  it('answers a setAudience on a severed replica with a fresh transition, even an equal one (STORE-14 review)', async () => {
+    // A severed replica is `installing` with nothing in flight. The
+    // equal-pending branch took that for a transition to wait on: nothing
+    // was sent, and the call waited for an installation nobody had asked
+    // for. The caller asking again is what lifts the stale view.
+    const { net, time, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    net.repair(CALLER_NODE);
+
+    let settled = false;
+    const same = joined.setAudience(['crew']).then(() => {
+      settled = true;
+    });
+    await flush(40);
+    // Well inside the replica's own recovery deadline: this is the call's
+    // own transition installing, not the clock's.
+    time.advance(1_000);
+    await flush(20);
+
+    expect(settled).toBe(true);
+    await same;
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'aud')).toHaveLength(1);
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    expect(joined.getState()).toEqual({ hull: 10, crew: { ada: 1 }, secrets: {} });
+    await joined.close();
+  });
+
+  it('settles a setInterest on a severed replica once the view heals (STORE-14 review)', async () => {
+    const { net, time, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    net.repair(CALLER_NODE);
+
+    let settled = false;
+    const interest = joined.setInterest(['a']).then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    time.advance(11_000);
+    await flush(40);
+    time.advance(1_000);
+    await flush(40);
+
+    expect(settled).toBe(true);
+    await interest;
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'int')).toHaveLength(1);
+    await joined.close();
+  });
+
+  it('ends a severed replica with a typed timeout when nothing ever answers (STORE-14 review)', async () => {
+    // The other side of self-healing: a host that is really gone gets
+    // the same bounded ladder as an unanswered join, not endless asking.
+    const { net, time, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+
+    for (let i = 0; i < 6; i += 1) {
+      time.advance(11_000);
+      await flush(20);
+    }
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'failed', error: { code: 'timeout' } });
+    const ready = joined.ready();
+    time.advance(1_000);
+    await expect(ready).rejects.toMatchObject({ code: 'timeout' });
+    await joined.close();
+  });
+
+  it('ignores a failure from the session reconnect() replaced (STORE-14 review)', async () => {
+    // A keep-alive, an input and an action are in flight on the old
+    // stream when the session is replaced. The resume installs on the
+    // new one, and THEN the old sends fail. Those failures are the lost
+    // session's: they must not sever the healthy view the resume just
+    // installed, nor reject anything waiting on the new session.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    net.holdNextSend(CALLER_NODE);
+    time.advance(20_000);
+    await flush(20);
+    net.holdNextSend(CALLER_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    net.holdNextSend(CALLER_NODE);
+    const action = joined.act('fire', { power: 1 }).catch((error: { message?: string }) => error.message);
+    await flush(20);
+
+    await joined.reconnect();
+    await joined.ready();
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+
+    expect(net.settleHeld('session: stream closed')).toBe(3);
+    await flush(40);
+
+    expect(await action).toBe('session: stream closed');
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false, error: null });
+    expect(joined.input('helm', { heading: 9 }).type).toBe('queued');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(9);
+    await joined.close();
+  });
+
+  it('refuses an action or input too large for one message without touching the view (STORE-14 review)', async () => {
+    // An oversized payload is that call's failure, never the session's:
+    // it is refused before it is sent, and the replica stays current.
+    const { net, host, joined } = wired();
+    await joined.ready();
+    const pad = 'x'.repeat(MAX_EVENT_BYTES);
+
+    await expect(joined.act('fire', { power: 1, pad } as never)).rejects.toMatchObject({ code: 'capacity' });
+    expect(joined.input('helm', { heading: 1, pad } as never)).toEqual({ type: 'dropped', reason: 'capacity' });
+    await flush(20);
+
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'act' || kind === 'in')).toHaveLength(0);
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false, error: null });
+    // Neither took a sequence: the next of each is the first the host sees.
+    await expect(joined.act('fire', { power: 1 })).resolves.toEqual({ shot: 9 });
+    expect(joined.input('helm', { heading: 2 }).type).toBe('queued');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(2);
+    await joined.close();
+  });
+
+  it('does not sever the replica for a frame the transport refuses on a live session (STORE-14 review)', async () => {
+    const { net, host, joined } = wired();
+    await joined.ready();
+    net.refuseFrames(CALLER_NODE, HOST_NODE);
+
+    await expect(joined.act('fire', { power: 1 })).rejects.toThrow('event too large');
+    expect(joined.input('helm', { heading: 1 }).type).toBe('queued');
+    await flush(20);
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false, error: null });
+    net.acceptFrames(CALLER_NODE, HOST_NODE);
+    expect(joined.input('helm', { heading: 2 }).type).toBe('queued');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(2);
+    await joined.close();
   });
 });
 
@@ -1225,6 +1598,56 @@ describe('the lease is store machinery', () => {
       .filter(entry => entry.to === CALLER_NODE)
       .map(entry => JSON.parse(new TextDecoder().decode(entry.bytes)) as { k: string; code?: string });
     expect(notices).toEqual([{ v: 1, k: 'no', h: expect.any(String), code: 'closed' }]);
+  });
+
+  it('closes a peer’s reply stream with its last handle, and serves it again on a fresh one (STORE-12)', async () => {
+    // Refused joins open a reply stream too: the refusal is sent on it.
+    const { net, time, host, joined } = wired({ authorize: request => request.peer !== OTHER_NODE });
+    const join = (node: string, key: string) =>
+      joinStore<Ship, Actions, Inputs>({
+        definition: ship,
+        transport: net.node(node),
+        host: HOST_NODE,
+        audience: ['crew'],
+        key,
+        maxEventBytes: MAX_EVENT_BYTES,
+        now: time.now,
+        schedule: time.schedule,
+      });
+    await joined.ready();
+    expect(net.liveStreams(HOST_NODE)).toBe(1);
+
+    // A peer that leaves: its stream goes with its handle.
+    await joined.close();
+    await flush(20);
+    expect(host.counts().handles).toBe(0);
+    expect(net.liveStreams(HOST_NODE)).toBe(0);
+
+    // The same peer comes back and is served on a new stream.
+    const back = join(CALLER_NODE, 'ada');
+    await back.ready();
+    host.setState({ ...FULL, hull: 2 });
+    await flush(20);
+    expect(back.getState().hull).toBe(2);
+    expect(net.liveStreams(HOST_NODE)).toBe(1);
+
+    // A refused peer: answered, then its stream goes.
+    const refused = join(OTHER_NODE, 'mallory');
+    await expect(refused.ready()).rejects.toMatchObject({ code: 'forbidden' });
+    await flush(20);
+    expect(net.liveStreams(HOST_NODE)).toBe(1);
+
+    // An expired peer: told why, THEN its stream goes.
+    const seen = net.notices(CALLER_NODE).length;
+    net.silence(CALLER_NODE);
+    time.advance(61_000);
+    await flush(20);
+    expect(host.counts().handles).toBe(0);
+    expect(net.notices(CALLER_NODE)).toHaveLength(seen + 1);
+    expect(net.liveStreams(HOST_NODE)).toBe(0);
+    await back.close();
+    await refused.close();
+    await host.close();
   });
 
   it('sends the expiry notice only to the peer that held the handle', async () => {
@@ -1367,6 +1790,34 @@ describe('audience and recovery over the transport', () => {
 
     expect(joined.getState()).toBe(installed);
     expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+  });
+
+  it('gives a reconnect its own clock, not the join’s long-expired one (STORE-08)', async () => {
+    // Ready for well past the assembly deadline, then the session is
+    // replaced. The resume's answer is slow; a tick before it lands
+    // must not read the JOIN's ask time, call the resume overdue and
+    // throw the handle away for a fresh join.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    time.advance(30_000);
+    await flush();
+    const joins = net.joins(HOST_NODE).length;
+
+    net.silence(HOST_NODE);
+    await joined.reconnect();
+    time.advance(1_000);
+    await flush();
+
+    expect(net.joins(HOST_NODE)).toHaveLength(joins);
+    expect(host.counts().handles).toBe(1);
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+
+    // The ladder is restarted, not switched off: an unanswered resume is
+    // re-asked once ITS deadline passes.
+    time.advance(10_000);
+    await flush();
+    expect(net.joins(HOST_NODE)).toHaveLength(joins + 1);
+    await joined.close();
   });
 });
 
@@ -2129,6 +2580,40 @@ describe('a commit reaches every installed view', () => {
     expect(net.kinds(CALLER_NODE)).toContain('man');
     expect(Object.keys(joined.getState().crew)).toHaveLength(900);
   });
+
+  it('reaches a healthy replica behind one whose transport is dead (STORE-03)', async () => {
+    // The first replica to join vanishes without a goodbye, and every
+    // send to it now fails for a reason no reopen repairs. Its frame
+    // comes first in every commit's batch; the one behind it must
+    // still be told.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    const second = joinStore<Ship, Actions, Inputs>({
+      definition: ship,
+      transport: net.node(OTHER_NODE),
+      host: HOST_NODE,
+      audience: ['crew'],
+      key: 'bob',
+      maxEventBytes: MAX_EVENT_BYTES,
+      now: time.now,
+      schedule: time.schedule,
+    });
+    await second.ready();
+    net.failPermanently(HOST_NODE, CALLER_NODE);
+
+    host.setState({ ...FULL, hull: 4 });
+    await flush(20);
+    host.setState({ ...FULL, hull: 3 });
+    await flush(20);
+
+    expect(net.deltas(OTHER_NODE)).toHaveLength(2);
+    expect(second.getState().hull).toBe(3);
+    expect(second.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    // The dead one's losses are counted, one per frame.
+    expect(host.counters()['send-failed']).toBe(2);
+    await second.close();
+    await joined.close();
+  });
 });
 
 describe('the host’s own surface', () => {
@@ -2226,6 +2711,26 @@ describe('the host’s own surface', () => {
     expect(net.kinds(HOST_NODE)).toHaveLength(framesBefore);
     expect(successor.getState().hull).toBe(10);
     await successor.close();
+    await joined.close();
+  });
+
+  it('retires its document when it closes: writes refused, last state readable (STORE-13)', async () => {
+    const { host, joined } = wired();
+    await joined.ready();
+    const listener = vi.fn();
+    host.subscribe(listener);
+
+    const closing = host.close();
+    // Refused from the call on, not only once the goodbye has flushed.
+    expect(() => host.setState({ ...FULL, hull: 1 })).toThrow(expect.objectContaining({ code: 'closed' }));
+    await closing;
+    expect(() => host.setState({ ...FULL, hull: 1 })).toThrow(expect.objectContaining({ code: 'closed' }));
+    expect(() => host.setEntity('crew' as never, 'bob', 1 as never)).toThrow(
+      expect.objectContaining({ code: 'closed' }),
+    );
+
+    expect(host.getState()).toEqual(FULL);
+    expect(listener).not.toHaveBeenCalled();
     await joined.close();
   });
 
@@ -2744,6 +3249,47 @@ describe('#15 — every public-surface encode refusal is `StoreError`', () => {
     expect(thrown).toBeInstanceOf(StoreError);
     expect((thrown as StoreError).code).toBe('invalid-data');
     expect((thrown as StoreError).cause).toBeInstanceOf(RangeError);
+  });
+
+  it('holds nothing after a construction it refused (STORE-11)', () => {
+    // No handle comes back from a refused construction, so nothing could
+    // ever release a listener or a timer it had already installed.
+    const net = mesh();
+    const transport = net.node(CALLER_NODE);
+    let listeners = 0;
+    let timers = 0;
+    const counted: StoreTransport = {
+      ...transport,
+      onEvent: handler => {
+        listeners += 1;
+        const cancel = transport.onEvent(handler);
+        return () => {
+          listeners -= 1;
+          cancel();
+        };
+      },
+    };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      expect(() =>
+        joinStore<Ship, Actions, Inputs>({
+          definition: ship,
+          transport: counted,
+          host: HOST_NODE,
+          audience: oversized,
+          key: 'ada',
+          maxEventBytes: MAX_EVENT_BYTES,
+          now: () => 0,
+          schedule: () => {
+            timers += 1;
+            return () => {
+              timers -= 1;
+            };
+          },
+        }),
+      ).toThrow(StoreError);
+    }
+    expect(listeners).toBe(0);
+    expect(timers).toBe(0);
   });
 
   it('rejects an unencodable audience at `setAudience`, typed', async () => {

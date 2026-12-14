@@ -23,7 +23,7 @@
  */
 
 import { StoreCore } from './core.js';
-import { isStaleStream, StoreError } from './errors.js';
+import { isFrameRefusal, isStaleStream, StoreError } from './errors.js';
 import { nodeHexOf, peerHexOf, type StoreTransport, type TransportFrame, type TransportStream } from './host.js';
 import { StoreReplica, type Request } from './replica.js';
 import type {
@@ -148,6 +148,11 @@ interface Outstanding {
   readonly transition: boolean;
 }
 
+/** One input name's send in flight, and the newest value waiting behind it. */
+interface InputSlot {
+  pending: { readonly frame: string; readonly h: Hex } | null;
+}
+
 /** One caller of the transition in flight, with its own deadline (#6). */
 interface TransitionCall {
   readonly resolve: () => void;
@@ -246,8 +251,30 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
     ...(options.interest === undefined ? {} : { interest: options.interest }),
   });
 
+  // A join carries the audience, and `encodeMessage` refuses an
+  // unrepresentable one with a bare `RangeError` — which every
+  // `error.code` branch in application code misses. Invalid data
+  // throws `StoreError` (#15), exactly like `act` and `input`.
+  //
+  // Encoded BEFORE anything is acquired (STORE-11). A refusal returns
+  // no handle, so the transport listener and the three schedules it
+  // used to install first could never be released: each corrected
+  // retry left another set behind.
+  let first: Request;
+  try {
+    first = replica.join();
+  } catch (error) {
+    throw new StoreError('invalid-data', 'the join request cannot be encoded', { cause: error });
+  }
+
   const outstanding = new Map<Hex, Outstanding>();
   const inputSequences = new Map<string, bigint>();
+  /**
+   * Inputs on their way out, per name (STORE-06): at most one frame in
+   * flight and one waiting to replace it, as the contract promises and
+   * `hostPlayer` does. A name with no entry has nothing in flight.
+   */
+  const inputSlots = new Map<string, InputSlot>();
   let sequence = 0n;
   let closed = false;
   let upstream: TransportStream | null = null;
@@ -387,11 +414,23 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
    * ever — the page waited out its own deadline with the real reason
    * on the floor. Every path that cannot send now ends here.
    */
-  function fail(error: unknown): void {
-    const reason =
-      error instanceof StoreError
-        ? error
-        : new StoreError('indeterminate', `the transport could not carry a store frame: ${String(error)}`);
+  function transportError(error: unknown): StoreError {
+    return error instanceof StoreError
+      ? error
+      : new StoreError('indeterminate', `the transport could not carry a store frame: ${String(error)}`);
+  }
+
+  /**
+   * `epoch` is the {@link openEpoch} the failed frame was sent under. A
+   * failure from an older one belongs to the session `reconnect()`
+   * replaced: a keep-alive or a resync on the stream it just closed
+   * rejects LATER, and by then the resume may have installed. Reading it
+   * as news about the current session severed the healthy view it had
+   * just installed and rejected what was waiting on the new one.
+   */
+  function fail(error: unknown, epoch: number): void {
+    if (epoch !== openEpoch) return;
+    const reason = transportError(error);
     for (const waiter of readyWaiters.splice(0, readyWaiters.length)) waiter.reject(reason);
     // The transition's callers too: a slot-less one (the construction
     // join) has no `outstanding` entry to reject it from below.
@@ -400,11 +439,53 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       outstanding.delete(q);
       waiter.reject(reason);
     }
+    // And the view is no longer known to be current (STORE-14) — unless
+    // the transport refused this one frame, which says nothing about the
+    // session (see `isFrameRefusal`).
+    if (!closed && !isFrameRefusal(error)) replica.sever(reason);
   }
 
   /** Send, and report a failure to whoever is waiting. */
   function dispatch(frames: readonly string[]): void {
-    void send(frames).catch(fail);
+    const epoch = openEpoch;
+    void send(frames).catch((error: unknown) => {
+      fail(error, epoch);
+    });
+  }
+
+  /**
+   * Send one input frame, then the newest value that arrived for its
+   * name while it was in flight — never the values in between, and
+   * never one the handle has moved on from.
+   */
+  function sendInput(name: string, slot: InputSlot, frame: string): void {
+    const epoch = openEpoch;
+    void send([frame]).then(
+      () => {
+        // Replaced by a later slot (a reconnect, a close): not ours to pump.
+        if (inputSlots.get(name) !== slot) return;
+        const next = slot.pending;
+        slot.pending = null;
+        if (next === null || closed || replica.state !== 'ready' || replica.handle !== next.h) {
+          // Nothing waiting, or a value for a view that is gone: an
+          // input is dropped, never replayed (§4).
+          inputSlots.delete(name);
+          return;
+        }
+        sendInput(name, slot, next.frame);
+      },
+      (error: unknown) => {
+        // Replaced by a later slot (a reconnect, a close): the frame was
+        // the lost session's, and so is its failure.
+        if (inputSlots.get(name) !== slot) return;
+        inputSlots.delete(name);
+        // A frame the transport refused on its own account is a lost
+        // input, and loss is not an error: nothing waits on an input,
+        // and nothing about the session is known from it.
+        if (isFrameRefusal(error)) return;
+        fail(error, epoch);
+      },
+    );
   }
 
   const framesOf = (requests: readonly Request[]): readonly string[] =>
@@ -615,25 +696,25 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
     settleReady(core.getStatus().error ?? null);
   }, TICK_INTERVAL_MS);
 
-  // A join carries the audience, and `encodeMessage` refuses an
-  // unrepresentable one with a bare `RangeError` — which every
-  // `error.code` branch in application code misses. Invalid data
-  // throws `StoreError` (#15), exactly like `act` and `input`.
-  let first: Request;
-  try {
-    first = replica.join();
-  } catch (error) {
-    throw new StoreError('invalid-data', 'the join request cannot be encoded', { cause: error });
-  }
   // The join is a transition whose answer is its installation (§2):
   // registered so a later equal-pending call can attach to it and be
   // settled — or superseded — with it.
   openTransition(null);
   dispatch(framesOf([first]));
 
+  /**
+   * Take a correlation slot for `q`, or THROW `capacity` — synchronously,
+   * so the caller refuses before its frame is built or sent (STORE-07).
+   *
+   * This used to hand back an already-rejected promise and let the
+   * caller carry on: `act` then sent the frame anyway, so the owner
+   * could execute an authorized side effect while the caller was told
+   * `capacity`. A refused admission has to stop the transmission, not
+   * merely report it.
+   */
   function correlate<T>(q: Hex): Promise<T> {
     if (outstanding.size >= MAX_OUTSTANDING) {
-      return Promise.reject(new StoreError('capacity', 'too many requests are already outstanding'));
+      throw new StoreError('capacity', 'too many requests are already outstanding');
     }
     return new Promise<T>((resolve, reject) => {
       outstanding.set(q, {
@@ -687,7 +768,15 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       }
       const h = replica.handle;
       if (h === null) throw new StoreError('not-ready', 'no handle yet: the join has not been answered');
-      sequence += 1n;
+      // Capacity is decided before anything is spent: a refused action
+      // takes no sequence and sends nothing (STORE-07). `correlate`
+      // below throws too, so this is the same check, made early.
+      if (outstanding.size >= MAX_OUTSTANDING) {
+        throw new StoreError('capacity', 'too many requests are already outstanding');
+      }
+      // Taken only once the frame is known to be sendable: a refused
+      // action takes no sequence.
+      const s = sequence + 1n;
       const q = (options.newQ ?? (() => randomHex(8) as Hex))();
       let frame: string;
       try {
@@ -695,7 +784,7 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
           k: 'act',
           q,
           h,
-          s: sequence.toString(),
+          s: s.toString(),
           name,
           in: input as never,
         });
@@ -708,6 +797,13 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
           cause: error,
         });
       }
+      // Refused HERE, like `setInterest`'s: a frame over the event budget
+      // is one no stream can carry and no host would decode, and handing
+      // it to the transport made its refusal look like a lost session.
+      if (utf8Length(frame) > options.maxEventBytes) {
+        throw new StoreError('capacity', `the input for '${name}' does not fit one message`);
+      }
+      sequence = s;
       const answered = correlate<unknown>(q);
       // Observed now: a refusal that lands while `send` is still pending
       // (a native mesh answers inside it) rejected `answered` with no
@@ -716,7 +812,19 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       answered.catch(() => undefined);
       // The frame goes out AFTER the correlation is registered, or a
       // reply that arrives immediately has nothing to resolve.
-      await send([frame]);
+      const epoch = openEpoch;
+      try {
+        await send([frame]);
+      } catch (error) {
+        // The caller hears the transport's own error, and the view stops
+        // claiming to be current (STORE-14) — unless the failure is the
+        // session's `reconnect()` has since replaced (see `fail`), or the
+        // transport refused this one frame (see `isFrameRefusal`).
+        if (!closed && epoch === openEpoch && !isFrameRefusal(error)) {
+          replica.sever(transportError(error));
+        }
+        throw error;
+      }
       return (await answered) as never;
     },
     input: (name, value) => {
@@ -726,7 +834,6 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       // Monotone per name, and fire-and-forget: there is no promise to
       // hand back and loss is not an error.
       const next = (inputSequences.get(name) ?? 0n) + 1n;
-      inputSequences.set(name, next);
       let frame: string;
       try {
         frame = encodeMessage({
@@ -742,8 +849,24 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
           cause: error,
         });
       }
-      dispatch([frame]);
-      return { type: next === 1n ? 'queued' : 'replaced' };
+      // A value no message can carry is dropped here, as `act` refuses
+      // one: sent, the transport's refusal looked like a lost session.
+      if (utf8Length(frame) > options.maxEventBytes) return { type: 'dropped', reason: 'capacity' };
+      inputSequences.set(name, next);
+      // Coalesced per name (STORE-06): one in flight, one waiting. A value
+      // that replaces a waiting one is dropped, so the work a burst of
+      // calls costs is two frames, not one per call; and `replaced` means
+      // exactly that — an unsent value was superseded.
+      const slot = inputSlots.get(name);
+      if (slot !== undefined) {
+        const replaced = slot.pending !== null;
+        slot.pending = { frame, h };
+        return { type: replaced ? 'replaced' : 'queued' };
+      }
+      const fresh: InputSlot = { pending: null };
+      inputSlots.set(name, fresh);
+      sendInput(name, fresh, frame);
+      return { type: 'queued' };
     },
     setAudience: async names => {
       if (closed) throw new StoreError('closed', 'this store handle is closed');
@@ -791,6 +914,20 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       if (utf8Length(probe) > options.maxEventBytes) {
         throw new StoreError('capacity', 'the interest set does not fit one message');
       }
+      const h = replica.handle;
+      if (h !== null && replica.state === 'ready') {
+        // The correlation is taken BEFORE the set is stated: `correlate`
+        // throws `capacity`, and a refused request must change nothing
+        // (STORE-07). Stated first, the refused set stayed the replica's
+        // own, and the next join or resume carried it to the host.
+        const q = (options.newQ ?? (() => randomHex(8) as Hex))();
+        const answered = correlate<void>(q);
+        answered.catch(() => undefined);
+        replica.interest = next;
+        await send([encodeMessage({ k: 'int', q, h, int: next })]);
+        await answered;
+        return;
+      }
       // Stated first: a join or resume from here on carries it.
       replica.interest = next;
       if (replica.state === 'fenced') {
@@ -809,20 +946,12 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
         await send(framesOf(requests));
         return ready;
       }
-      const h = replica.handle;
-      if (h === null || replica.state !== 'ready') {
-        // Not installed yet. The join in flight may carry the OLD set,
-        // so once ready, the new one is sent — unless it was superseded.
-        await handle.ready();
-        // Superseded unless the stated set is still exactly this one.
-        if (!sameKeys(replica.interest, next)) return;
-        return handle.setInterest(next);
-      }
-      const q = (options.newQ ?? (() => randomHex(8) as Hex))();
-      const answered = correlate<void>(q);
-      answered.catch(() => undefined);
-      await send([encodeMessage({ k: 'int', q, h, int: next })]);
-      await answered;
+      // Not installed yet. The join in flight may carry the OLD set, so
+      // once ready, the new one is sent — unless it was superseded.
+      await handle.ready();
+      // Superseded unless the stated set is still exactly this one.
+      if (!sameKeys(replica.interest, next)) return;
+      return handle.setInterest(next);
     },
     reconnect: async () => {
       if (closed) throw new StoreError('closed', 'this store handle is closed');
@@ -837,6 +966,9 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       upstream = null;
       openEpoch += 1;
       opening = null;
+      // Inputs waiting on the lost session go with it: an input is
+      // latest-value and never replayed.
+      inputSlots.clear();
       if (old !== null) {
         try {
           old.close();
@@ -864,6 +996,7 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
     close: async () => {
       if (closed) return;
       closed = true;
+      inputSlots.clear();
       stopAlive();
       stopDeadlines();
       stopTick();

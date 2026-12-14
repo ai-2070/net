@@ -33,7 +33,7 @@
 
 import { Assembly, AssemblyTable } from './assembly.js';
 import { assertChunkingFits, chunkSnapshot } from './chunker.js';
-import { StoreCore } from './core.js';
+import { refuseThenable, StoreCore } from './core.js';
 import { StoreError, type StoreErrorCode } from './errors.js';
 import type { JsonObject, JsonValue } from './json.js';
 import { applyVisibility, compileVisibility, type CompiledVisibility } from './visibility.js';
@@ -684,7 +684,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
     try {
       const handler = this.deps.actions[name as keyof A];
       const produced = this.core.transact(context => {
-        const out = spec.output(handler(spec.input(input), context)) as JsonObject;
+        // The handler's OWN return is checked before the output parser
+        // can turn a promise into a valid output (STORE-09).
+        const out = spec.output(refuseThenable(handler(spec.input(input), context))) as JsonObject;
         // The budget a replica's `res` would have had to fit. A result
         // that works for the host and not for its players is a bug the
         // host would never see, so it is refused here the same way.
@@ -735,7 +737,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       this.core.transact(context => {
         const parse = this.deps.definition.inputs[name as keyof I];
         const handler = this.deps.inputs[name as keyof I];
-        handler(parse(input), context);
+        // Checked, not discarded: an async handler's promise is what the
+        // transaction refuses (STORE-09).
+        refuseThenable(handler(parse(input), context));
       }, peer);
     } catch {
       return this.refuse('local-in-rejected');
@@ -1036,7 +1040,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       // not be told about.
       const produced = this.core.transact(context => {
         const input = spec.input(message.in);
-        const out = spec.output(handler(input, context)) as JsonObject;
+        // The handler's OWN return is checked before the output parser
+        // can turn a promise into a valid output (STORE-09).
+        const out = spec.output(refuseThenable(handler(input, context))) as JsonObject;
         const frame = encodeMessage({
           k: 'res',
           q: message.q,
@@ -1103,7 +1109,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       this.core.transact(context => {
         const parse = this.deps.definition.inputs[name as keyof I];
         const handler = this.deps.inputs[name as keyof I];
-        handler(parse(message.in), context);
+        // Checked, not discarded: an async handler's promise is what the
+        // transaction refuses (STORE-09).
+        refuseThenable(handler(parse(message.in), context));
       }, peer);
     } catch {
       return this.refuse('in-rejected');
@@ -1454,6 +1462,20 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
     return out;
   }
 
+  /**
+   * Retire the authoritative document (STORE-13): every later write is
+   * refused `closed`, and the owner's own subscribers are released. The
+   * last state stays readable through {@link getState}.
+   *
+   * The host calls this as it closes. `farewell` forgets the handles and
+   * stops the network; without this, the public setters still moved a
+   * document nobody would ever be told about, and its subscribers stayed
+   * registered.
+   */
+  close(): void {
+    this.core.close();
+  }
+
   /** This owner's incarnation, which every manifest carries. */
   get incarnationHex(): Hex {
     return this.incarnation;
@@ -1659,9 +1681,11 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
       const kept: Record<string, unknown> = {};
       for (const [id, entity] of Object.entries(entities)) {
         const key = this.interestKey(fn, entity, id);
-        if (key === null || wanted.has(key)) kept[id] = entity;
+        // Defined, never assigned: an id of `__proto__` is an entry
+        // (STORE-15).
+        if (key === null || wanted.has(key)) defineEntry(kept, id, entity);
       }
-      out[collection] = kept;
+      defineEntry(out, collection, kept);
     }
     return out as S;
   }
@@ -1797,7 +1821,9 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
     const collections = new Set(this.interestFns.map(([collection]) => collection));
     const strip = (view: S): JsonObject => {
       const rest: JsonObject = {};
-      for (const [key, value] of Object.entries(view as JsonObject)) if (!collections.has(key)) rest[key] = value;
+      for (const [key, value] of Object.entries(view as JsonObject)) {
+        if (!collections.has(key)) defineEntry(rest, key, value);
+      }
       return rest;
     };
     const rest = shallowDiff(strip(before), strip(after));
@@ -2118,3 +2144,8 @@ function requestOf(message: CallerMessage): Hex | null {
 export { Assembly, AssemblyTable };
 
 export type { Parse };
+
+/** Store a key as data: an id of `__proto__` is an entry, not a prototype (STORE-15). */
+function defineEntry(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}

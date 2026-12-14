@@ -183,14 +183,23 @@ answer rather than a second guess.
   `action-rejected`. `context.peer` is the authenticated caller's 16-hex node id.
 - **`act(name, input)`** returns a promise of the handler's (validated) output,
   or rejects with a `StoreError`. **`input(name, value)`** returns an
-  `InputDisposition` synchronously: `{ type: 'queued' }` for the first input of
-  that name, `{ type: 'replaced' }` after, `{ type: 'dropped', reason:
-  'not-ready' }` when the replica is not ready (before `ready()`, or closed). It
-  describes what happened **locally**, never remote acceptance. Neither takes an
-  options / `AbortSignal` argument.
+  `InputDisposition` synchronously. Inputs coalesce per name: at most one in
+  flight and one waiting, the newest value replacing the waiting one. So
+  `{ type: 'queued' }` when nothing was waiting, `{ type: 'replaced' }` when an
+  unsent value of that name was dropped for this one, `{ type: 'dropped',
+  reason: 'not-ready' }` when the replica is not ready (before `ready()`, after
+  a failed send until a fresh view installs, or closed), and `{ type:
+  'dropped', reason: 'capacity' }` for a value too large for one message (an
+  oversized `act` rejects `capacity` the same way; neither is sent, and neither
+  marks the view stale). It describes what happened
+  **locally**, never remote acceptance. Neither takes an options /
+  `AbortSignal` argument.
 - **`getStatus()` is the replica's health** — `phase` and `stale`, plus what the
   sync state machine knows. `subscribeStatus` is how a HUD shows "reconnecting"
-  without polling.
+  without polling. A replica whose send fails keeps its last state but reports
+  `{ phase: 'reconnecting', stale: true }` with the transport error; ten seconds
+  later it resyncs on its own (no page code needed), and `reconnect()` asks at
+  once. A host that never answers ends it `failed` with `timeout`.
 - **Measured constants** (exported): replica keepalive `ALIVE_INTERVAL_MS` 20 s,
   host sweep `HOST_SWEEP_MS` 5 s, request deadline `REQUEST_DEADLINE_MS` 10 s,
   outstanding requests `MAX_OUTSTANDING` 64.

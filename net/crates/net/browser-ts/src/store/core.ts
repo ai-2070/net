@@ -210,13 +210,7 @@ export class StoreCore<S extends object, A extends ActionSpec, I extends InputSp
     const transaction: Transaction<S> = { staged: this.#state, active: true };
     this.#transaction = transaction;
     try {
-      const result = run(this.#context(transaction, peer));
-      if (isThenable(result)) {
-        throw new StoreError(
-          'action-rejected',
-          'a store handler returned a thenable; handlers are synchronous so that a throw can discard the whole transaction',
-        );
-      }
+      const result = refuseThenable(run(this.#context(transaction, peer)));
       this.#commit(transaction.staged);
       return result;
     } finally {
@@ -547,6 +541,25 @@ export class StoreCore<S extends object, A extends ActionSpec, I extends InputSp
     if (!this.#closed) return;
     throw new StoreError('closed', 'this store handle is closed');
   }
+}
+
+/**
+ * Refuse a handler's thenable; any other value passes through.
+ *
+ * {@link StoreCore.transact} applies it to what its callback returns. A
+ * caller that WRAPS a handler — discarding its return, or handing it to
+ * an output parser — has to apply it to the handler's own return first,
+ * or the transaction never sees the thenable and commits what the async
+ * handler wrote before its first await (STORE-09).
+ */
+export function refuseThenable<R>(value: R): R {
+  if (isThenable(value)) {
+    throw new StoreError(
+      'action-rejected',
+      'a store handler returned a thenable; handlers are synchronous so that a throw can discard the whole transaction',
+    );
+  }
+  return value;
 }
 
 function isThenable(value: unknown): boolean {

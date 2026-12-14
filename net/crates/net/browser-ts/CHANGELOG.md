@@ -14,6 +14,102 @@ missing method at the call site rather than at install time. Unlike
 `@net-mesh/sdk`, this package never depends on `@net-mesh/core` — see
 the README on why it is a sibling package rather than a sub-path.
 
+## Unreleased — store fixes from the 2026-11-14 audit (Mediums H1, H2)
+
+- **One dead replica no longer silences the others.** A host sends each
+  replica's frames on a chain of its own. Before, the first replica whose
+  sends failed for good aborted every commit's batch, and the replicas
+  behind it missed every update until its lease ran out. A failed frame,
+  and that replica's frames after it in the same batch, are counted
+  `send-failed` (once per frame, where it used to be once per batch).
+- **An action refused for capacity is not sent.** With
+  `MAX_OUTSTANDING` requests already waiting, `act` (and `setInterest`)
+  rejected with `capacity` but still transmitted the frame, so the host
+  could execute an action its caller was told had been refused. The
+  refusal now comes before anything is sent, and takes no sequence. A
+  `setInterest` refused for capacity no longer changes the replica's
+  interest set either: it used to be kept, and the next join or resume
+  carried the refused set to the host.
+- **A host closes a peer's reply stream with the peer's last handle.**
+  Once a peer has left, expired or been refused, and the frame that says
+  so has been sent, its stream is closed. Before, every reply stream
+  stayed open until the host closed, one for each peer it had ever
+  answered. A peer that comes back is served on a new stream. Only that
+  store's stream goes: a sibling store of the same definition on the same
+  node, which the peer is still in, keeps serving it on its own stream,
+  although both ride one label.
+- **A closed host refuses writes.** From `close()` on, `setState`,
+  `setEntities` and `setEntity` throw `StoreError` `closed`, and the
+  host's own subscribers are no longer called. `getState()` still returns
+  the last state. Before, the setters kept changing a document no replica
+  would hear about. Code that writes during teardown (a world region's
+  `storeRegion` commit, a lease-renewal timer) has to stop before it
+  closes the host, or handle the error.
+- **A replica whose sends fail stops reporting a current view.** When the
+  transport cannot carry a replica's frame (an input, a keep-alive, an
+  action), a `ready` replica keeps its last state but reports
+  `{ phase: 'reconnecting', stale: true }` with the transport error, drops
+  inputs as `not-ready` and holds `ready()` until a fresh view is
+  installed. Ten seconds after the failure the replica asks for one
+  itself (a resync on the handle it holds), so a host that is still
+  there brings the view back without the page doing anything;
+  `reconnect()` asks at once. An unanswered ask is re-asked like an
+  unanswered join, and a host that never answers ends the replica
+  `failed` with a `timeout` error. The frame that failed is never re-sent.
+  `setAudience` on such a replica sends a fresh request even for the
+  audience it already has (it used to wait for a request nobody had sent,
+  and fail at its deadline), and a `setInterest` waits for the healed view.
+  A send that fails on the session `reconnect()` replaced (one still in
+  flight when it was called) is ignored: it used to mark the new view,
+  which the resume had already installed, stale. A refusal of one frame
+  does not count as a failed send here: an action or input too large for
+  one message is refused before it is sent (`act` rejects `capacity`,
+  `input` returns `{ type: 'dropped', reason: 'capacity' }`, and neither
+  takes a sequence), and a frame the transport refuses on its own account
+  (too large, backpressure, a full retransmit window) fails only that
+  call.
+  Before, a host that vanished without a goodbye left the replica
+  `ready` and not stale for good.
+- **A failed `hostStore` no longer keeps its name.** When construction
+  threw (say, an initial state the validator refuses), the store's name
+  stayed taken on that transport, and a corrected retry was refused as
+  `already hosted`. The name is now taken only once construction succeeds.
+- **A join still waiting for its handle ignores another store's
+  goodbye.** Every store on a host reaches a page's joiners on one stream.
+  A `joinStore` that had not yet learned its handle took a sibling
+  store's closing notice as its own and closed, although its own store
+  was live. Before its handle is known, a joiner now accepts only messages
+  that answer its own join.
+- **A replica's inputs coalesce per name, as documented.** `input()` keeps
+  at most one frame in flight and one value waiting for each input name;
+  a newer value replaces the waiting one, which is never sent. A burst of
+  a hundred calls in one frame now costs two sends, not a hundred.
+  `replaced` now means an unsent value was dropped: before, every call
+  after a name's first returned `replaced`. Values still waiting are
+  dropped by `reconnect()` and `close()`.
+- **`reconnect()` starts its own retry clock.** A replica that had been
+  ready for more than ten seconds treated its resume as overdue on the
+  first tick, sent a fresh join, and lost its handle (and the action
+  ledger behind it). An unanswered resume is now re-asked ten seconds
+  after `reconnect()`, like any other transition.
+- **An `async` input or action handler is refused, whatever wraps it.**
+  Handlers are synchronous, and one that returns a promise is rejected
+  with nothing committed. An input handler's return was discarded, and an
+  action's output parser could turn the promise into a valid output, so
+  the writes an `async` handler made before its first `await` were
+  committed. Both are now refused as `action-rejected` (an input is
+  dropped, as any rejected input is), from a replica and from `hostPlayer`.
+- **A refused `joinStore` leaves nothing running.** When the join could
+  not be encoded (an audience of more than 32 labels, say), `joinStore`
+  threw `invalid-data` but had already registered its transport listener
+  and three timers, which nothing could release. The join is now encoded
+  first.
+- **An entity with the id `__proto__` reaches every view.** Declared
+  `visibility` rules and interest filtering rebuilt entity maps by
+  assignment, which called the prototype setter instead of keeping the
+  entry, so the entity was missing from what a replica received. Your own
+  `state` validator has to keep such an id too (define it rather than
+  assign it) if it rebuilds maps.
 ## Unreleased — netcode, world and lobby fixes (audit Mediums, H3/H4)
 
 - **A `float32()` value past the float32 range goes as JSON.** A finite
