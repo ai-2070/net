@@ -1312,6 +1312,26 @@ fn acme_domain(url: &str) -> Result<String, CliError> {
     if host.is_empty() {
         return Err(refuse("its host is empty"));
     }
+    // An IPv4 literal is no DNS identifier either: the directory would be
+    // asked for a `dns` identifier `203.0.113.7` and refuse the order late.
+    // A numeric last label (`10.1`, which URL parsers read as an IPv4
+    // shorthand) can be no public DNS name, so it is refused with it.
+    if host.parse::<std::net::IpAddr>().is_ok()
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(refuse("an IP address is not a DNS name"));
+    }
+    // ACME DNS identifiers carry no trailing dot (RFC 8555 §7.1.4); refuse
+    // the absolute form rather than order a name other than the one the
+    // URL clients are handed.
+    if host.ends_with('.') {
+        return Err(refuse(
+            "its host ends with a dot; give the name without the trailing dot",
+        ));
+    }
     Ok(host.to_string())
 }
 
@@ -2310,6 +2330,14 @@ mod tests {
             "https://:8443",
             "https://anchor.example.com:port",
             "https://[2001:db8::1]:8443",
+            // TLS-01 review: an IPv4 literal (bare, with a port, or the
+            // numeric shorthand URL parsers accept) and an absolute name
+            // with its trailing dot are refused too.
+            "https://203.0.113.7",
+            "https://203.0.113.7:8443",
+            "https://10.1:8443",
+            "https://anchor.example.com.",
+            "https://anchor.example.com.:8443",
         ] {
             assert!(
                 resolve_serve(&acme_serve_args(url)).is_err(),

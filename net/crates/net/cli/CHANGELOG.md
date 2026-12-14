@@ -17,8 +17,8 @@ and output shape.
   `--url` alone. A port (`https://anchor.example.com:8443`), user info, a
   path or a query used to reach the directory as part of the domain and
   fail the order. With ACME configured, a `--url` that is not `https://`,
-  or whose host is empty or an IP literal, is refused at startup (exit 2)
-  (TLS-01).
+  or whose host is empty, an IP literal (IPv4 or IPv6) or a name with a
+  trailing dot, is refused at startup (exit 2) (TLS-01).
 
 ## Unreleased — local file-safety fixes
 
