@@ -66,6 +66,6 @@ pub use blob::{
 
 #[cfg(feature = "dataforts")]
 pub use dir::{
-    fetch_dir, store_dir, DirEntry, DirError, DirManifest, DirStats, EntryKind,
-    DEFAULT_FETCH_CONCURRENCY, DIR_MANIFEST_VERSION,
+    check_dir_manifest_ref, fetch_dir, store_dir, DirEntry, DirError, DirManifest, DirStats,
+    EntryKind, DEFAULT_FETCH_CONCURRENCY, DIR_MANIFEST_VERSION, MAX_DIR_MANIFEST_BYTES,
 };

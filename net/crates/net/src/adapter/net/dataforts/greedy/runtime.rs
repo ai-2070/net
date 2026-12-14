@@ -159,9 +159,31 @@ pub struct GreedyRuntime {
     inner: Arc<GreedyRuntimeInner>,
 }
 
+/// How the runtime reaches the manager its cache files live in.
+///
+/// A runtime installed by [`Redex::enable_greedy_dataforts`] holds the
+/// manager weakly (PLMT-01): the manager owns the runtime through its
+/// greedy wiring, so a strong handle back made a cycle, and dropping an
+/// enabled manager without disabling greedy first retained the files,
+/// the mesh and the gravity task forever. A runtime built standalone
+/// ([`GreedyRuntime::new`]) keeps the strong handle it was given.
+enum RedexHandle {
+    Strong(Arc<Redex>),
+    Weak(std::sync::Weak<Redex>),
+}
+
+impl RedexHandle {
+    fn get(&self) -> Option<Arc<Redex>> {
+        match self {
+            Self::Strong(redex) => Some(redex.clone()),
+            Self::Weak(redex) => redex.upgrade(),
+        }
+    }
+}
+
 struct GreedyRuntimeInner {
     config: GreedyConfig,
-    redex: Arc<Redex>,
+    redex: RedexHandle,
     sink: Arc<dyn ChainTagSink>,
     cache: Mutex<GreedyCacheRegistry>,
     budget: Mutex<BandwidthBudget>,
@@ -234,6 +256,18 @@ struct GreedyRuntimeInner {
     /// re-checks the cache under it, so a withdrawal for an eviction
     /// cannot land after a later re-admission's announcement.
     sink_order: tokio::sync::Mutex<()>,
+    /// Makes a dispatch's append and its byte accounting one step as
+    /// far as a resync can see (PLMT-06): dispatches hold it shared
+    /// across both, a resync holds it exclusively.
+    append_accounting: parking_lot::RwLock<()>,
+    /// Test seam (PLMT-06): runs once between a dispatch's append and
+    /// its byte accounting.
+    #[cfg(test)]
+    between_append_and_account: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test seam (BLOB-07): runs once inside `record_blob_ref`, after its
+    /// lock-free table probe and before it takes the shadow lock.
+    #[cfg(all(test, feature = "dataforts"))]
+    before_record_blob_ref: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Bounds the number of in-flight `observe_event` spawn tasks.
     /// `observe_event` is the mesh hot-path entry; without a bound
     /// a flooding peer creates one outstanding task per event
@@ -369,6 +403,41 @@ impl GreedyRuntime {
         local_caps: Arc<CapabilitySet>,
         intent_registry: IntentRegistry,
     ) -> Self {
+        Self::with_redex_handle(
+            config,
+            RedexHandle::Strong(redex),
+            sink,
+            local_caps,
+            intent_registry,
+        )
+    }
+
+    /// [`Self::new`] for the manager's own wiring: holds `redex` weakly
+    /// (PLMT-01, see [`RedexHandle`]). Once the manager is gone the
+    /// runtime opens and closes nothing.
+    pub(crate) fn new_for_manager(
+        config: GreedyConfig,
+        redex: &Arc<Redex>,
+        sink: Arc<dyn ChainTagSink>,
+        local_caps: Arc<CapabilitySet>,
+        intent_registry: IntentRegistry,
+    ) -> Self {
+        Self::with_redex_handle(
+            config,
+            RedexHandle::Weak(Arc::downgrade(redex)),
+            sink,
+            local_caps,
+            intent_registry,
+        )
+    }
+
+    fn with_redex_handle(
+        config: GreedyConfig,
+        redex: RedexHandle,
+        sink: Arc<dyn ChainTagSink>,
+        local_caps: Arc<CapabilitySet>,
+        intent_registry: IntentRegistry,
+    ) -> Self {
         let now = Instant::now();
         let nic_peak = config.effective_nic_peak_bytes_per_s();
         let budget = BandwidthBudget::new(config.bandwidth_budget_fraction, nic_peak, now);
@@ -395,6 +464,11 @@ impl GreedyRuntime {
                 chain_blob_refs: Mutex::new(std::collections::HashMap::new()),
                 owned_files: Mutex::new(std::collections::HashMap::new()),
                 sink_order: tokio::sync::Mutex::new(()),
+                append_accounting: parking_lot::RwLock::new(()),
+                #[cfg(test)]
+                between_append_and_account: Mutex::new(None),
+                #[cfg(all(test, feature = "dataforts"))]
+                before_record_blob_ref: Mutex::new(None),
                 observer_inflight,
             }),
         }
@@ -458,11 +532,15 @@ impl GreedyRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // BLOB-07: the shadow lock first, then the table. Every path that
+        // reads the table to mutate the shadow set reads it under the
+        // shadow lock, so a recorder can never increment one table and
+        // leave its hash in a shadow set balanced against another.
+        let mut shadow = self.inner.chain_blob_refs.lock();
         let mut slot = self.inner.blob_refcount.write();
         if let Some(old) = slot.take() {
             // Balance the outgoing table against everything we
             // previously incremented on it.
-            let mut shadow = self.inner.chain_blob_refs.lock();
             for bucket in shadow.values_mut() {
                 for h in bucket.drain_all() {
                     old.decr(h, now);
@@ -483,9 +561,10 @@ impl GreedyRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // Lock order as in `set_blob_refcount_table` (BLOB-07).
+        let mut shadow = self.inner.chain_blob_refs.lock();
         let mut slot = self.inner.blob_refcount.write();
         if let Some(old) = slot.take() {
-            let mut shadow = self.inner.chain_blob_refs.lock();
             for bucket in shadow.values_mut() {
                 for h in bucket.drain_all() {
                     old.decr(h, now);
@@ -561,6 +640,12 @@ impl GreedyRuntime {
     /// admission can false-reject indefinitely. O(n) over cached
     /// channels; not for the hot path.
     pub fn resync_cache_bytes(&self) {
+        // PLMT-06: never between a dispatch's append and its accounting.
+        // A resync there read the file's retained bytes (which already
+        // include the append) as the new baseline, and the dispatch then
+        // added the same bytes again: phantom usage that could cross the
+        // cluster cap and evict channels the disk had room for.
+        let _accounting = self.inner.append_accounting.write();
         self.inner.cache.lock().resync_bytes_from_files();
     }
 
@@ -762,13 +847,34 @@ impl GreedyRuntime {
         // hashes (`MeshNode::chain_hex`). `None` means "no hint
         // applies" — the admission code treats that as "target
         // not held" for fail-closed StrictRequired.
+        //
+        // PLMT-04: each declared target is resolved on its own. The gate
+        // takes one answer, so it is the answer for every declaration
+        // the policy makes binding: under `StrictRequired` both keys are
+        // requirements and must both be held; otherwise only the strict
+        // key can block. Resolving `strict.or_else(soft)` answered for
+        // the strict target alone, so a held strict target admitted a
+        // chain whose soft target — binding under `StrictRequired` — was
+        // not held.
         let colocation_target_held = {
             let meta = &chain_caps.metadata;
-            let hex = meta
-                .get(&self.inner.metadata_keys.colocate_with_strict)
-                .or_else(|| meta.get(&self.inner.metadata_keys.colocate_with));
-            hex.and_then(|h| u64::from_str_radix(h, 16).ok())
-                .map(|target| self.inner.cache.lock().contains_origin(target))
+            let held = |key: &str| {
+                meta.get(key).map(|hex| {
+                    u64::from_str_radix(hex, 16)
+                        .is_ok_and(|target| self.inner.cache.lock().contains_origin(target))
+                })
+            };
+            let strict = held(&self.inner.metadata_keys.colocate_with_strict);
+            let soft = held(&self.inner.metadata_keys.colocate_with);
+            let strict_required = matches!(
+                self.inner.config.colocation_policy,
+                crate::adapter::net::behavior::placement::ColocationPolicy::StrictRequired
+            );
+            match (strict_required, strict, soft) {
+                (true, Some(s), Some(f)) => Some(s && f),
+                (_, Some(s), _) => Some(s),
+                (_, None, f) => f,
+            }
         };
 
         // 1. Admission decision (pure).
@@ -844,7 +950,11 @@ impl GreedyRuntime {
                 drop(cache);
                 let cfg = RedexFileConfig::default()
                     .with_retention_max_bytes(self.inner.config.per_channel_cap_bytes);
-                let (opened, created) = match self.inner.redex.open_file_created(channel, cfg) {
+                let Some(redex) = self.inner.redex.get() else {
+                    // The manager is gone (PLMT-01): nothing to cache into.
+                    return DispatchOutcome::AppendFailed;
+                };
+                let (opened, created) = match redex.open_file_created(channel, cfg) {
                     Ok(f) => f,
                     Err(e) => {
                         tracing::trace!(
@@ -877,6 +987,8 @@ impl GreedyRuntime {
             }
         };
 
+        // Held shared across the append and its accounting (PLMT-06).
+        let accounting = self.inner.append_accounting.read();
         if let Err(e) = file.append(payload) {
             tracing::trace!(
                 channel = channel.as_str(),
@@ -884,6 +996,10 @@ impl GreedyRuntime {
                 "greedy: cache append failed; greedy is best-effort"
             );
             return DispatchOutcome::AppendFailed;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.inner.between_append_and_account.lock().take() {
+            hook();
         }
 
         // 4. Byte accounting + cluster-cap eviction. One lock
@@ -904,6 +1020,7 @@ impl GreedyRuntime {
             let released = self.detach_evicted_locked(&sweep.evicted);
             (sweep, resident, released)
         };
+        drop(accounting);
         self.inner
             .metrics
             .for_channel(channel.as_str())
@@ -1053,10 +1170,14 @@ impl GreedyRuntime {
             return DetachedRefs::default();
         }
         {
+            let redex = self.inner.redex.get();
             let mut owned = self.inner.owned_files.lock();
             for e in evicted {
-                if let Some(file) = owned.remove(&e.channel) {
-                    if let Err(err) = self.inner.redex.close_file_if(&e.channel, &file) {
+                let Some(file) = owned.remove(&e.channel) else {
+                    continue;
+                };
+                if let Some(redex) = redex.as_ref() {
+                    if let Err(err) = redex.close_file_if(&e.channel, &file) {
                         tracing::trace!(
                             channel = e.channel.as_str(),
                             error = ?err,
@@ -1068,16 +1189,11 @@ impl GreedyRuntime {
         }
         #[cfg(feature = "dataforts")]
         {
-            // The table is read BEFORE `chain_blob_refs` is taken, never under
-            // it: `set_blob_refcount_table` / `clear_blob_refcount_table` take
-            // the table lock and then `chain_blob_refs`, so reading it under
-            // `chain_blob_refs` could deadlock against a swap. Reading it first
-            // is still exact. The evicted channels are out of the cache, and
-            // the caller holds the cache lock, so their buckets gain no entry
-            // after this read. A swap between the read and the drain empties
-            // them against the old table, leaving nothing to release here.
-            let table = self.inner.blob_refcount.read().clone();
+            // The table is read UNDER `chain_blob_refs` (BLOB-07): a swap
+            // takes that lock before the table's, so the buckets drained
+            // here are exactly the ones recorded against this table.
             let mut seen = self.inner.chain_blob_refs.lock();
+            let table = self.inner.blob_refcount.read().clone();
             let mut released = Vec::new();
             for e in evicted {
                 if let Some(mut bucket) = seen.remove(&e.channel) {
@@ -1127,10 +1243,15 @@ impl GreedyRuntime {
     /// surface the refcount table can hold.
     #[cfg(feature = "dataforts")]
     fn record_blob_ref(&self, channel: &ChannelName, blob_ref: &super::super::blob::BlobRef) {
-        let table = match self.inner.blob_refcount.read().clone() {
-            Some(t) => t,
-            None => return,
-        };
+        // Lock-free probe only: the table that is incremented is re-read
+        // under the shadow lock below (BLOB-07).
+        if self.inner.blob_refcount.read().is_none() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.inner.before_record_blob_ref.lock().take() {
+            hook();
+        }
         let hashes: Vec<[u8; 32]> = match blob_ref {
             super::super::blob::BlobRef::Small { hash, .. } => vec![*hash],
             super::super::blob::BlobRef::Manifest { chunks, .. } => {
@@ -1160,6 +1281,14 @@ impl GreedyRuntime {
         }
         let mut seen = self.inner.chain_blob_refs.lock();
         drop(cache);
+        // BLOB-07: the table this shadow set is balanced against, read
+        // under the shadow lock. Captured before it, a replacement could
+        // land in between: this increment went to the old table while its
+        // hash joined a shadow set later released against the new one,
+        // leaking a count on the old table and taking one from the new.
+        let Some(table) = self.inner.blob_refcount.read().clone() else {
+            return;
+        };
         let bucket = seen.entry(channel.clone()).or_default();
         for hash in hashes {
             // Deduplicate per-channel: a chain re-publishing the
@@ -1701,6 +1830,104 @@ mod tests {
         );
     }
 
+    /// PLMT-04: under `StrictRequired`, a strict and a soft colocation
+    /// target are separate requirements — a held strict target does not
+    /// admit a chain whose soft target is not held.
+    #[tokio::test]
+    async fn each_colocation_declaration_is_resolved_on_its_own() {
+        use crate::adapter::net::behavior::tag::Tag;
+        let cfg = GreedyConfig::default()
+            .with_intent_match(super::super::IntentMatchPolicy::Disabled)
+            .with_colocation_policy(super::super::ColocationPolicy::StrictRequired);
+        let (rt, _sink) = build_runtime(cfg);
+        let scoped = || {
+            let mut caps = CapabilitySet::default();
+            caps.tags.insert(Tag::Reserved {
+                prefix: "scope:".to_string(),
+                body: "any".to_string(),
+            });
+            caps
+        };
+        rt.dispatch_event(&cn("test/held"), 0xCAFE, &scoped(), b"hello")
+            .await;
+
+        let mut follower = scoped();
+        follower.metadata.insert(
+            "colocate-with-strict".to_string(),
+            format!("{:016x}", 0xCAFEu64),
+        );
+        follower
+            .metadata
+            .insert("colocate-with".to_string(), format!("{:016x}", 0xBEEFu64));
+        assert_eq!(
+            rt.dispatch_event(&cn("test/both"), 0xF002, &follower, b"hi")
+                .await,
+            DispatchOutcome::RejectedByAdmission(AdmitRejectReason::Colocation),
+            "the soft target is binding under StrictRequired and is not held"
+        );
+
+        // Both held: admitted.
+        rt.dispatch_event(&cn("test/held-2"), 0xBEEF, &scoped(), b"hello")
+            .await;
+        assert_eq!(
+            rt.dispatch_event(&cn("test/both-2"), 0xF003, &follower, b"hi")
+                .await,
+            DispatchOutcome::Cached
+        );
+    }
+
+    /// PLMT-06: a resync that runs while a dispatch is between its append
+    /// and its accounting counts that append once — afterwards the cache
+    /// total equals the file's retained bytes.
+    #[tokio::test]
+    async fn a_resync_racing_an_append_counts_it_once() {
+        use crate::adapter::net::behavior::tag::Tag;
+        let cfg =
+            GreedyConfig::default().with_intent_match(super::super::IntentMatchPolicy::Disabled);
+        let (rt, _sink) = build_runtime(cfg);
+        let mut chain = CapabilitySet::default();
+        chain.tags.insert(Tag::Reserved {
+            prefix: "scope:".to_string(),
+            body: "any".to_string(),
+        });
+        let channel = cn("test/resync-race");
+        rt.dispatch_event(&channel, 0x0606, &chain, b"first event")
+            .await;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let resyncer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        {
+            let rt2 = rt.clone();
+            let resyncer = resyncer.clone();
+            *rt.inner.between_append_and_account.lock() = Some(Box::new(move || {
+                let handle = std::thread::spawn(move || {
+                    rt2.resync_cache_bytes();
+                    let _ = done_tx.send(());
+                });
+                // Without the fence the resync finishes inside this window.
+                let _ = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+                *resyncer.lock() = Some(handle);
+            }));
+        }
+        rt.dispatch_event(&channel, 0x0606, &chain, b"second event")
+            .await;
+        let handle = resyncer.lock().take().expect("the hook ran");
+        handle.join().expect("resync thread");
+
+        let retained = rt
+            .inner
+            .cache
+            .lock()
+            .get(&channel)
+            .map(|e| e.file.retained_bytes())
+            .expect("cached");
+        assert_eq!(
+            rt.cached_bytes(),
+            retained,
+            "the racing append was counted exactly once"
+        );
+    }
+
     /// observe_event must bound its spawn fan-out: a flood of
     /// inbound events with the runtime stuck (admission lock
     /// held) must drop events past the cap rather than spawning
@@ -2137,6 +2364,48 @@ mod tests {
     /// Without this, the outgoing table strands +1s on the
     /// currently-cached channels and the eventual eviction
     /// decrements the *new* table instead, drifting accounting.
+    /// BLOB-07: a table replaced while a recorder is between its table
+    /// probe and its shadow-set update leaves both tables balanced: the
+    /// increment lands on the table the shadow entry is balanced against.
+    #[tokio::test]
+    async fn a_table_swap_racing_a_recorder_keeps_both_tables_balanced() {
+        use crate::adapter::net::dataforts::blob::BlobRefcountTable;
+        let cfg =
+            GreedyConfig::default().with_intent_match(super::super::IntentMatchPolicy::Disabled);
+        let (rt, _sink) = build_runtime(cfg);
+        rt.set_local_caps(Arc::new(participating_blob_caps()));
+        let table_a = BlobRefcountTable::new();
+        let table_b = BlobRefcountTable::new();
+        rt.set_blob_refcount_table(table_a.clone());
+        {
+            let rt2 = rt.clone();
+            let table_b = table_b.clone();
+            *rt.inner.before_record_blob_ref.lock() = Some(Box::new(move || {
+                rt2.set_blob_refcount_table(table_b);
+            }));
+        }
+
+        let chain = publisher_mesh_scope_caps();
+        let (encoded, hash) = encode_blob_payload_with_hash(b"swap mid-record");
+        rt.dispatch_event(&cn("test/swap-race"), 0xEE, &chain, &encoded)
+            .await;
+        assert!(
+            rt.inner.before_record_blob_ref.lock().is_none(),
+            "the swap ran"
+        );
+
+        assert_eq!(
+            table_a.get(&hash).map(|e| e.refcount).unwrap_or(0),
+            0,
+            "the replaced table holds no count for a reference recorded after the swap"
+        );
+        assert_eq!(table_b.get(&hash).map(|e| e.refcount), Some(1));
+        // And B's count is the one the shadow set balances: clearing
+        // returns it to zero.
+        rt.clear_blob_refcount_table();
+        assert_eq!(table_b.get(&hash).map(|e| e.refcount), Some(0));
+    }
+
     #[tokio::test]
     async fn swapping_refcount_table_balances_outgoing() {
         use crate::adapter::net::dataforts::blob::BlobRefcountTable;

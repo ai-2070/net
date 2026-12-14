@@ -176,8 +176,9 @@ type SharedJoin = Arc<parking_lot::Mutex<Option<net_sdk::enrollment::device::Dev
 struct JoinedChannel {
     cred: super::channel_link::ChannelCred,
     link: super::channel_link::SharedChannel,
-    /// Set once `channel leave` recorded the departure.
-    left: Arc<AtomicBool>,
+    /// Marked once `channel leave` recorded the departure; also the stop
+    /// barrier between a leave and the supervisor (CLINK-02).
+    life: Arc<super::channel_link::ChannelLife>,
     /// The publisher (the node the device enrolled with).
     publisher: u64,
     /// Which durable store owns this credential.
@@ -620,7 +621,7 @@ async fn channel_leave(state: &ControlState, request: &serde_json::Value) -> ser
         .channels
         .lock()
         .iter()
-        .filter(|c| !c.left.load(Ordering::SeqCst))
+        .filter(|c| !c.life.is_left())
         .filter(|c| wanted.is_none_or(|w| c.cred.offer.channel.as_str() == w))
         .cloned()
         .collect();
@@ -683,7 +684,7 @@ async fn channel_leave(state: &ControlState, request: &serde_json::Value) -> ser
         &state.node,
         &target.cred,
         target.publisher,
-        &target.left,
+        &target.life,
         &target.link,
         CHANNEL_UNSUBSCRIBE_WAIT,
         record,
@@ -746,7 +747,7 @@ async fn channel_join(state: &ControlState, request: &serde_json::Value) -> serd
     }
     let key = channel_membership_key(&invite);
     let already = state.channels.lock().iter().any(|c| {
-        !c.left.load(Ordering::SeqCst)
+        !c.life.is_left()
             && c.cred.offer.channel == offer.channel
             && c.source != ChannelSource::Standalone(key.clone())
     });
@@ -847,7 +848,7 @@ async fn channel_join(state: &ControlState, request: &serde_json::Value) -> serd
     state.channels.lock().push(JoinedChannel {
         cred,
         link: Arc::new(parking_lot::Mutex::new(link)),
-        left: Arc::new(AtomicBool::new(false)),
+        life: Arc::new(super::channel_link::ChannelLife::new(false)),
         publisher: issuer_node,
         source: ChannelSource::Standalone(key),
         initial_on: on,
@@ -1267,9 +1268,9 @@ fn spawn_joined_link(
                 }
                 for c in channels.lock().iter() {
                     let track = channel_tracks.entry(c.id()).or_insert_with(|| {
-                        super::channel_link::ChannelTrack::new(c.initial_on, c.left.clone())
+                        super::channel_link::ChannelTrack::new(c.initial_on, c.life.clone())
                     });
-                    super::channel_link::lost_session(track, &c.link);
+                    super::channel_link::lost_session(&node, &c.cred, track, &c.link);
                 }
                 match super::enrollment::attach_contact(&node, &contact, JOIN_ATTACH_WAIT).await {
                     Ok(path) => {
@@ -1390,7 +1391,7 @@ fn spawn_joined_link(
             let held: Vec<JoinedChannel> = channels.lock().clone();
             for c in held {
                 let track = channel_tracks.entry(c.id()).or_insert_with(|| {
-                    super::channel_link::ChannelTrack::new(c.initial_on, c.left.clone())
+                    super::channel_link::ChannelTrack::new(c.initial_on, c.life.clone())
                 });
                 super::channel_link::keep(
                     &node,
@@ -3163,7 +3164,7 @@ async fn control_session(
             let reply = super::channel::publish_op(&state.node, &request).await;
             if reply["gate"] == "passed" && reply.get("error").is_none() {
                 for c in state.channels.lock().iter() {
-                    if !c.left.load(Ordering::SeqCst) {
+                    if !c.life.is_left() {
                         super::channel_link::published(
                             &c.link,
                             request["channel"].as_str().unwrap_or_default(),
@@ -3230,9 +3231,15 @@ async fn control_session(
                         let held: Vec<JoinedChannel> = state.channels.lock().clone();
                         let mut unsubscribed = None;
                         for c in held {
-                            if c.link.lock().subscribed != Some(true)
-                                || c.left.swap(true, Ordering::SeqCst)
-                            {
+                            if c.life.mark_left() {
+                                continue;
+                            }
+                            // After any supervisor subscribe in flight
+                            // (CLINK-02). Not only the recorded flag: a pass
+                            // that sent its Subscribe and then saw the leave
+                            // did not record it (CLINK-02 review).
+                            let _ops = c.life.quiesce().await;
+                            if !c.life.may_hold_subscription(&c.link) {
                                 continue;
                             }
                             let acked = matches!(
@@ -3890,7 +3897,7 @@ pub async fn run_up(
         held_channels.push(JoinedChannel {
             cred,
             link: Arc::new(parking_lot::Mutex::new(link)),
-            left: Arc::new(AtomicBool::new(left)),
+            life: Arc::new(super::channel_link::ChannelLife::new(left)),
             publisher,
             source: ChannelSource::Join,
             initial_on: on,
@@ -3928,7 +3935,7 @@ pub async fn run_up(
         held_channels.push(JoinedChannel {
             cred,
             link: Arc::new(parking_lot::Mutex::new(link)),
-            left: Arc::new(AtomicBool::new(m.left_at().is_some())),
+            life: Arc::new(super::channel_link::ChannelLife::new(m.left_at().is_some())),
             publisher,
             source: ChannelSource::Standalone(channel_membership_key(m.invite())),
             initial_on: on,

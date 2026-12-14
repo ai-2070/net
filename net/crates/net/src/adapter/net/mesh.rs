@@ -2210,6 +2210,16 @@ struct RetainedChain {
     signatures_verified: AtomicBool,
 }
 
+/// Per-membership subscription generations, keyed like the roster pair
+/// `(node_id, channel_hash)`: a fresh value for every accepted Subscribe,
+/// token-gated or not. A cleanup that read the membership's generation
+/// before deciding to evict recognises a re-subscribe accepted after its
+/// check (CHAN-02).
+type SubscriptionGenerations = DashMap<(u64, ChannelHash), u64>;
+
+/// Source of [`SubscriptionGenerations`] values.
+static NEXT_SUBSCRIPTION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 impl RetainedChain {
     fn new(chain: TokenChain, grant_hash: ChannelHash) -> Self {
         Self {
@@ -2218,6 +2228,59 @@ impl RetainedChain {
             signatures_verified: AtomicBool::new(false),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs once, on the evicting thread, just before
+    /// [`evict_subscription_unless_replaced`] takes the membership fence.
+    static BEFORE_SUBSCRIBER_EVICT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Evict `node_id`'s subscription to `channel_id` — the AuthGuard grant,
+/// the roster entry and the retained chain — unless the membership was
+/// replaced after the re-check that decided to evict it (CHAN-02).
+///
+/// The sweep and the publish-time re-check decide from what they read,
+/// then evict. A re-subscribe that is accepted in between installs a new
+/// chain, grant and roster entry, and an unconditional eviction erased
+/// all three: the renewed subscriber was acknowledged and then silently
+/// lost delivery. The eviction now runs under the membership's fence
+/// entry, which the Subscribe path decides and applies under, and only
+/// if the membership's subscription generation is still the one the
+/// re-check read before it decided (`inspected`). Every accepted
+/// Subscribe gets a new generation, so this covers a cap-only
+/// re-subscribe as well as one that replaced a token chain (CHAN-02
+/// review). Returns whether it evicted.
+#[allow(clippy::too_many_arguments)]
+fn evict_subscription_unless_replaced(
+    node_id: u64,
+    channel_id: &ChannelId,
+    inspected: Option<u64>,
+    guard: &AuthGuard,
+    roster: &SubscriberRoster,
+    subscriber_chains: &DashMap<(u64, ChannelHash), RetainedChain>,
+    subscription_generations: &SubscriptionGenerations,
+    membership_fence: &DashMap<(u64, ChannelHash), MembershipFence>,
+) -> bool {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_SUBSCRIBER_EVICT.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    let name = channel_id.name();
+    let key = (node_id, name.hash());
+    // Held, not inserted: a vacant entry still holds the shard, which is
+    // what serialises this with `fenced_membership_op`.
+    let _membership = membership_fence.entry(key);
+    if subscription_generations.get(&key).map(|g| *g) != inspected {
+        return false;
+    }
+    guard.revoke_channel(subscriber_principal(node_id), name);
+    roster.remove(channel_id, node_id);
+    subscriber_chains.remove(&key);
+    subscription_generations.remove(&key);
+    true
 }
 
 /// Shared context for the packet dispatch loop.
@@ -3030,7 +3093,12 @@ struct DispatchCtx {
     /// arrived direct anns is a non-sequitur (`from_node ==
     /// ann.node_id` on the direct path, so there's only one peer
     /// that can produce one).
-    seen_announcements: Arc<DashMap<(u64, u64, bool), std::time::Instant>>,
+    ///
+    /// The direct axis carries the receiving session's id (DISC-04),
+    /// so the dedup is scoped to one incarnation of the origin: a
+    /// restarted origin on a new session, whose version counter starts
+    /// over, is not dropped as a repeat of its previous life.
+    seen_announcements: Arc<DashMap<AnnouncementDedupKey, std::time::Instant>>,
     /// The latest signature-verified announcement of each OTHER origin,
     /// as this node forwards it (hop count already incremented), so a peer
     /// that attaches later is not blind to what was flooded before it
@@ -3125,6 +3193,9 @@ struct DispatchCtx {
     /// gets the subscriber evicted without the peer re-presenting.
     /// Entries are dropped on unsubscribe / roster removal.
     subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>>,
+    /// The generation of every accepted subscription (CHAN-02); see
+    /// [`SubscriptionGenerations`].
+    subscription_generations: Arc<SubscriptionGenerations>,
     /// Per-packet authorization fast path. `authorize_subscribe`
     /// writes on success (via `allow_channel`) so the publish
     /// fan-out can use the bloom filter + verified cache to admit
@@ -5622,6 +5693,7 @@ const MEMBERSHIP_FENCE_MAX: usize = 4096;
 ///
 /// Pulled into a free fn (not a method) so the sweep loop can
 /// call it without capturing `&self` through the async closure.
+#[allow(clippy::too_many_arguments)]
 fn sweep_expired_subscribers(
     roster: &SubscriberRoster,
     guard: &AuthGuard,
@@ -5629,6 +5701,8 @@ fn sweep_expired_subscribers(
     peer_entity_ids: &DashMap<u64, EntityId>,
     channel_configs: Option<&Arc<ChannelConfigRegistry>>,
     subscriber_chains: &DashMap<(u64, ChannelHash), RetainedChain>,
+    subscription_generations: &SubscriptionGenerations,
+    membership_fence: &DashMap<(u64, ChannelHash), MembershipFence>,
 ) {
     let Some(configs) = channel_configs else {
         return;
@@ -5646,10 +5720,22 @@ fn sweep_expired_subscribers(
                 continue;
             };
             let cfg = &resolved.config;
+            // Read BEFORE anything the decision rests on (CHAN-02): a
+            // re-subscribe accepted after this read moves it.
+            let inspected = subscription_generations
+                .get(&(node_id, name.hash()))
+                .map(|g| *g);
             let evict = || {
-                guard.revoke_channel(subscriber_principal(node_id), name);
-                roster.remove(&channel_id, node_id);
-                subscriber_chains.remove(&(node_id, name.hash()));
+                evict_subscription_unless_replaced(
+                    node_id,
+                    &channel_id,
+                    inspected,
+                    guard,
+                    roster,
+                    subscriber_chains,
+                    subscription_generations,
+                    membership_fence,
+                )
             };
             // The structural re-check first (CPOL-01): cheap, and it is
             // the only check an open channel gets. Only pinned peers are
@@ -5669,7 +5755,9 @@ fn sweep_expired_subscribers(
                 group.as_ref().map(|g| g.as_str()),
                 admitted_grant,
             ) {
-                evict();
+                if !evict() {
+                    continue;
+                }
                 tracing::debug!(
                     node_id = format!("{:#x}", node_id),
                     channel = name.as_str(),
@@ -5706,8 +5794,7 @@ fn sweep_expired_subscribers(
                 .is_some_and(|r| {
                     cfg.reverify_subscribe(&r.chain, &entity_id, r.grant_hash, revocation, skew)
                 });
-            if !authorized {
-                evict();
+            if !authorized && evict() {
                 tracing::debug!(
                     node_id = format!("{:#x}", node_id),
                     channel = name.as_str(),
@@ -5748,6 +5835,22 @@ const MAX_HOPS: u8 = 16;
 /// would emit heat per chunk, but in practice a node's working
 /// set is well under this bound).
 const MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE: usize = 256;
+
+/// The most bytes of blob-heat tags this node itself announces
+/// (DISC-01): the announcement rides one packet, and 256 heat tags
+/// (about 80 bytes each) would be some 20 KB, which no peer can receive.
+/// The blob-heat paths keep the hottest tags that fit; the rest of the
+/// packet stays for everything else the node announces.
+#[cfg(feature = "dataforts")]
+const MAX_BLOB_HEAT_TAG_BYTES: usize = 4 * 1024;
+
+/// Room a forwarder needs beyond the origin's signed bytes: the
+/// serialized `"hop_count":N,` field it adds (at most 16 bytes of JSON).
+const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
+
+/// The largest signed capability announcement this node publishes: one
+/// unfragmented event, less the forwarding headroom (DISC-01).
+const MAX_ANNOUNCEMENT_WIRE_BYTES: usize = protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
 
 // `AddrInstallMode` used to live here, naming how `install_peer`
 // should touch `addr_to_node`. It is gone: the distinction it drew
@@ -11975,6 +12078,11 @@ fn tenant_of(peers: &DashMap<u64, PeerInfo>, node_id: u64) -> Option<super::rtc:
     peers.get(&node_id)?.admission.tenant()
 }
 
+/// The capability-announcement dedup key: `(origin, version, direct)`,
+/// where `direct` is `Some(session id)` for an announcement received
+/// directly from its origin and `None` for a forwarded one (DISC-04).
+type AnnouncementDedupKey = (u64, u64, Option<u64>);
+
 /// One announcement a hub holds for replay (see
 /// `MeshNode::relay_announcements`), with the tenant its origin was
 /// enrolled for when it was held.
@@ -14506,7 +14614,12 @@ pub struct MeshNode {
     /// arrived direct anns is a non-sequitur (`from_node ==
     /// ann.node_id` on the direct path, so there's only one peer
     /// that can produce one).
-    seen_announcements: Arc<DashMap<(u64, u64, bool), std::time::Instant>>,
+    ///
+    /// The direct axis carries the receiving session's id (DISC-04),
+    /// so the dedup is scoped to one incarnation of the origin: a
+    /// restarted origin on a new session, whose version counter starts
+    /// over, is not dropped as a repeat of its previous life.
+    seen_announcements: Arc<DashMap<AnnouncementDedupKey, std::time::Instant>>,
     /// The latest signature-verified announcement of each other origin,
     /// in its forwarded form, replayed to every newly attached peer
     /// (never refreshed: only while still unexpired by its origin's own
@@ -14998,6 +15111,8 @@ pub struct MeshNode {
     /// channel_hash)`. Shared with `MeshNode`; see the field of the
     /// same name there.
     subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>>,
+    /// Shared with `MeshNode`; see the field of the same name there.
+    subscription_generations: Arc<SubscriptionGenerations>,
     /// This node's own publish credentials, keyed by `channel_hash`.
     /// Installed via [`MeshNode::set_publish_chain`] for channels where
     /// the node's PUBLISH grant was *delegated* (owner → … → this node)
@@ -15546,6 +15661,8 @@ impl MeshNode {
         let subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>> =
             Arc::new(DashMap::new());
         let subscriber_chains_failure = subscriber_chains.clone();
+        let subscription_generations: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let subscription_generations_failure = subscription_generations.clone();
         // Hoisted out of the `Self { .. }` literal so the failure
         // closure — which runs before `Self` exists — can hold a clone
         // and evict a failed peer's entries.
@@ -15991,6 +16108,7 @@ impl MeshNode {
                     // with them.
                     capability_fold_failure.evict_node(node_id, "failure-detector");
                     if failure_applies() {
+                        subscription_generations_failure.retain(|(nid, _), _| *nid != node_id);
                         evict_failed_peer_channel_state(
                             node_id,
                             &subscriber_chains_failure,
@@ -16650,6 +16768,7 @@ impl MeshNode {
             session_id_to_node,
             token_cache: None,
             subscriber_chains,
+            subscription_generations,
             published_chains: Arc::new(DashMap::new()),
             auth_guard: Arc::new(AuthGuard::new()),
             unregistered_warned: Arc::new(AtomicBool::new(false)),
@@ -29474,6 +29593,8 @@ impl MeshNode {
     /// Interval from `config.capability_gc_interval` (default 60s).
     fn spawn_capability_gc_loop(&self) -> JoinHandle<()> {
         let seen = self.seen_announcements.clone();
+        // DISC-03: expired held announcements go on the same cadence.
+        let relay_announcements = self.relay_announcements.clone();
         // §9 — the scoped-discovery store had NO periodic sweep. `sweep_expired`
         // existed but its only non-test caller was the at-capacity branch of
         // `ingest`, so on a node that was merely idle (or below capacity) it
@@ -29525,6 +29646,7 @@ impl MeshNode {
                 tokio::select! {
                     _ = tick.tick() => {
                         seen.retain(|_, instant| instant.elapsed() < dedup_retention);
+                        Self::prune_expired_relay_announcements(&relay_announcements);
                         let now_secs = super::behavior::org::current_timestamp();
                         // Through the centralized gated commit so a sweep that
                         // drops a live record wakes any consumer, serialized with
@@ -30157,6 +30279,8 @@ impl MeshNode {
         let peer_entity_ids = self.peer_entity_ids.clone();
         let channel_configs = self.channel_configs.clone();
         let subscriber_chains = self.subscriber_chains.clone();
+        let subscription_generations = self.subscription_generations.clone();
+        let membership_fence = self.membership_fence.clone();
         let interval = self.config.token_sweep_interval;
         let shutdown = self.shutdown.clone();
         let shutdown_notify = self.shutdown_notify.clone();
@@ -30189,6 +30313,8 @@ impl MeshNode {
                             &peer_entity_ids,
                             channel_configs.as_ref(),
                             &subscriber_chains,
+                            &subscription_generations,
+                            &membership_fence,
                         );
                     }
                     _ = shutdown_notify.notified() => break,
@@ -30372,6 +30498,7 @@ impl MeshNode {
             session_id_to_node: self.session_id_to_node.clone(),
             token_cache: self.token_cache.clone(),
             subscriber_chains: self.subscriber_chains.clone(),
+            subscription_generations: self.subscription_generations.clone(),
             auth_guard: self.auth_guard.clone(),
             auth_failures: self.auth_failures.clone(),
             #[cfg(feature = "webrtc")]
@@ -39427,6 +39554,7 @@ impl MeshNode {
                     // Drop the retained subscribe chain so it can't be
                     // re-validated by the sweep and doesn't leak memory.
                     ctx.subscriber_chains.remove(&(from_node, id.hash()));
+                    ctx.subscription_generations.remove(&(from_node, id.hash()));
                     ctx.roster.remove(&id, from_node);
                     (true, ())
                 });
@@ -40965,7 +41093,17 @@ impl MeshNode {
                     // admission's rowless branches read back as the
                     // refused request) and pushed it upstream
                     // anyway.
-                    let branch_demands: Vec<(u64, Duration)> = registration
+                    //
+                    // SENSE-05: the Leader row's lifetime is the SHARED
+                    // demand's — the latest absolute expiry among the
+                    // consumer rows on the branch — not the registering
+                    // consumer's own ttl. Overwriting it with each
+                    // registrant's ttl let a short-lived consumer cut a
+                    // longer-lived one's demand short: the row expired
+                    // with the short consumer, provider emissions stopped,
+                    // and the long-lived consumer read Unknown until its
+                    // next refresh.
+                    let branch_demands: Vec<(u64, Duration, Duration)> = registration
                         .admitted_branches
                         .iter()
                         .filter_map(|provider| {
@@ -40973,11 +41111,18 @@ impl MeshNode {
                                 registration.interest.clone(),
                                 *provider,
                             );
-                            leader
+                            let strictest = leader.relay.table.aggregate(&branch, now)?;
+                            let shared_ttl = leader
                                 .relay
                                 .table
-                                .aggregate(&branch, now)
-                                .map(|strictest| (*provider, strictest))
+                                .downstreams(&branch, now)
+                                .into_iter()
+                                .filter_map(|downstream| {
+                                    leader.relay.table.downstream_entry(&branch, downstream)
+                                })
+                                .map(|row| row.expires_at.saturating_duration_since(now))
+                                .max()?;
+                            Some((*provider, strictest, shared_ttl))
                         })
                         .collect();
                     // Piece-3: the interest's admitted seed carries the authority
@@ -40997,8 +41142,9 @@ impl MeshNode {
                     let Ok(spec) = frame.validated_spec(&ctx.sensing_counters) else {
                         return;
                     };
-                    let ttl = (*soft_state_ttl).min(ctx.sensing_interest_ttl);
-                    for (provider, strictest_demand) in branch_demands {
+                    let _ = soft_state_ttl;
+                    for (provider, strictest_demand, shared_ttl) in branch_demands {
+                        let ttl = shared_ttl.min(ctx.sensing_interest_ttl);
                         let key = sensing::ProviderInterestKey::new(
                             registration.interest.clone(),
                             provider,
@@ -45995,8 +46141,21 @@ impl MeshNode {
         // the direct path is a distinct key processed exactly once.
         // Insert happens AFTER validation so a malformed
         // announcement doesn't poison the cache.
+        //
+        // DISC-04: the direct key is scoped to the session it arrived
+        // on. An origin that restarts under the same identity starts its
+        // version counter over on a NEW session; keyed by `is_direct`
+        // alone, its fresh announcements collided with the previous
+        // incarnation's and were dropped until an unseen version or the
+        // dedup retention expired. Forwarded replay protection is
+        // unchanged.
         let is_direct = ann.hop_count == 0;
-        let dedup_key = (ann.node_id, ann.version, is_direct);
+        let direct_session = is_direct.then(|| {
+            ctx.peers
+                .get(&from_node)
+                .map_or(0, |peer| peer.value().session.session_id())
+        });
+        let dedup_key = (ann.node_id, ann.version, direct_session);
         if ctx.seen_announcements.contains_key(&dedup_key) {
             return;
         }
@@ -46262,7 +46421,21 @@ impl MeshNode {
                 };
                 match ctx.relay_announcements.entry(ann.node_id) {
                     dashmap::mapref::entry::Entry::Occupied(mut held) => {
-                        if held.get().ann.version < held_ann.ann.version {
+                        // DISC-03: an expired record never blocks its
+                        // replacement. An origin that restarted counts
+                        // versions from the start again; requiring an
+                        // increase over a record that had already expired
+                        // kept replaying nothing (the record is filtered
+                        // as expired) while refusing every fresh,
+                        // lower-numbered announcement. Only a NEWER one
+                        // by its signed timestamp, though: a delayed,
+                        // superseded announcement with a long ttl is not
+                        // a restart and must not take the slot.
+                        let held_ann_ref = &held.get().ann;
+                        if held_ann_ref.version < held_ann.ann.version
+                            || (held_ann_ref.is_expired()
+                                && held_ann.ann.timestamp_ns > held_ann_ref.timestamp_ns)
+                        {
                             held.insert(held_ann);
                         }
                     }
@@ -46631,6 +46804,13 @@ impl MeshNode {
         }
     }
 
+    /// Drop every held announcement that has expired (DISC-03): replay
+    /// already skips them, so keeping them only kept their version
+    /// high-water and their memory for churned origins.
+    fn prune_expired_relay_announcements(relay: &DashMap<u64, HeldAnnouncement>) {
+        relay.retain(|_, held| !held.ann.is_expired());
+    }
+
     async fn replay_relay_announcements_once(
         peer: u64,
         relay: &DashMap<u64, HeldAnnouncement>,
@@ -46641,6 +46821,7 @@ impl MeshNode {
         // enrolled for another — nor to a session not enrolled YET
         // (`announcement_may_reach`). The origin's tenant is the one
         // recorded when it was held, falling back to a live lookup.
+        Self::prune_expired_relay_announcements(relay);
         #[cfg(feature = "webrtc")]
         let Some(recipient_admission) = peers.get(&peer).map(|p| p.admission) else {
             return;
@@ -48343,6 +48524,12 @@ impl MeshNode {
                 crate::adapter::net::channel::QueueGroupName::new(name),
             ),
         };
+        // A new generation for this membership (CHAN-02): a cleanup
+        // that read the previous one will not evict this subscription.
+        ctx.subscription_generations.insert(
+            (from_node, id.hash()),
+            NEXT_SUBSCRIPTION_GENERATION.fetch_add(1, Ordering::Relaxed),
+        );
         ctx.roster.add_with_mode(id, from_node, mode);
     }
 
@@ -48746,11 +48933,17 @@ impl MeshNode {
         // this filter with no alternate-member retry, so a denied peer
         // left rostered would keep taking its group's copy (see the
         // chain-failure arm below).
-        let evict = |peer_id: u64| {
-            auth_guard.revoke_channel(subscriber_principal(peer_id), &channel_name);
-            self.roster
-                .remove(&ChannelId::new(channel_name.clone()), peer_id);
-            self.subscriber_chains.remove(&(peer_id, channel_hash));
+        let evict = |peer_id: u64, inspected: Option<u64>| {
+            evict_subscription_unless_replaced(
+                peer_id,
+                publisher.channel(),
+                inspected,
+                &auth_guard,
+                &self.roster,
+                &self.subscriber_chains,
+                &self.subscription_generations,
+                &self.membership_fence,
+            );
         };
         subscribers.retain(|peer_id| {
             // (1) Subnet visibility. Cheap check first — a peer in
@@ -48790,6 +48983,17 @@ impl MeshNode {
             if !admitted {
                 return false;
             }
+            // The membership's generation, read BEFORE anything an
+            // eviction below rests on (CHAN-02): a re-subscribe accepted
+            // after this read moves it, and the eviction then spares it.
+            // Only channels that can evict here pay the lookup.
+            let inspected = if policy_recheck {
+                self.subscription_generations
+                    .get(&(*peer_id, channel_hash))
+                    .map(|g| *g)
+            } else {
+                None
+            };
             // (2b) The current admission policy (CPOL-01). An origin
             // binding, a restricted queue-group policy, or the hash a
             // retained grant must answer may all have changed since this
@@ -48824,7 +49028,7 @@ impl MeshNode {
                     group.as_ref().map(|g| g.as_str()),
                     admitted_grant,
                 ) {
-                    evict(*peer_id);
+                    evict(*peer_id, inspected);
                     return false;
                 }
             }
@@ -48843,10 +49047,9 @@ impl MeshNode {
             // the subscribe path and the periodic sweep.
             let entity = self.peer_entity_ids.get(peer_id).map(|e| e.value().clone());
             let chain_ok = match (entity, self.token_cache.as_ref(), cfg_snapshot.as_ref()) {
-                (Some(entity), Some(cache), Some(cfg)) => self
-                    .subscriber_chains
-                    .get(&(*peer_id, channel_hash))
-                    .is_some_and(|r| {
+                (Some(entity), Some(cache), Some(cfg)) => {
+                    let retained = self.subscriber_chains.get(&(*peer_id, channel_hash));
+                    retained.is_some_and(|r| {
                         let revocation = cache.revocation().as_ref();
                         let skew = cache.clock_skew_secs();
                         // Skip the per-link ed25519 verifies once they've
@@ -48884,7 +49087,8 @@ impl MeshNode {
                         } else {
                             false
                         }
-                    }),
+                    })
+                }
                 // Missing entity binding, no cache, or no channel
                 // config — treat as unauthorized. The subscribe path
                 // would have rejected this peer in the first place;
@@ -48909,7 +49113,7 @@ impl MeshNode {
                 // disables it outright. Dropping the roster entry here
                 // makes the denial self-clearing on the path that
                 // observed it.
-                evict(*peer_id);
+                evict(*peer_id, inspected);
                 return false;
             }
             true
@@ -48937,7 +49141,13 @@ impl MeshNode {
                 // Sequential; stop on first error. Concurrency isn't
                 // meaningful here because we'd be discarding in-flight
                 // results anyway.
+                //
+                // CHAN-03: `attempted` counts the sends actually started,
+                // as `PublishReport` documents — not every eligible
+                // recipient, most of which a fail-fast stop never tries.
+                report.attempted = 0;
                 for peer_id in &subscribers {
+                    report.attempted += 1;
                     match self
                         .publish_to_peer(*peer_id, channel_hash, stream_id, reliable, events)
                         .await
@@ -50223,10 +50433,54 @@ impl MeshNode {
 
     /// Whether announcing `base` fits the per-advertisement tag caps,
     /// both as published (the augmented public set) and as self-indexed
-    /// (with private services). Checked before anything is committed.
+    /// (with private services), and whether the signed announcement as
+    /// published fits one packet (DISC-01). Checked before anything is
+    /// committed, so a service registration that would make the next
+    /// announce unacceptable is refused at registration.
     fn check_announceable(&self, base: &CapabilitySet) -> Result<(), AdapterError> {
-        let (public, _) = self.augment_public_caps(base.clone());
-        self.check_augmented_announceable(&public)
+        let (public, reflex_snapshot) = self.augment_public_caps(base.clone());
+        self.check_augmented_announceable(&public)?;
+        #[cfg(not(feature = "nat-traversal"))]
+        let _ = reflex_snapshot;
+        // The announcement the next announce would publish, as closely as
+        // it can be rebuilt here: same fields, signed, at the next version.
+        let mut probe = CapabilityAnnouncement::new(
+            self.node_id,
+            self.identity.entity_id().clone(),
+            self.capability_version.load(Ordering::Relaxed) + 1,
+            public,
+        )
+        .with_ttl(300)
+        .with_owner_cert(self.owner_cert_for_emission());
+        #[cfg(feature = "nat-traversal")]
+        {
+            probe = probe.with_reflex_addr(reflex_snapshot);
+        }
+        if self.config.announce_noise_key {
+            probe = probe.with_noise_pubkey(Some(*self.public_key()));
+        }
+        #[cfg(feature = "webrtc")]
+        {
+            probe = self.with_rtc_announcement_fields(probe);
+        }
+        probe.sign(&self.identity);
+        Self::check_announcement_fits(&probe)
+    }
+
+    /// Refuse an announcement whose signed wire form a peer could not
+    /// receive in one packet, or could not forward once a hop count is
+    /// added (DISC-01). Capability announcements are not fragmented.
+    fn check_announcement_fits(ann: &CapabilityAnnouncement) -> Result<(), AdapterError> {
+        let wire = ann.to_bytes().len();
+        let limit = MAX_ANNOUNCEMENT_WIRE_BYTES;
+        if wire > limit {
+            return Err(AdapterError::Connection(format!(
+                "announce: published capability set refused, nothing was changed: the signed \
+                 announcement is {wire} bytes and one packet carries at most {limit} \
+                 (capability announcements are not fragmented; shrink its tags or metadata)"
+            )));
+        }
+        Ok(())
     }
 
     /// [`Self::check_announceable`] for an already augmented public set.
@@ -50420,6 +50674,15 @@ impl MeshNode {
             if sign {
                 broadcast_ann.sign(&self.identity);
             }
+            // DISC-01: the whole announcement rides one unfragmented
+            // packet, and every receiver refuses an event above
+            // `MAX_EVENT_SIZE`. The tag and heat caps above bound the
+            // tags, not the bytes: a large metadata value or enough short
+            // tags made a signed announcement this node accepted, folded
+            // and reported `Ok` for, that no peer could ever receive.
+            // Measure the signed wire form (with room for the `hop_count`
+            // a forwarder adds) before anything is committed.
+            Self::check_announcement_fits(&broadcast_ann)?;
 
             // The SELF-FOLD announcement — the PUBLIC set plus owner-scoped AND
             // granted `nrpc:` tags. LOCAL ONLY: it feeds the self-fold so
@@ -51045,11 +51308,13 @@ impl MeshNode {
     }
 
     /// Keep at most `MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE` blob-heat tags in
-    /// `caps`: the hottest, ties broken by tag text so the choice is
-    /// deterministic. Peers refuse an announcement over the cap WHOLE
-    /// (`blob_heat_over_cap`), so a node tracking more hot blobs than
-    /// the cap advertises its hottest instead of disappearing from every
-    /// peer's fold (PR #1210 review).
+    /// `caps`, and at most `MAX_BLOB_HEAT_TAG_BYTES` of them: the hottest,
+    /// ties broken by tag text so the choice is deterministic. Peers
+    /// refuse an announcement over the cap WHOLE (`blob_heat_over_cap`),
+    /// so a node tracking more hot blobs than the cap advertises its
+    /// hottest instead of disappearing from every peer's fold (PR #1210
+    /// review); the byte bound keeps the announcement inside one packet
+    /// (DISC-01).
     #[cfg(feature = "dataforts")]
     fn trim_blob_heat_tags(caps: &mut CapabilitySet) {
         let rate_of = |body: &str| -> f64 {
@@ -51070,14 +51335,29 @@ impl MeshNode {
                 _ => None,
             })
             .collect();
-        if heat.len() <= MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE {
+        // Serialized as a JSON string in a list: the text plus quotes
+        // and a separator.
+        let wire_len = |tag: &Tag| tag.to_string().len() + 3;
+        if heat.len() <= MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE
+            && heat.iter().map(|(_, t)| wire_len(t)).sum::<usize>() <= MAX_BLOB_HEAT_TAG_BYTES
+        {
             return;
         }
         heat.sort_by(|(ra, ta), (rb, tb)| {
             rb.total_cmp(ra)
                 .then_with(|| ta.to_string().cmp(&tb.to_string()))
         });
-        for (_, tag) in heat.drain(MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE..) {
+        let mut used = 0usize;
+        let mut keep = 0usize;
+        for (_, tag) in &heat {
+            let len = wire_len(tag);
+            if keep == MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE || used + len > MAX_BLOB_HEAT_TAG_BYTES {
+                break;
+            }
+            used += len;
+            keep += 1;
+        }
+        for (_, tag) in heat.drain(keep..) {
             caps.tags.remove(&tag);
         }
     }
@@ -51875,6 +52155,26 @@ impl MeshNode {
         let stream_id = next_transfer_stream_id_to(self.node_id(), holder);
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(stream_id, holder, hash, tx);
+        // BLOB-02: the registration is owned by this call however it
+        // ends. Cleanup used to run only in the result and timeout arms,
+        // so a caller that dropped the future (discovery's 10 s probe
+        // timeout, shorter than the 15 s idle timeout, or any
+        // application timeout) left the pending buffer, its sender and
+        // the receive stream behind with nothing polling their timeout.
+        // Cancelling is idempotent and a no-op once the transfer settled.
+        struct PendingFetch<'a> {
+            engine: &'a super::dataforts::blob::transfer::BlobTransferEngine,
+            stream_id: u64,
+        }
+        impl Drop for PendingFetch<'_> {
+            fn drop(&mut self) {
+                self.engine.cancel_pending(self.stream_id);
+            }
+        }
+        let _pending = PendingFetch {
+            engine: &engine,
+            stream_id,
+        };
 
         // Open the receive stream RELIABLE up front so it tracks SACK and
         // NACKs lost sequences. The holder sends RELIABLE data; the
@@ -58359,10 +58659,10 @@ mod fold_publisher_helpers_tests {
         );
 
         let mut over = published.clone();
-        for i in 0..2u8 {
+        for i in 0..=MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE as u64 {
             over.tags.insert(Tag::Reserved {
                 prefix: "heat:".to_string(),
-                body: format!("blob:{:064x}=0.10", 0xABCD_0000u64 + i as u64),
+                body: format!("blob:{:064x}=0.10", 0xABCD_0000u64 + i),
             });
         }
         assert!(MeshNode::blob_heat_over_cap(&over));
@@ -58569,13 +58869,17 @@ mod fold_publisher_helpers_tests {
     #[cfg(feature = "cortex")]
     #[tokio::test]
     async fn serve_rpc_rolls_back_a_service_whose_tag_cannot_be_announced() {
-        use super::super::behavior::fold::MAX_CAPABILITY_TAGS;
         use super::super::mesh_rpc::ServeError;
         let node = build_node_for_test().await;
-        let full = MAX_CAPABILITY_TAGS - augmentation(&node);
-        node.announce_capabilities(tag_set("t-", full))
-            .await
-            .expect("exactly at the cap once augmented");
+        // A baseline padded to within a byte of the single-packet limit
+        // (DISC-01): it announces, and any `nrpc:` tag on top does not. The
+        // tag caps are no longer the binding bound — a full 8,192-tag set is
+        // far past one packet — so the boundary is found by size.
+        let padded = |len: usize| tag_set("t-", 4).with_metadata("pad", "p".repeat(len));
+        let mut pad = MAX_ANNOUNCEMENT_WIRE_BYTES;
+        while node.announce_capabilities(padded(pad)).await.is_err() {
+            pad -= 1;
+        }
 
         match node.serve_rpc("over", Arc::new(NoopRpc)) {
             Err(ServeError::CapabilityRefused(_)) => {}
@@ -58598,7 +58902,7 @@ mod fold_publisher_helpers_tests {
         ));
 
         // With room made, the same service registers.
-        node.announce_capabilities(tag_set("t-", full - 1))
+        node.announce_capabilities(padded(pad - 64))
             .await
             .expect("smaller baseline");
         let _handle = node.serve_rpc("over", Arc::new(NoopRpc)).expect("fits now");
@@ -58759,6 +59063,70 @@ mod fold_publisher_helpers_tests {
             .expect_err("the published set fits; the self-indexed one does not");
         assert!(err.to_string().contains("self-indexed"), "{err}");
         assert_eq!(announce_state(&node), before, "nothing changed");
+    }
+
+    /// CHAN-03: a fail-fast publish that stops at its first failed send
+    /// reports only the sends it started as attempted.
+    #[tokio::test]
+    async fn fail_fast_reports_only_the_sends_it_attempted() {
+        use crate::adapter::net::channel::{OnFailure, PublishConfig};
+        let node = build_node_for_test().await;
+        let name = ChannelName::new("chan03.failfast").unwrap();
+        let channel = ChannelId::new(name.clone());
+        // Three rostered, admitted subscribers with no session: every
+        // send fails.
+        for peer in [0xC3_01u64, 0xC3_02, 0xC3_03] {
+            node.roster.add(channel.clone(), peer);
+            node.auth_guard
+                .allow_channel(subscriber_principal(peer), &name);
+        }
+        let publisher = node.channel_publisher(
+            name,
+            PublishConfig::default().with_on_failure(OnFailure::FailFast),
+        );
+        let report = node
+            .publish(&publisher, Bytes::from_static(b"x"))
+            .await
+            .expect("fail-fast returns its partial report");
+        assert_eq!(report.errors.len(), 1, "it stopped at the first failure");
+        assert_eq!(report.attempted, 1, "only one send was started");
+        assert_eq!(report.delivered, 0);
+    }
+
+    /// DISC-01: an announcement whose signed wire form exceeds the
+    /// single-packet event limit is refused before anything is committed;
+    /// one that fits is published.
+    #[tokio::test]
+    async fn an_announcement_over_the_packet_limit_is_refused() {
+        let node = build_node_for_test().await;
+        let big = CapabilitySet::new()
+            .add_tag("fits")
+            .with_metadata("blob", "x".repeat(9_000));
+        let err = node
+            .announce_capabilities(big)
+            .await
+            .expect_err("a 9 KB metadata value cannot ride one packet");
+        assert!(err.to_string().contains("one packet carries"), "{err}");
+        assert!(
+            node.user_caps_snapshot().tags.is_empty(),
+            "the refused set did not become the baseline"
+        );
+        assert!(
+            node.capability_fold
+                .with_state(|s| s.keys_for(node.node_id()).is_none()),
+            "nothing was self-folded"
+        );
+
+        let small = CapabilitySet::new()
+            .add_tag("fits")
+            .with_metadata("blob", "x".repeat(1_000));
+        node.announce_capabilities(small)
+            .await
+            .expect("an announcement that fits is published");
+        let bytes = node
+            .announcement_bytes_for_send_for_test()
+            .expect("published");
+        assert!(bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
     }
 
     /// Slice 6: a local producer gets a meaningful refusal for an
@@ -62238,7 +62606,17 @@ mod chain_helper_tests {
         let mut trimmed = caps.clone();
         MeshNode::trim_blob_heat_tags(&mut trimmed);
         assert!(!MeshNode::blob_heat_over_cap(&trimmed));
-        assert_eq!(trimmed.tags.len(), MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE + 1);
+        let heat_bytes: usize = trimmed
+            .tags
+            .iter()
+            .filter(|t| matches!(t, Tag::Reserved { .. }))
+            .map(|t| t.to_string().len() + 3)
+            .sum();
+        assert!(
+            heat_bytes <= MAX_BLOB_HEAT_TAG_BYTES,
+            "{heat_bytes} bytes of heat tags kept (DISC-01)"
+        );
+        assert!(trimmed.tags.len() > 1, "the hottest are kept");
         assert!(trimmed.has_tag("gpu"), "non-heat tags untouched");
         let rate = |t: &Tag| match t {
             Tag::Reserved { body, .. } => body.rsplit_once('=').unwrap().1.parse::<f64>().unwrap(),
@@ -71678,6 +72056,144 @@ mod identity_readiness_tests {
         );
     }
 
+    /// DISC-03: an expired held announcement does not keep its version
+    /// high-water — a fresh, lower-numbered announcement from a
+    /// restarted origin replaces it — and the prune drops expired
+    /// records outright.
+    #[tokio::test]
+    async fn an_expired_held_announcement_yields_to_a_lower_version() {
+        use super::super::behavior::capability::{CapabilityAnnouncement, CapabilitySet};
+        let (node, _root) = publisher().await;
+        let ctx = node.dispatch_ctx();
+        let origin = EntityKeypair::generate();
+        let peer = origin.node_id();
+        install_incarnation(&node, peer, 0xD15C);
+
+        let mut stale = CapabilityAnnouncement::new(
+            peer,
+            origin.entity_id().clone(),
+            100,
+            CapabilitySet::new().add_tag("old"),
+        )
+        .with_ttl(1);
+        stale.timestamp_ns = stale.timestamp_ns.saturating_sub(10_000_000_000);
+        stale.sign(&origin);
+        assert!(stale.is_expired());
+        node.relay_announcements.insert(
+            peer,
+            HeldAnnouncement {
+                ann: stale,
+                #[cfg(feature = "webrtc")]
+                tenant: None,
+            },
+        );
+
+        let mut fresh = CapabilityAnnouncement::new(
+            peer,
+            origin.entity_id().clone(),
+            5,
+            CapabilitySet::new().add_tag("new"),
+        )
+        .with_ttl(300);
+        fresh.sign(&origin);
+        MeshNode::handle_capability_announcement(&fresh.to_bytes(), peer, &ctx);
+        assert_eq!(
+            node.relay_announcements.get(&peer).map(|h| h.ann.version),
+            Some(5),
+            "the restarted origin's announcement replaces the expired record"
+        );
+
+        let other = EntityKeypair::generate();
+        let mut gone = CapabilityAnnouncement::new(
+            other.node_id(),
+            other.entity_id().clone(),
+            3,
+            CapabilitySet::new(),
+        )
+        .with_ttl(1);
+        gone.timestamp_ns = gone.timestamp_ns.saturating_sub(10_000_000_000);
+        node.relay_announcements.insert(
+            other.node_id(),
+            HeldAnnouncement {
+                ann: gone,
+                #[cfg(feature = "webrtc")]
+                tenant: None,
+            },
+        );
+        MeshNode::prune_expired_relay_announcements(&node.relay_announcements);
+        assert!(node.relay_announcements.get(&other.node_id()).is_none());
+        assert!(node.relay_announcements.get(&peer).is_some());
+
+        // A delayed, superseded announcement — lower version, OLDER
+        // signed timestamp, still within its own long ttl — does not take
+        // the slot from an expired record (review): it is not a restart.
+        let fresh_ts = node
+            .relay_announcements
+            .get(&peer)
+            .map(|h| h.ann.timestamp_ns)
+            .unwrap();
+        if let Some(mut held) = node.relay_announcements.get_mut(&peer) {
+            held.ann.ttl_secs = 1;
+            held.ann.timestamp_ns = fresh_ts.saturating_sub(10_000_000_000);
+        }
+        let mut delayed = CapabilityAnnouncement::new(
+            peer,
+            origin.entity_id().clone(),
+            3,
+            CapabilitySet::new().add_tag("superseded"),
+        )
+        .with_ttl(3_600);
+        delayed.timestamp_ns = fresh_ts.saturating_sub(20_000_000_000);
+        delayed.sign(&origin);
+        MeshNode::handle_capability_announcement(&delayed.to_bytes(), peer, &ctx);
+        assert_eq!(
+            node.relay_announcements.get(&peer).map(|h| h.ann.version),
+            Some(5),
+            "an older announcement is not mistaken for a restart"
+        );
+    }
+
+    /// DISC-04: an origin that restarts on a new session and re-announces
+    /// a version its previous incarnation already used is processed, not
+    /// dropped as a duplicate: its identity is pinned again.
+    #[tokio::test]
+    async fn a_restarted_origin_on_a_new_session_is_not_deduplicated() {
+        use super::super::behavior::capability::{CapabilityAnnouncement, CapabilitySet};
+        let (node, _root) = publisher().await;
+        let ctx = node.dispatch_ctx();
+        let origin = EntityKeypair::generate();
+        let peer = origin.node_id();
+        let announce = |tag: &str| {
+            let mut ann = CapabilityAnnouncement::new(
+                peer,
+                origin.entity_id().clone(),
+                1,
+                CapabilitySet::new().add_tag(tag),
+            )
+            .with_ttl(300);
+            ann.sign(&origin);
+            MeshNode::handle_capability_announcement(&ann.to_bytes(), peer, &ctx);
+        };
+
+        install_incarnation(&node, peer, 0xD150_0001);
+        announce("first-life");
+        assert!(node.peer_entity_ids.get(&peer).is_some(), "pinned");
+
+        // Failure cleanup drops the pin; the origin restarts on a new
+        // session, its version counter back at 1.
+        node.peer_entity_ids.remove(&peer);
+        install_incarnation(&node, peer, 0xD150_0002);
+        announce("second-life");
+        assert!(
+            node.peer_entity_ids.get(&peer).is_some(),
+            "the new incarnation's announcement was processed"
+        );
+        // A copy on the SAME session is still a duplicate.
+        assert!(node
+            .seen_announcements
+            .contains_key(&(peer, 1, Some(0xD150_0002))));
+    }
+
     /// cubic, PR #1210: a blob-heat flood past the per-announce cap is
     /// refused before ANY side effect of the inbound handler, not after
     /// the TOFU pin, the dedup cache and the forward already ran. The same
@@ -71709,7 +72225,9 @@ mod identity_readiness_tests {
         let (over, v) = announce(MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE + 1, 1);
         assert!(node.peer_entity_ids.get(&over).is_none(), "no TOFU pin");
         assert!(
-            !node.seen_announcements.contains_key(&(over, v, true)),
+            !node
+                .seen_announcements
+                .contains_key(&(over, v, Some(0xB10B + v))),
             "no dedup-cache entry"
         );
         assert!(
@@ -72447,6 +72965,8 @@ mod cpol01_sweep_tests {
             &peers,
             Some(&configs),
             &DashMap::new(),
+            &DashMap::new(),
+            &DashMap::new(),
         );
 
         assert!(!roster.is_subscribed(other_node, &channel));
@@ -72456,6 +72976,239 @@ mod cpol01_sweep_tests {
             "the binding admits the owner — it stays"
         );
         assert!(guard.is_authorized_full(subscriber_principal(owner_node), &name));
+    }
+}
+
+/// CHAN-02: an eviction decided on a stale chain spares the replacement a
+/// re-subscribe installed after that decision.
+#[cfg(test)]
+mod chan02_stale_eviction_tests {
+    use super::*;
+    use crate::adapter::net::channel::ChannelConfig;
+    use crate::adapter::net::identity::EntityKeypair;
+
+    #[test]
+    fn sweep_eviction_spares_a_replacement_accepted_after_its_check() {
+        let subscriber = EntityKeypair::generate();
+        let root = EntityKeypair::generate();
+        let stale_root = EntityKeypair::generate();
+        let name = ChannelName::new("svc.chan02.renewed").unwrap();
+        let channel = ChannelId::new(name.clone());
+        let hash = name.hash();
+        let node = 7u64;
+        let chain_from = |issuer: &EntityKeypair| {
+            TokenChain::single(PermissionToken::issue(
+                issuer,
+                subscriber.entity_id().clone(),
+                TokenScope::SUBSCRIBE,
+                hash,
+                3600,
+                0,
+            ))
+        };
+
+        let roster = Arc::new(SubscriberRoster::new());
+        let guard = Arc::new(AuthGuard::new());
+        let chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>> = Arc::new(DashMap::new());
+        let gens: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let peers = DashMap::new();
+        peers.insert(node, subscriber.entity_id().clone());
+        let configs = Arc::new(ChannelConfigRegistry::new());
+        configs.insert(
+            ChannelConfig::new(channel.clone()).with_token_roots(vec![root.entity_id().clone()]),
+        );
+        let cache = Arc::new(TokenCache::new());
+
+        // The retained chain no longer verifies (its root is not trusted),
+        // so the sweep decides to evict.
+        chains.insert(
+            (node, hash),
+            RetainedChain::new(chain_from(&stale_root), hash),
+        );
+        roster.add(channel.clone(), node);
+        guard.allow_channel(subscriber_principal(node), &name);
+        gens.insert((node, hash), 1);
+
+        // Between that decision and the eviction, a valid re-subscribe is
+        // accepted: new chain, grant, roster entry and generation.
+        let replacement = RetainedChain::new(chain_from(&root), hash);
+        {
+            let (roster, guard, chains, gens, channel, name) = (
+                roster.clone(),
+                guard.clone(),
+                chains.clone(),
+                gens.clone(),
+                channel.clone(),
+                name.clone(),
+            );
+            BEFORE_SUBSCRIBER_EVICT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    chains.insert((node, hash), replacement);
+                    gens.insert((node, hash), 2);
+                    guard.allow_channel(subscriber_principal(node), &name);
+                    roster.add(channel, node);
+                }))
+            });
+        }
+
+        sweep_expired_subscribers(
+            &roster,
+            &guard,
+            Some(&cache),
+            &peers,
+            Some(&configs),
+            &chains,
+            &gens,
+            &DashMap::new(),
+        );
+        assert!(
+            BEFORE_SUBSCRIBER_EVICT.with(|h| h.borrow().is_none()),
+            "precondition: the sweep reached the eviction"
+        );
+
+        assert!(
+            chains.get(&(node, hash)).is_some(),
+            "the replacement chain survives"
+        );
+        assert_eq!(gens.get(&(node, hash)).map(|g| *g), Some(2));
+        assert!(
+            roster.is_subscribed(node, &channel),
+            "the replacement stays rostered"
+        );
+        assert!(guard.is_authorized_full(subscriber_principal(node), &name));
+
+        // And the replacement is the valid one: a later sweep keeps it.
+        sweep_expired_subscribers(
+            &roster,
+            &guard,
+            Some(&cache),
+            &peers,
+            Some(&configs),
+            &chains,
+            &gens,
+            &DashMap::new(),
+        );
+        assert!(roster.is_subscribed(node, &channel));
+    }
+
+    #[test]
+    fn sweep_still_evicts_a_chain_that_was_not_replaced() {
+        let subscriber = EntityKeypair::generate();
+        let root = EntityKeypair::generate();
+        let stale_root = EntityKeypair::generate();
+        let name = ChannelName::new("svc.chan02.stale").unwrap();
+        let channel = ChannelId::new(name.clone());
+        let hash = name.hash();
+        let node = 8u64;
+        let roster = SubscriberRoster::new();
+        let guard = AuthGuard::new();
+        let chains = DashMap::new();
+        let peers = DashMap::new();
+        peers.insert(node, subscriber.entity_id().clone());
+        let configs = Arc::new(ChannelConfigRegistry::new());
+        configs.insert(
+            ChannelConfig::new(channel.clone()).with_token_roots(vec![root.entity_id().clone()]),
+        );
+        let stale = TokenChain::single(PermissionToken::issue(
+            &stale_root,
+            subscriber.entity_id().clone(),
+            TokenScope::SUBSCRIBE,
+            hash,
+            3600,
+            0,
+        ));
+        chains.insert((node, hash), RetainedChain::new(stale, hash));
+        roster.add(channel.clone(), node);
+        guard.allow_channel(subscriber_principal(node), &name);
+
+        let gens = DashMap::new();
+        gens.insert((node, hash), 1);
+        sweep_expired_subscribers(
+            &roster,
+            &guard,
+            Some(&Arc::new(TokenCache::new())),
+            &peers,
+            Some(&configs),
+            &chains,
+            &gens,
+            &DashMap::new(),
+        );
+        assert!(!roster.is_subscribed(node, &channel));
+        assert!(chains.get(&(node, hash)).is_none());
+        assert!(gens.get(&(node, hash)).is_none());
+        assert!(!guard.is_authorized_full(subscriber_principal(node), &name));
+    }
+
+    /// CHAN-02 review: a re-subscribe on a channel with no token gate
+    /// carries no chain, so the old chain-identity check could not see it.
+    /// The membership generation moves on every accepted Subscribe, so a
+    /// structural eviction decided before it spares it.
+    #[test]
+    fn a_structural_eviction_spares_a_cap_only_resubscribe() {
+        let subscriber = EntityKeypair::generate();
+        let name = ChannelName::new("svc.chan02.caponly").unwrap();
+        let channel = ChannelId::new(name.clone());
+        let hash = name.hash();
+        let node = 9u64;
+        let roster = Arc::new(SubscriberRoster::new());
+        let guard = Arc::new(AuthGuard::new());
+        let chains: DashMap<(u64, ChannelHash), RetainedChain> = DashMap::new();
+        let gens: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let peers = DashMap::new();
+        peers.insert(node, subscriber.entity_id().clone());
+        let configs = Arc::new(ChannelConfigRegistry::new());
+        // Queue groups are now refused, so the sweep decides to evict the
+        // peer's queue-group membership.
+        configs.insert(
+            ChannelConfig::new(channel.clone()).with_queue_group_policy(QueueGroupPolicy::Deny),
+        );
+        roster.add_with_mode(
+            channel.clone(),
+            node,
+            SubscriptionMode::QueueGroup(crate::adapter::net::channel::QueueGroupName::new(
+                "workers",
+            )),
+        );
+        guard.allow_channel(subscriber_principal(node), &name);
+        gens.insert((node, hash), 1);
+
+        // Before it evicts, the peer re-subscribes as a broadcast
+        // subscriber, which the policy admits.
+        {
+            let (roster, guard, gens, channel, name) = (
+                roster.clone(),
+                guard.clone(),
+                gens.clone(),
+                channel.clone(),
+                name.clone(),
+            );
+            BEFORE_SUBSCRIBER_EVICT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    gens.insert((node, hash), 2);
+                    guard.allow_channel(subscriber_principal(node), &name);
+                    roster.add_with_mode(channel, node, SubscriptionMode::Broadcast);
+                }))
+            });
+        }
+        sweep_expired_subscribers(
+            &roster,
+            &guard,
+            None,
+            &peers,
+            Some(&configs),
+            &chains,
+            &gens,
+            &DashMap::new(),
+        );
+        assert!(
+            BEFORE_SUBSCRIBER_EVICT.with(|h| h.borrow().is_none()),
+            "precondition: the sweep reached the eviction"
+        );
+        assert!(
+            roster.is_subscribed(node, &channel),
+            "the acknowledged re-subscribe keeps its membership"
+        );
+        assert!(guard.is_authorized_full(subscriber_principal(node), &name));
     }
 }
 
