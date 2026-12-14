@@ -118,6 +118,11 @@ pub struct GangRequest<'a> {
 /// off and retry until `deadline_us`. Returns the claimed island, or
 /// [`ScheduleError::Backpressure`] when nothing could be secured in
 /// time.
+///
+/// Like [`acquire_gang`], the deadline bounds the retries, not
+/// success: the first round always runs, so free capacity is claimed
+/// even when `deadline_us` has already passed (BUG_AUDIT_2026_11_14
+/// GANG-13).
 pub fn schedule_single(
     scheduler: &mut GangScheduler,
     criteria: &MatchCriteria,
@@ -327,6 +332,32 @@ mod tests {
             fresh(),
             current_timestamp_micros,
             |_| {},
+        )
+        .unwrap();
+        assert_eq!(got, Scheduled::Single(0xA0));
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-13: the same contract as
+    /// `acquire_gang` — a deadline already past still gets one round,
+    /// and free capacity is claimed by it.
+    #[test]
+    fn schedule_single_with_a_past_deadline_still_claims_free_capacity() {
+        let caps = new_fold::<CapabilityFold>();
+        let topo = new_fold::<IslandTopologyFold>();
+        let res = new_fold::<ReservationFold>();
+        let kp = EntityKeypair::generate();
+        let node = kp.entity_id().node_id();
+        announce_capability(&caps, &kp, node);
+        announce_island(&topo, &kp, node, 0xA0);
+
+        let mut scheduler = GangScheduler::new(&caps, &topo, Claimant::new(&res, &kp, node));
+        let got = schedule_single(
+            &mut scheduler,
+            &criteria(),
+            60_000_000,
+            0,
+            current_timestamp_micros,
+            |_| panic!("one round must claim the free island"),
         )
         .unwrap();
         assert_eq!(got, Scheduled::Single(0xA0));
