@@ -1257,6 +1257,56 @@ describe('the lease is store machinery', () => {
     expect(notices).toEqual([{ v: 1, k: 'no', h: expect.any(String), code: 'closed' }]);
   });
 
+  it('closes a peer’s reply stream with its last handle, and serves it again on a fresh one (STORE-12)', async () => {
+    // Refused joins open a reply stream too: the refusal is sent on it.
+    const { net, time, host, joined } = wired({ authorize: request => request.peer !== OTHER_NODE });
+    const join = (node: string, key: string) =>
+      joinStore<Ship, Actions, Inputs>({
+        definition: ship,
+        transport: net.node(node),
+        host: HOST_NODE,
+        audience: ['crew'],
+        key,
+        maxEventBytes: MAX_EVENT_BYTES,
+        now: time.now,
+        schedule: time.schedule,
+      });
+    await joined.ready();
+    expect(net.liveStreams(HOST_NODE)).toBe(1);
+
+    // A peer that leaves: its stream goes with its handle.
+    await joined.close();
+    await flush(20);
+    expect(host.counts().handles).toBe(0);
+    expect(net.liveStreams(HOST_NODE)).toBe(0);
+
+    // The same peer comes back and is served on a new stream.
+    const back = join(CALLER_NODE, 'ada');
+    await back.ready();
+    host.setState({ ...FULL, hull: 2 });
+    await flush(20);
+    expect(back.getState().hull).toBe(2);
+    expect(net.liveStreams(HOST_NODE)).toBe(1);
+
+    // A refused peer: answered, then its stream goes.
+    const refused = join(OTHER_NODE, 'mallory');
+    await expect(refused.ready()).rejects.toMatchObject({ code: 'forbidden' });
+    await flush(20);
+    expect(net.liveStreams(HOST_NODE)).toBe(1);
+
+    // An expired peer: told why, THEN its stream goes.
+    const seen = net.notices(CALLER_NODE).length;
+    net.silence(CALLER_NODE);
+    time.advance(61_000);
+    await flush(20);
+    expect(host.counts().handles).toBe(0);
+    expect(net.notices(CALLER_NODE)).toHaveLength(seen + 1);
+    expect(net.liveStreams(HOST_NODE)).toBe(0);
+    await back.close();
+    await refused.close();
+    await host.close();
+  });
+
   it('sends the expiry notice only to the peer that held the handle', async () => {
     const { net, time, joined } = wired();
     const other = joinStore<Ship, Actions, Inputs>({

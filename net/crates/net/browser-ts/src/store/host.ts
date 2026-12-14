@@ -459,11 +459,25 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
    */
   const arrivesOn = new Map<string, string>();
   const stopPinPruning = owner.onMembership(() => {
+    // A peer's reply stream goes with its last handle (STORE-12) — a
+    // turn later, so the frame the departure itself provoked (an
+    // expiry notice, the answer to a `leave`) is already on its way
+    // and holds the stream until it is sent.
+    if (replies.size > 0) {
+      queueMicrotask(() => {
+        for (const peer of [...replies.keys()]) reclaimIfIdle(peer);
+      });
+    }
     if (arrivesOn.size === 0) return;
     const live = new Set(owner.peers());
     for (const peer of [...arrivesOn.keys()]) if (!live.has(peer)) arrivesOn.delete(peer);
   });
   const pendingReplies = new Map<string, Promise<TransportStream>>();
+  /**
+   * Emission chains running per peer: a peer's reply stream is not
+   * reclaimed while one is still sending on it (STORE-12).
+   */
+  const sending = new Map<string, number>();
   const dropped: Record<string, number> = {};
   let closed = false;
   /** The one teardown in flight, so a second `close()` joins it. */
@@ -541,8 +555,45 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
     await Promise.all([...byPeer.values()].map(frames => emitTo(frames)));
   }
 
+  /**
+   * Close the reply stream of a peer that holds no handle and has
+   * nothing in flight (STORE-12).
+   *
+   * One reply stream per peer is opened lazily and, before this, kept
+   * until the host closed. Handles, ledgers and leases are reclaimed
+   * when a peer leaves, is expired or is refused — but its stream, the
+   * native callbacks behind it and anything it buffered stayed, so a
+   * host serving players over time held one per peer it had EVER
+   * answered, refused joins included. A peer that comes back is served
+   * on a fresh one, opened as the first one was.
+   */
+  function reclaimIfIdle(peer: string): void {
+    if (closed || (sending.get(peer) ?? 0) > 0) return;
+    const stream = replies.get(peer);
+    if (stream === undefined || owner.peers().includes(peer)) return;
+    replies.delete(peer);
+    try {
+      stream.close();
+    } catch {
+      // Already gone; the point was not to leave it open.
+    }
+  }
+
   /** One recipient's frames, in order; a failure ends this chain only. */
   async function emitTo(frames: readonly Outbound[]): Promise<void> {
+    const peer = frames[0]!.peer;
+    sending.set(peer, (sending.get(peer) ?? 0) + 1);
+    try {
+      await sendInOrder(frames);
+    } finally {
+      const left = (sending.get(peer) ?? 1) - 1;
+      if (left > 0) sending.set(peer, left);
+      else sending.delete(peer);
+      reclaimIfIdle(peer);
+    }
+  }
+
+  async function sendInOrder(frames: readonly Outbound[]): Promise<void> {
     for (let i = 0; i < frames.length; i += 1) {
       if (closed) return;
       const frame = frames[i]!;
