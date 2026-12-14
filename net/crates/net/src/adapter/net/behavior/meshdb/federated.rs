@@ -863,41 +863,14 @@ fn stream_results_cancellable(
     Box::pin(stream)
 }
 
-/// Federated mirror of `executor::try_encode_join_key`. The
-/// two stay in lockstep by construction (key bytes are
-/// intentionally the same).
+/// The local executor's key encoder, so local and federated group
+/// and probe keys are byte-identical by construction rather than by
+/// a hand-kept copy.
 fn try_encode_join_key_federated(
     row: &ResultRow,
     mode: &super::planner::JoinKeyMode,
 ) -> Option<Vec<u8>> {
-    use super::planner::JoinKeyMode;
-    // Mirrors the local executor's `try_encode_join_key`,
-    // including the canonicalization of
-    // `Field("origin"|"seq"|"origin,seq")` to the matching
-    // row-intrinsic encoding. The two functions must produce
-    // byte-identical output for the same (row, mode) pair so
-    // local and federated probe tables cross-correlate.
-    match mode {
-        JoinKeyMode::Origin => Some(row.origin.to_le_bytes().to_vec()),
-        JoinKeyMode::Seq => Some(row.seq.0.to_le_bytes().to_vec()),
-        JoinKeyMode::OriginSeq => {
-            let mut v = Vec::with_capacity(16);
-            v.extend_from_slice(&row.origin.to_le_bytes());
-            v.extend_from_slice(&row.seq.0.to_le_bytes());
-            Some(v)
-        }
-        JoinKeyMode::Field(path) => match path.as_str() {
-            "origin" => Some(row.origin.to_le_bytes().to_vec()),
-            "seq" => Some(row.seq.0.to_le_bytes().to_vec()),
-            "origin,seq" => {
-                let mut v = Vec::with_capacity(16);
-                v.extend_from_slice(&row.origin.to_le_bytes());
-                v.extend_from_slice(&row.seq.0.to_le_bytes());
-                Some(v)
-            }
-            _ => super::row::extract_string_projection(row, path).map(String::into_bytes),
-        },
-    }
+    super::executor::try_encode_join_key(row, mode)
 }
 
 /// Translate a [`MeshDbResponse`] stream into the row stream

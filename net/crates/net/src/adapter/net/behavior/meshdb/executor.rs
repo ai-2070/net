@@ -1076,8 +1076,12 @@ fn build_hash_join_table_from_keyed(
 
 /// Try to extract the join key from a [`ResultRow`] under the
 /// given mode. `None` when `JoinKeyMode::Field` resolves to a
-/// missing key, a non-JSON payload, or a non-scalar leaf. Row-
-/// intrinsic modes never fail.
+/// missing key, an explicit JSON `null`, or a non-JSON payload: a
+/// NULL key matches nothing, not even another NULL
+/// (BUG_AUDIT_2026_11_14 MDB-05). Row-intrinsic modes never fail.
+///
+/// The federated executor calls this same function, so local and
+/// federated keys are byte-identical.
 ///
 /// `JoinKeyMode::Field("origin")` / `Field("seq")` /
 /// `Field("origin,seq")` canonicalize to the matching
@@ -1089,7 +1093,7 @@ fn build_hash_join_table_from_keyed(
 /// planner path that emitted `Field("origin")` directly would
 /// produce a probe table whose keys didn't cross-correlate
 /// with a sibling `JoinKeyMode::Origin` table.
-fn try_encode_join_key(row: &ResultRow, mode: &JoinKeyMode) -> Option<Vec<u8>> {
+pub(super) fn try_encode_join_key(row: &ResultRow, mode: &JoinKeyMode) -> Option<Vec<u8>> {
     match mode {
         JoinKeyMode::Origin => Some(row.origin.to_le_bytes().to_vec()),
         JoinKeyMode::Seq => Some(row.seq.0.to_le_bytes().to_vec()),
@@ -1108,7 +1112,7 @@ fn try_encode_join_key(row: &ResultRow, mode: &JoinKeyMode) -> Option<Vec<u8>> {
                 v.extend_from_slice(&row.seq.0.to_le_bytes());
                 Some(v)
             }
-            _ => super::row::extract_string_projection(row, path).map(String::into_bytes),
+            _ => super::row::extract_join_key_projection(row, path).map(String::into_bytes),
         },
     }
 }
@@ -2439,6 +2443,56 @@ mod tests {
             .find(|j| j.right.as_ref().map(|r| r.seq) == Some(SeqNum(9)))
             .expect("no-key right must be emitted");
         assert!(right_no_key.left.is_none());
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-05: an explicit JSON null is a NULL
+    // join key and matches nothing, not even another null. Pre-fix
+    // it keyed as the bytes `null`, so every null row on one side
+    // paired with every null row on the other. Under an outer join
+    // the null rows still appear, unmatched.
+    #[test]
+    fn explicit_null_join_keys_match_nothing() {
+        use crate::adapter::net::behavior::meshdb::planner::JoinKeyMode;
+        use crate::adapter::net::behavior::meshdb::query::{JoinKind, JoinedRowPayload};
+
+        let key_mode = JoinKeyMode::Field("k".to_string());
+        for strategy in [JoinStrategy::HashBroadcast, JoinStrategy::SortMerge] {
+            for kind in [
+                JoinKind::Inner,
+                JoinKind::LeftOuter,
+                JoinKind::RightOuter,
+                JoinKind::FullOuter,
+            ] {
+                let left = vec![
+                    json_row(0x100, 1, r#"{"k":null}"#),
+                    json_row(0x100, 2, r#"{"k":null}"#),
+                ];
+                let right = vec![json_row(0x200, 9, r#"{"k":null}"#)];
+                let out =
+                    join_rows(left, right, &key_mode, kind, strategy, "broadcast-hash").unwrap();
+                let decoded: Vec<JoinedRowPayload> = out
+                    .iter()
+                    .map(|r| postcard::from_bytes(&r.payload).unwrap())
+                    .collect();
+                assert!(
+                    decoded
+                        .iter()
+                        .all(|j| j.left.is_none() || j.right.is_none()),
+                    "{strategy:?} {kind:?}: a null key matched: {decoded:?}"
+                );
+                let expected = match kind {
+                    JoinKind::Inner => 0,
+                    JoinKind::LeftOuter => 2,
+                    JoinKind::RightOuter => 1,
+                    JoinKind::FullOuter => 3,
+                };
+                assert_eq!(
+                    decoded.len(),
+                    expected,
+                    "{strategy:?} {kind:?}: {decoded:?}"
+                );
+            }
+        }
     }
 
     // Sort-merge LeftOuter must preserve the no-key left but NOT

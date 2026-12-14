@@ -195,6 +195,23 @@ pub fn extract_string_projection(row: &ResultRow, path: &str) -> Option<String> 
     }
 }
 
+/// The join-key projection of the leaf at `path`: the same
+/// canonical form as [`extract_string_projection`], except that a
+/// JSON `null` leaf has no key (`None`), exactly like a missing one.
+/// A NULL join key matches nothing, not even another NULL, so two
+/// `{"k": null}` rows must not pair up (BUG_AUDIT_2026_11_14 MDB-05).
+/// Distinct-count keeps its own projection, where `null` is a value.
+pub(crate) fn extract_join_key_projection(row: &ResultRow, path: &str) -> Option<String> {
+    match path {
+        "origin" | "seq" => extract_string_projection(row, path),
+        _ => {
+            let value: serde_json::Value = serde_json::from_slice(&row.payload).ok()?;
+            let leaf = walk_json_path(&value, path)?;
+            (!leaf.is_null()).then(|| leaf.to_string())
+        }
+    }
+}
+
 fn extract_string_from_payload(payload: &[u8], path: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
     let leaf = walk_json_path(&value, path)?;
