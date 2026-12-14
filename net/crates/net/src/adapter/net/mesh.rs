@@ -54874,24 +54874,29 @@ impl MeshNode {
         routed.extend_from_slice(&routing.to_bytes());
         routed.extend_from_slice(&inner);
         if let Err(e) = self.sink.send(&routed, relay_addr).await {
-            self.pending_handshakes.remove(&pending_key);
+            // Cleanup is the `pending` guard's, which removes the entry only
+            // while it is still THIS attempt's (NHS-04).
             return Err(AdapterError::Connection(format!("send failed: {}", e)));
         }
 
         // Wait for the dispatch loop to complete msg2.
+        //
+        // Every exit leaves the cleanup to `pending`'s Drop, which removes
+        // the entry only while it is still this attempt's (NHS-04). By the
+        // time an error or a dropped channel reaches here, dispatch has
+        // already taken this attempt's entry, and another `connect_via` to
+        // the same peer may own the slot: an unconditional remove deleted
+        // that successor's Noise state and closed its result channel.
         let established =
             match tokio::time::timeout(self.config.handshake_timeout, &mut pending.rx).await {
                 Ok(Ok(Ok(k))) => k,
                 Ok(Ok(Err(e))) => {
-                    self.pending_handshakes.remove(&pending_key);
                     return Err(AdapterError::Fatal(format!("handshake failed: {}", e)));
                 }
                 Ok(Err(_)) => {
-                    self.pending_handshakes.remove(&pending_key);
                     return Err(AdapterError::Connection("handshake channel dropped".into()));
                 }
                 Err(_) => {
-                    self.pending_handshakes.remove(&pending_key);
                     return Err(AdapterError::Connection("handshake timeout".into()));
                 }
             };
@@ -62759,6 +62764,75 @@ mod routed_handshake_pending_tests {
         assert!(
             !node.pending_handshakes.contains_key(&key),
             "a completed initiation is consumed"
+        );
+    }
+
+    /// NHS-04: dispatch takes attempt A's pending entry and delivers
+    /// A's error; before A resumes, another `connect_via` to the same
+    /// peer registers C in the vacant slot. A's error branch removed
+    /// the slot by routing key alone, deleting C's Noise state and
+    /// closing C's result channel. Cleanup is now A's guard's, which
+    /// spares an entry that is not A's.
+    #[tokio::test]
+    async fn a_failed_routed_attempt_spares_its_successors_pending_state() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), MeshNodeConfig::new(addr, PSK))
+                .await
+                .expect("MeshNode::new"),
+        );
+        // A first hop that never answers.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = PeerAddr::Udp(silent.local_addr().unwrap());
+        let responder_static = StaticKeypair::generate();
+        let responder_pub = responder_static.public;
+        let key = routing_id(RESPONDER_ID);
+
+        let attempt = tokio::spawn({
+            let node = node.clone();
+            async move {
+                node.try_connect_via_once(relay, &responder_pub, RESPONDER_ID)
+                    .await
+            }
+        });
+        let registered = tokio::time::timeout(Duration::from_secs(5), async {
+            while !node.pending_handshakes.contains_key(&key) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert!(registered.is_ok(), "attempt A registers its pending entry");
+
+        // C takes the slot in the same step that hands A's entry back
+        // to "dispatch", which then fails A — so C is in place before A
+        // can run its cleanup.
+        let prologue = handshake_prologue(routing_id(node.node_id), key);
+        let c_noise =
+            NoiseHandshake::initiator_with_prologue(&PSK, &responder_pub, &prologue).unwrap();
+        let (c_tx, mut c_rx) = oneshot::channel();
+        let a_entry = node
+            .pending_handshakes
+            .insert(
+                key,
+                PendingHandshake {
+                    noise: c_noise,
+                    tx: c_tx,
+                },
+            )
+            .expect("A's entry was registered");
+        let _ = a_entry
+            .tx
+            .send(Err(CryptoError::Handshake("msg2 rejected".into())));
+
+        let a_result = attempt.await.unwrap();
+        assert!(a_result.is_err(), "A fails with its delivered error");
+        assert!(
+            node.pending_handshakes.contains_key(&key),
+            "A's cleanup must not remove its successor's pending state"
+        );
+        assert!(
+            matches!(c_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "C's result channel must stay open"
         );
     }
 }
