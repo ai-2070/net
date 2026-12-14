@@ -64,6 +64,11 @@ the README on why it is a sibling package rather than a sub-path.
   `replaced` now means an unsent value was dropped: before, every call
   after a name's first returned `replaced`. Values still waiting are
   dropped by `reconnect()` and `close()`.
+- **`reconnect()` starts its own retry clock.** A replica that had been
+  ready for more than ten seconds treated its resume as overdue on the
+  first tick, sent a fresh join, and lost its handle (and the action
+  ledger behind it). An unanswered resume is now re-asked ten seconds
+  after `reconnect()`, like any other transition.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

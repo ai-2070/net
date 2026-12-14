@@ -1558,6 +1558,34 @@ describe('audience and recovery over the transport', () => {
     expect(joined.getState()).toBe(installed);
     expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
   });
+
+  it('gives a reconnect its own clock, not the join’s long-expired one (STORE-08)', async () => {
+    // Ready for well past the assembly deadline, then the session is
+    // replaced. The resume's answer is slow; a tick before it lands
+    // must not read the JOIN's ask time, call the resume overdue and
+    // throw the handle away for a fresh join.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    time.advance(30_000);
+    await flush();
+    const joins = net.joins(HOST_NODE).length;
+
+    net.silence(HOST_NODE);
+    await joined.reconnect();
+    time.advance(1_000);
+    await flush();
+
+    expect(net.joins(HOST_NODE)).toHaveLength(joins);
+    expect(host.counts().handles).toBe(1);
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+
+    // The ladder is restarted, not switched off: an unanswered resume is
+    // re-asked once ITS deadline passes.
+    time.advance(10_000);
+    await flush();
+    expect(net.joins(HOST_NODE)).toHaveLength(joins + 1);
+    await joined.close();
+  });
 });
 
 describe('an equal pending audience request awaits the transition', () => {

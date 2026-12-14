@@ -366,6 +366,14 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
 
     const q = this.deps.newQ();
     this.#slot = q;
+    // A resume is a fresh transition, and gets a fresh clock and ladder
+    // like `join`, `aud` and `resync` (STORE-08). Without them, `tick`
+    // read the ask time of whatever transition came last — the join, on
+    // a replica that has been ready since — and treated the resume as
+    // overdue on its first tick: a fresh join went out and the handle
+    // and its ledger were discarded, or an exhausted ladder fenced it.
+    this.#askedAt = this.deps.now();
+    this.#reasks = 0;
     this.#state = 'installing';
     this.deps.core.setStatus({ phase: 'reconnecting', stale: this.#published() });
     return [
