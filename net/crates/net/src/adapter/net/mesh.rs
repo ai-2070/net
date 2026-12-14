@@ -4958,10 +4958,16 @@ async fn await_punch_observer_outcome(
         // map alone is correct: the replacement's sender is the
         // current value and a remove would evict it.
         Ok(Err(_)) => false,
-        // Deadline fired with our sender still in the map. Evict
-        // so a late keep-alive doesn't find a stale entry.
+        // Deadline fired. Evict our entry so a late keep-alive
+        // doesn't find it — but ONLY ours (NAT-09). Between the
+        // timeout firing and this remove, a newer scheduler can
+        // replace the entry; an unconditional remove then evicted
+        // the replacement and its valid keep-alive never produced
+        // an ack. `timeout` has dropped our receiver, so our sender
+        // is the one that reports closed; a replacement's receiver
+        // is alive in its own observer task.
         Err(_) => {
-            punch_observers.remove(&peer_reflex);
+            punch_observers.remove_if(&peer_reflex, |_, (_, tx)| tx.is_closed());
             false
         }
     }
@@ -57434,6 +57440,31 @@ mod punch_observer_tests {
         assert!(
             observers.contains_key(&peer),
             "B's sender must still be in the map — A's cleanup must not evict",
+        );
+    }
+
+    /// NAT-09: the deadline fires for observer A, and a newer
+    /// scheduler replaces A's entry with B before A's cleanup runs.
+    /// The test holds A's displaced sender (as the window between the
+    /// timeout and the remove does), so A's receiver sees no closure
+    /// and A takes the timeout arm. The old unconditional remove
+    /// evicted B; only A's own (receiver-dropped) entry may go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeout_cleanup_spares_a_replacement_installed_after_the_deadline() {
+        let observers: DashMap<PeerAddr, (u64, oneshot::Sender<Keepalive>)> = DashMap::new();
+        let peer = sample_peer();
+        let (tx_a, rx_a) = oneshot::channel::<Keepalive>();
+        observers.insert(peer, (EXPECTED_PEER, tx_a));
+        let (tx_b, _rx_b) = oneshot::channel::<Keepalive>();
+        let _displaced_a = observers.insert(peer, (EXPECTED_PEER, tx_b));
+
+        let fired =
+            await_punch_observer_outcome(rx_a, Duration::from_millis(20), &observers, peer).await;
+        assert!(!fired);
+        let survivor = observers.get(&peer).expect("B's observer must survive");
+        assert!(
+            !survivor.value().1.is_closed(),
+            "the live entry is B's, whose receiver is still waiting",
         );
     }
 
