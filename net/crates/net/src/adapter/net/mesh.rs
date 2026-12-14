@@ -53911,6 +53911,13 @@ impl MeshNode {
                 std::time::Instant::now(),
             );
         }
+        if matches!(outcome, StreamCloseOutcome::Closed) {
+            // The scheduler's configured weight goes with the stream
+            // (WIRE-13 review); only a close that actually ended it.
+            self.router
+                .scheduler()
+                .clear_stream_weight(stream.stream_id());
+        }
         match outcome {
             // Absent is the idempotent case: this lifetime is over and
             // nothing was removed, so a stream opened under that id
@@ -53944,6 +53951,9 @@ impl MeshNode {
             #[cfg(feature = "webrtc")]
             let closing = peer.session.try_stream(stream_id).map(|s| s.epoch());
             peer.session.close_stream(stream_id);
+            // The scheduler's configured weight goes with the stream
+            // (WIRE-13 review).
+            self.router.scheduler().clear_stream_weight(stream_id);
             #[cfg(feature = "webrtc")]
             if let Some(epoch) = closing {
                 self.rtc_reassembly.retire_stream(
@@ -71075,6 +71085,29 @@ mod stream_handle_contract_tests {
             !pending,
             "a fire-and-forget stream must retain no retransmit entry"
         );
+    }
+
+    /// WIRE-13 review: the scheduler keeps a stream's configured weight
+    /// apart from its queue, so the entry must go when the stream closes,
+    /// by either close path, or every weighted stream id ever opened
+    /// stays in the map.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_weighted_stream_forgets_its_scheduler_weight() {
+        let (a, _b, _a_id, b_id) = connected_pair().await;
+        let scheduler = a.router.scheduler();
+
+        let handle = a
+            .open_stream(b_id, 0xA1, StreamConfig::new().with_fairness_weight(4))
+            .expect("open_stream");
+        assert_eq!(scheduler.retained_stream_weight(0xA1), Some(4));
+        a.close_stream_handle(&handle).expect("close");
+        assert_eq!(scheduler.retained_stream_weight(0xA1), None);
+
+        a.open_stream(b_id, 0xA2, StreamConfig::new().with_fairness_weight(3))
+            .expect("open_stream");
+        assert_eq!(scheduler.retained_stream_weight(0xA2), Some(3));
+        a.close_stream(b_id, 0xA2);
+        assert_eq!(scheduler.retained_stream_weight(0xA2), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

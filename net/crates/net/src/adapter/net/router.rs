@@ -334,9 +334,10 @@ pub struct FairScheduler {
     /// `cleanup_empty` legitimately removes an idle queue, so a stream
     /// opened with weight 4 that went idle (even before its first send)
     /// lost the weight: its next enqueue recreated a weight-1 queue.
-    /// Only non-default weights are stored; setting weight 1 removes
-    /// the entry, so this is bounded by the streams configured with a
-    /// custom share.
+    /// Only non-default weights are stored. An entry goes when the
+    /// stream's weight is set back to 1 or the stream is closed
+    /// ([`Self::clear_stream_weight`], called from the mesh's close
+    /// paths), so this holds the open streams that have a custom share.
     weights: DashMap<u64, u8>,
 }
 
@@ -433,6 +434,20 @@ impl FairScheduler {
         if was_new {
             self.note_stream_set_changed();
         }
+    }
+
+    /// Forget a stream's configured weight: the stream closed (WIRE-13
+    /// review). Without this every stream id ever opened with a custom
+    /// weight stayed in the map for the scheduler's lifetime. The queue
+    /// itself, if any, keeps its current weight until idle cleanup.
+    pub fn clear_stream_weight(&self, stream_id: u64) {
+        self.weights.remove(&stream_id);
+    }
+
+    /// The configured (non-default) weight retained for `stream_id`.
+    #[cfg(test)]
+    pub(crate) fn retained_stream_weight(&self, stream_id: u64) -> Option<u8> {
+        self.weights.get(&stream_id).map(|w| *w.value())
     }
 
     /// Enqueue a packet
