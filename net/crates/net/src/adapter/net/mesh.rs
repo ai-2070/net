@@ -29503,6 +29503,8 @@ impl MeshNode {
     /// Interval from `config.capability_gc_interval` (default 60s).
     fn spawn_capability_gc_loop(&self) -> JoinHandle<()> {
         let seen = self.seen_announcements.clone();
+        // DISC-03: expired held announcements go on the same cadence.
+        let relay_announcements = self.relay_announcements.clone();
         // §9 — the scoped-discovery store had NO periodic sweep. `sweep_expired`
         // existed but its only non-test caller was the at-capacity branch of
         // `ingest`, so on a node that was merely idle (or below capacity) it
@@ -29554,6 +29556,7 @@ impl MeshNode {
                 tokio::select! {
                     _ = tick.tick() => {
                         seen.retain(|_, instant| instant.elapsed() < dedup_retention);
+                        Self::prune_expired_relay_announcements(&relay_announcements);
                         let now_secs = super::behavior::org::current_timestamp();
                         // Through the centralized gated commit so a sweep that
                         // drops a live record wakes any consumer, serialized with
@@ -46251,7 +46254,16 @@ impl MeshNode {
                 };
                 match ctx.relay_announcements.entry(ann.node_id) {
                     dashmap::mapref::entry::Entry::Occupied(mut held) => {
-                        if held.get().ann.version < held_ann.ann.version {
+                        // DISC-03: an expired record never blocks its
+                        // replacement. An origin that restarted counts
+                        // versions from the start again; requiring an
+                        // increase over a record that had already expired
+                        // kept replaying nothing (the record is filtered
+                        // as expired) while refusing every fresh,
+                        // lower-numbered announcement.
+                        if held.get().ann.version < held_ann.ann.version
+                            || held.get().ann.is_expired()
+                        {
                             held.insert(held_ann);
                         }
                     }
@@ -46620,6 +46632,13 @@ impl MeshNode {
         }
     }
 
+    /// Drop every held announcement that has expired (DISC-03): replay
+    /// already skips them, so keeping them only kept their version
+    /// high-water and their memory for churned origins.
+    fn prune_expired_relay_announcements(relay: &DashMap<u64, HeldAnnouncement>) {
+        relay.retain(|_, held| !held.ann.is_expired());
+    }
+
     async fn replay_relay_announcements_once(
         peer: u64,
         relay: &DashMap<u64, HeldAnnouncement>,
@@ -46630,6 +46649,7 @@ impl MeshNode {
         // enrolled for another — nor to a session not enrolled YET
         // (`announcement_may_reach`). The origin's tenant is the one
         // recorded when it was held, falling back to a live lookup.
+        Self::prune_expired_relay_announcements(relay);
         #[cfg(feature = "webrtc")]
         let Some(recipient_admission) = peers.get(&peer).map(|p| p.admission) else {
             return;
@@ -71520,6 +71540,75 @@ mod identity_readiness_tests {
             Err(IdentityProofReject::NoChallenge),
             "a consumed challenge is not reusable, whoever presents it"
         );
+    }
+
+    /// DISC-03: an expired held announcement does not keep its version
+    /// high-water — a fresh, lower-numbered announcement from a
+    /// restarted origin replaces it — and the prune drops expired
+    /// records outright.
+    #[tokio::test]
+    async fn an_expired_held_announcement_yields_to_a_lower_version() {
+        use super::super::behavior::capability::{CapabilityAnnouncement, CapabilitySet};
+        let (node, _root) = publisher().await;
+        let ctx = node.dispatch_ctx();
+        let origin = EntityKeypair::generate();
+        let peer = origin.node_id();
+        install_incarnation(&node, peer, 0xD15C);
+
+        let mut stale = CapabilityAnnouncement::new(
+            peer,
+            origin.entity_id().clone(),
+            100,
+            CapabilitySet::new().add_tag("old"),
+        )
+        .with_ttl(1);
+        stale.timestamp_ns = stale.timestamp_ns.saturating_sub(10_000_000_000);
+        stale.sign(&origin);
+        assert!(stale.is_expired());
+        node.relay_announcements.insert(
+            peer,
+            HeldAnnouncement {
+                ann: stale,
+                #[cfg(feature = "webrtc")]
+                tenant: None,
+            },
+        );
+
+        let mut fresh = CapabilityAnnouncement::new(
+            peer,
+            origin.entity_id().clone(),
+            5,
+            CapabilitySet::new().add_tag("new"),
+        )
+        .with_ttl(300);
+        fresh.sign(&origin);
+        MeshNode::handle_capability_announcement(&fresh.to_bytes(), peer, &ctx);
+        assert_eq!(
+            node.relay_announcements.get(&peer).map(|h| h.ann.version),
+            Some(5),
+            "the restarted origin's announcement replaces the expired record"
+        );
+
+        let other = EntityKeypair::generate();
+        let mut gone = CapabilityAnnouncement::new(
+            other.node_id(),
+            other.entity_id().clone(),
+            3,
+            CapabilitySet::new(),
+        )
+        .with_ttl(1);
+        gone.timestamp_ns = gone.timestamp_ns.saturating_sub(10_000_000_000);
+        node.relay_announcements.insert(
+            other.node_id(),
+            HeldAnnouncement {
+                ann: gone,
+                #[cfg(feature = "webrtc")]
+                tenant: None,
+            },
+        );
+        MeshNode::prune_expired_relay_announcements(&node.relay_announcements);
+        assert!(node.relay_announcements.get(&other.node_id()).is_none());
+        assert!(node.relay_announcements.get(&peer).is_some());
     }
 
     /// cubic, PR #1210: a blob-heat flood past the per-announce cap is
