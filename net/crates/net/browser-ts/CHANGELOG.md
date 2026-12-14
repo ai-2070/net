@@ -76,6 +76,11 @@ the README on why it is a sibling package rather than a sub-path.
   the writes an `async` handler made before its first `await` were
   committed. Both are now refused as `action-rejected` (an input is
   dropped, as any rejected input is), from a replica and from `hostPlayer`.
+- **A refused `joinStore` leaves nothing running.** When the join could
+  not be encoded (an audience of more than 32 labels, say), `joinStore`
+  threw `invalid-data` but had already registered its transport listener
+  and three timers, which nothing could release. The join is now encoded
+  first.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

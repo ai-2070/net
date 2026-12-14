@@ -251,6 +251,22 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
     ...(options.interest === undefined ? {} : { interest: options.interest }),
   });
 
+  // A join carries the audience, and `encodeMessage` refuses an
+  // unrepresentable one with a bare `RangeError` — which every
+  // `error.code` branch in application code misses. Invalid data
+  // throws `StoreError` (#15), exactly like `act` and `input`.
+  //
+  // Encoded BEFORE anything is acquired (STORE-11). A refusal returns
+  // no handle, so the transport listener and the three schedules it
+  // used to install first could never be released: each corrected
+  // retry left another set behind.
+  let first: Request;
+  try {
+    first = replica.join();
+  } catch (error) {
+    throw new StoreError('invalid-data', 'the join request cannot be encoded', { cause: error });
+  }
+
   const outstanding = new Map<Hex, Outstanding>();
   const inputSequences = new Map<string, bigint>();
   /**
@@ -658,16 +674,6 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
     settleReady(core.getStatus().error ?? null);
   }, TICK_INTERVAL_MS);
 
-  // A join carries the audience, and `encodeMessage` refuses an
-  // unrepresentable one with a bare `RangeError` — which every
-  // `error.code` branch in application code misses. Invalid data
-  // throws `StoreError` (#15), exactly like `act` and `input`.
-  let first: Request;
-  try {
-    first = replica.join();
-  } catch (error) {
-    throw new StoreError('invalid-data', 'the join request cannot be encoded', { cause: error });
-  }
   // The join is a transition whose answer is its installation (§2):
   // registered so a later equal-pending call can attach to it and be
   // settled — or superseded — with it.

@@ -3018,6 +3018,47 @@ describe('#15 — every public-surface encode refusal is `StoreError`', () => {
     expect((thrown as StoreError).cause).toBeInstanceOf(RangeError);
   });
 
+  it('holds nothing after a construction it refused (STORE-11)', () => {
+    // No handle comes back from a refused construction, so nothing could
+    // ever release a listener or a timer it had already installed.
+    const net = mesh();
+    const transport = net.node(CALLER_NODE);
+    let listeners = 0;
+    let timers = 0;
+    const counted: StoreTransport = {
+      ...transport,
+      onEvent: handler => {
+        listeners += 1;
+        const cancel = transport.onEvent(handler);
+        return () => {
+          listeners -= 1;
+          cancel();
+        };
+      },
+    };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      expect(() =>
+        joinStore<Ship, Actions, Inputs>({
+          definition: ship,
+          transport: counted,
+          host: HOST_NODE,
+          audience: oversized,
+          key: 'ada',
+          maxEventBytes: MAX_EVENT_BYTES,
+          now: () => 0,
+          schedule: () => {
+            timers += 1;
+            return () => {
+              timers -= 1;
+            };
+          },
+        }),
+      ).toThrow(StoreError);
+    }
+    expect(listeners).toBe(0);
+    expect(timers).toBe(0);
+  });
+
   it('rejects an unencodable audience at `setAudience`, typed', async () => {
     const { joined } = wired();
     await joined.ready();
