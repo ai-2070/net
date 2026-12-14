@@ -631,9 +631,19 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
   openTransition(null);
   dispatch(framesOf([first]));
 
+  /**
+   * Take a correlation slot for `q`, or THROW `capacity` — synchronously,
+   * so the caller refuses before its frame is built or sent (STORE-07).
+   *
+   * This used to hand back an already-rejected promise and let the
+   * caller carry on: `act` then sent the frame anyway, so the owner
+   * could execute an authorized side effect while the caller was told
+   * `capacity`. A refused admission has to stop the transmission, not
+   * merely report it.
+   */
   function correlate<T>(q: Hex): Promise<T> {
     if (outstanding.size >= MAX_OUTSTANDING) {
-      return Promise.reject(new StoreError('capacity', 'too many requests are already outstanding'));
+      throw new StoreError('capacity', 'too many requests are already outstanding');
     }
     return new Promise<T>((resolve, reject) => {
       outstanding.set(q, {
@@ -687,6 +697,12 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       }
       const h = replica.handle;
       if (h === null) throw new StoreError('not-ready', 'no handle yet: the join has not been answered');
+      // Capacity is decided before anything is spent: a refused action
+      // takes no sequence and sends nothing (STORE-07). `correlate`
+      // below throws too, so this is the same check, made early.
+      if (outstanding.size >= MAX_OUTSTANDING) {
+        throw new StoreError('capacity', 'too many requests are already outstanding');
+      }
       sequence += 1n;
       const q = (options.newQ ?? (() => randomHex(8) as Hex))();
       let frame: string;

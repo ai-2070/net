@@ -22,6 +22,11 @@ the README on why it is a sibling package rather than a sub-path.
   behind it missed every update until its lease ran out. A failed frame,
   and that replica's frames after it in the same batch, are counted
   `send-failed` (once per frame, where it used to be once per batch).
+- **An action refused for capacity is not sent.** With
+  `MAX_OUTSTANDING` requests already waiting, `act` (and `setInterest`)
+  rejected with `capacity` but still transmitted the frame, so the host
+  could execute an action its caller was told had been refused. The
+  refusal now comes before anything is sent, and takes no sequence.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

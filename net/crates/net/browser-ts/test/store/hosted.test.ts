@@ -1124,6 +1124,36 @@ describe('an action round trip', () => {
     void pending;
   });
 
+  it('never sends an action it refused for capacity (STORE-07)', async () => {
+    // The host hears the caller but its answers are lost, so every
+    // action executes and stays outstanding. The one past the bound is
+    // refused `capacity` — and must not execute anyway.
+    const { net, host, joined } = wired();
+    await joined.ready();
+    net.silence(HOST_NODE);
+    const hull = host.getState().hull;
+
+    const pending: Promise<unknown>[] = [];
+    for (let i = 0; i < MAX_OUTSTANDING; i += 1) {
+      pending.push(joined.act('fire', { power: 1 }).catch((error: { code?: string }) => error.code));
+    }
+    await flush(20);
+    expect(host.getState().hull).toBe(hull - MAX_OUTSTANDING);
+
+    const over = await joined.act('fire', { power: 1 }).catch((error: { code?: string }) => error.code);
+    // An interest change past the bound is refused the same way.
+    const interest = await joined.setInterest(['a']).catch((error: { code?: string }) => error.code);
+    await flush(20);
+
+    expect(over).toBe('capacity');
+    expect(interest).toBe('capacity');
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'act')).toHaveLength(MAX_OUTSTANDING);
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'int')).toHaveLength(0);
+    expect(host.getState().hull).toBe(hull - MAX_OUTSTANDING);
+    void pending;
+    await joined.close();
+  });
+
   it('drops an input while a transition is in flight', async () => {
     // The handle is known but no view is installed: gameplay needs one
     // to be meaningful (§1.6), and a dropped input is not an error.
