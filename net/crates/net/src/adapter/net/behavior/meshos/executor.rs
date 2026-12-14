@@ -362,6 +362,10 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
     /// Drive the executor until either the action receiver
     /// closes (the loop dropped its sender) or the inner
     /// dispatcher panics. Returns the accumulated stats.
+    ///
+    /// Deferred actions still waiting for their retry when the
+    /// receiver closes are cancelled, each recorded as a failure
+    /// (MOS-02).
     #[expect(
         clippy::expect_used,
         reason = "tokio::select arm is gated on `next_deadline.is_some()` which means the prior `peek()` returned Some; pop() on the same heap must succeed"
@@ -393,7 +397,33 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                 }
             }
         }
+        self.cancel_deferred_at_close();
         Arc::clone(&self.stats)
+    }
+
+    /// The input closed with deferred actions still waiting for their
+    /// retry deadline. They are not dispatched: shutdown does not wait
+    /// out retry deadlines, and the intent behind a deferred action may
+    /// be stale by then. Each one ends as a recorded failure (counted
+    /// in `failed`, pushed on the failure ring and the action chain),
+    /// so a clean exit never reports accepted work that silently
+    /// vanished.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-02: `recv() == None` broke the loop
+    /// and dropped the heap with no record, so shutdown reported
+    /// success for work that was neither dispatched nor failed.
+    fn cancel_deferred_at_close(&mut self) {
+        while let Some(entry) = self.deferred.pop() {
+            ExecutorStats::inc(&self.stats.failed);
+            let reason = format!(
+                "cancelled: the executor's input closed before the deferred retry \
+                 (attempt {}) was due",
+                entry.defer_count,
+            );
+            self.record_failure(format!("action-id:{}", entry.action.id.0), reason.clone());
+            let r = append_failed(&self.chain_appender, &entry.action, reason, None);
+            self.record_chain_append(entry.action.id.0, "cancelled_at_close", r);
+        }
     }
 
     /// Re-evaluate the cluster-backpressure hysteresis with the
@@ -992,6 +1022,57 @@ mod tests {
         let stats = task.await.expect("join");
         assert_eq!(stats.dispatched.load(Ordering::Relaxed), 1);
         assert_eq!(stats.dispatch_retries.load(Ordering::Relaxed), 1);
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-02: an action deferred by a dispatcher
+    /// retry hint, still waiting when the input closes, ends as a
+    /// recorded failure rather than vanishing from a clean exit.
+    #[tokio::test]
+    async fn closing_the_input_cancels_deferred_actions_on_the_record() {
+        let (tx, rx) = mpsc::channel(8);
+        let cfg = fast_cfg();
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        dispatcher.fail_next(DispatchError::retry("transient", Duration::from_secs(600)));
+        let exec = ActionExecutor::new(rx, cfg, Arc::clone(&dispatcher));
+        let ring = exec.recent_failures_handle();
+        let task = tokio::spawn(exec.run());
+
+        tx.send(pending(
+            7,
+            MeshOsAction::CommitMaintenanceTransition {
+                node: 1,
+                target: MaintenanceTransition::Active,
+            },
+        ))
+        .await
+        .unwrap();
+        // Let the first dispatch fail and defer the action.
+        for _ in 0..400 {
+            if dispatcher.fail_next.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(tx);
+
+        let stats = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("executor exits on close; it does not wait out the retry")
+            .expect("join");
+        assert_eq!(stats.dispatched.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.dispatch_retries.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.failed.load(Ordering::Relaxed),
+            1,
+            "the deferred action is counted as failed at close"
+        );
+        let ring = ring.read();
+        assert!(
+            ring.iter()
+                .any(|r| r.source == "action-id:7" && r.reason.contains("cancelled")),
+            "the cancellation is on the failure ring: {ring:?}"
+        );
     }
 
     #[tokio::test]
