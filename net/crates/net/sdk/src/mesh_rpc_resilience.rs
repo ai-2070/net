@@ -501,7 +501,7 @@ async fn hedge_race(
     targets: &[u64],
     service: &str,
     payload: Bytes,
-    opts: CallOptions,
+    mut opts: CallOptions,
     delay: Duration,
 ) -> std::result::Result<RpcReply, RpcError> {
     use futures::future::FutureExt;
@@ -510,6 +510,17 @@ async fn hedge_race(
     // owns a clone for its `call(...)` invocation. Cheap (Arc bump).
     let node = mesh.node_arc();
     let service_owned = service.to_string();
+
+    // The caller's cancel token belongs to the whole hedge, not to each
+    // candidate (bug audit 2026-11-14 CANCEL-03). Cloned into every
+    // candidate, one shared registry `Notify` fed them all and a cancel
+    // woke one: that candidate's `Cancelled` counted as a failed hedge and
+    // released the token, the others ran on with no deadline, and a delayed
+    // candidate could start afterwards and turn a cancelled operation into
+    // a success. Now the race below awaits the token itself and, on cancel,
+    // drops every candidate (each dropped call sends its wire CANCEL);
+    // the candidates carry no token.
+    let cancelled = node.cancelled(opts.cancel_token.take().unwrap_or(0));
 
     // Build one future per target. Each yields `(target_idx,
     // result)` so the race below can attribute errors back to the
@@ -548,9 +559,20 @@ async fn hedge_race(
     // original target index and returning the lowest-indexed one
     // makes the diagnostic stable.
     let mut errors: Vec<Option<RpcError>> = (0..targets.len()).map(|_| None).collect();
+    let mut cancelled = std::pin::pin!(cancelled);
     while !futures.is_empty() {
-        let ((target_idx, result), _select_idx, remaining) =
-            futures::future::select_all(futures).await;
+        // `cancelled` first: a token cancelled before the hedge starts
+        // never fires a candidate.
+        let next =
+            match futures::future::select(cancelled.as_mut(), futures::future::select_all(futures))
+                .await
+            {
+                futures::future::Either::Left(((), _candidates)) => {
+                    return Err(RpcError::Cancelled)
+                }
+                futures::future::Either::Right((next, _)) => next,
+            };
+        let ((target_idx, result), _select_idx, remaining) = next;
         match result {
             Ok(reply) => return Ok(reply),
             Err(e) => {

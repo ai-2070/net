@@ -38187,6 +38187,29 @@ impl MeshNode {
         &self.cancel_registry
     }
 
+    /// A future that resolves once `token` is cancelled with
+    /// [`Self::cancel`]; never, for `token == 0`. A cancel that landed
+    /// before the first poll resolves it at once.
+    ///
+    /// For an operation that runs several calls under ONE caller token,
+    /// such as a hedged call. The registry wakes a single waiter per token,
+    /// so the token cannot be cloned into every child call: one child would
+    /// take the cancel and the others would run on. Instead the operation
+    /// awaits this, gives its children no token, and drops them when it
+    /// resolves (each dropped call sends its wire CANCEL). The token's
+    /// registry entry is released when the future is dropped.
+    #[cfg(feature = "cortex")]
+    pub fn cancelled(&self, token: u64) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let registry = Arc::clone(&self.cancel_registry);
+        async move {
+            if token == 0 {
+                return std::future::pending().await;
+            }
+            let _lease = crate::adapter::net::cancel_registry::CancelLease::new(&registry, token);
+            registry.register_notify(token).notified().await;
+        }
+    }
+
     /// Number of in-flight calls currently registered with the
     /// cancel registry. Diagnostic — exposed so integration tests
     /// can deterministically poll for call setup completion
