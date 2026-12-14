@@ -30,6 +30,10 @@ test-vectors = []
 # wire layer names an endpoint, the core drives the transport. Stage 3
 # of BROWSER_NATIVE_WEBRTC_TRANSPORT_PLAN.md.
 webrtc = []
+# `PacketBuilder` starts with an MTU-sized packet buffer instead of a
+# full 8 KiB one (`pool.rs`, `PACKET_BUFFER_CAPACITY`): for heap-bound
+# firmware. Buffers still grow to whatever a packet needs.
+compact-buffers = []
 
 [dependencies]
 # Versions track what the workspace already resolves (Cargo.lock);

@@ -49,7 +49,16 @@ use crate::frame::split_payload;
 /// buffer reuse, not for contention. Four builders cover a send that
 /// fragments while another is in flight without reserving 8 KiB ×
 /// pool-size per peer.
+///
+/// Under `compact-buffers` (firmware) one: the pool builds another
+/// builder on demand when none is free and caches it on release, so
+/// the pool still settles at the concurrency the node really uses —
+/// it just stops pre-paying for three it may never touch (measured:
+/// ~49 KiB per session on a 32-bit target).
+#[cfg(not(feature = "compact-buffers"))]
 const POOL_SIZE: usize = 4;
+#[cfg(feature = "compact-buffers")]
+const POOL_SIZE: usize = 1;
 
 /// Retransmit stamps a session retains at once.
 ///

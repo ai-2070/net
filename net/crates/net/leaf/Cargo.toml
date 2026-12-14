@@ -45,6 +45,13 @@ precomputed-tables = ["ed25519-dalek/fast", "x25519-dalek/precomputed-tables"]
 # by the device's heap; the peer-growable ones stay hashed. See
 # `src/collections.rs`.
 compact-collections = []
+# Smaller per-session packet buffers: one pre-warmed builder per session
+# instead of four, and an MTU-sized initial packet buffer in
+# `net-mesh-wire`. Same wire behaviour; less heap per peer.
+compact-buffers = ["net-mesh-wire/compact-buffers"]
+# Everything a heap- and flash-constrained device (ESP32) wants. Turn
+# default features off as well to drop the curve25519 tables.
+embedded = ["compact-collections", "compact-buffers"]
 # The in-memory, genuinely anchorless `ControlPlane` used by the wasm
 # test runner (Stage 5 slice 6). Test-only: it is not compiled into a
 # shipped bundle, so a mock cannot become a production code path by

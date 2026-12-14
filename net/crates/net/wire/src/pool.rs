@@ -11,14 +11,29 @@ use std::sync::Arc;
 
 use crate::crypto::{session_prefix_from_id, PacketCipher};
 use crate::protocol::{
-    EventFrame, NetHeader, PacketFlags, HEADER_SIZE, MAX_PACKET_SIZE, MAX_PAYLOAD_SIZE, NONCE_SIZE,
+    EventFrame, NetHeader, PacketFlags, HEADER_SIZE, MAX_PAYLOAD_SIZE, NONCE_SIZE,
     PAYLOAD_LEN_OFFSET,
 };
+
+/// Initial capacity of a builder's packet buffer.
+///
+/// Built packets are split off this buffer (`split().freeze()`), so one
+/// allocation serves several packets, and a packet a retransmit queue
+/// holds keeps that allocation alive. A full packet (`crate::protocol::MAX_PACKET_SIZE`)
+/// by default; under `compact-buffers` (firmware) one Ethernet MTU, so
+/// a device pins 1.5 KiB per held packet instead of 8 KiB. Either way
+/// the buffer grows when a packet needs more.
+#[cfg(not(feature = "compact-buffers"))]
+const PACKET_BUFFER_CAPACITY: usize = crate::protocol::MAX_PACKET_SIZE;
+#[cfg(feature = "compact-buffers")]
+const PACKET_BUFFER_CAPACITY: usize = 1_536;
 
 /// Pre-allocated packet builder using counter-based nonces for zero-allocation
 /// packet construction.
 pub struct PacketBuilder {
-    /// Pre-allocated payload buffer
+    /// Scratch for the heartbeat's detached tag, the only builder
+    /// path that uses it; it grows on first use rather than reserving
+    /// a full payload per builder.
     payload: BytesMut,
     /// Fast cipher with counter-based nonces
     cipher: PacketCipher,
@@ -78,9 +93,9 @@ impl PacketBuilder {
     /// raw-key builders.
     pub fn new(key: &[u8; 32], session_id: u64) -> Self {
         Self {
-            payload: BytesMut::with_capacity(MAX_PAYLOAD_SIZE),
+            payload: BytesMut::new(),
             cipher: PacketCipher::new(key, session_id),
-            packet: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            packet: BytesMut::with_capacity(PACKET_BUFFER_CAPACITY),
             session_id,
             origin_hash: 0,
             channel_hash: 0,
@@ -91,9 +106,9 @@ impl PacketBuilder {
     /// Create a new packet builder with origin identity
     pub fn with_origin(key: &[u8; 32], session_id: u64, origin_hash: u64) -> Self {
         Self {
-            payload: BytesMut::with_capacity(MAX_PAYLOAD_SIZE),
+            payload: BytesMut::new(),
             cipher: PacketCipher::new(key, session_id),
-            packet: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            packet: BytesMut::with_capacity(PACKET_BUFFER_CAPACITY),
             session_id,
             origin_hash,
             channel_hash: 0,
@@ -113,9 +128,9 @@ impl PacketBuilder {
         tx_counter: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            payload: BytesMut::with_capacity(MAX_PAYLOAD_SIZE),
+            payload: BytesMut::new(),
             cipher: PacketCipher::with_shared_tx_counter(key, session_id, tx_counter),
-            packet: BytesMut::with_capacity(MAX_PACKET_SIZE),
+            packet: BytesMut::with_capacity(PACKET_BUFFER_CAPACITY),
             session_id,
             origin_hash,
             channel_hash: 0,

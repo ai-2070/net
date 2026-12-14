@@ -22,6 +22,14 @@ use crate::protocol::{NONCE_SIZE, TAG_SIZE};
 /// - psk0: Pre-shared key mixed at start
 const NOISE_PATTERN: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
 
+/// The Noise spec's message-size ceiling.
+const NOISE_MAX_MESSAGE: usize = 65_535;
+
+/// Bytes a handshake message adds to its payload, rounded up: at most
+/// an ephemeral key (32), an encrypted static key (32 + 16-byte tag)
+/// and the payload's own tag (16) for a 25519/ChaChaPoly pattern.
+const HANDSHAKE_MESSAGE_OVERHEAD: usize = 128;
+
 /// Domain-separated Noise prologue binding `(src_node_id, dest_node_id)`
 /// into the handshake transcript.
 ///
@@ -344,7 +352,11 @@ impl NoiseHandshake {
     ///
     /// Returns the message to send to the peer.
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut buf = vec![0u8; 65535];
+        // Sized to the message, not to the Noise maximum: a 64 KiB
+        // buffer per handshake message was the largest single
+        // allocation an ESP32 node made (measured).
+        let mut buf =
+            vec![0u8; (payload.len() + HANDSHAKE_MESSAGE_OVERHEAD).min(NOISE_MAX_MESSAGE)];
         let len = self
             .state
             .write_message(payload, &mut buf)
@@ -357,7 +369,9 @@ impl NoiseHandshake {
     ///
     /// Returns the decrypted payload from the peer.
     pub fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut buf = vec![0u8; 65535];
+        // The payload a message carries is never longer than the
+        // message itself.
+        let mut buf = vec![0u8; message.len().min(NOISE_MAX_MESSAGE)];
         let len = self
             .state
             .read_message(message, &mut buf)
