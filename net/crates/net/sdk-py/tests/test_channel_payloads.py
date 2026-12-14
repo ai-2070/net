@@ -451,3 +451,40 @@ def test_slots_and_instance_dict_are_merged() -> None:
             self.extra = 2
 
     assert _to_dict(Both()) == {"slot": 1, "extra": 2}
+
+
+def test_an_instance_dict_class_keeps_its_private_slots_out() -> None:
+    """Code review on PR #1599: an object that keeps its fields in
+    `__dict__` uses its private slots for bookkeeping. Pydantic v1 models
+    have no `model_dump` and declare `__slots__ = ("__dict__",
+    "__fields_set__")` plus a slot per private attribute; merging every slot
+    put `__fields_set__` (a set) into the payload, and `json.dumps` failed.
+    Its public slots are still fields."""
+    import threading
+
+    class V1Like:
+        __slots__ = ("__dict__", "__fields_set__", "_lock", "public")
+
+        def __init__(self) -> None:
+            self.__dict__["a"] = 1
+            object.__setattr__(self, "__fields_set__", {"a"})
+            self._lock = threading.Lock()
+            self.public = 2
+
+    assert _to_dict(V1Like()) == {"a": 1, "public": 2}
+    bus = _RecordingBus()
+    TypedChannel(bus, "metrics/x").publish(V1Like())
+    assert json.loads(bus.ingested[0]) == {"a": 1, "public": 2, CHANNEL_TAG_KEY: "metrics/x"}
+
+
+def test_a_pydantic_v1_model_publishes_its_fields() -> None:
+    """The same, against the real `pydantic.v1` shim."""
+    v1 = pytest.importorskip("pydantic.v1")
+
+    class Model(v1.BaseModel):
+        a: int
+        _hidden: int = v1.PrivateAttr(default=3)
+
+    bus = _RecordingBus()
+    TypedChannel(bus, "metrics/x").publish(Model(a=1))
+    assert json.loads(bus.ingested[0]) == {"a": 1, CHANNEL_TAG_KEY: "metrics/x"}

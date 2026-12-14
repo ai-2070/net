@@ -110,8 +110,12 @@ def _to_dict(event: Any) -> dict:
         # dataclasses, which `dict(__dict__)` did not.
         return dataclasses.asdict(event)
     elif hasattr(event, "__dict__"):
-        # A class can declare slots AND `__dict__`; its fields are both.
-        fields = _slot_fields(event)
+        # A class can declare slots AND `__dict__`; its fields are its
+        # instance dictionary and its PUBLIC slots. Its private slots are
+        # bookkeeping: Pydantic v1 declares `__fields_set__` (a set) and a
+        # slot per private attribute, and either would break `json.dumps`
+        # (code review on PR #1599).
+        fields = _slot_fields(event, public_only=True)
         fields.update(event.__dict__)
         return fields
     elif isinstance(event, _JSON_SCALARS) or isinstance(event, (list, tuple)):
@@ -132,7 +136,7 @@ def _to_dict(event: Any) -> dict:
 _SYNTHETIC_SLOTS = frozenset({"__dict__", "__weakref__"})
 
 
-def _slot_fields(event: Any) -> dict:
+def _slot_fields(event: Any, *, public_only: bool = False) -> dict:
     """The values of the slots `event`'s classes declare.
 
     Each class's own declaration is read (not an inherited `__slots__`
@@ -141,6 +145,9 @@ def _slot_fields(event: Any) -> dict:
     its declared name. `__dict__` and `__weakref__` are skipped: they are
     not fields, and a live weak reference is not JSON (bug audit
     2026-11-14 SDK-04). An unset slot is left out.
+
+    `public_only` skips every slot whose declared name starts with `_`:
+    for an object whose fields live in `__dict__`, those are internal.
     """
     fields: dict[str, Any] = {}
     for cls in type(event).__mro__:
@@ -152,6 +159,8 @@ def _slot_fields(event: Any) -> dict:
             declared = (declared,)
         for slot in declared:
             if slot in _SYNTHETIC_SLOTS or slot in fields:
+                continue
+            if public_only and slot.startswith("_"):
                 continue
             attr = slot
             if slot.startswith("__") and not slot.endswith("__"):
