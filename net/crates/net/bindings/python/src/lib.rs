@@ -1518,6 +1518,7 @@ mod mesh_bindings {
             noise_static_key=None,
             enable_sensing=None,
             sensing_incarnation_path=None,
+            capability_parts=None,
         ))]
         #[allow(clippy::too_many_arguments)]
         fn new(
@@ -1590,6 +1591,11 @@ mod mesh_bindings {
             // the node exists. Required (with identity_seed) for
             // sensing_provide. Keep it beside the identity material.
             sensing_incarnation_path: Option<&str>,
+            // capability_parts: announce this node's capabilities as
+            // signed entry parts, so a set larger than one packet can
+            // be published. None = the core default (off in this
+            // release).
+            capability_parts: Option<bool>,
         ) -> PyResult<Self> {
             let addr: std::net::SocketAddr = bind_addr
                 .parse()
@@ -1618,6 +1624,9 @@ mod mesh_bindings {
             }
             if let Some(b) = require_signed_capabilities {
                 config = config.with_require_signed_capabilities(b);
+            }
+            if let Some(b) = capability_parts {
+                config = config.with_capability_parts(b);
             }
             if let Some(levels) = subnet {
                 let id = super::subnets::subnet_id_from_py(levels)?;
@@ -2861,7 +2870,7 @@ mod mesh_bindings {
             // run while we still hold the GIL.
             let core = super::capabilities::capability_set_from_py(caps)?;
             py.detach(|| self.runtime.block_on(node.announce_capabilities(core)))
-                .map_err(|e| PyRuntimeError::new_err(format!("capability: {}", e)))
+                .map_err(super::capabilities::announce_error)
         }
 
         // ---- Gang-claim resource-island scheduler ----
@@ -3068,6 +3077,37 @@ mod mesh_bindings {
             let node = self.get_node()?;
             let core = super::capabilities::capability_filter_from_py(filter)?;
             Ok(node.find_nodes_by_filter(&core))
+        }
+
+        /// `node_id`'s capability set as this node has discovered it:
+        /// `{"node_id", "tags", "metadata", "complete"}`, or `None` when
+        /// nothing is known of the node. `complete` is False only for a
+        /// peer announcing as capability parts whose current era has not
+        /// fully arrived.
+        fn capabilities_of<'py>(
+            &self,
+            py: Python<'py>,
+            node_id: u64,
+        ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            let node = self.get_node()?;
+            node.capability_snapshot(node_id)
+                .map(|s| super::capabilities::capability_snapshot_to_py(py, &s))
+                .transpose()
+        }
+
+        /// :meth:`find_nodes` with each match's snapshot and `complete`
+        /// flag, as :meth:`capabilities_of` returns it.
+        fn find_capabilities<'py>(
+            &self,
+            py: Python<'py>,
+            filter: &Bound<'py, PyDict>,
+        ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+            let node = self.get_node()?;
+            let core = super::capabilities::capability_filter_from_py(filter)?;
+            node.find_capability_snapshots(&core)
+                .iter()
+                .map(|s| super::capabilities::capability_snapshot_to_py(py, s))
+                .collect()
         }
 
         /// Scoped variant of [`Self::find_nodes`]. Filters candidates
@@ -4142,7 +4182,7 @@ mod mesh_bindings {
             pyo3_async_runtimes::tokio::future_into_py(py, async move {
                 node.announce_capabilities(core)
                     .await
-                    .map_err(|e| PyRuntimeError::new_err(format!("capability: {}", e)))
+                    .map_err(super::capabilities::announce_error)
             })
         }
 
@@ -4221,6 +4261,32 @@ mod mesh_bindings {
         fn find_nodes(&self, filter: &Bound<'_, PyDict>) -> PyResult<Vec<u64>> {
             let core = super::capabilities::capability_filter_from_py(filter)?;
             Ok(self.node.find_nodes_by_filter(&core))
+        }
+
+        /// `NetMesh.capabilities_of`.
+        fn capabilities_of<'py>(
+            &self,
+            py: Python<'py>,
+            node_id: u64,
+        ) -> PyResult<Option<Bound<'py, PyDict>>> {
+            self.node
+                .capability_snapshot(node_id)
+                .map(|s| super::capabilities::capability_snapshot_to_py(py, &s))
+                .transpose()
+        }
+
+        /// `NetMesh.find_capabilities`.
+        fn find_capabilities<'py>(
+            &self,
+            py: Python<'py>,
+            filter: &Bound<'py, PyDict>,
+        ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+            let core = super::capabilities::capability_filter_from_py(filter)?;
+            self.node
+                .find_capability_snapshots(&core)
+                .iter()
+                .map(|s| super::capabilities::capability_snapshot_to_py(py, s))
+                .collect()
         }
 
         /// Scoped variant of :meth:`find_nodes`.
@@ -4351,6 +4417,13 @@ fn _net(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ChannelError", m.py().get_type::<ChannelError>())?;
     #[cfg(feature = "net")]
     m.add("ChannelAuthError", m.py().get_type::<ChannelAuthError>())?;
+    #[cfg(feature = "net")]
+    m.add(
+        "CapabilityAnnounceRefused",
+        m.py().get_type::<capabilities::CapabilityAnnounceRefused>(),
+    )?;
+    #[cfg(feature = "net")]
+    m.add_function(wrap_pyfunction!(capabilities::announce_refusal_kind, m)?)?;
     #[cfg(feature = "consent")]
     {
         m.add_class::<consent::PyCapabilityId>()?;

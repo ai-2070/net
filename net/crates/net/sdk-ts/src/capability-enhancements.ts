@@ -1421,6 +1421,114 @@ export function evaluatePredicate(
 }
 
 // ============================================================================
+// Three-valued evaluation — capability parts, slice 6. Mirrors the
+// substrate's `Predicate::evaluate_partial` / `Truth`. A peer announcing as
+// capability parts can be partly known (`complete: false`); on such a set a
+// miss is not evidence of absence, so negation cannot turn a missing entry
+// into a match. Pinned across bindings by `predicate_eval_partial.json`.
+// ============================================================================
+
+/**
+ * A Kleene truth value: the verdict of {@link evaluatePredicatePartial}.
+ * Mirrors the substrate's `Truth`. `'unknown'` means the predicate does
+ * not hold on what has arrived, but the set is incomplete, so a missing
+ * entry could still change the answer. A query admits only `'true'`.
+ */
+export type Truth = 'true' | 'false' | 'unknown';
+
+/**
+ * One peer's capability set as the local node has discovered it, with its
+ * `complete` flag — what `MeshNode.capabilitiesOf` /
+ * `MeshNode.findCapabilities` return. `tags` are wire-format strings,
+ * sorted. `complete` is `false` only for a peer announcing as capability
+ * parts whose current era has not fully arrived; a whole-set announcement
+ * (and the local node's own set) is always complete.
+ */
+export interface CapabilitySnapshot {
+  nodeId: bigint;
+  tags: string[];
+  metadata: Record<string, string>;
+  complete: boolean;
+}
+
+/**
+ * Evaluate a {@link Predicate} three-valued against a `(tags, metadata)`
+ * context whose set may be only partly known. Mirrors the substrate's
+ * `Predicate::evaluate_partial(ctx, complete)` exactly:
+ *
+ * - a leaf that holds is `'true'`; one that does not is `'false'` on a
+ *   complete set and `'unknown'` on an incomplete one (whatever the reason
+ *   it fails, a present tag whose value fails the test included);
+ * - `not` swaps `'true'` and `'false'` and keeps `'unknown'`;
+ * - `and` is `'false'` if any child is, else `'unknown'` if any child is,
+ *   else `'true'` (an empty `and` is `'true'`);
+ * - `or` is `'true'` if any child is, else `'unknown'` if any child is,
+ *   else `'false'` (an empty `or` is `'false'`).
+ *
+ * On a complete set the verdict is exactly {@link evaluatePredicate}'s.
+ */
+export function evaluatePredicatePartial(
+  pred: Predicate,
+  tags: readonly string[],
+  metadata: Readonly<Record<string, string>>,
+  complete: boolean,
+): Truth {
+  switch (pred.type) {
+    case 'and': {
+      let unknown = false;
+      for (const child of pred.children) {
+        const t = evaluatePredicatePartial(child, tags, metadata, complete);
+        if (t === 'false') return 'false';
+        if (t === 'unknown') unknown = true;
+      }
+      return unknown ? 'unknown' : 'true';
+    }
+    case 'or': {
+      let unknown = false;
+      for (const child of pred.children) {
+        const t = evaluatePredicatePartial(child, tags, metadata, complete);
+        if (t === 'true') return 'true';
+        if (t === 'unknown') unknown = true;
+      }
+      return unknown ? 'unknown' : 'false';
+    }
+    case 'not': {
+      const t = evaluatePredicatePartial(pred.child, tags, metadata, complete);
+      return t === 'true' ? 'false' : t === 'false' ? 'true' : 'unknown';
+    }
+    default:
+      if (evalLeaf(pred, tags, metadata)) return 'true';
+      return complete ? 'false' : 'unknown';
+  }
+}
+
+/**
+ * Whether a discovered peer matches `pred` as a query would admit it: its
+ * snapshot evaluates `'true'` three-valued. The eligibility floor: a peer
+ * with no snapshot (`null` / `undefined` — nothing known of it, or a
+ * capability-parts peer whose `node` entry has not landed) is never a
+ * candidate, not even for a purely negated predicate that two-valued
+ * evaluation of an empty set would accept.
+ */
+export function snapshotMatches(
+  pred: Predicate,
+  snapshot: CapabilitySnapshot | null | undefined,
+): boolean {
+  if (snapshot == null) return false;
+  return (
+    evaluatePredicatePartial(pred, snapshot.tags, snapshot.metadata, snapshot.complete) === 'true'
+  );
+}
+
+/** The snapshots among `snapshots` that {@link snapshotMatches} `pred`. */
+export function filterSnapshots<S extends CapabilitySnapshot>(
+  pred: Predicate,
+  snapshots: readonly (S | null | undefined)[],
+): S[] {
+  return snapshots.filter((s): s is S => snapshotMatches(pred, s));
+}
+
+// ============================================================================
 // Predicate trace evaluator — Phase 9d slice. Mirrors the substrate's
 // `Predicate::evaluate_with_trace`: children of `and` / `or` evaluate
 // in cost-ascending order (planner reorders); short-circuited

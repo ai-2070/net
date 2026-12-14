@@ -116,6 +116,57 @@ def test_predicate_eval_fixture(case: Dict[str, Any]) -> None:
     assert got is case["expected"]
 
 
+EVAL_PARTIAL_FIXTURE = (
+    _NET_CRATE_ROOT / "tests" / "cross_lang_capability" / "predicate_eval_partial.json"
+)
+
+
+def _eval_partial_cases() -> List[Dict[str, Any]]:
+    return _load_json(EVAL_PARTIAL_FIXTURE, "predicate eval partial")["cases"]
+
+
+def test_predicate_eval_partial_fixture_covers_all_three_verdicts() -> None:
+    assert {c["expected"] for c in _eval_partial_cases()} == {"true", "false", "unknown"}
+
+
+@pytest.mark.parametrize("case", _eval_partial_cases(), ids=lambda c: c["name"])
+def test_predicate_eval_partial_fixture(case: Dict[str, Any]) -> None:
+    """Capability parts, slice 6: three-valued evaluation agrees with the
+    substrate's ``Predicate::evaluate_partial`` on every shared case, and on
+    a complete set equals two-valued evaluation."""
+    from net_sdk.capability import (
+        CapabilitySnapshot,
+        evaluate_predicate_partial,
+        snapshot_matches,
+    )
+
+    pred = predicate_from_wire(case["wire"])
+    got = evaluate_predicate_partial(pred, case["tags"], case["metadata"], case["complete"])
+    assert got == case["expected"]
+    if case["complete"]:
+        assert (got == "true") is evaluate_predicate(pred, case["tags"], case["metadata"])
+    snapshot = CapabilitySnapshot(
+        node_id=7, tags=case["tags"], metadata=case["metadata"], complete=case["complete"]
+    )
+    assert snapshot_matches(pred, snapshot) is (case["expected"] == "true")
+
+
+def test_a_peer_with_no_snapshot_is_never_a_candidate() -> None:
+    """The eligibility floor: no snapshot, no match — even for a purely
+    negated predicate two-valued evaluation of an empty set accepts."""
+    from net_sdk.capability import CapabilitySnapshot, filter_snapshots, snapshot_matches
+
+    not_decommissioning = p.not_(p.metadata_equals("decommissioning", "true"))
+    assert evaluate_predicate(not_decommissioning, [], {}) is True
+    assert snapshot_matches(not_decommissioning, None) is False
+    whole = CapabilitySnapshot(node_id=1, tags=[], metadata={}, complete=True)
+    partial = CapabilitySnapshot(node_id=2, tags=[], metadata={}, complete=False)
+    assert filter_snapshots(not_decommissioning, [whole, partial, None]) == [whole]
+    assert CapabilitySnapshot.from_dict(
+        {"node_id": 1, "tags": [], "metadata": {}, "complete": True}
+    ) == whole
+
+
 @pytest.mark.parametrize("case", _diff_cases(), ids=lambda c: c["name"])
 def test_capability_set_diff_fixture(case: Dict[str, Any]) -> None:
     got = diff_capabilities(case["prev"], case["curr"]).to_wire()

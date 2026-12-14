@@ -51458,38 +51458,53 @@ impl MeshNode {
         let wire = ann.to_bytes().len();
         let limit = MAX_ANNOUNCEMENT_WIRE_BYTES;
         if wire > limit {
-            return Err(AdapterError::Connection(format!(
-                "announce: published capability set refused, nothing was changed: the signed \
-                 announcement is {wire} bytes and one packet carries at most {limit} \
-                 (capability announcements are not fragmented; shrink its tags or metadata)"
-            )));
+            return Err(AdapterError::AnnounceRefused(
+                crate::error::AnnounceRefusal::OverOnePacket { bytes: wire, limit },
+            ));
         }
         Ok(())
     }
 
     /// [`Self::check_announceable`] for an already augmented public set.
     fn check_augmented_announceable(&self, public: &CapabilitySet) -> Result<(), AdapterError> {
-        let fits = |caps: &CapabilitySet, what: &str| {
+        use super::behavior::fold::PayloadRejection;
+        use crate::error::AnnounceRefusal;
+        let fits = |caps: &CapabilitySet, self_indexed: bool| {
             super::behavior::fold::capability_bridge::validate_capability_set_tags(caps).map_err(
                 |reason| {
-                    AdapterError::Connection(format!(
-                        "announce: {what} capability set refused, nothing was changed: {reason}"
-                    ))
+                    AdapterError::AnnounceRefused(match reason {
+                        PayloadRejection::TagTooLong { index, len, max } => {
+                            AnnounceRefusal::TagTooLong {
+                                self_indexed,
+                                index,
+                                len,
+                                max,
+                            }
+                        }
+                        // The tag-count cap; `validate_capability_set_tags`
+                        // returns no other rejection.
+                        _ => AnnounceRefusal::TooManyTags {
+                            self_indexed,
+                            count: caps.tags.len(),
+                            max: super::behavior::fold::MAX_CAPABILITY_TAGS,
+                        },
+                    })
                 },
             )
         };
-        fits(public, "published")?;
+        fits(public, false)?;
         // Peers refuse an announcement over the blob-heat cap whole, so
         // publishing one would silently drop this node from every peer's
         // fold. The blob-heat paths trim to the cap; anything else that
         // gets here learns now.
         if Self::blob_heat_over_cap(public) {
-            return Err(AdapterError::Connection(format!(
-                "announce: published capability set refused, nothing was changed: more \
-                 than {MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE} blob-heat tags"
-            )));
+            return Err(AdapterError::AnnounceRefused(
+                AnnounceRefusal::TooManyBlobHeatTags {
+                    max: MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE,
+                },
+            ));
         }
-        fits(&self.self_fold_caps(public), "self-indexed")
+        fits(&self.self_fold_caps(public), true)
     }
 
     /// The corrective loop shared by every announce entry point. `start_mode`
@@ -53555,6 +53570,36 @@ impl MeshNode {
     /// alongside the fold's tag-based intersection.
     pub fn find_nodes_by_filter(&self, filter: &CapabilityFilter) -> Vec<u64> {
         super::behavior::fold::capability_bridge::find_nodes_matching(&self.capability_fold, filter)
+    }
+
+    /// `node_id`'s capability set as this node's fold holds it, with its
+    /// `complete` flag, or `None` when the fold holds nothing for it
+    /// (capability parts, slice 6). `complete` is `false` only while a
+    /// publisher announcing as capability parts has not been received
+    /// whole; see
+    /// [`CapabilitySnapshot`](super::behavior::fold::capability_bridge::CapabilitySnapshot).
+    pub fn capability_snapshot(
+        &self,
+        node_id: u64,
+    ) -> Option<super::behavior::fold::capability_bridge::CapabilitySnapshot> {
+        super::behavior::fold::capability_bridge::capability_snapshot(
+            &self.capability_fold,
+            node_id,
+        )
+    }
+
+    /// [`Self::find_nodes_by_filter`] with each match's
+    /// [`Self::capability_snapshot`]: the query's results carrying the
+    /// `complete` flag. A match evicted between the query and its
+    /// snapshot is left out.
+    pub fn find_capability_snapshots(
+        &self,
+        filter: &CapabilityFilter,
+    ) -> Vec<super::behavior::fold::capability_bridge::CapabilitySnapshot> {
+        self.find_nodes_by_filter(filter)
+            .into_iter()
+            .filter_map(|node_id| self.capability_snapshot(node_id))
+            .collect()
     }
 
     /// Scoped variant of [`Self::find_nodes_by_filter`]. Filters
@@ -60249,6 +60294,14 @@ mod fold_publisher_helpers_tests {
             .expect_err("a 9 KB metadata value cannot ride one packet");
         assert!(err.to_string().contains("one packet carries"), "{err}");
         assert!(
+            matches!(
+                err.announce_refusal(),
+                Some(crate::error::AnnounceRefusal::OverOnePacket { limit, .. })
+                    if *limit == MAX_ANNOUNCEMENT_WIRE_BYTES
+            ),
+            "the refusal is typed: {err:?}"
+        );
+        assert!(
             node.user_caps_snapshot().tags.is_empty(),
             "the refused set did not become the baseline"
         );
@@ -60322,6 +60375,72 @@ mod fold_publisher_helpers_tests {
             .await
             .expect_err("a 300-byte metadata key cannot be an entry id");
         assert!(err.to_string().contains("as entries"), "{err}");
+        assert_eq!(
+            err.announce_refusal()
+                .map(crate::error::AnnounceRefusal::kind),
+            Some("not_entries"),
+            "{err:?}"
+        );
+    }
+
+    /// Capability parts slice 6: every announce-time refusal is the typed
+    /// `AdapterError::AnnounceRefused`, not a `Connection` string, so the
+    /// SDK and each binding classify it by kind. With parts on, an entry
+    /// larger than a receiver buffers and a set over the per-origin budget
+    /// are refused; with either flag, a set over the tag cap is. Nothing
+    /// becomes the baseline.
+    #[tokio::test]
+    async fn announce_refusals_are_typed() {
+        use crate::error::AnnounceRefusal;
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x42u8; 32]).with_capability_parts(true);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
+        let kind_of = |err: &AdapterError| err.announce_refusal().map(AnnounceRefusal::kind);
+
+        let one_big_entry = CapabilitySet::new().with_metadata("big", "x".repeat(1_100_000));
+        let err = node
+            .announce_capabilities(one_big_entry)
+            .await
+            .expect_err("an entry over 1 MiB is skipped by every native receiver");
+        assert_eq!(kind_of(&err), Some("entry_too_large"), "{err:?}");
+        assert!(matches!(
+            err.announce_refusal(),
+            Some(AnnounceRefusal::EntryTooLarge { entry_kind, id, .. })
+                if entry_kind == "meta" && id == "big"
+        ));
+
+        let mut over_budget = CapabilitySet::new();
+        for i in 0..9 {
+            over_budget = over_budget.with_metadata(format!("k{i}"), "x".repeat(1_000_000));
+        }
+        let err = node
+            .announce_capabilities(over_budget)
+            .await
+            .expect_err("9 MB of entries is over a receiver's per-origin budget");
+        assert_eq!(kind_of(&err), Some("over_origin_budget"), "{err:?}");
+
+        let mut too_many = CapabilitySet::new();
+        for i in 0..=crate::adapter::net::behavior::fold::MAX_CAPABILITY_TAGS {
+            too_many = too_many.add_tag(format!("t{i}"));
+        }
+        let err = node
+            .announce_capabilities(too_many)
+            .await
+            .expect_err("over the tag cap");
+        assert_eq!(kind_of(&err), Some("too_many_tags"), "{err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("announce: capability set refused, nothing was changed: "),
+            "{err}"
+        );
+        assert!(
+            node.user_caps_snapshot().tags.is_empty(),
+            "no refused set became the baseline"
+        );
     }
 
     /// Announcement-parts slice 0, gap 1
@@ -60417,14 +60536,29 @@ mod fold_publisher_helpers_tests {
             .announce_capabilities(caps)
             .await
             .expect_err("257 tags are refused");
-        assert!(err.to_string().contains("over the cap"), "{err}");
+        // Capability parts slice 6: the typed refusal, by kind.
+        assert_eq!(
+            err.announce_refusal()
+                .map(crate::error::AnnounceRefusal::kind),
+            Some("too_many_tags"),
+            "{err}"
+        );
         assert!(
             node.user_caps_snapshot().tags.is_empty(),
             "the refused set did not become the baseline"
         );
 
         let long = CapabilitySet::new().add_tag("x".repeat(257));
-        assert!(node.announce_capabilities(long).await.is_err());
+        let err = node
+            .announce_capabilities(long)
+            .await
+            .expect_err("an over-long tag is refused");
+        assert_eq!(
+            err.announce_refusal()
+                .map(crate::error::AnnounceRefusal::kind),
+            Some("tag_too_long"),
+            "{err}"
+        );
 
         let membership = CapabilityMembership {
             class_hash: 0xC1,

@@ -36,6 +36,7 @@ const FORWARDED_KEYS: (keyof MeshNodeConfig)[] = [
     'numShards',
     'capabilityGcIntervalMs',
     'requireSignedCapabilities',
+    'capabilityParts',
     'subnet',
     'subnetPolicy',
     'identitySeed',

@@ -1662,13 +1662,12 @@ impl MeshNode {
     pub(super) fn check_parts_announceable(
         ann: &CapabilityAnnouncement,
     ) -> Result<(), crate::error::AdapterError> {
-        let refuse = |why: String| {
-            crate::error::AdapterError::Connection(format!(
-                "announce: published capability set refused, nothing was changed: {why}"
-            ))
-        };
-        let entries = entries_from_announcement(ann)
-            .map_err(|e| refuse(format!("it cannot be announced as entries: {e}")))?;
+        use crate::error::{AdapterError, AnnounceRefusal};
+        let entries = entries_from_announcement(ann).map_err(|e| {
+            AdapterError::AnnounceRefused(AnnounceRefusal::NotEntries {
+                reason: e.to_string(),
+            })
+        })?;
         let max_entry = ReceiverProfile::NATIVE.max_entry_bytes;
         let budget = EntryStoreLimits::DEFAULT.max_bytes_per_origin;
         let mut total = 0usize;
@@ -1676,19 +1675,24 @@ impl MeshNode {
             let body = entry.encode_body();
             let record = EntryRecord::upsert(entry.kind, &entry.id, &body).encoded_len();
             if record > max_entry {
-                return Err(refuse(format!(
-                    "its {} entry {:?} is {record} bytes and a receiver buffers at most \
-                     {max_entry}",
-                    entry.kind.name().unwrap_or("unknown"),
-                    entry.id
-                )));
+                return Err(AdapterError::AnnounceRefused(
+                    AnnounceRefusal::EntryTooLarge {
+                        entry_kind: entry.kind.name().unwrap_or("unknown").to_owned(),
+                        id: entry.id.clone(),
+                        bytes: record,
+                        limit: max_entry,
+                    },
+                ));
             }
             total += body.len();
         }
         if total > budget {
-            return Err(refuse(format!(
-                "its entries carry {total} bytes and a receiver holds at most {budget} per origin"
-            )));
+            return Err(AdapterError::AnnounceRefused(
+                AnnounceRefusal::OverOriginBudget {
+                    bytes: total,
+                    limit: budget,
+                },
+            ));
         }
         Ok(())
     }

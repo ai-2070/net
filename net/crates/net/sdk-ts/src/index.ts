@@ -49,6 +49,7 @@ export {
   SessionSupersededError,
   ChannelError,
   ChannelAuthError,
+  announceRefusalKind,
 } from './mesh';
 export type {
   MeshNodeConfig,
@@ -218,6 +219,9 @@ export {
   standardPlacement,
   placementFilterFromFn,
   evaluatePredicate,
+  evaluatePredicatePartial,
+  snapshotMatches,
+  filterSnapshots,
   evaluatePredicateWithTrace,
   predicateDebugReport,
   predicateDebugReportFromWire,
@@ -229,6 +233,8 @@ export type {
   ClauseStats,
   PredicateDebugReport,
   EvalContextWire,
+  Truth,
+  CapabilitySnapshot,
 } from './capability-enhancements';
 
 // Capability axis schema + validator — Phase 9a.

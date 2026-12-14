@@ -119,7 +119,13 @@ typedef enum {
     NET_ERR_TRAVERSAL_RENDEZVOUS_REJECTED = -134,
     NET_ERR_TRAVERSAL_PUNCH_FAILED = -135,
     NET_ERR_TRAVERSAL_PORT_MAP_UNAVAILABLE = -136,
-    NET_ERR_TRAVERSAL_UNSUPPORTED = -137
+    NET_ERR_TRAVERSAL_UNSUPPORTED = -137,
+    /* net_mesh_announce_capabilities refused the capability set it was
+     * given: over the tag caps, over one packet with capability parts off,
+     * or (parts on) an entry or the per-origin budget a receiver holds.
+     * Nothing was changed; not retryable as is. Distinct from the
+     * catch-all NET_ERR_CAPABILITY (capability parts, slice 6). */
+    NET_ERR_CAPABILITY_REFUSED = -138
 } net_error_t;
 
 /* Watch / tail cursor status codes. Returned from net_*_next functions
@@ -929,6 +935,8 @@ int      net_channel_hash(const char* channel, uint64_t* out_hash);
  *     "min_vram_gb": N, "min_context_length": N,
  *     "require_modalities": [...] }
  * ========================================================================= */
+/* Returns 0, NET_ERR_CAPABILITY_REFUSED when the set is over a budget
+ * (nothing was changed), or NET_ERR_CAPABILITY for any other failure. */
 int      net_mesh_announce_capabilities(net_meshnode_t* handle,
                                         const char* caps_json);
 
@@ -937,6 +945,23 @@ int      net_mesh_announce_capabilities(net_meshnode_t* handle,
 int      net_mesh_find_nodes(net_meshnode_t* handle,
                              const char* filter_json,
                              char** out_json, size_t* out_len);
+
+/* `node_id`'s capability set as this node has discovered it. Writes a
+ * JSON object {"node_id": N, "tags": [...sorted...], "metadata": {...},
+ * "complete": bool}, or `null` when nothing is known of the node.
+ * `complete` is false only for a peer announcing as capability parts
+ * whose current era has not fully arrived: an absence in its set is not
+ * yet evidence. Free `*out_json` via `net_free_string`. */
+int      net_mesh_capabilities_of(net_meshnode_t* handle,
+                                  uint64_t node_id,
+                                  char** out_json, size_t* out_len);
+
+/* `net_mesh_find_nodes` with each match's snapshot: a JSON array of the
+ * objects `net_mesh_capabilities_of` writes. Free `*out_json` via
+ * `net_free_string`. */
+int      net_mesh_find_capabilities(net_meshnode_t* handle,
+                                    const char* filter_json,
+                                    char** out_json, size_t* out_len);
 
 /* Scoped variant of `net_mesh_find_nodes`. `scope_json` is a tagged
  * union by `kind`:

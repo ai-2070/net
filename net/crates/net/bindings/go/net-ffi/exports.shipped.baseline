@@ -4,13 +4,14 @@
 # generated-at: 13fe95dbc9c57b4d4e64209f6a299614ad5dcc7f
 # artifact: net.dll (pe, Windows AMD64)
 # build: cargo build --release -p net-ffi
-# count: 636
+# count: 638
 # edited: net_rpc_request_stream_retire added by hand (intended C-ABI addition, SDK audit 2026-10-11 #8; mirrors exports.baseline)
 # edited: net_fold_query_client_query_group_latest + net_fold_query_client_query_group_summarize_now added by hand (intended C-ABI addition, fold.query.v2 Q4, 91664d6dd2)
 # edited: the 15 net_sensing_* entry points added by hand (intended C-ABI addition, SENSING_OLB_COMPLETION_PLAN B2: capability sensing over org-ffi)
 # edited: net_sensing_watch_coalesced added by hand (intended C-ABI addition, ORG_SENSING_LEADER_SDK_PLAN.md LS-7c: the coalesced sensing watch; additive, net_sensing_watch unchanged)
 # edited: net_redex_file_sweep_retention, net_redex_sweep_retention added by hand (intended C-ABI addition: retention sweep for C and Go)
 # edited: 19 net_view_* symbols added by hand (intended C-ABI addition, CUSTOM_FOLD_BINDINGS_PLAN.md step 4: the declarative view): net_view_adapter_{open,open_from_snapshot,close,free}, net_view_{channel_hash,is_running,ingest,get,list,count,stats,config_json,snapshot,free_snapshot,wait_for_seq,wait_for_token,watch,watch_next,watch_free}
+# edited: net_mesh_capabilities_of, net_mesh_find_capabilities added by hand (intended C-ABI addition, CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md slice 6: capability snapshots with the `complete` flag)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -288,6 +289,7 @@ net_mesh_blob_adapter_set_overflow_enabled
 net_mesh_blob_adapter_store
 net_mesh_blob_adapter_store_tree
 net_mesh_blob_adapter_tree_node_cache_stats
+net_mesh_capabilities_of
 net_mesh_channel_configs_arc_clone
 net_mesh_channel_configs_arc_free
 net_mesh_claim_island
@@ -299,6 +301,7 @@ net_mesh_connect_direct_auto
 net_mesh_entity_id
 net_mesh_find_best_node
 net_mesh_find_best_node_scoped
+net_mesh_find_capabilities
 net_mesh_find_nodes
 net_mesh_find_nodes_scoped
 net_mesh_free

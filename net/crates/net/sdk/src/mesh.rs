@@ -1681,6 +1681,30 @@ impl Mesh {
         self.node.find_nodes_by_filter(filter)
     }
 
+    /// `node_id`'s capability set as this node has discovered it, with
+    /// its `complete` flag, or `None` when nothing is known of it.
+    ///
+    /// `complete` is `false` only for a peer announcing as capability
+    /// parts ([`crate::MeshBuilder::capability_parts`]) whose current
+    /// era has not fully arrived: the set holds what has landed, and an
+    /// absence in it is not yet evidence. A whole-set announcement, and
+    /// this node's own set, is always complete. Evaluate predicates over
+    /// it with
+    /// [`Predicate::evaluate_partial`](crate::capabilities::predicate::Predicate::evaluate_partial),
+    /// passing the flag, so a negated predicate waits for completeness.
+    pub fn capabilities_of(&self, node_id: u64) -> Option<crate::capabilities::CapabilitySnapshot> {
+        self.node.capability_snapshot(node_id)
+    }
+
+    /// [`Self::find_nodes`], each match with its
+    /// [`Self::capabilities_of`] snapshot and `complete` flag.
+    pub fn find_capabilities(
+        &self,
+        filter: &crate::capabilities::CapabilityFilter,
+    ) -> Vec<crate::capabilities::CapabilitySnapshot> {
+        self.node.find_capability_snapshots(filter)
+    }
+
     // ---- Gang-claim resource-island scheduler ------------------------
     //
     // The peer-aware Thunderdome surface; value types live in

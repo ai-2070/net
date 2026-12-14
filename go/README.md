@@ -133,6 +133,8 @@ defer node.Shutdown()
 err = node.AnnounceCapabilities(net.CapabilitySet{
     Tags: []string{"gpu", "inference", "region:eu-west"},
 })
+// A set over a budget (the tag caps, or one packet unless CapabilityParts
+// is on) is errors.Is(err, net.ErrCapabilityRefused); nothing was changed.
 ```
 
 **Discover** — by capability, or by listing the tools peers are serving:
@@ -140,6 +142,11 @@ err = node.AnnounceCapabilities(net.CapabilitySet{
 ```go
 nodes, err := node.FindNodes(net.CapabilityFilter{RequireTags: []string{"gpu"}})
 // nodes is []uint64 — the node ids that match, right now.
+
+// The same matches with each one's discovered set. Complete is false only
+// for a peer announcing as capability parts (MeshConfig.CapabilityParts)
+// whose set has not fully arrived: an absence in it is not yet evidence.
+snaps, err := node.FindCapabilities(net.CapabilityFilter{RequireTags: []string{"gpu"}})
 
 raw, err := net.NewMeshRpc(node)
 tools, err := raw.ListTools()

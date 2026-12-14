@@ -4,7 +4,7 @@
 # generated-at: 9f01c24cea6645516ba6ed11f2a91654a0360a01
 # artifact: net.dll (pe, Windows AMD64)
 # build: cargo build --release -p net-ffi --features net-ffi/test-helpers
-# count: 644
+# count: 646
 # edited: net_redex_disable_replication added by hand (intended C-ABI addition, PR #1138)
 # edited: 8 v0.3 blob symbols added by hand (intended C-ABI addition, GO_BINDING_CONSOLIDATION_AND_BLOBS_PLAN.md S6): net_blob_ref_describe, net_mesh_blob_adapter_{new_v2,fetch_range,store_tree,repair_blob,tree_node_cache_stats}, and the fixtures-only seams net_mesh_blob_adapter_test_{drop_data_chunk,chunk_present}
 # edited: net_redex_greedy_cache_for added by hand (intended C-ABI addition, GO_BINDING_CONSOLIDATION_AND_BLOBS_PLAN.md gap G-A)
@@ -17,6 +17,7 @@
 # edited: net_sensing_watch_coalesced added by hand (intended C-ABI addition, ORG_SENSING_LEADER_SDK_PLAN.md LS-7c: the coalesced sensing watch; additive, net_sensing_watch unchanged)
 # edited: net_redex_file_sweep_retention, net_redex_sweep_retention added by hand (intended C-ABI addition: retention sweep for C and Go)
 # edited: 19 net_view_* symbols added by hand (intended C-ABI addition, CUSTOM_FOLD_BINDINGS_PLAN.md step 4: the declarative view): net_view_adapter_{open,open_from_snapshot,close,free}, net_view_{channel_hash,is_running,ingest,get,list,count,stats,config_json,snapshot,free_snapshot,wait_for_seq,wait_for_token,watch,watch_next,watch_free}
+# edited: net_mesh_capabilities_of, net_mesh_find_capabilities added by hand (intended C-ABI addition, CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md slice 6: capability snapshots with the `complete` flag)
 net_blob_adapter_registered
 net_blob_free_buffer
 net_blob_publish
@@ -301,6 +302,7 @@ net_mesh_blob_adapter_store_tree
 net_mesh_blob_adapter_test_chunk_present
 net_mesh_blob_adapter_test_drop_data_chunk
 net_mesh_blob_adapter_tree_node_cache_stats
+net_mesh_capabilities_of
 net_mesh_channel_configs_arc_clone
 net_mesh_channel_configs_arc_free
 net_mesh_claim_island
@@ -312,6 +314,7 @@ net_mesh_connect_direct_auto
 net_mesh_entity_id
 net_mesh_find_best_node
 net_mesh_find_best_node_scoped
+net_mesh_find_capabilities
 net_mesh_find_nodes
 net_mesh_find_nodes_scoped
 net_mesh_free

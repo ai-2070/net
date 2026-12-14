@@ -36,6 +36,20 @@ Each binding loads the fixture, decodes the predicate, runs its host-language ev
 
 Phase 9c of `docs/internal/plans/CAPABILITY_SYSTEM_SDK_PLAN.md`. SDKs that expose a host-language `evaluatePredicate(pred, tags, metadata)` consume this fixture in their per-binding test suites.
 
+### `predicate_eval_partial.json`
+
+Pins `Predicate::evaluate_partial(ctx, complete)`, the three-valued (Kleene) evaluator over a capability set that may be only partly known — capability parts, decision 2 of `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md` (slice 6):
+
+- `wire`, `tags` and `metadata` as in `predicate_eval.json`;
+- `complete` is the snapshot's flag (`false` only for a peer announcing as capability parts whose current era has not fully arrived);
+- `expected` is `"true"`, `"false"` or `"unknown"`.
+
+A leaf that holds is true; one that does not is false on a complete set and unknown on an incomplete one (whatever the reason, a present tag whose value fails the test included). `not` keeps unknown; `and` is false if any child is, else unknown if any is; `or` is true if any child is, else unknown if any is (so an empty `and` is true and an empty `or` false). On a complete set the verdict equals two-valued evaluation. Consumers: `tests/cross_lang_capability_fixtures.rs` (Rust), `sdk-ts/test/capability_enhancements.test.ts` (`evaluatePredicatePartial`), `sdk-py/tests/test_capability_enhancements.py` (`evaluate_predicate_partial`).
+
+### `announce_refusal_vectors.json`
+
+The typed announce refusal (capability parts, slice 6): one canonical instance of every `net::error::AnnounceRefusal` variant with its `kind`, `message`, `wire` (`announce_refused:<kind>: <message>`) and the core `AdapterError` text. GENERATED from the classifier by `error::tests::the_announce_refusal_fixture_matches_the_classifier` (regenerate with `NET_REGENERATE_ANNOUNCE_REFUSAL_FIXTURE=1`); never hand-edit. Bindings recover the kind through Rust (`announceRefusalKind` in the Node binding / TS SDK, `announce_refusal_kind` in the Python binding) and assert it against every vector; Go receives `NET_ERR_CAPABILITY_REFUSED` (-138) for every kind.
+
 ### `predicate_trace.json`
 
 Pins `Predicate::evaluate_with_trace(ctx)` output for representative `(predicate, tags, metadata)` triples — the cost-ordered, short-circuiting trace evaluator. Phase 9d slice of `docs/internal/plans/CAPABILITY_SYSTEM_SDK_PLAN.md`.

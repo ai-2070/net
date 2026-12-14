@@ -24,15 +24,109 @@ import (
 )
 
 // ErrCapability is returned when a capability-announcement dispatch
-// fails in the core adapter (e.g. no peer connected, or the core
-// rejected the payload).
+// fails in the core adapter for any reason other than a refused set
+// (see ErrCapabilityRefused).
 var ErrCapability = errors.New("capability: dispatch failed")
 
+// ErrCapabilityRefused is returned when AnnounceCapabilities refused the
+// capability set it was given (NET_ERR_CAPABILITY_REFUSED, -138): over
+// the tag caps, over one packet with MeshConfig.CapabilityParts off, or —
+// parts on — an entry or the per-origin budget a receiver holds. Nothing
+// was changed and retrying the same set cannot succeed: shrink it, or turn
+// capability parts on for a set over one packet. It is the Go form of the
+// core's typed AdapterError::AnnounceRefused (capability parts, slice 6);
+// the classification by kind is
+// net/crates/net/tests/cross_lang_capability/announce_refusal_vectors.json.
+var ErrCapabilityRefused = errors.New("capability: announce refused, nothing was changed")
+
+// netErrCapabilityRefused is NET_ERR_CAPABILITY_REFUSED read from the
+// header cgo compiles against, so a renumbered enum is a compile-time
+// mismatch here. TestCapabilityRefusedHeaderParity pins its value.
+const netErrCapabilityRefused = C.NET_ERR_CAPABILITY_REFUSED
+
 func capabilityErrorFromCode(code C.int) error {
-	if code == -128 {
+	switch code {
+	case -128:
 		return ErrCapability
+	case netErrCapabilityRefused:
+		return ErrCapabilityRefused
 	}
 	return identityErrorFromCode(code)
+}
+
+// CapabilitySnapshot is one peer's capability set as this node has
+// discovered it, with its Complete flag — what CapabilitiesOf and
+// FindCapabilities return. Tags are wire-format strings, sorted.
+//
+// Complete is false only for a peer announcing as capability parts whose
+// current era has not fully arrived: the set holds what has landed, and
+// an absence in it is not yet evidence (a negated predicate evaluated
+// over it is unknown, not true). A whole-set announcement, and this
+// node's own set, is always complete.
+type CapabilitySnapshot struct {
+	NodeID   uint64            `json:"node_id"`
+	Tags     []string          `json:"tags"`
+	Metadata map[string]string `json:"metadata"`
+	Complete bool              `json:"complete"`
+}
+
+// CapabilitiesOf returns nodeID's capability snapshot, or (nil, nil) when
+// nothing is known of the node.
+func (m *MeshNode) CapabilitiesOf(nodeID uint64) (*CapabilitySnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.handle == nil {
+		return nil, ErrShuttingDown
+	}
+	var outJSON *C.char
+	var outLen C.size_t
+	code := C.net_mesh_capabilities_of(m.handle, C.uint64_t(nodeID), &outJSON, &outLen)
+	if err := capabilityErrorFromCode(code); err != nil {
+		return nil, err
+	}
+	defer C.net_free_string(outJSON)
+	raw, err := copyCString(unsafe.Pointer(outJSON), uint64(outLen))
+	if err != nil {
+		return nil, fmt.Errorf("capabilities_of response: %w", err)
+	}
+	var snap *CapabilitySnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		return nil, fmt.Errorf("parse capabilities_of response: %w", err)
+	}
+	return snap, nil
+}
+
+// FindCapabilities is FindNodes with each match's CapabilitySnapshot,
+// carrying its Complete flag.
+func (m *MeshNode) FindCapabilities(filter CapabilityFilter) ([]CapabilitySnapshot, error) {
+	data, err := json.Marshal(filter)
+	if err != nil {
+		return nil, fmt.Errorf("marshal filter: %w", err)
+	}
+	cJSON := C.CString(string(data))
+	defer C.free(unsafe.Pointer(cJSON))
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.handle == nil {
+		return nil, ErrShuttingDown
+	}
+	var outJSON *C.char
+	var outLen C.size_t
+	code := C.net_mesh_find_capabilities(m.handle, cJSON, &outJSON, &outLen)
+	if err := capabilityErrorFromCode(code); err != nil {
+		return nil, err
+	}
+	defer C.net_free_string(outJSON)
+	raw, err := copyCString(unsafe.Pointer(outJSON), uint64(outLen))
+	if err != nil {
+		return nil, fmt.Errorf("find_capabilities response: %w", err)
+	}
+	var snaps []CapabilitySnapshot
+	if err := json.Unmarshal([]byte(raw), &snaps); err != nil {
+		return nil, fmt.Errorf("parse find_capabilities response: %w", err)
+	}
+	return snaps, nil
 }
 
 // ---------------------------------------------------------------------------

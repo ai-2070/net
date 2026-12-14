@@ -1358,6 +1358,10 @@ mod mesh_bindings {
         /// signature. Default: false. Signature *validity* is not
         /// yet enforced; this is presence-only policy today.
         pub require_signed_capabilities: Option<bool>,
+        /// Announce this node's capabilities as signed entry parts
+        /// (capability parts), so a set larger than one packet can be
+        /// published. Unset = the core default (off in this release).
+        pub capability_parts: Option<bool>,
         /// Pin this node to a specific subnet. Defaults to
         /// `SubnetId::GLOBAL` (no restriction). Visibility checks on
         /// publish + subscribe compare against this value.
@@ -1836,6 +1840,9 @@ mod mesh_bindings {
             }
             if let Some(b) = options.require_signed_capabilities {
                 config = config.with_require_signed_capabilities(b);
+            }
+            if let Some(b) = options.capability_parts {
+                config = config.with_capability_parts(b);
             }
             if let Some(id_js) = options.subnet {
                 let id = crate::subnets::subnet_id_from_js(id_js)?;
@@ -2634,7 +2641,41 @@ mod mesh_bindings {
             let core = crate::capabilities::capability_set_from_js(caps)?;
             node.announce_capabilities(core)
                 .await
-                .map_err(|e| Error::from_reason(format!("capability: {}", e)))
+                .map_err(crate::capabilities::announce_error)
+        }
+
+        /// `nodeId`'s capability set as this node has discovered it,
+        /// with its `complete` flag, or `null` when nothing is known of
+        /// the node. `complete` is false only for a peer announcing as
+        /// capability parts whose current era has not fully arrived.
+        #[napi]
+        pub fn capabilities_of(
+            &self,
+            node_id: BigInt,
+        ) -> Result<Option<crate::capabilities::CapabilitySnapshotJs>> {
+            let node_id = crate::common::bigint_u64(node_id)?;
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            Ok(node
+                .capability_snapshot(node_id)
+                .map(crate::capabilities::capability_snapshot_to_js))
+        }
+
+        /// [`Self::find_nodes`] with each match's capability snapshot
+        /// and `complete` flag.
+        #[napi]
+        pub fn find_capabilities(
+            &self,
+            filter: crate::capabilities::CapabilityFilterJs,
+        ) -> Result<Vec<crate::capabilities::CapabilitySnapshotJs>> {
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            let core = crate::capabilities::capability_filter_from_js(filter)?;
+            Ok(node
+                .find_capability_snapshots(&core)
+                .into_iter()
+                .map(crate::capabilities::capability_snapshot_to_js)
+                .collect())
         }
 
         /// Query the local capability index. Returns node ids

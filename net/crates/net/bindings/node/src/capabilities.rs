@@ -23,6 +23,56 @@ use net::adapter::net::behavior::capability::{
 use net::adapter::net::behavior::Tag;
 
 // =========================================================================
+// Capability parts, slice 6: snapshots with `complete`, typed refusal
+// =========================================================================
+
+/// One peer's capability set as this node has discovered it, with its
+/// `complete` flag (`capabilitiesOf` / `findCapabilities`). `tags` are
+/// wire-format strings, sorted — the `(tags, metadata)` context the TS
+/// SDK's `evaluatePredicatePartial` takes, with `complete` as its flag.
+#[napi(object)]
+pub struct CapabilitySnapshotJs {
+    pub node_id: BigInt,
+    pub tags: Vec<String>,
+    pub metadata: std::collections::HashMap<String, String>,
+    /// `false` only for a peer announcing as capability parts whose
+    /// current era has not fully arrived.
+    pub complete: bool,
+}
+
+pub(crate) fn capability_snapshot_to_js(
+    snapshot: net::adapter::net::behavior::fold::capability_bridge::CapabilitySnapshot,
+) -> CapabilitySnapshotJs {
+    CapabilitySnapshotJs {
+        node_id: BigInt::from(snapshot.node_id),
+        tags: snapshot.tag_strings(),
+        metadata: snapshot.capabilities.metadata.into_iter().collect(),
+        complete: snapshot.complete,
+    }
+}
+
+/// The JS error an announce failure throws. A refused set is the core's
+/// typed refusal, surfaced as its `announce_refused:<kind>: <message>`
+/// wire string (the Rust-owned classification; the TS SDK recovers
+/// `kind` from it) — never matched here by variant. Anything else keeps
+/// the `capability: ` prefix.
+pub(crate) fn announce_error(e: net::error::AdapterError) -> Error {
+    match e.announce_refusal() {
+        Some(refusal) => Error::from_reason(refusal.to_wire()),
+        None => Error::from_reason(format!("capability: {e}")),
+    }
+}
+
+/// Rust's classification of an announce-refusal error message: its kind
+/// (`"too_many_tags"`, `"over_one_packet"`, …), or `null` when `wire` is
+/// not an announce-refusal string this build knows. The shared fixture is
+/// `tests/cross_lang_capability/announce_refusal_vectors.json`.
+#[napi]
+pub fn announce_refusal_kind(wire: String) -> Option<String> {
+    net::error::classify_announce_refused_wire(&wire).map(str::to_owned)
+}
+
+// =========================================================================
 // POJO types
 // =========================================================================
 

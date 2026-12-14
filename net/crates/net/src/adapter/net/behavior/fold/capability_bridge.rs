@@ -923,6 +923,59 @@ pub fn capability_set_completeness(fold: &Fold<CapabilityFold>, node_id: NodeId)
     })
 }
 
+/// One publisher's capability set as this node's fold holds it, with
+/// its `complete` flag: what an SDK hands a caller as a capability
+/// snapshot or a query result (capability parts, slice 6).
+///
+/// `complete` is `false` only for a publisher announcing as capability
+/// parts whose current era this node does not yet hold whole; a
+/// whole-set announcement (and this node's own set) is always complete.
+/// A three-valued evaluator takes it as its `complete` argument
+/// ([`Predicate::evaluate_partial`](super::super::predicate::Predicate::evaluate_partial)):
+/// on an incomplete snapshot a miss is `Unknown`, never evidence of
+/// absence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilitySnapshot {
+    /// The publisher.
+    pub node_id: NodeId,
+    /// Its capability set: the tags and metadata of what has arrived.
+    pub capabilities: super::super::capability::CapabilitySet,
+    /// Whether every part of the publisher's current era has arrived.
+    pub complete: bool,
+}
+
+impl CapabilitySnapshot {
+    /// The set's tags in their wire form, sorted: the `tags` half of the
+    /// `(tags, metadata)` context the SDK predicate evaluators take.
+    pub fn tag_strings(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .capabilities
+            .tags
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        tags.sort_unstable();
+        tags
+    }
+}
+
+/// `node_id`'s [`CapabilitySnapshot`], from one fold read, or `None`
+/// when the fold holds nothing for the node — including a parts
+/// publisher whose `node` entry has not landed (the eligibility floor:
+/// such an origin is in no fold path).
+pub fn capability_snapshot(
+    fold: &Fold<CapabilityFold>,
+    node_id: NodeId,
+) -> Option<CapabilitySnapshot> {
+    synthesize_capability_set_with_completeness(fold, node_id).map(|(capabilities, complete)| {
+        CapabilitySnapshot {
+            node_id,
+            capabilities,
+            complete,
+        }
+    })
+}
+
 /// [`synthesize_capability_set_with_completeness`] against a state that
 /// is already borrowed.
 pub(crate) fn synthesize_with_completeness_in_state(

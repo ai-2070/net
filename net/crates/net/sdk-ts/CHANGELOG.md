@@ -72,6 +72,36 @@ install time.
 
 ### Added
 
+- **Capability snapshots with a `complete` flag** (capability parts):
+  `MeshNode.capabilitiesOf(nodeId)` returns a peer's discovered set as
+  `{ nodeId, tags, metadata, complete }` (or `null`), and
+  `findCapabilities(filter)` returns one per `findNodes` match. `complete`
+  is `false` only for a peer announcing as capability parts whose current
+  era has not fully arrived.
+- **Three-valued predicate evaluation:** `evaluatePredicatePartial(pred,
+  tags, metadata, complete)` returns a `Truth` (`'true' | 'false' |
+  'unknown'`) matching the substrate's `Predicate::evaluate_partial`; on an
+  incomplete set a miss is `'unknown'`, so a negated predicate cannot match
+  a peer whose entry has not arrived. `snapshotMatches` / `filterSnapshots`
+  admit only `'true'` and never a peer with no snapshot (the eligibility
+  floor). Pinned by `tests/cross_lang_capability/predicate_eval_partial.json`.
+- **`capabilityParts`** on `MeshNodeConfig`: announce as signed entry parts,
+  so a set larger than one packet can be published (off by default).
+
+### Changed
+
+- **A refused announce throws the typed refusal.** `announceCapabilities`
+  on a set over a budget (the tag caps, one packet with capability parts
+  off, or an entry / the per-origin budget with them on) now throws an
+  `Error` whose message is `announce_refused:<kind>: <message>` instead of
+  `capability: connection error: …`; `announceRefusalKind(err)` returns the
+  kind (`too_many_tags`, `tag_too_long`, `too_many_blob_heat_tags`,
+  `over_one_packet`, `not_entries`, `entry_too_large`,
+  `over_origin_budget`). Code matching the old message text must match the
+  kind instead. Nothing was changed by the refused announce.
+
+### Added
+
 - **`meshStoreTransport` discovers too:** `announce(tags)`, which replaces
   this node's announced tags, and `query(tag)`, which lists the nodes that
   announced it, in the browser node's descriptor shape. So a native node can

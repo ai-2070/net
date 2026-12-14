@@ -10,7 +10,7 @@ both.
 
 | Header | Declared | Called by a consumer | Called by any C program |
 | --- | ---: | ---: | ---: |
-| `net.go.h` | 218 | 105 | 120 |
+| `net.go.h` | 220 | 105 | 120 |
 | `net.h` | 43 | 28 | 32 |
 | `net_cortex.h` | 115 | 2 | 8 |
 | `net_deck.h` | 84 | 62 | 62 |
@@ -168,6 +168,7 @@ both.
 | `net_mesh_blob_adapter_store` | – | – | – |
 | `net_mesh_blob_adapter_store_tree` | repair, tree_range | – | – |
 | `net_mesh_blob_adapter_tree_node_cache_stats` | tree_range | – | – |
+| `net_mesh_capabilities_of` | – | – | – |
 | `net_mesh_channel_configs_arc_clone` | compute | – | – |
 | `net_mesh_channel_configs_arc_free` | – | – | – |
 | `net_mesh_claim_island` | islands | – | – |
@@ -179,6 +180,7 @@ both.
 | `net_mesh_entity_id` | – | – | – |
 | `net_mesh_find_best_node` | – | – | registry |
 | `net_mesh_find_best_node_scoped` | – | – | – |
+| `net_mesh_find_capabilities` | – | – | – |
 | `net_mesh_find_nodes` | – | – | registry |
 | `net_mesh_find_nodes_scoped` | – | – | – |
 | `net_mesh_free` | compute, islands, lifecycle, mesh_opaque, org_call, rpc_callbacks, streams, subnet, transfer | leak_fetch_blob | jobqueue, liveconfig, net_org_streaming, objectstore, registry, tokenchannel |

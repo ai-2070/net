@@ -403,6 +403,83 @@ fn predicate_eval_fixture_matches_substrate() {
 }
 
 // =============================================================================
+// predicate_eval_partial.json — three-valued evaluation pins (capability
+// parts, slice 6).
+//
+// Per case: a `wire` predicate, a `(tags, metadata)` context, the
+// snapshot's `complete` flag and the expected Kleene verdict
+// ("true" / "false" / "unknown"). The TS and Python SDK evaluators load
+// the same file. On a complete set the verdict must also be exactly the
+// two-valued `evaluate`'s.
+// =============================================================================
+
+#[test]
+fn predicate_eval_partial_fixture_matches_substrate() {
+    use net::adapter::net::behavior::predicate::Truth;
+    let raw = read_fixture("predicate_eval_partial.json");
+    let v: Value = serde_json::from_str(&raw).expect("parse fixture");
+    let cases = v["cases"].as_array().expect("cases is array");
+    assert!(!cases.is_empty(), "fixture has zero cases");
+    let mut seen = [false; 3];
+
+    for (i, case) in cases.iter().enumerate() {
+        let name = case["name"].as_str().unwrap_or("<unnamed>");
+        let wire: PredicateWire = serde_json::from_value(case["wire"].clone())
+            .unwrap_or_else(|e| panic!("case[{i}] {name}: deserialize wire: {e}"));
+        let pred: Predicate = wire
+            .into_predicate()
+            .unwrap_or_else(|e| panic!("case[{i}] {name}: into_predicate: {e}"));
+        let tags: Vec<Tag> = case["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let s = t.as_str().unwrap();
+                Tag::parse(s).unwrap_or_else(|e| panic!("case[{i}] {name}: parse tag {s:?}: {e}"))
+            })
+            .collect();
+        let metadata: BTreeMap<String, String> = case["metadata"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+            .collect();
+        let complete = case["complete"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("case[{i}] {name}: `complete` not a bool"));
+        let expected = match case["expected"].as_str() {
+            Some("true") => Truth::True,
+            Some("false") => Truth::False,
+            Some("unknown") => Truth::Unknown,
+            other => panic!("case[{i}] {name}: `expected` is {other:?}"),
+        };
+        seen[expected as usize] = true;
+        let ctx = EvalContext::new(&tags, &metadata);
+        let got = pred.evaluate_partial(&ctx, complete);
+        assert_eq!(
+            got, expected,
+            "case[{i}] {name}: evaluate_partial diverged\n  pred: {pred:?}\n  complete: {complete}"
+        );
+        if complete {
+            assert_eq!(
+                got.is_true(),
+                pred.evaluate(&ctx),
+                "case[{i}] {name}: on a complete set three-valued must equal two-valued"
+            );
+            assert_ne!(
+                got,
+                Truth::Unknown,
+                "case[{i}] {name}: unknown on a complete set"
+            );
+        }
+    }
+    assert!(
+        seen.iter().all(|s| *s),
+        "the fixture covers all three verdicts"
+    );
+}
+
+// =============================================================================
 // capability_validation.json — Phase 9a contract.
 //
 // Per case: parse the wire-format `caps`, run `validate_capabilities`,
