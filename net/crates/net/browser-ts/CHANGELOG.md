@@ -32,6 +32,13 @@ the README on why it is a sibling package rather than a sub-path.
   so has been sent, its stream is closed. Before, every reply stream
   stayed open until the host closed, one for each peer it had ever
   answered. A peer that comes back is served on a new stream.
+- **A closed host refuses writes.** From `close()` on, `setState`,
+  `setEntities` and `setEntity` throw `StoreError` `closed`, and the
+  host's own subscribers are no longer called. `getState()` still returns
+  the last state. Before, the setters kept changing a document no replica
+  would hear about. Code that writes during teardown (a world region's
+  `storeRegion` commit, a lease-renewal timer) has to stop before it
+  closes the host, or handle the error.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

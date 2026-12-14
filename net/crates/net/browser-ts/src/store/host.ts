@@ -280,6 +280,12 @@ export interface HostedStoreHandle<
     readonly sparseViews: number;
   };
   counters(): Readonly<Record<string, number>>;
+  /**
+   * Say goodbye to every replica and stop serving. From the call on,
+   * `setState`, `setEntities` and `setEntity` throw `StoreError`
+   * `closed` and no subscriber is called again; `getState()` keeps
+   * returning the last state.
+   */
   close(): Promise<void>;
 }
 
@@ -878,6 +884,10 @@ export function hostStore<S extends object, A extends ActionSpec, I extends Inpu
     stopPinPruning();
 
     const goodbye = owner.farewell();
+    // The document retires with the network (STORE-13): a write after
+    // `close()` is refused `closed`, never applied to a store that will
+    // tell nobody. Reads keep the last state.
+    owner.close();
     await Promise.all(
       goodbye.map(async out => {
         const stream = replies.get(out.peer);

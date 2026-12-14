@@ -1454,6 +1454,20 @@ export class StoreOwner<S extends object, A extends ActionSpec, I extends InputS
     return out;
   }
 
+  /**
+   * Retire the authoritative document (STORE-13): every later write is
+   * refused `closed`, and the owner's own subscribers are released. The
+   * last state stays readable through {@link getState}.
+   *
+   * The host calls this as it closes. `farewell` forgets the handles and
+   * stops the network; without this, the public setters still moved a
+   * document nobody would ever be told about, and its subscribers stayed
+   * registered.
+   */
+  close(): void {
+    this.core.close();
+  }
+
   /** This owner's incarnation, which every manifest carries. */
   get incarnationHex(): Hex {
     return this.incarnation;

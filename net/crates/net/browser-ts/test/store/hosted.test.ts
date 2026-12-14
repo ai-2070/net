@@ -2343,6 +2343,26 @@ describe('the host’s own surface', () => {
     await joined.close();
   });
 
+  it('retires its document when it closes: writes refused, last state readable (STORE-13)', async () => {
+    const { host, joined } = wired();
+    await joined.ready();
+    const listener = vi.fn();
+    host.subscribe(listener);
+
+    const closing = host.close();
+    // Refused from the call on, not only once the goodbye has flushed.
+    expect(() => host.setState({ ...FULL, hull: 1 })).toThrow(expect.objectContaining({ code: 'closed' }));
+    await closing;
+    expect(() => host.setState({ ...FULL, hull: 1 })).toThrow(expect.objectContaining({ code: 'closed' }));
+    expect(() => host.setEntity('crew' as never, 'bob', 1 as never)).toThrow(
+      expect.objectContaining({ code: 'closed' }),
+    );
+
+    expect(host.getState()).toEqual(FULL);
+    expect(listener).not.toHaveBeenCalled();
+    await joined.close();
+  });
+
   it('does not outrun its own goodbye', async () => {
     // The goodbye is AWAITED, and this is what the await buys: with
     // sends that flush on a later turn — which is what a real
