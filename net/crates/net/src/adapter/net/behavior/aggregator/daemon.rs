@@ -230,6 +230,12 @@ pub struct AggregatorDaemon {
     /// reached only some subscribers. They are republished by the next
     /// tick even when unchanged (AGG-01).
     owed: parking_lot::Mutex<std::collections::HashSet<(u16, SubnetId)>>,
+    /// Ticks of the publishing loop ([`Self::tick_and_publish`] and its
+    /// shutdown-aware variant), the progress clock `health` reads.
+    /// Unlike `generation` it does not count on-demand ticks
+    /// (`summarize_now`, `tick_once`), so they cannot hide a stalled
+    /// background loop (AGG-11).
+    background_ticks: AtomicU64,
     /// Test seam: when set, `publish_summary` returns this instead of
     /// publishing on the mesh.
     #[cfg(test)]
@@ -287,6 +293,7 @@ impl AggregatorDaemon {
             background: parking_lot::Mutex::new(None),
             start_instant: std::time::Instant::now(),
             owed: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            background_ticks: AtomicU64::new(0),
             #[cfg(test)]
             publish_hook: parking_lot::Mutex::new(None),
         })
@@ -374,6 +381,7 @@ impl AggregatorDaemon {
     /// latest buffer so the daemon's local view stays consistent.
     pub async fn tick_and_publish(&self) -> Result<usize, AggregatorPublishError> {
         let _tick = self.tick_lock.lock().await;
+        self.background_ticks.fetch_add(1, Ordering::AcqRel);
         let batch = self.produce_summaries();
         let novel = self.filter_novel(batch);
         self.publish_batch(novel, None).await
@@ -396,6 +404,7 @@ impl AggregatorDaemon {
         shutdown: &AtomicBool,
     ) -> Result<usize, AggregatorPublishError> {
         let _tick = self.tick_lock.lock().await;
+        self.background_ticks.fetch_add(1, Ordering::AcqRel);
         let batch = self.produce_summaries();
         let novel = self.filter_novel(batch);
         self.publish_batch(novel, Some(shutdown)).await
@@ -835,14 +844,18 @@ impl LifecycleDaemon for AggregatorDaemon {
         }
         let elapsed_ns = self.start_instant.elapsed().as_nanos();
         let expected = elapsed_ns / interval_ns;
-        let generation = u128::from(self.generation.load(Ordering::Acquire));
+        // BUG_AUDIT_2026_11_14 AGG-11: progress is the publishing
+        // loop's own tick count. `generation` also counts on-demand
+        // ticks, so many `SummarizeNow` calls built a surplus that hid
+        // a later stall of the loop until elapsed time used it up.
+        let generation = u128::from(self.background_ticks.load(Ordering::Acquire));
         let behind = expected.saturating_sub(generation);
         // `>=` rather than `>` so 3 missed ticks (the
         // "3 × interval quiet" boundary the original
         // last-tick-elapsed check enforced) flips to unhealthy.
         if behind >= MAX_BEHIND_TICKS {
             ReplicaHealth::unhealthy(format!(
-                "generation {} is {} ticks behind expected {} (interval {:?})",
+                "background tick {} is {} ticks behind expected {} (interval {:?})",
                 generation, behind, expected, self.config.summary_interval,
             ))
         } else {
@@ -1711,7 +1724,7 @@ mod tests {
         // during its first interval.
         assert!(LifecycleDaemon::health(&agg).await.healthy);
         // After a fresh tick, still healthy.
-        agg.tick_once();
+        agg.tick_and_publish().await.expect("tick");
         assert!(LifecycleDaemon::health(&agg).await.healthy);
     }
 
@@ -1756,7 +1769,7 @@ mod tests {
         let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
         // Tick once, then wait long enough for the 3 × interval
         // (120ms) window to expire.
-        agg.tick_once();
+        agg.tick_and_publish().await.expect("tick");
         tokio::time::sleep(Duration::from_millis(180)).await;
         let h = LifecycleDaemon::health(&agg).await;
         assert!(
@@ -1770,5 +1783,24 @@ mod tests {
                 .contains("ticks behind"),
             "diagnostic should mention the missed ticks: {h:?}"
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-11: a surplus of on-demand ticks does
+    /// not hide a publishing loop that has stopped ticking.
+    #[tokio::test]
+    async fn on_demand_ticks_do_not_mask_a_stalled_publishing_loop() {
+        use crate::adapter::net::behavior::lifecycle::LifecycleDaemon;
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_millis(40));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        for _ in 0..100 {
+            agg.tick_once();
+        }
+        // No background tick for more than 3 intervals.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let h = LifecycleDaemon::health(&agg).await;
+        assert!(!h.healthy, "a stalled loop is unhealthy: {h:?}");
     }
 }
