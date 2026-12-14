@@ -50,6 +50,9 @@ the README on why it is a sibling package rather than a sub-path.
   `reconnect()` asks at once. An unanswered ask is re-asked like an
   unanswered join, and a host that never answers ends the replica
   `failed` with a `timeout` error. The frame that failed is never re-sent.
+  `setAudience` on such a replica sends a fresh request even for the
+  audience it already has (it used to wait for a request nobody had sent,
+  and fail at its deadline), and a `setInterest` waits for the healed view.
   Before, a host that vanished without a goodbye left the replica
   `ready` and not stale for good.
 - **A failed `hostStore` no longer keeps its name.** When construction

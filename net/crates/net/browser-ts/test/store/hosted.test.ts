@@ -1342,6 +1342,65 @@ describe('an action round trip', () => {
     await joined.close();
   });
 
+  it('answers a setAudience on a severed replica with a fresh transition, even an equal one (STORE-14 review)', async () => {
+    // A severed replica is `installing` with nothing in flight. The
+    // equal-pending branch took that for a transition to wait on: nothing
+    // was sent, and the call waited for an installation nobody had asked
+    // for. The caller asking again is what lifts the stale view.
+    const { net, time, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    net.repair(CALLER_NODE);
+
+    let settled = false;
+    const same = joined.setAudience(['crew']).then(() => {
+      settled = true;
+    });
+    await flush(40);
+    // Well inside the replica's own recovery deadline: this is the call's
+    // own transition installing, not the clock's.
+    time.advance(1_000);
+    await flush(20);
+
+    expect(settled).toBe(true);
+    await same;
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'aud')).toHaveLength(1);
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    expect(joined.getState()).toEqual({ hull: 10, crew: { ada: 1 }, secrets: {} });
+    await joined.close();
+  });
+
+  it('settles a setInterest on a severed replica once the view heals (STORE-14 review)', async () => {
+    const { net, time, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    net.repair(CALLER_NODE);
+
+    let settled = false;
+    const interest = joined.setInterest(['a']).then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    time.advance(11_000);
+    await flush(40);
+    time.advance(1_000);
+    await flush(40);
+
+    expect(settled).toBe(true);
+    await interest;
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'int')).toHaveLength(1);
+    await joined.close();
+  });
+
   it('ends a severed replica with a typed timeout when nothing ever answers (STORE-14 review)', async () => {
     // The other side of self-healing: a host that is really gone gets
     // the same bounded ladder as an unanswered join, not endless asking.

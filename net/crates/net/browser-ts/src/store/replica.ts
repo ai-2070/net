@@ -314,9 +314,12 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     }
     this.#epoch += 1;
     const next = [...names];
-    if (this.#state === 'installing' && sameAudience(next, this.#desired)) {
+    if (this.#state === 'installing' && !this.#severed && sameAudience(next, this.#desired)) {
       // The same transition, already in flight. One wire request, one
-      // slot, one more waiter.
+      // slot, one more waiter. NOT a severed replica's: it is
+      // `installing` with nothing in flight, so a waiter attached there
+      // waited for an installation nothing had asked for, and the
+      // caller's own deadline was its only answer.
       this.#waiters += 1;
       return [];
     }
