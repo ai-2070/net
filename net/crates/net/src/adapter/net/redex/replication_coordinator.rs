@@ -259,6 +259,13 @@ pub struct ReplicationCoordinator {
     /// so the mesh's advertisement disagrees with the local role;
     /// cleared by [`Self::reconcile_advertisement`] once it lands.
     advertisement_stale: AtomicBool,
+    /// Observer events a transition owed but did not fire because its
+    /// advertisement failed (REPL-03). Fired, in order, by the next
+    /// advertisement that lands: [`Self::reconcile_advertisement`] or a
+    /// later successful transition. Without this the advertisement healed
+    /// and MeshOS's observer-derived holder / leader state stayed missing
+    /// or phantom for good.
+    pending_events: Mutex<Vec<ReplicaTransitionEvent>>,
     /// Optional observer hook. When set, every successful state
     /// transition that crosses the Idle ↔ {Replica, Leader}
     /// boundary fires through it so consumers (MeshOS, audit,
@@ -296,6 +303,7 @@ impl ReplicationCoordinator {
             tail_seq: AtomicU64::new(0),
             transition_lock: tokio::sync::Mutex::new(()),
             advertisement_stale: AtomicBool::new(false),
+            pending_events: Mutex::new(Vec::new()),
             observer: RwLock::new(None),
         }
     }
@@ -449,7 +457,13 @@ impl ReplicationCoordinator {
             self.sink.announce_chain(origin, tip).await
         };
         match result {
-            Ok(()) => self.advertisement_stale.store(false, Ordering::Release),
+            Ok(()) => {
+                self.advertisement_stale.store(false, Ordering::Release);
+                let pending = std::mem::take(&mut *self.pending_events.lock());
+                for event in pending {
+                    self.fire_transition(event);
+                }
+            }
             Err(e) => tracing::debug!(
                 origin = format!("{origin:#x}"),
                 error = %e,
@@ -611,6 +625,12 @@ impl ReplicationCoordinator {
                      advertised-vs-local divergence until next transition_to or cancel()",
                 );
             }
+            self.pending_events.lock().extend(transition_events(
+                transition.from,
+                transition.to,
+                origin,
+                Instant::now(),
+            ));
             return Err(CoordinatorError::TagSink(e));
         }
 
@@ -621,67 +641,98 @@ impl ReplicationCoordinator {
         // observer fires then. (The transition_lock serializes
         // both, so a retried `transition_to` runs the full chain
         // again including the observer.)
+        //
+        // A state-only transition leaves the advertisement as it was. If
+        // that is still stale, the owed events stay owed and this
+        // transition's join them in order: firing them would tell MeshOS
+        // about a holder the mesh cannot discover (a failed `Idle →
+        // Replica` announce, then `Replica → Candidate`). The next
+        // successful sink call or reconciliation fires the lot.
         let at = Instant::now();
-        match (transition.from, transition.to) {
-            (ReplicaRole::Idle, ReplicaRole::Replica) => {
-                self.fire_transition(ReplicaTransitionEvent::BecameHolder {
-                    origin_hash: origin,
-                    at,
-                });
-            }
-            // Idle → Leader: bundle the (holder add, leader set)
-            // pair so a backpressured sink can't drop one half and
-            // leave the snapshot with a phantom holder or leader.
-            (ReplicaRole::Idle, ReplicaRole::Leader) => {
-                self.fire_transition(ReplicaTransitionEvent::BecameHolderAndLeader {
-                    origin_hash: origin,
-                    at,
-                });
-            }
-            // Leader → Idle: bundle the (holder removal, leader
-            // clear) pair, symmetric to BecameHolderAndLeader above.
-            (ReplicaRole::Leader, ReplicaRole::Idle) => {
-                self.fire_transition(ReplicaTransitionEvent::LeaderLostAndIdled {
-                    origin_hash: origin,
-                    at,
-                });
-            }
-            (_, ReplicaRole::Idle) => {
-                self.fire_transition(ReplicaTransitionEvent::Idled {
-                    origin_hash: origin,
-                    at,
-                });
-            }
-            _ => {}
-        }
-        // Replica → Leader / Candidate → Leader: already a holder,
-        // so only the leader bit changes. Idle → Leader is handled
-        // atomically above by BecameHolderAndLeader.
-        if matches!(
-            (transition.from, transition.to),
-            (ReplicaRole::Replica, ReplicaRole::Leader)
-                | (ReplicaRole::Candidate, ReplicaRole::Leader)
-        ) {
-            self.fire_transition(ReplicaTransitionEvent::LeaderChanged {
-                origin_hash: origin,
+        let owed = {
+            let mut pending = self.pending_events.lock();
+            pending.extend(transition_events(
+                transition.from,
+                transition.to,
+                origin,
                 at,
-            });
-        }
-        // Leader → Replica step-down — node remains a holder but
-        // is no longer leader. The Leader → Idle case is handled
-        // above by `LeaderLostAndIdled`.
-        if matches!(
-            (transition.from, transition.to),
-            (ReplicaRole::Leader, ReplicaRole::Replica)
-        ) {
-            self.fire_transition(ReplicaTransitionEvent::LeaderLost {
-                origin_hash: origin,
-                at,
-            });
+            ));
+            if self.advertisement_stale.load(Ordering::Acquire) {
+                return Ok(Some(transition));
+            }
+            std::mem::take(&mut *pending)
+        };
+        for event in owed {
+            self.fire_transition(event);
         }
 
         Ok(Some(transition))
     }
+}
+
+/// The observer events a transition from `from` to `to` announces, in order.
+fn transition_events(
+    from: ReplicaRole,
+    to: ReplicaRole,
+    origin: u64,
+    at: Instant,
+) -> Vec<ReplicaTransitionEvent> {
+    let mut events = Vec::new();
+    match (from, to) {
+        (ReplicaRole::Idle, ReplicaRole::Replica) => {
+            events.push(ReplicaTransitionEvent::BecameHolder {
+                origin_hash: origin,
+                at,
+            });
+        }
+        // Idle → Leader: bundle the (holder add, leader set)
+        // pair so a backpressured sink can't drop one half and
+        // leave the snapshot with a phantom holder or leader.
+        (ReplicaRole::Idle, ReplicaRole::Leader) => {
+            events.push(ReplicaTransitionEvent::BecameHolderAndLeader {
+                origin_hash: origin,
+                at,
+            });
+        }
+        // Leader → Idle: bundle the (holder removal, leader
+        // clear) pair, symmetric to BecameHolderAndLeader above.
+        (ReplicaRole::Leader, ReplicaRole::Idle) => {
+            events.push(ReplicaTransitionEvent::LeaderLostAndIdled {
+                origin_hash: origin,
+                at,
+            });
+        }
+        (_, ReplicaRole::Idle) => {
+            events.push(ReplicaTransitionEvent::Idled {
+                origin_hash: origin,
+                at,
+            });
+        }
+        _ => {}
+    }
+    // Replica → Leader / Candidate → Leader: already a holder,
+    // so only the leader bit changes. Idle → Leader is handled
+    // atomically above by BecameHolderAndLeader.
+    if matches!(
+        (from, to),
+        (ReplicaRole::Replica, ReplicaRole::Leader) | (ReplicaRole::Candidate, ReplicaRole::Leader)
+    ) {
+        events.push(ReplicaTransitionEvent::LeaderChanged {
+            origin_hash: origin,
+            at,
+        });
+    }
+    // Leader → Replica step-down — node remains a holder but
+    // is no longer leader. The Leader → Idle case is handled
+    // above by `LeaderLostAndIdled`.
+    if matches!((from, to), (ReplicaRole::Leader, ReplicaRole::Replica)) {
+        events.push(ReplicaTransitionEvent::LeaderLost {
+            origin_hash: origin,
+            at,
+        });
+    }
+
+    events
 }
 
 #[cfg(test)]
@@ -1154,6 +1205,86 @@ mod tests {
             }]
         );
         assert!(!c.advertisement_is_stale());
+    }
+
+    /// REPL-03: a transition whose advertisement failed advanced the role
+    /// and returned before notifying the observer, and the reconcile that
+    /// later healed the advertisement notified nothing either: MeshOS's
+    /// observer-derived holder state stayed missing for good. The owed
+    /// event fires once the advertisement lands.
+    #[tokio::test]
+    async fn a_reconciled_advertisement_replays_the_owed_notification() {
+        #[derive(Default)]
+        struct Recorder(ParkingMutex<Vec<ReplicaTransitionEvent>>);
+        impl ReplicaTransitionObserver for Recorder {
+            fn observe(&self, event: ReplicaTransitionEvent) {
+                self.0.lock().push(event);
+            }
+        }
+        let (sink, _, c) = build_coordinator();
+        let recorder = Arc::new(Recorder::default());
+        c.set_transition_observer(Some(recorder.clone()));
+
+        sink.arm_failure(AdapterError::Transient("blip".to_string()));
+        c.transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .expect_err("the announce failed");
+        assert!(
+            recorder.0.lock().is_empty(),
+            "nothing advertised, nothing told"
+        );
+
+        c.reconcile_advertisement().await;
+        let seen = recorder.0.lock().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(matches!(
+            seen[0],
+            ReplicaTransitionEvent::BecameHolder { .. }
+        ));
+
+        // Owed once: a further reconcile replays nothing.
+        c.reconcile_advertisement().await;
+        assert_eq!(recorder.0.lock().len(), 1);
+    }
+
+    /// A state-only transition leaves a stale advertisement stale, so the
+    /// owed notification stays owed. It used to fire there: after a failed
+    /// `Idle → Replica` announce, `Replica → Candidate` told MeshOS about a
+    /// holder the mesh still could not discover.
+    #[tokio::test]
+    async fn a_state_only_transition_keeps_the_owed_notification_owed() {
+        #[derive(Default)]
+        struct Recorder(ParkingMutex<Vec<ReplicaTransitionEvent>>);
+        impl ReplicaTransitionObserver for Recorder {
+            fn observe(&self, event: ReplicaTransitionEvent) {
+                self.0.lock().push(event);
+            }
+        }
+        let (sink, _, c) = build_coordinator();
+        let recorder = Arc::new(Recorder::default());
+        c.set_transition_observer(Some(recorder.clone()));
+
+        sink.arm_failure(AdapterError::Transient("blip".to_string()));
+        c.transition_to(ReplicaRole::Replica, TransitionSignal::CapabilitySelected)
+            .await
+            .expect_err("the announce failed");
+        c.transition_to(ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats)
+            .await
+            .expect("a state-only transition");
+        assert!(c.advertisement_is_stale());
+        assert!(
+            recorder.0.lock().is_empty(),
+            "still not advertised, so still not told: {:?}",
+            recorder.0.lock()
+        );
+
+        c.reconcile_advertisement().await;
+        let seen = recorder.0.lock().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(matches!(
+            seen[0],
+            ReplicaTransitionEvent::BecameHolder { .. }
+        ));
     }
 
     /// A failed withdraw is retried as a withdraw.

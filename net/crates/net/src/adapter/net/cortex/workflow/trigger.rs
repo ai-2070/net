@@ -138,12 +138,16 @@ impl Trigger {
     }
 
     /// Can this trigger *never* become satisfied in `world`, so it
-    /// should be disarmed rather than re-armed? A task's result and
-    /// done-ness are immutable once it is terminal, so:
-    /// - `AfterTask` waits for `Done`; if the task reached a terminal
-    ///   state that is *not* `Done` (i.e. `Failed`), it can never fire.
-    /// - `IfResult` needs `Done` + a value match; on a terminal task
-    ///   whose value doesn't match (or that `Failed`), it can never fire.
+    /// should be disarmed rather than re-armed? Only `Done` settles that:
+    /// a `Done` task's result is immutable, so an `IfResult` whose value
+    /// does not match can never fire. `Failed` settles nothing, because
+    /// `retry` is the sanctioned way out of it (CTX-01): pruning a success
+    /// dependency on failure lost it for good, and a retried task that then
+    /// finished never fired it. A task abandoned for good is deleted, and
+    /// [`Self::on_delete`](TriggerEngine::on_delete) drops its arms.
+    /// - `AfterTask` waits for `Done`, which satisfies it: never dead.
+    /// - `IfResult` needs `Done` + a value match: dead on a `Done` task
+    ///   whose value doesn't match.
     ///
     /// `AfterTerminal` fires *on* terminal so it is never dead, and
     /// `AtTick` is drained by [`Self::on_tick`], never re-armed here.
@@ -152,7 +156,7 @@ impl Trigger {
     fn is_dead(&self, world: &TriggerWorld<'_>) -> bool {
         match self {
             Trigger::AfterTask(task) | Trigger::IfResult { task, .. } => {
-                world.task_terminal(*task) && !self.is_satisfied(world)
+                world.task_done(*task) && !self.is_satisfied(world)
             }
             Trigger::AfterTerminal(_) | Trigger::AtTick(_) => false,
         }
@@ -462,19 +466,36 @@ mod tests {
         assert_eq!(eng.armed_count(), 0);
     }
 
-    /// An `AfterTask` waiting on a task that reaches a terminal state
-    /// *other than* `Done` (i.e. `Failed`) can never fire, so it is
-    /// disarmed instead of re-armed (review #7).
+    /// CTX-01: `AfterTask` and `IfResult` arms were pruned as impossible
+    /// when their task `Failed`, but `retry` is the sanctioned way out of
+    /// `Failed`: the retried task that then finished never fired them. A
+    /// failure keeps a success dependency armed; it fires on the `Done`.
     #[test]
-    fn after_task_on_a_failed_task_is_disarmed() {
+    fn a_success_dependency_survives_a_failure_and_fires_after_the_retry() {
         let mut eng = TriggerEngine::new();
         eng.arm(Trigger::AfterTask(1), Action::Submit(10));
-        assert_eq!(eng.armed_count(), 1);
+        eng.arm(
+            Trigger::IfResult {
+                task: 1,
+                key: "k".into(),
+                value: "v".into(),
+            },
+            Action::Submit(11),
+        );
 
         let failed = state_with(&[(1, TaskStatus::Failed)]);
-        let world = TriggerWorld::new(&failed, 0);
-        // Task failed → AfterTask never fires, and is dropped.
-        assert!(eng.on_task_change(1, &world).is_empty());
+        assert!(eng
+            .on_task_change(1, &TriggerWorld::new(&failed, 0))
+            .is_empty());
+        assert_eq!(eng.armed_count(), 2, "a failure is not abandonment");
+
+        // Retried, then done.
+        let done = state_with(&[(1, TaskStatus::Done)]);
+        let res = results(&[(1, "k", "v")]);
+        let world = TriggerWorld::with_results(&done, 0, &res);
+        let mut fired = eng.on_task_change(1, &world);
+        fired.sort_by_key(|a| format!("{a:?}"));
+        assert_eq!(fired, vec![Action::Submit(10), Action::Submit(11)]);
         assert_eq!(eng.armed_count(), 0);
     }
 

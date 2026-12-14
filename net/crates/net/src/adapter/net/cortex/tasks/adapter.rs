@@ -513,6 +513,12 @@ impl TasksAdapter {
         // and the published checkpoint claims no coverage (`store`'s
         // clamp maps `None` to `None`, keeping later appends
         // replayable).
+        // Decode the embedded state BEFORE publishing the incoming
+        // checkpoint (CTX-04): a valid envelope around corrupt state used
+        // to replace the checkpoint and only then fail, so every later
+        // open failed on it although the log was healthy.
+        let initial_state = CortexAdapter::decode_snapshot_state(&payload.inner)?;
+
         let resume = match provenance {
             StateProvenance::OwnCheckpoint => last_seq,
             StateProvenance::ForeignSnapshot => None,
@@ -538,13 +544,13 @@ impl TasksAdapter {
         // on large logs.
         let app_seq = Arc::new(AtomicU64::new(payload.app_seq));
         let fold = WatermarkingFold::new(TasksFold, app_seq.clone(), origin_hash);
-        let inner = CortexAdapter::open_from_snapshot(
+        let inner = CortexAdapter::open_from_state(
             redex,
             &name,
             redex_config.clone(),
             CortexAdapterConfig::default(),
             fold,
-            &payload.inner,
+            initial_state,
             last_seq,
         )?;
 

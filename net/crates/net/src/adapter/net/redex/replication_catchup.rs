@@ -241,8 +241,15 @@ pub fn handle_sync_request(
     // divergence) and the NACK path (R-40: drive the replica's
     // one-shot `skip_to` recovery so a below-retention replica
     // doesn't BadRange-thrash by advancing one seq per round trip).
-    // `None` means "the leader has no events yet" → use 0.
-    let leader_first_retained_seq = file.lowest_retained_seq().unwrap_or(0);
+    // `None` means nothing is retained: either the leader has no events
+    // yet, or retention evicted every one. Either way the first seq it
+    // could serve is its allocation frontier, `next_seq` (0 for a fresh
+    // file). Mapping a fully evicted index to 0 sent the replica's
+    // BadRange recovery one seq per round trip across the whole evicted
+    // history (REPL-05).
+    let leader_first_retained_seq = file
+        .lowest_retained_seq()
+        .unwrap_or_else(|| file.next_seq());
 
     if request.channel_id != expected_channel {
         return SyncRequestOutcome::Nack {
@@ -701,6 +708,39 @@ mod tests {
     // ────────────────────────────────────────────────────────────────
     // handle_sync_request — leader side
     // ────────────────────────────────────────────────────────────────
+
+    /// REPL-05: a leader whose retention evicted every event reported a
+    /// first-retained seq of 0, so a fresh replica's BadRange recovery
+    /// fell back to advancing one seq per round trip over the whole
+    /// evicted history. It reports its frontier.
+    #[test]
+    fn a_fully_evicted_leader_reports_its_frontier_as_the_floor() {
+        let r = Redex::new();
+        let cn = ChannelName::new("redex/all-evicted").unwrap();
+        let f = r
+            .open_file(&cn, RedexFileConfig::default().with_retention_max_events(0))
+            .unwrap();
+        append_n(&f, 50, "evt");
+        f.sweep_retention();
+        assert_eq!(f.lowest_retained_seq(), None);
+        let cid = channel_id_for("redex/all-evicted");
+        let req = SyncRequest {
+            channel_id: cid,
+            since_seq: 0,
+            chunk_max: 4096,
+            request_id: 0,
+            class: Default::default(),
+            prefix_digest: None,
+        };
+        match handle_sync_request(&f, &req, cid) {
+            SyncRequestOutcome::Nack {
+                error_code: SyncNackError::BadRange,
+                leader_first_retained_seq,
+                ..
+            } => assert_eq!(leader_first_retained_seq, 50),
+            other => panic!("expected BadRange at the frontier, got {other:?}"),
+        }
+    }
 
     #[test]
     fn empty_file_returns_empty_chunk() {

@@ -303,3 +303,77 @@ async fn test_redis_persistence_across_instances() {
         bus.shutdown().await.expect("Failed to shutdown");
     }
 }
+
+/// `url` with its database index set to `db`, whatever index (or none)
+/// it named: the scheme and authority are kept, any path is replaced, and
+/// a query string is kept.
+fn with_db(url: &str, db: u32) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    let (scheme, rest) = base.split_once("://").unwrap_or(("redis", base));
+    let authority = rest.split('/').next().unwrap_or(rest);
+    match query {
+        Some(query) => format!("{scheme}://{authority}/{db}?{query}"),
+        None => format!("{scheme}://{authority}/{db}"),
+    }
+}
+
+#[test]
+fn with_db_replaces_any_database_index() {
+    assert_eq!(with_db("redis://h:1", 9), "redis://h:1/9");
+    assert_eq!(with_db("redis://h:1/", 9), "redis://h:1/9");
+    assert_eq!(with_db("redis://u:p@h:1/3", 9), "redis://u:p@h:1/9");
+    assert_eq!(
+        with_db("rediss://h:1/0?protocol=resp3", 9),
+        "rediss://h:1/9?protocol=resp3"
+    );
+}
+
+/// The connections on database `db`, from the server's client list.
+async fn connections_on_db(conn: &mut redis::aio::MultiplexedConnection, db: u32) -> usize {
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(conn)
+        .await
+        .expect("CLIENT LIST");
+    let needle = format!(" db={db} ");
+    list.lines().filter(|l| l.contains(&needle)).count()
+}
+
+/// BACK-07: `pool_size` was accepted and never applied: the adapter opened
+/// one shared connection manager whatever it said. Each connection it now
+/// opens shows up on the server. A private database index in the URL keeps
+/// this adapter's connections apart from other tests', and the count is
+/// taken as a difference so another client already on that database does
+/// not disturb it.
+#[tokio::test]
+#[ignore] // Requires running Redis
+async fn the_configured_pool_opens_that_many_connections() {
+    use net::adapter::{Adapter, RedisAdapter};
+    const DB: u32 = 9;
+    let base = redis_url();
+    let client = redis::Client::open(base.as_str()).expect("client");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+    let before = connections_on_db(&mut conn, DB).await;
+
+    let mut adapter = RedisAdapter::new(
+        net::RedisAdapterConfig::new(with_db(&base, DB))
+            .with_prefix(format!("pool_{}", std::process::id()))
+            .with_pool_size(3),
+    )
+    .expect("adapter");
+    adapter.init().await.expect("init");
+
+    let after = connections_on_db(&mut conn, DB).await;
+    assert_eq!(
+        after - before,
+        3,
+        "pool_size 3 opens three connections ({before} on db {DB} before, {after} after)"
+    );
+    adapter.shutdown().await.expect("shutdown");
+}

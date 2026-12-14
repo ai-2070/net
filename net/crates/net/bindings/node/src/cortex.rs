@@ -1194,13 +1194,7 @@ impl RedexTailIter {
     pub fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core task behind
-        // it) alive. Drop it now; a read in flight holds the lock and drops
-        // it itself when it returns.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
     }
 }
 
@@ -1725,12 +1719,18 @@ async fn task_watch_next(inner: &Arc<TaskWatchIterInner>) -> Option<Vec<Task>> {
 fn task_watch_close(inner: &Arc<TaskWatchIterInner>) {
     inner.is_shutdown.store(true, Ordering::Release);
     inner.shutdown.notify_waiters();
-    // With no read in flight nothing would observe the shutdown, and a
-    // retained iterator would keep the stream (and the core task behind
-    // it) alive. Drop it now; a read in flight holds the lock and drops
-    // it itself when it returns.
-    if let Ok(mut stream) = inner.stream.try_lock() {
-        *stream = None;
+    release_idle_stream(&inner.stream);
+}
+
+/// Drop a watch iterator's stored stream on `close()` when no read holds it
+/// (TVIEW-02). `close()` only flagged and notified: a pending read clears the
+/// stream itself when woken, but an idle iterator kept it, and with it the
+/// core watch's receiver, its worker and its materialized results, which went
+/// on filtering and queueing until the object was destroyed. A read in flight
+/// holds the lock, sees the flag and clears the stream itself.
+fn release_idle_stream<T>(stream: &TokioMutex<Option<T>>) {
+    if let Ok(mut held) = stream.try_lock() {
+        *held = None;
     }
 }
 
@@ -1902,13 +1902,7 @@ async fn memory_watch_next(inner: &Arc<MemoryWatchIterInner>) -> Option<Vec<Memo
 fn memory_watch_close(inner: &Arc<MemoryWatchIterInner>) {
     inner.is_shutdown.store(true, Ordering::Release);
     inner.shutdown.notify_waiters();
-    // With no read in flight nothing would observe the shutdown, and a
-    // retained iterator would keep the stream (and the core task behind
-    // it) alive. Drop it now; a read in flight holds the lock and drops
-    // it itself when it returns.
-    if let Ok(mut stream) = inner.stream.try_lock() {
-        *stream = None;
-    }
+    release_idle_stream(&inner.stream);
 }
 
 /// Typed memories adapter handle.
@@ -2999,6 +2993,35 @@ impl TriggerEngine {
     #[napi]
     pub fn armed_count(&self) -> u32 {
         self.engine.lock().armed_count() as u32
+    }
+}
+
+// Test-only (TVIEW-02): whether a watch iterator still holds its stream, and
+// with it the core watch. Separate `#[napi] impl` blocks so the methods are
+// not registered without `test-helpers` (see the note in `lib.rs`).
+#[cfg(feature = "test-helpers")]
+fn holds_stream<T>(stream: &TokioMutex<Option<T>>) -> bool {
+    // A read in flight holds the lock: the stream is still held.
+    stream.try_lock().map(|held| held.is_some()).unwrap_or(true)
+}
+
+#[cfg(feature = "test-helpers")]
+#[napi]
+impl TaskWatchIter {
+    /// **Test-only.** Whether this iterator still holds its core watch.
+    #[napi]
+    pub fn test_holds_stream(&self) -> bool {
+        holds_stream(&self.inner.stream)
+    }
+}
+
+#[cfg(feature = "test-helpers")]
+#[napi]
+impl MemoryWatchIter {
+    /// **Test-only.** Whether this iterator still holds its core watch.
+    #[napi]
+    pub fn test_holds_stream(&self) -> bool {
+        holds_stream(&self.inner.stream)
     }
 }
 

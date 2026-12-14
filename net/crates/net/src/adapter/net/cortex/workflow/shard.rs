@@ -290,6 +290,19 @@ pub fn try_join_with(
     group: &ShardGroup,
     policy: JoinPolicy,
 ) -> Result<Join, CortexAdapterError> {
+    // Serialized per adapter (CTX-02): two joins that both saw the reduce
+    // absent before the first submit folded both submitted it, and the
+    // second, landing late, reset a reducer that had started or finished
+    // meanwhile. A submit this adapter appended counts as present until the
+    // fold has processed its seq; from then on the state answers.
+    let (mut admission, folded) = wf.join_admission();
+    if let Some(&seq) = admission.get(&group.reduce()) {
+        if folded.is_some_and(|f| f >= seq) {
+            admission.remove(&group.reduce());
+        } else {
+            return Ok(Join::AlreadySubmitted);
+        }
+    }
     let (already, status) = {
         let state = wf.state();
         let guard = state.read();
@@ -304,6 +317,7 @@ pub fn try_join_with(
     match status {
         JoinStatus::Ready => {
             let mut seq = wf.submit(group.reduce())?;
+            admission.insert(group.reduce(), seq);
             // Link the reduce under the parent too, so deleting the job
             // reclaims its fan-in along with the shards.
             if let Some(parent) = group.parent() {
@@ -497,6 +511,40 @@ mod tests {
         assert_eq!(try_join(&wf, &group).unwrap(), Join::AlreadySubmitted);
         // The retried shard recorded its attempt.
         assert_eq!(wf.get(11).unwrap().attempts, 1);
+    }
+
+    /// CTX-02: two joins that both observed the reduce absent before the
+    /// first submit folded both appended a submit, and the second, folding
+    /// late, reset a reducer that had started meanwhile. On a current-thread
+    /// runtime the fold cannot run between two synchronous calls, so the
+    /// schedule is exact: the second join must see the first's submit.
+    #[tokio::test]
+    async fn a_concurrent_join_cannot_resubmit_and_reset_the_reducer() {
+        let redex = Redex::new();
+        let wf = WorkflowAdapter::open(&redex, 0x0F10_00C9).await.unwrap();
+        let group = ShardGroup::new(vec![10, 11], 99);
+        let seq = fan_out(&wf, &group).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+        for shard in [10, 11] {
+            wf.start(shard).unwrap();
+            let seq = wf.complete(shard).unwrap();
+            wf.wait_for_seq(seq).await.unwrap();
+        }
+
+        let first = try_join(&wf, &group).unwrap();
+        let second = try_join(&wf, &group).unwrap();
+        assert!(matches!(first, Join::Submitted(_)));
+        assert_eq!(
+            second,
+            Join::AlreadySubmitted,
+            "the first submit has not folded"
+        );
+
+        // The reducer starts; nothing resets it.
+        let seq = wf.start(99).unwrap();
+        wf.wait_for_seq(seq).await.unwrap();
+        assert_eq!(try_join(&wf, &group).unwrap(), Join::AlreadySubmitted);
+        assert_eq!(wf.get(99).unwrap().status, TaskStatus::Running);
     }
 
     // --- corrections #2 / #1: failure propagation + Blocked ---
