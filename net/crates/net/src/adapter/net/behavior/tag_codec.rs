@@ -742,7 +742,7 @@ pub fn tools_to_tags(tools: &[ToolCapability]) -> Vec<Tag> {
         }
         // input_schema / output_schema deferred — see fn doc.
         if !tool.requires.is_empty() {
-            let csv = tool.requires.join(",");
+            let csv = encode_requires(&tool.requires);
             tags.push(software_value(&format!("{prefix}.requires"), &csv));
         }
         if tool.estimated_time_ms > 0 {
@@ -760,6 +760,72 @@ pub fn tools_to_tags(tools: &[ToolCapability]) -> Vec<Tag> {
         ));
     }
     tags
+}
+
+/// Escape one dependency for the comma-separated `requires` tag
+/// (SCODE-01): `\` and `,` are backslash-escaped, and an empty
+/// dependency is written `\e`. A dependency with neither character
+/// encodes as itself, so a list without them has the old wire form.
+///
+/// The list used to be joined on bare commas and split back on every
+/// comma, so `software.model.0.modalities=text,code` came back as two
+/// dependencies and an empty one was lost.
+fn encode_requires(requires: &[String]) -> String {
+    let mut out = String::new();
+    for (i, dep) in requires.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if dep.is_empty() {
+            out.push_str("\\e");
+            continue;
+        }
+        for c in dep.chars() {
+            if c == '\\' || c == ',' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode_requires`]: split on unescaped commas, then
+/// unescape. An unknown escape keeps both characters, so a backslash in
+/// a dependency written by an older encoder reads back unchanged.
+fn decode_requires(value: &str) -> Vec<String> {
+    let mut deps = Vec::new();
+    let mut current = String::new();
+    // `\e` was read as a whole element so far; anything but a comma or
+    // the end after it makes it ordinary text.
+    let mut empty_marker = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == ',' {
+            deps.push(std::mem::take(&mut current));
+            empty_marker = false;
+            continue;
+        }
+        if empty_marker {
+            current.push_str("\\e");
+            empty_marker = false;
+        }
+        if c != '\\' {
+            current.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(escaped @ ('\\' | ',')) => current.push(escaped),
+            Some('e') if current.is_empty() => empty_marker = true,
+            Some(other) => {
+                current.push('\\');
+                current.push(other);
+            }
+            None => current.push('\\'),
+        }
+    }
+    deps.push(current);
+    deps
 }
 
 /// Decode a `Vec<ToolCapability>` from a tag list. Same indexed-
@@ -789,7 +855,7 @@ pub fn tools_from_tags(tags: &[Tag]) -> Vec<ToolCapability> {
             "name" => entry.name = Some(value.to_string()),
             "version" => entry.version = Some(value.to_string()),
             "requires" if !value.is_empty() => {
-                entry.requires = value.split(',').map(|s| s.to_string()).collect::<Vec<_>>();
+                entry.requires = decode_requires(value);
             }
             "estimated_time_ms" => {
                 entry.estimated_time_ms = value.parse().ok();
@@ -970,6 +1036,43 @@ pub fn is_tools_owned_tag(tag: &Tag) -> bool {
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod scode01_tests {
+    use super::*;
+
+    /// SCODE-01: tool dependencies round-trip through the `requires` tag
+    /// even when they contain commas or backslashes, or are empty.
+    #[test]
+    fn tool_dependencies_round_trip_commas_and_empties() {
+        let requires: Vec<String> = [
+            "software.model.0.modalities=text,code",
+            "",
+            "plain",
+            "back\\slash",
+            "trailing,",
+            "\\e",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut tool = ToolCapability::new("example", "Example");
+        for dep in &requires {
+            tool = tool.requires(dep.clone());
+        }
+        let decoded = tools_from_tags(&tools_to_tags(std::slice::from_ref(&tool)));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].requires, requires);
+
+        let only_empty = ToolCapability::new("e", "E").requires("");
+        let decoded = tools_from_tags(&tools_to_tags(std::slice::from_ref(&only_empty)));
+        assert_eq!(decoded[0].requires, vec![String::new()]);
+
+        // A list without commas or backslashes keeps the old wire form.
+        assert_eq!(encode_requires(&["a".to_string(), "b".to_string()]), "a,b");
+        assert_eq!(decode_requires("a,b"), vec!["a", "b"]);
+    }
+}
 
 #[cfg(test)]
 mod tests {
