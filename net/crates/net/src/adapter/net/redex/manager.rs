@@ -151,6 +151,14 @@ impl Drop for GreedyWiring {
             task.abort();
         }
         self.mesh.set_greedy_observer(None);
+        // PLMT-07: balance every blob reference the cache recorded on an
+        // operator-installed refcount table before the runtime is let go.
+        // Without this the table kept a positive count for every reference
+        // the discarded cache had held, and GC could never collect those
+        // blobs. With the observer gone no new dispatch starts, and the
+        // table is detached under the shadow lock, so a dispatch still in
+        // flight records nothing after this (BLOB-07).
+        self.runtime.clear_blob_refcount_table();
     }
 }
 
@@ -1830,6 +1838,60 @@ mod tests {
         assert!(
             !mesh.has_greedy_observer(),
             "its wiring was dropped and uninstalled the observer"
+        );
+    }
+
+    /// PLMT-07: disabling greedy balances the blob references its cache
+    /// recorded on an installed refcount table.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabling_greedy_balances_its_blob_references() {
+        use super::super::super::dataforts::blob::{BlobRef, BlobRefcountTable};
+        use super::super::super::dataforts::GreedyConfig;
+        let mesh = build_mesh_for_test().await;
+        let r = Arc::new(Redex::new());
+        r.enable_greedy_dataforts(
+            mesh.clone(),
+            GreedyConfig::default()
+                .with_intent_match(super::super::super::dataforts::IntentMatchPolicy::Disabled),
+            Arc::new(crate::adapter::net::behavior::capability::CapabilitySet::default()),
+            crate::adapter::net::behavior::placement::IntentRegistry::defaults(),
+        )
+        .expect("greedy enable");
+        let runtime = r.greedy_runtime().expect("runtime");
+        runtime.set_local_caps(Arc::new(
+            crate::adapter::net::behavior::capability::CapabilitySet::new()
+                .add_tag("dataforts.blob.storage")
+                .add_tag("dataforts.blob.disk_total_gb=100")
+                .add_tag("dataforts.blob.disk_free_gb=50")
+                .add_tag("dataforts.greedy.enabled")
+                .add_tag("dataforts.greedy.scope=mesh")
+                .add_tag("dataforts.greedy.proximity=128"),
+        ));
+        let table = BlobRefcountTable::new();
+        runtime.set_blob_refcount_table(table.clone());
+
+        let payload = b"referenced by a cached chain";
+        let hash: [u8; 32] = blake3::hash(payload).into();
+        let encoded = BlobRef::small("mesh://test", hash, payload.len() as u64).encode();
+        let chain = crate::adapter::net::behavior::capability::CapabilitySet::new()
+            .add_tag("dataforts.greedy.scope=mesh")
+            .add_tag("dataforts.gravity.scope=mesh");
+        runtime
+            .dispatch_event(&cn("plmt07/cached"), 0x77, &chain, &encoded)
+            .await;
+        assert_eq!(
+            table.get(&hash).map(|e| e.refcount),
+            Some(1),
+            "precondition: the cache recorded the reference"
+        );
+
+        r.disable_greedy_dataforts();
+        drop(runtime);
+        assert_eq!(
+            table.get(&hash).map(|e| e.refcount),
+            Some(0),
+            "the discarded cache's reference was balanced"
         );
     }
 
