@@ -212,6 +212,10 @@ pub struct LocalMeshQueryExecutor<R: ChainReader> {
     /// Passed in at construction so the executor doesn't pull
     /// in `CapabilityIndex` as a hard dep (tests can mock).
     capability_version: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Working-memory budget for each exact aggregate: its
+    /// materialized input, and separately its per-group state.
+    /// [`AGGREGATE_MEMORY_BYTES`] outside tests.
+    aggregate_memory_bytes: u64,
 }
 
 impl<R: ChainReader> LocalMeshQueryExecutor<R> {
@@ -224,6 +228,7 @@ impl<R: ChainReader> LocalMeshQueryExecutor<R> {
             next_id: AtomicU64::new(1),
             cache: None,
             capability_version: None,
+            aggregate_memory_bytes: AGGREGATE_MEMORY_BYTES,
         }
     }
 
@@ -242,7 +247,16 @@ impl<R: ChainReader> LocalMeshQueryExecutor<R> {
             next_id: AtomicU64::new(1),
             cache: Some(cache),
             capability_version: Some(capability_version),
+            aggregate_memory_bytes: AGGREGATE_MEMORY_BYTES,
         }
+    }
+
+    /// Shrink the aggregate working-memory budget, so a test can
+    /// cross it without allocating 256 MiB.
+    #[cfg(test)]
+    fn with_aggregate_memory_bytes(mut self, bytes: u64) -> Self {
+        self.aggregate_memory_bytes = bytes;
+        self
     }
 
     fn allocate_id(&self) -> QueryId {
@@ -283,7 +297,11 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
                     return Ok(RunningQuery { handle, rows });
                 }
                 // Miss: execute + write back.
-                let rows = collect_operator_rows(&plan.root, self.reader.as_ref())?;
+                let rows = collect_operator_rows(
+                    &plan.root,
+                    self.reader.as_ref(),
+                    self.aggregate_memory_bytes,
+                )?;
                 cache.insert(
                     key,
                     super::cache::CachedResult::new(
@@ -304,7 +322,12 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
         }
         // Cache-less path (no cache wired, or bypass requested).
         let handle = QueryHandle::new(self.allocate_id());
-        let rows = walk_operator(&plan.root, self.reader.clone(), handle.clone())?;
+        let rows = walk_operator(
+            &plan.root,
+            self.reader.clone(),
+            handle.clone(),
+            self.aggregate_memory_bytes,
+        )?;
         Ok(RunningQuery { handle, rows })
     }
 }
@@ -321,8 +344,9 @@ fn walk_operator<R: ChainReader + 'static>(
     node: &OperatorNode,
     reader: Arc<R>,
     handle: QueryHandle,
+    aggregate_budget: u64,
 ) -> Result<ResultStream, MeshError> {
-    let rows = collect_operator_rows(node, reader.as_ref())?;
+    let rows = collect_operator_rows(node, reader.as_ref(), aggregate_budget)?;
     Ok(stream_from_vec(rows, handle))
 }
 
@@ -333,9 +357,14 @@ fn walk_operator<R: ChainReader + 'static>(
 /// hashing). Every operator the local executor handles for
 /// Phase D-1 is finite + synchronous, so a single pass is
 /// fine.
+///
+/// `aggregate_budget` bounds each aggregate's materialized input
+/// and, separately, its per-group working state (see
+/// [`AGGREGATE_MEMORY_BYTES`]).
 fn collect_operator_rows<R: ChainReader + ?Sized>(
     node: &OperatorNode,
     reader: &R,
+    aggregate_budget: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
     match &node.operator {
         OperatorPlan::AtRead { origin, seq } => Ok(reader
@@ -382,9 +411,17 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             kind,
             strategy,
             ..
-        } => execute_hash_join(left, right, key_mode, *kind, *strategy, reader),
+        } => execute_hash_join(
+            left,
+            right,
+            key_mode,
+            *kind,
+            *strategy,
+            reader,
+            aggregate_budget,
+        ),
         OperatorPlan::AggregateCount { input, group_by } => {
-            let rows = collect_operator_rows(input, reader)?;
+            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
             execute_aggregate_count(&rows, group_by.as_ref())
         }
         OperatorPlan::AggregateNumeric {
@@ -393,7 +430,7 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             field_path,
             kind,
         } => {
-            let rows = collect_operator_rows(input, reader)?;
+            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
             execute_aggregate_numeric(&rows, group_by.as_ref(), field_path, *kind)
         }
         OperatorPlan::AggregateReduction {
@@ -402,28 +439,104 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             field_path,
             kind,
         } => {
-            let rows = collect_operator_rows(input, reader)?;
-            execute_aggregate_reduction(&rows, group_by.as_ref(), field_path, *kind)
+            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
+            execute_aggregate_reduction(
+                &rows,
+                group_by.as_ref(),
+                field_path,
+                *kind,
+                aggregate_budget,
+            )
         }
         OperatorPlan::AggregateDistinct {
             input,
             group_by,
             field_path,
         } => {
-            let rows = collect_operator_rows(input, reader)?;
-            execute_aggregate_distinct(&rows, group_by.as_ref(), field_path)
+            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
+            execute_aggregate_distinct(&rows, group_by.as_ref(), field_path, aggregate_budget)
         }
         OperatorPlan::Window { input, spec } => {
-            let rows = collect_operator_rows(input, reader)?;
+            let rows = collect_operator_rows(input, reader, aggregate_budget)?;
             execute_window(rows, spec)
         }
         OperatorPlan::Filter { input, predicate } => {
-            let rows = collect_operator_rows(input, reader)?;
+            let rows = collect_operator_rows(input, reader, aggregate_budget)?;
             execute_filter(rows, predicate)
         }
         OperatorPlan::NotYetImplemented { detail, .. } => Err(MeshError::PlannerError {
             detail: format!("operator not yet implemented: {detail}"),
         }),
+    }
+}
+
+/// Materialize an aggregate's input, refusing it once its
+/// approximate size passes `limit`: the local mirror of the
+/// federated executor's drain cap, which already bounds the input
+/// a federated aggregate pulls in (BUG_AUDIT_2026_11_14 MDB-10).
+///
+/// The reader returns a range as one `Vec`, so the range itself is
+/// allocated before this check runs; the check stops the aggregate
+/// from building on an input past the bound.
+fn collect_aggregate_input<R: ChainReader + ?Sized>(
+    input: &OperatorNode,
+    reader: &R,
+    limit: u64,
+) -> Result<Vec<ResultRow>, MeshError> {
+    let rows = collect_operator_rows(input, reader, limit)?;
+    let mut used: u64 = 0;
+    for row in &rows {
+        used = used.saturating_add(approximate_row_bytes(row));
+        if used > limit {
+            return Err(MeshError::QueryBudgetExceeded {
+                metric: super::error::BudgetMetric::MaxBytesScanned,
+                used,
+                limit,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Approximate in-memory size of one row: its payload plus a
+/// generous 64 bytes for the fixed-shape header. The one measure
+/// the aggregate input caps use, local and federated.
+pub(super) fn approximate_row_bytes(row: &ResultRow) -> u64 {
+    (row.payload.len() as u64).saturating_add(64)
+}
+
+/// Per-aggregate working-memory accountant: every allocation an
+/// exact aggregate keeps (a group's entry, a value in a percentile
+/// or min/max bag, a value in a distinct set) is charged before it
+/// is made, and the aggregate fails with
+/// [`MeshError::QueryBudgetExceeded`] instead of growing past
+/// `limit` (BUG_AUDIT_2026_11_14 MDB-10).
+struct WorkingMemory {
+    used: u64,
+    limit: u64,
+}
+
+impl WorkingMemory {
+    /// Bytes charged for a group's entry, on top of its key.
+    const GROUP_OVERHEAD: u64 = 64;
+    /// Bytes charged for one distinct value, on top of its text.
+    const DISTINCT_VALUE_OVERHEAD: u64 = 64;
+
+    fn new(limit: u64) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), MeshError> {
+        let used = self.used.saturating_add(bytes);
+        if used > self.limit {
+            return Err(MeshError::QueryBudgetExceeded {
+                metric: super::error::BudgetMetric::MaxBytesScanned,
+                used,
+                limit: self.limit,
+            });
+        }
+        self.used = used;
+        Ok(())
     }
 }
 
@@ -441,9 +554,10 @@ fn execute_hash_join<R: ChainReader + ?Sized>(
     kind: JoinKind,
     strategy: JoinStrategy,
     reader: &R,
+    aggregate_budget: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let left_rows = collect_operator_rows(left, reader)?;
-    let right_rows = collect_operator_rows(right, reader)?;
+    let left_rows = collect_operator_rows(left, reader, aggregate_budget)?;
+    let right_rows = collect_operator_rows(right, reader, aggregate_budget)?;
     join_rows(
         left_rows,
         right_rows,
@@ -792,14 +906,21 @@ fn execute_aggregate_numeric(
 /// group's bag, then reduces. `Percentile` sorts the bag using
 /// `total_cmp` (NaN-safe) and picks the `floor(p * (n-1))`th
 /// element.
+///
+/// The bags are charged against `memory_limit` before they grow
+/// (8 bytes a value, plus each group's entry), so a large input
+/// fails with [`MeshError::QueryBudgetExceeded`] rather than
+/// allocating without bound.
 pub(super) fn execute_aggregate_reduction(
     rows: &[ResultRow],
     group_by: Option<&JoinKeyMode>,
     field_path: &str,
     kind: NumericReductionKind,
+    memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
     use std::collections::BTreeMap;
 
+    let mut memory = WorkingMemory::new(memory_limit);
     let mut acc: BTreeMap<Vec<u8>, (Option<GroupKey>, Vec<f64>)> = BTreeMap::new();
     for row in rows {
         let Some(value) = super::row::extract_numeric(row, field_path) else {
@@ -814,6 +935,10 @@ pub(super) fn execute_aggregate_reduction(
                 (bytes, Some(group_key_for(row, mode)))
             }
         };
+        if !acc.contains_key(&key_bytes) {
+            memory.charge(key_bytes.len() as u64 + WorkingMemory::GROUP_OVERHEAD)?;
+        }
+        memory.charge(std::mem::size_of::<f64>() as u64)?;
         acc.entry(key_bytes)
             .or_insert((group, Vec::new()))
             .1
@@ -868,13 +993,20 @@ pub(super) fn execute_aggregate_reduction(
 /// Phase E-4 exact distinct count over the canonical string
 /// projection of `field_path`. Each group accumulates a
 /// `BTreeSet<String>` of projections.
+///
+/// Each new group and each new distinct value is charged against
+/// `memory_limit` before it is stored, so a high-cardinality input
+/// fails with [`MeshError::QueryBudgetExceeded`] rather than
+/// allocating without bound.
 pub(super) fn execute_aggregate_distinct(
     rows: &[ResultRow],
     group_by: Option<&JoinKeyMode>,
     field_path: &str,
+    memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
     use std::collections::{BTreeMap, BTreeSet};
 
+    let mut memory = WorkingMemory::new(memory_limit);
     let mut acc: BTreeMap<Vec<u8>, (Option<GroupKey>, BTreeSet<String>)> = BTreeMap::new();
     for row in rows {
         let Some(value) = super::row::extract_string_projection(row, field_path) else {
@@ -889,10 +1021,14 @@ pub(super) fn execute_aggregate_distinct(
                 (bytes, Some(group_key_for(row, mode)))
             }
         };
-        acc.entry(key_bytes)
-            .or_insert((group, BTreeSet::new()))
-            .1
-            .insert(value);
+        if !acc.contains_key(&key_bytes) {
+            memory.charge(key_bytes.len() as u64 + WorkingMemory::GROUP_OVERHEAD)?;
+        }
+        let set = &mut acc.entry(key_bytes).or_insert((group, BTreeSet::new())).1;
+        if !set.contains(&value) {
+            memory.charge(value.len() as u64 + WorkingMemory::DISTINCT_VALUE_OVERHEAD)?;
+            set.insert(value);
+        }
     }
 
     if group_by.is_none() {
@@ -1044,6 +1180,15 @@ fn encode_joined_row(
 /// Phase D-1 hash-join memory bound. Per-query, build-side.
 /// Tunable in Phase D-2 once a consumer drives the value.
 pub const HASH_JOIN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Working-memory budget of one aggregate, per query. It bounds two
+/// things separately: the input the aggregate materializes (local
+/// and federated alike), and the per-group state an exact aggregate
+/// keeps across all its groups (percentile and min/max value bags,
+/// exact-distinct sets). Past either, the query fails with
+/// [`MeshError::QueryBudgetExceeded`] (metric `MaxBytesScanned`).
+/// The same 256 MiB as [`HASH_JOIN_MEMORY_BYTES`].
+pub const AGGREGATE_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Hash-join probe table: key bytes → list of (row, matched-flag).
 /// The bool tracks whether the row has been matched by any probe
@@ -3180,6 +3325,89 @@ mod tests {
         let decoded: AggregateRowPayload = postcard::from_bytes(&rows[0].payload).unwrap();
         // 3 distinct: alice, bob, carol.
         assert_eq!(decoded.value, AggregateValue::DistinctCount(3));
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-10: an exact aggregate's per-group
+    // state is charged before it grows, and the aggregate fails with
+    // `QueryBudgetExceeded` rather than allocating past its budget.
+    // Pre-fix the bags and distinct sets grew without accounting.
+    #[test]
+    fn exact_aggregates_fail_past_their_working_memory_budget() {
+        use crate::adapter::net::behavior::meshdb::query::NumericReductionKind;
+
+        let rows: Vec<ResultRow> = (0..100u64)
+            .map(|i| json_row(0xAA, i, &format!(r#"{{"v":{i}}}"#)))
+            .collect();
+        // 100 distinct values at >= 65 bytes each, 100 bag values at 8.
+        let small = 4 * 1024;
+        let ample = 1024 * 1024;
+        let over = |r: Result<Vec<ResultRow>, MeshError>| matches!(r, Err(MeshError::QueryBudgetExceeded { used, limit, .. }) if used > limit);
+
+        assert!(over(execute_aggregate_distinct(&rows, None, "v", small)));
+        assert!(execute_aggregate_distinct(&rows, None, "v", ample).is_ok());
+
+        let p50 = NumericReductionKind::Percentile { p: 0.5 };
+        assert!(over(execute_aggregate_reduction(
+            &rows, None, "v", p50, 512
+        )));
+        assert!(execute_aggregate_reduction(&rows, None, "v", p50, ample).is_ok());
+
+        // Grouped by seq: 100 groups of one value, each group charged.
+        let by_seq = Some(&JoinKeyMode::Seq);
+        assert!(over(execute_aggregate_distinct(&rows, by_seq, "v", small)));
+        assert!(over(execute_aggregate_reduction(
+            &rows,
+            by_seq,
+            "v",
+            NumericReductionKind::Max,
+            small
+        )));
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-10: the local executor caps an
+    // aggregate's materialized input, as the federated drain already
+    // did. Pre-fix the local path aggregated any input size.
+    #[tokio::test]
+    async fn local_aggregate_input_is_capped() {
+        use crate::adapter::net::behavior::meshdb::planner::CostEstimate;
+
+        let chain = 0xAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        for seq in 0..100u64 {
+            reader.append(chain, SeqNum(seq), vec![b'x'; 100]);
+        }
+        let plan = ExecutionPlan {
+            root: OperatorNode {
+                operator: OperatorPlan::AggregateCount {
+                    input: Box::new(OperatorNode {
+                        operator: OperatorPlan::BetweenRead {
+                            origin: chain,
+                            start: SeqNum(0),
+                            end: SeqNum(1000),
+                        },
+                        target_nodes: vec![],
+                        cost: CostEstimate::default(),
+                    }),
+                    group_by: None,
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            },
+            total_cost: CostEstimate::default(),
+        };
+
+        // 100 rows at 164 approximate bytes each = 16 400 bytes.
+        let capped =
+            LocalMeshQueryExecutor::new(reader.clone()).with_aggregate_memory_bytes(16 * 1024);
+        match capped.execute(plan.clone()).await {
+            Err(MeshError::QueryBudgetExceeded { used, limit, .. }) => {
+                assert_eq!(limit, 16 * 1024);
+                assert!(used > limit);
+            }
+            other => panic!("expected QueryBudgetExceeded, got {:?}", other.map(|_| ())),
+        }
+        let roomy = LocalMeshQueryExecutor::new(reader).with_aggregate_memory_bytes(17 * 1024);
+        assert!(roomy.execute(plan).await.is_ok());
     }
 
     #[tokio::test]

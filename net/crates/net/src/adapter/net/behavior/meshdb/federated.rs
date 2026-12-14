@@ -529,7 +529,9 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         plan: ExecutionPlan,
         handle: QueryHandle,
     ) -> Result<RunningQuery, MeshError> {
-        use super::executor::{execute_aggregate_distinct, execute_aggregate_reduction};
+        use super::executor::{
+            execute_aggregate_distinct, execute_aggregate_reduction, AGGREGATE_MEMORY_BYTES,
+        };
         use super::planner::CostEstimate;
 
         let output_rows = match plan.root.operator {
@@ -551,7 +553,13 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 if handle.is_cancelled() {
                     return Err(MeshError::QueryCancelled);
                 }
-                execute_aggregate_reduction(&rows, group_by.as_ref(), &field_path, kind)?
+                execute_aggregate_reduction(
+                    &rows,
+                    group_by.as_ref(),
+                    &field_path,
+                    kind,
+                    AGGREGATE_MEMORY_BYTES,
+                )?
             }
             OperatorPlan::AggregateDistinct {
                 input,
@@ -570,7 +578,12 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 if handle.is_cancelled() {
                     return Err(MeshError::QueryCancelled);
                 }
-                execute_aggregate_distinct(&rows, group_by.as_ref(), &field_path)?
+                execute_aggregate_distinct(
+                    &rows,
+                    group_by.as_ref(),
+                    &field_path,
+                    AGGREGATE_MEMORY_BYTES,
+                )?
             }
             _ => unreachable!("execute_aggregate_e4_federated dispatched on wrong operator"),
         };
@@ -801,20 +814,15 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
 /// millions of rows OOM'd the aggregator before the grouped
 /// processing surfaced any output. The cap lands on the consumer
 /// side rather than the producer so a misestimating planner can
-/// be caught at runtime.
-const AGGREGATE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// be caught at runtime. The local executor caps an aggregate's
+/// input at the same figure ([`super::executor::AGGREGATE_MEMORY_BYTES`]).
+const AGGREGATE_MAX_BYTES: usize = super::executor::AGGREGATE_MEMORY_BYTES as usize;
 
-/// Approximate byte cost of a single `ResultRow`. Used by
-/// `drain_rows` to maintain an O(1) running budget — the row
-/// payload itself plus a small constant for the envelope. We
-/// don't try to walk the row's fields here; the constant is a
-/// generous over-approximation that keeps `AGGREGATE_MAX_BYTES`
-/// the cap that bites.
+/// Approximate byte cost of a single `ResultRow`: the payload plus
+/// 64 bytes for the fixed-shape header. The local aggregate input
+/// cap uses the same measure.
 fn approximate_row_bytes(row: &ResultRow) -> usize {
-    // `ResultRow.payload` is the per-row Bytes column; everything
-    // else (entity_id, seq, timestamp) sits inside a fixed-shape
-    // header. 64 bytes covers the header + alignment slack.
-    row.payload.len().saturating_add(64)
+    super::executor::approximate_row_bytes(row) as usize
 }
 
 /// Drain a [`ResultStream`] into a `Vec<ResultRow>`. Errors
