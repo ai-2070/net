@@ -468,8 +468,8 @@ async fn a_corrupt_record_at_the_head_of_a_poll_surfaces_its_error() {
     for attempt in 0..2 {
         let outcome = adapter.poll_shard(0, None, 10).await;
         assert!(
-            outcome.is_err(),
-            "poll #{attempt} must surface the corrupt record, got {:?}",
+            matches!(&outcome, Err(e) if e.is_fatal()),
+            "poll #{attempt} must surface the corrupt record as Fatal, got {:?}",
             outcome.map(|r| (r.events.len(), r.next_id, r.has_more))
         );
     }

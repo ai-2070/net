@@ -194,13 +194,47 @@ impl JetStreamAdapter {
     /// window stayed two minutes under a configured hour (retries inside the
     /// advertised window duplicated), fewer replicas than requested went
     /// unnoticed, and a stream without direct get took writes but failed
-    /// every poll. The adapter does not rewrite a stream it did not create
+    /// every poll. Likewise a memory-backed stream (acknowledged writes lost
+    /// on a server restart), one whose subjects miss the shard's, and one
+    /// with a retention limit tighter than a configured one. The adapter does not rewrite a stream it did not create
     /// (it may be managed elsewhere); it refuses one that contradicts the
     /// configuration, naming the setting, so the operator updates the stream
     /// or the configuration.
-    fn check_existing_stream(&self, stream: Stream) -> Result<Stream, AdapterError> {
+    fn check_existing_stream(&self, stream: Stream, shard_id: u16) -> Result<Stream, AdapterError> {
         let have = &stream.cached_info().config;
+        let conflicts = self.stream_conflicts(have, &self.subject(shard_id));
+        if conflicts.is_empty() {
+            Ok(stream)
+        } else {
+            Err(AdapterError::Fatal(format!(
+                "existing JetStream stream '{}' contradicts the adapter configuration: {}",
+                have.name,
+                conflicts.join("; ")
+            )))
+        }
+    }
+
+    /// Every way an existing stream's configuration `have` breaks a
+    /// guarantee this adapter's configuration asks for, for the shard
+    /// subject `subject`; empty when it keeps them all.
+    fn stream_conflicts(&self, have: &jetstream::stream::Config, subject: &str) -> Vec<String> {
         let mut conflicts = Vec::new();
+        if have.storage != jetstream::stream::StorageType::File {
+            conflicts.push(format!(
+                "storage is {:?}, not File (acknowledged events would not survive a server restart)",
+                have.storage
+            ));
+        }
+        if !have
+            .subjects
+            .iter()
+            .any(|pattern| subject_matches(pattern, subject))
+        {
+            conflicts.push(format!(
+                "its subjects {:?} do not cover '{subject}' (publishes would reach no stream)",
+                have.subjects
+            ));
+        }
         if !have.allow_direct {
             conflicts.push("allow_direct is off (polling reads with direct get)".to_string());
         }
@@ -222,15 +256,36 @@ impl JetStreamAdapter {
                 have.num_replicas, self.config.replicas
             ));
         }
-        if conflicts.is_empty() {
-            Ok(stream)
-        } else {
-            Err(AdapterError::Fatal(format!(
-                "existing JetStream stream '{}' contradicts the adapter configuration: {}",
-                have.name,
-                conflicts.join("; ")
-            )))
+        // A configured retention limit is a floor on what the stream keeps:
+        // a tighter limit on the stream discards events earlier than the
+        // configuration says. An unset limit asks for nothing. JetStream
+        // spells "no limit" as -1 for counts and zero for the age.
+        let tighter = |have: i64, want: i64| have >= 0 && have < want;
+        if let Some(want) = self.config.max_messages {
+            if tighter(have.max_messages, want) {
+                conflicts.push(format!(
+                    "max_messages {} is below the configured {want}",
+                    have.max_messages
+                ));
+            }
         }
+        if let Some(want) = self.config.max_bytes {
+            if tighter(have.max_bytes, want) {
+                conflicts.push(format!(
+                    "max_bytes {} is below the configured {want}",
+                    have.max_bytes
+                ));
+            }
+        }
+        if let Some(want) = self.config.max_age {
+            if !have.max_age.is_zero() && (want.is_zero() || have.max_age < want) {
+                conflicts.push(format!(
+                    "max_age {:?} is shorter than the configured {want:?}",
+                    have.max_age
+                ));
+            }
+        }
+        conflicts
     }
 
     /// Get or create a stream for a shard.
@@ -264,7 +319,7 @@ impl JetStreamAdapter {
                 // mapped to `Connection`, which the bus does not retry: a
                 // brief outage on a cold shard's first batch dropped it.
                 match js.get_stream(&stream_name).await {
-                    Ok(stream) => self.check_existing_stream(stream),
+                    Ok(stream) => self.check_existing_stream(stream, shard_id),
                     Err(e) => {
                         if let Some(err) = get_stream_failure(&e) {
                             return Err(err);
@@ -304,11 +359,11 @@ impl JetStreamAdapter {
                                 if jetstream_code(&e)
                                     == Some(jetstream::ErrorCode::STREAM_NAME_EXIST) =>
                             {
-                                let stream = js.get_stream(&stream_name).await.map_err(|e| {
-                                    get_stream_failure(&e)
-                                        .unwrap_or_else(|| AdapterError::Connection(e.to_string()))
-                                })?;
-                                self.check_existing_stream(stream)
+                                let stream = js
+                                    .get_stream(&stream_name)
+                                    .await
+                                    .map_err(|e| raced_stream_lookup_failure(&e))?;
+                                self.check_existing_stream(stream, shard_id)
                             }
                             Err(e) => Err(create_stream_failure(&e)),
                         }
@@ -319,6 +374,40 @@ impl JetStreamAdapter {
 
         Ok(stream.clone())
     }
+}
+
+/// The error for a failed lookup of a stream another node had just created
+/// (`STREAM_NAME_EXIST`). A stream gone again by then (deleted in the
+/// meantime) is retryable: the next attempt creates it, where a
+/// `Connection` error dropped the batch.
+fn raced_stream_lookup_failure(e: &jetstream::context::GetStreamError) -> AdapterError {
+    get_stream_failure(e).unwrap_or_else(|| {
+        AdapterError::Transient(format!(
+            "stream disappeared after a concurrent creation: {e}"
+        ))
+    })
+}
+
+/// Whether the NATS subject `pattern` (with `*` for one token and a final
+/// `>` for one or more) matches the literal `subject`.
+fn subject_matches(pattern: &str, subject: &str) -> bool {
+    let mut want = subject.split('.');
+    for token in pattern.split('.') {
+        match token {
+            ">" => return want.next().is_some(),
+            "*" => {
+                if want.next().is_none() {
+                    return false;
+                }
+            }
+            literal => {
+                if want.next() != Some(literal) {
+                    return false;
+                }
+            }
+        }
+    }
+    want.next().is_none()
 }
 
 /// What a failed `get_stream` means for provisioning (BACK-05): `None` when
@@ -1045,6 +1134,83 @@ mod tests {
             .unwrap();
         let context = adapter.context_for(client);
         assert_eq!(context.timeout(), Duration::from_secs(12));
+    }
+
+    /// BACK-08 (review): an existing stream was checked for direct get,
+    /// retention, duplicate window and replicas only. A memory-backed
+    /// stream, one whose subjects miss the shard's, and one with a tighter
+    /// limit than a configured one were accepted.
+    #[test]
+    fn an_existing_stream_is_checked_for_storage_subjects_and_limits() {
+        use async_nats::jetstream::stream::{Config, RetentionPolicy, StorageType};
+        let adapter = JetStreamAdapter::new(
+            JetStreamAdapterConfig::new("nats://127.0.0.1:1")
+                .with_prefix("bus")
+                .with_max_messages(1_000)
+                .with_max_bytes(1 << 20)
+                .with_max_age(Duration::from_secs(3_600)),
+        )
+        .unwrap();
+        let subject = adapter.subject(3);
+        let good = Config {
+            name: adapter.stream_name(3),
+            subjects: vec!["bus.shard.*".to_string()],
+            retention: RetentionPolicy::Limits,
+            storage: StorageType::File,
+            allow_direct: true,
+            duplicate_window: adapter.config.dedup_window,
+            num_replicas: adapter.config.replicas,
+            max_messages: -1,
+            max_bytes: 2 << 20,
+            max_age: Duration::ZERO,
+            ..Default::default()
+        };
+        assert_eq!(
+            adapter.stream_conflicts(&good, &subject),
+            Vec::<String>::new(),
+            "a looser or unlimited stream keeps the configured guarantees"
+        );
+
+        let bad = Config {
+            storage: StorageType::Memory,
+            subjects: vec!["bus.shard.4".to_string(), "other.>".to_string()],
+            max_messages: 10,
+            max_bytes: 1_024,
+            max_age: Duration::from_secs(60),
+            ..good
+        };
+        let conflicts = adapter.stream_conflicts(&bad, &subject);
+        for needle in [
+            "storage",
+            "subjects",
+            "max_messages",
+            "max_bytes",
+            "max_age",
+        ] {
+            assert!(
+                conflicts.iter().any(|c| c.contains(needle)),
+                "{needle} is named: {conflicts:?}"
+            );
+        }
+        assert!(subject_matches("bus.>", "bus.shard.3"));
+        assert!(!subject_matches("bus.shard", "bus.shard.3"));
+        assert!(!subject_matches("bus.shard.3.>", "bus.shard.3"));
+    }
+
+    /// BACK-05 (review): a stream another node created, then gone again
+    /// before the follow-up lookup, mapped to `Connection`, which the bus
+    /// does not retry. It is retryable, so the next attempt creates it.
+    #[test]
+    fn a_stream_gone_after_a_creation_race_is_retryable() {
+        use async_nats::jetstream::context::{GetStreamError, GetStreamErrorKind};
+        let missing: jetstream::Error = serde_json::from_value(
+            json!({"code": 404, "err_code": 10059, "description": "stream not found"}),
+        )
+        .unwrap();
+        let e = raced_stream_lookup_failure(&GetStreamError::new(GetStreamErrorKind::JetStream(
+            missing,
+        )));
+        assert!(e.is_retryable(), "{e:?}");
     }
 
     /// BACK-05: any failed `get_stream` fell through to a create, whose
