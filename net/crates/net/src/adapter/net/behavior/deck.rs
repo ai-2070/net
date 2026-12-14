@@ -2347,19 +2347,49 @@ impl Stream for FailureStream {
 /// even with a long ceiling, unlike a fresh subscription per arm (E-10).
 type SharedSnapshotChangeRx = Arc<tokio::sync::Mutex<tokio::sync::watch::Receiver<u64>>>;
 
+/// The in-flight "next structural change" future a deck `Stream` stores
+/// in `pending`: `true` on a change-generation bump, `false` once the
+/// loop's sender is gone.
+type PendingSnapshotChange = Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
 /// Build the `'static` "next structural change" future a deck `Stream`
 /// stores in `pending`. Locks the shared receiver (uncontended — one
 /// per stream, one in-flight future at a time) and awaits the next
 /// change-generation bump.
-fn next_snapshot_change(
-    rx: SharedSnapshotChangeRx,
-) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+fn next_snapshot_change(rx: SharedSnapshotChangeRx) -> PendingSnapshotChange {
     Box::pin(async move {
         let mut guard = rx.lock().await;
-        // Err only if the loop's sender dropped (runtime gone) — then
-        // the stream falls back to its ceiling.
-        let _ = guard.changed().await;
+        // Err only if the loop's sender dropped (runtime gone).
+        guard.changed().await.is_ok()
     })
+}
+
+/// Poll a deck stream's change arm; `true` if a structural change fired.
+///
+/// Re-arms after a change. Once the loop's sender is gone the arm is
+/// disabled for good and the stream runs on its ceiling alone, as
+/// documented. It used to re-arm on that error too: `changed()` on a
+/// closed channel is ready at once, every time, so the stream became
+/// permanently ready — a snapshot stream emitted stale state without
+/// cadence, and a summary stream spun inside `poll_next` deduplicating
+/// it (bug audit 2026-11-14 GOFFI-03).
+fn poll_snapshot_change(
+    pending: &parking_lot::Mutex<PendingSnapshotChange>,
+    rx: &SharedSnapshotChangeRx,
+    cx: &mut Context<'_>,
+) -> bool {
+    let mut pending = pending.lock();
+    match pending.as_mut().poll(cx) {
+        Poll::Ready(true) => {
+            *pending = next_snapshot_change(rx.clone());
+            true
+        }
+        Poll::Ready(false) => {
+            *pending = Box::pin(std::future::pending());
+            false
+        }
+        Poll::Pending => false,
+    }
 }
 
 /// Stream over the runtime's snapshot reader. Event-driven (E-9/E-10):
@@ -2383,7 +2413,7 @@ pub struct SnapshotStream {
     /// restores `Sync` (required by the pyo3/napi `#[pyclass]` wrappers)
     /// without an async lock — `poll_next` holds it only across the sync
     /// poll, never across an await.
-    pending: parking_lot::Mutex<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    pending: parking_lot::Mutex<PendingSnapshotChange>,
 }
 
 impl SnapshotStream {
@@ -2414,14 +2444,7 @@ impl Stream for SnapshotStream {
         // fired. Then poll the ceiling so its waker stays registered
         // even when the change arm woke us. The ceiling's first tick is
         // immediate, so the initial poll emits current state.
-        let changed = {
-            let mut pending = this.pending.lock();
-            let ready = pending.as_mut().poll(cx).is_ready();
-            if ready {
-                *pending = next_snapshot_change(this.change_rx.clone());
-            }
-            ready
-        };
+        let changed = poll_snapshot_change(&this.pending, &this.change_rx, cx);
         let ticked = this.ceiling.poll_tick(cx).is_ready();
         if changed || ticked {
             Poll::Ready(Some(Ok(this.reader.read())))
@@ -2450,7 +2473,7 @@ pub struct StatusSummaryStream {
     /// fires. `Mutex` restores `Sync` over the `Send`-but-`!Sync` boxed
     /// future (the pyo3/napi `#[pyclass]` wrappers require it); the
     /// lock is held only across the sync poll, never across an await.
-    pending: parking_lot::Mutex<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    pending: parking_lot::Mutex<PendingSnapshotChange>,
     last_emitted: Option<StatusSummary>,
 }
 
@@ -2482,14 +2505,7 @@ impl Stream for StatusSummaryStream {
         // before we park — otherwise a suppressed edge would drop the
         // event-driven wake and fall back to the ceiling.
         loop {
-            let changed = {
-                let mut pending = this.pending.lock();
-                let ready = pending.as_mut().poll(cx).is_ready();
-                if ready {
-                    *pending = next_snapshot_change(this.change_rx.clone());
-                }
-                ready
-            };
+            let changed = poll_snapshot_change(&this.pending, &this.change_rx, cx);
             let ticked = this.ceiling.poll_tick(cx).is_ready();
             if !changed && !ticked {
                 return Poll::Pending;
@@ -2836,6 +2852,60 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    /// Bug audit 2026-11-14 GOFFI-03: once the loop's change sender is
+    /// gone, `changed()` is ready at once on every poll. The streams used to
+    /// re-arm on that error, so a snapshot stream emitted without cadence
+    /// and a summary stream spun inside `poll_next`. Now they fall back to
+    /// their ceiling.
+    #[tokio::test]
+    async fn deck_streams_fall_back_to_their_ceiling_after_the_loop_exits() {
+        use futures::StreamExt;
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        let runtime = MeshOsRuntime::start(fast_config(), dispatcher);
+        let deck = DeckClient::from_runtime(&runtime, OperatorIdentity::generate()).with_config(
+            DeckClientConfig {
+                snapshot_poll_interval: Duration::from_secs(30),
+                ..DeckClientConfig::default()
+            },
+        );
+        let mut snapshots = deck.snapshots();
+        let mut summaries = deck.status_summary_stream();
+        // The immediate first tick.
+        snapshots.next().await.expect("first").expect("ok");
+        summaries.next().await.expect("first").expect("ok");
+        let _ = runtime.shutdown().await;
+
+        let mut emitted = 0;
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            while snapshots.next().await.is_some() {
+                emitted += 1;
+            }
+        })
+        .await;
+        assert!(
+            emitted <= 1,
+            "a closed change channel is not a change: {emitted} snapshots in 300 ms \
+             against a 30 s ceiling"
+        );
+
+        // A summary poll must return Pending, not spin. Polled on its own
+        // thread so a regression fails the test instead of hanging it.
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _entered = handle.enter();
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut summaries = summaries;
+            let pending = Pin::new(&mut summaries).poll_next(&mut cx).is_pending();
+            let _ = tx.send(pending);
+        });
+        let pending = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a summary poll after the loop exited must return, not spin");
+        assert!(pending, "nothing changed: the summary stream must wait");
     }
 
     #[tokio::test]
