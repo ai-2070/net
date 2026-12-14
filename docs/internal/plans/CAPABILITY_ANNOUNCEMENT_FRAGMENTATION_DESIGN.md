@@ -2,7 +2,7 @@
 
 ## Status
 
-**Design: refined option C, per owner direction 2026-12-14. Awaiting owner decisions.** Written 2026-12-14 against `ba881b936` (master). No code has changed.
+**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended); implementation starting.** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
 
 - **The problem.** DISC-01 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) was resolved the same day by refusing an announcement that does not fit one packet (`83e995dc7`, `a66f3b887`). The audit's repair direction offered "implement end-to-end announcement fragmentation" as the alternative. This note designs that alternative.
 - **History.** The first draft of this note (`1e08ff586`) compared three designs and recommended B, a signed head with a content-addressed body. The owner chose C, independently signed partitions, with the ten refinements below. They are requirements. This revision designs refined C. It keeps A and B as alternatives considered, with the reason each was not taken.
@@ -298,10 +298,10 @@ record = kind (u8) ‖ rflags (u8: 0x01 TOMBSTONE) ‖ id_len (u8) ‖ id ‖ bo
 A part never carries part of a record (rule 1). A record larger than one part's payload goes alone into `slice_count` consecutive SLICE parts:
 
 - **`entry_len`** is the record's total length, the declared size rule 7 lets a receiver skip on.
-- **`entry_key`** is the first 8 bytes of BLAKE3(`scope ‖ kind ‖ id`). After reassembly, the receiver recomputes it from the record and drops the entry on a mismatch.
+- **`entry_key`** is the first 8 bytes of BLAKE2s-256(`"net.cap.entry.v1" ‖ scope ‖ kind ‖ id`). BLAKE2s rather than BLAKE3 because `net-mesh-wire`, the leaf and the core all already depend on `blake2`, while BLAKE3 is optional in the core (`dataforts`, `Cargo.toml:339`). After reassembly, the receiver recomputes it from the record and drops the entry on a mismatch.
 - **The slices** together are one self-contained record (rule 1).
 
-**Part size.** Recommended (decision 8): a part datagram of at most 1,232 bytes, the IPv6 minimum MTU of 1,280 less 48 bytes of IP and UDP headers. That leaves a part of at most 1,144 bytes after the 68-byte Net header, the 16-byte AEAD tag and the 4-byte event length.
+**Part size.** Decided (decision 8): a part datagram of at most 1,232 bytes, the IPv6 minimum MTU of 1,280 less 48 bytes of IP and UDP headers. That leaves a part of at most 1,144 bytes after the 68-byte Net header, the 16-byte AEAD tag and the 4-byte event length.
 
 - **Native UDP today relies on IP fragmentation** for its 8 KB packets, and nothing in the code says so. One lost IP fragment loses the whole datagram.
 - **On Linux batched ingress, sending over the MTU may fail outright:** the socket sets `IP_PMTUDISC_DO` ("Disable fragmentation", `src/adapter/net/linux.rs:537-545`). That is untested.
@@ -352,7 +352,7 @@ The *generation* of rule 5 is the **era**. An era is one full emission of the or
 
 **Monotonic across restarts.** Today `capability_version` starts at 0 in every process (`mesh.rs:16922`, bumped at `:27373`). That is why DISC-03 and DISC-04 needed special handling: a restarted origin's honest low version looks stale. The options:
 
-1. **Wall-clock era (recommended):** `era = max(previous_era + 1, unix_time_ms)` when the node starts and whenever it starts a new era. No state is persisted. The core `MeshNode` has no data directory (`MeshNodeConfig` carries none), so a persisted counter would need one. A restart produces a higher era unless the clock has stepped back further than the restart took.
+1. **Wall-clock era (decided, decision 13):** `era = max(previous_era + 1, unix_time_ms)` when the node starts and whenever it starts a new era. No state is persisted. The core `MeshNode` has no data directory (`MeshNodeConfig` carries none), so a persisted counter would need one. A restart produces a higher era unless the clock has stepped back further than the restart took.
 2. **A persisted counter:** exact, but it needs a state directory and a write before every new era. Bindings and the browser would each need a store.
 3. **A random boot id plus a counter:** no ordering between boots, so it cannot fence anything.
 
@@ -404,7 +404,7 @@ It does give an origin a way to say "I am still here, at this state" without res
 | (ii) Tombstones only, no refresh | 0, but entries expire unless re-sent, so this is (i) | Explicit |
 | (iii) Refresh part, plus tombstones in diffs, plus a sweep on era completion | 121 B × 150 ≈ **18 KB** | Explicit within an era; on completion across eras |
 
-**Recommended: (iii)** (decision 4). A changed tool costs one diff of one or two parts: about 1.2–2.4 KB × 150 ≈ 180–360 KB mesh-wide, once.
+**Decided: (iii)** (decision 4). A changed tool costs one diff of one or two parts: about 1.2–2.4 KB × 150 ≈ 180–360 KB mesh-wide, once.
 
 | | Full refetch on a one-tool change | Steady-state keep-alive |
 |---|---|---|
@@ -493,7 +493,7 @@ This is a latency advantage over alternative B, which had to hold the whole body
 
 - **Storage:** entries are keyed by `(entry_key, origin)`. The fold's key is already `(class_hash, publisher_node_id)`, with `class_hash` "publisher-chosen" and hashed with a keyed hasher (`src/adapter/net/behavior/fold/capability.rs:1-24`, `:1013-1030`). Announcements use only `class_hash = 0` today (`capability_bridge.rs:1580-1590`). The entry key fits that slot without a key-type change.
 - **Matching works on the union.** Today's query path matches per fold entry (`find_nodes_matching`, `capability_bridge.rs:1617-1660`). A filter needing tags `a` and `b` would miss an origin whose `a` is in one entry and `b` in another. The options (decision 7):
-  - **(a) Recommended for v1:** keep a per-origin **union payload**, today's `CapabilityMembership`, rebuilt from the origin's entries when they change. Rebuilds are coalesced to at most one per origin per 50 ms. Queries, `may_execute`, scoped queries, sensing and the tag dictionary see one entry per origin, as today, and are unchanged. A rebuild costs O(entries of that origin); at 8,192 tags, coalescing keeps a full era from turning that into O(n²).
+  - **(a) Decided for v1:** keep a per-origin **union payload**, today's `CapabilityMembership`, rebuilt from the origin's entries when they change. Rebuilds are coalesced to at most one per origin per 50 ms. Queries, `may_execute`, scoped queries, sensing and the tag dictionary see one entry per origin, as today, and are unchanged. A rebuild costs O(entries of that origin); at 8,192 tags, coalescing keeps a full era from turning that into O(n²).
   - **(b)** Make the index node-level, with tag → node bitmaps refcounted per (node, tag). It has no rebuild cost, but it rewrites the index and every query path.
 - **Positional tags.** The union view derives `software.tool.<i>.*` and `software.model.<i>.*` by sorting entries by id. `views()`, the typed projections, and the TS and Python predicate evaluators that read a `CapabilitySet` therefore see today's shape. The positions are stable for a given set, and are not wire identities (decision 6).
 - **Budgets.**
@@ -513,9 +513,9 @@ The leaf becomes a full participant under local budgets:
 - **Buffer multi-part entries** in at most `MAX_PARTIAL_ENTRIES_PER_PEER` (a compile-time constant), dropping the oldest. Skip silently any entry whose declared `entry_len` is over `LEAF_MAX_ENTRY_BYTES`, or that is outside its interest. A browser that only needs anchors can skip every `tool` entry by kind.
 - **Never forward** (unchanged, `leaf/src/announce.rs:49`).
 - **Answer `Want` for its own parts only.** It keeps its current era's parts, which are small.
-- **Emit its own announcement as parts.** This retires the reliable, transport-fragmented `0x0C00` path (`leaf/src/node.rs:3202`) and with it gap 1. A browser leader tab announces each follower's declared capabilities as entries. A follower joining or leaving is a diff, not a re-flood of the union (`leaf/src/leader.rs:1866-1870`).
+- **Emit its own announcement as parts.** During the transition release it also sends the legacy `0x0C00` copy when that fits one packet. The next breaking release retires the reliable, transport-fragmented `0x0C00` path (`leaf/src/node.rs:3202`). Gap 1 is closed earlier, by slice 0. A browser leader tab announces each follower's declared capabilities as entries. A follower joining or leaving is a diff, not a re-flood of the union (`leaf/src/leader.rs:1866-1870`).
 
-Proposed constants (decision 9):
+Constants (decided, decision 9):
 
 | Profile | `MAX_PARTIAL_ENTRIES_PER_PEER` | Maximum buffered entry | Multi-part window |
 |---|---|---|---|
@@ -529,7 +529,7 @@ The multi-part window is sized to cover one re-request round trip plus backoff, 
 
 | The first draft's objection | Answered by | Still open |
 |---|---|---|
-| The fold must merge partitions into one entry per origin; a tool moving between partitions flickers `Removed`/`Added` | Entries are keyed by stable id, not by partition. A tool is one entry for its whole life, so there is nothing to move between partitions. The fold keeps per-entry storage and a per-origin union view (§9). | The union rebuild's cost on very large origins (decision 7; measured in slice 7). |
+| The fold must merge partitions into one entry per origin; a tool moving between partitions flickers `Removed`/`Added` | Entries are keyed by stable id, not by partition. A tool is one entry for its whole life, so there is nothing to move between partitions. The fold keeps per-entry storage and a per-origin union view (§9). | The union rebuild's cost on very large origins (decision 7; measured in slice 8). |
 | A half-updated set is visible | Rules 4 and 8 make it legitimate by definition. Rule 9 keeps each entry whole, and §4 keeps each entry to one era. | Absence checks on a partly known node: see "Risks". |
 | Positional tool tags need a per-partition index space | Positional tags are no longer sent. The receiver derives them for compatibility views (§1, §9). | Whether to keep deriving them, or move SDKs to id-keyed tags (decision 6). |
 | One item must fit one packet | Rule 1's multi-part entries: a 9 KB schema is 10 slices at 1,144 bytes, atomic by rule 9. | Very large entries cost local buffer memory; rule 7 lets receivers skip them silently. |
@@ -538,7 +538,7 @@ The multi-part window is sized to cover one re-request round trip plus backoff, 
 ## Risks the rules create
 
 - **Absence checks on a partly known node.** `Predicate` has `Not` (`src/adapter/net/behavior/predicate.rs:217`, evaluated at `:1365`). So `Not(MetadataEquals("decommissioning", "true"))` is true of an origin whose `meta`/`decommissioning` entry has not landed yet. The same applies to placement filters built on predicates, to the empty allow-list default (§1), and to scope tags in the `node` entry. Positive matching is safe: a missing entry can only make a positive predicate false. The options (decision 2):
-  - **(a) Recommended: Kleene (three-valued) evaluation, plus an eligibility floor.**
+  - **(a) Decided: Kleene (three-valued) evaluation, plus an eligibility floor.**
     - An origin is **complete at `(g, r)`** when its bitmaps show every part of era g, revisions 0..r, where r is the highest revision seen in any part or refresh.
     - For an incomplete origin, a leaf predicate that evaluates false becomes `Unknown`. `Not(Unknown)` is `Unknown`, `And` and `Or` follow Kleene logic, and a query returns only origins that evaluate `True`.
     - A positive query still matches the moment the entries it needs land (rule 4 preserved). A query with negation waits for completeness.
@@ -550,10 +550,10 @@ The multi-part window is sized to cover one re-request round trip plus backoff, 
 - **Verification cost as a DoS.**
   - Each part costs one Ed25519 verification before it can be rejected, as each announcement does today. There is still no receive-side rate limit (`mesh.rs:46710` onwards).
   - A peer sending signed-looking garbage at line rate costs a verification per ~1 KB instead of per ~8 KB.
-  - Recommended (decision 12): a per-session budget on part verifications, say 2,000 per second. Parts over the budget are dropped before verification and counted.
+  - Decided (decision 12): a per-session budget of 2,000 part verifications per second. Parts over the budget are dropped before verification and counted.
 - **An origin declaring huge entries.** It costs a receiver at most its local budget: `MAX_PARTIAL_ENTRIES_PER_PEER` × maximum buffered entry, oldest dropped (rule 7). Entries over the local maximum are skipped silently. Fold budgets bound what materializes.
 - **Era churn.** An origin starting eras rapidly makes receivers drop partials and re-sweep. That costs the origin's own visibility, not others'. Relays cache one era per origin, so churn does not grow their caches.
-- **Part size and IP fragmentation.** Recommended: 1,232-byte datagrams (§2). If the owner prefers fewer signatures, 8 KB parts inherit today's IP-fragmentation dependency and the `IP_PMTUDISC_DO` question.
+- **Part size and IP fragmentation.** Decided: 1,232-byte datagrams (§2), which removes the dependency on IP fragmentation and the `IP_PMTUDISC_DO` question for announcements.
 - **Mixed-version meshes.** See Compatibility. An announcement format change touches identity: today the TOFU pin that channel auth relies on (the H3 origin binding, `mesh.rs:50806-50812`) comes from a verified direct announcement. A hard break therefore breaks more than discovery between old and new nodes.
 - **SDK predicate evaluators.** Three implementations (Rust, TS, Python) must agree on the three-valued semantics. The cross-language predicate vectors are the guard.
 
@@ -562,7 +562,7 @@ The multi-part window is sized to cover one re-request round trip plus backoff, 
 Three options (decision 11):
 
 - **(a) Hard break.** Every announcement becomes parts; `0x0C00` is no longer sent or accepted. It is one model and one code path, and the owner has accepted hard breaks before (MDB-09, `../misc/BUG_AUDIT_2026_11_14.md:4846-4848`). But an old node and a new node would neither discover nor *pin* each other, so channel-auth origin binding between them fails, not just discovery. A mesh must upgrade at once.
-- **(b) Transition release (recommended).** New nodes accept both forms. A legacy `0x0C00` announcement is split into entries locally and materialized as one era: era = its `version`, revision 0, complete by definition. New nodes emit parts always, and also emit the legacy `0x0C00` announcement when the set still fits one packet (`check_announcement_fits` as today).
+- **(b) Transition release (decided).** New nodes accept both forms. A legacy `0x0C00` announcement is split into entries locally and materialized as one era: era = its `version`, revision 0, complete by definition. New nodes emit parts always, and also emit the legacy `0x0C00` announcement when the set still fits one packet (`check_announcement_fits` as today).
   - Old nodes keep seeing small sets, and pins keep working.
   - Large sets are visible only to new nodes, which is no regression.
   - A new receiver that has verified any part from an origin ignores that origin's `0x0C00` thereafter.
@@ -600,104 +600,317 @@ Three options (decision 11):
 
 ## The slices
 
-| Slice | Change | Proof (fails without the change) |
-|---|---|---|
-| 0 | **The gaps that exist today, whatever is decided:** a forwarder never emits an announcement datagram over `MAX_EVENT_SIZE` (drop and count); the leaf refuses to build or send an announcement over `MAX_ANNOUNCEMENT_WIRE_BYTES` (typed `LeafError`); `cap announce` checks the size. | An RTC-ingested 20 KB announcement is folded by the anchor and *not* forwarded, and a counter moves. A leaf leader with a large union gets a typed refusal. The CLI refuses a 9 KB metadata set. |
-| 1 | **Entry model and codecs, no wire use:** `CapabilityEntry` (kinds of §1), `CapabilitySet → entries` and `entries → union CapabilitySet`, including derived positional tags; the part codec and the entry-record codec; the slice codec; `Want`/`NotHeld`; signing and verification. New golden vectors in `tests/cross_lang_wire/` and `leaf/src/test_vectors/`: a single-entry part, a packed part, a three-slice entry, a tombstone, a refresh, a `Want`. | Round trips: `CapabilitySet → entries → union` is identity on today's fixtures, positional tags included. Changing any signed byte (era, revision, part number, entry key, slice index, payload) fails verification. A slice whose reassembled record hashes to a different `entry_key` is refused. The leaf verifies every vector, natively and in wasm. Nightly fuzz targets for the part and `Want` decoders. |
-| 2 | **Receiver core, with no transport:** per-origin era state, bitmaps, LWW merge with tombstones, the multi-part buffer with per-peer cap and oldest-drop, skip-by-size, timeouts, era fencing, the completeness flag. | **A multi-part entry never folds half:** two of three slices, then expiry; the store and the fold show no trace, and no counter except the expiry one. **g+1 fences g:** era g+1's first part drops era g's partials, and a late era-g slice is refused. **LWW is order-independent:** revision-0 parts after a diff with a tombstone do not resurrect the entry. **Skip-by-size is silent:** an entry over the local maximum is not buffered, emits no event, and the rest of the origin materializes. **Era sweep:** entries absent from a complete g+1 leave; with one g+1 part missing they stay until expiry. |
-| 3 | **Wire and fold integration:** `0x0C05` and `0x0C06` handlers; per-part verify, dedup and cut-through forward; the relay part cache and late-attacher replay; the union rebuild into the fold; the session effects of §1 on the right entries; selective re-request with source order and backoff; the per-session verification budget. | A new integration binary, `tests/capability_entry_parts.rs` (pinned in `ci.yml`), over real UDP:<br>• **One lost part is repaired by one re-request:** a drop seam loses part k of 201; exactly one `Want` naming k is sent and the set completes, with no resend of other parts (counted).<br>• **Cut-through across 3 hops:** the far node materializes the first tool before the origin has finished sending.<br>• A node with no session to the origin repairs from the middle relay.<br>• A late attacher gets the current era and revisions.<br>• **A refresh moves only 121 bytes per link** and extends expiry.<br>• **Restart:** a higher wall-clock era replaces; a lower era waits until expiry. |
-| 4 | **Emission:** split the augmented set into entries; full era at start; coalesced diffs with tombstones; refresh parts on `capability_reannounce_interval`; compaction into a new era; `check_announcement_fits` replaced (no whole-set size limit; the fold budget is checked at announce time); the legacy dual emission of decision 11(b). | The DISC-01 witness `an_announcement_over_the_packet_limit_is_refused` is replaced: a 9 KB metadata value and a tool with a ~9 KB schema both round-trip to a peer (the latter as one multi-part entry, atomic). A 1,600-tool node and a 320-service node are discovered. `tool_watch_overflow_drops_deltas_and_emits_resync` gets an over-the-wire twin. A one-tool change produces one diff of one part, and watchers see exactly one `Added`. |
-| 5 | **Predicates and SDK surface:** Kleene evaluation and the `node`-entry eligibility floor (decision 2) in Rust, TS and Python, with new `predicate_eval.json` cases; the `complete` flag on capability snapshots in the SDK and the bindings; a typed refusal for an announce over the fold budget (Go collapses every failure to `NET_ERR_CAPABILITY` today, `src/ffi/mesh.rs:4185`); docs (`docs/SUBPROTOCOLS.md`, the web subprotocol table, `TRANSPORT.md`, `BEHAVIOR.md`); a release note. | **A half-arrived node never satisfies a negated predicate:** with `meta`/`decommissioning` not yet landed, `Not(MetadataEquals(...))` does not match, and it does once the origin is complete with the key absent. The same vectors pass in all three languages. |
-| 6 | **Leaf:** per-part verify, the per-entry store with caps, the partial buffer with the profile constants, its own emission as parts, answering `Want` for its own parts; retire the leaf's `0x0C00` send. ESP32 heap re-measured with the E5 harness. | On a leaf, a tool entry over 16 KiB is skipped silently and the anchor's `node` entry still lands. A leader tab's follower join is one diff. The ESP32 heap stays within the E5 numbers plus the configured partial budget. |
-| 7 | **Soak:** natsim runs with large-set origins, loss, churn and relay cache pressure. | Numbers recorded in `docs/internal/performance/`; decide whether the defaults stand. |
-| 8 (optional) | Org-scoped entries: scope ≠ 0 parts inside `0x0C04` envelopes, removing the 6,144-byte `DescriptorTooLarge` drop; per-entry body compression. | Its own witnesses when taken up. |
+These slices are the implementation plan, in landing order. Every slice leaves master releasable:
 
-**CI.**
+- **Slices 1–3** add code that nothing on the wire uses yet.
+- **Slice 4** adds receive handlers for subprotocols that nothing sends yet.
+- **Slice 5** adds emission behind `MeshNodeConfig::capability_parts`, default **off**.
+- **Slice 9** turns it on and cuts the transition release (decision 11).
 
-- **New test binary:** slice 3 adds `tests/capability_entry_parts.rs`, and the guard job requires it to be pinned.
-- **`retries = 0`:** the witnesses that carry security properties go to the nextest `retries = 0` overrides: part splicing and replay refused, era fencing, the multi-part atomicity witness, and the negated-predicate witness.
-- **A floor:** there is no floor on announcement tests today. Given rule-level guarantees, a `MIN` floor on a new `capability_entry_` test prefix, in the style of the routing-plane floors, is worth adding in slice 3.
-- **Golden vectors:** slice 1 adds the part vectors. The three legacy announcement vectors stay through the transition release and are removed with `0x0C00` (decision 11).
+**Where the code lives.** The part codec and the sans-IO receiver state go in `net-mesh-wire` (`wire/src/cap_part/`), which both the core and the leaf already depend on (`leaf/Cargo.toml:72`). The leaf therefore stops being a second, hand-written implementation of the announcement format (`leaf/src/announce.rs:15-36`). That module parses no JSON: entry bodies are opaque bytes to it. The core and the leaf each decode the bodies they use.
 
-## Decisions for the owner
+**Every slice exits with:**
 
-**Settled by the owner on 2026-12-14** (recorded, not reopened):
+- its witnesses green, each confirmed RED with the change reverted;
+- the AGENTS.md pre-push checklist. That includes `cargo doc -p net-mesh-wire --no-deps --features json` from slice 1 on, and `(cd leaf && cargo fmt -- --check)` for slices that touch the leaf;
+- this plan amended in place: mark the slice done, with the date and commit.
 
-- C over B.
-- Entry granularity.
-- Per-part signatures.
-- No manifest and no part 0.
-- Incremental materialization.
-- Multi-part entries atomic, with timeouts.
-- Selective re-request.
-- Local leaf budgets.
+### Slice 0: today's gaps (independent; may land first and on its own)
 
-**Still open:**
+- **Scope:** close gaps 1 and 2, whatever happens to the rest of the plan.
+  - The native forwarder never emits a `0x0C00` datagram over `MAX_EVENT_SIZE`: it drops and counts.
+  - The leaf refuses to build or send an announcement over `MAX_ANNOUNCEMENT_WIRE_BYTES`, with a typed `LeafError`.
+  - `net-mesh cap announce` refuses the same.
+- **Files:**
+  - `mesh.rs` (`forward_capability_announcement`, `:47336-47446`; `replay_relay_announcements_once`, `:47476`);
+  - `leaf/src/announce.rs` (`build_announcement`, `:234`) and `leaf/src/node.rs` (`announce_to_peer`, `:3202`);
+  - `cli/src/commands/cap.rs:436-452`.
+- **Witnesses:**
+  - An anchor that reassembled a 20 KB announcement over RTC folds it, does not forward it, and the drop counter moves.
+  - A leaf leader whose union exceeds one packet gets the typed refusal, and nothing is sent.
+  - `cap announce` with 9 KB of metadata exits non-zero with the limit in the message.
+- **CI and vectors:** none changed.
+- **Exit:** the three witnesses are green.
 
-1. **What "generation" means for rule 5.**
-   - **(a) The era**, with diffs as revisions within it (§4, §6). Rule 5 fences partials across eras, and a newer revision of an entry supersedes that entry's partial.
-   - **(b) Every diff is a new generation.** Rule 5 is then taken literally, and any diff drops every in-flight partial. A multi-part entry lost before a diff can only be recovered by a full emission.
-   - **Recommended: (a).** It keeps the guarantee that no entry is built from two eras, without starving large entries under frequent small diffs.
-2. **Negated predicates on partly known nodes.**
-   - **(a) Kleene evaluation, plus completeness from part counts, plus `node`-entry eligibility.**
-   - **(b) Exclude incomplete origins** from any query with `Not`.
-   - **(c) Accept the false positives.**
-   - **Recommended: (a).**
-3. **Era g's materialized entries when g+1 starts.**
-   - **(a) Keep them until g+1 is complete** (then sweep the absent ones) or until they expire.
-   - **(b) Drop them at the fence.** The node flickers to empty on every new era.
-   - **Recommended: (a).**
-4. **Keep-alive.**
-   - **(iii) A signed refresh part**, plus tombstones in diffs, plus a sweep when an era completes: about 18 KB mesh-wide per refresh in the example.
-   - **(i) Full re-emission:** about 27.6 MB.
-   - **Recommended: (iii).** Confirm that a refresh part is acceptable under rule 2 (§5 argues it is a part, not a manifest).
-5. **Announcement-level fields.**
-   - **A `node` entry with the owner cert inside** (recommended).
-   - **A separate `owner` entry:** cheaper cert rotation, one more dependency for ownership.
-   - **Repeating the fields in every header:** 300–2,000 bytes per part.
-6. **Positional tool and model tags.**
-   - **(a) The receiver derives them**, sorted by id, for compatibility views; SDK predicates are unchanged.
-   - **(b) Switch to id-keyed tags** (`software.tool.<id>.*`), which breaks SDK readers and the predicate vectors.
-   - **Recommended: (a) now**, with (b) considered at the next breaking release.
-7. **Fold integration.**
-   - **(a) A per-entry store plus a per-origin union payload**, rebuilt with coalescing.
-   - **(b) A node-level index refactor.**
-   - **Recommended: (a) for v1.** Measure in slice 7.
-8. **Part size.**
-   - **Datagrams of at most 1,232 bytes** (parts of at most 1,144): 10.6% overhead, no IP fragmentation.
-   - **`MAX_EVENT_SIZE` parts:** 1.5% overhead, today's IP-fragmentation dependency.
-   - **Recommended: 1,232.**
-9. **Local budget defaults** (rule 7): `MAX_PARTIAL_ENTRIES_PER_PEER` and the maximum buffered entry, per profile. Recommended:
+### Slice 1: the part codec (`net-mesh-wire`)
 
-   | Profile | Partial entries per peer | Maximum buffered entry |
-   |---|---|---|
-   | Native | 16 | 1 MiB |
-   | Browser | 8 | 256 KiB |
-   | ESP32 | 4 | 16 KiB |
+- **Scope:**
+  - the part header of §2: encode, decode, and the signed-bytes function. Callers sign; wire has no Ed25519 dependency and gets none;
+  - entry records with the tombstone flag;
+  - slice framing;
+  - `entry_key` (BLAKE2s);
+  - the refresh part;
+  - `Want` and `NotHeld` on `0x0C06`;
+  - the constants: `SUBPROTOCOL_CAPABILITY_PART = 0x0C05`, `SUBPROTOCOL_CAPABILITY_REPAIR = 0x0C06`, `MAX_PART_DATAGRAM = 1,232`, `MAX_PART_BYTES = 1,144`, and the header and signature sizes.
 
-   Multi-part window: 5 s (3 s on ESP32). Relay part cache: 64 MiB.
-10. **Org-scoped announcements.**
-    - **Move them onto entry parts in v1.**
-    - **Later** (slice 8).
-    - **Recommended: later.** `0x0C04` works today within its cap. Its silent oversize drop (gap 3) stays a known gap until slice 8, unless the owner wants a typed error for it added to slice 0.
-11. **Compatibility.**
-    - **(a) A hard break.**
-    - **(b) A transition release:** accept both, dual-emit small sets, remove `0x0C00` in the next breaking release.
-    - **(c) A permanent dual stack.**
-    - **Recommended: (b).** A hard break also breaks TOFU pinning, and with it channel auth, between old and new nodes, not just discovery.
-12. **A receive-side verification budget per session.** There is none today. Recommended: yes, about 2,000 parts per second per session, with excess dropped before verification and counted.
-13. **Era source.**
-    - **Wall-clock milliseconds** with an in-memory monotonic guard.
-    - **A persisted counter.**
-    - **Recommended: wall clock,** with the future-skew and lower-era rules of §4.
+  The core re-exports the subprotocol ids beside `SUBPROTOCOL_CAPABILITY_ANN` (`src/adapter/net/behavior/broadcast.rs:14-44`). The JSON body schemas of the `node`, `service`, `tool`, `model`, `tags` and `meta` kinds (§1) are fixed here as golden vectors, though wire does not parse them.
+- **Files:** `wire/src/cap_part/{mod,header,record,repair}.rs`, `wire/src/lib.rs`, `broadcast.rs`.
+- **Witnesses:**
+  - Encoding and decoding round-trip for every message type.
+  - A one-byte change in any signed field (format, flags, entity, scope, era, revision, part number, part count, expiry, any slice-framing field, payload) changes the signed bytes.
+  - Changing `hop_count` does not.
+  - A record that straddles the end of a part is refused.
+  - A slice whose framing is inconsistent (`slice_index ≥ slice_count`, or `entry_len` against the slice sizes) is refused.
+  - `Want` with more than 16 ranges or more than 64 parts is refused.
+- **CI and vectors:**
+  - New `tests/cross_lang_wire/capability_part_*.json` vectors: a single-entry part, a packed part, a three-slice entry, a tombstone, a refresh, a `Want`, a `NotHeld`, and one body per entry kind. Each carries a real Ed25519 signature from a fixed test key.
+  - Copies go in `leaf/src/test_vectors/`.
+  - They are checked by a wire unit test, `tests/cross_lang_wire.rs`, `leaf/tests/fixture_parity.rs` and `leaf/tests/wasm_leaf.rs`.
+  - `tests/cross_lang_wire/README.md` lists them.
+  - New nightly fuzz targets `capability_part_decode` and `capability_repair_decode` (`fuzz/`, `.github/workflows/nightly-fuzz.yml`).
+- **Exit:**
+  - The vectors verify in the core, the leaf (native) and the leaf (wasm).
+  - The fuzz targets build.
+  - `docs/SUBPROTOCOLS.md` and `web/src/content/docs/reference/subprotocol-ids.md` reserve `0x0C05` and `0x0C06`.
+
+### Slice 2: the sans-IO receiver (`net-mesh-wire`)
+
+- **Scope:** `CapPartReceiver`, one per `(origin, scope)` set, with no clock or IO of its own; time is passed in. It holds:
+  - the current era, with the future-skew and lower-era rules of §4;
+  - per-revision part bitmaps;
+  - last-writer-wins by `(era, revision)` with tombstones (§6);
+  - the multi-part buffer, capped per peer and dropping the oldest;
+  - skip-by-declared-size;
+  - the multi-part window (rule 10);
+  - era fencing (rule 5);
+  - the sweep when an era completes (§5);
+  - refresh handling;
+  - the `complete` state;
+  - the list of missing parts, which drives `Want`.
+
+  The budgets are const parameters per profile (decision 9): native 16 partials per peer, 1 MiB, 5 s. Emitted events are `EntryUpserted`, `EntryRemoved` and `CompletenessChanged`.
+- **Files:** `wire/src/cap_part/receiver.rs`.
+- **Witnesses** (named; the security ones go to the `retries = 0` overrides in `.config/nextest.toml`):
+  - `a_multi_part_entry_never_folds_half`: two of three slices, then the window passes; no event, no stored entry, only the expiry counter moves.
+  - `the_next_era_fences_partials`: era g+1's first part drops era g's partials, and a late era-g slice is refused.
+  - `a_newer_revision_supersedes_an_entrys_partial`.
+  - `last_writer_wins_is_order_independent`: revision-0 parts arriving after a tombstoning diff do not bring the entry back.
+  - `skip_by_declared_size_is_silent`: an oversized entry is never buffered and emits no event, and the rest of the origin materializes.
+  - `an_era_sweeps_only_when_complete`: absent entries leave once g+1 is complete, and stay until expiry while one part is missing.
+  - `a_refresh_extends_only_its_era`.
+  - `a_lower_era_waits_for_expiry`.
+  - `missing_parts_name_exact_ranges`.
+- **CI and vectors:** none beyond slice 1.
+- **Exit:** the witnesses are green. A property test (random part order, loss and duplication over a random entry set) always converges to the origin's set once every part is delivered.
+
+### Slice 3: entries, the fold and three-valued evaluation (core)
+
+- **Scope:**
+  - **The entry model.** `CapabilityEntry` and the conversion `CapabilitySet → entries` (§1). Then `entries → union CapabilitySet`, with `software.tool.<i>.*` and `software.model.<i>.*` derived by sorting on id (decision 6).
+  - **The fold.** A per-entry store keyed by `(entry_key, origin)` in the `class_hash` slot (§9). The per-origin union `CapabilityMembership` is rebuilt at most once per origin per 50 ms (decision 7). Budgets are refused per entry (§9).
+  - **Ownership.** The ownership projection comes from the `node` entry's cert (decision 5).
+  - **Evaluation.** Three-valued evaluation in the Rust `Predicate` evaluator (`src/adapter/net/behavior/predicate.rs:1361-1460`). The `node`-entry eligibility floor applies on every fold query path (`find_nodes_matching`, `_scoped`, `may_execute`, `CapabilityQuery`) (decision 2).
+  - **The `complete` flag** on core capability snapshots.
+- **Files:**
+  - new `src/adapter/net/behavior/capability_entry.rs`;
+  - `capability_bridge.rs` (translate, queries, `may_execute`);
+  - `fold/capability.rs`;
+  - `predicate.rs`;
+  - `capability.rs` (the `views()` path).
+- **Witnesses:**
+  - `CapabilitySet → entries → union` is the identity on today's three golden vectors and on the scale fixtures (1,600 tools, 320 services), positional tags included.
+  - A conjunction over tags in two different entries of one origin matches.
+  - `a_half_arrived_node_never_satisfies_a_negated_predicate`: with `meta`/`decommissioning` absent and the origin incomplete, `Not(MetadataEquals(...))` is `Unknown` and does not match. Once the origin is complete with the key absent, it matches.
+  - An origin without its `node` entry is not a candidate for any query.
+  - An entry over the tag budget is refused alone; the origin's other entries stay.
+  - Tool ownership appears once the `node` entry with a valid cert lands, and not before.
+  - The 50 ms coalescing holds under a 200-entry burst: at most one rebuild per window.
+- **CI and vectors:**
+  - Add a `MIN` floor step for `capability_entry::` in `ci.yml`, in the style of the routing floors, set to the count landed.
+  - The two security witnesses are REQUIRED names with `retries = 0`.
+- **Exit:**
+  - The witnesses are green.
+  - The existing capability, nRPC, tool-watch and sensing suites pass unchanged against the union view, which is the proof that one entry per origin was preserved for consumers.
+
+### Slice 4: native receive, forwarding and repair
+
+- **Scope:**
+  - **Handlers:** `0x0C05` and `0x0C06` in the dispatcher, beside `mesh.rs:35088`.
+  - **Before verification:** the per-session verification budget, 2,000 parts per second, with drops counted (decision 12), and the per-part dedup.
+  - **After verification:** the session effects of §1. The TOFU pin and route install come from any verified part. The Noise key, RTC, reflex, `peer_subnets`, transport tags and allow-lists come from the `node` entry.
+  - **Forwarding:** cut-through and verbatim, with `hop_count` bumped, split horizon and the existing tenant and partition filters (§8).
+  - **Relay part cache:** 64 MiB, current era only, LRU by origin.
+  - **Late-attacher replay** from that cache.
+  - **The repair client:** the source order of §7, 500 ms quiet then `Want`, backoff to the window, then to the next refresh.
+  - **The repair server:** a token bucket of 256 parts per second per peer.
+  - **Legacy ingest:** a `0x0C00` announcement is split into entries and materialized as one era, `era = version`, complete. Once any part from an origin has verified, its `0x0C00` is ignored (decision 11).
+  - **`docs/SUBPROTOCOLS.md`** documents both subprotocols.
+- **Files:**
+  - `mesh.rs` (dispatch, the handler, forwarding and replay, which take over from `relay_announcements` for parts);
+  - new `src/adapter/net/capability_parts.rs` for the mesh glue;
+  - `docs/SUBPROTOCOLS.md`.
+- **Witnesses:** a new integration binary, `tests/capability_entry_parts.rs`. Emission is not on yet, so it drives the origin with the slice-1 codec and a test signer. Over real UDP:
+  - `one_lost_part_costs_one_want`: part k of 201 is dropped by a seam; exactly one `Want` names k, and no other part is resent (counted).
+  - `parts_cut_through_three_hops`: the far node materializes the first tool before the origin has sent its last part.
+  - `a_node_without_a_session_to_the_origin_repairs_from_a_relay`.
+  - `a_late_attacher_receives_the_current_era`.
+  - `a_spliced_or_replayed_part_is_refused`.
+  - `the_verification_budget_drops_before_verifying`.
+  - `a_legacy_announcement_materializes_as_one_complete_era`.
+  - `legacy_is_ignored_after_parts`.
+- **CI and vectors:**
+  - Pin `--test capability_entry_parts` in the capability step (`ci.yml:1428`).
+  - Add a nextest override with `retries = 0` for that binary.
+  - The REQUIRED names are the splice/replay and budget witnesses.
+  - The `capability_entry` floor rises.
+- **Exit:**
+  - The binary is green with `--retries 0` and pinned.
+  - `capability_broadcast` and `capability_multihop` are unchanged and green, since the legacy path is untouched.
+
+### Slice 5: native emission (behind `capability_parts`, default off)
+
+- **Scope:**
+  - Split the output of `augment_public_caps` (`mesh.rs:50890`) into entries.
+  - The era clock: wall-clock ms, monotonic in memory (decision 13), which replaces the `capability_version` counter for parts.
+  - A full era at start.
+  - Coalesced diffs with tombstones, one per `min_announce_interval`.
+  - Refresh parts on `capability_reannounce_interval`, with expiry 2× as today.
+  - Compaction into a new era at 64 revisions, or when tombstones exceed a quarter of live entries.
+  - The origin keeps its current era's parts to answer `Want`.
+  - The `node` entry is emitted first.
+  - The transition dual emission: the legacy `0x0C00` copy goes out only when it fits one packet, checked by the existing `check_announcement_fits`.
+  - The announce-time check becomes the fold budget, not packet size.
+  - `cap announce` gains a parts output mode (one file per part).
+- **Files:** `mesh.rs` (`announce_loop`, `augment_public_caps`, `check_announceable`, `send_emission_to`), `capability_parts.rs`, `cli/src/commands/cap.rs`.
+- **Witnesses:**
+  - The DISC-01 witness `an_announcement_over_the_packet_limit_is_refused` is split.
+    - With parts on, a 9 KB metadata value and a tool with a ~9 KB schema both reach a peer, the tool as one atomic multi-part entry.
+    - With parts off, the old refusal still holds.
+  - A 1,600-tool node and a 320-service node are discovered over the wire.
+  - An over-the-wire twin of `tool_watch_overflow_drops_deltas_and_emits_resync`.
+  - `a_one_tool_change_is_one_diff`: one part, and watchers see exactly one `Added`.
+  - `a_keep_alive_is_one_refresh_part`: 121 bytes per link, and expiry is extended.
+  - `a_restart_starts_a_higher_era`.
+  - `compaction_starts_a_new_era_without_flicker`: no `Removed` for re-asserted entries.
+  - Dual emission: an old-format-only receiver still discovers a small-set node.
+- **CI and vectors:**
+  - New witnesses go into `capability_entry_parts`.
+  - `serve_rpc_reannounce_baseline` and `integration_tool_announce` (`ci.yml:1627-1629`) also run with parts on, as a second matrix arm.
+- **Exit:** green with the flag both on and off.
+
+### Slice 6: SDKs and bindings
+
+- **Scope:**
+  - **`net-mesh-sdk` first** (AGENTS.md rule): the `complete` flag on capability snapshots and query results, and a typed refusal for an announce over the fold budget. The refusal is classified once in the SDK, with a shared fixture (the binding error-parity pattern).
+  - **The TS and Python predicate evaluators** get three-valued evaluation and the eligibility floor: `sdk-ts/src/capability-enhancements.ts`, `sdk-py/src/net_sdk/capability.py:1268`.
+  - **The Node, Python and Go bindings** forward the flag and the typed refusal. Go gets a distinct error code in place of the catch-all `NET_ERR_CAPABILITY` (`src/ffi/mesh.rs:4185`), which changes `include/*.h`, `go/net.h` and the `abi_stability_*_test.go` contract in the same commit.
+- **Files:** `sdk/src/`, `sdk-ts/src/`, `sdk-py/src/net_sdk/`, `bindings/node/src/lib.rs`, `bindings/python/src/lib.rs`, `src/ffi/mesh.rs`, `include/`, `go/`.
+- **Witnesses:**
+  - A new `tests/cross_lang_capability/predicate_eval_partial.json` passes in Rust, TS and Python, including the negated-predicate cases from slice 3.
+  - Each binding surfaces `complete` and the typed refusal.
+- **CI and vectors:**
+  - The new cross-language vector file.
+  - The Go ABI test is updated.
+  - The `ffi-clippy`, `python-tests` and Node jobs build the new surface.
+- **Exit:** every language job is green, and the new vector file passes in all three languages.
+
+### Slice 7: the leaf, browser and ESP32
+
+- **Scope:**
+  - **Reuse slice 1 and slice 2** in the leaf, with the browser profile (8 partials, 256 KiB, 5 s) and the `embedded` profile (4, 16 KiB, 3 s) selected by feature.
+  - **Store:** `AnnouncementStore` (`leaf/src/announce.rs:459`) becomes per-entry, with a per-origin entry cap and an origin cap.
+  - **Parsing:** the leaf decodes `node` entry bodies (tags, Noise key, RTC fields) and skips kinds outside its interest.
+  - **Own announcement:** the leaf emits it as parts, plus the legacy `0x0C00` copy when it fits, during the transition. A leader tab's follower join or leave is a diff (`leaf/src/leader.rs:1866-1870`).
+  - **Repair:** the leaf answers `Want` for its own parts.
+  - **Events:** the announcement event becomes per-entry, and the browser TS decoder is fixed to the actual event shape (gap 4, `browser-ts/src/events.ts:256-263`).
+- **Files:** `leaf/src/announce.rs`, `leaf/src/node.rs`, `leaf/src/leader.rs`, `leaf/src/wasm.rs`, `browser-ts/src/events.ts`, `browser-ts/src/node.ts`.
+- **Witnesses:**
+  - On a leaf, a `tool` entry over 16 KiB (`embedded`) is skipped silently, and the anchor's `node` entry still lands and yields its Noise key.
+  - A follower join is one diff.
+  - A browser `query` sees a large-set anchor's tools.
+  - The TS decoder test uses the real nested event.
+  - The ESP32 heap is re-measured with the E5 harness and stays within the E5 numbers plus 4 × 16 KiB per peer in the worst case.
+- **CI and vectors:**
+  - `leaf/tests/fixture_parity.rs` and `wasm_leaf.rs` already cover the slice-1 vectors.
+  - The browser-ts tests.
+- **Exit:**
+  - The leaf is green natively and in wasm.
+  - The heap numbers are recorded in [`ESP32_LEAF_PROFILE_PLAN.md`](ESP32_LEAF_PROFILE_PLAN.md).
+
+### Slice 8: soak and defaults
+
+- **Scope:** natsim scenarios (`natsim.yml`):
+  - 50 and 200 nodes;
+  - large-set origins (1,600 tools; 200 schema tools);
+  - 1% and 5% loss;
+  - era churn at the compaction threshold;
+  - relay cache pressure below the 64 MiB budget;
+  - an origin with 8,192 single-tag entries.
+
+  Measure:
+  - time to complete at 16 hops;
+  - repair traffic;
+  - keep-alive bytes against §5's estimate;
+  - the union rebuild CPU;
+  - the signing time of a full era.
+- **Files:** `docs/internal/performance/CAPABILITY_ENTRY_PARTS_SOAK.md`, and the natsim scenarios.
+- **Exit:**
+  - Numbers recorded with the commands that produced them.
+  - Every default confirmed, or changed in this plan with the reason. If the union rebuild is the bottleneck, decision 7(b) is reopened here, not later.
+
+### Slice 9: the transition release
+
+- **Scope:**
+  - Turn `capability_parts` on by default.
+  - Release note in `net/crates/net/docs/releases/`, mirrored with `bun run sync:releases`. It covers:
+    - the new subprotocols;
+    - large sets visible to upgraded nodes only;
+    - the dual emission;
+    - the `complete` flag and three-valued predicates;
+    - the typed refusal;
+    - the removal of `0x0C00` scheduled for the next breaking release.
+  - `TRANSPORT.md` and `BEHAVIOR.md` updated.
+- **Exit:**
+  - The full CI suite is green with the default on.
+  - `bun run check` passes.
+
+### Later, not in this release
+
+- **Slice 10 (next breaking release):**
+  - remove `0x0C00` emission and ingest;
+  - remove the three legacy golden vectors;
+  - remove `check_announcement_fits`, the `MAX_BLOB_HEAT_TAG_BYTES` trim, `relay_announcements` and `capability_parts`, which then has no "off".
+- **Slice 11 (decision 10):** org-scoped entries as scope ≠ 0 parts inside `0x0C04` envelopes. This removes the 6,144-byte `DescriptorTooLarge` drop (gap 3).
+- **Unscheduled:** per-entry body compression, if slice 8 shows prose-heavy sets dominating.
+
+## Decisions taken
+
+The owner took every decision as recommended on 2026-12-14. Before that, on the same day, the owner chose C over B, with entry granularity, per-part signatures, no manifest or part 0, incremental materialization, atomic multi-part entries with timeouts, selective re-request and local leaf budgets (the ten rules).
+
+1. **What "generation" means in rule 5.** **Chosen: the era, with diffs as revisions within it** (§4, §6). Rule 5 fences partials across eras, and a newer revision of an entry supersedes that entry's partial. *Not chosen:* every diff as a new generation. Any diff would then drop every in-flight partial, and a lost multi-part entry could be recovered only by a full emission.
+2. **Negated predicates on partly known nodes.** **Chosen:**
+   - Kleene (three-valued) evaluation;
+   - completeness derived from part counts;
+   - a `node`-entry eligibility floor.
+
+   *Not chosen:* excluding incomplete origins from every query with `Not` (too strict), or accepting the false positives.
+3. **Era g's entries when g+1 starts.** **Chosen: keep them until g+1 is complete** (then sweep the absent ones) **or until they expire.** *Not chosen:* dropping them at the fence, which makes the node flicker to empty on every new era.
+4. **Keep-alive.** **Chosen: a signed refresh part**, with tombstones in diffs and a sweep when an era completes. That is about 18 KB mesh-wide per refresh in the example. *Not chosen:* full re-emission, about 27.6 MB.
+5. **Announcement-level fields.** **Chosen: a `node` entry with the owner cert inside.** *Not chosen:* a separate `owner` entry, or repeating the fields in every header (300–2,000 bytes per part).
+6. **Positional tool and model tags.** **Chosen: the receiver derives them, sorted by id**, so SDK readers are unchanged. *Not chosen for now:* id-keyed tags, which would break the SDKs. They can be reconsidered at the next breaking release.
+7. **Fold integration.** **Chosen: a per-entry store plus a per-origin union view, rebuilt at most every 50 ms.** *Not chosen:* a node-level index refactor. It is the fallback if slice 8 measures the rebuild as a bottleneck.
+8. **Part size.** **Chosen: datagrams of at most 1,232 bytes** (parts of at most 1,144): 10.6% overhead and no IP fragmentation. *Not chosen:* `MAX_EVENT_SIZE` parts.
+9. **Local budgets** (rule 7). **Chosen:**
+
+   | Profile | Partial entries per peer | Maximum buffered entry | Multi-part window |
+   |---|---|---|---|
+   | Native | 16 | 1 MiB | 5 s |
+   | Browser | 8 | 256 KiB | 5 s |
+   | ESP32 | 4 | 16 KiB | 3 s |
+
+   Relay part cache: 64 MiB.
+10. **Org-scoped announcements.** **Chosen: onto parts later** (slice 11), not in v1. Gap 3 stays a known gap until then.
+11. **Compatibility.** **Chosen: one transition release.** It accepts both formats, still sends `0x0C00` for sets that fit one packet, and drops `0x0C00` in the next breaking release (slice 10). *Not chosen:* a hard break, which would also break TOFU pinning and channel auth between old and new nodes; or a permanent dual stack.
+12. **Verification budget.** **Chosen: about 2,000 parts per second per session**, with the excess dropped before verification and counted.
+13. **Era source.** **Chosen: wall-clock milliseconds, kept monotonic in memory**, with the future-skew and lower-era rules of §4. *Not chosen:* a persisted counter, because the core has no data directory.
 
 ## Open questions
 
-- **Union rebuild cost at the extremes.** An origin with 8,192 single-tag entries rebuilds its union up to 20 times a second under coalescing. Slice 7 measures it. Decision 7(b) is the fallback.
+- **Union rebuild cost at the extremes.** An origin with 8,192 single-tag entries rebuilds its union up to 20 times a second under coalescing. Slice 8 measures it. Decision 7(b) is the fallback.
 - **Signature throughput for a full era on constrained senders.** An ESP32 announces little, but a browser leader with many followers signs one part per follower entry batch.
 - **How long `Want` should keep trying for a missing part** when every source answers `NotHeld`. The proposal is to stop at the next refresh and try again on the refresh after.
 - **Whether `tags`/`user` should be split further** for nodes with thousands of free-form tags, so one change is not a large multi-part entry. The namespace rule handles the common case.
-- **The incidental findings** (gaps 3 and 4, and the leaf's uncapped store, which slice 6 caps) are tracked separately.
+- **The incidental findings.** Gap 3 is handled by slice 11; gap 4 and the leaf's uncapped store, by slice 7.
 
 ## Not in scope
 
