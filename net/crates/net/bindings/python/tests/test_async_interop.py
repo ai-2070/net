@@ -520,3 +520,75 @@ def test_an_async_stream_keeps_its_mesh_reactor_alive(next_port) -> None:
     finally:
         h.close()
         b.shutdown()
+
+
+def test_close_wakes_a_pending_async_pull(mesh_pair) -> None:
+    """BIND-02: `close()` only set a flag and tried the lock a parked pull
+    held. The pull stayed parked until the server answered, and could
+    return that late chunk after the close."""
+    import time as _time
+
+    a, b = mesh_pair
+    srv = MeshRpc(b)
+
+    def _slow(_req: bytes, sink) -> None:
+        _time.sleep(3.0)
+        sink.send(b"after-close")
+
+    h = srv.serve_streaming("close-wakes", _slow, 60_000)
+
+    async def _run() -> float:
+        acli = AsyncMeshRpc(a)
+        await asyncio.sleep(0.5)
+        stream = await acli.call_streaming(b.node_id, "close-wakes", b"go")
+        pull = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.3)
+        started = _time.monotonic()
+        stream.close()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pull, timeout=2.0)
+        return _time.monotonic() - started
+
+    try:
+        assert asyncio.run(_run()) < 2.0
+    finally:
+        h.close()
+
+
+def test_close_wakes_a_pending_async_duplex_pull(mesh_pair) -> None:
+    """BIND-02 on the duplex shape and its split stream half."""
+
+    a, b = mesh_pair
+    srv = MeshRpc(b)
+
+    def _silent(stream, _sink) -> None:
+        for _ in stream:
+            pass
+
+    h = srv.serve_duplex("close-wakes-dx", _silent, 60_000)
+
+    async def _run() -> None:
+        acli = AsyncMeshRpc(a)
+        await asyncio.sleep(0.5)
+        call = await acli.call_duplex(b.node_id, "close-wakes-dx")
+        await call.send(b"go")
+        pull = asyncio.ensure_future(call.__anext__())
+        await asyncio.sleep(0.3)
+        call.close()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pull, timeout=2.0)
+
+        call = await acli.call_duplex(b.node_id, "close-wakes-dx")
+        await call.send(b"go")
+        sink, stream = call.into_split()
+        pull = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.3)
+        stream.close()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pull, timeout=2.0)
+        sink.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        h.close()
