@@ -15,19 +15,27 @@
 //! - entry records with the tombstone flag, entry keys and the packing
 //!   of a record list into part payloads ([`EntryRecord`],
 //!   [`EntryKey`], [`pack_records`]);
-//! - `Want` and `NotHeld` ([`RepairMessage`]).
+//! - `Want` and `NotHeld` ([`RepairMessage`]);
+//! - the sans-IO receiver ([`CapPartReceiver`]): eras, completeness,
+//!   last-writer-wins with tombstones, multi-part entries under local
+//!   budgets, and the missing parts that drive `Want`.
 //!
 //! What is not: signing and verification (the caller holds the keys
 //! and the Ed25519 implementation; this crate has none), and the entry
 //! bodies, which are JSON this module never parses.
 
 mod header;
+mod receiver;
 mod record;
 mod repair;
 
 pub use header::{
     encode_records_part, encode_records_payload, encode_refresh_part, encode_slice_part,
     part_hop_count, set_part_hop_count, Part, PartHeader, PartPayload, SliceFraming, UnsignedPart,
+};
+pub use receiver::{
+    CapPartReceiver, Entry, KindInterest, MissingRevision, Now, PartVerdict, ReceiverCounters,
+    ReceiverEvent, ReceiverProfile, RemovalReason, StreamId,
 };
 pub use record::{
     decode_records, pack_records, EntryKey, EntryKind, EntryRecord, PackedPart, ENTRY_KEY_DOMAIN,
@@ -203,5 +211,7 @@ pub enum RepairError {
     RangesOutOfOrder,
 }
 
+#[cfg(test)]
+mod receiver_tests;
 #[cfg(test)]
 mod tests;

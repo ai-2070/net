@@ -178,7 +178,11 @@ jobs:
           route_codec::tests::test_regression_routing_discriminator_survives_magic_collision_node_id
           route_hop::tests::a_duplicate_exactly_one_window_behind_is_refused
           cap_part::tests::the_capability_part_vectors_decode_and_re_encode_byte_for_byte
-          cap_part::tests::want_bounds_are_enforced"
+          cap_part::tests::want_bounds_are_enforced
+          cap_part::receiver_tests::a_multi_part_entry_never_folds_half
+          cap_part::receiver_tests::the_next_era_fences_partials
+          cap_part::receiver_tests::last_writer_wins_is_order_independent
+          cap_part::receiver_tests::any_order_loss_and_duplication_converges_to_the_origins_set"
           missing=0
           for name in $REQUIRED; do
             # A here-string, not `printf | grep -q`: under pipefail, grep -q
