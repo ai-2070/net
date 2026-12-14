@@ -50296,10 +50296,38 @@ impl MeshNode {
 
     /// Whether announcing `base` fits the per-advertisement tag caps,
     /// both as published (the augmented public set) and as self-indexed
-    /// (with private services). Checked before anything is committed.
+    /// (with private services), and whether the signed announcement as
+    /// published fits one packet (DISC-01). Checked before anything is
+    /// committed, so a service registration that would make the next
+    /// announce unacceptable is refused at registration.
     fn check_announceable(&self, base: &CapabilitySet) -> Result<(), AdapterError> {
-        let (public, _) = self.augment_public_caps(base.clone());
-        self.check_augmented_announceable(&public)
+        let (public, reflex_snapshot) = self.augment_public_caps(base.clone());
+        self.check_augmented_announceable(&public)?;
+        #[cfg(not(feature = "nat-traversal"))]
+        let _ = reflex_snapshot;
+        // The announcement the next announce would publish, as closely as
+        // it can be rebuilt here: same fields, signed, at the next version.
+        let mut probe = CapabilityAnnouncement::new(
+            self.node_id,
+            self.identity.entity_id().clone(),
+            self.capability_version.load(Ordering::Relaxed) + 1,
+            public,
+        )
+        .with_ttl(300)
+        .with_owner_cert(self.owner_cert_for_emission());
+        #[cfg(feature = "nat-traversal")]
+        {
+            probe = probe.with_reflex_addr(reflex_snapshot);
+        }
+        if self.config.announce_noise_key {
+            probe = probe.with_noise_pubkey(Some(*self.public_key()));
+        }
+        #[cfg(feature = "webrtc")]
+        {
+            probe = self.with_rtc_announcement_fields(probe);
+        }
+        probe.sign(&self.identity);
+        Self::check_announcement_fits(&probe)
     }
 
     /// [`Self::check_announceable`] for an already augmented public set.
@@ -58607,13 +58635,17 @@ mod fold_publisher_helpers_tests {
     #[cfg(feature = "cortex")]
     #[tokio::test]
     async fn serve_rpc_rolls_back_a_service_whose_tag_cannot_be_announced() {
-        use super::super::behavior::fold::MAX_CAPABILITY_TAGS;
         use super::super::mesh_rpc::ServeError;
         let node = build_node_for_test().await;
-        let full = MAX_CAPABILITY_TAGS - augmentation(&node);
-        node.announce_capabilities(tag_set("t-", full))
-            .await
-            .expect("exactly at the cap once augmented");
+        // A baseline padded to within a byte of the single-packet limit
+        // (DISC-01): it announces, and any `nrpc:` tag on top does not. The
+        // tag caps are no longer the binding bound — a full 8,192-tag set is
+        // far past one packet — so the boundary is found by size.
+        let padded = |len: usize| tag_set("t-", 4).with_metadata("pad", "p".repeat(len));
+        let mut pad = MAX_ANNOUNCEMENT_WIRE_BYTES;
+        while node.announce_capabilities(padded(pad)).await.is_err() {
+            pad -= 1;
+        }
 
         match node.serve_rpc("over", Arc::new(NoopRpc)) {
             Err(ServeError::CapabilityRefused(_)) => {}
@@ -58636,7 +58668,7 @@ mod fold_publisher_helpers_tests {
         ));
 
         // With room made, the same service registers.
-        node.announce_capabilities(tag_set("t-", full - 1))
+        node.announce_capabilities(padded(pad - 64))
             .await
             .expect("smaller baseline");
         let _handle = node.serve_rpc("over", Arc::new(NoopRpc)).expect("fits now");
