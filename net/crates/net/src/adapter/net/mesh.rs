@@ -55131,6 +55131,13 @@ impl MeshNode {
         self.sink.relay_tunnels().contains(&relay)
     }
 
+    /// Test-only: this node's relay tunnel table, so a witness can plant
+    /// a tunnel whose stream has already ended (NAT-05 review).
+    #[cfg(all(test, feature = "nat-traversal"))]
+    pub(crate) fn relay_tunnels_for_test(&self) -> &Arc<super::transport::RelayTunnels> {
+        self.sink.relay_tunnels()
+    }
+
     /// Open a channel to registration `id` on `relay`; the returned relayed
     /// endpoint is used with [`Self::connect_via_endpoint`].
     #[cfg(feature = "nat-traversal")]

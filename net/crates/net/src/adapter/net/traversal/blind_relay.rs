@@ -1393,10 +1393,16 @@ impl RelayClient {
         while replies.try_recv().is_ok() {}
         let bytes = request.encode();
         if let Some(tx) = self.tunnels.tunnel_sender(self.relay) {
-            return self
+            match self
                 .attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
                 .await
-                .map(|reply| (reply, RelayPath::Tunnel));
+            {
+                // The tunnel's stream ended but its sender is still mapped
+                // (its task has not removed it yet): forget it and take
+                // the ordinary UDP-then-new-tunnel path (NAT-05 review).
+                Err(RelayError::Closed) => self.tunnels.remove_if(self.relay, &tx),
+                answered => return answered.map(|reply| (reply, RelayPath::Tunnel)),
+            }
         }
         match self
             .attempts(&mut replies, &bytes, None, RELAY_UDP_ATTEMPTS, &accept)
@@ -1424,8 +1430,19 @@ impl RelayClient {
         let bytes = request.encode();
         match (path, self.tunnels.tunnel_sender(self.relay)) {
             (RelayPath::Tunnel, Some(tx)) => {
-                self.attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
+                match self
+                    .attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
                     .await
+                {
+                    // The tunnel closed between the challenge and this
+                    // request: the path is gone, which the caller treats
+                    // as a path change and restarts on (NAT-05 review).
+                    Err(RelayError::Closed) => {
+                        self.tunnels.remove_if(self.relay, &tx);
+                        Err(RelayError::Timeout)
+                    }
+                    other => other,
+                }
             }
             (RelayPath::Udp, None) => {
                 self.attempts(&mut replies, &bytes, None, RELAY_UDP_ATTEMPTS, &accept)
@@ -2570,6 +2587,34 @@ mod tests {
         assert_eq!(registration.id(), registration_id(device.entity_id()));
         assert!(device.relay_tunneled(relay_addr));
         assert_eq!(core.stats().tunnels_opened.load(Ordering::Relaxed), 1);
+        drop(registration);
+        relay_task.abort();
+    }
+
+    /// NAT-05 review: a tunnel whose stream has ended can still be mapped
+    /// for a moment (its task removes it after). An exchange that found
+    /// it failed `Closed` and aborted registration instead of moving on.
+    /// The dead tunnel is now forgotten and the exchange falls back to
+    /// UDP (here answered), as with no tunnel at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tunnel_that_already_closed_does_not_abort_registration() {
+        let (relay_addr, _core, relay_task) = live_relay(RelayConfig::default()).await;
+        let device = mesh_node().await;
+        device.start();
+        let (dead, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        drop(receiver);
+        device.relay_tunnels_for_test().install(relay_addr, dead);
+
+        let registration =
+            tokio::time::timeout(Duration::from_secs(30), device.relay_register(relay_addr))
+                .await
+                .expect("no hang")
+                .expect("a dead tunnel must not fail the registration with Closed");
+        assert_eq!(registration.id(), registration_id(device.entity_id()));
+        assert!(
+            !device.relay_tunneled(relay_addr),
+            "the dead tunnel is forgotten; UDP answered"
+        );
         drop(registration);
         relay_task.abort();
     }
