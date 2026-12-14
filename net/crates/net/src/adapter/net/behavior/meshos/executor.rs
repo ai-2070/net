@@ -158,7 +158,12 @@ impl ActionDispatcher for LoggingDispatcher {
 pub struct ExecutorStats {
     /// Total actions admitted + successfully dispatched.
     pub dispatched: AtomicU64,
-    /// Total actions admitted but failed in dispatch (no retry).
+    /// Total actions that ended without being dispatched for a reason
+    /// other than a gate (gates count in `gated`): a dispatch error
+    /// without a retry, an exhausted defer or retry budget, a deferred
+    /// action cancelled when the input closed (MOS-02), and an action
+    /// superseded by the desired state or the maintenance hold before
+    /// dispatch (MOS-10, MOS-07).
     pub failed: AtomicU64,
     /// Total actions deferred via `AdmissionResult::Defer`.
     /// Re-admits count here each time, so a flapping action
@@ -863,7 +868,12 @@ impl ExecutorHandle {
 pub struct ExecutorStatsSnapshot {
     /// Total actions admitted + successfully dispatched.
     pub dispatched: u64,
-    /// Total actions admitted but failed in dispatch.
+    /// Total actions that ended without being dispatched for a reason
+    /// other than a gate (gates count in `gated`): a dispatch error
+    /// without a retry, an exhausted defer or retry budget, a deferred
+    /// action cancelled when the input closed (MOS-02), and an action
+    /// superseded by the desired state or the maintenance hold before
+    /// dispatch (MOS-10, MOS-07).
     pub failed: u64,
     /// Total `AdmissionResult::Defer` re-queues.
     pub deferred: u64,
