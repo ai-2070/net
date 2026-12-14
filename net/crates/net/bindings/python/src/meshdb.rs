@@ -1285,17 +1285,29 @@ impl ChainReader for InMemoryStore {
         self.chains.lock().get(&origin)?.get(&seq).cloned()
     }
 
-    fn read_range(&self, origin: u64, start: SeqNum, end: SeqNum) -> Vec<(SeqNum, Vec<u8>)> {
-        self.chains
-            .lock()
-            .get(&origin)
-            .map(|chain| {
-                chain
-                    .range(start..end)
-                    .map(|(s, p)| (*s, p.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
+    // Hands each event over in place: the executor charges what it
+    // keeps as it arrives, so the range is never copied out whole
+    // (BUG_AUDIT_2026_11_14 MDB-10). The executor never calls back
+    // into the reader from `visit`, so holding the lock is safe.
+    fn for_each_in_range(
+        &self,
+        origin: u64,
+        start: SeqNum,
+        end: SeqNum,
+        visit: &mut dyn FnMut(SeqNum, &[u8]) -> std::ops::ControlFlow<()>,
+    ) {
+        if start >= end {
+            return;
+        }
+        let chains = self.chains.lock();
+        let Some(chain) = chains.get(&origin) else {
+            return;
+        };
+        for (seq, payload) in chain.range(start..end) {
+            if visit(*seq, payload).is_break() {
+                return;
+            }
+        }
     }
 
     fn latest_seq(&self, origin: u64) -> Option<SeqNum> {

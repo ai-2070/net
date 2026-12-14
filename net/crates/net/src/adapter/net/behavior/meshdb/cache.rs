@@ -53,6 +53,7 @@
 //! Phase F locked decision: 1024 entries / 256 MiB.
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -67,7 +68,10 @@ use super::query::ResultRow;
 /// snapshot of moving state and want `TimeBound` freshness.
 ///
 /// The default is `TimeBound { ttl: 5s }`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Serializable because it travels in
+/// [`super::protocol::MeshDbRequest::Execute`]'s options.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CachePolicy {
     /// Hold until LRU eviction. No staleness deadline beyond
     /// capability-index-version mismatch.
@@ -129,7 +133,9 @@ pub struct CachedResult {
     /// When the entry was inserted. Combined with the policy's
     /// `ttl` to decide expiry.
     pub inserted_at: Instant,
-    /// The policy under which this entry was inserted.
+    /// How long this entry lives: the policy it was inserted under,
+    /// lengthened when the insert replaced a live entry that would
+    /// have outlived it (see [`ResultCache::insert`]).
     pub policy: CachePolicy,
     /// Cached `approx_bytes` value, computed once at construction
     /// time via [`Self::new`]. Per meshdb perf #209 — pre-fix the
@@ -180,6 +186,33 @@ impl CachedResult {
         !self.is_expired() && !Self::aged_past(self.inserted_at, requested)
     }
 
+    /// When this entry expires; `None` for never (`Permanent`, or a
+    /// TTL too long to represent).
+    fn expires_at(&self) -> Option<Instant> {
+        match self.policy {
+            CachePolicy::Permanent => None,
+            CachePolicy::TimeBound { ttl } => self.inserted_at.checked_add(ttl),
+        }
+    }
+
+    /// This entry, made to live at least as long as `live` would
+    /// have: its rows are the newer, so they take over the older
+    /// entry's remaining life when that is the longer one. A request
+    /// with a short TTL then refreshes an entry without shortening
+    /// it (BUG_AUDIT_2026_11_14 MDB-09 review).
+    fn outliving(mut self, live: &CachedResult) -> Self {
+        match (live.expires_at(), self.expires_at()) {
+            (None, _) => self.policy = CachePolicy::Permanent,
+            (Some(theirs), Some(ours)) if theirs > ours => {
+                self.policy = CachePolicy::TimeBound {
+                    ttl: theirs.saturating_duration_since(self.inserted_at),
+                };
+            }
+            _ => {}
+        }
+        self
+    }
+
     fn aged_past(inserted_at: Instant, policy: CachePolicy) -> bool {
         match policy {
             CachePolicy::Permanent => false,
@@ -218,8 +251,17 @@ pub trait ResultCache: Send + Sync {
     /// different version simply don't collide).
     fn get(&self, key: &CacheKey) -> Option<CachedResult>;
 
-    /// Insert a fresh entry. Replaces any prior entry at the
-    /// same key; trips LRU eviction if the cache is full.
+    /// Insert a fresh entry; trips LRU eviction if the cache is full.
+    ///
+    /// An insert must never shorten the life of a live entry at the
+    /// same key: it replaces the rows (they are the newer) and keeps
+    /// the later of the two expiries. And an entry that is already
+    /// expired is not inserted on its own. Otherwise one caller with
+    /// a zero TTL, which may be a remote peer (its options travel on
+    /// the wire), would replace every caller's entry for a plan with
+    /// a dead one and keep that plan uncached for everyone
+    /// (BUG_AUDIT_2026_11_14 MDB-09 review). Implementations must
+    /// keep this rule.
     fn insert(&self, key: CacheKey, result: CachedResult);
 
     /// Drop every entry. Used by tests + explicit operator
@@ -336,8 +378,18 @@ impl ResultCache for LruResultCache {
         if bytes > g.max_bytes {
             return;
         }
-        // Replace existing entry at this key, if any.
+        // Replace existing entry at this key, if any, never
+        // shortening a live one's life (see `ResultCache::insert`).
         if let Some(&idx) = g.by_key.get(&key) {
+            let result = if g.nodes[idx].value.is_expired() {
+                result
+            } else {
+                result.outliving(&g.nodes[idx].value)
+            };
+            if result.is_expired() {
+                g.detach_and_drop(idx);
+                return;
+            }
             let old_bytes = g.nodes[idx].bytes;
             g.total_bytes = g.total_bytes.saturating_sub(old_bytes);
             g.nodes[idx].value = result;
@@ -345,6 +397,10 @@ impl ResultCache for LruResultCache {
             g.total_bytes = g.total_bytes.saturating_add(bytes);
             g.move_to_head(idx);
             g.evict_until_within_bounds();
+            return;
+        }
+        // A dead entry would only evict live ones to make room.
+        if result.is_expired() {
             return;
         }
         let prev_head = g.head;
@@ -600,16 +656,18 @@ mod tests {
         assert_eq!(cache.inner.lock().free.len(), 1, "one slot freed");
         assert_eq!(rows_held_by_free_slots(&cache), 0, "evicted rows released");
 
-        // Lazy TTL expiry on lookup.
+        // Lazy TTL expiry on lookup. (The entry must be live when
+        // inserted: an already expired one is not stored at all.)
         let cache = LruResultCache::default();
-        let stale = CachedResult::new(
+        let short = CachedResult::new(
             make_rows(64),
             Instant::now(),
             CachePolicy::TimeBound {
-                ttl: Duration::ZERO,
+                ttl: Duration::from_millis(1),
             },
         );
-        cache.insert(key(3, 0), stale);
+        cache.insert(key(3, 0), short);
+        sleep(Duration::from_millis(5));
         assert!(cache.get(&key(3, 0)).is_none());
         assert_eq!(cache.inner.lock().free.len(), 1, "one slot freed");
         assert_eq!(rows_held_by_free_slots(&cache), 0, "expired rows released");
@@ -765,5 +823,62 @@ mod tests {
         assert!(cache.get(&k).is_some());
         sleep(Duration::from_millis(25));
         assert!(cache.get(&k).is_none());
+    }
+
+    // MDB-09 review: a zero-TTL insert used to replace a live entry
+    // with a dead one. Now it refreshes the rows and keeps the live
+    // entry's life; a dead entry is not stored on its own.
+    #[test]
+    fn an_insert_never_shortens_a_live_entry() {
+        let zero = CachePolicy::TimeBound {
+            ttl: Duration::ZERO,
+        };
+        let cache = LruResultCache::default();
+        let k = key(1, 0);
+        cache.insert(k, make_result(make_rows(1), CachePolicy::Permanent));
+        for _ in 0..5 {
+            cache.insert(k, make_result(make_rows(2), zero));
+        }
+        let got = cache.get(&k).expect("the permanent entry was shortened");
+        assert_eq!(got.rows.len(), 2, "the newer rows take over");
+        assert_eq!(got.policy, CachePolicy::Permanent);
+
+        // A long TTL survives a short one, with the newer rows.
+        let hour = CachePolicy::TimeBound {
+            ttl: Duration::from_secs(3600),
+        };
+        let k = key(2, 0);
+        cache.insert(k, make_result(make_rows(1), hour));
+        cache.insert(
+            k,
+            make_result(
+                make_rows(3),
+                CachePolicy::TimeBound {
+                    ttl: Duration::from_millis(1),
+                },
+            ),
+        );
+        sleep(Duration::from_millis(5));
+        assert_eq!(cache.get(&k).expect("shortened").rows.len(), 3);
+
+        // A longer insert still lengthens, as before.
+        let k = key(3, 0);
+        cache.insert(
+            k,
+            make_result(
+                make_rows(1),
+                CachePolicy::TimeBound {
+                    ttl: Duration::from_millis(1),
+                },
+            ),
+        );
+        cache.insert(k, make_result(make_rows(1), hour));
+        sleep(Duration::from_millis(5));
+        assert!(cache.get(&k).is_some());
+
+        // A dead entry alone is not stored (it could only evict).
+        cache.insert(key(4, 0), make_result(make_rows(1), zero));
+        assert!(cache.get(&key(4, 0)).is_none());
+        assert_eq!(cache.len(), 3);
     }
 }

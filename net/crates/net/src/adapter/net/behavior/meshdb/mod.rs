@@ -97,13 +97,15 @@ pub use executor::{
 };
 pub use federated::{
     FederatedMeshQueryExecutor, LoopbackTransport, MeshDbTransport, ResponseStream, TransportError,
+    DEFAULT_RESPONSE_TIMEOUT,
 };
 pub use planner::{
     ExecutionPlan, JoinKeyMode, JoinStrategy, LineageDirection, LineageEntry, MeshQueryPlanner,
     OperatorNode, OperatorPlan,
 };
 pub use protocol::{
-    ContinuationToken, MeshDbFrame, MeshDbRequest, MeshDbResponse, ResultBatch, SUBPROTOCOL_MESHDB,
+    ContinuationToken, MeshDbFrame, MeshDbFrameError, MeshDbRequest, MeshDbResponse, ResultBatch,
+    MESHDB_WIRE_VERSION, SUBPROTOCOL_MESHDB,
 };
 pub use query::{
     clamp_join_watermark_secs, AggregateFn, AggregateRowPayload, AggregateValue, ChainRef, Expr,

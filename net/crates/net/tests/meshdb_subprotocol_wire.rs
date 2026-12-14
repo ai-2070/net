@@ -94,13 +94,22 @@ impl ChainReader for InMemoryChainReader {
     fn read_one(&self, origin: u64, seq: SeqNum) -> Option<Vec<u8>> {
         self.chains.lock().unwrap().get(&origin)?.get(&seq).cloned()
     }
-    fn read_range(&self, origin: u64, start: SeqNum, end: SeqNum) -> Vec<(SeqNum, Vec<u8>)> {
-        self.chains
-            .lock()
-            .unwrap()
-            .get(&origin)
-            .map(|c| c.range(start..end).map(|(s, p)| (*s, p.clone())).collect())
-            .unwrap_or_default()
+    fn for_each_in_range(
+        &self,
+        origin: u64,
+        start: SeqNum,
+        end: SeqNum,
+        visit: &mut dyn FnMut(SeqNum, &[u8]) -> std::ops::ControlFlow<()>,
+    ) {
+        let chains = self.chains.lock().unwrap();
+        let Some(chain) = chains.get(&origin) else {
+            return;
+        };
+        for (seq, payload) in chain.range(start..end) {
+            if visit(*seq, payload).is_break() {
+                return;
+            }
+        }
     }
     fn latest_seq(&self, origin: u64) -> Option<SeqNum> {
         self.chains
@@ -195,6 +204,83 @@ async fn federated_latest_query_over_real_wire() {
     assert!(b.has_meshdb_inbound_router());
 }
 
+/// BUG_AUDIT_2026_11_14 MDB-09, over the real wire: a federated
+/// `bypass_cache` read reaches the server's executor. B caches; it
+/// holds a stale `Latest` when A asks again with `bypass_cache`, and A
+/// must get the fresh tip, with B's cache left as it was. Before, the
+/// request carried no options and B ran it with defaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federated_bypass_cache_reaches_the_server_over_real_wire() {
+    use futures::StreamExt;
+    use net::adapter::net::behavior::meshdb::executor::ExecuteOptions;
+    use net::adapter::net::behavior::meshdb::{CachePolicy, LruResultCache, ResultCache};
+
+    let a = build_node().await;
+    let b = build_node().await;
+    handshake(&a, &b).await;
+
+    let reader = Arc::new(InMemoryChainReader::default());
+    reader.append(0xCAFE_BABE, SeqNum(1), b"v1".to_vec());
+    let cache_b = Arc::new(LruResultCache::default());
+    let executor: Arc<dyn MeshQueryExecutor> = Arc::new(LocalMeshQueryExecutor::with_cache(
+        reader.clone(),
+        cache_b.clone(),
+        Arc::new(|| 0),
+    ));
+    let server = MeshDbServer::new(executor, MeshDbAccessPolicy::AllPeersMayReadEveryChain);
+    let (_dispatcher_b, _transport_b) = enable_meshdb_on_mesh(&b, Some(server));
+    let (_dispatcher_a, transport_a) = enable_meshdb_on_mesh(&a, None);
+    let fed_a = FederatedMeshQueryExecutor::new(transport_a);
+
+    let b_id = b.node_id();
+    let latest = |bypass_cache| {
+        let fed_a = &fed_a;
+        async move {
+            let options = ExecuteOptions {
+                bypass_cache,
+                cache_policy: CachePolicy::Permanent,
+            };
+            let plan = atomic_plan(
+                OperatorPlan::LatestRead {
+                    origin: 0xCAFE_BABE,
+                },
+                b_id,
+            );
+            let running = fed_a
+                .execute_with(plan, options)
+                .await
+                .expect("federated execute over the wire");
+            let mut seqs = Vec::new();
+            let mut stream = running.rows;
+            let drain = async {
+                while let Some(item) = stream.next().await {
+                    seqs.push(item.expect("row").seq);
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), drain)
+                .await
+                .expect("drain timed out");
+            seqs
+        }
+    };
+
+    // Fill B's cache, then move the chain on.
+    assert_eq!(latest(false).await, vec![SeqNum(1)]);
+    assert_eq!(cache_b.len(), 1);
+    reader.append(0xCAFE_BABE, SeqNum(2), b"v2".to_vec());
+
+    assert_eq!(
+        latest(true).await,
+        vec![SeqNum(2)],
+        "a bypass read was served from the server's stale cache entry"
+    );
+    assert_eq!(
+        latest(false).await,
+        vec![SeqNum(1)],
+        "a bypass read wrote its result back to the server's cache"
+    );
+}
+
 /// Pin: empty-result query (`Latest` on an unknown origin) flows
 /// through the wire cleanly. Server emits a single `End` with no
 /// preceding `Batch`; the caller-side stream terminates with zero
@@ -238,14 +324,15 @@ async fn federated_latest_query_over_wire_returns_empty_for_unknown_origin() {
 
 /// Pin: a query against a node with no `MeshDbServer` installed
 /// surfaces an `ExecutorError` rather than hanging. The dispatcher
-/// returns `NoServer` for the inbound request frame; the server
-/// side never sends a response; the caller's stream stays empty
-/// until the test's drain timeout fires. We verify it terminates
-/// within a generous timeout window — the test's job is to assert
-/// "doesn't hang forever", not to validate a specific timeout
-/// value.
+/// returns `NoServer` for the inbound request frame and the server
+/// side never answers; the federated executor gives up on the target
+/// after its response timeout (MDB-09 review: before that timeout
+/// existed, such a call waited forever) and, with no other target,
+/// fails typed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn federated_query_with_no_server_eventually_terminates() {
+    use net::adapter::net::behavior::meshdb::error::MeshError;
+
     let a = build_node().await;
     let b = build_node().await;
     handshake(&a, &b).await;
@@ -253,33 +340,19 @@ async fn federated_query_with_no_server_eventually_terminates() {
     // B has a router installed but NO server.
     let (_d_b, _t_b) = enable_meshdb_on_mesh(&b, None);
     let (_d_a, transport) = enable_meshdb_on_mesh(&a, None);
-    let fed = FederatedMeshQueryExecutor::new(transport);
+    let fed = FederatedMeshQueryExecutor::new(transport)
+        .with_response_timeout(Duration::from_millis(500));
 
     let plan = atomic_plan(OperatorPlan::LatestRead { origin: 0xCAFE }, b.node_id());
-    let running = fed.execute(plan).await.expect("federated execute");
-
-    use futures::StreamExt;
-    let mut stream = running.rows;
-    // Caller waits up to 2 s for a row — none should arrive. Then
-    // the caller drops the stream, which cleans up the dispatcher's
-    // inflight entry via the ResponseStreamGuard.
-    let timeout_result = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
-    // Either the timeout fires (most likely — server silently drops
-    // the request), or a `MeshError::QueryCancelled` arrives. Both
-    // are acceptable "doesn't hang forever" outcomes.
-    match timeout_result {
-        Err(_) => {
-            // Timeout: server dropped the request silently; the
-            // test asserts the caller didn't deadlock waiting on
-            // the channel.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), fed.execute(plan))
+        .await
+        .expect("the query waited on a node that never answers");
+    match outcome {
+        Err(MeshError::ExecutorError { node, detail }) => {
+            assert_eq!(node, b.node_id());
+            assert!(detail.contains("no response"), "got {detail}");
         }
-        Ok(None) => {
-            // Stream closed; equivalent to server-side close.
-        }
-        Ok(Some(Err(_))) => {
-            // Server surfaced a typed error — fine.
-        }
-        Ok(Some(Ok(row))) => panic!("unexpected row from a server-less peer: {row:?}"),
+        other => panic!("expected ExecutorError, got {:?}", other.map(|_| ())),
     }
 }
 

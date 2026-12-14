@@ -1733,9 +1733,75 @@ impl ExecutionPlan {
         out.dedup();
         out
     }
+
+    /// Refuse a plan the planner would never produce and the executor
+    /// cannot run: an aggregate grouped by a payload field (there is
+    /// no payload `GroupKey`; the planner's `group_by_mode` rejects
+    /// it), or a window of size 0.
+    ///
+    /// A [`super::transport::MeshDbServer`] runs whatever plan a peer
+    /// sends, so it checks this before executing rather than trusting
+    /// the planner's invariants from the wire (BUG_AUDIT_2026_11_14
+    /// MDB-10 review). The executor refuses the same shapes on its
+    /// own, so a plan that skips this check fails with the same error
+    /// instead of panicking.
+    pub fn check_executable(&self) -> Result<(), super::error::MeshError> {
+        self.root.check_executable()
+    }
+}
+
+/// The error for an aggregate grouped by a payload field.
+pub(crate) fn unsupported_group_by(path: &str) -> super::error::MeshError {
+    super::error::MeshError::PlannerError {
+        detail: format!(
+            "group_by on payload field {path:?} is not supported; \
+             only origin, seq, or origin and seq group rows"
+        ),
+    }
 }
 
 impl OperatorNode {
+    /// Recursive half of [`ExecutionPlan::check_executable`]. Exhaustive
+    /// for the same reason as [`Self::collect_chain_origins`].
+    fn check_executable(&self) -> Result<(), super::error::MeshError> {
+        match &self.operator {
+            OperatorPlan::AtRead { .. }
+            | OperatorPlan::BetweenRead { .. }
+            | OperatorPlan::LatestRead { .. }
+            | OperatorPlan::LineageEmit { .. }
+            | OperatorPlan::NotYetImplemented { .. } => Ok(()),
+            OperatorPlan::AggregateCount { input, group_by }
+            | OperatorPlan::AggregateNumeric {
+                input, group_by, ..
+            }
+            | OperatorPlan::AggregateReduction {
+                input, group_by, ..
+            }
+            | OperatorPlan::AggregateDistinct {
+                input, group_by, ..
+            } => {
+                if let Some(JoinKeyMode::Field(path)) = group_by {
+                    return Err(unsupported_group_by(path));
+                }
+                input.check_executable()
+            }
+            OperatorPlan::Window { input, spec } => {
+                let super::query::WindowSpec::TumblingSeq { size } = spec;
+                if *size == 0 {
+                    return Err(super::error::MeshError::PlannerError {
+                        detail: "Window size must be >= 1".to_string(),
+                    });
+                }
+                input.check_executable()
+            }
+            OperatorPlan::Filter { input, .. } => input.check_executable(),
+            OperatorPlan::HashJoin { left, right, .. } => {
+                left.check_executable()?;
+                right.check_executable()
+            }
+        }
+    }
+
     /// Recursive half of [`ExecutionPlan::chain_origins`].
     ///
     /// The match is deliberately **exhaustive** — no wildcard arm.
