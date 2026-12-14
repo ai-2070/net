@@ -26,6 +26,8 @@ const lib = { hostNetcode, joinNetcode, handoffLink, regionHandoffs, regionState
 const LABEL = 'arena.move';
 const A = '00000000000000a0';
 const P = '00000000000000e1';
+/** A second player, admitted by the roster, that joins late. */
+const Q = '00000000000000e2';
 const NPC = 'npc-1';
 const DELAY_MS = 100;
 /** The NPC walks +1 x a tick at 20 Hz: 20 units/s, live or on its path. */
@@ -39,7 +41,10 @@ interface Npc {
 }
 
 /** One host owning NPC; a spectator; the store replicated to it, in order, after a random delay. */
-function arena(seed: number, options: { fogRadius?: number; npcs?: number; defaultClock?: boolean; refuse?: 'throw' | 'reject' } = {}) {
+function arena(
+  seed: number,
+  options: { fogRadius?: number; npcs?: number; defaultClock?: boolean; refuse?: 'throw' | 'reject'; interest?: boolean } = {},
+) {
   // `defaultClock`: no `now` passed to the host, the client or npcModes — as a page runs.
   const clock = options.defaultClock === true ? {} : { now: () => Date.now() };
   const net = simNetwork({ latencyMs: 30, jitterMs: 20, lossRate: 0.05, seed });
@@ -65,7 +70,7 @@ function arena(seed: number, options: { fogRadius?: number; npcs?: number; defau
     label: LABEL,
     assignment: { epoch: 1, hosts: { s0: A }, owner: Object.fromEntries(npcIds.map(id => [id, 's0'])) },
     shard: 's0',
-    roster: [P],
+    roster: [P, Q],
     initial: Object.fromEntries(npcIds.map((id, i) => [id, { x: 0, z: i, mv: 0, mode: 'live' as const }])),
     apply: body => body,
     advance: entities => {
@@ -74,6 +79,8 @@ function arena(seed: number, options: { fogRadius?: number; npcs?: number; defau
       return next;
     },
     ...(options.fogRadius === undefined ? {} : { fogRadius: options.fogRadius }),
+    // `interest`: NPC is found under key 'npc', everything else under 'rest'.
+    ...(options.interest === true ? { interest: (id: string) => (id === NPC ? 'npc' : 'rest') } : {}),
     paths: {
       write: (npc, path) => {
         // A store that refuses: the action throws, or its promise rejects.
@@ -118,7 +125,32 @@ function arena(seed: number, options: { fogRadius?: number; npcs?: number; defau
     client.close();
     host.close();
   };
-  return { host, client, modes, draw, truthAt, onward, records, written, sentBytes: () => sentBytes, close };
+  /**
+   * Another player, joining now: its own client and resolver over the same
+   * store. `peer` P is the first player's page reloaded under its identity.
+   */
+  const latePlayer = (peer = Q, join: { interest?: readonly string[] } = {}) => {
+    const late = joinNetcode<Npc, never>({
+      transport: net.node(peer),
+      host: A,
+      label: LABEL,
+      interpolationDelayMs: DELAY_MS,
+      ...join,
+      ...clock,
+    });
+    const lateModes = npcModes<Npc>({ interpolationDelayMs: DELAY_MS, ...clock });
+    const draw = () => lateModes.resolve(late.view(), records, () => late.hostNow());
+    // The page's render loop: the resolver follows the view frame by
+    // frame, as `npcModes` expects (a refresh entry is in the view for
+    // about one tick).
+    const frames = setInterval(draw, 16);
+    const close = () => {
+      clearInterval(frames);
+      late.close();
+    };
+    return { client: late, draw, close };
+  };
+  return { net, host, client, modes, draw, truthAt, onward, latePlayer, records, written, sentBytes: () => sentBytes, close };
 }
 
 describe('NPC paths', () => {
@@ -210,6 +242,102 @@ describe('NPC paths', () => {
     const drawn = m.draw()[NPC];
     expect(drawn).toMatchObject({ mv: 2, mode: 'live' });
     expect(Math.abs(drawn!.x - x)).toBeLessThan(SPEED * 0.3);
+    m.close();
+  });
+
+  /**
+   * How soon a player that needs a path NPC's entry draws it: the join or
+   * interest round trip, and two refreshes (one refresh snapshot may be lost).
+   */
+  const WITHIN_MS = 3_000;
+  /** `draw` shows the NPC on its route: from the record, within tolerance of the host's truth. */
+  const drawnOnRoute = (m: ReturnType<typeof arena>, draw: () => Readonly<Record<string, Npc>>) => {
+    const drawn = draw()[NPC];
+    expect(drawn, 'the path NPC is drawn').toMatchObject({ mv: 1, mode: 'path' });
+    const truth = m.truthAt(Date.now() - DELAY_MS);
+    expect(Math.hypot(drawn!.x - truth.x, drawn!.z - truth.z)).toBeLessThan(SPEED * 0.3);
+  };
+  /** Of the next `ticks` snapshot ticks, how many left `client`'s newest snapshot carrying the NPC. */
+  const ticksCarrying = async (client: { latest(): { entities: Readonly<Record<string, Npc>> } | null }, ticks: number) => {
+    let carried = 0;
+    for (let i = 0; i < ticks; i += 1) {
+      await vi.advanceTimersByTimeAsync(50);
+      if (client.latest()?.entities[NPC] !== undefined) carried += 1;
+    }
+    return carried;
+  };
+
+  it('a player that joins after the announce window still draws a path NPC (NC-06)', async () => {
+    const m = arena(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    m.host.setNpcPath(NPC, m.onward());
+    // Well past the announce window.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(m.records[NPC]?.mode).toBe('path');
+    const late = m.latePlayer();
+    // At the next refresh: an entry to build the pose on, then the record
+    // carries the NPC along its route.
+    await vi.advanceTimersByTimeAsync(WITHIN_MS);
+    drawnOnRoute(m, late.draw);
+    await vi.advanceTimersByTimeAsync(1_000);
+    drawnOnRoute(m, late.draw);
+    // Players get it on a refresh tick only, not every tick: over 2 s,
+    // some of P's snapshots carry it, and nowhere near the 40 ticks.
+    const carried = await ticksCarrying(m.client, 40);
+    expect(carried).toBeGreaterThan(0);
+    expect(carried).toBeLessThanOrEqual(6);
+    late.close();
+    m.close();
+  });
+
+  // NC-06 review: a per-player window from the first snapshot the host
+  // built missed each of these; a refresh reaches them all.
+  it('a player whose interest takes in a path NPC after its join window draws it (NC-06 review)', async () => {
+    const m = arena(1, { interest: true });
+    await vi.advanceTimersByTimeAsync(1_500);
+    m.host.setNpcPath(NPC, m.onward());
+    await vi.advanceTimersByTimeAsync(3_000);
+    // Joined looking elsewhere: the NPC is not in its interest.
+    const late = m.latePlayer(Q, { interest: ['rest'] });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(late.draw()[NPC]).toBeUndefined();
+    // It looks at the NPC's area, past its first second.
+    late.client.setInterest(['npc']);
+    await vi.advanceTimersByTimeAsync(WITHIN_MS);
+    drawnOnRoute(m, late.draw);
+    late.close();
+    m.close();
+  });
+
+  it('a page reloaded under the same identity draws a path NPC (NC-06 review)', async () => {
+    const m = arena(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    m.host.setNpcPath(NPC, m.onward());
+    await vi.advanceTimersByTimeAsync(3_000);
+    // P reloads: a fresh client and resolver, back well inside the host's
+    // player timeout, so the host never saw P leave.
+    m.client.close();
+    const page = m.latePlayer(P);
+    await vi.advanceTimersByTimeAsync(WITHIN_MS);
+    drawnOnRoute(m, page.draw);
+    page.close();
+    m.close();
+  });
+
+  it('a player whose first second of snapshots is lost draws a path NPC (NC-06 review)', async () => {
+    const m = arena(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    m.host.setNpcPath(NPC, m.onward());
+    await vi.advanceTimersByTimeAsync(3_000);
+    // Everything the host sends Q for its first 1.5 s is lost (a stream
+    // slow to open, or a lossy stretch of the carrier).
+    m.net.block(A, Q, 1_500);
+    const late = m.latePlayer();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(late.draw()[NPC]).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(WITHIN_MS);
+    drawnOnRoute(m, late.draw);
+    late.close();
     m.close();
   });
 

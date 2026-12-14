@@ -350,7 +350,11 @@ export interface Lobby<S extends object, A extends ActionSpec, I extends InputSp
   link(base?: string): string;
   /** Remove a player now and refuse them from here on. */
   kick(peer: string): void;
-  /** Stop announcing, close the store and the host's player. */
+  /**
+   * Stop announcing, close the store and the host's player, and withdraw
+   * the lobby. Every call returns the same teardown: a second call resolves
+   * only when the first has finished.
+   */
   close(): Promise<void>;
 }
 
@@ -429,6 +433,7 @@ export async function createLobby<S extends object, A extends ActionSpec, I exte
 
   const listeners = new Set<(players: readonly string[]) => void>();
   let closed = false;
+  let closing: Promise<void> | null = null;
   let announcing: Promise<void> | null = null;
   let again = false;
   // A failed announcement is retried on its own short backoff, not at the
@@ -526,18 +531,21 @@ export async function createLobby<S extends object, A extends ActionSpec, I exte
       kicked.add(target);
       inner.dispatched(inner.owner.reauthorize());
     },
-    close: async () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(timer);
-      if (retry !== null) clearTimeout(retry);
-      stopMembership();
-      listeners.clear();
-      await me.close();
-      await host.close();
-      // Withdraw the lobby: announce only what the node keeps.
-      await node.announce([...(tags ?? [])]).catch(() => {});
-    },
+    // One teardown, latched: a second `close()` gets the first one's
+    // promise, so it resolves only once the store is closed and the lobby
+    // withdrawn, as the first does (LOBBY-02).
+    close: () =>
+      (closing ??= (async () => {
+        closed = true;
+        clearInterval(timer);
+        if (retry !== null) clearTimeout(retry);
+        stopMembership();
+        listeners.clear();
+        await me.close();
+        await host.close();
+        // Withdraw the lobby: announce only what the node keeps.
+        await node.announce([...(tags ?? [])]).catch(() => {});
+      })()),
   };
 }
 

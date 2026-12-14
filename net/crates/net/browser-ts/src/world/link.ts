@@ -98,10 +98,27 @@ export interface HandoffLink<E> {
    * message.
    */
   onMessage(handler: (body: LinkBody<E>, to: string | undefined) => void): () => void;
+  /**
+   * Register `region` as served through this link on this node (a
+   * {@link regionHandoffs} driver does it for its own region). A message
+   * another link on the same transport and label sends to a registered
+   * region is delivered in-process, not through the directory and a
+   * stream: a node has no stream to itself, and its directory leaves
+   * itself out (BUG_AUDIT_2026_11_14 WORLD-02). Returns the cancel.
+   * Optional for a custom link, which then carries every message itself.
+   */
+  serve?(region: string): () => void;
   /** Messages refused, by reason. */
   readonly dropped: Readonly<Record<string, number>>;
   close(): void;
 }
+
+/**
+ * The longest ghosting cadence a receiver honours, ms: a neighbour's stated
+ * cadence is capped here, so its ghosts outlast its silence by at most
+ * five times this.
+ */
+const MAX_GHOST_EVERY_MS = 10_000;
 
 /** Everything a link carries. */
 export type LinkBody<E> = HandoffOffer<E> | HandoffReply | ForwardedAction | ActionResult | GhostFrame<E>;
@@ -134,7 +151,8 @@ function isBody(value: unknown): value is LinkBody<unknown> {
         Number.isSafeInteger(body.seq) &&
         typeof body.entities === 'object' &&
         body.entities !== null &&
-        !Array.isArray(body.entities)
+        !Array.isArray(body.entities) &&
+        (body.e === undefined || (typeof body.e === 'number' && Number.isFinite(body.e) && body.e >= 0))
       );
     default:
       return false;
@@ -147,6 +165,26 @@ function isBody(value: unknown): value is LinkBody<unknown> {
  * be attributed only while there is one.
  */
 const openLinks = new WeakMap<object, Map<string, number>>();
+
+/**
+ * Regions served on each transport and label (see {@link HandoffLink.serve}),
+ * each with the in-process receiver of the link serving it.
+ */
+const localRegions = new WeakMap<object, Map<string, Map<string, (payload: Uint8Array) => void>>>();
+
+function localRegionsOf(transport: object, label: string): Map<string, (payload: Uint8Array) => void> {
+  let byLabel = localRegions.get(transport);
+  if (byLabel === undefined) {
+    byLabel = new Map();
+    localRegions.set(transport, byLabel);
+  }
+  let regions = byLabel.get(label);
+  if (regions === undefined) {
+    regions = new Map();
+    byLabel.set(label, regions);
+  }
+  return regions;
+}
 
 function countLink(transport: object, label: string, delta: 1 | -1): void {
   let byLabel = openLinks.get(transport);
@@ -230,11 +268,21 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
     );
   };
 
-  const stop = options.transport.onEvent(event => {
-    if (closed || event.type !== 'stream_data' || event.payload === undefined) return;
+  // Regions served on this node, this transport and label: shared by
+  // every link on them. `served` is the ones this link registered.
+  const here = localRegionsOf(options.transport, label);
+  const served = new Map<string, (payload: Uint8Array) => void>();
+
+  /**
+   * One frame, from the network (`sender`: the authenticated node) or from
+   * another link on this node (`sender`: `'local'`). The same validation
+   * and the same handlers either way.
+   */
+  const receive = (payload: Uint8Array, sender: string | null | 'local') => {
+    if (closed) return;
     let frame: { n?: unknown; b?: unknown; t?: unknown };
     try {
-      frame = JSON.parse(decoder.decode(event.payload)) as { n?: unknown; b?: unknown; t?: unknown };
+      frame = JSON.parse(decoder.decode(payload)) as { n?: unknown; b?: unknown; t?: unknown };
     } catch {
       return; // not ours
     }
@@ -244,10 +292,18 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       return;
     }
     const body = frame.b as LinkBody<E>;
+    if (sender === 'local') {
+      // In-process: the sending region must be one served on this node.
+      if (!here.has(body.from)) {
+        drop('unauthenticated');
+        return;
+      }
+      for (const handler of [...handlers]) handler(body, frame.t as string | undefined);
+      return;
+    }
     // A region speaks only from the node that hosts it: a player (or any
     // other node) cannot offer an entity into a region or settle a
     // handoff on another region's behalf.
-    const sender = typeof event.peerNode === 'string' ? peerHexOf(event.peerNode) : null;
     const expected = options.peerOf(body.from);
     if (sender === null || expected === null || nodeHexOf(expected) !== sender) {
       drop('unauthenticated');
@@ -266,11 +322,26 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       return;
     }
     for (const handler of [...handlers]) handler(body, to);
+  };
+
+  const stop = options.transport.onEvent(event => {
+    if (closed || event.type !== 'stream_data' || event.payload === undefined) return;
+    receive(event.payload, typeof event.peerNode === 'string' ? peerHexOf(event.peerNode) : null);
   });
 
   return {
     send(message) {
       if (closed) return;
+      // A region served on this node: delivered in-process, encoded and
+      // decoded as on the wire (so no state object is shared), on a later
+      // turn (so a step never re-enters another driver). Best effort, as
+      // on the network: the protocol retries.
+      const local = here.get(message.to);
+      if (local !== undefined) {
+        const payload = encoder.encode(JSON.stringify({ n: label, t: message.to, b: message.body }));
+        queueMicrotask(() => local(payload));
+        return;
+      }
       const peer = options.peerOf(message.to);
       const hex = peer === null ? null : nodeHexOf(peer);
       if (hex === null) {
@@ -290,6 +361,18 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
         handlers.delete(handler);
       };
     },
+    serve(region) {
+      const deliver = (payload: Uint8Array) => receive(payload, 'local');
+      if (!closed) {
+        here.set(region, deliver);
+        served.set(region, deliver);
+      }
+      return () => {
+        if (served.get(region) !== deliver) return;
+        served.delete(region);
+        if (here.get(region) === deliver) here.delete(region);
+      };
+    },
     get dropped() {
       return { ...dropped };
     },
@@ -298,6 +381,8 @@ export function handoffLink<E>(options: HandoffLinkOptions): HandoffLink<E> {
       closed = true;
       countLink(options.transport, label, -1);
       stop();
+      for (const [region, deliver] of served) if (here.get(region) === deliver) here.delete(region);
+      served.clear();
       for (const [peer, stream] of [...streams]) retire(peer, stream);
     },
   };
@@ -331,6 +416,10 @@ export interface RegionHandoffsOptions<E> {
    * entities within `margin` of their shared border, read-only, every
    * `everyMs` (default 100). Regions are `r:<rx>:<rz>` squares of `size`.
    * What neighbours send here is read with {@link RegionHandoffs.ghosts}.
+   * Frames go out on the tick (`tickMs`), so the real cadence is `everyMs`
+   * rounded up to whole ticks (`0`: every tick). Each frame states it, and
+   * a neighbour's ghosts expire after five of ITS rounds without a frame,
+   * whatever this region's own cadence (or none, with no `ghosting` here).
    */
   readonly ghosting?: {
     readonly size: number;
@@ -459,12 +548,22 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       reject(error: BorderActionError): void;
     }
   >();
-  // Ghosts: what each neighbour last sent (with when), and what we send.
-  const received = new Map<string, { seq: number; entities: Readonly<Record<string, E>>; at: number }>();
+  // Ghosts: what each neighbour last sent (with when, and its cadence), and
+  // what we send.
+  const received = new Map<string, { seq: number; entities: Readonly<Record<string, E>>; at: number; every: number }>();
   const ghostListeners = new Set<() => void>();
   let ghostSeq = 0;
   let ghostSentAt = -Infinity;
   const ghostEvery = options.ghosting?.everyMs ?? 100;
+  const tickMs = options.tickMs ?? 100;
+  // How often a frame actually goes out: `sendGhosts` runs only on the
+  // tick, so the cadence is `everyMs` rounded up to whole ticks, and one
+  // tick at least (`everyMs: 0` is every tick). This is what a frame states
+  // (`e`) and what judges an older sender's frames: a receiver holding a
+  // frame for five of the configured `everyMs` dropped it between frames
+  // whenever `everyMs` was under a fifth of the tick.
+  const ghostRounds = tickMs > 0 ? Math.ceil(ghostEvery / tickMs) : 1;
+  const ghostCadence = Math.max(1, (Number.isFinite(ghostRounds) && ghostRounds > 1 ? ghostRounds : 1) * tickMs);
   const sendGhosts = (at: number) => {
     const ghosting = options.ghosting;
     if (ghosting === undefined || at - ghostSentAt < ghostEvery) return;
@@ -492,7 +591,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     }
     ghostSeq += 1;
     for (const [to, entities] of byNeighbour) {
-      const frame: GhostFrame<E> = { k: 'ghost', from: options.region, seq: ghostSeq, entities };
+      const frame: GhostFrame<E> = { k: 'ghost', from: options.region, seq: ghostSeq, entities, e: ghostCadence };
       options.link.send({ to, body: frame });
     }
   };
@@ -506,6 +605,9 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     throw new RangeError(`actionTiming.giveUpMs may be at most ${MAX_ACTION_HORIZON_MS} ms (a receiver's horizon cap)`);
   }
 
+  // This node serves the region: a colocated region's messages to it are
+  // delivered in-process (WORLD-02).
+  const unserve = options.link.serve?.(options.region);
   const stop = options.link.onMessage((body, to) => {
     if (closed) return;
     // Another region's message on a shared node (WORLD-01). A frame that
@@ -535,7 +637,14 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       case 'ghost': {
         const known = received.get(body.from);
         if (known !== undefined && known.seq >= body.seq) return; // reordered or repeated
-        received.set(body.from, { seq: body.seq, entities: body.entities as Readonly<Record<string, E>>, at: now() });
+        // Fresh for five of the sender's rounds (WORLD-08): a neighbour that
+        // ghosts once a second is not stale after five of ours. Never under
+        // one of our ticks, though: expiry is checked only on the tick, and
+        // a sender that states less (`e: 0`, or a cadence finer than its own
+        // tick, from a build before the stated cadence was rounded to ticks)
+        // would otherwise have its frame dropped before the next one comes.
+        const every = Math.min(Math.max(body.e ?? ghostCadence, tickMs), MAX_GHOST_EVERY_MS);
+        received.set(body.from, { seq: body.seq, entities: body.entities as Readonly<Record<string, E>>, at: now(), every });
         for (const listener of [...ghostListeners]) listener();
         return;
       }
@@ -557,7 +666,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     // A neighbour gone quiet: its ghosts are stale, so they go.
     let expired = false;
     for (const [from, frame] of received) {
-      if (at - frame.at > ghostEvery * 5) {
+      if (at - frame.at > frame.every * 5) {
         received.delete(from);
         expired = true;
       }
@@ -579,7 +688,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       const pruned = pruneActs(pruneHandled(retried.state, now(), options.timing), now(), retentionMs);
       return { ...retried, state: pruned };
     }, () => undefined);
-  }, options.tickMs ?? 100);
+  }, tickMs);
   (timer as { unref?: () => void }).unref?.();
 
   return {
@@ -619,6 +728,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       closed = true;
       clearInterval(timer);
       stop();
+      unserve?.();
       for (const [id, pending] of forwarded) {
         forwarded.delete(id);
         pending.reject(new BorderActionError('unresolved', 'the handoff driver closed before an answer'));

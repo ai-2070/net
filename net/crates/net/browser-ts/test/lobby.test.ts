@@ -281,6 +281,41 @@ describe('lobbies', () => {
     expect(await listLobbies({ node: mesh.node(), game: 'lobby-test' })).toEqual([]);
   });
 
+  // LOBBY-02: two disposal paths close one lobby. The second must not
+  // report done while the first is still closing the store or withdrawing.
+  it('a second close resolves only when the whole teardown has finished', async () => {
+    const mesh = createLocalMesh();
+    const inner = mesh.node();
+    const withdrawal = Promise.withResolvers<void>();
+    let withdrawn = false;
+    const node = {
+      ...inner,
+      announce: async (tags: readonly string[]) => {
+        // Every lobby announcement carries its lookup tag; the withdrawal
+        // announces only what the node keeps (nothing, here).
+        if (tags.length === 0) {
+          await withdrawal.promise;
+          withdrawn = true;
+        }
+        return inner.announce(tags);
+      },
+    } as typeof inner;
+    const lobby = await lobbyOn(mesh, { node });
+    await settle();
+    let firstDone = false;
+    let secondDone = false;
+    const first = lobby.close().then(() => (firstDone = true));
+    const second = lobby.close().then(() => (secondDone = true));
+    await settle();
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+    withdrawal.resolve();
+    await second;
+    expect(withdrawn).toBe(true);
+    await first;
+    expect(await listLobbies({ node: mesh.node(), game: 'lobby-test' })).toEqual([]);
+  });
+
   it('refuses what it cannot publish', async () => {
     const mesh = createLocalMesh();
     await expect(lobbyOn(mesh, { game: 'Bad Game' })).rejects.toMatchObject({ code: 'invalid' });

@@ -58,6 +58,17 @@ static const cu_eval_case cu_eval_cases[] = {
     {"semver_strips_build_metadata_with_embedded_dash", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"1.2.3\"}],\"root_idx\":0}", "[\"software.runtime.python=1.2.3+build-1\"]", "{}", 1},
     {"numeric_rejects_hex_float_literal", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"cpu_cores\"},\"threshold\":1.0}],\"root_idx\":0}", "[\"hardware.cpu_cores=0x1p3\"]", "{}", 0},
     {"numeric_rejects_digit_separator_underscore", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"cpu_cores\"},\"threshold\":1.0}],\"root_idx\":0}", "[\"hardware.cpu_cores=1_000\"]", "{}", 0},
+    {"equals_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"equals\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"value\":\"3.12\"}],\"root_idx\":0}", "[\"software.runtime.python=3.10\",\"software.runtime.python=3.12\"]", "{}", 1},
+    {"semver_at_least_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"3.12\"}],\"root_idx\":0}", "[\"software.runtime.python=3.10\",\"software.runtime.python=3.12\"]", "{}", 1},
+    {"numeric_at_least_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":64.0}],\"root_idx\":0}", "[\"hardware.memory_gb=32\",\"hardware.memory_gb=128\"]", "{}", 1},
+    {"numeric_rejects_js_hex_integer_literal", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":100.0}],\"root_idx\":0}", "[\"hardware.memory_gb=0x100\"]", "{}", 0},
+    {"numeric_rejects_js_octal_integer_literal", "{\"nodes\":[{\"kind\":\"numeric_in_range\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"min\":1.0,\"max\":1000.0}],\"root_idx\":0}", "[\"hardware.memory_gb=0o777\"]", "{}", 0},
+    {"metadata_numeric_rejects_js_binary_integer_literal", "{\"nodes\":[{\"kind\":\"metadata_numeric_at_least\",\"key\":\"capacity\",\"threshold\":100.0}],\"root_idx\":0}", "[]", "{\"capacity\":\"0b1111111\"}", 0},
+    {"numeric_accepts_leading_dot_with_exponent", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":128.0}],\"root_idx\":0}", "[\"hardware.memory_gb=.128e3\"]", "{}", 1},
+    {"numeric_rejects_non_ascii_decimal_digits", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":100.0}],\"root_idx\":0}", "[\"hardware.memory_gb=\331\241\331\240\331\240\"]", "{}", 0},
+    {"semver_at_least_keeps_u64_precision", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"9007199254740993.0.0\"}],\"root_idx\":0}", "[\"software.runtime.python=9007199254740992.0.0\"]", "{}", 0},
+    {"semver_component_past_u64_max_is_unparseable", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"1.0.0\"}],\"root_idx\":0}", "[\"software.runtime.python=18446744073709551616.0.0\"]", "{}", 0},
+    {"semver_at_most_u64_max_component_parses", "{\"nodes\":[{\"kind\":\"semver_at_most\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"18446744073709551614.0.0\"}],\"root_idx\":0}", "[\"software.runtime.python=18446744073709551615.0.0\"]", "{}", 0},
 };
 #define CU_EVAL_CASES_N (sizeof cu_eval_cases / sizeof cu_eval_cases[0])
 
@@ -80,6 +91,9 @@ static const cu_validation_case cu_validation_cases[] = {
     {"legacy_tag_emits_warning", "{\"tags\":[\"myteam-tag\"],\"metadata\":{}}", 0, 1, "", "legacy_tag"},
     {"reserved_prefix_tag_passes_unchecked", "{\"tags\":[\"scope:tenant:foo\",\"causal:abc123\",\"fork-of:def456\",\"heat:hot\"],\"metadata\":{}}", 0, 0, "", ""},
     {"combined_errors_and_warnings_sort_canonically", "{\"tags\":[\"hardware.gpu\",\"hardware.memory_gb=lots\",\"hardware.experimental_field=42\",\"myteam-tag\"],\"metadata\":{}}", 1, 2, "type_mismatch", "legacy_tag,unknown_key"},
+    {"type_mismatch_number_key_with_empty_value", "{\"tags\":[\"hardware.memory_gb=\"],\"metadata\":{}}", 1, 0, "type_mismatch", ""},
+    {"type_mismatch_bool_key_with_empty_colon_value", "{\"tags\":[\"software.model.0.loaded:\"],\"metadata\":{}}", 1, 0, "type_mismatch", ""},
+    {"empty_axis_key_is_unknown_key_not_legacy", "{\"tags\":[\"hardware.=5\",\"hardware.\"],\"metadata\":{}}", 0, 2, "", "unknown_key,unknown_key"},
 };
 #define CU_VALIDATION_CASES_N (sizeof cu_validation_cases / sizeof cu_validation_cases[0])
 

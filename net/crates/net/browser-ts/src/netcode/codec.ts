@@ -220,14 +220,23 @@ export function int(bits: Bits = 16): FieldCodec {
   };
 }
 
-/** A 32-bit float: ~7 significant digits, no range to choose. A NaN or an infinity read off the wire refuses the frame. */
+/**
+ * A 32-bit float: ~7 significant digits, no range to choose. A finite
+ * number past float32's range (about ±3.4e38) is refused on write, so the
+ * host falls back to JSON. A NaN or an infinity read off the wire refuses
+ * the frame.
+ */
 export function float32(): FieldCodec {
   return {
     size: 4,
     spec: 'f32',
     quantum: Number.NaN, // relative, not absolute: see Math.fround
     write(view, at, value) {
-      view.setFloat32(at, finite(value, this.spec));
+      const v = finite(value, this.spec);
+      // setFloat32 rounds 1e39 to Infinity without throwing, and the
+      // reader refuses the whole frame for it: refuse it here instead.
+      if (!Number.isFinite(Math.fround(v))) throw new RangeError(`field f32: ${String(v)} is outside the float32 range`);
+      view.setFloat32(at, v);
     },
     read(view, at) {
       const value = view.getFloat32(at);

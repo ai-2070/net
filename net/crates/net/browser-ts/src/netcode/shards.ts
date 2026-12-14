@@ -142,7 +142,8 @@ export interface ShardedMatch<E, I> {
    * Resolves once every shard has delivered a snapshot; rejects with the
    * first shard's join failure. Follows rejoins: a shard rejoined by
    * {@link setAssignment} while this waits is waited on afresh, and the
-   * closed connection it replaced neither resolves nor rejects it.
+   * closed connection it replaced neither resolves nor rejects it; a shard
+   * the new assignment adds is waited on too.
    */
   ready(): Promise<void>;
   stats(): ShardedMatchStats;
@@ -327,7 +328,8 @@ export function joinShards<E, I>(options: JoinShardsOptions<E, I>): ShardedMatch
     ready() {
       // Waits on the live connections: one replaced while this waits is
       // dropped from the wait (its close rejects its own `ready()`), and the
-      // set is checked again once the rest settle.
+      // set is checked again once the rest settle — against the whole
+      // current set, so a shard added meanwhile is waited on as well.
       const current = (entry: Shard<E, I>) => [...shards.values()].includes(entry);
       const wait = (): Promise<void> => {
         const entries = [...shards.values()];
@@ -337,7 +339,7 @@ export function joinShards<E, I>(options: JoinShardsOptions<E, I>): ShardedMatch
               if (closed || current(entry)) throw error;
             }),
           ),
-        ).then(() => (closed || entries.every(current) ? undefined : wait()));
+        ).then(() => (closed || (entries.length === shards.size && entries.every(current)) ? undefined : wait()));
       };
       return wait();
     },

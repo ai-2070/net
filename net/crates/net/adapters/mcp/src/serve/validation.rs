@@ -168,9 +168,91 @@ fn json_type_is(type_name: &str, value: &Value) -> bool {
         // JSON Schema distinguishes `integer` from `number`: an integer must
         // have no fractional part. `number` accepts any JSON number.
         "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "integer" => is_json_integer(value),
         // Unrecognised type keyword — do not reject on something we don't model.
         _ => true,
+    }
+}
+
+/// Is `value` a JSON Schema `integer`: a number with no fractional part?
+///
+/// JSON Schema defines the type by value, not by spelling, so `1.0` and `1e3`
+/// are integers just as `1` and `1000` are. serde_json stores those spellings
+/// as an `f64`, so they are accepted when the float is integral **and fits a
+/// Rust integer** (`i64` or `u64`): [`canonicalize_integers`] rewrites them
+/// as integer values before the call is forwarded, so a typed provider whose
+/// field is a `u32`/`i64` (serde refuses to decode an `f64` there) receives
+/// `1`, not `1.0`. An integral float past that range (`1e20`) can be held by
+/// no Rust integer, so it is refused here rather than at the provider, after
+/// consent and payment have run. A value that serde_json kept as an
+/// `i64`/`u64` is checked first, so integers past 2^53 are never routed
+/// through `f64` and rounded.
+fn is_json_integer(value: &Value) -> bool {
+    if value.is_i64() || value.is_u64() {
+        return true;
+    }
+    value.as_f64().and_then(integral_float_as_integer).is_some()
+}
+
+/// The integer `Value` an integral `f64` stands for, if it fits `i64`/`u64`.
+fn integral_float_as_integer(f: f64) -> Option<Value> {
+    // 2^64 and -2^63 are exact in f64, and every integral f64 inside the
+    // half-open ranges below converts to the integer type without loss.
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+    const MINUS_TWO_POW_63: f64 = -9_223_372_036_854_775_808.0;
+    if !f.is_finite() || f.fract() != 0.0 {
+        return None;
+    }
+    if (0.0..TWO_POW_64).contains(&f) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        return Some(Value::from(f as u64));
+    }
+    if (MINUS_TWO_POW_63..0.0).contains(&f) {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(Value::from(f as i64));
+    }
+    None
+}
+
+/// Does a property's `type` declaration admit `integer`?
+fn type_includes_integer(type_decl: &Value) -> bool {
+    match type_decl {
+        Value::String(t) => t == "integer",
+        Value::Array(alts) => alts.iter().any(|a| a.as_str() == Some("integer")),
+        _ => false,
+    }
+}
+
+/// Rewrite every integral float in an `integer`-typed top-level property of
+/// `args` as an integer value (`1.0` → `1`, `1e3` → `1000`).
+///
+/// Run once [`validate_args`] has passed, before the arguments go anywhere
+/// else. [`validate_args`] admits those spellings because JSON Schema does,
+/// but the providers on this mesh are mostly typed Rust tools (their schema
+/// comes from schemars) and serde will not decode an `f64` into an integer
+/// field: without this, a call the gate passed would fail at the provider,
+/// after consent and payment. Only properties the schema types as `integer`
+/// are touched; a `number` property keeps its spelling.
+pub fn canonicalize_integers(args: &mut Value, schema: &Value) {
+    let Some(props) = schema.get("properties").and_then(|p| p.as_object()) else {
+        return;
+    };
+    let Some(args_obj) = args.as_object_mut() else {
+        return;
+    };
+    for (name, pschema) in props {
+        if !pschema.get("type").is_some_and(type_includes_integer) {
+            continue;
+        }
+        let Some(value) = args_obj.get_mut(name) else {
+            continue;
+        };
+        if !value.is_f64() {
+            continue;
+        }
+        if let Some(int) = value.as_f64().and_then(integral_float_as_integer) {
+            *value = int;
+        }
     }
 }
 
@@ -247,6 +329,46 @@ mod tests {
         assert_eq!(err.field.as_deref(), Some("count"));
     }
 
+    /// MCP-06: JSON Schema's `integer` is any number without a fractional
+    /// part, whatever its spelling. `1.0` and `1e3` parse to an `f64` in
+    /// serde_json; the gate rejected them as non-integers before the call
+    /// reached the provider.
+    #[test]
+    fn integer_accepts_integral_float_spellings() {
+        for raw in [
+            r#"{"message":"x","count":1.0}"#,
+            r#"{"message":"x","count":1e3}"#,
+            r#"{"message":"x","count":-2.0E0}"#,
+        ] {
+            let args: Value = serde_json::from_str(raw).unwrap();
+            assert!(
+                args["count"].is_f64(),
+                "{raw}: the witness needs serde_json to store an f64"
+            );
+            assert!(
+                validate_args(&args, &schema()).is_ok(),
+                "{raw} is a JSON Schema integer and must pass"
+            );
+        }
+        // Integer-range spellings still go through the integer path, and a
+        // fractional float is still refused.
+        let big: Value =
+            serde_json::from_str(r#"{"message":"x","count":18446744073709551615}"#).unwrap();
+        assert!(validate_args(&big, &schema()).is_ok());
+        for raw in [
+            r#"{"message":"x","count":1.5}"#,
+            r#"{"message":"x","count":1e-3}"#,
+            // Integral, but no Rust integer holds it: a typed provider could
+            // never decode it, so the gate refuses it (MCP-06 review).
+            r#"{"message":"x","count":1e20}"#,
+            r#"{"message":"x","count":-1e19}"#,
+        ] {
+            let args: Value = serde_json::from_str(raw).unwrap();
+            let err = validate_args(&args, &schema()).unwrap_err();
+            assert_eq!(err.field.as_deref(), Some("count"), "{raw}");
+        }
+    }
+
     #[test]
     fn type_union_accepts_any_alternative() {
         assert!(validate_args(&json!({ "message": "x", "maybe": "s" }), &schema()).is_ok());
@@ -282,6 +404,43 @@ mod tests {
             "additionalProperties": false
         });
         assert!(validate_args(&json!({ "a": "x", "b": "extra" }), &s).is_ok());
+    }
+
+    /// MCP-06 review: integral floats in `integer` fields become integer
+    /// values (a typed provider cannot decode `1.0` into a `u32`), across
+    /// the whole i64/u64 range; `number` fields and non-integral values are
+    /// left alone.
+    #[test]
+    fn canonicalize_integers_rewrites_integral_floats_in_integer_fields() {
+        let s = json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" },
+                "maybe": { "type": ["integer", "null"] },
+                "big": { "type": "integer" },
+                "neg": { "type": "integer" },
+                "ratio": { "type": "number" },
+                "plain": { "type": "integer" }
+            }
+        });
+        let mut args: Value = serde_json::from_str(
+            r#"{"count":1.0,"maybe":1e3,"big":1.8e19,"neg":-9.223372036854775808e18,
+                "ratio":2.0,"plain":7,"untyped":3.0}"#,
+        )
+        .unwrap();
+        assert!(validate_args(&args, &s).is_ok());
+        canonicalize_integers(&mut args, &s);
+        assert_eq!(args["count"], json!(1u64));
+        assert!(args["count"].is_u64());
+        assert_eq!(args["maybe"], json!(1000u64));
+        assert_eq!(args["big"], json!(18_000_000_000_000_000_000u64));
+        assert_eq!(args["neg"], json!(i64::MIN));
+        assert!(args["ratio"].is_f64(), "a `number` keeps its spelling");
+        assert_eq!(args["plain"], json!(7));
+        assert!(args["untyped"].is_f64(), "an undeclared field is untouched");
+        // What a typed provider does with it: it decodes now.
+        let n: u32 = serde_json::from_value(args["count"].clone()).unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

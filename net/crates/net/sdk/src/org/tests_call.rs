@@ -558,12 +558,14 @@ async fn a_retained_pin_without_a_live_session_is_not_direct() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// OLB-01 review: a live session that terminates through a relay was read as
-/// direct (any endpoint counted), so a relayed provider, first in order, was
-/// selected over a directly connected one, and protected RPC, which is
-/// direct-only, denied the call. A routed session is not direct.
+/// A live end-to-end session routed through a relay is direct in OA2-E0.3's
+/// sense: the provider authenticates the session peer, and that is this node.
+/// The OLB-01 review fix read it as not direct (`peer_is_direct`, an
+/// authenticated UDP adjacency), so a provider reachable only by a
+/// `connect_via` session was reported `ProviderNotDirect` and protected calls
+/// to it never left (the CLI's protected-workflow tests).
 #[tokio::test]
-async fn a_relayed_session_is_not_direct() {
+async fn a_routed_end_to_end_session_is_direct() {
     let a = org_a();
     let (mesh, identity, dir) = mesh_with_authority("plan-relayed", Some(&a)).await;
     let p1 = EntityKeypair::generate();
@@ -575,7 +577,7 @@ async fn a_relayed_session_is_not_direct() {
     } else {
         (&p2, &p1)
     };
-    // The lower provider is pinned and live, but only through a relay.
+    // The lower provider is pinned and live through a routed session only.
     mesh.node()
         .test_pin_peer_entity(lower.entity_id().node_id(), lower.entity_id().clone());
     mesh.node()
@@ -587,12 +589,19 @@ async fn a_relayed_session_is_not_direct() {
         .authorized_candidates(&cap("nrpc:internal.reindex"))
         .expect("authority decision");
     assert_eq!(&candidates[0].provider, lower.entity_id());
-    assert!(!candidates[0].direct, "a relayed session is not direct");
+    assert!(
+        candidates[0].direct,
+        "a routed end-to-end session is a session with the provider"
+    );
     assert!(candidates[1].direct);
     let intent = client
         .plan("internal.reindex", 0)
-        .expect("the directly connected provider is reachable");
-    assert_eq!(&intent.provider, higher.entity_id());
+        .expect("the routed provider is reachable");
+    assert_eq!(
+        &intent.provider,
+        lower.entity_id(),
+        "first in order, as before the review fix"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
