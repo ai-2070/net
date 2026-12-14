@@ -386,8 +386,8 @@ impl Net {
     ///     backpressure_mode: One of "drop_newest", "drop_oldest", "fail_producer"
     ///     redis_url: Redis connection URL (e.g., "redis://localhost:6379")
     ///     redis_prefix: Stream key prefix (default: "net")
-    ///     redis_pipeline_size: Maximum commands per pipeline; a batch is one atomic pipeline, never split, so a batch max size above this is refused (default: unbounded)
-    ///     redis_pool_size: Number of Redis connections; each shard keeps to one (default: 1)
+    ///     redis_pipeline_size: Maximum commands per pipeline; a batch is one atomic pipeline, never split, so a batch max size above this is refused (default: 1,000,000, the largest batch size allowed)
+    ///     redis_pool_size: Number of Redis connections, at most 256; each shard keeps to one (default: 1)
     ///     redis_connect_timeout_ms: Connection timeout in milliseconds (default: 5000)
     ///     redis_command_timeout_ms: Command timeout in milliseconds (default: 1000)
     ///     redis_max_stream_len: Maximum stream length, unlimited if not set

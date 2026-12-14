@@ -100,6 +100,18 @@ pub struct RedisAdapter {
 impl RedisAdapter {
     /// Create a new Redis adapter.
     pub fn new(config: RedisAdapterConfig) -> Result<Self, AdapterError> {
+        // Checked here too: an adapter built directly, without
+        // `EventBusConfig::validate`, would otherwise try to allocate and
+        // open whatever `pool_size` says at `init`.
+        if let Some(pool) = config
+            .pool_size
+            .filter(|&p| p > RedisAdapterConfig::MAX_POOL_SIZE)
+        {
+            return Err(AdapterError::Fatal(format!(
+                "redis pool_size {pool} exceeds the maximum of {}",
+                RedisAdapterConfig::MAX_POOL_SIZE
+            )));
+        }
         let client = Client::open(config.url.as_str())
             .map_err(|e| AdapterError::Connection(e.to_string()))?;
 
@@ -721,6 +733,23 @@ mod tests {
     /// BACK-07: the adapter opened the default connection manager, which
     /// ignored `connect_timeout` and failed commands at its own 500 ms
     /// response timeout, well inside a longer `command_timeout`.
+    /// BACK-07 (review): `pool_size` had no upper bound, so a value such as
+    /// `usize::MAX` reached `Vec::with_capacity` at `init` and panicked.
+    #[test]
+    fn a_pool_beyond_the_maximum_is_refused() {
+        let at = |pool| RedisAdapterConfig::new("redis://127.0.0.1:1").with_pool_size(pool);
+        let max = RedisAdapterConfig::MAX_POOL_SIZE;
+        assert!(at(max).validate().is_ok());
+        assert!(RedisAdapter::new(at(max)).is_ok());
+        for pool in [max + 1, usize::MAX] {
+            assert!(at(pool).validate().is_err(), "{pool}");
+            assert!(
+                matches!(RedisAdapter::new(at(pool)), Err(AdapterError::Fatal(_))),
+                "{pool}"
+            );
+        }
+    }
+
     #[test]
     fn the_configured_timeouts_reach_the_connection_manager() {
         let adapter = RedisAdapter::new(

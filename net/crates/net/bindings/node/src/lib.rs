@@ -201,9 +201,11 @@ pub struct RedisOptions {
     pub prefix: Option<String>,
     /// Maximum commands per pipeline. A batch is one atomic pipeline and is
     /// never split: a batch max size above this is refused at configuration.
-    /// Unbounded by default.
+    /// Default: 1,000,000, the largest batch size allowed, so no tighter
+    /// than any valid batch.
     pub pipeline_size: Option<u32>,
-    /// Number of Redis connections; each shard keeps to one (default: 1)
+    /// Number of Redis connections, at most 256; each shard keeps to one
+    /// (default: 1)
     pub pool_size: Option<u32>,
     /// Connection timeout in milliseconds (default: 5000)
     pub connect_timeout_ms: Option<u32>,

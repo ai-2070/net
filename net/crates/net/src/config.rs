@@ -444,7 +444,8 @@ pub struct RedisAdapterConfig {
     pub pipeline_size: usize,
 
     /// Number of Redis connections. Each shard always uses the same one,
-    /// so a shard's writes stay in order.
+    /// so a shard's writes stay in order. At most
+    /// [`Self::MAX_POOL_SIZE`].
     /// Default: one connection shared by every shard.
     pub pool_size: Option<usize>,
 
@@ -464,6 +465,11 @@ pub struct RedisAdapterConfig {
 
 #[cfg(feature = "redis")]
 impl RedisAdapterConfig {
+    /// The largest `pool_size` accepted. Each connection is opened and
+    /// tested at startup, and a shard keeps to one connection, so a larger
+    /// pool only costs connections.
+    pub const MAX_POOL_SIZE: usize = 256;
+
     /// Create a new Redis adapter configuration.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -531,6 +537,12 @@ impl RedisAdapterConfig {
             return Err(ConfigError::InvalidValue(
                 "redis pool_size must be > 0".into(),
             ));
+        }
+        if let Some(pool) = self.pool_size.filter(|&p| p > Self::MAX_POOL_SIZE) {
+            return Err(ConfigError::InvalidValue(format!(
+                "redis pool_size {pool} exceeds the maximum of {}",
+                Self::MAX_POOL_SIZE
+            )));
         }
         if self.connect_timeout.is_zero() {
             return Err(ConfigError::InvalidValue(
