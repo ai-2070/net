@@ -3137,8 +3137,7 @@ impl CapabilityFilter {
     /// `views()` body becomes a tag-set scan and this matcher
     /// keeps working without further changes.
     pub fn matches(&self, caps: &CapabilitySet) -> bool {
-        use crate::adapter::net::behavior::tag::{AxisSeparator, TaxonomyAxis};
-        use crate::adapter::net::behavior::tag_codec::gpu_vendor_str;
+        use crate::adapter::net::behavior::tag::TaxonomyAxis;
 
         // Check tags (all required tags must be present)
         for tag in &self.require_tags {
@@ -3182,14 +3181,20 @@ impl CapabilityFilter {
         }
 
         if let Some(vendor) = self.gpu_vendor {
-            // O(1) HashSet probe for `hardware.gpu.vendor=<vendor>`.
-            let expected = Tag::AxisValue {
-                axis: TaxonomyAxis::Hardware,
-                key: "gpu.vendor".to_string(),
-                value: gpu_vendor_str(vendor).to_string(),
-                separator: AxisSeparator::Eq,
-            };
-            if !caps.tags.contains(&expected) {
+            // SCODE-03: the vendor the decoded projection reports, not an
+            // exact `hardware.gpu.vendor=<v>` tag probe. The encoder omits
+            // `Unknown` (the decoder restores it as the default), and a
+            // colon-separated vendor tag decodes the same as `=`; the
+            // probe missed both, so a GPU the projection and folded
+            // discovery call `Unknown` (or `nvidia`) failed
+            // `with_gpu_vendor` for exactly that vendor.
+            let decoded = caps
+                .axis_value(TaxonomyAxis::Hardware, "gpu.vendor")
+                .map_or(
+                    GpuVendor::Unknown,
+                    crate::adapter::net::behavior::tag_codec::gpu_vendor_from_str,
+                );
+            if !caps.has_gpu() || decoded != vendor {
                 return false;
             }
         }
@@ -3427,6 +3432,47 @@ mod tests {
             );
             assert!(!CapabilityFilter::new().with_min_memory(65).matches(&caps));
         }
+    }
+
+    /// SCODE-03: the vendor filter accepts what the projection decodes —
+    /// a GPU whose vendor the encoder omitted (`Unknown`) and a
+    /// colon-separated vendor tag.
+    #[test]
+    fn gpu_vendor_filter_accepts_codec_equivalent_advertisements() {
+        use super::*;
+        let unknown =
+            CapabilitySet::new().with_hardware(HardwareCapabilities::new().with_gpu(GpuInfo::new(
+                GpuVendor::Unknown,
+                "Generic GPU",
+                8,
+            )));
+        assert_eq!(
+            unknown.views().hardware().gpu_vendor(),
+            Some(GpuVendor::Unknown)
+        );
+        assert!(CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Unknown)
+            .matches(&unknown));
+        assert!(!CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Nvidia)
+            .matches(&unknown));
+
+        let mut colon = CapabilitySet::new();
+        for tag in ["hardware.gpu", "hardware.gpu.vendor:nvidia"] {
+            colon.tags.insert(Tag::parse(tag).unwrap());
+        }
+        assert_eq!(
+            colon.views().hardware().gpu_vendor(),
+            Some(GpuVendor::Nvidia)
+        );
+        assert!(CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Nvidia)
+            .matches(&colon));
+
+        // No GPU at all still fails, even for `Unknown`.
+        assert!(!CapabilityFilter::new()
+            .with_gpu_vendor(GpuVendor::Unknown)
+            .matches(&CapabilitySet::new()));
     }
 
     /// A `NaN` placement weight must not survive into a requirement.

@@ -179,7 +179,7 @@ pub(crate) fn gpu_vendor_str(v: GpuVendor) -> &'static str {
 /// Inverse of [`gpu_vendor_str`]. Unknown spellings parse as
 /// `GpuVendor::Unknown` (forward-compat: a newer peer's vendor
 /// string shouldn't fault our parser).
-fn gpu_vendor_from_str(s: &str) -> GpuVendor {
+pub(crate) fn gpu_vendor_from_str(s: &str) -> GpuVendor {
     match s {
         "nvidia" => GpuVendor::Nvidia,
         "amd" => GpuVendor::Amd,
