@@ -32,7 +32,7 @@ use crate::adapter::net::state::snapshot::StateSnapshot;
 /// closure can't stall other daemons that happen to hash to the
 /// same shard.
 pub struct DaemonRegistry {
-    daemons: DashMap<u64, Arc<Mutex<DaemonHost>>>,
+    daemons: DashMap<u64, Slot>,
     /// Optional observer hook. When set, every successful
     /// register / replace / unregister fires
     /// [`DaemonLifecycleObserver::observe`] inside the
@@ -45,6 +45,26 @@ pub struct DaemonRegistry {
     /// path is uncontended, write path (install / replace
     /// observer) is rare.
     observer: RwLock<Option<Arc<dyn DaemonLifecycleObserver>>>,
+}
+
+/// One registered daemon: its host, and its name as read when it was
+/// registered. The name is kept outside the host's mutex so lifecycle
+/// events can carry it without locking a host that may be busy (or
+/// held by the caller, inside a `with_host` closure).
+#[derive(Clone)]
+struct Slot {
+    host: Arc<Mutex<DaemonHost>>,
+    name: Arc<str>,
+}
+
+impl Slot {
+    fn new(host: DaemonHost) -> Self {
+        let name = Arc::from(host.name());
+        Self {
+            host: Arc::new(Mutex::new(host)),
+            name,
+        }
+    }
 }
 
 impl DaemonRegistry {
@@ -97,7 +117,7 @@ impl DaemonRegistry {
                 origin_hash
             ))),
             dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(Arc::new(Mutex::new(host)));
+                entry.insert(Slot::new(host));
                 self.fire(DaemonLifecycleEvent::Registered {
                     id: origin_hash,
                     name,
@@ -152,23 +172,14 @@ impl DaemonRegistry {
         // DaemonLifecycleObserver that pairs Registered/Unregistered
         // (operator audit log, MeshOS dashboard) leaking one entry
         // per node-failure-recovery cycle.
-        let prior = self.daemons.insert(origin_hash, Arc::new(Mutex::new(host)));
-        if let Some(prior_arc) = prior {
-            // Non-blocking name read — same posture as
-            // `unregister`. The prior host could be locked by a
-            // same-origin re-entrant caller (e.g. a daemon whose
-            // `process` triggers a `replace` for its own origin
-            // via an indirect path); blocking here would
-            // self-deadlock. The name is operator-facing
-            // observability only — falling back to an empty
-            // string under contention is acceptable.
-            let prior_name = prior_arc
-                .try_lock()
-                .map(|h| h.name().to_string())
-                .unwrap_or_default();
+        let prior = self.daemons.insert(origin_hash, Slot::new(host));
+        if let Some(prior) = prior {
+            // The prior name was recorded at registration, so a
+            // prior host that is locked (a same-origin re-entrant
+            // caller) does not blank it.
             self.fire(DaemonLifecycleEvent::Unregistered {
                 id: origin_hash,
-                name: prior_name,
+                name: prior.name.to_string(),
                 at: Instant::now(),
             });
         }
@@ -211,24 +222,14 @@ impl DaemonRegistry {
     /// final `Arc` drops) — this is the same residual hazard
     /// [`Self::replace`] documents.
     pub fn unregister(&self, origin_hash: u64) -> Result<(), DaemonError> {
-        // Clone the host Arc out of the map (releasing the
-        // shard lock), then remove the slot, then try a
-        // best-effort name read. `try_lock` (not blocking
-        // `lock`) is load-bearing: this method can be called
-        // from inside a `with_host` closure on the same id,
-        // and that closure holds the inner Mutex — a blocking
-        // `lock` here would deadlock that case. When `try_lock`
-        // fails, observers see an empty name; they correlate by
-        // id with the prior `Registered` event.
-        let arc = self.get_arc(origin_hash);
-        self.daemons
+        // Never touches the host's mutex: this can run inside a
+        // `with_host` closure on the same id, which holds it. The
+        // name comes from the slot, recorded at registration.
+        let (_, slot) = self
+            .daemons
             .remove(&origin_hash)
-            .map(|_| ())
             .ok_or(DaemonError::NotFound(origin_hash))?;
-        let name = arc
-            .as_ref()
-            .and_then(|a| a.try_lock().map(|h| h.name().to_string()))
-            .unwrap_or_default();
+        let name = slot.name.to_string();
         self.fire(DaemonLifecycleEvent::Unregistered {
             id: origin_hash,
             name,
@@ -254,10 +255,14 @@ impl DaemonRegistry {
     /// before this).
     ///
     /// Does not unregister the daemon; call [`Self::unregister`] too
-    /// if the host should go. Like `unregister`, never blocks on the
+    /// if the host should go. Like `unregister`, never touches the
     /// host's mutex (safe inside a [`Self::with_host`] closure on the
-    /// same id): the name is read with `try_lock` and is empty when
-    /// the host is busy, so observers correlate by id.
+    /// same id); the event carries the name recorded at registration.
+    ///
+    /// Like `unregister`, this acts on whatever daemon is registered
+    /// at `origin_hash` when it runs: the API names an id, not an
+    /// incarnation. A supervisor that may `replace` a daemon it is
+    /// also reporting serializes those decisions itself.
     ///
     /// Returns `DaemonError::NotFound` if no daemon with this
     /// `origin_hash` is registered; nothing is fired then.
@@ -266,13 +271,15 @@ impl DaemonRegistry {
         origin_hash: u64,
         reason: impl Into<String>,
     ) -> Result<(), DaemonError> {
-        let arc = self
-            .get_arc(origin_hash)
+        // BUG_AUDIT_2026_11_14 GANG-11 review: the name used to be
+        // read with `try_lock` and was empty when the host was busy;
+        // the scheduler bridge keys tasks by the full `{id, name}`,
+        // so such a crash failed no task and released no claim.
+        let name = self
+            .daemons
+            .get(&origin_hash)
+            .map(|slot| slot.name.to_string())
             .ok_or(DaemonError::NotFound(origin_hash))?;
-        let name = arc
-            .try_lock()
-            .map(|h| h.name().to_string())
-            .unwrap_or_default();
         self.fire(DaemonLifecycleEvent::Crashed {
             id: origin_hash,
             name,
@@ -288,7 +295,9 @@ impl DaemonRegistry {
     /// point of wrapping the host in an `Arc`. Internal helper;
     /// the public accessors below build on it.
     fn get_arc(&self, origin_hash: u64) -> Option<Arc<Mutex<DaemonHost>>> {
-        self.daemons.get(&origin_hash).map(|e| e.value().clone())
+        self.daemons
+            .get(&origin_hash)
+            .map(|e| e.value().host.clone())
     }
 
     /// Fail-fast guard against swap/unregister races. Called by every public
@@ -408,20 +417,11 @@ impl DaemonRegistry {
 
     /// List all registered daemon origin hashes and names.
     pub fn list(&self) -> Vec<(u64, String)> {
-        // Snapshot `(origin_hash, Arc<Mutex<Host>>)` under each
-        // shard read lock, then drop the Ref before locking the
-        // inner Mutex for `name()`. Keeps shard lock hold time
-        // bounded to a Vec push per entry.
-        let arcs: Vec<(u64, Arc<Mutex<DaemonHost>>)> = self
-            .daemons
+        // The names are recorded beside each host, so no host mutex is
+        // taken.
+        self.daemons
             .iter()
-            .map(|entry| (*entry.key(), entry.value().clone()))
-            .collect();
-        arcs.into_iter()
-            .map(|(origin, arc)| {
-                let host = arc.lock();
-                (origin, host.name().to_string())
-            })
+            .map(|entry| (*entry.key(), entry.value().name.to_string()))
             .collect()
     }
 
@@ -957,6 +957,44 @@ mod tests {
             "deliver after replace must reach NEW host without Stale, got {:?}",
             result,
         );
+    }
+
+    /// GANG-11 review: a crash reported, or an unregister, while the
+    /// host's mutex is held (inside a `with_host` closure on the same
+    /// id) still carries the daemon's name, so consumers keyed by
+    /// `{id, name}` (the scheduler bridge) match it.
+    #[test]
+    fn lifecycle_events_carry_the_name_while_the_host_is_busy() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<DaemonLifecycleEvent>>);
+        impl DaemonLifecycleObserver for Recorder {
+            fn observe(&self, event: DaemonLifecycleEvent) {
+                self.0.lock().push(event);
+            }
+        }
+        let reg = DaemonRegistry::new();
+        let host = make_host(NoopDaemon);
+        let origin = host.origin_hash();
+        reg.register(host).unwrap();
+        let rec = Arc::new(Recorder::default());
+        reg.set_lifecycle_observer(Some(rec.clone()));
+
+        reg.with_host(origin, |_host| {
+            reg.report_crashed(origin, "fatal").unwrap();
+            reg.unregister(origin).unwrap();
+        })
+        .unwrap();
+        let names: Vec<String> = rec
+            .0
+            .lock()
+            .iter()
+            .map(|e| match e {
+                DaemonLifecycleEvent::Crashed { name, .. }
+                | DaemonLifecycleEvent::Unregistered { name, .. } => name.clone(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, vec!["noop".to_string(), "noop".to_string()]);
     }
 
     /// BUG_AUDIT_2026_11_14 GANG-11: a process error is not a crash by
