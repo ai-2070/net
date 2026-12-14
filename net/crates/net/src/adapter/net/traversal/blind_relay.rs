@@ -918,6 +918,10 @@ struct Shared {
     next_tunnel: AtomicU64,
     /// Test seam: drop every UDP datagram (a network that blocks UDP).
     udp_blocked: std::sync::atomic::AtomicBool,
+    /// Test seam: drop only UDP REGISTER requests (UDP answers HELLO, then
+    /// loses the signed proof), forcing the client's mid-registration TCP
+    /// fallback (NAT-05).
+    udp_drop_registers: std::sync::atomic::AtomicBool,
 }
 
 impl BlindRelay {
@@ -958,6 +962,7 @@ impl BlindRelay {
                             tunnels: Mutex::new(HashMap::new()),
                             next_tunnel: AtomicU64::new(0),
                             udp_blocked: std::sync::atomic::AtomicBool::new(false),
+                            udp_drop_registers: std::sync::atomic::AtomicBool::new(false),
                         }),
                         listener,
                     });
@@ -983,6 +988,15 @@ impl BlindRelay {
     #[doc(hidden)]
     pub fn block_udp_for_test(&self, blocked: bool) {
         self.shared.udp_blocked.store(blocked, Ordering::Relaxed);
+    }
+
+    /// Test seam: while set, the relay drops UDP REGISTER requests only;
+    /// HELLO is still answered over UDP.
+    #[doc(hidden)]
+    pub fn drop_udp_registers_for_test(&self, drop: bool) {
+        self.shared
+            .udp_drop_registers
+            .store(drop, Ordering::Relaxed);
     }
 
     /// Serve until the task is dropped/aborted.
@@ -1011,6 +1025,11 @@ impl BlindRelay {
             if is_tunnel_endpoint(&from) || shared.udp_blocked.load(Ordering::Relaxed) {
                 continue;
             }
+            if shared.udp_drop_registers.load(Ordering::Relaxed)
+                && matches!(Message::decode(&buf[..n]), Some(Message::Register { .. }))
+            {
+                continue;
+            }
             if let Action::Send { to, bytes } = shared.core.handle(from, &buf[..n], unix_now(), now)
             {
                 shared.deliver(to, bytes).await;
@@ -1019,8 +1038,20 @@ impl BlindRelay {
     }
 
     async fn serve_tcp(&self) {
+        // Accepted connections (splices, joiners, tunnels) are owned by this
+        // future, not detached: dropping `run()` drops the set, which aborts
+        // every connection task (NAT-07). Detached tasks held `Arc`s on the
+        // relay state and socket, so a cancelled relay kept forwarding over
+        // its live tunnels and kept the UDP port bound.
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let stream = match self.listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = self.listener.accept() => accepted,
+                // Reap finished connection tasks so the set stays bounded by
+                // the live ones.
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            };
+            let stream = match accepted {
                 Ok((stream, _)) => stream,
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1037,7 +1068,7 @@ impl BlindRelay {
                 continue;
             };
             let shared = self.shared.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let _permit = permit;
                 shared.serve_stream(stream).await;
             });
@@ -1261,6 +1292,14 @@ pub type TunnelIngress = tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>;
 /// The receiving end of [`TunnelIngress`].
 pub type TunnelIngressRx = tokio::sync::mpsc::Receiver<(Vec<u8>, SocketAddr)>;
 
+/// Which path carried a request to the relay. The relay observes a different
+/// endpoint on each (the node's UDP tuple, or the tunnel's synthetic one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayPath {
+    Udp,
+    Tunnel,
+}
+
 /// A mesh node's handle on one relay. Requests go out on the node's own mesh
 /// socket (so a device's registration holds the same NAT mapping its relayed
 /// traffic uses); the node's receive loop hands relay control replies to
@@ -1338,24 +1377,79 @@ impl RelayClient {
         request: &Message,
         accept: impl Fn(&Message) -> Option<R>,
     ) -> Result<R, RelayError> {
+        self.exchange_path(request, accept)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// [`Self::exchange`], also reporting the path that carried the answered
+    /// request.
+    async fn exchange_path<R>(
+        &self,
+        request: &Message,
+        accept: impl Fn(&Message) -> Option<R>,
+    ) -> Result<(R, RelayPath), RelayError> {
         let mut replies = self.replies.lock().await;
         while replies.try_recv().is_ok() {}
         let bytes = request.encode();
         if let Some(tx) = self.tunnels.tunnel_sender(self.relay) {
-            return self
+            match self
                 .attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
-                .await;
+                .await
+            {
+                // The tunnel's stream ended but its sender is still mapped
+                // (its task has not removed it yet): forget it and take
+                // the ordinary UDP-then-new-tunnel path (NAT-05 review).
+                Err(RelayError::Closed) => self.tunnels.remove_if(self.relay, &tx),
+                answered => return answered.map(|reply| (reply, RelayPath::Tunnel)),
+            }
         }
         match self
             .attempts(&mut replies, &bytes, None, RELAY_UDP_ATTEMPTS, &accept)
             .await
         {
             Err(RelayError::Timeout) => {}
-            answered => return answered,
+            answered => return answered.map(|reply| (reply, RelayPath::Udp)),
         }
         let tx = self.open_tunnel().await?;
         self.attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
             .await
+            .map(|reply| (reply, RelayPath::Tunnel))
+    }
+
+    /// One exchange pinned to `path`, with no fallback. `Timeout` when the
+    /// path gets no answer, or is no longer the node's path to this relay.
+    async fn exchange_on<R>(
+        &self,
+        request: &Message,
+        path: RelayPath,
+        accept: impl Fn(&Message) -> Option<R>,
+    ) -> Result<R, RelayError> {
+        let mut replies = self.replies.lock().await;
+        while replies.try_recv().is_ok() {}
+        let bytes = request.encode();
+        match (path, self.tunnels.tunnel_sender(self.relay)) {
+            (RelayPath::Tunnel, Some(tx)) => {
+                match self
+                    .attempts(&mut replies, &bytes, Some(&tx), RELAY_ATTEMPTS, &accept)
+                    .await
+                {
+                    // The tunnel closed between the challenge and this
+                    // request: the path is gone, which the caller treats
+                    // as a path change and restarts on (NAT-05 review).
+                    Err(RelayError::Closed) => {
+                        self.tunnels.remove_if(self.relay, &tx);
+                        Err(RelayError::Timeout)
+                    }
+                    other => other,
+                }
+            }
+            (RelayPath::Udp, None) => {
+                self.attempts(&mut replies, &bytes, None, RELAY_UDP_ATTEMPTS, &accept)
+                    .await
+            }
+            _ => Err(RelayError::Timeout),
+        }
     }
 
     /// Open (or reuse) the TCP tunnel to this relay: `[TUNNEL][0; 16]`, one
@@ -1462,20 +1556,51 @@ impl RelayClient {
         let hello = Message::Hello {
             entity: keypair.entity_id().clone(),
         };
-        let (nonce, observed) = self
-            .exchange(&hello, |m| match m {
-                Message::Challenge { nonce, observed } => Some((*nonce, *observed)),
-                _ => None,
-            })
-            .await?;
         let expected = registration_id(keypair.entity_id());
-        self.exchange(&sign_register(keypair, nonce, observed), |m| match m {
-            Message::Registered { id, ttl_secs } if *id == expected => {
-                Some((*id, Duration::from_secs(u64::from(*ttl_secs))))
+        // The signed proof binds the endpoint the relay observed the HELLO
+        // from, so REGISTER must travel the same path. Resending it over a
+        // tunnel opened after UDP lost it presented a UDP-bound proof from
+        // the tunnel endpoint, which the relay refuses as BadProof every
+        // time (NAT-05). When the path changes, the challenge restarts on
+        // the new one. The path changes at most once (UDP to the tunnel),
+        // so two rounds cover it; a third covers a tunnel that dropped
+        // between the two requests.
+        for _ in 0..3 {
+            let ((nonce, observed), path) = self
+                .exchange_path(&hello, |m| match m {
+                    Message::Challenge { nonce, observed } => Some((*nonce, *observed)),
+                    _ => None,
+                })
+                .await?;
+            let registered = self
+                .exchange_on(
+                    &sign_register(keypair, nonce, observed),
+                    path,
+                    |m| match m {
+                        Message::Registered { id, ttl_secs } if *id == expected => {
+                            Some((*id, Duration::from_secs(u64::from(*ttl_secs))))
+                        }
+                        _ => None,
+                    },
+                )
+                .await;
+            match registered {
+                Err(RelayError::Timeout) => match (path, self.tunneled()) {
+                    // UDP answered HELLO but lost REGISTER: move to the
+                    // tunnel, and re-run the challenge on it.
+                    (RelayPath::Udp, false) => {
+                        self.open_tunnel().await?;
+                    }
+                    // A live tunnel that did not answer is a real timeout.
+                    (RelayPath::Tunnel, true) => return Err(RelayError::Timeout),
+                    // The path changed under us (a tunnel opened or closed
+                    // concurrently): restart the challenge on the new one.
+                    _ => {}
+                },
+                done => return done,
             }
-            _ => None,
-        })
-        .await
+        }
+        Err(RelayError::Timeout)
     }
 
     /// Open a channel to registration `id`; the relayed endpoint to use.
@@ -2431,5 +2556,94 @@ mod tests {
         assert_eq!(&buf, b"to device");
         assert_eq!(core.stats().splices_opened.load(Ordering::Relaxed), 1);
         task.abort();
+    }
+
+    /// NAT-05: UDP answers HELLO, then loses REGISTER. The client fell back
+    /// to the tunnel and resent the same signed proof, which binds the UDP
+    /// endpoint the relay observed, so the relay refused it as BadProof
+    /// every time. The challenge now restarts on the tunnel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_registration_whose_proof_udp_lost_completes_over_the_tunnel() {
+        let relay = Arc::new(
+            BlindRelay::bind("127.0.0.1:0".parse().unwrap(), RelayConfig::default())
+                .await
+                .unwrap(),
+        );
+        relay.drop_udp_registers_for_test(true);
+        let relay_addr = relay.local_addr().unwrap();
+        let core = relay.core().clone();
+        let relay_task = tokio::spawn({
+            let relay = relay.clone();
+            async move { relay.run().await }
+        });
+        let device = mesh_node().await;
+        device.start();
+
+        let registration =
+            tokio::time::timeout(Duration::from_secs(30), device.relay_register(relay_addr))
+                .await
+                .expect("no hang")
+                .expect("registration must complete over the tunnel, not fail BadProof");
+        assert_eq!(registration.id(), registration_id(device.entity_id()));
+        assert!(device.relay_tunneled(relay_addr));
+        assert_eq!(core.stats().tunnels_opened.load(Ordering::Relaxed), 1);
+        drop(registration);
+        relay_task.abort();
+    }
+
+    /// NAT-05 review: a tunnel whose stream has ended can still be mapped
+    /// for a moment (its task removes it after). An exchange that found
+    /// it failed `Closed` and aborted registration instead of moving on.
+    /// The dead tunnel is now forgotten and the exchange falls back to
+    /// UDP (here answered), as with no tunnel at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tunnel_that_already_closed_does_not_abort_registration() {
+        let (relay_addr, _core, relay_task) = live_relay(RelayConfig::default()).await;
+        let device = mesh_node().await;
+        device.start();
+        let (dead, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        drop(receiver);
+        device.relay_tunnels_for_test().install(relay_addr, dead);
+
+        let registration =
+            tokio::time::timeout(Duration::from_secs(30), device.relay_register(relay_addr))
+                .await
+                .expect("no hang")
+                .expect("a dead tunnel must not fail the registration with Closed");
+        assert_eq!(registration.id(), registration_id(device.entity_id()));
+        assert!(
+            !device.relay_tunneled(relay_addr),
+            "the dead tunnel is forgotten; UDP answered"
+        );
+        drop(registration);
+        relay_task.abort();
+    }
+
+    /// NAT-07: accepted TCP connections were detached tasks holding the
+    /// relay's state and socket, so cancelling `run()` left established
+    /// tunnels forwarding. They are now owned by `run()` and end with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_the_relay_ends_its_accepted_tunnels() {
+        let (relay_addr, core, relay_task) = live_relay(RelayConfig::default()).await;
+        let mut tunnel = TcpStream::connect(relay_addr).await.unwrap();
+        let mut preamble = [0u8; splice::PREAMBLE_LEN];
+        preamble[0] = splice::TUNNEL;
+        tunnel.write_all(&preamble).await.unwrap();
+        let mut status = [0u8; 1];
+        tunnel.read_exact(&mut status).await.unwrap();
+        assert_eq!(status[0], splice::OK);
+        assert_eq!(core.stats().tunnels_opened.load(Ordering::Relaxed), 1);
+
+        relay_task.abort();
+        let _ = relay_task.await;
+
+        // The tunnel's server side is gone: the stream ends (EOF or reset)
+        // promptly, instead of living until `channel_idle`.
+        let mut buf = [0u8; 16];
+        let ended = tokio::time::timeout(Duration::from_secs(5), tunnel.read(&mut buf)).await;
+        assert!(
+            matches!(ended, Ok(Ok(0)) | Ok(Err(_))),
+            "an accepted tunnel must not outlive the cancelled relay: {ended:?}",
+        );
     }
 }

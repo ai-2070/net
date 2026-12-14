@@ -158,7 +158,12 @@ impl ActionDispatcher for LoggingDispatcher {
 pub struct ExecutorStats {
     /// Total actions admitted + successfully dispatched.
     pub dispatched: AtomicU64,
-    /// Total actions admitted but failed in dispatch (no retry).
+    /// Total actions that ended without being dispatched for a reason
+    /// other than a gate (gates count in `gated`): a dispatch error
+    /// without a retry, an exhausted defer or retry budget, a deferred
+    /// action cancelled when the input closed (MOS-02), and an action
+    /// superseded by the desired state or the maintenance hold before
+    /// dispatch (MOS-10, MOS-07).
     pub failed: AtomicU64,
     /// Total actions deferred via `AdmissionResult::Defer`.
     /// Re-admits count here each time, so a flapping action
@@ -190,6 +195,32 @@ impl ExecutorStats {
     fn inc(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Feedback from the executor to the event loop: actions the
+/// executor ended without applying (gated, failed without a retry,
+/// out of defer or retry budget, cancelled at close). The loop
+/// committed suppression state for some of them when it handed them
+/// over, and rolls that back when it drains this (MOS-04). Shared
+/// between the two halves by the runtime; see
+/// [`ActionExecutor::with_unapplied_feedback`].
+pub type UnappliedActions = Arc<Mutex<Vec<PendingAction>>>;
+
+/// The event loop's current desired state and maintenance hold,
+/// republished whenever either changes, so the executor can drop a
+/// queued or deferred action they have since withdrawn (MOS-10, MOS-07
+/// review). See [`ActionExecutor::with_desired_view`].
+pub type DesiredView = Arc<arc_swap::ArcSwap<super::state::IntentView>>;
+
+/// Whether the event loop commits suppression state for `action` at
+/// handoff, so its failure has to be fed back.
+fn carries_suppression(action: &MeshOsAction) -> bool {
+    matches!(
+        action,
+        MeshOsAction::MarkAvoid { .. }
+            | MeshOsAction::ApplyBackoff { .. }
+            | MeshOsAction::RequestEviction { .. }
+    )
 }
 
 /// Internal heap entry — `Reverse<Instant>` so the smallest
@@ -254,6 +285,13 @@ pub struct ActionExecutor<D: ActionDispatcher> {
     /// counter, loop-recorded failures would collide with
     /// executor-recorded ones at the SDK dedup gate.
     failure_seq: Arc<AtomicU64>,
+    /// Orders failure records across the executor's and the loop's
+    /// writers: each allocates its sequence, appends to the chain and
+    /// pushes to the ring under this lock, so both grow in sequence
+    /// order (MOS-11) while the ring itself is write-locked only for
+    /// the push, never across the appender's I/O. Shared with the loop
+    /// through [`Self::failure_order_handle`].
+    failure_order: Arc<Mutex<()>>,
     /// Failure chain appender. Production deployments wire a
     /// `TypedRedexFile<FailureRecord>` here so the failure
     /// ring's bounded history extends to cluster-lifetime
@@ -267,6 +305,13 @@ pub struct ActionExecutor<D: ActionDispatcher> {
     /// Defaults to [`NoOpActionChainAppender`] — a real
     /// appender wires only when a chain consumer is set up.
     chain_appender: Arc<dyn ActionChainAppender>,
+    /// Where actions that ended unapplied are reported back to the
+    /// loop. `None` (the default) reports nothing.
+    unapplied: Option<UnappliedActions>,
+    /// The loop's desired state and this node's id, for revalidating
+    /// deferred actions before their retry. `None` (the default)
+    /// retries them as they were.
+    desired: Option<(DesiredView, super::event::NodeId)>,
 }
 
 impl<D: ActionDispatcher> ActionExecutor<D> {
@@ -287,9 +332,60 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                 RECENT_FAILURES_CAPACITY,
             ))),
             failure_seq: Arc::new(AtomicU64::new(0)),
+            failure_order: Arc::new(Mutex::new(())),
             failure_appender: super::failure_chain::no_op_arc(),
             stats: Arc::new(ExecutorStats::default()),
             chain_appender: Arc::new(NoOpActionChainAppender),
+            unapplied: None,
+            desired: None,
+        }
+    }
+
+    /// Revalidate each deferred action against `desired` (the event
+    /// loop's view, given to
+    /// [`MeshOsLoop::with_desired_view`](super::event_loop::MeshOsLoop::with_desired_view);
+    /// the runtime wires both) before its retry. An action the
+    /// desired state now contradicts — a start for a daemon whose
+    /// intent here became `Stop` or whose pin moved away, a stop for
+    /// one that became `Run`, a pull or drop for a chain whose local
+    /// intent flipped — is not dispatched; it ends as a recorded
+    /// failure.
+    pub fn with_desired_view(
+        mut self,
+        desired: DesiredView,
+        this_node: super::event::NodeId,
+    ) -> Self {
+        self.desired = Some((desired, this_node));
+        self
+    }
+
+    /// Whether the desired state now contradicts a deferred action
+    /// (MOS-10).
+    fn superseded(&self, action: &MeshOsAction) -> bool {
+        self.desired
+            .as_ref()
+            .is_some_and(|(view, this_node)| view.load().supersedes(action, *this_node))
+    }
+
+    /// Report actions that end without being applied (gated, failed
+    /// without a retry, out of defer or retry budget, cancelled at
+    /// close) into `unapplied`, for the event loop to roll back the
+    /// suppression state it committed at handoff. Give the same
+    /// handle to
+    /// [`MeshOsLoop::with_executor_unapplied`](super::event_loop::MeshOsLoop::with_executor_unapplied);
+    /// the runtime does. Only actions that carry suppression state
+    /// (`MarkAvoid`, `ApplyBackoff`, `RequestEviction`) are reported.
+    pub fn with_unapplied_feedback(mut self, unapplied: UnappliedActions) -> Self {
+        self.unapplied = Some(unapplied);
+        self
+    }
+
+    /// Report `action` as ended without being applied (MOS-04).
+    fn note_unapplied(&self, action: &PendingAction) {
+        if let Some(unapplied) = self.unapplied.as_ref() {
+            if carries_suppression(&action.action) {
+                unapplied.lock().push(action.clone());
+            }
         }
     }
 
@@ -322,6 +418,14 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
     /// colliding `seq` values.
     pub fn failure_seq_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.failure_seq)
+    }
+
+    /// Clone the lock that orders failure records across the executor
+    /// and the loop. Give it to
+    /// [`MeshOsLoop::with_executor_failure_order`](super::event_loop::MeshOsLoop::with_executor_failure_order);
+    /// the runtime does.
+    pub fn failure_order_handle(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.failure_order)
     }
 
     /// Clone the shared failure-chain appender. The loop side
@@ -362,6 +466,10 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
     /// Drive the executor until either the action receiver
     /// closes (the loop dropped its sender) or the inner
     /// dispatcher panics. Returns the accumulated stats.
+    ///
+    /// Deferred actions still waiting for their retry when the
+    /// receiver closes are cancelled, each recorded as a failure
+    /// (MOS-02).
     #[expect(
         clippy::expect_used,
         reason = "tokio::select arm is gated on `next_deadline.is_some()` which means the prior `peek()` returned Some; pop() on the same heap must succeed"
@@ -381,11 +489,29 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             tokio::select! {
                 action = self.actions_rx.recv() => {
                     let Some(action) = action else { break };
+                    // MOS-07 review: an action queued before the
+                    // desired state or local maintenance changed is
+                    // checked too (a StartDaemon queued just before a
+                    // drain began would otherwise undo it).
+                    if self.superseded(&action.action) {
+                        self.drop_superseded(action);
+                        continue;
+                    }
                     self.handle_one(action).await;
                 }
                 _ = sleep_until_opt(next_deadline), if next_deadline.is_some() => {
                     // SAFETY: peek above returned Some.
                     let due = self.deferred.pop().expect("deferred heap non-empty");
+                    // BUG_AUDIT_2026_11_14 MOS-10: a deferred action is
+                    // checked against the current desired state before
+                    // its retry. It used to be dispatched as emitted, so
+                    // a start whose intent had since become Stop (or
+                    // whose pin had moved) still ran, and while the
+                    // daemon was Stopped reconcile had no stop to undo it.
+                    if self.superseded(&due.action.action) {
+                        self.drop_superseded(due.action);
+                        continue;
+                    }
                     self.handle_one_retry(due.action, due.defer_count).await;
                 }
                 _ = idle_tick.tick() => {
@@ -393,7 +519,49 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                 }
             }
         }
+        self.cancel_deferred_at_close();
         Arc::clone(&self.stats)
+    }
+
+    /// End a queued or deferred action the desired state or the
+    /// maintenance hold withdrew (MOS-10, MOS-07 review): not
+    /// dispatched, counted in `failed`, recorded on the failure ring and
+    /// the action chain.
+    fn drop_superseded(&mut self, action: PendingAction) {
+        ExecutorStats::inc(&self.stats.failed);
+        let reason = "superseded: the desired state or the maintenance hold changed \
+                      before the action was dispatched"
+            .to_string();
+        self.record_failure(format!("action-id:{}", action.id.0), reason.clone());
+        let r = append_failed(&self.chain_appender, &action, reason, None);
+        self.record_chain_append(action.id.0, "superseded", r);
+        self.note_unapplied(&action);
+    }
+
+    /// The input closed with deferred actions still waiting for their
+    /// retry deadline. They are not dispatched: shutdown does not wait
+    /// out retry deadlines, and the intent behind a deferred action may
+    /// be stale by then. Each one ends as a recorded failure (counted
+    /// in `failed`, pushed on the failure ring and the action chain),
+    /// so a clean exit never reports accepted work that silently
+    /// vanished.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-02: `recv() == None` broke the loop
+    /// and dropped the heap with no record, so shutdown reported
+    /// success for work that was neither dispatched nor failed.
+    fn cancel_deferred_at_close(&mut self) {
+        while let Some(entry) = self.deferred.pop() {
+            ExecutorStats::inc(&self.stats.failed);
+            let reason = format!(
+                "cancelled: the executor's input closed before the deferred retry \
+                 (attempt {}) was due",
+                entry.defer_count,
+            );
+            self.record_failure(format!("action-id:{}", entry.action.id.0), reason.clone());
+            let r = append_failed(&self.chain_appender, &entry.action, reason, None);
+            self.record_chain_append(entry.action.id.0, "cancelled_at_close", r);
+            self.note_unapplied(&entry.action);
+        }
     }
 
     /// Re-evaluate the cluster-backpressure hysteresis with the
@@ -474,6 +642,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                     self.record_failure(format!("action-id:{}", action.id.0), reason.clone());
                     let r = append_failed(&self.chain_appender, &action, reason, None);
                     self.record_chain_append(action.id.0, "failed_defer_budget", r);
+                    self.note_unapplied(&action);
                     return;
                 }
                 ExecutorStats::inc(&self.stats.deferred);
@@ -501,6 +670,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                     Some(cooldown_ms),
                 );
                 self.record_chain_append(action.id.0, "gated", r);
+                self.note_unapplied(&action);
             }
         }
     }
@@ -562,6 +732,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                         self.record_failure(format!("action-id:{}", action.id.0), reason.clone());
                         let r = append_failed(&self.chain_appender, &action, reason, None);
                         self.record_chain_append(action.id.0, "failed_retry_budget", r);
+                        self.note_unapplied(&action);
                         return;
                     }
                     ExecutorStats::inc(&self.stats.dispatch_retries);
@@ -586,6 +757,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                     self.record_failure(format!("action-id:{}", action.id.0), err.reason);
                     let r = append_failed(&self.chain_appender, &action, reason, None);
                     self.record_chain_append(action.id.0, "failed", r);
+                    self.note_unapplied(&action);
                 }
             }
         }
@@ -617,11 +789,24 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
         }
     }
 
-    fn record_failure(&mut self, source: String, reason: String) {
+    /// `pub(super)` for the event loop's MOS-11 witness, which races
+    /// this writer against the loop's own.
+    pub(super) fn record_failure(&mut self, source: String, reason: String) {
         let recorded_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // BUG_AUDIT_2026_11_14 MOS-11: the sequence is allocated and
+        // published under the order lock, which the loop's writer
+        // (`record_runtime_failure`) takes the same way, so the ring
+        // and the chain only ever grow in sequence order. Before, a
+        // writer could allocate N, pause, and push N after another
+        // writer had pushed N+1 and a snapshot had exposed it: the
+        // failure stream's watermark had passed N, and N was skipped
+        // for good. The ring's own lock is held only for the push, so
+        // a slow chain append does not block snapshot readers (MOS-11
+        // review).
+        let _order = self.failure_order.lock();
         let seq = self.failure_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let record = FailureRecord {
             seq,
@@ -629,9 +814,9 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             reason,
             recorded_at_ms,
         };
-        // Dual-write: chain first, ring second. The chain
-        // append is non-fatal — a hiccup there must never
-        // wedge the executor's dispatch loop.
+        // Dual-write: chain first, ring second, both in sequence
+        // order. The chain append is non-fatal — a hiccup there must
+        // never wedge the executor's dispatch loop.
         if let Err(err) = self.failure_appender.append(&record) {
             tracing::warn!(
                 target: "meshos",
@@ -683,7 +868,12 @@ impl ExecutorHandle {
 pub struct ExecutorStatsSnapshot {
     /// Total actions admitted + successfully dispatched.
     pub dispatched: u64,
-    /// Total actions admitted but failed in dispatch.
+    /// Total actions that ended without being dispatched for a reason
+    /// other than a gate (gates count in `gated`): a dispatch error
+    /// without a retry, an exhausted defer or retry budget, a deferred
+    /// action cancelled when the input closed (MOS-02), and an action
+    /// superseded by the desired state or the maintenance hold before
+    /// dispatch (MOS-10, MOS-07).
     pub failed: u64,
     /// Total `AdmissionResult::Defer` re-queues.
     pub deferred: u64,
@@ -992,6 +1182,238 @@ mod tests {
         let stats = task.await.expect("join");
         assert_eq!(stats.dispatched.load(Ordering::Relaxed), 1);
         assert_eq!(stats.dispatch_retries.load(Ordering::Relaxed), 1);
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-02: an action deferred by a dispatcher
+    /// retry hint, still waiting when the input closes, ends as a
+    /// recorded failure rather than vanishing from a clean exit.
+    #[tokio::test]
+    async fn closing_the_input_cancels_deferred_actions_on_the_record() {
+        let (tx, rx) = mpsc::channel(8);
+        let cfg = fast_cfg();
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        dispatcher.fail_next(DispatchError::retry("transient", Duration::from_secs(600)));
+        let exec = ActionExecutor::new(rx, cfg, Arc::clone(&dispatcher));
+        let ring = exec.recent_failures_handle();
+        let task = tokio::spawn(exec.run());
+
+        tx.send(pending(
+            7,
+            MeshOsAction::CommitMaintenanceTransition {
+                node: 1,
+                target: MaintenanceTransition::Active,
+            },
+        ))
+        .await
+        .unwrap();
+        // Let the first dispatch fail and defer the action.
+        for _ in 0..400 {
+            if dispatcher.fail_next.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(tx);
+
+        let stats = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("executor exits on close; it does not wait out the retry")
+            .expect("join");
+        assert_eq!(stats.dispatched.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.dispatch_retries.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.failed.load(Ordering::Relaxed),
+            1,
+            "the deferred action is counted as failed at close"
+        );
+        let ring = ring.read();
+        assert!(
+            ring.iter()
+                .any(|r| r.source == "action-id:7" && r.reason.contains("cancelled")),
+            "the cancellation is on the failure ring: {ring:?}"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-04: a suppression-bearing action that
+    /// fails without a retry is reported back to the loop; a dispatched
+    /// one, and an action that carries no suppression, are not.
+    #[tokio::test]
+    async fn unapplied_suppression_actions_are_reported_back() {
+        let (tx, rx) = mpsc::channel(8);
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        let unapplied: UnappliedActions = Arc::default();
+        let exec = ActionExecutor::new(rx, fast_cfg(), Arc::clone(&dispatcher))
+            .with_unapplied_feedback(Arc::clone(&unapplied));
+        let task = tokio::spawn(exec.run());
+        let avoid = |id| {
+            pending(
+                id,
+                MeshOsAction::MarkAvoid {
+                    peer: 42,
+                    reason: "rtt".into(),
+                    ttl: Duration::from_secs(60),
+                },
+            )
+        };
+
+        dispatcher.fail_next(DispatchError::drop("refused"));
+        tx.send(avoid(1)).await.unwrap();
+        for _ in 0..400 {
+            if dispatcher.fail_next.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        dispatcher.fail_next(DispatchError::drop("refused"));
+        tx.send(pending(
+            2,
+            MeshOsAction::CommitMaintenanceTransition {
+                node: 1,
+                target: MaintenanceTransition::Active,
+            },
+        ))
+        .await
+        .unwrap();
+        tx.send(avoid(3)).await.unwrap();
+        drop(tx);
+        let stats = task.await.expect("join");
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.dispatched.load(Ordering::Relaxed), 1);
+        let reported: Vec<u64> = unapplied.lock().iter().map(|p| p.id.0).collect();
+        assert_eq!(reported, vec![1], "only the failed MarkAvoid is reported");
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-10: a `StartDaemon` deferred by a retry
+    /// hint is not dispatched once the desired intent has become `Stop`;
+    /// it ends as a recorded failure.
+    #[tokio::test]
+    async fn a_deferred_start_withdrawn_by_desired_state_is_not_dispatched() {
+        use super::super::event::{DaemonIntent, DaemonIntentUpdate};
+        use super::super::state::DesiredState;
+        let d = dref("telemetry", 1);
+        let intent = |intent| DaemonIntentUpdate {
+            daemon: d.clone(),
+            intent,
+            node: None,
+        };
+        let mut desired = DesiredState::default();
+        desired.apply_daemon_intent(&intent(DaemonIntent::Run));
+        let view: DesiredView = Arc::new(arc_swap::ArcSwap::from_pointee(
+            super::super::state::IntentView {
+                desired: desired.clone(),
+                holding_starts: false,
+            },
+        ));
+
+        let (tx, rx) = mpsc::channel(8);
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        dispatcher.fail_next(DispatchError::retry("busy", Duration::from_millis(100)));
+        let exec = ActionExecutor::new(rx, fast_cfg(), Arc::clone(&dispatcher))
+            .with_desired_view(Arc::clone(&view), 1);
+        let ring = exec.recent_failures_handle();
+        let task = tokio::spawn(exec.run());
+        tx.send(pending(9, MeshOsAction::StartDaemon { daemon: d.clone() }))
+            .await
+            .unwrap();
+        for _ in 0..400 {
+            if dispatcher.fail_next.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The intent becomes Stop while the start waits for its retry.
+        desired.apply_daemon_intent(&intent(DaemonIntent::Stop));
+        view.store(Arc::new(super::super::state::IntentView {
+            desired,
+            holding_starts: false,
+        }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+
+        let stats = task.await.expect("join");
+        assert!(dispatcher.log().is_empty(), "the withdrawn start never ran");
+        assert_eq!(stats.dispatched.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 1);
+        assert!(ring
+            .read()
+            .iter()
+            .any(|r| r.source == "action-id:9" && r.reason.contains("superseded")));
+    }
+
+    /// MOS-11 review: a slow failure-chain append does not hold the
+    /// shared ring's lock, so snapshot readers are not blocked by it.
+    #[test]
+    fn a_slow_chain_append_does_not_block_ring_readers() {
+        use super::super::failure_chain::{FailureAppendError, FailureChainAppender};
+        struct SlowAppend;
+        impl FailureChainAppender for SlowAppend {
+            fn append(&self, _record: &FailureRecord) -> Result<(), FailureAppendError> {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            }
+        }
+        let (_tx, rx) = mpsc::channel(4);
+        let mut exec = ActionExecutor::new(rx, fast_cfg(), Arc::new(LoggingDispatcher::new()))
+            .with_failure_appender(Arc::new(SlowAppend));
+        let ring = exec.recent_failures_handle();
+        let writer = std::thread::spawn(move || {
+            exec.record_failure("executor".into(), "slow".into());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            ring.try_read().is_some(),
+            "the ring is readable while the chain append runs"
+        );
+        writer.join().unwrap();
+        assert_eq!(ring.read().len(), 1);
+    }
+
+    /// MOS-07 review: a `StartDaemon` already queued when local
+    /// maintenance began holding starts is not dispatched; other actions
+    /// still are.
+    #[tokio::test]
+    async fn a_queued_start_is_dropped_while_maintenance_holds_starts() {
+        let view: DesiredView = Arc::new(arc_swap::ArcSwap::from_pointee(
+            super::super::state::IntentView {
+                desired: Default::default(),
+                holding_starts: true,
+            },
+        ));
+        let (tx, rx) = mpsc::channel(8);
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        let exec =
+            ActionExecutor::new(rx, fast_cfg(), Arc::clone(&dispatcher)).with_desired_view(view, 1);
+        let task = tokio::spawn(exec.run());
+        tx.send(pending(
+            1,
+            MeshOsAction::StartDaemon {
+                daemon: dref("telemetry", 1),
+            },
+        ))
+        .await
+        .unwrap();
+        tx.send(pending(
+            2,
+            MeshOsAction::CommitMaintenanceTransition {
+                node: 1,
+                target: MaintenanceTransition::Maintenance,
+            },
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        let stats = task.await.expect("join");
+        assert_eq!(
+            stats.failed.load(Ordering::Relaxed),
+            1,
+            "the start is dropped"
+        );
+        assert_eq!(dispatcher.log().len(), 1);
+        assert!(matches!(
+            dispatcher.log()[0],
+            MeshOsAction::CommitMaintenanceTransition { .. }
+        ));
     }
 
     #[tokio::test]

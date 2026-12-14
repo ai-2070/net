@@ -165,3 +165,100 @@ async fn write_tokens_are_bound_to_their_channel() {
         .await
         .unwrap();
 }
+
+/// A custom fold written against the SDK alone. Before these re-exports the
+/// only way to write one was to depend on the core crate directly, so the
+/// imports are the test: every name here must come from `net_sdk::cortex`.
+#[tokio::test]
+async fn custom_fold_is_writable_from_the_sdk_alone() {
+    use net_sdk::cortex::{
+        ChannelName, CortexAdapter, CortexAdapterConfig, EventEnvelope, EventMeta, FoldErrorPolicy,
+        RedexError, RedexEvent, RedexFileConfig, RedexFold, StartPosition, EVENT_META_SIZE,
+    };
+
+    /// Sums the payload bytes that follow the event header.
+    struct ByteSum;
+    impl RedexFold<u64> for ByteSum {
+        fn apply(&mut self, ev: &RedexEvent, state: &mut u64) -> Result<(), RedexError> {
+            let body = &ev.payload[EVENT_META_SIZE..];
+            *state += body.iter().map(|b| u64::from(*b)).sum::<u64>();
+            Ok(())
+        }
+    }
+
+    let redex = Redex::new();
+    let config = CortexAdapterConfig {
+        start: StartPosition::FromBeginning,
+        on_fold_error: FoldErrorPolicy::Stop,
+        ..CortexAdapterConfig::default()
+    };
+    let adapter = CortexAdapter::open(
+        &redex,
+        &ChannelName::new("sdk/custom_fold").unwrap(),
+        RedexFileConfig::default(),
+        config,
+        ByteSum,
+        0u64,
+    )
+    .unwrap();
+
+    let meta = EventMeta::new(0x80, 0, ORIGIN, 0, 0);
+    adapter
+        .ingest(EventEnvelope::new(meta, vec![1u8, 2, 3]))
+        .unwrap();
+    let last = adapter
+        .ingest(EventEnvelope::new(meta, vec![10u8, 20]))
+        .unwrap();
+    adapter.wait_for_seq(last).await.unwrap();
+
+    assert_eq!(*adapter.state().read(), 36);
+    adapter.close().unwrap();
+}
+
+/// A view needs nothing but the SDK: the config is data, so there is
+/// no fold to write and no core import.
+#[tokio::test]
+async fn a_declarative_view_is_usable_from_the_sdk_alone() {
+    use net_sdk::cortex::{ChannelName, ViewAdapter, ViewConfig, ViewListOptions};
+    use std::time::Duration;
+
+    let redex = Redex::new();
+    let config = ViewConfig::from_json(
+        r#"{
+            "key": "/order",
+            "fields": {
+                "status": { "op": "last", "path": "/status" },
+                "total":  { "op": "sum", "path": "/amount" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let view = ViewAdapter::open(
+        &redex,
+        &ChannelName::new("sdk/view").unwrap(),
+        ORIGIN,
+        config,
+    )
+    .await
+    .unwrap();
+
+    view.ingest_json(r#"{"order":"o1","status":"placed","amount":40}"#)
+        .unwrap();
+    view.ingest_json(r#"{"order":"o1","status":"paid","amount":2}"#)
+        .unwrap();
+    let seq = view
+        .ingest_json(r#"{"order":"o2","status":"placed","amount":"n/a"}"#)
+        .unwrap();
+    view.wait_for_token(view.token(seq), Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let row = view.get(&["o1"]).unwrap();
+    assert_eq!(row["status"], "paid");
+    assert_eq!(row["total"], 42);
+    assert_eq!(view.list(&ViewListOptions::default()).len(), 2);
+    // The bad amount was skipped and counted, not fatal.
+    assert_eq!(view.stats().type_errors, 1);
+    assert!(view.is_running());
+    view.close().unwrap();
+}

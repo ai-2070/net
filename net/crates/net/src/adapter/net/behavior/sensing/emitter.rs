@@ -64,9 +64,13 @@
 //! (`IncarnationSeqGate`, SI-1c): oldest-touched RETIRED slots evict
 //! first past [`MAX_STREAM_SLOTS`], and LIVE slots are never evicted
 //! — evicting a live stream's counter would be self-inflicted
-//! equivocation. A re-registration after its retired slot was
-//! evicted restarts at seq 0 and is contained at the observer gate
-//! as an ordinary rollback (stale drops, never a flap).
+//! equivocation. Eviction still never lets a digest reuse a seq
+//! (SENSE-02): every slot minted after an eviction starts at the
+//! highest `next_seq` any evicted slot had reached. A re-registration
+//! after its retired slot was evicted used to restart at seq 0; an
+//! observer that still held the old frontier then saw a different
+//! signed beat at a seq it had already admitted and poisoned the
+//! incarnation, refusing every later beat until a higher one.
 //!
 //! # Stamped retirement (closure item 7)
 //!
@@ -307,6 +311,10 @@ pub struct OriginEmitter {
     live_count: usize,
     /// Monotonic LRU/registration stamp source.
     touch_counter: u64,
+    /// The highest `next_seq` of any slot evicted so far; every slot
+    /// minted afterwards starts here, so a resurrected digest cannot
+    /// reuse a seq it already signed (SENSE-02).
+    evicted_seq_floor: u64,
 }
 
 impl OriginEmitter {
@@ -328,6 +336,7 @@ impl OriginEmitter {
             slots: HashMap::new(),
             live_count: 0,
             touch_counter: 0,
+            evicted_seq_floor: 0,
         }
     }
 
@@ -374,8 +383,9 @@ impl OriginEmitter {
             return Err(StreamRefusal::AtCapacity);
         }
         let stamp = self.touch();
+        let floor = self.evicted_seq_floor;
         let slot = self.slots.entry(digest).or_insert(StreamSlot {
-            next_seq: 0,
+            next_seq: floor,
             touched: 0,
             live: None,
         });
@@ -543,8 +553,9 @@ impl OriginEmitter {
         let key = CapabilityInterestKey::for_spec(spec);
         let digest = key.interest_digest;
         let stamp = self.touch();
+        let floor = self.evicted_seq_floor;
         let slot = self.slots.entry(digest).or_insert(StreamSlot {
-            next_seq: 0,
+            next_seq: floor,
             touched: 0,
             live: None,
         });
@@ -584,7 +595,9 @@ impl OriginEmitter {
         retired.sort_by_key(|(_, touched)| *touched);
         let excess = self.slots.len().saturating_sub(STREAM_SLOTS_LOW_WATER);
         for (digest, _) in retired.into_iter().take(excess) {
-            self.slots.remove(&digest);
+            if let Some(slot) = self.slots.remove(&digest) {
+                self.evicted_seq_floor = self.evicted_seq_floor.max(slot.next_seq);
+            }
         }
     }
 
@@ -980,6 +993,52 @@ mod tests {
         assert!(
             beats(&mut emitter, t0 + Duration::from_secs(1), 1).is_empty(),
             "no hot loop",
+        );
+    }
+
+    /// SENSE-02: a digest whose retired slot was evicted resumes above
+    /// every seq it signed before, instead of restarting at zero.
+    #[test]
+    fn a_resurrected_digest_never_reuses_a_seq_after_eviction() {
+        let t0 = Instant::now();
+        let mut emitter = OriginEmitter::new(11, Incarnation::new(1), FLOOR);
+        let a = spec("job.run", "a");
+        emitter
+            .register(&a, Duration::from_millis(200), t0)
+            .unwrap();
+        let mut last_seq = 0;
+        for i in 0..5u32 {
+            let out = beats(&mut emitter, t0 + Duration::from_secs(u64::from(i)), 1);
+            last_seq = out
+                .iter()
+                .find(|(key, _)| key.interest_digest == a.interest_digest())
+                .map(|(_, beat)| beat.seq)
+                .expect("a beat for A");
+        }
+        assert_eq!(last_seq, 4);
+        emitter.retire(&a.interest_digest());
+
+        // Churn other interests until A's retired slot is evicted.
+        for i in 0..MAX_STREAM_SLOTS {
+            let s = spec("job.run", &format!("churn-{i}"));
+            emitter
+                .register(&s, Duration::from_millis(200), t0)
+                .unwrap();
+            emitter.retire(&s.interest_digest());
+        }
+
+        let reopened = t0 + Duration::from_secs(10);
+        emitter
+            .register(&a, Duration::from_millis(200), reopened)
+            .unwrap();
+        let resumed = beats(&mut emitter, reopened, 2)
+            .into_iter()
+            .find(|(key, _)| key.interest_digest == a.interest_digest())
+            .map(|(_, beat)| beat.seq)
+            .expect("A emits again");
+        assert!(
+            resumed > last_seq,
+            "A resumed at seq {resumed}, at or below the {last_seq} it already signed"
         );
     }
 

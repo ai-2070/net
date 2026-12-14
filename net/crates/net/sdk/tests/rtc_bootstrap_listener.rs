@@ -784,13 +784,11 @@ async fn the_listener_serves_browser_trusted_tls_and_a_client_verifies_it() {
     // A verifying client that trusts our CA and nothing else.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_der.clone()).unwrap();
-    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let body = https_get(addr, "localhost", client_config.into(), "/rtc/anchor")
         .await
         .expect("the verified request succeeds");
@@ -802,13 +800,11 @@ async fn the_listener_serves_browser_trusted_tls_and_a_client_verifies_it() {
     // The inverse, in the same test because it is the same client:
     // trusting nothing must fail, or the assertion above proves
     // nothing about verification.
-    let empty = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let empty = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
     assert!(
         https_get(addr, "localhost", empty.into(), "/rtc/anchor")
             .await
@@ -891,14 +887,13 @@ async fn a_dual_stack_listener_serves_both_families_from_one_state() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_der).unwrap();
-    let client: Arc<rustls::ClientConfig> = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth()
-    .into();
+    let client: Arc<rustls::ClientConfig> =
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+            .into();
 
     let credential = credential_for(PSK, Duration::from_secs(600));
     let mut dialogs = Vec::new();
@@ -2723,13 +2718,11 @@ async fn an_idle_keep_alive_connection_is_closed_after_its_request() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_der).unwrap();
-    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(handle.local_addr())
         .await
         .expect("connect");
@@ -2771,13 +2764,11 @@ async fn a_tls_connection_that_never_sends_a_request_is_closed() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_der).unwrap();
-    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(handle.local_addr())
         .await
         .expect("connect");
@@ -2899,4 +2890,12 @@ async fn a_body_that_never_finishes_is_cut_off_at_the_request_deadline() {
     .expect("the request deadline must fire")
     .expect("response");
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+}
+
+/// The *ring* rustls provider. rustls 0.23.48 deprecated
+/// `crypto::ring::default_provider` (no post-quantum key exchange) with no
+/// replacement for ring users; the SDK's own TLS uses ring too.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }

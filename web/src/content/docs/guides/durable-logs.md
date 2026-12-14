@@ -399,7 +399,7 @@ Most application code doesn't open RedEX files by hand — it uses CortEX or Net
 
 The first is **append-only data that doesn't need a fold**. Audit logs, event sourcing for systems that don't have a current-state question to ask, raw telemetry that downstream consumers will fold themselves.
 
-The second is **custom domain models**. CortEX ships with tasks and memories; if you need a different model with the same fold-driven shape, you implement `RedexFold<State>` against a RedEX log directly.
+The second is **custom domain models**. CortEX ships with tasks and memories; if you need a different model, there are two ways. When it is one row per key over JSON events, a [view](/docs/guides/cortex-folds#views-a-read-model-without-writing-a-fold) describes it as data, in every binding. For anything else you implement `RedexFold<State>` against a RedEX log directly, which is Rust-only.
 
 The third is **operational tooling**. Replaying a log, inspecting a range, exporting to another store, validating chain integrity — all of these are RedEX-level operations.
 

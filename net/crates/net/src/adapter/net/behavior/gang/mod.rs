@@ -49,15 +49,20 @@ pub mod multi;
 #[cfg(feature = "redex")]
 pub mod placement;
 pub mod quorum;
+pub mod quorum_wire;
 pub mod schedule;
 
 #[cfg(test)]
 mod proptest;
 
-pub use active::{commit_active, ActiveCommitOutcome, ReplicaCohort};
+pub use active::{
+    commit_active, proposal_has_authority, renew_through_quorum, replica_vote, ActiveCommitOutcome,
+    CommitRequest, GangReplica, Proposal, QuorumTransport, ReplicaCohort, VoteFuture,
+};
 pub use claim::{
-    activate_announcement, activate_island, release_announcement, release_island,
-    reserve_announcement, single_island_claim, ClaimError, ClaimOutcome, Claimant,
+    activate_announcement, activate_island, release_acquisition, release_announcement,
+    release_island, reserve_announcement, reserve_island_signed, single_island_claim, ClaimError,
+    ClaimOutcome, Claimant,
 };
 pub use contention::claim_first_available;
 pub use filter::{
@@ -67,7 +72,10 @@ pub use filter::{
 pub use multi::{acquire_gang, try_acquire_gang, AcquireAttempt, GangClaim, GangOutcome};
 #[cfg(feature = "redex")]
 pub use placement::{colocated_island_config, pinned_island_replicas, COLOCATE_WITH_STRICT_KEY};
-pub use quorum::{Epoch, FenceLedger, QuorumWitness, ReplicaSet};
+pub use quorum::{
+    Ballot, Epoch, FenceLedger, QuorumWitness, ReplicaSet, Vote, ACK_TIMEOUT, ACTIVE_LEASE,
+};
+pub use quorum_wire::{QuorumMsg, SUBPROTOCOL_GANG_QUORUM};
 pub use schedule::{
     schedule_gang, schedule_single, GangRequest, GangScheduler, ScheduleError, Scheduled,
 };
@@ -1130,15 +1138,16 @@ mod tests {
         );
         assert!(matches!(
             reservations.query(ReservationQuery::State(island))[0].1,
-            ReservationState::Active { job_id: 0x42, .. }
+            ReservationState::Activated { job_id: 0x42, .. }
         ));
         assert_eq!(
-            release_island(&reservations, &kp, node, 3, island).unwrap(),
+            release_acquisition(&reservations, &kp, node, 3, island, 2).unwrap(),
             ClaimOutcome::Won,
         );
         assert_eq!(
             reservations.query(ReservationQuery::State(island))[0].1,
-            ReservationState::Free,
+            ReservationState::Released { acquisition: 2 },
+            "the release names the acquisition it frees"
         );
     }
 }

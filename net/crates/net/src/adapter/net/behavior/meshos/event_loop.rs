@@ -192,12 +192,27 @@ pub struct MeshOsLoop {
     /// constructed without an executor (e.g. unit tests) still
     /// publishes (with an empty ring).
     executor_failures: Option<Arc<RwLock<VecDeque<FailureRecord>>>>,
+    /// Actions the executor ended without applying (gated, failed,
+    /// out of retries) whose suppression state the loop committed at
+    /// handoff. Drained at the start of every reconcile pass, which
+    /// rolls that state back (MOS-04). `None` without an executor.
+    executor_unapplied: Option<super::executor::UnappliedActions>,
+    /// Where the desired state is republished for the executor when
+    /// it changes (MOS-10), and the generation last published.
+    desired_view: Option<super::executor::DesiredView>,
+    published_desired_generation: u64,
+    /// The maintenance hold last published (MOS-07 review).
+    published_holding_starts: bool,
     /// Shared failure-seq counter — same counter the executor
     /// uses. The loop stamps its own runtime-side failures
     /// (e.g. migration-abort dispatcher errors) with this so
     /// SDK consumers' dedup gate sees a single monotonic
     /// sequence across both writers.
     executor_failure_seq: Option<Arc<AtomicU64>>,
+    /// The executor's failure-order lock (MOS-11 review). Without it
+    /// the loop's writer orders itself by holding the ring's write lock
+    /// across its chain append instead.
+    executor_failure_order: Option<Arc<parking_lot::Mutex<()>>>,
     /// Shared failure-chain appender — same instance the
     /// executor uses. The loop dual-writes runtime-side
     /// failures to the durable chain via this so chain
@@ -595,12 +610,16 @@ impl MeshOsLoop {
             snapshot: Arc::clone(&snapshot),
             change_rx: change_tx.subscribe(),
         };
+        let default_drain_deadline = config.maintenance.default_drain_deadline;
         let me = Self {
             config,
             events_rx,
             actions_tx,
             action_ids: AllocateActionId::new(),
-            actual: MeshOsState::default(),
+            actual: MeshOsState {
+                default_drain_deadline: Some(default_drain_deadline),
+                ..MeshOsState::default()
+            },
             desired: DesiredState::default(),
             snapshot,
             change_tx,
@@ -619,7 +638,12 @@ impl MeshOsLoop {
             log_ring: VecDeque::with_capacity(super::logs::DEFAULT_MAX_LOG_RING_RECORDS),
             dropped_actions: Arc::new(AtomicU64::new(0)),
             executor_failures: None,
+            executor_unapplied: None,
+            desired_view: None,
+            published_desired_generation: 0,
+            published_holding_starts: false,
             executor_failure_seq: None,
+            executor_failure_order: None,
             executor_failure_appender: None,
             control_sink: None,
             last_local_maintenance: MaintenanceDiscriminant::Active,
@@ -697,6 +721,54 @@ impl MeshOsLoop {
         self
     }
 
+    /// Attach the executor's unapplied-actions feedback (the same
+    /// handle given to
+    /// [`ActionExecutor::with_unapplied_feedback`](super::executor::ActionExecutor::with_unapplied_feedback)).
+    /// Suppression state the loop commits when it hands an action
+    /// over (an avoid entry, an applied backoff, a rebalance
+    /// cooldown) is rolled back when the executor reports that
+    /// action ended without being applied.
+    pub fn with_executor_unapplied(mut self, unapplied: super::executor::UnappliedActions) -> Self {
+        self.executor_unapplied = Some(unapplied);
+        self
+    }
+
+    /// Publish the desired state into `view` now and whenever it
+    /// changes, for an executor given the same view through
+    /// [`ActionExecutor::with_desired_view`](super::executor::ActionExecutor::with_desired_view)
+    /// to revalidate deferred actions against (MOS-10).
+    pub fn with_desired_view(mut self, view: super::executor::DesiredView) -> Self {
+        self.desired_view = Some(view);
+        self.store_desired_view();
+        self
+    }
+
+    /// Store the current desired state and maintenance hold into the
+    /// view, and note what was published.
+    fn store_desired_view(&mut self) {
+        if let Some(view) = self.desired_view.as_ref() {
+            let holding_starts = self.actual.local_maintenance.holds_daemon_starts();
+            view.store(Arc::new(super::state::IntentView {
+                desired: self.desired.clone(),
+                holding_starts,
+            }));
+            self.published_desired_generation = self.desired.generation;
+            self.published_holding_starts = holding_starts;
+        }
+    }
+
+    /// Republish the desired state if it changed since the last
+    /// publication (MOS-10).
+    fn publish_desired_view(&mut self) {
+        if self.desired_view.is_some()
+            && (self.desired.generation != self.published_desired_generation
+                || self.actual.local_maintenance.holds_daemon_starts()
+                    != self.published_holding_starts)
+        {
+            self.store_desired_view();
+        }
+    }
+
     /// Attach the executor's failure-seq counter + chain
     /// appender so the loop can record its own runtime-side
     /// failures (e.g. migration-abort dispatcher errors) with
@@ -713,6 +785,15 @@ impl MeshOsLoop {
     ) -> Self {
         self.executor_failure_seq = Some(seq);
         self.executor_failure_appender = Some(appender);
+        self
+    }
+
+    /// Attach the executor's failure-order lock
+    /// ([`ActionExecutor::failure_order_handle`](super::executor::ActionExecutor::failure_order_handle)),
+    /// so the loop's failure records are ordered with the executor's
+    /// without holding the shared ring's lock across a chain append.
+    pub fn with_executor_failure_order(mut self, order: Arc<parking_lot::Mutex<()>>) -> Self {
+        self.executor_failure_order = Some(order);
         self
     }
 
@@ -1069,6 +1150,11 @@ impl MeshOsLoop {
     }
 
     fn apply(&mut self, event: &MeshOsEvent) {
+        self.apply_event(event);
+        self.publish_desired_view();
+    }
+
+    fn apply_event(&mut self, event: &MeshOsEvent) {
         // ICE-signed commits get their own gate: verify the
         // bundle before folding the inner AdminEvent. The
         // outcome (accepted, rejected, unverified) lands on the
@@ -1441,18 +1527,25 @@ impl MeshOsLoop {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let seq = match self.executor_failure_seq.as_ref() {
-            Some(s) => s.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
-            None => {
-                tracing::warn!(
-                    target: "meshos",
-                    source = %source,
-                    reason = %reason,
-                    "runtime-side failure surfaced but executor handles aren't wired",
-                );
-                return;
-            }
+        let Some(seq_counter) = self.executor_failure_seq.as_ref() else {
+            tracing::warn!(
+                target: "meshos",
+                source = %source,
+                reason = %reason,
+                "runtime-side failure surfaced but executor handles aren't wired",
+            );
+            return;
         };
+        // MOS-11: allocate and publish under the shared ring's write
+        // lock, as the executor's writer does, so the two writers'
+        // records reach the ring (and the chain) in sequence order.
+        let order = self.executor_failure_order.as_ref().map(|m| m.lock());
+        let mut ring = if order.is_none() {
+            self.executor_failures.as_ref().map(|r| r.write())
+        } else {
+            None
+        };
+        let seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let record = FailureRecord {
             seq,
             source,
@@ -1469,8 +1562,10 @@ impl MeshOsLoop {
                 );
             }
         }
-        if let Some(ring) = self.executor_failures.as_ref() {
-            let mut g = ring.write();
+        if ring.is_none() {
+            ring = self.executor_failures.as_ref().map(|r| r.write());
+        }
+        if let Some(g) = ring.as_mut() {
             if g.len() >= super::snapshot::RECENT_FAILURES_CAPACITY {
                 g.pop_front();
             }
@@ -1528,6 +1623,7 @@ impl MeshOsLoop {
     }
 
     async fn run_reconcile(&mut self) {
+        self.roll_back_unapplied();
         // Anchor every per-tick timestamp on `last_tick` (set by
         // `apply(Tick)` immediately before this call) so two
         // replays of the same event stream produce identical
@@ -1577,40 +1673,6 @@ impl MeshOsLoop {
                 .as_ref()
                 .map(|s| s as &dyn super::scheduler::PlacementScorer),
         );
-        // Record cooldowns for any RequestEviction we emit so
-        // the same chain doesn't flap on the next tick; track
-        // `ApplyBackoff` emissions so reconcile suppresses
-        // re-emit while the daemon stays in the same backoff
-        // window.
-        for action in &actions {
-            match action {
-                super::action::MeshOsAction::RequestEviction { chain, .. } => {
-                    self.actual.last_rebalance.insert(*chain, now);
-                }
-                super::action::MeshOsAction::ApplyBackoff { daemon, until } => {
-                    self.actual.applied_backoffs.insert(daemon.clone(), *until);
-                }
-                super::action::MeshOsAction::MarkAvoid { peer, reason, ttl } => {
-                    // Record the avoided peer so `diff_locality`'s
-                    // idempotence guard (`avoid_list.contains_key`)
-                    // is live: without this writeback no production
-                    // path populates `avoid_list`, so a persistently
-                    // degraded peer would re-emit `MarkAvoid` every
-                    // tick. Same writeback shape as `last_rebalance`
-                    // / `applied_backoffs`. The entry decays via the
-                    // existing Tick `gc_avoid_list` once `until`
-                    // elapses, so a recovered peer is re-evaluated.
-                    self.actual.avoid_list.insert(
-                        *peer,
-                        super::state::AvoidEntry {
-                            reason: reason.clone(),
-                            until: now.checked_add(*ttl).unwrap_or(now),
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
         // Drain queued force-evictions once reconcile has consumed
         // them (whether or not this node is the leader for each
         // chain), so non-leader observers don't accumulate stale
@@ -1629,6 +1691,12 @@ impl MeshOsLoop {
         // this node leads whose `(chain, victim)` was not emitted run
         // on a later pass. Entries for chains this node does not lead
         // are dropped as before.
+        // Forced commands as they stood before this pass, so one the
+        // action queue refuses below can be put back (MOS-04 review).
+        let forced_before = (
+            self.actual.forced_evictions.clone(),
+            self.actual.forced_placements.clone(),
+        );
         if !frozen && !self.actual.forced_evictions.is_empty() {
             let emitted: std::collections::HashSet<(super::event::ChainId, super::event::NodeId)> =
                 actions
@@ -1654,6 +1722,7 @@ impl MeshOsLoop {
         self.reconcile_count += 1;
         let mut dropped_this_tick: u64 = 0;
         let mut first_dropped_kind: Option<&'static str> = None;
+        let mut refused: Vec<super::action::MeshOsAction> = Vec::new();
         for action in actions {
             let pending = PendingAction {
                 id: self.action_ids.next(),
@@ -1673,22 +1742,30 @@ impl MeshOsLoop {
             // "emitted" picture in the snapshot.
             let pending_clone = pending.clone();
             match self.actions_tx.try_send(pending) {
-                Ok(()) => self.recent_emissions.push(pending_clone),
+                Ok(()) => {
+                    // Suppression state is committed only once the
+                    // executor has the action (MOS-04).
+                    self.commit_suppression(&pending_clone);
+                    self.recent_emissions.push(pending_clone);
+                }
                 Err(mpsc::error::TrySendError::Full(rejected)) => {
                     dropped_this_tick += 1;
                     if first_dropped_kind.is_none() {
                         first_dropped_kind =
                             Some(super::snapshot::action_kind_str(&rejected.action));
                     }
+                    refused.push(rejected.action);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(mpsc::error::TrySendError::Closed(rejected)) => {
                     // Executor task is gone — count as dropped and
                     // skip recent_emissions; subsequent reconciles
                     // will keep counting until the loop tears down.
                     dropped_this_tick += 1;
+                    refused.push(rejected.action);
                 }
             }
         }
+        self.requeue_refused_forced(&refused, &forced_before.0, &forced_before.1);
         if dropped_this_tick > 0 {
             self.dropped_actions
                 .fetch_add(dropped_this_tick, Ordering::Relaxed);
@@ -1707,6 +1784,126 @@ impl MeshOsLoop {
         if self.recent_emissions.len() > self.config.action_queue_capacity {
             let overflow = self.recent_emissions.len() - self.config.action_queue_capacity;
             self.recent_emissions.drain(..overflow);
+        }
+    }
+
+    /// Put back the forced evictions and cutovers whose actions the full
+    /// action queue refused this pass, so they run once capacity returns.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-04 review: the forced lists are cleared
+    /// for what reconcile emitted, but an emitted action the queue
+    /// refused never reached the executor, and an accepted, audited ICE
+    /// `ForceEvictReplica` / `ForceCutover` was lost with it.
+    fn requeue_refused_forced(
+        &mut self,
+        refused: &[super::action::MeshOsAction],
+        evictions_before: &[(super::event::ChainId, super::event::NodeId)],
+        placements_before: &[(super::event::ChainId, super::event::NodeId)],
+    ) {
+        for action in refused {
+            match action {
+                super::action::MeshOsAction::RequestEviction { chain, victim } => {
+                    let entry = (*chain, *victim);
+                    if evictions_before.contains(&entry)
+                        && !self.actual.forced_evictions.contains(&entry)
+                    {
+                        self.actual.forced_evictions.push(entry);
+                    }
+                }
+                super::action::MeshOsAction::RequestPlacement {
+                    chain,
+                    target: Some(target),
+                    ..
+                } => {
+                    let entry = (*chain, *target);
+                    if placements_before.contains(&entry)
+                        && !self.actual.forced_placements.contains(&entry)
+                    {
+                        self.actual.forced_placements.push(entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Commit the suppression state an action carries, once the
+    /// executor's queue has accepted it: a `RequestEviction`'s
+    /// rebalance cooldown, an `ApplyBackoff`'s applied window, a
+    /// `MarkAvoid`'s avoid entry. Reconcile reads these to avoid
+    /// re-emitting the same action every tick.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-04: these were written for every
+    /// emitted action before the handoff, so an action the full queue
+    /// refused was still suppressed until its TTL, and the snapshot
+    /// claimed an avoidance the dispatcher never applied. A refused
+    /// action now commits nothing (the next pass emits it again), and
+    /// one the executor later ends without applying is rolled back by
+    /// [`Self::roll_back_unapplied`].
+    fn commit_suppression(&mut self, pending: &PendingAction) {
+        let now = pending.emitted_at;
+        match &pending.action {
+            super::action::MeshOsAction::RequestEviction { chain, .. } => {
+                self.actual.last_rebalance.insert(*chain, now);
+            }
+            super::action::MeshOsAction::ApplyBackoff { daemon, until } => {
+                self.actual.applied_backoffs.insert(daemon.clone(), *until);
+            }
+            super::action::MeshOsAction::MarkAvoid { peer, reason, ttl } => {
+                // Record the avoided peer so `diff_locality`'s
+                // idempotence guard (`avoid_list.contains_key`) is
+                // live: without this writeback no production path
+                // populates `avoid_list`, so a persistently degraded
+                // peer would re-emit `MarkAvoid` every tick. The entry
+                // decays via the Tick `gc_avoid_list` once `until`
+                // elapses, so a recovered peer is re-evaluated.
+                self.actual.avoid_list.insert(
+                    *peer,
+                    super::state::AvoidEntry {
+                        reason: reason.clone(),
+                        until: now.checked_add(*ttl).unwrap_or(now),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Roll back the suppression state of actions the executor ended
+    /// without applying (MOS-04). Each entry is removed only if it is
+    /// still the one that action committed — same deadline or
+    /// timestamp — so a newer commit for the same key survives.
+    fn roll_back_unapplied(&mut self) {
+        let Some(unapplied) = self.executor_unapplied.as_ref() else {
+            return;
+        };
+        let ended = std::mem::take(&mut *unapplied.lock());
+        for pending in ended {
+            let at = pending.emitted_at;
+            match &pending.action {
+                super::action::MeshOsAction::RequestEviction { chain, .. } => {
+                    if self.actual.last_rebalance.get(chain) == Some(&at) {
+                        self.actual.last_rebalance.remove(chain);
+                    }
+                }
+                super::action::MeshOsAction::ApplyBackoff { daemon, until } => {
+                    if self.actual.applied_backoffs.get(daemon) == Some(until) {
+                        self.actual.applied_backoffs.remove(daemon);
+                    }
+                }
+                super::action::MeshOsAction::MarkAvoid { peer, ttl, .. } => {
+                    let until = at.checked_add(*ttl).unwrap_or(at);
+                    if self
+                        .actual
+                        .avoid_list
+                        .get(peer)
+                        .is_some_and(|e| e.until == until)
+                    {
+                        self.actual.avoid_list.remove(peer);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1883,6 +2080,253 @@ mod tests {
                 }
             )),
             "the force-cutover runs after the thaw: {emitted:?}"
+        );
+        assert!(lp.actual.forced_evictions.is_empty());
+        assert!(lp.actual.forced_placements.is_empty());
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-04: a `MarkAvoid` the full action queue
+    /// refused commits no avoid entry (so the next pass emits it
+    /// again), and one the executor reports as ended unapplied has its
+    /// entry rolled back (and is emitted again). Before, the entry was
+    /// written for every emitted action, delivered or not, and
+    /// suppressed the action until its TTL.
+    #[tokio::test]
+    async fn avoid_suppression_follows_the_handoff_and_the_executor_outcome() {
+        use super::super::action::{ActionId, MaintenanceTransition, MeshOsAction};
+        let cfg = MeshOsConfig {
+            action_queue_capacity: 1,
+            ..fast_test_config()
+        };
+        let MeshOsLoopParts {
+            mesh_loop: lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        let unapplied: super::super::executor::UnappliedActions = Arc::default();
+        let mut lp = lp.with_executor_unapplied(Arc::clone(&unapplied));
+        let now = std::time::Instant::now();
+        lp.actual.last_tick = Some(now);
+        lp.actual.rtt.insert(42, StdDuration::from_millis(500));
+
+        // A full queue refuses the MarkAvoid.
+        lp.actions_tx
+            .try_send(PendingAction {
+                id: ActionId(9_999),
+                action: MeshOsAction::CommitMaintenanceTransition {
+                    node: 1,
+                    target: MaintenanceTransition::Active,
+                },
+                emitted_at: now,
+            })
+            .unwrap();
+        lp.run_reconcile().await;
+        assert!(
+            !lp.actual.avoid_list.contains_key(&42),
+            "an action the queue refused commits no avoid entry"
+        );
+
+        // With room, the next pass emits it again and commits it.
+        while actions_rx.try_recv().is_ok() {}
+        lp.run_reconcile().await;
+        let handed_over = actions_rx.try_recv().expect("MarkAvoid emitted again");
+        assert!(matches!(
+            handed_over.action,
+            MeshOsAction::MarkAvoid { peer: 42, .. }
+        ));
+        assert!(lp.actual.avoid_list.contains_key(&42));
+        lp.run_reconcile().await;
+        assert!(
+            actions_rx.try_recv().is_err(),
+            "a handed-over MarkAvoid suppresses re-emission"
+        );
+
+        // The executor reports it ended unapplied: the entry is rolled
+        // back and the action emitted again.
+        unapplied.lock().push(handed_over);
+        lp.run_reconcile().await;
+        let again = actions_rx
+            .try_recv()
+            .expect("MarkAvoid emitted again after the executor failed it");
+        assert!(matches!(
+            again.action,
+            MeshOsAction::MarkAvoid { peer: 42, .. }
+        ));
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-06: `EnterMaintenance` without a
+    /// deadline gets the configured default in the authoritative state,
+    /// and a drain that cannot finish by then is failed by reconcile.
+    /// Before, the state kept no deadline and the drain never failed.
+    #[tokio::test]
+    async fn a_drain_without_a_deadline_is_bounded_by_the_configured_default() {
+        use super::super::action::{MaintenanceTransition, MeshOsAction};
+        use super::super::event::AdminEvent;
+        const CHAIN: ChainId = 0xD0;
+        let mut cfg = fast_test_config();
+        cfg.maintenance.default_drain_deadline = StdDuration::from_secs(5);
+        let this = cfg.this_node;
+        let MeshOsLoopParts {
+            mesh_loop: mut lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        let t0 = std::time::Instant::now();
+        lp.actual.last_tick = Some(t0);
+        // A replica this node still holds keeps the drain from
+        // finishing.
+        lp.actual
+            .replicas
+            .insert(CHAIN, std::collections::BTreeSet::from([this]));
+        lp.apply(&MeshOsEvent::AdminEvent(AdminEvent::EnterMaintenance {
+            node: this,
+            drain_for: None,
+        }));
+        match &lp.actual.local_maintenance {
+            MaintenanceState::EnteringMaintenance { deadline, .. } => {
+                assert_eq!(*deadline, Some(t0 + StdDuration::from_secs(5)));
+            }
+            other => panic!("expected EnteringMaintenance, got {other:?}"),
+        }
+
+        lp.actual.last_tick = Some(t0 + StdDuration::from_secs(6));
+        lp.run_reconcile().await;
+        let mut emitted = Vec::new();
+        while let Ok(pending) = actions_rx.try_recv() {
+            emitted.push(pending.action);
+        }
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                MeshOsAction::CommitMaintenanceTransition {
+                    target: MaintenanceTransition::DrainFailed { .. },
+                    ..
+                }
+            )),
+            "the default deadline fails a drain that cannot finish: {emitted:?}"
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-11: the executor's and the loop's
+    /// failure writers reach the shared ring in sequence order. The
+    /// executor's first record is held up in its chain append; the
+    /// loop's record, allocated after it, must not overtake it. Before,
+    /// the loop's N+1 reached the ring first, and a failure stream that
+    /// had read N+1 skipped N for good.
+    #[test]
+    fn failure_records_from_both_writers_reach_the_ring_in_sequence_order() {
+        use super::super::executor::{ActionExecutor, LoggingDispatcher};
+        use super::super::failure_chain::{FailureAppendError, FailureChainAppender};
+        use std::sync::atomic::AtomicBool;
+
+        struct SlowFirstAppend(AtomicBool);
+        impl FailureChainAppender for SlowFirstAppend {
+            fn append(&self, _record: &FailureRecord) -> Result<(), FailureAppendError> {
+                if !self.0.swap(true, Ordering::SeqCst) {
+                    std::thread::sleep(StdDuration::from_millis(300));
+                }
+                Ok(())
+            }
+        }
+
+        let cfg = fast_test_config();
+        let (_actions_tx, actions_rx) = mpsc::channel(4);
+        let mut exec = ActionExecutor::new(
+            actions_rx,
+            Arc::new(cfg.clone()),
+            Arc::new(LoggingDispatcher::new()),
+        )
+        .with_failure_appender(Arc::new(SlowFirstAppend(AtomicBool::new(false))));
+        let MeshOsLoopParts { mesh_loop: lp, .. } = MeshOsLoop::new(cfg);
+        let ring = exec.recent_failures_handle();
+        let lp = lp
+            .with_executor_failures(Arc::clone(&ring))
+            .with_executor_failure_writer(exec.failure_seq_handle(), exec.failure_appender_handle())
+            .with_executor_failure_order(exec.failure_order_handle());
+
+        let first = std::thread::spawn(move || {
+            exec.record_failure("executor".into(), "first".into());
+        });
+        std::thread::sleep(StdDuration::from_millis(100));
+        lp.record_runtime_failure("loop".into(), "second".into());
+        first.join().unwrap();
+
+        let seqs: Vec<u64> = ring.read().iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![1, 2], "the ring grows in sequence order");
+    }
+
+    /// MOS-04 review: a force-eviction and a force-cutover whose
+    /// actions the full action queue refuses are kept, and run once the
+    /// queue has room.
+    #[tokio::test]
+    async fn forced_commands_refused_by_a_full_queue_run_later() {
+        use super::super::action::{ActionId, MaintenanceTransition, MeshOsAction};
+        const CHAIN: ChainId = 0xC0FFEE;
+        const CUTOVER_CHAIN: ChainId = 0xFACE;
+        let cfg = MeshOsConfig {
+            action_queue_capacity: 1,
+            ..fast_test_config()
+        };
+        let this = cfg.this_node;
+        let MeshOsLoopParts {
+            mesh_loop: mut lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        let now = std::time::Instant::now();
+        lp.actual.last_tick = Some(now);
+        lp.actual
+            .replicas
+            .insert(CHAIN, std::collections::BTreeSet::from([this, 99]));
+        lp.actual.replica_leader.insert(CHAIN, this);
+        lp.actual.replica_leader.insert(CUTOVER_CHAIN, this);
+        lp.actual.forced_evictions.push((CHAIN, 99));
+        lp.actual.forced_placements.push((CUTOVER_CHAIN, 42));
+        lp.actions_tx
+            .try_send(PendingAction {
+                id: ActionId(9_999),
+                action: MeshOsAction::CommitMaintenanceTransition {
+                    node: 1,
+                    target: MaintenanceTransition::Active,
+                },
+                emitted_at: now,
+            })
+            .unwrap();
+
+        lp.run_reconcile().await;
+        assert_eq!(lp.actual.forced_evictions, vec![(CHAIN, 99)]);
+        assert_eq!(lp.actual.forced_placements, vec![(CUTOVER_CHAIN, 42)]);
+
+        let mut emitted = Vec::new();
+        for _ in 0..4 {
+            while let Ok(pending) = actions_rx.try_recv() {
+                emitted.push(pending.action);
+            }
+            lp.run_reconcile().await;
+        }
+        while let Ok(pending) = actions_rx.try_recv() {
+            emitted.push(pending.action);
+        }
+        assert!(
+            emitted.contains(&MeshOsAction::RequestEviction {
+                chain: CHAIN,
+                victim: 99
+            }),
+            "the force-eviction runs once the queue has room: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                MeshOsAction::RequestPlacement {
+                    chain: CUTOVER_CHAIN,
+                    target: Some(42),
+                    ..
+                }
+            )),
+            "the force-cutover runs once the queue has room: {emitted:?}"
         );
         assert!(lp.actual.forced_evictions.is_empty());
         assert!(lp.actual.forced_placements.is_empty());

@@ -179,7 +179,7 @@ jobs:
           route_hop::tests::a_duplicate_exactly_one_window_behind_is_refused"
           missing=0
           for name in $REQUIRED; do
-            printf '%s\n' "$roster" | grep -qF "$name: test" || {
+            grep -qF "$name: test" <<<"$roster" || {
               echo "::error::required net-mesh-wire test missing from the roster: $name"
               missing=1
             }
@@ -352,7 +352,7 @@ jobs:
           # `(^|[^A-Za-z0-9_])<name>([^A-Za-z0-9_]|$)` accepted the first
           # two.
           for required in $REQUIRED; do
-            if ! printf "%s" "$out" | grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$"; then
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$" <<<"$out"; then
               echo "::error::required routing witness missing: $required"
               exit 1
             fi
@@ -404,7 +404,7 @@ jobs:
           # step's pin above: printed names and
           # `test <name>::helper ... ok` must fail it.
           for required in $REQUIRED; do
-            if ! printf "%s" "$out" | grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$"; then
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$" <<<"$out"; then
               echo "::error::required routing supervisor witness missing: $required"
               exit 1
             fi
@@ -506,7 +506,7 @@ jobs:
           # step's pin above: printed names and
           # `test <name>::helper ... ok` must fail it.
           for required in $REQUIRED; do
-            if ! printf "%s" "$reg" | grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$"; then
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$" <<<"$reg"; then
               echo "::error::required org_routing_registry witness missing: $required"
               exit 1
             fi
@@ -554,7 +554,7 @@ jobs:
           # step's pin above: printed names and
           # `test <name>::helper ... ok` must fail it.
           for required in $REQUIRED_STATE; do
-            if ! printf "%s" "$state" | grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$"; then
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$" <<<"$state"; then
               echo "::error::required org_routing_state witness missing: $required"
               exit 1
             fi
@@ -699,7 +699,7 @@ jobs:
           # self-test below exercises this exact code, not a paraphrase of it.
           accept_batch_run() {   # $1=status  $2=output  $3=expected count
             [ "$1" -eq 0 ] || return 1
-            printf '%s\n' "$2" | grep -qE "^running $3 tests?\$" || return 1
+            grep -qE "^running $3 tests?\$" <<<"$2" || return 1
             printf '%s\n' "$2" \
               | grep -qE "^test result: ok\. $3 passed; 0 failed; 0 ignored;" || return 1
             return 0
@@ -975,7 +975,7 @@ jobs:
           st=$?
           printf '%s\n' "$out"
           [ "$st" -eq 0 ] || die "whole-module run failed for $DEMAND (cargo exit $st)"
-          if ! printf '%s\n' "$out" | grep -qE "^test result: ok\. $n passed; 0 failed;"; then
+          if ! grep -qE "^test result: ok\. $n passed; 0 failed;" <<<"$out"; then
             die "the whole-module run did not pass exactly the $n inventoried witnesses"
           fi
           echo "organization sensing demand + refresh: $n witness(es) listed, $required_n pinned by name, all green"
@@ -1431,6 +1431,7 @@ jobs:
           --test org_ownership
           --test org_admission_wire
           --test gang_claim_node
+          --test gang_quorum_rpc
           --test gang_alloc_witness
           --test chain_discovery
           --test cross_lang_capability_fixtures
@@ -1460,11 +1461,11 @@ jobs:
         run: |
           set -o pipefail
           out=$(cargo test --test org_scoped_cross_process 2>&1 | tee /dev/stderr)
-          printf '%s\n' "$out" | grep -q '^test scoped_discovery_crosses_an_os_process_boundary \.\.\. ok$' || {
+          grep -q '^test scoped_discovery_crosses_an_os_process_boundary \.\.\. ok$' <<<"$out" || {
             echo "::error::the cross-process scoped-discovery witness did not run and pass"
             exit 1
           }
-          printf '%s\n' "$out" | grep -q '^test xproc_scoped_provider_child \.\.\. ignored$' || {
+          grep -q '^test xproc_scoped_provider_child \.\.\. ignored$' <<<"$out" || {
             echo "::error::the spawned-provider role is missing its ignore gate"
             exit 1
           }
@@ -3128,7 +3129,7 @@ jobs:
             || { printf '%s\n' "$out"; echo "::error::the round-4 provider probes did not pass"; exit 1; }
           printf '%s\n' "$out" | tail -3
           for required in $REQUIRED; do
-            printf '%s\n' "$out" | grep -qE "PASS .*$required\$" \
+            grep -qE "PASS .*$required\$" <<<"$out" \
               || { echo "::error::$required did not run and pass"; exit 1; }
           done
           echo "round-4 provider probes: both executed and green"
@@ -3171,7 +3172,7 @@ jobs:
           set -o pipefail
           out=$(cargo run -p net-mesh-sdk --features net,cortex,fixtures \
                   --example gen_org_error_fixtures -- --check 2>&1 | tee /dev/stderr)
-          printf '%s\n' "$out" | grep -q "== 130 rows, 0 failed" || {
+          grep -q "== 130 rows, 0 failed" <<<"$out" || {
             echo "::error::the streaming-opening fixture authority did not report 130 rows 0 failed"
             exit 1
           }
@@ -3378,7 +3379,7 @@ jobs:
             || { printf '%s\n' "$out"; echo "::error::the round-4 caller probes did not pass"; exit 1; }
           printf '%s\n' "$out" | tail -3
           for required in $REQUIRED; do
-            printf '%s\n' "$out" | grep -qE "PASS .*$required\$" \
+            grep -qE "PASS .*$required\$" <<<"$out" \
               || { echo "::error::$required did not run and pass"; exit 1; }
           done
           echo "round-4 caller probes: all 3 executed and green"
@@ -3409,7 +3410,7 @@ jobs:
                   --retries 0 --all-features -E 'binary(review_round4_disposition)' 2>&1) \
             || { printf '%s\n' "$out"; echo "::error::the round-4b disposition probe did not pass"; exit 1; }
           printf '%s\n' "$out" | tail -3
-          printf '%s\n' "$out" | grep -qE "PASS .*$required\$" \
+          grep -qE "PASS .*$required\$" <<<"$out" \
             || { echo "::error::$required did not run and pass"; exit 1; }
           listed=$(printf '%s\n' "$out" | grep -cE '^ +(PASS|FAIL)')
           [ "$listed" -ge 16 ] \
@@ -4603,7 +4604,7 @@ jobs:
           out=$(python -m pytest -v --timeout=900 --timeout-method=thread \
                   tests/test_paid_a2a_sdk.py 2>&1 | tee /dev/stderr)
           for pin in $pins; do
-            printf '%s\n' "$out" | grep -qE "::${pin} PASSED" || {
+            grep -qE "::${pin} PASSED" <<<"$out" || {
               echo "::error::pinned paid-A2A witness ${pin} did not pass"; exit 1; }
           done
           n=$(printf '%s\n' "$out" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | tail -1)
@@ -5232,11 +5233,11 @@ jobs:
             echo "::error::CGO_ENABLED=0 build succeeded — the cgo_disabled.go guard is gone"
             exit 1
           fi
-          if ! printf '%s' "$out" | grep -q "requires_cgo"; then
+          if ! grep -q "requires_cgo" <<<"$out"; then
             echo "::error::the cgo-disabled build failed without naming cgo"
             exit 1
           fi
-          if printf '%s' "$out" | grep -q "undefined: net\."; then
+          if grep -q "undefined: net\." <<<"$out"; then
             echo "::error::the misleading 'undefined: net.New' diagnostic is back"
             exit 1
           fi
@@ -6946,7 +6947,7 @@ jobs:
           for t in routed_round_trip_runs_on_wasm \
                    clock_reads_do_not_panic_on_wasm \
                    aead_golden_vector_matches_on_the_wasm_backend; do
-            printf '%s\n' "$out" | grep -q "test $t \.\.\. ok" || {
+            grep -q "test $t \.\.\. ok" <<<"$out" || {
               echo "::error::wasm test $t did not run or did not pass"
               exit 1
             }
@@ -6992,7 +6993,7 @@ jobs:
             echo "--- $target graph"
             printf '%s\n' "$tree"
             for forbidden in tokio mio socket2 net-mesh; do
-              if printf '%s\n' "$tree" | grep -qE "^[^a-z]*${forbidden} v"; then
+              if grep -qE "^[^a-z]*${forbidden} v" <<<"$tree"; then
                 echo "::error::net-mesh-wire depends on ${forbidden} in the $target graph; the wire layer must stay runtime-free"
                 status=1
               fi
@@ -7537,14 +7538,14 @@ jobs:
           cargo test --features mock-control-plane 2>&1 | tee /tmp/leaf-native.log
           total=$(grep -c '^test .* \.\.\. ok$' /tmp/leaf-native.log || true)
           echo "leaf native tests: $total"
-          # FLOOR is the measured inventory of this exact command: 308 lib
+          # FLOOR is the measured inventory of this exact command: 309 lib
           # units + 189 across the native integration binaries (the four
           # `wasm_*` binaries compile to 0 tests natively, by design, and
           # doctests are 0). No test in the leaf is `#[cfg(unix)]`/
           # `#[cfg(windows)]`, so the count is platform-independent.
           # Raise it in the SAME commit as the witnesses it counts.
-          if [ "$total" -lt 497 ]; then
-            echo "::error::the leaf's native surface ran $total tests, floor is 497 — \
+          if [ "$total" -lt 498 ]; then
+            echo "::error::the leaf's native surface ran $total tests, floor is 498 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi

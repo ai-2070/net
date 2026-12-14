@@ -103,7 +103,8 @@ tracing = "0.1"
 # payloads are signed EIP-3009 authorizations) and the signed billing
 # record. On unix they are created 0600; Windows has no mode, so the
 # equivalent is an explicit owner-only DACL, which needs these APIs.
-# Already in the workspace lock transitively — no new supply chain.
+# Same version as the core crate's own windows-sys dependency, so the two
+# share one copy in the workspace lock.
 
 # `O_NOFOLLOW` + `O_NONBLOCK` for the billing log's open. std exposes
 # `custom_flags` but not the flag values, and the alternative — checking
@@ -114,7 +115,7 @@ tracing = "0.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

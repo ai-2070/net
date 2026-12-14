@@ -13,10 +13,12 @@ also needs provisioning, key rotation, route setup, capacity planning, monitorin
 and a tested failure model.
 
 The tutorial is Rust-only. The TypeScript, Python, and Go bindings can register a
-token-gated channel, install a subnet policy, and publish on a channel, but they
-expose only CortEX's built-in tasks, memories, and workflow adapters and cannot run
-a custom fold, so they have no equivalent for any step from "The operations fold"
-onward.
+token-gated channel, install a subnet policy, and publish on a channel, and they
+have CortEX's built-in adapters, but they cannot run a fold of your own, and the
+operations state this tutorial folds into has no equivalent there. If that state
+can be one row per key over JSON events, a
+[view](/docs/guides/cortex-folds#views-a-read-model-without-writing-a-fold) gives
+every binding a dashboard-style read model without a fold.
 
 ## The shape
 

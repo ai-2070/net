@@ -13,6 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+use super::action::MeshOsAction;
 use super::event::{
     AdminEvent, AvoidScope, BlobAnnouncement, ChainId, DaemonHealth, DaemonIntent,
     DaemonIntentUpdate, DaemonLifecycleSignal, DaemonRef, LocalReplicaIntent,
@@ -28,6 +29,11 @@ use super::supervision::BackoffTracker;
 pub struct MeshOsState {
     /// Per-daemon observed status (Phase B fills the body).
     pub(crate) daemons: HashMap<DaemonRef, DaemonStatus>,
+    /// The drain deadline an `EnterMaintenance` without one gets
+    /// (`MaintenanceConfig::default_drain_deadline`, set by the loop
+    /// at construction). `None` leaves such a drain unbounded, which
+    /// only a bare `MeshOsState::default()` does (MOS-06).
+    pub(crate) default_drain_deadline: Option<Duration>,
     /// Replicas this node observes — keyed by chain id, valued
     /// by the set of holders the substrate knows about.
     /// `BTreeSet` keeps holder iteration deterministically
@@ -294,11 +300,16 @@ impl MeshOsState {
             MaintenanceState::DrainFailed { .. } => MaintenanceMirror::DrainFailed,
             MaintenanceState::Recovery { .. } => MaintenanceMirror::Recovery,
         };
-        self.maintenance.insert(node, mirror);
         if node == this_node {
             // Forward-only transitions. A late-arriving observed
             // event for an older state (e.g. a replay anomaly
             // pushing Recovery back to Maintenance) is dropped.
+            //
+            // BUG_AUDIT_2026_11_14 MOS-08: checked before either
+            // projection changes. The peer mirror used to be written
+            // first, so a rejected transition still moved this node's
+            // public mirror, and the snapshot's peer and local states
+            // contradicted each other until another update.
             if !self.local_maintenance.is_valid_successor(&state) {
                 tracing::warn!(
                     target: "meshos",
@@ -308,7 +319,30 @@ impl MeshOsState {
                 );
                 return;
             }
+            self.maintenance.insert(node, mirror);
+            // MOS-06 review: an observed `EnteringMaintenance` that
+            // carries no deadline (a replay, or a source that does not
+            // track it) keeps the deadline already in force; replacing
+            // it with `None` would leave the drain unbounded.
+            let state = match (&self.local_maintenance, state) {
+                (
+                    MaintenanceState::EnteringMaintenance {
+                        deadline: Some(current),
+                        ..
+                    },
+                    MaintenanceState::EnteringMaintenance {
+                        since,
+                        deadline: None,
+                    },
+                ) => MaintenanceState::EnteringMaintenance {
+                    since,
+                    deadline: Some(*current),
+                },
+                (_, state) => state,
+            };
             self.local_maintenance = state;
+        } else {
+            self.maintenance.insert(node, mirror);
         }
     }
 
@@ -326,7 +360,36 @@ impl MeshOsState {
     }
 
     fn apply_daemon(&mut self, daemon: &DaemonRef, signal: &DaemonLifecycleSignal) {
-        let status = self.daemons.entry(daemon.clone()).or_default();
+        // BUG_AUDIT_2026_11_14 MOS-09: the registry sends an empty name
+        // when it cannot read the host's (an unregister or crash report
+        // while the host's mutex is held) and tells observers to
+        // correlate by id. Such a signal folds into the entry already
+        // known under that id. Keyed by the full `{id, name}`, it made a
+        // second, empty-named entry and left the named one as it was —
+        // a daemon stuck `Running`, which suppressed its restart and
+        // blocked maintenance from completing.
+        let key = if daemon.name.is_empty() {
+            self.daemons
+                .keys()
+                .find(|known| known.id == daemon.id)
+                .cloned()
+                .unwrap_or_else(|| daemon.clone())
+        } else {
+            // MOS-09 review: a named signal for an id first seen under
+            // the empty fallback name takes that placeholder's entry
+            // over, so the daemon does not end up with two.
+            let placeholder = DaemonRef {
+                id: daemon.id,
+                name: String::new(),
+            };
+            if !self.daemons.contains_key(daemon) {
+                if let Some(status) = self.daemons.remove(&placeholder) {
+                    self.daemons.insert(daemon.clone(), status);
+                }
+            }
+            daemon.clone()
+        };
+        let status = self.daemons.entry(key).or_default();
         match signal {
             DaemonLifecycleSignal::Started { at } => {
                 status.last_started = Some(*at);
@@ -380,9 +443,20 @@ impl MeshOsState {
                     // wire-form Duration. Two replays produce
                     // identical Instants because `anchor` is
                     // pinned to `last_tick`.
+                    //
+                    // BUG_AUDIT_2026_11_14 MOS-06: no `drain_for` means
+                    // the configured default, resolved here so the
+                    // authoritative state, the snapshot, the
+                    // `DrainStart` control and reconcile's
+                    // `DrainFailed` check all share one deadline.
+                    // Before, the state kept `None`: `DrainStart`
+                    // advertised the default, and reconcile never
+                    // failed the drain.
                     self.local_maintenance = MaintenanceState::EnteringMaintenance {
                         since: anchor,
-                        deadline: drain_for.map(|d| anchor + d),
+                        deadline: drain_for
+                            .or(self.default_drain_deadline)
+                            .map(|d| anchor + d),
                     };
                 }
             }
@@ -534,17 +608,62 @@ pub struct DesiredState {
     /// run-anywhere case stays a plain intent map and existing call
     /// sites are untouched.
     pub(crate) desired_daemon_nodes: HashMap<DaemonRef, NodeId>,
+    /// Bumped by every fold below. The event loop republishes its
+    /// view for the executor when it changes (MOS-10).
+    pub(crate) generation: u64,
 }
 
 impl DesiredState {
     /// Fold a placement-intent input event (cluster-wide count).
     pub fn apply(&mut self, intent: &PlacementIntent) {
+        self.generation = self.generation.wrapping_add(1);
         self.desired_replicas
             .insert(intent.chain, intent.desired_replicas);
     }
 
+    /// The intent `daemon` has on `this_node`: its desired intent, or
+    /// `Stop` when it is pinned to another node (a pinned daemon only
+    /// runs on its pin target). `None` when no intent is known.
+    pub(crate) fn effective_daemon_intent(
+        &self,
+        daemon: &DaemonRef,
+        this_node: NodeId,
+    ) -> Option<DaemonIntent> {
+        let intent = *self.desired_daemons.get(daemon)?;
+        Some(match self.desired_daemon_nodes.get(daemon) {
+            Some(pinned) if *pinned != this_node => DaemonIntent::Stop,
+            _ => intent,
+        })
+    }
+
+    /// Whether the current desired state contradicts `action`, which
+    /// was emitted against an earlier one: a start for a daemon whose
+    /// intent here is now `Stop` (or whose pin moved away), a stop
+    /// for one that is now `Run`, a pull for a chain this node should
+    /// now drop, a drop for one it should now hold. Only an explicit
+    /// opposite intent supersedes; an action whose intent is simply
+    /// unknown is left to run. Other kinds are never superseded.
+    pub(crate) fn supersedes(&self, action: &MeshOsAction, this_node: NodeId) -> bool {
+        match action {
+            MeshOsAction::StartDaemon { daemon } => {
+                self.effective_daemon_intent(daemon, this_node) == Some(DaemonIntent::Stop)
+            }
+            MeshOsAction::StopDaemon { daemon, .. } => {
+                self.effective_daemon_intent(daemon, this_node) == Some(DaemonIntent::Run)
+            }
+            MeshOsAction::PullReplica { chain, .. } => {
+                self.desired_local_replicas.get(chain) == Some(&LocalReplicaIntent::Drop)
+            }
+            MeshOsAction::DropReplica { chain } => {
+                self.desired_local_replicas.get(chain) == Some(&LocalReplicaIntent::Hold)
+            }
+            _ => false,
+        }
+    }
+
     /// Fold a daemon-intent input event.
     pub fn apply_daemon_intent(&mut self, update: &DaemonIntentUpdate) {
+        self.generation = self.generation.wrapping_add(1);
         self.desired_daemons
             .insert(update.daemon.clone(), update.intent);
         // Maintain the sparse node-pin companion. A later run-anywhere
@@ -563,6 +682,7 @@ impl DesiredState {
 
     /// Fold a per-node replica intent input event.
     pub fn apply_local_replica_intent(&mut self, update: &LocalReplicaIntentUpdate) {
+        self.generation = self.generation.wrapping_add(1);
         self.desired_local_replicas
             .insert(update.chain, update.intent);
     }
@@ -577,11 +697,32 @@ impl DesiredState {
             if *node != this_node {
                 return;
             }
+            self.generation = self.generation.wrapping_add(1);
             for chain in chains {
                 self.desired_local_replicas
                     .insert(*chain, LocalReplicaIntent::Drop);
             }
         }
+    }
+}
+
+/// What the executor checks a queued or deferred action against before
+/// dispatching it: the loop's desired state, and whether local
+/// maintenance currently holds daemon starts. Published by the event
+/// loop whenever either changes (MOS-10, MOS-07 review).
+#[derive(Clone, Debug, Default)]
+pub struct IntentView {
+    pub(crate) desired: DesiredState,
+    pub(crate) holding_starts: bool,
+}
+
+impl IntentView {
+    /// Whether `action` should no longer run: the desired state
+    /// supersedes it ([`DesiredState::supersedes`]), or it is a
+    /// `StartDaemon` while local maintenance holds starts.
+    pub(crate) fn supersedes(&self, action: &MeshOsAction, this_node: NodeId) -> bool {
+        (self.holding_starts && matches!(action, MeshOsAction::StartDaemon { .. }))
+            || self.desired.supersedes(action, this_node)
     }
 }
 
@@ -842,6 +983,211 @@ mod tests {
         assert!(matches!(
             state.local_maintenance,
             MaintenanceState::ExitingMaintenance { .. }
+        ));
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-08: a transition the successor guard
+    /// rejects leaves this node's public mirror alone too, so the
+    /// snapshot's peer and local states agree. Before, the mirror was
+    /// overwritten before the guard ran.
+    #[test]
+    fn a_rejected_local_transition_leaves_the_mirror_alone() {
+        const THIS_NODE: NodeId = 42;
+        let mut state = MeshOsState::default();
+        let base = Instant::now();
+        state.local_maintenance = MaintenanceState::Recovery { since: base };
+        state
+            .maintenance
+            .insert(THIS_NODE, MaintenanceMirror::Recovery);
+        state.apply(
+            &MeshOsEvent::MaintenanceTransitionObserved {
+                node: THIS_NODE,
+                state: MaintenanceState::Maintenance { since: base },
+            },
+            THIS_NODE,
+        );
+        assert!(matches!(
+            state.local_maintenance,
+            MaintenanceState::Recovery { .. }
+        ));
+        assert_eq!(
+            state.maintenance.get(&THIS_NODE).copied(),
+            Some(MaintenanceMirror::Recovery),
+            "the rejected Maintenance must not reach the mirror"
+        );
+        // A remote node's mirror still follows what it reports.
+        state.apply(
+            &MeshOsEvent::MaintenanceTransitionObserved {
+                node: 7,
+                state: MaintenanceState::Maintenance { since: base },
+            },
+            THIS_NODE,
+        );
+        assert_eq!(
+            state.maintenance.get(&7).copied(),
+            Some(MaintenanceMirror::Maintenance)
+        );
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-09: a lifecycle signal with the
+    /// registry's empty fallback name folds into the daemon already
+    /// known under that id. Before, it made a second, empty-named entry
+    /// and left the named one `Running`.
+    #[test]
+    fn an_empty_fallback_name_folds_into_the_known_daemon() {
+        let named = DaemonRef {
+            id: 7,
+            name: "telemetry".into(),
+        };
+        let at = Instant::now();
+        let mut state = MeshOsState::default();
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: named.clone(),
+                signal: DaemonLifecycleSignal::Started { at },
+            },
+            0,
+        );
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: DaemonRef {
+                    id: 7,
+                    name: String::new(),
+                },
+                signal: DaemonLifecycleSignal::ExitedCleanly { at },
+            },
+            0,
+        );
+        assert_eq!(state.daemons.len(), 1, "one daemon, one entry");
+        assert!(matches!(
+            state.daemons[&named].lifecycle,
+            DaemonLifecycle::Stopped
+        ));
+        // An empty name with no known id still gets an entry.
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: DaemonRef {
+                    id: 8,
+                    name: String::new(),
+                },
+                signal: DaemonLifecycleSignal::ExitedCleanly { at },
+            },
+            0,
+        );
+        assert_eq!(state.daemons.len(), 2);
+    }
+
+    /// MOS-10: the desired state supersedes an action only on an
+    /// explicit opposite intent, and a pin moved away counts as `Stop`.
+    #[test]
+    fn desired_state_supersedes_only_on_an_opposite_intent() {
+        const THIS: NodeId = 1;
+        let d = DaemonRef {
+            id: 7,
+            name: "telemetry".into(),
+        };
+        let start = MeshOsAction::StartDaemon { daemon: d.clone() };
+        let stop = MeshOsAction::StopDaemon {
+            daemon: d.clone(),
+            reason: "x".into(),
+            deadline: Instant::now(),
+        };
+        let mut desired = DesiredState::default();
+        assert!(
+            !desired.supersedes(&start, THIS),
+            "unknown intent: left to run"
+        );
+        assert!(!desired.supersedes(&stop, THIS));
+        let update = |intent, node| DaemonIntentUpdate {
+            daemon: d.clone(),
+            intent,
+            node,
+        };
+        desired.apply_daemon_intent(&update(DaemonIntent::Run, None));
+        assert!(!desired.supersedes(&start, THIS));
+        assert!(desired.supersedes(&stop, THIS));
+        desired.apply_daemon_intent(&update(DaemonIntent::Run, Some(2)));
+        assert!(desired.supersedes(&start, THIS), "pin moved away");
+        desired.apply_daemon_intent(&update(DaemonIntent::Stop, None));
+        assert!(desired.supersedes(&start, THIS));
+        assert!(!desired.supersedes(&stop, THIS));
+
+        let pull = MeshOsAction::PullReplica {
+            chain: 5,
+            source: 2,
+        };
+        let drop = MeshOsAction::DropReplica { chain: 5 };
+        desired.apply_local_replica_intent(&LocalReplicaIntentUpdate {
+            chain: 5,
+            intent: LocalReplicaIntent::Drop,
+        });
+        assert!(desired.supersedes(&pull, THIS));
+        assert!(!desired.supersedes(&drop, THIS));
+    }
+
+    /// MOS-06 review: an observed `EnteringMaintenance` without a
+    /// deadline keeps the deadline already in force.
+    #[test]
+    fn an_observed_drain_without_a_deadline_keeps_the_current_one() {
+        const THIS_NODE: NodeId = 42;
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(600);
+        let mut state = MeshOsState {
+            local_maintenance: MaintenanceState::EnteringMaintenance {
+                since: base,
+                deadline: Some(deadline),
+            },
+            ..MeshOsState::default()
+        };
+        state.apply(
+            &MeshOsEvent::MaintenanceTransitionObserved {
+                node: THIS_NODE,
+                state: MaintenanceState::EnteringMaintenance {
+                    since: base + Duration::from_secs(1),
+                    deadline: None,
+                },
+            },
+            THIS_NODE,
+        );
+        match state.local_maintenance {
+            MaintenanceState::EnteringMaintenance { deadline: d, .. } => {
+                assert_eq!(d, Some(deadline), "the drain stays bounded")
+            }
+            other => panic!("expected EnteringMaintenance, got {other:?}"),
+        }
+    }
+
+    /// MOS-09 review: an id first seen under the empty fallback name
+    /// and then under its real name has one entry.
+    #[test]
+    fn a_named_signal_takes_over_the_empty_named_placeholder() {
+        let at = Instant::now();
+        let mut state = MeshOsState::default();
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: DaemonRef {
+                    id: 9,
+                    name: String::new(),
+                },
+                signal: DaemonLifecycleSignal::ExitedCleanly { at },
+            },
+            0,
+        );
+        let named = DaemonRef {
+            id: 9,
+            name: "telemetry".into(),
+        };
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: named.clone(),
+                signal: DaemonLifecycleSignal::Started { at },
+            },
+            0,
+        );
+        assert_eq!(state.daemons.len(), 1, "one daemon, one entry");
+        assert!(matches!(
+            state.daemons[&named].lifecycle,
+            DaemonLifecycle::Running
         ));
     }
 

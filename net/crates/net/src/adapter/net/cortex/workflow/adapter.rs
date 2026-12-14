@@ -194,6 +194,13 @@ impl WorkflowAdapter {
         self.inner.state().read().get(id)
     }
 
+    /// Close the underlying adapter, so later appends fail. Test-only:
+    /// lets the step driver's tests make a `start` append fail.
+    #[cfg(test)]
+    pub(crate) fn close_for_test(&self) -> Result<(), CortexAdapterError> {
+        self.inner.close()
+    }
+
     /// Has cancellation been requested for `id`? The worker polls this.
     pub fn is_cancel_requested(&self, id: TaskId) -> bool {
         self.inner.state().read().is_cancel_requested(id)
