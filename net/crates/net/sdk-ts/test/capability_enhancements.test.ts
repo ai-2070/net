@@ -445,6 +445,52 @@ describe('p.* fluent predicate builder', () => {
 // was 0, so 0.0.4 satisfied 0.0.3 (it shouldn't). Mirrors the
 // Rust + Python fixes (CR / P1-D).
 describe('semverCompatible 0.0.x exact-only', () => {
+  // TSDK-04 review: a component is a peer-announced tag value. One with
+  // more than 20 significant digits is past u64::MAX and must be refused
+  // without a BigInt conversion (superlinear in the digit count), while
+  // any number of leading zeros still parses, as Rust's u64 parse does.
+  it('refuses an over-long semver component without converting it', () => {
+    const key = tagKey('software', 'runtime.python');
+    const huge = '9'.repeat(60_000);
+    const seen: number[] = [];
+    const real = globalThis.BigInt;
+    globalThis.BigInt = ((v: string | number | bigint | boolean) => {
+      if (typeof v === 'string') seen.push(v.length);
+      return real(v);
+    }) as BigIntConstructor;
+    try {
+      expect(
+        evaluatePredicate(p.semverAtLeast(key, '1.0.0'), [`software.runtime.python=${huge}`], {}),
+      ).toBe(false);
+      expect(
+        evaluatePredicate(
+          p.semverAtLeast(key, '1.0.0'),
+          [`software.runtime.python=1${'0'.repeat(20)}.0.0`],
+          {},
+        ),
+      ).toBe(false);
+    } finally {
+      globalThis.BigInt = real;
+    }
+    expect(Math.max(0, ...seen)).toBeLessThanOrEqual(20);
+    // Leading zeros are not significant: 000…0002.0.0 is 2.0.0.
+    expect(
+      evaluatePredicate(
+        p.semverAtLeast(key, '1.0.0'),
+        [`software.runtime.python=${'0'.repeat(500)}2.0.0`],
+        {},
+      ),
+    ).toBe(true);
+    // u64::MAX itself is still a valid component.
+    expect(
+      evaluatePredicate(
+        p.semverAtLeast(key, '18446744073709551615.0.0'),
+        ['software.runtime.python=18446744073709551615.0.0'],
+        {},
+      ),
+    ).toBe(true);
+  });
+
   it('rejects different patch in the 0.0.x band', () => {
     // Stored 0.0.4 against required 0.0.3: should miss (every
     // patch in the 0.0.x band is a breaking change).

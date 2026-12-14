@@ -1120,13 +1120,26 @@ const U64_MAX = 0xffff_ffff_ffff_ffffn;
  * a leading `+`, but `parseSemver` cuts the string at the first `+` as
  * build metadata, so no component can carry one.) Missing components
  * default to 0, as in the substrate.
+ *
+ * The component is a tag value a remote peer announced, so its length
+ * is attacker-chosen. A value with more than 20 significant digits is
+ * past `u64::MAX` (20 digits) and refused before `BigInt` sees it:
+ * converting a huge digit string is superlinear, and every semver leaf
+ * re-parses every value under its key for every candidate. Leading
+ * zeros are skipped first, since Rust's parse accepts any number of them.
  */
 function parseSemverComponent(s: string | undefined): bigint | undefined {
   if (s === undefined) return 0n;
   if (!/^[0-9]+$/.test(s)) return undefined;
-  const n = BigInt(s);
+  let start = 0;
+  while (start < s.length - 1 && s.charCodeAt(start) === 0x30) start++;
+  if (s.length - start > U64_MAX_DIGITS) return undefined;
+  const n = BigInt(s.slice(start));
   return n <= U64_MAX ? n : undefined;
 }
+
+/** Decimal digits in `u64::MAX` (18446744073709551615). */
+const U64_MAX_DIGITS = 20;
 
 function parseSemver(s: string): SemverTriple | undefined {
   // Drop pre-release / build suffix.

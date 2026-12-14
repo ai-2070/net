@@ -60,7 +60,9 @@ install time.
   equal when they differ (`9007199254740992.0.0` passed `semverAtLeast`
   `9007199254740993.0.0`). A component past `u64::MAX` now makes the version
   unparseable, and the leaf false, as in Rust. Ordinary versions are
-  unaffected.
+  unaffected. A component with more than 20 significant digits is refused
+  before it is converted, so a peer announcing a huge digit string costs a
+  length check, not a big-integer parse; leading zeros still parse.
 - **`tagFromString` keeps an empty axis key or value as an axis tag.**
   `hardware.cpu_cores=` is now `{ kind: 'axisValue', value: '' }`, and
   `hardware.` is `{ kind: 'axisPresent', key: '' }`, as in the substrate's

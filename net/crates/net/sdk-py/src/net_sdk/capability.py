@@ -1080,6 +1080,12 @@ def _parse_semver(s: str) -> Optional[Tuple[int, int, int]]:
     # schema-side accepted-sets agree.
     if not _SEMVER_COMPONENT.match(parts[0]):
         return None
+    # TSDK-04 review: a component is a peer-announced tag value. More than
+    # 20 significant digits is past ``u64::MAX``; refuse it before ``int``
+    # converts it (quadratic in the digit count). Leading zeros (and the
+    # ``+`` Rust accepts) are not significant.
+    if any(len(c.lstrip("+").lstrip("0")) > _U64_MAX_DIGITS for c in parts):
+        return None
     try:
         major = int(parts[0])
         if len(parts) > 1:
@@ -1109,6 +1115,7 @@ def _parse_semver(s: str) -> Optional[Tuple[int, int, int]]:
 # circular import from the schema module.
 _SEMVER_COMPONENT = re.compile(r"^\+?[0-9]+$")
 _U64_MAX = 0xFFFF_FFFF_FFFF_FFFF
+_U64_MAX_DIGITS = 20  # len("18446744073709551615")
 
 
 def _semver_compatible(lhs: Tuple[int, int, int], rhs: Tuple[int, int, int]) -> bool:
