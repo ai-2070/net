@@ -415,6 +415,9 @@ pub struct MockPortMapperClient {
     renew_results:
         parking_lot::Mutex<std::collections::VecDeque<Result<PortMapping, PortMappingError>>>,
     remove_calls: std::sync::atomic::AtomicU32,
+    /// `internal_port` of the most recent `install()` call (0 until
+    /// one is made: port 0 is never a valid install request).
+    last_install_port: std::sync::atomic::AtomicU32,
 }
 
 impl MockPortMapperClient {
@@ -426,6 +429,7 @@ impl MockPortMapperClient {
             install_results: parking_lot::Mutex::new(Default::default()),
             renew_results: parking_lot::Mutex::new(Default::default()),
             remove_calls: std::sync::atomic::AtomicU32::new(0),
+            last_install_port: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -447,6 +451,19 @@ impl MockPortMapperClient {
     /// How many times `remove()` has been called. Monotonic.
     pub fn remove_call_count(&self) -> u32 {
         self.remove_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The `internal_port` the most recent `install()` asked to
+    /// map, or `None` before any install. Lets an integration test
+    /// check which socket port the task maps.
+    pub fn last_install_internal_port(&self) -> Option<u16> {
+        match self
+            .last_install_port
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => None,
+            port => Some(port as u16),
+        }
     }
 
     /// Number of queued `probe()` responses not yet consumed.
@@ -483,9 +500,13 @@ impl PortMapperClient for MockPortMapperClient {
 
     async fn install(
         &self,
-        _internal_port: u16,
+        internal_port: u16,
         _ttl: Duration,
     ) -> Result<PortMapping, PortMappingError> {
+        self.last_install_port.store(
+            u32::from(internal_port),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.install_results
             .lock()
             .pop_front()

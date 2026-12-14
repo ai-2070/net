@@ -28532,7 +28532,10 @@ impl MeshNode {
             let publish_mu = self.traversal_publish_mu.clone();
             let shutdown = self.shutdown.clone();
             let shutdown_notify = self.shutdown_notify.clone();
-            let internal_port = self.config.bind_addr.port();
+            // The socket's ACTUAL bound port: with `bind_addr` port 0 the
+            // configured value is 0 and the mapper could not point at the
+            // socket the OS allocated (NAT-03).
+            let internal_port = self.local_addr().port();
             let renewal = self.traversal_config.port_mapping_renewal;
             Some(tokio::spawn(async move {
                 let client: Box<dyn PortMapperClient> = match sequential_mapper_from_os().await {
@@ -29378,7 +29381,9 @@ impl MeshNode {
             self.reflex_override_active.clone(),
             self.traversal_publish_mu.clone(),
         );
-        let internal_port = self.config.bind_addr.port();
+        // The bound port, not the configured one (0 for an ephemeral
+        // bind) — NAT-03.
+        let internal_port = self.local_addr().port();
         let renewal = self.traversal_config.port_mapping_renewal;
         let task = PortMapperTask::new(
             client,

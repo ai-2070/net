@@ -138,3 +138,43 @@ async fn explicit_spawn_install_pins_reflex_override() {
     // through the 100-tick renewal queue.
     handle.abort();
 }
+
+/// NAT-03: the mapping task was handed `config.bind_addr.port()`,
+/// which is 0 for an ephemeral `127.0.0.1:0` bind, so the mapper
+/// could not publish a mapping to the socket the OS allocated. It now
+/// maps the socket's actual bound port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mapping_targets_the_bound_port_not_the_configured_zero() {
+    let cfg = base_config();
+    assert_eq!(
+        cfg.bind_addr.port(),
+        0,
+        "the witness needs an ephemeral bind"
+    );
+    let node = build_node(cfg).await;
+    node.start();
+    let bound = node.local_addr().port();
+    assert_ne!(bound, 0);
+
+    let mock = Arc::new(MockPortMapperClient::new());
+    mock.queue_probe(Ok(()));
+    mock.queue_install(Ok(PortMapping {
+        external: "198.51.100.12:40000".parse().unwrap(),
+        internal_port: bound,
+        ttl: Duration::from_secs(3600),
+        protocol: Protocol::NatPmp,
+    }));
+    let handle = node.spawn_port_mapping_loop(Box::new(Arc::clone(&mock)));
+    for _ in 0..50 {
+        if node.traversal_stats().port_mapping_active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mock.last_install_internal_port(),
+        Some(bound),
+        "the task must map the socket's bound port",
+    );
+    handle.abort();
+}
