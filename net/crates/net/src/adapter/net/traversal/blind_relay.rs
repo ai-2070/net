@@ -1038,8 +1038,20 @@ impl BlindRelay {
     }
 
     async fn serve_tcp(&self) {
+        // Accepted connections (splices, joiners, tunnels) are owned by this
+        // future, not detached: dropping `run()` drops the set, which aborts
+        // every connection task (NAT-07). Detached tasks held `Arc`s on the
+        // relay state and socket, so a cancelled relay kept forwarding over
+        // its live tunnels and kept the UDP port bound.
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let stream = match self.listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = self.listener.accept() => accepted,
+                // Reap finished connection tasks so the set stays bounded by
+                // the live ones.
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            };
+            let stream = match accepted {
                 Ok((stream, _)) => stream,
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1056,7 +1068,7 @@ impl BlindRelay {
                 continue;
             };
             let shared = self.shared.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let _permit = permit;
                 shared.serve_stream(stream).await;
             });
@@ -2562,4 +2574,31 @@ mod tests {
         relay_task.abort();
     }
 
+    /// NAT-07: accepted TCP connections were detached tasks holding the
+    /// relay's state and socket, so cancelling `run()` left established
+    /// tunnels forwarding. They are now owned by `run()` and end with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_the_relay_ends_its_accepted_tunnels() {
+        let (relay_addr, core, relay_task) = live_relay(RelayConfig::default()).await;
+        let mut tunnel = TcpStream::connect(relay_addr).await.unwrap();
+        let mut preamble = [0u8; splice::PREAMBLE_LEN];
+        preamble[0] = splice::TUNNEL;
+        tunnel.write_all(&preamble).await.unwrap();
+        let mut status = [0u8; 1];
+        tunnel.read_exact(&mut status).await.unwrap();
+        assert_eq!(status[0], splice::OK);
+        assert_eq!(core.stats().tunnels_opened.load(Ordering::Relaxed), 1);
+
+        relay_task.abort();
+        let _ = relay_task.await;
+
+        // The tunnel's server side is gone: the stream ends (EOF or reset)
+        // promptly, instead of living until `channel_idle`.
+        let mut buf = [0u8; 16];
+        let ended = tokio::time::timeout(Duration::from_secs(5), tunnel.read(&mut buf)).await;
+        assert!(
+            matches!(ended, Ok(Ok(0)) | Ok(Err(_))),
+            "an accepted tunnel must not outlive the cancelled relay: {ended:?}",
+        );
+    }
 }
