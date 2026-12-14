@@ -386,6 +386,13 @@ impl SignalBudget {
             .map(|s| s.dialogs.len())
             .unwrap_or(0)
     }
+
+    /// Whether `dialog` is currently reserved for `peer`.
+    pub fn holds_dialog(&self, peer: u64, dialog: u64) -> bool {
+        self.senders
+            .get(&peer)
+            .is_some_and(|s| s.dialogs.contains(&dialog))
+    }
 }
 
 #[cfg(test)]

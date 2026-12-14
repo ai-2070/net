@@ -30560,11 +30560,26 @@ impl MeshNode {
         // Answer/Candidate/Reject for it were refused as unknown while
         // the driver session sat until expiry. A full budget is now
         // the caller's error, and nothing is allocated or sent.
-        if !self.register_outbound_dialog(peer_node_id, dialog) {
-            return Err(AdapterError::Connection(format!(
-                "rtc: peer {peer_node_id:#x} already holds {} signalling dialogs",
-                super::rtc::MAX_DIALOGS_PER_PEER
-            )));
+        //
+        // The reservation must be THIS call's own, so the unwinds below
+        // release only what it took (NRTC-05 review): an id some other
+        // attempt already holds is refused as a collision rather than
+        // shared, and the unwinds touch the budget slot alone — not the
+        // generic terminal cleanup, which also consumes a bootstrap
+        // attempt's owner record.
+        {
+            let mut budget = self.rtc_signal_budget.lock();
+            if budget.holds_dialog(peer_node_id, dialog) {
+                return Err(AdapterError::Connection(format!(
+                    "rtc: dialog id {dialog:#x} is already in use with peer {peer_node_id:#x}"
+                )));
+            }
+            if !budget.note_outbound_dialog(peer_node_id, dialog) {
+                return Err(AdapterError::Connection(format!(
+                    "rtc: peer {peer_node_id:#x} already holds {} signalling dialogs",
+                    super::rtc::MAX_DIALOGS_PER_PEER
+                )));
+            }
         }
         let offer = {
             let mut table = self.rtc_dialogs.lock().await;
@@ -30575,12 +30590,28 @@ impl MeshNode {
                 Err(e) => {
                     // Nothing owns the slot: give it back.
                     drop(table);
-                    self.release_signal_budget(peer_node_id, dialog);
+                    self.rtc_signal_budget
+                        .lock()
+                        .end_dialog(peer_node_id, dialog);
                     return Err(AdapterError::Connection(e));
                 }
             }
         };
-        self.send_rtc_signal(peer_node_id, &offer).await?;
+        if let Err(e) = self.send_rtc_signal(peer_node_id, &offer).await {
+            // The Offer never left (NRTC-05 review): unwind the engine
+            // dialog, its driver session and the reservation now, rather
+            // than holding all three until the ICE deadline — repeated
+            // send failures would otherwise exhaust the peer's dialog
+            // budget for that long.
+            let abandoned = self.rtc_dialogs.lock().await.remove(peer_node_id, dialog);
+            if let Some(entry) = abandoned {
+                let _ = driver.close(entry.peer).await;
+            }
+            self.rtc_signal_budget
+                .lock()
+                .end_dialog(peer_node_id, dialog);
+            return Err(e);
+        }
         // R4: trickle our own host candidate immediately. On a
         // native pair both sides know their bind address, so the
         // pair does not have to wait for a gathering round trip
@@ -31276,17 +31307,6 @@ impl MeshNode {
             .await
             .peer_for(claimed_node_id, dialog)
             .is_some()
-    }
-
-    /// Make a dialog **we** offered known to the inbound budget
-    /// (R5), so an immediate `Reject` for it correlates instead of
-    /// being refused as unknown — which kept the offer alive until
-    /// its timeout.
-    #[cfg(feature = "webrtc")]
-    fn register_outbound_dialog(&self, peer_node_id: u64, dialog: u64) -> bool {
-        self.rtc_signal_budget
-            .lock()
-            .note_outbound_dialog(peer_node_id, dialog)
     }
 
     /// How many dialogs this peer holds against the inbound budget
@@ -73697,6 +73717,28 @@ mod rtc_signal_budget_tests {
             node.rtc_dialogs.lock().await.open_for(peer),
             0,
             "no engine dialog may be allocated for an offer that cannot correlate"
+        );
+    }
+
+    /// NRTC-05 review: an Offer whose send fails never reached the peer,
+    /// so nothing can answer or reject it; its engine dialog, driver
+    /// session and budget reservation used to be held until the ICE
+    /// deadline. They are now unwound at once.
+    #[tokio::test]
+    async fn an_offer_that_could_not_be_sent_holds_nothing() {
+        let node = rtc_node().await;
+        // No session with this peer: the Offer's send fails.
+        let peer = 0x0FFE_0000_0000_0005u64;
+        assert!(node.offer_direct_path(peer).await.is_err());
+        assert_eq!(
+            node.rtc_signal_budget.lock().open_dialogs(peer),
+            0,
+            "the unsent Offer's reservation is released"
+        );
+        assert_eq!(
+            node.rtc_dialogs.lock().await.open_for(peer),
+            0,
+            "and so is its engine dialog"
         );
     }
 
