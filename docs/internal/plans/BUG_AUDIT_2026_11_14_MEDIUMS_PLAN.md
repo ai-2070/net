@@ -4,7 +4,7 @@
 
 **In progress, 2026-12-13.** The maintainer took every recommendation under *Decisions for the maintainer* (2026-12-13). Phase F1 has landed (the guard plan, #1586), and M0 and Phase A are done (branch `mediums-a`). This is the successor plan that [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) defers to under *Not in scope*. That plan took every High through Phases A–F. What remains is in [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md): the Mediums, the Lows, and the qualified entries whose severity or intent the audit left open.
 
-Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 ([`SUBP05_MIGRATION_HANDOFF_DESIGN.md`](SUBP05_MIGRATION_HANDOFF_DESIGN.md), merged in #1583), NHS-02 and ANCHOR-01, which still need a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md). Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
+Four items are tracked elsewhere, and only two of them are open Highs: SUBP-05 with the new SUBP-09 ([`SUBP05_MIGRATION_HANDOFF_DESIGN.md`](SUBP05_MIGRATION_HANDOFF_DESIGN.md), merged in #1583), and NHS-02 ([`NHS02_ROUTED_REPLACEMENT_DESIGN.md`](NHS02_ROUTED_REPLACEMENT_DESIGN.md), merged in #1588). The other two are ANCHOR-01, a qualified finding handled with the Highs, which still needs a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md), which is not a finding of its own. Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
 
 ## The gap
 
@@ -21,7 +21,7 @@ How these were counted, so the count can be repeated:
 2. A finding counts as fixed if its ID appears after that heading (except in a round's *Left open* section), or in the remediation plan, with grouped IDs expanded (`GANG-01/02/03`, `BLOB-01, -04`, `NRTC-01..05`).
 3. Every Medium that step 2 marked fixed was then checked by hand. Of the 46, 34 have a fix commit. The other twelve are PFACE-01, GRPC-01..06 and NRTC-01..05: the remediation plan names them only to say they are open (its F5 correction).
 
-The result was 230 open Mediums when this plan was drafted, 225 once Phase F1 landed. The remediation plan estimated about 237 on a coarser basis. The difference does not matter for the work, because rule 1 below re-checks every finding at head before it is fixed. The script is [`.github/scripts/audit-inventory.mjs`](../../../.github/scripts/audit-inventory.mjs) (slice M0). Run with `--counts`, it prints these numbers; `--area POL,PAY` prints one phase's open list. It reports ANCHOR-01 as qualified because that is its severity in the audit, though it is handled with the Highs.
+The result was 230 open Mediums when this plan was drafted, 225 once Phase F1 landed. The remediation plan estimated about 237 on a coarser basis. The difference does not matter for the work, because rule 1 below re-checks every finding at head before it is fixed. The script is [`.github/scripts/audit-inventory.mjs`](../../../.github/scripts/audit-inventory.mjs) (slice M0). The figures above are the baseline at the start of the plan. Run with `--counts`, the script prints the current figures instead: after Phase A, 203 open Mediums. `--area POL,PAY` prints one phase's open list. It reports ANCHOR-01 as qualified because that is its severity in the audit, though it is handled with the Highs.
 
 ## The design
 
@@ -69,7 +69,7 @@ Each phase lists its slices. A slice is a few findings in the same code, landed 
 
 ### Phase A: policy, payments and authority (22)
 
-These come first because each one bears on who may do what, or on money. ✅ All 22 landed on branch `mediums-a`; the audit's round *Follow-up round — 2026-12-13, Mediums Phase A* lists the commits, witnesses and behaviour changes.
+These come first because each one bears on who may do what, or on money. ✅ All 22 landed on branch `mediums-a`; the audit's round *Follow-up round — 2026-12-13, Mediums Phase A* lists the commits, witnesses and behaviour changes. One proof is only half run: the Unix half of PAY-06's same-file reopen (`#[cfg(unix)]`) was never run locally, and CI's Linux jobs are its first run (the round's *Left open* list).
 
 | Slice | Findings | Proof |
 |---|---|---|
