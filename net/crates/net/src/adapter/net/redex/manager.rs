@@ -411,7 +411,16 @@ impl Redex {
         if slot.is_some() {
             return Ok(());
         }
-        let sink = mesh.clone() as Arc<dyn super::ChainTagSink>;
+        // PLMT-03: a claimant on the mesh's holder registry, like every
+        // replication coordinator. Greedy withdraws an origin when its
+        // own last cached channel for it leaves, but through the bare
+        // mesh sink that withdrawal also removed a tag another claimant
+        // (a replicated channel with the same origin) still held. Now it
+        // drops only greedy's claim.
+        let sink = Arc::new(ChannelChainSink {
+            mesh: mesh.clone(),
+            holder: NEXT_CHAIN_HOLDER.fetch_add(1, Ordering::Relaxed),
+        }) as Arc<dyn super::ChainTagSink>;
         // Weakly held (PLMT-01): `self` owns the runtime through `greedy`.
         let runtime = Arc::new(super::super::dataforts::GreedyRuntime::new_for_manager(
             config,
@@ -1735,6 +1744,67 @@ mod tests {
         // Disable greedy — wiring drops, Drop uninstalls.
         r.disable_greedy_dataforts();
         assert!(!mesh.has_greedy_observer());
+    }
+
+    /// PLMT-03: greedy evicting its last channel of an origin withdraws
+    /// only its own claim — an origin another claimant on the mesh still
+    /// holds stays advertised.
+    #[cfg(feature = "dataforts")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn greedy_eviction_keeps_an_origin_another_claimant_holds() {
+        use super::super::super::dataforts::greedy::MIN_PER_CHANNEL_CAP_BYTES;
+        use super::super::super::dataforts::{GreedyConfig, IntentMatchPolicy};
+        use crate::adapter::net::behavior::capability::CapabilitySet;
+        const SHARED: u64 = 0x0003_0003_0003_0003;
+        let mesh = build_mesh_for_test().await;
+        let r = Arc::new(Redex::new());
+        r.enable_greedy_dataforts(
+            mesh.clone(),
+            GreedyConfig::default()
+                .with_per_channel_cap_bytes(MIN_PER_CHANNEL_CAP_BYTES)
+                .with_total_cap_bytes(MIN_PER_CHANNEL_CAP_BYTES)
+                .with_bandwidth_budget_fraction(1.0)
+                .with_nic_peak_bytes_per_s(Some(u64::MAX / 4))
+                .with_intent_match(IntentMatchPolicy::Disabled),
+            Arc::new(CapabilitySet::default()),
+            crate::adapter::net::behavior::placement::IntentRegistry::defaults(),
+        )
+        .expect("greedy enable");
+        let runtime = r.greedy_runtime().expect("runtime");
+        // Another claimant (a replicated channel, say) holds the origin.
+        mesh.announce_chain_held(u64::MAX, SHARED, 1)
+            .await
+            .expect("claim");
+
+        let mut chain = CapabilitySet::default();
+        chain
+            .tags
+            .insert(crate::adapter::net::behavior::tag::Tag::Reserved {
+                prefix: "scope:".to_string(),
+                body: "any".to_string(),
+            });
+        let big = vec![0u8; 700 * 1024];
+        runtime
+            .dispatch_event(&cn("plmt03/shared"), SHARED, &chain, &big)
+            .await;
+        assert!(runtime.contains(&cn("plmt03/shared")));
+        // A second channel pushes the first out of the one-channel cap.
+        runtime
+            .dispatch_event(&cn("plmt03/other"), 0x0003_0004, &chain, &big)
+            .await;
+        assert!(
+            !runtime.contains(&cn("plmt03/shared")),
+            "precondition: evicted"
+        );
+
+        let hex = format!("causal:{SHARED:016x}");
+        assert!(
+            mesh.user_caps_snapshot()
+                .tags
+                .iter()
+                .any(|t| t.to_string().starts_with(&hex)),
+            "the other claimant's origin is still advertised"
+        );
     }
 
     /// PLMT-01: dropping an enabled manager without disabling greedy
