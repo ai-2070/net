@@ -171,6 +171,18 @@ impl MaintenanceState {
         }
     }
 
+    /// Whether no daemon may be started on a node in this state: while
+    /// it drains, sits in maintenance, or is stuck in a failed drain
+    /// (MOS-07). Starts resume once it exits maintenance.
+    pub fn holds_daemon_starts(&self) -> bool {
+        matches!(
+            self,
+            MaintenanceState::EnteringMaintenance { .. }
+                | MaintenanceState::Maintenance { .. }
+                | MaintenanceState::DrainFailed { .. }
+        )
+    }
+
     /// `true` when the node is in any state other than
     /// `Active`. Used by reconcile to short-circuit replica /
     /// daemon emission while a maintenance window is in flight.

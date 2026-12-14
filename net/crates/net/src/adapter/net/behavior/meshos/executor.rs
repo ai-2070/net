@@ -201,11 +201,11 @@ impl ExecutorStats {
 /// [`ActionExecutor::with_unapplied_feedback`].
 pub type UnappliedActions = Arc<Mutex<Vec<PendingAction>>>;
 
-/// The event loop's current desired state, republished whenever it
-/// changes, so the executor can drop a deferred action the desired
-/// state has since withdrawn (MOS-10). See
-/// [`ActionExecutor::with_desired_view`].
-pub type DesiredView = Arc<arc_swap::ArcSwap<super::state::DesiredState>>;
+/// The event loop's current desired state and maintenance hold,
+/// republished whenever either changes, so the executor can drop a
+/// queued or deferred action they have since withdrawn (MOS-10, MOS-07
+/// review). See [`ActionExecutor::with_desired_view`].
+pub type DesiredView = Arc<arc_swap::ArcSwap<super::state::IntentView>>;
 
 /// Whether the event loop commits suppression state for `action` at
 /// handoff, so its failure has to be fed back.
@@ -484,6 +484,14 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             tokio::select! {
                 action = self.actions_rx.recv() => {
                     let Some(action) = action else { break };
+                    // MOS-07 review: an action queued before the
+                    // desired state or local maintenance changed is
+                    // checked too (a StartDaemon queued just before a
+                    // drain began would otherwise undo it).
+                    if self.superseded(&action.action) {
+                        self.drop_superseded(action);
+                        continue;
+                    }
                     self.handle_one(action).await;
                 }
                 _ = sleep_until_opt(next_deadline), if next_deadline.is_some() => {
@@ -496,7 +504,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                     // whose pin had moved) still ran, and while the
                     // daemon was Stopped reconcile had no stop to undo it.
                     if self.superseded(&due.action.action) {
-                        self.drop_superseded(due);
+                        self.drop_superseded(due.action);
                         continue;
                     }
                     self.handle_one_retry(due.action, due.defer_count).await;
@@ -510,17 +518,19 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
         Arc::clone(&self.stats)
     }
 
-    /// End a deferred action the desired state withdrew (MOS-10): not
+    /// End a queued or deferred action the desired state or the
+    /// maintenance hold withdrew (MOS-10, MOS-07 review): not
     /// dispatched, counted in `failed`, recorded on the failure ring and
     /// the action chain.
-    fn drop_superseded(&mut self, entry: DeferredEntry) {
+    fn drop_superseded(&mut self, action: PendingAction) {
         ExecutorStats::inc(&self.stats.failed);
-        let reason =
-            "superseded: the desired state changed while the action was deferred".to_string();
-        self.record_failure(format!("action-id:{}", entry.action.id.0), reason.clone());
-        let r = append_failed(&self.chain_appender, &entry.action, reason, None);
-        self.record_chain_append(entry.action.id.0, "superseded", r);
-        self.note_unapplied(&entry.action);
+        let reason = "superseded: the desired state or the maintenance hold changed \
+                      before the action was dispatched"
+            .to_string();
+        self.record_failure(format!("action-id:{}", action.id.0), reason.clone());
+        let r = append_failed(&self.chain_appender, &action, reason, None);
+        self.record_chain_append(action.id.0, "superseded", r);
+        self.note_unapplied(&action);
     }
 
     /// The input closed with deferred actions still waiting for their
@@ -1279,7 +1289,12 @@ mod tests {
         };
         let mut desired = DesiredState::default();
         desired.apply_daemon_intent(&intent(DaemonIntent::Run));
-        let view: DesiredView = Arc::new(arc_swap::ArcSwap::from_pointee(desired.clone()));
+        let view: DesiredView = Arc::new(arc_swap::ArcSwap::from_pointee(
+            super::super::state::IntentView {
+                desired: desired.clone(),
+                holding_starts: false,
+            },
+        ));
 
         let (tx, rx) = mpsc::channel(8);
         let dispatcher = Arc::new(LoggingDispatcher::new());
@@ -1299,7 +1314,10 @@ mod tests {
         }
         // The intent becomes Stop while the start waits for its retry.
         desired.apply_daemon_intent(&intent(DaemonIntent::Stop));
-        view.store(Arc::new(desired));
+        view.store(Arc::new(super::super::state::IntentView {
+            desired,
+            holding_starts: false,
+        }));
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(tx);
 
@@ -1339,6 +1357,53 @@ mod tests {
         );
         writer.join().unwrap();
         assert_eq!(ring.read().len(), 1);
+    }
+
+    /// MOS-07 review: a `StartDaemon` already queued when local
+    /// maintenance began holding starts is not dispatched; other actions
+    /// still are.
+    #[tokio::test]
+    async fn a_queued_start_is_dropped_while_maintenance_holds_starts() {
+        let view: DesiredView = Arc::new(arc_swap::ArcSwap::from_pointee(
+            super::super::state::IntentView {
+                desired: Default::default(),
+                holding_starts: true,
+            },
+        ));
+        let (tx, rx) = mpsc::channel(8);
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        let exec =
+            ActionExecutor::new(rx, fast_cfg(), Arc::clone(&dispatcher)).with_desired_view(view, 1);
+        let task = tokio::spawn(exec.run());
+        tx.send(pending(
+            1,
+            MeshOsAction::StartDaemon {
+                daemon: dref("telemetry", 1),
+            },
+        ))
+        .await
+        .unwrap();
+        tx.send(pending(
+            2,
+            MeshOsAction::CommitMaintenanceTransition {
+                node: 1,
+                target: MaintenanceTransition::Maintenance,
+            },
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        let stats = task.await.expect("join");
+        assert_eq!(
+            stats.failed.load(Ordering::Relaxed),
+            1,
+            "the start is dropped"
+        );
+        assert_eq!(dispatcher.log().len(), 1);
+        assert!(matches!(
+            dispatcher.log()[0],
+            MeshOsAction::CommitMaintenanceTransition { .. }
+        ));
     }
 
     #[tokio::test]

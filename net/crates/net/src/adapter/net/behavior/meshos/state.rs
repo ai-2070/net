@@ -694,6 +694,26 @@ impl DesiredState {
     }
 }
 
+/// What the executor checks a queued or deferred action against before
+/// dispatching it: the loop's desired state, and whether local
+/// maintenance currently holds daemon starts. Published by the event
+/// loop whenever either changes (MOS-10, MOS-07 review).
+#[derive(Clone, Debug, Default)]
+pub struct IntentView {
+    pub(crate) desired: DesiredState,
+    pub(crate) holding_starts: bool,
+}
+
+impl IntentView {
+    /// Whether `action` should no longer run: the desired state
+    /// supersedes it ([`DesiredState::supersedes`]), or it is a
+    /// `StartDaemon` while local maintenance holds starts.
+    pub(crate) fn supersedes(&self, action: &MeshOsAction, this_node: NodeId) -> bool {
+        (self.holding_starts && matches!(action, MeshOsAction::StartDaemon { .. }))
+            || self.desired.supersedes(action, this_node)
+    }
+}
+
 /// Re-exported here so the test module + reconcile can refer to
 /// `state::RestartState` without crossing the supervision module.
 pub use super::supervision::RestartState as DaemonRestartState;

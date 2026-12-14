@@ -201,6 +201,8 @@ pub struct MeshOsLoop {
     /// it changes (MOS-10), and the generation last published.
     desired_view: Option<super::executor::DesiredView>,
     published_desired_generation: u64,
+    /// The maintenance hold last published (MOS-07 review).
+    published_holding_starts: bool,
     /// Shared failure-seq counter — same counter the executor
     /// uses. The loop stamps its own runtime-side failures
     /// (e.g. migration-abort dispatcher errors) with this so
@@ -639,6 +641,7 @@ impl MeshOsLoop {
             executor_unapplied: None,
             desired_view: None,
             published_desired_generation: 0,
+            published_holding_starts: false,
             executor_failure_seq: None,
             executor_failure_order: None,
             executor_failure_appender: None,
@@ -735,20 +738,34 @@ impl MeshOsLoop {
     /// [`ActionExecutor::with_desired_view`](super::executor::ActionExecutor::with_desired_view)
     /// to revalidate deferred actions against (MOS-10).
     pub fn with_desired_view(mut self, view: super::executor::DesiredView) -> Self {
-        view.store(Arc::new(self.desired.clone()));
-        self.published_desired_generation = self.desired.generation;
         self.desired_view = Some(view);
+        self.store_desired_view();
         self
+    }
+
+    /// Store the current desired state and maintenance hold into the
+    /// view, and note what was published.
+    fn store_desired_view(&mut self) {
+        if let Some(view) = self.desired_view.as_ref() {
+            let holding_starts = self.actual.local_maintenance.holds_daemon_starts();
+            view.store(Arc::new(super::state::IntentView {
+                desired: self.desired.clone(),
+                holding_starts,
+            }));
+            self.published_desired_generation = self.desired.generation;
+            self.published_holding_starts = holding_starts;
+        }
     }
 
     /// Republish the desired state if it changed since the last
     /// publication (MOS-10).
     fn publish_desired_view(&mut self) {
-        if let Some(view) = self.desired_view.as_ref() {
-            if self.desired.generation != self.published_desired_generation {
-                view.store(Arc::new(self.desired.clone()));
-                self.published_desired_generation = self.desired.generation;
-            }
+        if self.desired_view.is_some()
+            && (self.desired.generation != self.published_desired_generation
+                || self.actual.local_maintenance.holds_daemon_starts()
+                    != self.published_holding_starts)
+        {
+            self.store_desired_view();
         }
     }
 

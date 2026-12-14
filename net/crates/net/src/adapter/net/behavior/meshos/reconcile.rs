@@ -116,12 +116,7 @@ fn diff_daemons(
     // leaves maintenance (`ExitingMaintenance`, whose move to
     // `Recovery` waits for the daemons to be running again). Stops are
     // unaffected.
-    let holding_starts = matches!(
-        actual.local_maintenance,
-        MaintenanceState::EnteringMaintenance { .. }
-            | MaintenanceState::Maintenance { .. }
-            | MaintenanceState::DrainFailed { .. }
-    );
+    let holding_starts = actual.local_maintenance.holds_daemon_starts();
     for (daemon, intent) in &desired.desired_daemons {
         // Node-pin gate (forced placement, MeshOS ↔ Scheduler
         // Projection 2). A daemon pinned to node `n` may only RUN on
