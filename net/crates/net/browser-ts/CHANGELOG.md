@@ -31,6 +31,13 @@ the README on why it is a sibling package rather than a sub-path.
   `input()` no longer moves it; a later snapshot that carries it predicts
   it again. A snapshot that lost the entity's chunk, or its binary name,
   is not read as a removal.
+- **Interest survives the host forgetting it.** A player whose host timed
+  it out (or was re-created) went on receiving everything, because it had
+  already seen its interest acknowledged and never sent it again. The
+  player now follows the newest snapshot's echo down as well as up, and
+  sends its set again. A page reloaded under the same identity numbers its
+  set above the version the host kept for the page before it, which the
+  host would otherwise ignore as stale.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

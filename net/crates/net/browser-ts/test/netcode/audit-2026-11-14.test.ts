@@ -363,3 +363,57 @@ describe('NC-04: local prediction ends with the authoritative removal of the ent
     host.close();
   });
 });
+
+describe('NC-02: interest versions survive player lifetimes', () => {
+  // Things x = 0..29, keyed by cell of 10: `c0`, `c1`, `c2`.
+  const things = Object.fromEntries(Array.from({ length: 30 }, (_, x) => [`t${x}`, { x }]));
+  const serve = (net: ReturnType<typeof simNetwork>) =>
+    hostNetcode<Ship, Move>({
+      transport: net.node(HOST),
+      label: LABEL,
+      tickRate: 20,
+      now: () => Date.now(),
+      step: () => undefined,
+      snapshot: () => things,
+      interest: (_id, thing) => `c${Math.floor(thing.x / 10)}`,
+    });
+  const join = (net: ReturnType<typeof simNetwork>, interest: readonly string[]) =>
+    joinNetcode<Ship, Move>({ transport: net.node(ALICE), host: HOST, label: LABEL, now: () => Date.now(), interest });
+  const cells = (view: Readonly<Record<string, Ship>>) =>
+    [...new Set(Object.values(view).map(thing => `c${Math.floor(thing.x / 10)}`))].sort();
+
+  it('a player timed out by its host states its interest again when it is heard again', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    const host = serve(net);
+    const player = join(net, ['c1']);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(cells(player.view())).toEqual(['c1']);
+    // The host hears nothing from the player past its timeout, and forgets
+    // the player, interest and all; then the link heals.
+    net.block(ALICE, HOST, 6_000);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(cells(player.view())).toEqual(['c1']);
+    player.close();
+    host.close();
+  });
+
+  it('a client recreated under the same identity is not held to its predecessor interest', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    const host = serve(net);
+    const first = join(net, ['c0']);
+    await vi.advanceTimersByTimeAsync(500);
+    first.setInterest(['c1']);
+    await vi.advanceTimersByTimeAsync(500);
+    first.setInterest(['c2']);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(cells(first.view())).toEqual(['c2']);
+    first.close();
+    // A page reload: a fresh client, version 1, before the host times the
+    // old one out.
+    const second = join(net, ['c0']);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(cells(second.view())).toEqual(['c0']);
+    second.close();
+    host.close();
+  });
+});

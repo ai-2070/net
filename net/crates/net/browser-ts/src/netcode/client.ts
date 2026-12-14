@@ -348,11 +348,17 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
   // every snapshot would read as a correction.
   const sameState = (a: E, b: E): boolean =>
     options.codec !== undefined ? options.codec.near(a, b) : JSON.stringify(a) === JSON.stringify(b);
-  // The interest set: what was asked, its version, and the newest version a
-  // snapshot has echoed (the `w` frame repeats until they meet).
+  // The interest set: what was asked, its version, and the version the
+  // newest snapshot echoed (the `w` frame repeats until they meet). The
+  // echo follows the newest snapshot down as well as up (NC-02): a host
+  // that timed this player out, or was re-created, holds no interest for
+  // it and echoes none, and the set is sent again.
   let interest: readonly string[] | null = null;
   let interestVersion = 0;
   let interestAcked = 0;
+  // The tick of the snapshot `interestAcked` came from: an older one,
+  // reordered by the carrier, does not move it.
+  let interestTick = -1;
   const checkInterest = (keys: readonly string[]): readonly string[] => {
     if (keys.length > MAX_NETCODE_INTEREST_KEYS) {
       throw new RangeError(`at most ${MAX_NETCODE_INTEREST_KEYS} interest keys, got ${keys.length}`);
@@ -572,7 +578,15 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
       joined = true;
       settleReady(null);
     }
-    if (frame.iv !== undefined && frame.iv > interestAcked) interestAcked = frame.iv;
+    if (frame.tick >= interestTick) {
+      interestTick = frame.tick;
+      const echoed = frame.iv ?? 0;
+      // Above any version this client issued: the host kept an earlier
+      // incarnation of this player's interest (a reload under the same
+      // identity). Renumber above it, or the host ignores ours as stale.
+      if (interest !== null && echoed > interestVersion) interestVersion = echoed + 1;
+      interestAcked = echoed;
+    }
     if (frame.of === undefined || frame.c === undefined) {
       const whole = frame.unnamed !== true;
       accept(frame.tick, frame.t, frame.ack, frame.e, frame.e, () => whole);
@@ -622,6 +636,7 @@ export function joinNetcode<E, I>(options: JoinNetcodeOptions<E, I>): NetcodeCli
       snapshots = new SnapshotBuffer<E>();
       snapshotEpoch = null;
       epochTick = -1;
+      interestTick = -1;
     }
     hostInstance = instance;
   };

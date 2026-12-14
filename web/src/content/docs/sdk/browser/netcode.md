@@ -118,7 +118,9 @@ function frame() {
   entities that leave it disappear from later snapshots, and so from `view()`.
   It throws `RangeError` over 256 keys or for a key over 64 characters. The set
   crosses the lossy carrier as a versioned frame, repeated until the host
-  acknowledges it.
+  acknowledges it, and sent again if the host stops acknowledging it (it timed
+  you out, or was re-created). A page reloaded under the same identity
+  numbers its set above the one the host kept for the page before it.
 
 | Option | Default | |
 |---|---|---|
