@@ -443,6 +443,12 @@ pub struct NatPmpMapper {
     /// filter is the whole point of the spoof-rejection test).
     target_port: u16,
     cached_external: Mutex<Option<Ipv4Addr>>,
+    /// Local address the request socket binds. NAT-PMP maps to the
+    /// request's SOURCE address, so a mesh bound to one interface
+    /// must ask from that interface, not from whichever one the
+    /// default route picks (NAT-04). Unspecified (the default)
+    /// leaves the choice to the OS, as before.
+    source_ip: Ipv4Addr,
     /// Transport this mapper installs, renews and removes. UDP by default.
     transport: MapTransport,
 }
@@ -455,6 +461,7 @@ impl NatPmpMapper {
             gateway,
             target_port: NATPMP_PORT,
             cached_external: Mutex::new(None),
+            source_ip: Ipv4Addr::UNSPECIFIED,
             transport: MapTransport::Udp,
         }
     }
@@ -470,6 +477,19 @@ impl NatPmpMapper {
         self.transport
     }
 
+    /// Send requests from `source_ip`, so the gateway maps to that
+    /// interface address. Used when the mesh socket is bound to a
+    /// concrete address (NAT-04).
+    pub fn with_source_ip(mut self, source_ip: Ipv4Addr) -> Self {
+        self.source_ip = source_ip;
+        self
+    }
+
+    /// The address request sockets bind: `source_ip`, any port.
+    fn request_bind_addr(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(self.source_ip), 0)
+    }
+
     /// Test-only constructor that lets the caller pin the
     /// gateway port. Production code must keep using
     /// [`NatPmpMapper::new`] so the wire destination stays at
@@ -480,6 +500,7 @@ impl NatPmpMapper {
             gateway,
             target_port,
             cached_external: Mutex::new(None),
+            source_ip: Ipv4Addr::UNSPECIFIED,
             transport: MapTransport::Udp,
         }
     }
@@ -517,7 +538,7 @@ impl NatPmpMapper {
     /// reply with an attacker-controlled external address that
     /// the mesh would then advertise as its reflex.
     async fn round_trip(&self, request: Bytes) -> Result<Vec<u8>, PortMappingError> {
-        let sock = UdpSocket::bind("0.0.0.0:0")
+        let sock = UdpSocket::bind(self.request_bind_addr())
             .await
             .map_err(|e| PortMappingError::Transport(e.to_string()))?;
         let target = SocketAddr::new(IpAddr::V4(self.gateway), self.target_port);
@@ -582,14 +603,17 @@ impl PortMapperClient for NatPmpMapper {
         // creating one, and the renewal loop would then propagate
         // `mapping.ttl = ZERO` and keep sending removes
         // ("succeeding" while the router had nothing mapped).
-        if ttl.is_zero() {
-            return Err(PortMappingError::Transport(
-                "NAT-PMP install with ttl=0 would unmap; \
-                 caller must supply a non-zero lifetime"
-                    .into(),
-            ));
-        }
+        //
+        // The check is on the ENCODED lifetime, not the Duration: the
+        // wire carries whole seconds, so a positive sub-second TTL
+        // (`500ms`) truncates to the same lifetime=0 delete (NAT-13).
         let lifetime = ttl.as_secs().min(u32::MAX as u64) as u32;
+        if lifetime == 0 {
+            return Err(PortMappingError::Transport(format!(
+                "NAT-PMP install with ttl={ttl:?} encodes lifetime=0 (ttl=0), which would \
+                 unmap; caller must supply a lifetime of at least one second"
+            )));
+        }
         let req = NatPmpRequest::map(self.transport, internal_port, internal_port, lifetime);
         let bytes = self.round_trip(encode_request(&req)).await?;
         let resp = decode_response(&bytes)
@@ -640,6 +664,14 @@ impl PortMapperClient for NatPmpMapper {
     async fn renew(&self, mapping: &PortMapping) -> Result<PortMapping, PortMappingError> {
         // Renewal is a fresh map request with the same internal
         // port — NAT-PMP has no distinct renewal op (§3.2).
+        //
+        // The map response carries only the port, so the external
+        // IP comes from the cache. Re-query it first: a router whose
+        // WAN address changed keeps accepting renewals, and pairing
+        // the fresh port with the address cached at probe time would
+        // advertise the old IP indefinitely (NAT-02). A failed query
+        // fails the renewal, which the task retries and counts.
+        self.probe().await?;
         self.install(mapping.internal_port, mapping.ttl).await
     }
 
@@ -658,7 +690,7 @@ impl PortMapperClient for NatPmpMapper {
         const REMOVE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
 
         let req = NatPmpRequest::map(self.transport, mapping.internal_port, 0, 0);
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        let sock = match UdpSocket::bind(self.request_bind_addr()).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(
@@ -848,6 +880,84 @@ mod tests {
                 other
             ),
         }
+    }
+
+    /// NAT-13: a positive sub-second TTL passed the old
+    /// `Duration::is_zero` check, then truncated to lifetime=0 on
+    /// the wire, which is the RFC 6886 delete. The refusal is now on
+    /// the encoded lifetime, and nothing reaches the gateway.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_rejects_subsecond_ttl_that_encodes_a_delete() {
+        use std::sync::Arc;
+        let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen_gw = Arc::clone(&seen);
+        let (port, gw) = spawn_mock_gateway(move |req| {
+            seen_gw.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if req.len() == MAP_REQUEST_LEN && req[1] == OP_MAP_UDP {
+                let internal = u16::from_be_bytes([req[4], req[5]]);
+                let lifetime = u32::from_be_bytes([req[8], req[9], req[10], req[11]]);
+                Some(encode_map_success(internal, internal, lifetime))
+            } else {
+                Some(encode_external_success(Ipv4Addr::new(198, 51, 100, 1)))
+            }
+        })
+        .await;
+        let mapper = NatPmpMapper::new_for_test(Ipv4Addr::LOCALHOST, port);
+        mapper.probe().await.unwrap();
+        let before = seen.load(std::sync::atomic::Ordering::SeqCst);
+
+        let res = mapper.install(9001, Duration::from_millis(500)).await;
+        assert!(
+            matches!(&res, Err(PortMappingError::Transport(msg)) if msg.contains("ttl=0")),
+            "a sub-second ttl encodes the delete and must be refused, got {res:?}",
+        );
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the refused install must not reach the gateway",
+        );
+        gw.abort();
+    }
+
+    /// NAT-02: only `probe` refreshed the cached WAN IP, and renewal
+    /// called `install` alone, so after the router's WAN address
+    /// changed every successful renewal still advertised the old
+    /// one. Renewal now re-reads the external address.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renew_reports_the_routers_current_wan_ip() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        let first = Ipv4Addr::new(198, 51, 100, 1);
+        let second = Ipv4Addr::new(203, 0, 113, 9);
+        let wan = Arc::new(AtomicU32::new(u32::from(first)));
+        let wan_gw = Arc::clone(&wan);
+        let (port, gw) = spawn_mock_gateway(move |req| match req {
+            r if r == [NATPMP_VERSION, OP_EXTERNAL_ADDRESS] => Some(encode_external_success(
+                Ipv4Addr::from(wan_gw.load(Ordering::SeqCst)),
+            )),
+            r if r.len() == MAP_REQUEST_LEN && r[1] == OP_MAP_UDP => {
+                let internal = u16::from_be_bytes([r[4], r[5]]);
+                Some(encode_map_success(internal, internal, 3600))
+            }
+            _ => None,
+        })
+        .await;
+        let mapper = NatPmpMapper::new_for_test(Ipv4Addr::LOCALHOST, port);
+        mapper.probe().await.unwrap();
+        let mapping = mapper
+            .install(9001, Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(mapping.external.ip(), IpAddr::V4(first));
+
+        wan.store(u32::from(second), Ordering::SeqCst);
+        let renewed = mapper.renew(&mapping).await.unwrap();
+        assert_eq!(
+            renewed.external,
+            SocketAddr::new(IpAddr::V4(second), 9001),
+            "renewal must carry the router's current WAN IP, not the probe-time one",
+        );
+        gw.abort();
     }
 
     #[test]

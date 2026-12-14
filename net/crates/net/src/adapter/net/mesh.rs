@@ -639,9 +639,22 @@ fn retire_session_receive_lifetime(
     reassembly: &super::rtc::RtcReassembly,
     session: &Arc<NetSession>,
 ) {
+    retire_session_lifetime(session);
+    reassembly.retire_session(session.session_id(), std::time::Instant::now());
+}
+
+/// The transport-independent half of [`retire_session_receive_lifetime`]:
+/// end the incarnation's receive lifetime and mark it not live.
+///
+/// Every build needs this, not only `webrtc` ones (NHS-06). The ingress
+/// retirement guard runs unconditionally, but the displacement paths
+/// called the retiring helper only under `webrtc`, so in a default native
+/// build a frame captured under a session that was then replaced passed
+/// the guard and dispatched old-key data after the successor was
+/// installed. Only the RTC reassembly disposal is `webrtc`-specific.
+fn retire_session_lifetime(session: &Arc<NetSession>) {
     session.retire_receive_lifetime();
     session.deactivate();
-    reassembly.retire_session(session.session_id(), std::time::Instant::now());
 }
 
 /// Capability gate for `StreamAckRanges` emission (STREAM_ACK_BATCHING
@@ -4958,13 +4971,34 @@ async fn await_punch_observer_outcome(
         // map alone is correct: the replacement's sender is the
         // current value and a remove would evict it.
         Ok(Err(_)) => false,
-        // Deadline fired with our sender still in the map. Evict
-        // so a late keep-alive doesn't find a stale entry.
+        // Deadline fired. Evict our entry so a late keep-alive
+        // doesn't find it — but ONLY ours (NAT-09). Between the
+        // timeout firing and this remove, a newer scheduler can
+        // replace the entry; an unconditional remove then evicted
+        // the replacement and its valid keep-alive never produced
+        // an ack. `timeout` has dropped our receiver, so our sender
+        // is the one that reports closed; a replacement's receiver
+        // is alive in its own observer task.
         Err(_) => {
-            punch_observers.remove(&peer_reflex);
+            punch_observers.remove_if(&peer_reflex, |_, (_, tx)| tx.is_closed());
             false
         }
     }
+}
+
+/// Run one punch train's keep-alive sender and observer to completion,
+/// holding its concurrent-train reservation until BOTH have ended
+/// (NAT-10). The global ceiling counts live trains; the sender is the
+/// half that puts packets on the wire, and it outlives an observer that
+/// a keep-alive or a replacement ends early.
+#[cfg(feature = "nat-traversal")]
+async fn run_punch_train<S, O>(train_slot: Option<TrainSlot>, sender: S, observer: O)
+where
+    S: std::future::Future<Output = ()>,
+    O: std::future::Future<Output = ()>,
+{
+    let _train_slot = train_slot;
+    tokio::join!(sender, observer);
 }
 
 /// RAII single-flight gate over an `AtomicBool`.
@@ -6764,9 +6798,11 @@ impl PeerTransitions {
 
     /// Run `f` as ONE peer-state transition for `node_id`.
     ///
-    /// Control path only. Nothing on the packet path takes it, and
-    /// because `parking_lot` guards are not `Send` the compiler
-    /// refuses any attempt to hold one across an `.await`.
+    /// Control path only. Nothing on the data path takes it (the one
+    /// packet-side taker is a verified heartbeat, one frame per peer
+    /// per heartbeat interval: PART-02), and because `parking_lot`
+    /// guards are not `Send` the compiler refuses any attempt to hold
+    /// one across an `.await`.
     fn with<R>(&self, node_id: u64, f: impl FnOnce() -> R) -> R {
         let _guard = self.shards[install_lock_shard(node_id)].lock();
         f()
@@ -28055,6 +28091,8 @@ impl MeshNode {
             // relying on a fence that expires in two seconds.
             #[cfg(feature = "webrtc")]
             retire_session_receive_lifetime(&self.rtc_reassembly, &old.session);
+            #[cfg(not(feature = "webrtc"))]
+            retire_session_lifetime(&old.session);
             // C4 hygiene (`NAT_TRAVERSAL_V2_PLAN.md`): drop the
             // displaced session's OWNED address when it differs from
             // the new one (a relay→direct swap leaves the old address
@@ -28522,7 +28560,7 @@ impl MeshNode {
         #[cfg(feature = "port-mapping")]
         let port_mapping_handle = if self.config.try_port_mapping {
             use super::traversal::portmap::{
-                sequential_mapper_from_os, MappingSink, NullPortMapper, PortMapperClient,
+                sequential_mapper_for_bind, MappingSink, NullPortMapper, PortMapperClient,
                 PortMapperTask,
             };
             let traversal_stats = self.traversal_stats.clone();
@@ -28532,14 +28570,43 @@ impl MeshNode {
             let publish_mu = self.traversal_publish_mu.clone();
             let shutdown = self.shutdown.clone();
             let shutdown_notify = self.shutdown_notify.clone();
-            let internal_port = self.config.bind_addr.port();
+            // The socket's ACTUAL bound port: with `bind_addr` port 0 the
+            // configured value is 0 and the mapper could not point at the
+            // socket the OS allocated (NAT-03).
+            let internal_port = self.local_addr().port();
+            // A `::` socket receives IPv4 only when it is dual-stack
+            // (IPV6_V6ONLY off); then it is mapped like `0.0.0.0`, and a
+            // v6-only one is not mapped at all (NAT-04 review).
+            let bind_ip = match self.local_addr().ip() {
+                std::net::IpAddr::V6(v6)
+                    if v6.is_unspecified()
+                        && socket2::SockRef::from(self.socket.socket())
+                            .only_v6()
+                            .is_ok_and(|v6_only| !v6_only) =>
+                {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                }
+                ip => ip,
+            };
             let renewal = self.traversal_config.port_mapping_renewal;
             Some(tokio::spawn(async move {
-                let client: Box<dyn PortMapperClient> = match sequential_mapper_from_os().await {
+                // NAT-04: map the interface the socket is bound to. A
+                // concrete bind decides the LAN address; a wildcard keeps
+                // the default-route choice; a loopback or link-local bind
+                // maps nothing (no gateway can forward to it).
+                let client: Box<dyn PortMapperClient> = match sequential_mapper_for_bind(
+                    bind_ip,
+                    super::traversal::portmap::MapTransport::Udp,
+                )
+                .await
+                {
                     Some(seq) => Box::new(seq),
                     None => {
                         tracing::debug!(
-                            "port-mapping: OS gateway + LAN IP resolution failed; \
+                            %bind_ip,
+                            "port-mapping: no mappable LAN address for the bound socket \
+                                 (loopback/link-local bind, or OS gateway + LAN IP \
+                                 resolution failed); \
                                  falling back to NullPortMapper",
                         );
                         Box::new(NullPortMapper::new())
@@ -29378,7 +29445,9 @@ impl MeshNode {
             self.reflex_override_active.clone(),
             self.traversal_publish_mu.clone(),
         );
-        let internal_port = self.config.bind_addr.port();
+        // The bound port, not the configured one (0 for an ephemeral
+        // bind) — NAT-03.
+        let internal_port = self.local_addr().port();
         let renewal = self.traversal_config.port_mapping_renewal;
         let task = PortMapperTask::new(
             client,
@@ -31937,6 +32006,44 @@ impl MeshNode {
         }
     }
 
+    /// Record one authenticated heartbeat as liveness for the EXACT
+    /// incarnation it authenticated under — and only while that
+    /// incarnation is still the peer's installed session (PART-02).
+    ///
+    /// Dispatch clones the session out of the peer lookup and releases
+    /// it before verifying. A replacement installed in that gap made
+    /// the delayed old-session heartbeat overwrite the detector's
+    /// incarnation with the dead one; later verdicts then named the
+    /// old session, so guarded rerouting refused to act on the failed
+    /// current one. Session ids are random, not ordered, so the stale
+    /// stamp cannot be recognised afterwards: the check has to be made
+    /// against the installed session, under the same peer-transition
+    /// fence that replacement takes, so no replacement can land
+    /// between the check and the record. Heartbeats are one frame per
+    /// peer per heartbeat interval, so the fence stays off the data
+    /// path.
+    fn publish_heartbeat_liveness(
+        ctx: &DispatchCtx,
+        peer_node_id: u64,
+        source: PeerAddr,
+        session: &Arc<NetSession>,
+    ) {
+        let session_id = session.session_id();
+        ctx.peer_transitions.with(peer_node_id, || {
+            let current = ctx
+                .peers
+                .get(&peer_node_id)
+                .is_some_and(|p| p.session.session_id() == session_id);
+            if current {
+                // Stamp the INCARNATION this heartbeat authenticated
+                // under, so a later failure verdict names the session
+                // that actually died.
+                ctx.failure_detector
+                    .heartbeat_for_incarnation(peer_node_id, source, session_id);
+            }
+        });
+    }
+
     /// Dispatch a single received packet.
     ///
     /// This is the routing decision point:
@@ -32230,7 +32337,6 @@ impl MeshNode {
         let local_node_id = ctx.local_node_id;
         let peers = &ctx.peers;
         let router = &ctx.router;
-        let failure_detector = &ctx.failure_detector;
         // Distinguish routed packets from direct packets.
         //
         // Bytes 0-1 of a direct Net packet are [`MAGIC`] (`0x4E45`);
@@ -32539,14 +32645,15 @@ impl MeshNode {
             // The failure-detector callback is mesh-specific
             // (legacy adapter has no such observer) and stays
             // here, after a successful verify.
+            // A retired incarnation's frames are refused before verify,
+            // as on the data path.
+            if session.is_receive_lifetime_retired() {
+                return;
+            }
             if !session.verify_and_touch_heartbeat(&parsed) {
                 return;
             }
-            // Stamp the INCARNATION this heartbeat authenticated under,
-            // so a later failure verdict names the session that
-            // actually died rather than whatever is installed when the
-            // callback happens to run.
-            failure_detector.heartbeat_for_incarnation(peer_node_id, source, session.session_id());
+            Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session);
             return;
         }
 
@@ -33112,6 +33219,8 @@ impl MeshNode {
                                         &ctx.rtc_reassembly,
                                         &displaced,
                                     );
+                                    #[cfg(not(feature = "webrtc"))]
+                                    retire_session_lifetime(&displaced);
                                     let session = Arc::new(NetSession::with_binding(
                                         keys,
                                         handshake_hash,
@@ -37029,6 +37138,8 @@ impl MeshNode {
                                     &rtc_reassembly_evict,
                                     &old_info.session,
                                 );
+                                #[cfg(not(feature = "webrtc"))]
+                                retire_session_lifetime(&old_info.session);
                                 // Identity readiness, same lockstep.
                                 // A reconnect under this node_id must
                                 // re-authenticate its entity rather
@@ -47128,7 +47239,7 @@ impl MeshNode {
             sender_node_id: local_node_id,
             punch_id: 0, // reserved; no generator wiring yet
         });
-        tokio::spawn(async move {
+        let sender = async move {
             let start = tokio::time::Instant::now();
             // Count sends and surface the first error. A train that
             // cannot leave the host (no route inside the namespace,
@@ -47176,19 +47287,14 @@ impl MeshNode {
                     .send_to(&keepalive_payload[..], peer_reflex)
                     .await;
             }
-        });
+        };
 
         // Observer task: waits for the receive loop to fire the
         // oneshot. On success emits the PunchAck; on timeout /
         // cancellation defers to `await_punch_observer_outcome`
         // for cleanup so the map-eviction race against a
         // replacement observer is handled in one place.
-        tokio::spawn(async move {
-            // Hold the concurrent-train slot (if any) for the whole
-            // observer lifetime — it releases on drop when this task
-            // ends, so `concurrent_trains` reflects trains that are
-            // still plausibly live (≤ punch_deadline).
-            let _train_slot = train_slot;
+        let observer = async move {
             // The receive loop only fires this observer for a
             // keep-alive whose `sender_node_id` matches `peer` (the
             // expected id was stored alongside the oneshot at insert
@@ -47248,7 +47354,14 @@ impl MeshNode {
                     tracing::debug!(dest = %coord_addr, error = %e, "rendezvous: ack send to coordinator failed");
                 }
             }
-        });
+        };
+        // Both halves run under ONE owner that holds the concurrent-train
+        // slot until BOTH end (NAT-10). The slot used to live in the
+        // observer task alone, so an early keep-alive (or an observer
+        // replacement) released it while the sender task kept firing to
+        // the deadline, and repeated introductions could stack live send
+        // trains past `punch_trains_concurrent_max`.
+        tokio::spawn(run_punch_train(train_slot, sender, observer));
     }
 
     /// Coordinator-side: forward a `PunchAck` whose `to_peer`
@@ -54833,24 +54946,29 @@ impl MeshNode {
         routed.extend_from_slice(&routing.to_bytes());
         routed.extend_from_slice(&inner);
         if let Err(e) = self.sink.send(&routed, relay_addr).await {
-            self.pending_handshakes.remove(&pending_key);
+            // Cleanup is the `pending` guard's, which removes the entry only
+            // while it is still THIS attempt's (NHS-04).
             return Err(AdapterError::Connection(format!("send failed: {}", e)));
         }
 
         // Wait for the dispatch loop to complete msg2.
+        //
+        // Every exit leaves the cleanup to `pending`'s Drop, which removes
+        // the entry only while it is still this attempt's (NHS-04). By the
+        // time an error or a dropped channel reaches here, dispatch has
+        // already taken this attempt's entry, and another `connect_via` to
+        // the same peer may own the slot: an unconditional remove deleted
+        // that successor's Noise state and closed its result channel.
         let established =
             match tokio::time::timeout(self.config.handshake_timeout, &mut pending.rx).await {
                 Ok(Ok(Ok(k))) => k,
                 Ok(Ok(Err(e))) => {
-                    self.pending_handshakes.remove(&pending_key);
                     return Err(AdapterError::Fatal(format!("handshake failed: {}", e)));
                 }
                 Ok(Err(_)) => {
-                    self.pending_handshakes.remove(&pending_key);
                     return Err(AdapterError::Connection("handshake channel dropped".into()));
                 }
                 Err(_) => {
-                    self.pending_handshakes.remove(&pending_key);
                     return Err(AdapterError::Connection("handshake timeout".into()));
                 }
             };
@@ -55011,6 +55129,13 @@ impl MeshNode {
     #[cfg(feature = "nat-traversal")]
     pub fn relay_tunneled(&self, relay: SocketAddr) -> bool {
         self.sink.relay_tunnels().contains(&relay)
+    }
+
+    /// Test-only: this node's relay tunnel table, so a witness can plant
+    /// a tunnel whose stream has already ended (NAT-05 review).
+    #[cfg(all(test, feature = "nat-traversal"))]
+    pub(crate) fn relay_tunnels_for_test(&self) -> &Arc<super::transport::RelayTunnels> {
+        self.sink.relay_tunnels()
     }
 
     /// Open a channel to registration `id` on `relay`; the returned relayed
@@ -56308,14 +56433,23 @@ impl MeshNode {
     ) -> Result<std::net::SocketAddr, super::traversal::TraversalError> {
         use super::traversal::{reflex, TraversalError};
 
-        // Traversal edge: `send_subprotocol` is the operator-facing
-        // seam and keeps its `SocketAddr`, so resolve the endpoint's
-        // UDP tuple here.
-        let peer_addr = self
-            .peer_addrs
+        // A reflex observation needs a DIRECT UDP adjacency: the peer
+        // must receive our datagram itself to report its source. A
+        // routed peer's send address belongs to its relay, and the old
+        // address-based send resolved that address to the relay's
+        // session, so the probe went to the relay, the relay's reply
+        // completed no waiter (ours is keyed by the peer), and a
+        // healthy route read as a timeout (NAT-11). Refuse a routed
+        // peer up front, and send by node id so the identity the
+        // waiter is keyed by is the identity the probe reaches.
+        let direct_udp = self
+            .peers
             .get(&peer_node_id)
-            .and_then(|e| e.value().udp())
-            .ok_or(TraversalError::PeerNotReachable)?;
+            .map(|p| p.is_direct() && p.addr().udp().is_some())
+            .unwrap_or(false);
+        if !direct_udp {
+            return Err(TraversalError::PeerNotReachable);
+        }
 
         // Install the pending-oneshot BEFORE sending so an
         // improbably-fast response can still complete it. A
@@ -56335,7 +56469,7 @@ impl MeshNode {
         // Empty-body event frame on the reflex subprotocol.
         let body = reflex::encode_request();
         if let Err(e) = self
-            .send_subprotocol(peer_addr, super::traversal::SUBPROTOCOL_REFLEX, &body)
+            .send_subprotocol_to_node(peer_node_id, super::traversal::SUBPROTOCOL_REFLEX, &body)
             .await
         {
             self.pending_reflex_probes
@@ -56359,6 +56493,23 @@ impl MeshNode {
                 Err(TraversalError::ReflexTimeout)
             }
         }
+    }
+
+    /// Up to `limit` peers a reflex probe can be answered by: DIRECT
+    /// adjacencies over UDP, which is exactly what `probe_reflex`
+    /// accepts (NAT-11). A routed peer never sees our datagram's source,
+    /// and a direct RTC or blind-relay peer is refused by
+    /// `probe_reflex` outright, so either in the sample would spend one
+    /// of the sweep's two observations on a guaranteed failure (NAT-11
+    /// review).
+    #[cfg(feature = "nat-traversal")]
+    fn reflex_sample_peers(&self, limit: usize) -> Vec<u64> {
+        self.peers
+            .iter()
+            .filter(|e| e.value().is_direct() && e.value().addr().udp().is_some())
+            .map(|e| *e.key())
+            .take(limit)
+            .collect()
     }
 
     /// The current NAT classification for this node. `Unknown`
@@ -56910,7 +57061,8 @@ impl MeshNode {
         // mesh, and it only affects the Cone-vs-Symmetric distinction
         // — a misread still falls back to the routed path on punch
         // failure.
-        let peers: Vec<u64> = self.peers.iter().map(|e| *e.key()).take(2).collect();
+        //
+        let peers = self.reflex_sample_peers(2);
         if peers.len() < 2 {
             return;
         }
@@ -57417,6 +57569,64 @@ mod punch_observer_tests {
             observers.contains_key(&peer),
             "B's sender must still be in the map — A's cleanup must not evict",
         );
+    }
+
+    /// NAT-09: the deadline fires for observer A, and a newer
+    /// scheduler replaces A's entry with B before A's cleanup runs.
+    /// The test holds A's displaced sender (as the window between the
+    /// timeout and the remove does), so A's receiver sees no closure
+    /// and A takes the timeout arm. The old unconditional remove
+    /// evicted B; only A's own (receiver-dropped) entry may go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeout_cleanup_spares_a_replacement_installed_after_the_deadline() {
+        let observers: DashMap<PeerAddr, (u64, oneshot::Sender<Keepalive>)> = DashMap::new();
+        let peer = sample_peer();
+        let (tx_a, rx_a) = oneshot::channel::<Keepalive>();
+        observers.insert(peer, (EXPECTED_PEER, tx_a));
+        let (tx_b, _rx_b) = oneshot::channel::<Keepalive>();
+        let _displaced_a = observers.insert(peer, (EXPECTED_PEER, tx_b));
+
+        let fired =
+            await_punch_observer_outcome(rx_a, Duration::from_millis(20), &observers, peer).await;
+        assert!(!fired);
+        let survivor = observers.get(&peer).expect("B's observer must survive");
+        assert!(
+            !survivor.value().1.is_closed(),
+            "the live entry is B's, whose receiver is still waiting",
+        );
+    }
+
+    /// NAT-10: the concurrent-train slot was held by the observer task
+    /// alone, so an observer that ended early (keep-alive arrived, or
+    /// replaced) released it while the sender kept firing. The slot
+    /// now stays counted until the sender ends too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_train_slot_outlives_an_early_observer_until_the_sender_ends() {
+        use std::sync::atomic::Ordering;
+        let budgets = Arc::new(RendezvousBudgets::default());
+        let slot = budgets.try_train_slot(1).expect("first slot");
+        assert!(budgets.try_train_slot(1).is_none(), "ceiling of one");
+
+        let (stop_sender, sender_stopped) = oneshot::channel::<()>();
+        let train = tokio::spawn(run_punch_train(
+            Some(slot),
+            async move {
+                let _ = sender_stopped.await;
+            },
+            async {},
+        ));
+        // The observer has finished; the sender is still running.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            budgets.concurrent_trains.load(Ordering::Acquire),
+            1,
+            "a live sender keeps its train counted against the ceiling",
+        );
+        assert!(budgets.try_train_slot(1).is_none());
+
+        stop_sender.send(()).unwrap();
+        train.await.unwrap();
+        assert_eq!(budgets.concurrent_trains.load(Ordering::Acquire), 0);
     }
 
     /// Idempotent-by-peer check: after a timeout-eviction,
@@ -59992,6 +60202,118 @@ mod heartbeat_aead_tests {
             node.session_id_to_node.len(),
             1,
             "exactly one reverse-index entry per live peer session"
+        );
+    }
+
+    /// NHS-06: replacing a peer's session retires the displaced
+    /// session's receive lifetime in EVERY build. The retiring helper
+    /// ran only under `webrtc`, so in a default native build an ingress
+    /// task still holding the old session `Arc` passed the retirement
+    /// guard and dispatched old-key data after the successor's install.
+    #[tokio::test]
+    async fn a_replaced_session_is_retired_in_every_build() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x2Bu8; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let peer_id = 0xFEED_F00Eu64;
+        let peer_addr: PeerAddr = PeerAddr::Udp("10.2.2.3:9100".parse().unwrap());
+
+        let (first_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, first_keys, None, None);
+        // What an ingress task captured before the replacement.
+        let captured = node.peers.get(&peer_id).unwrap().session.clone();
+        assert!(!captured.is_receive_lifetime_retired());
+
+        let (second_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, second_keys, None, None);
+        assert!(
+            captured.is_receive_lifetime_retired(),
+            "the displaced incarnation must be retired so captured frames are refused"
+        );
+        let live = node.peers.get(&peer_id).unwrap().session.clone();
+        assert!(!live.is_receive_lifetime_retired(), "the successor is live");
+    }
+
+    /// NAT-11 review: the reflex sample must hold only peers
+    /// `probe_reflex` accepts. A direct peer whose endpoint is not UDP
+    /// (here a blind-relay channel; an RTC endpoint is the same case)
+    /// passed the old direct-only filter and was then refused by the
+    /// probe, costing the sweep an observation.
+    #[cfg(feature = "nat-traversal")]
+    #[tokio::test]
+    async fn the_reflex_sample_skips_direct_peers_without_a_udp_endpoint() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = MeshNode::new(
+            EntityKeypair::generate(),
+            MeshNodeConfig::new(addr, [0x2Eu8; 32]),
+        )
+        .await
+        .expect("MeshNode::new");
+        let relay: SocketAddr = "10.6.6.6:9100".parse().unwrap();
+        for (peer_id, channel) in [(0xFEED_1001u64, 1u32), (0xFEED_1002u64, 2u32)] {
+            let (keys, _) = make_session_keys();
+            node.install_direct(
+                peer_id,
+                PeerAddr::Relayed { relay, channel },
+                keys,
+                None,
+                None,
+            );
+        }
+        let udp_peer = 0xFEED_1003u64;
+        let (keys, _) = make_session_keys();
+        node.install_direct(
+            udp_peer,
+            PeerAddr::Udp("10.6.6.7:9100".parse().unwrap()),
+            keys,
+            None,
+            None,
+        );
+        assert_eq!(
+            node.reflex_sample_peers(4),
+            vec![udp_peer],
+            "only a direct UDP peer can answer a reflex probe"
+        );
+    }
+
+    /// PART-02: a heartbeat verified under incarnation E1 but recorded
+    /// after E2 replaced E1 must not re-stamp the detector with E1. The
+    /// stale stamp made later verdicts name the dead session, so
+    /// guarded rerouting refused to act on the current failed one.
+    #[tokio::test]
+    async fn a_delayed_old_session_heartbeat_cannot_restamp_the_detector() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x2Du8; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let peer_id = 0xFEED_F00Fu64;
+        let peer_addr: PeerAddr = PeerAddr::Udp("10.2.2.4:9100".parse().unwrap());
+
+        let (first_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, first_keys, None, None);
+        // Dispatch cloned E1 out of the peer lookup...
+        let e1 = node.peers.get(&peer_id).unwrap().session.clone();
+        // ...and E2 replaced it before E1's heartbeat was recorded.
+        let (second_keys, _) = make_session_keys();
+        node.install_direct(peer_id, peer_addr, second_keys, None, None);
+        let e2 = node.peers.get(&peer_id).unwrap().session.clone();
+
+        let ctx = node.dispatch_ctx();
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e2);
+        MeshNode::publish_heartbeat_liveness(&ctx, peer_id, peer_addr, &e1);
+
+        // The detector still names E2: an incarnation-exact removal for
+        // E2 finds its record.
+        let before = node.failure_detector.node_count();
+        node.failure_detector
+            .remove_for_incarnation(peer_id, e2.session_id());
+        assert_eq!(
+            node.failure_detector.node_count(),
+            before - 1,
+            "the detector's incarnation must still be E2, not the delayed E1"
         );
     }
 
@@ -62641,6 +62963,75 @@ mod routed_handshake_pending_tests {
         assert!(
             !node.pending_handshakes.contains_key(&key),
             "a completed initiation is consumed"
+        );
+    }
+
+    /// NHS-04: dispatch takes attempt A's pending entry and delivers
+    /// A's error; before A resumes, another `connect_via` to the same
+    /// peer registers C in the vacant slot. A's error branch removed
+    /// the slot by routing key alone, deleting C's Noise state and
+    /// closing C's result channel. Cleanup is now A's guard's, which
+    /// spares an entry that is not A's.
+    #[tokio::test]
+    async fn a_failed_routed_attempt_spares_its_successors_pending_state() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), MeshNodeConfig::new(addr, PSK))
+                .await
+                .expect("MeshNode::new"),
+        );
+        // A first hop that never answers.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = PeerAddr::Udp(silent.local_addr().unwrap());
+        let responder_static = StaticKeypair::generate();
+        let responder_pub = responder_static.public;
+        let key = routing_id(RESPONDER_ID);
+
+        let attempt = tokio::spawn({
+            let node = node.clone();
+            async move {
+                node.try_connect_via_once(relay, &responder_pub, RESPONDER_ID)
+                    .await
+            }
+        });
+        let registered = tokio::time::timeout(Duration::from_secs(5), async {
+            while !node.pending_handshakes.contains_key(&key) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert!(registered.is_ok(), "attempt A registers its pending entry");
+
+        // C takes the slot in the same step that hands A's entry back
+        // to "dispatch", which then fails A — so C is in place before A
+        // can run its cleanup.
+        let prologue = handshake_prologue(routing_id(node.node_id), key);
+        let c_noise =
+            NoiseHandshake::initiator_with_prologue(&PSK, &responder_pub, &prologue).unwrap();
+        let (c_tx, mut c_rx) = oneshot::channel();
+        let a_entry = node
+            .pending_handshakes
+            .insert(
+                key,
+                PendingHandshake {
+                    noise: c_noise,
+                    tx: c_tx,
+                },
+            )
+            .expect("A's entry was registered");
+        let _ = a_entry
+            .tx
+            .send(Err(CryptoError::Handshake("msg2 rejected".into())));
+
+        let a_result = attempt.await.unwrap();
+        assert!(a_result.is_err(), "A fails with its delivered error");
+        assert!(
+            node.pending_handshakes.contains_key(&key),
+            "A's cleanup must not remove its successor's pending state"
+        );
+        assert!(
+            matches!(c_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "C's result channel must stay open"
         );
     }
 }

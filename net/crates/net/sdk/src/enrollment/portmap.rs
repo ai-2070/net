@@ -102,6 +102,21 @@ impl Drop for TcpMapping {
     }
 }
 
+/// How long to wait before the next renewal: the configured interval,
+/// shortened to half the lease the gateway actually granted (NAT-14).
+/// A gateway may grant less than [`TCP_MAPPING_LEASE`]; renewing on the
+/// 30-minute interval alone let a 60-second lease lapse long before the
+/// renewal, leaving the advertised endpoint dead. Same rule as the mesh's
+/// own `PortMapperTask`.
+fn renewal_wait(renew_every: Duration, granted_ttl: Duration) -> Duration {
+    let half_ttl = granted_ttl / 2;
+    if !half_ttl.is_zero() && half_ttl < renew_every {
+        half_ttl
+    } else {
+        renew_every
+    }
+}
+
 async fn keep(
     client: Box<dyn PortMapperClient>,
     mut current: PortMapping,
@@ -117,7 +132,7 @@ async fn keep(
                 *external.lock() = None;
                 return;
             }
-            _ = tokio::time::sleep(renew_every) => match client.renew(&current).await {
+            _ = tokio::time::sleep(renewal_wait(renew_every, current.ttl)) => match client.renew(&current).await {
                 Ok(renewed) => {
                     failures = 0;
                     *external.lock() = Some(renewed.external);
@@ -179,6 +194,33 @@ mod tests {
         assert_eq!(keeper.external().map(|a| a.port()), Some(7444));
         keeper.shutdown().await;
         assert_eq!(mock.remove_call_count(), 1);
+    }
+
+    /// NAT-14: the keeper slept the configured renewal interval
+    /// (30 minutes in production) whatever lease the gateway granted,
+    /// so a 60-second lease lapsed ~29 minutes before its renewal.
+    /// It now renews within half the granted lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_granted_lease_is_renewed_before_it_lapses() {
+        let mock = Arc::new(MockPortMapperClient::new());
+        mock.queue_probe(Ok(()));
+        let mut short = mapping(7443);
+        short.ttl = Duration::from_secs(60);
+        mock.queue_install(Ok(short));
+        for _ in 0..50 {
+            mock.queue_renew(Ok(mapping(7444)));
+        }
+        let keeper = TcpMapping::establish_with(Box::new(mock.clone()), 7443, TCP_MAPPING_RENEWAL)
+            .await
+            .unwrap();
+        // Past half the granted lease, well inside the 30-minute interval.
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(
+            keeper.external().map(|a| a.port()),
+            Some(7444),
+            "a 60 s lease must be renewed before it expires, not after 30 minutes",
+        );
+        keeper.shutdown().await;
     }
 
     #[tokio::test]
