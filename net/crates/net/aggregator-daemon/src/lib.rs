@@ -1202,6 +1202,10 @@ fn make_spawner(
         let spawn_lock = spawn_lock.clone();
         Box::pin(async move {
             let _serialized = spawn_lock.lock().await;
+            // Admitted for the whole spawn, so a drain waits for it (AGG-05).
+            let _permit = registry.begin_mutation().await.ok_or_else(|| {
+                RegistryRpcError::SpawnRejected("the daemon is shutting down".into())
+            })?;
             check_spawn_limits(limits, req.replica_count, Some(registry.entries().len()))?;
             let template = resolve_template(&by_name, &req.template_name)?;
             let spec = AggregatorSpec::from_template(
@@ -1254,6 +1258,10 @@ fn make_scaler(
         let mesh = mesh.clone();
         let by_name = by_name.clone();
         Box::pin(async move {
+            // Admitted for the whole resize, so a drain waits for it (AGG-05).
+            let _permit = registry.begin_mutation().await.ok_or_else(|| {
+                RegistryRpcError::ScaleRejected("the daemon is shutting down".into())
+            })?;
             // Scale adds no group, so only the per-group ceiling
             // applies — but it applies here too, or Spawn(16) followed
             // by Scale(255) would walk straight around it.
@@ -1374,6 +1382,10 @@ async fn wait_for_shutdown() {
 /// before continuing. Used by `run()`'s shutdown path and
 /// available for tests that want to drive a clean teardown.
 pub async fn drain_registry(registry: &Arc<AggregatorRegistry>) {
+    // AGG-05: refuse new Spawn / Scale operations and wait out the ones
+    // in flight before taking the inventory, so a group one of them
+    // registers is drained too rather than left running.
+    registry.close_mutations().await;
     for name in registry.names() {
         match registry.unregister(&name).await {
             Ok(group) => {
@@ -1854,6 +1866,36 @@ psk_hex = \"{SENTINEL}\" trailing
             "{err:?}"
         );
         assert!(registry.names().is_empty());
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-05: a drain waits for an admitted
+    /// mutation, and the group it registers is drained too.
+    #[tokio::test]
+    async fn drain_waits_for_an_admitted_spawn_and_drains_its_group() {
+        let mesh = test_mesh().await;
+        let registry = Arc::new(AggregatorRegistry::new());
+        let permit = registry.begin_mutation().await.expect("admitted");
+        let drain = {
+            let registry = registry.clone();
+            tokio::spawn(async move { drain_registry(&registry).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The in-flight spawn registers its group, then finishes.
+        let spec = AggregatorSpec::from_group(&group(vec![1]), global_scope()).expect("spec");
+        spawn_and_register(&spec, &registry, &mesh)
+            .await
+            .unwrap_or_else(|_| panic!("spawn"));
+        drop(permit);
+        drain.await.expect("join");
+        assert!(
+            registry.names().is_empty(),
+            "the group registered during the drain is drained: {:?}",
+            registry.names()
+        );
+        assert!(
+            registry.begin_mutation().await.is_none(),
+            "no spawn after a drain"
+        );
     }
 }
 

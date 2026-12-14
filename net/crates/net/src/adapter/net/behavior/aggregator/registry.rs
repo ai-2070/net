@@ -174,6 +174,18 @@ pub struct EntrySnapshot {
 /// Process-level registry of live aggregator groups.
 pub struct AggregatorRegistry {
     groups: RwLock<HashMap<String, Arc<AggregatorGroupEntry>>>,
+    /// Admission for operations that add or resize groups (the
+    /// daemon's Spawn and Scale handlers). `true` once closed. Each
+    /// operation holds a read guard for its whole run;
+    /// [`Self::close_mutations`] takes the write side, so it waits for
+    /// the operations in flight and refuses later ones (AGG-05).
+    mutations: Arc<tokio::sync::RwLock<bool>>,
+}
+
+/// Held by an admitted group mutation for its whole run; see
+/// [`AggregatorRegistry::begin_mutation`].
+pub struct MutationPermit {
+    _guard: tokio::sync::OwnedRwLockReadGuard<bool>,
 }
 
 /// Errors from registry operations.
@@ -206,7 +218,31 @@ impl AggregatorRegistry {
     pub fn new() -> Self {
         Self {
             groups: RwLock::new(HashMap::new()),
+            mutations: Arc::new(tokio::sync::RwLock::new(false)),
         }
+    }
+
+    /// Admit one operation that adds or resizes groups. Hold the permit
+    /// until the operation has finished (registered its group, or
+    /// failed). `None` once [`Self::close_mutations`] has run.
+    pub async fn begin_mutation(&self) -> Option<MutationPermit> {
+        let guard = Arc::clone(&self.mutations).read_owned().await;
+        if *guard {
+            return None;
+        }
+        Some(MutationPermit { _guard: guard })
+    }
+
+    /// Close mutation admission: wait for every admitted operation to
+    /// release its permit, and refuse later ones. After this returns,
+    /// [`Self::names`] is a stable inventory to drain. Idempotent.
+    ///
+    /// BUG_AUDIT_2026_11_14 AGG-05: a drain used to snapshot the names
+    /// while Spawn handlers were still running, so a group such a
+    /// handler registered afterwards stayed registered and running
+    /// after the drain returned.
+    pub async fn close_mutations(&self) {
+        *self.mutations.write().await = true;
     }
 
     /// Register a live group. The registry takes ownership of
@@ -740,5 +776,22 @@ mod tests {
             .expect("unregister")
             .stop()
             .await;
+    }
+
+    /// AGG-05: closing mutations waits for an admitted operation and
+    /// refuses later ones.
+    #[tokio::test]
+    async fn close_mutations_waits_for_admitted_operations() {
+        let registry = Arc::new(AggregatorRegistry::new());
+        let permit = registry.begin_mutation().await.expect("admitted");
+        let closer = {
+            let registry = registry.clone();
+            tokio::spawn(async move { registry.close_mutations().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closer.is_finished(), "close waits for the permit");
+        drop(permit);
+        closer.await.expect("join");
+        assert!(registry.begin_mutation().await.is_none(), "closed");
     }
 }
