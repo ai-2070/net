@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 
-use super::schema::{self, ObjectSchema, Schema};
+use super::schema::{self, Additional, ObjectSchema, Schema};
 use super::TypegenSnapshot;
 use net_sdk::tool::ToolDescriptor;
 
@@ -309,6 +309,77 @@ fn diff_objects(
             });
         }
     }
+
+    // Extra (unnamed) properties: admission and value type.
+    if let Some((detail, breaking)) = additional_change(&old.additional, &new.additional, is_input)
+    {
+        out.push(Change {
+            path: label.to_string(),
+            detail,
+            breaking,
+        });
+    }
+}
+
+/// What an object admits beyond its named properties.
+enum Extras<'a> {
+    /// `additionalProperties: false`.
+    Closed,
+    /// Any extra key with any value: `true`, absent (JSON Schema's default
+    /// is open), or an untyped schema.
+    Open,
+    /// Extra keys whose values must match this schema.
+    Typed(&'a Schema),
+}
+
+fn extras(a: &Additional) -> Extras<'_> {
+    match a {
+        Additional::Denied => Extras::Closed,
+        Additional::Unspecified | Additional::Allowed => Extras::Open,
+        Additional::Typed(t) if matches!(**t, Schema::Unknown) => Extras::Open,
+        Additional::Typed(t) => Extras::Typed(t),
+    }
+}
+
+fn additional_label(a: &Additional) -> String {
+    match a {
+        Additional::Unspecified => "unspecified".into(),
+        Additional::Allowed => "true".into(),
+        Additional::Denied => "false".into(),
+        Additional::Typed(t) => canonical(t),
+    }
+}
+
+/// Describe an `additionalProperties` change, or `None` when unchanged.
+///
+/// Admission is directional. On the input side a narrower admission breaks
+/// callers that send extra keys (open → closed, open → typed, typed →
+/// closed). On the output side a wider one breaks consumers that rely on
+/// the closed shape (a generated Pydantic model with `extra="forbid"`
+/// rejects the new keys). A change of the extras' value type is compared
+/// like a field's type in either direction.
+fn additional_change(old: &Additional, new: &Additional, is_input: bool) -> Option<(String, bool)> {
+    let detail = || {
+        format!(
+            "additionalProperties {} → {}",
+            additional_label(old),
+            additional_label(new)
+        )
+    };
+    let narrowed = match (extras(old), extras(new)) {
+        (Extras::Closed, Extras::Closed) | (Extras::Open, Extras::Open) => {
+            // Same admission; a relabelling (absent ↔ `true`) is listed
+            // but changes nothing for a caller.
+            return (additional_label(old) != additional_label(new)).then(|| (detail(), false));
+        }
+        (Extras::Typed(a), Extras::Typed(b)) => {
+            let (what, breaking) = type_change(a, b)?;
+            return Some((format!("additionalProperties: {what}"), breaking));
+        }
+        (Extras::Open, _) | (Extras::Typed(_), Extras::Closed) => true,
+        (Extras::Closed, _) | (Extras::Typed(_), Extras::Open) => false,
+    };
+    Some((detail(), if is_input { narrowed } else { !narrowed }))
 }
 
 /// Describe a field-type change, or `None` when types are equivalent.
@@ -535,6 +606,71 @@ mod tests {
             "{}",
             render_text(&r)
         );
+    }
+
+    fn object(additional: &str) -> String {
+        format!(
+            r#"{{"type":"object","properties":{{"q":{{"type":"string"}}}},"additionalProperties":{additional}}}"#
+        )
+    }
+
+    fn breaking(old: &str, new: &str, input: bool) -> u64 {
+        let (old, new) = if input {
+            (
+                tool("t", "1", Some(old), None),
+                tool("t", "1", Some(new), None),
+            )
+        } else {
+            (
+                tool("t", "1", None, Some(old)),
+                tool("t", "1", None, Some(new)),
+            )
+        };
+        diff(&snap(vec![old]), &snap(vec![new])).breaking_count
+    }
+
+    #[test]
+    fn additional_properties_admission_and_type_changes_are_compared() {
+        // TG-17: the named fields are identical in every pair, so before the
+        // fix none of these produced any change at all.
+        let open = object("true");
+        let closed = object("false");
+        let string = object(r#"{"type":"string"}"#);
+        let integer = object(r#"{"type":"integer"}"#);
+        let absent = r#"{"type":"object","properties":{"q":{"type":"string"}}}"#;
+
+        // Input: narrowing admission breaks callers sending extras.
+        assert_eq!(breaking(&open, &closed, true), 1);
+        assert_eq!(breaking(absent, &closed, true), 1);
+        assert_eq!(breaking(&open, &string, true), 1);
+        assert_eq!(breaking(&string, &closed, true), 1);
+        // A typed extra's value type changing breaks either side.
+        assert_eq!(breaking(&string, &integer, true), 1);
+        assert_eq!(breaking(&string, &integer, false), 1);
+        // Input widening is listed, not breaking.
+        assert_eq!(breaking(&closed, &open, true), 0);
+        // Output: widening breaks consumers relying on the closed shape.
+        assert_eq!(breaking(&closed, &open, false), 1);
+        assert_eq!(breaking(&open, &closed, false), 0);
+
+        let r = diff(
+            &snap(vec![tool("t", "1", Some(&open), None)]),
+            &snap(vec![tool("t", "1", Some(&closed), None)]),
+        );
+        assert!(
+            r.changed[0]
+                .changes
+                .iter()
+                .any(|c| c.path == "input" && c.detail == "additionalProperties true → false"),
+            "{:?}",
+            r.changed
+        );
+        // Absent and `true` admit the same keys: listed, not breaking.
+        let r = diff(
+            &snap(vec![tool("t", "1", Some(absent), None)]),
+            &snap(vec![tool("t", "1", Some(&open), None)]),
+        );
+        assert_eq!(r.breaking_count, 0, "{:?}", r.changed);
     }
 
     #[test]

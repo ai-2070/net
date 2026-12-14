@@ -206,3 +206,26 @@ fn diff_exit_code_trips_when_a_tool_is_removed() {
     assert_eq!(code, Some(14), "removal must trip the gate:\n{report}");
     assert!(report.contains("Removed tools (1):"), "{report}");
 }
+
+/// TG-17: closing an input object to extra keys must trip the gate. The
+/// named fields are unchanged, so before the fix no change was reported.
+#[test]
+fn diff_exit_code_trips_when_input_extras_are_closed() {
+    let open =
+        r#"{"type":"object","properties":{"q":{"type":"string"}},"additionalProperties":true}"#;
+    let closed =
+        r#"{"type":"object","properties":{"q":{"type":"string"}},"additionalProperties":false}"#;
+    let (code, report) = gate(
+        json!([tool("acme/search", "1.0.0", open)]),
+        json!([tool("acme/search", "1.0.0", closed)]),
+    );
+    assert_eq!(
+        code,
+        Some(14),
+        "closing extras must trip the gate:\n{report}"
+    );
+    assert!(
+        report.contains("additionalProperties true → false"),
+        "{report}"
+    );
+}

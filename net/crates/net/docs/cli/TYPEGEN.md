@@ -183,7 +183,12 @@ $ net-mesh typegen diff --from committed.snapshot --to fresh.snapshot --exit-cod
 break a caller): a tool removed, a required field added, an optional field
 made required, a field's type changed, an enum value removed, a nullable
 field made non-nullable, or an output field removed. Each removed tool
-counts once toward the BREAKING total. Enum *widening* and
+counts once toward the BREAKING total. An object's `additionalProperties`
+is compared too: on the input side, admitting fewer extra keys is BREAKING
+(`true` or absent → `false` or a typed schema, typed → `false`); on the
+output side, admitting more is (a consumer generated with
+`extra="forbid"` rejects them); a typed extra's value type changing is
+BREAKING either way. Enum *widening* and
 required→optional are listed but not flagged.
 
 **Depth caveat:** inline nested objects are compared recursively (a change
