@@ -47,6 +47,12 @@ the README on why it is a sibling package rather than a sub-path.
 - **Every `lobby.close()` waits for the teardown.** A second call while
   the first was still closing resolved at once, before the store was
   closed and the lobby withdrawn. Every call now returns the same promise.
+- **Ghosts last for their sender's cadence.** A region expired a
+  neighbour's ghosts after five of its OWN ghosting rounds, so a neighbour
+  that ghosted less often vanished for part of every round. Ghost frames
+  now state the sender's `everyMs` (`e`), and the receiver holds them for
+  five of the sender's rounds (a stated cadence is capped at 10 s). A
+  frame from an older sender, which states none, is judged as before.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

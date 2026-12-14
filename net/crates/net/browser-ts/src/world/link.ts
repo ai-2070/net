@@ -103,6 +103,13 @@ export interface HandoffLink<E> {
   close(): void;
 }
 
+/**
+ * The longest ghosting cadence a receiver honours, ms: a neighbour's stated
+ * cadence is capped here, so its ghosts outlast its silence by at most
+ * five times this.
+ */
+const MAX_GHOST_EVERY_MS = 10_000;
+
 /** Everything a link carries. */
 export type LinkBody<E> = HandoffOffer<E> | HandoffReply | ForwardedAction | ActionResult | GhostFrame<E>;
 
@@ -134,7 +141,8 @@ function isBody(value: unknown): value is LinkBody<unknown> {
         Number.isSafeInteger(body.seq) &&
         typeof body.entities === 'object' &&
         body.entities !== null &&
-        !Array.isArray(body.entities)
+        !Array.isArray(body.entities) &&
+        (body.e === undefined || (typeof body.e === 'number' && Number.isFinite(body.e) && body.e > 0))
       );
     default:
       return false;
@@ -331,6 +339,9 @@ export interface RegionHandoffsOptions<E> {
    * entities within `margin` of their shared border, read-only, every
    * `everyMs` (default 100). Regions are `r:<rx>:<rz>` squares of `size`.
    * What neighbours send here is read with {@link RegionHandoffs.ghosts}.
+   * Each frame states its sender's `everyMs`, and a neighbour's ghosts
+   * expire after five of ITS rounds without a frame, whatever this
+   * region's own cadence (or none, with no `ghosting` here).
    */
   readonly ghosting?: {
     readonly size: number;
@@ -459,8 +470,9 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       reject(error: BorderActionError): void;
     }
   >();
-  // Ghosts: what each neighbour last sent (with when), and what we send.
-  const received = new Map<string, { seq: number; entities: Readonly<Record<string, E>>; at: number }>();
+  // Ghosts: what each neighbour last sent (with when, and its cadence), and
+  // what we send.
+  const received = new Map<string, { seq: number; entities: Readonly<Record<string, E>>; at: number; every: number }>();
   const ghostListeners = new Set<() => void>();
   let ghostSeq = 0;
   let ghostSentAt = -Infinity;
@@ -492,7 +504,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     }
     ghostSeq += 1;
     for (const [to, entities] of byNeighbour) {
-      const frame: GhostFrame<E> = { k: 'ghost', from: options.region, seq: ghostSeq, entities };
+      const frame: GhostFrame<E> = { k: 'ghost', from: options.region, seq: ghostSeq, entities, e: ghostEvery };
       options.link.send({ to, body: frame });
     }
   };
@@ -535,7 +547,10 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       case 'ghost': {
         const known = received.get(body.from);
         if (known !== undefined && known.seq >= body.seq) return; // reordered or repeated
-        received.set(body.from, { seq: body.seq, entities: body.entities as Readonly<Record<string, E>>, at: now() });
+        // Fresh for five of the sender's rounds (WORLD-08): a neighbour that
+        // ghosts once a second is not stale after five of ours.
+        const every = Math.min(body.e ?? ghostEvery, MAX_GHOST_EVERY_MS);
+        received.set(body.from, { seq: body.seq, entities: body.entities as Readonly<Record<string, E>>, at: now(), every });
         for (const listener of [...ghostListeners]) listener();
         return;
       }
@@ -557,7 +572,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     // A neighbour gone quiet: its ghosts are stale, so they go.
     let expired = false;
     for (const [from, frame] of received) {
-      if (at - frame.at > ghostEvery * 5) {
+      if (at - frame.at > frame.every * 5) {
         received.delete(from);
         expired = true;
       }

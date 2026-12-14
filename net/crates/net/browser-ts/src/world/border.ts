@@ -129,6 +129,12 @@ export interface GhostFrame<E> {
   readonly from: string;
   readonly seq: number;
   readonly entities: Readonly<Record<string, E>>;
+  /**
+   * The sender's ghosting cadence (`everyMs`): the receiver holds the frame
+   * for five of the SENDER's rounds, not its own (WORLD-08). Absent from an
+   * older sender, which the receiver judges by its own cadence.
+   */
+  readonly e?: number;
 }
 
 /**

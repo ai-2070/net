@@ -160,7 +160,8 @@ each neighbour its entities within `margin` of their shared border, read-only.
 `handoffs.ghosts()` and `onGhosts(listener)` give the neighbours' entities near
 this region's borders, for collisions or line of sight in the host's own
 simulation. They are not authoritative here: to act on one, `forward`. A
-neighbour that goes quiet has its ghosts expired.
+neighbour that goes quiet has its ghosts expired after five of its own rounds
+(`everyMs`, which each frame states), whatever this region's cadence.
 
 The pure protocol steps are exported too (`beginHandoff`, `onHandoffOffer`,
 `onHandoffReply`, `retryHandoffs`, `reofferHandoff`, `onForwardedAction`,

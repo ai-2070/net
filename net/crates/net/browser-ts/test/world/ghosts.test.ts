@@ -57,7 +57,7 @@ describe('ghosts between two region stores', () => {
   });
   const directory: Record<string, string> = { 'r:0:0': '00000000000000a0', 'r:1:0': '00000000000000b0' };
 
-  function region(mesh: ReturnType<typeof createLocalMesh>, name: string, ships: Record<string, Ship>) {
+  function region(mesh: ReturnType<typeof createLocalMesh>, name: string, ships: Record<string, Ship>, everyMs = 20) {
     const transport = mesh.node(directory[name]!);
     const host = hostStore<Region, Record<string, never>, Record<string, never>>({
       definition,
@@ -73,7 +73,7 @@ describe('ghosts between two region stores', () => {
       link,
       region: name,
       ...storeRegion<Region, Ship>(host, { region: name, collection: 'ships', ledger: 'handoff' }),
-      ghosting: { size: SIZE, margin: MARGIN, positionOf: ship => ship, everyMs: 20 },
+      ghosting: { size: SIZE, margin: MARGIN, positionOf: ship => ship, everyMs },
       tickMs: 10,
     });
     return { host, link, handoffs };
@@ -114,6 +114,30 @@ describe('ghosts between two region stores', () => {
     west.handoffs.close();
     await until(() => Object.keys(east.handoffs.ghosts()).length === 0, 'the ghost expired');
 
+    east.handoffs.close();
+    for (const r of [west, east]) {
+      r.link.close();
+      await r.host.close();
+    }
+  });
+
+  // WORLD-08: the freshness bound is the sender's cadence, not the
+  // receiver's. West ghosts every 200 ms; east every 20 ms, which used to
+  // expire west's frame 100 ms after it arrived, for half of each round.
+  it('a slower neighbour ghosts are held for its own cadence, and still expire when it goes quiet', async () => {
+    const mesh = createLocalMesh();
+    const west = region(mesh, 'r:0:0', { near: { x: 95, z: 50 } }, 200);
+    const east = region(mesh, 'r:1:0', {}, 20);
+    await until(() => east.handoffs.ghosts().near !== undefined, 'the near ship ghosted');
+    let missing = 0;
+    for (let sample = 0; sample < 60; sample += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      if (east.handoffs.ghosts().near === undefined) missing += 1;
+    }
+    expect(missing).toBe(0);
+    // Quiet: gone after five of west's rounds, not never.
+    west.handoffs.close();
+    await until(() => Object.keys(east.handoffs.ghosts()).length === 0, 'the ghost expired');
     east.handoffs.close();
     for (const r of [west, east]) {
       r.link.close();
