@@ -277,7 +277,17 @@ async fn run_generate(
         Language::Ts => module_basename,
         Language::Python => python::py_module_name,
     };
-    let collisions = basename_collisions(&usable, module_name);
+    let mut collisions = basename_collisions(&usable, module_name);
+    // TypeScript re-exports every module through one barrel, so ids whose
+    // type prefix coincides (`a_b` / `a__b` → `AB`) would export the same
+    // `ABRequest` twice.
+    if args.language == Language::Ts {
+        for clash in basename_collisions(&usable, pascal_case) {
+            if !collisions.iter().any(|(_, ids)| *ids == clash.1) {
+                collisions.push(clash);
+            }
+        }
+    }
     if !collisions.is_empty() {
         let detail = collisions
             .iter()
@@ -294,7 +304,8 @@ async fn run_generate(
             .join("; ");
         return Err(invalid_args(format!(
             "tool ids collide after sanitization and would overwrite each other's generated \
-             files: {detail}. Rename a tool id, or narrow the set with --tag / --tool."
+             files or exported names: {detail}. Rename a tool id, or narrow the set with \
+             --tag / --tool."
         )));
     }
 

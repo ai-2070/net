@@ -12,7 +12,7 @@
 use net_sdk::tool::ToolDescriptor;
 
 use super::schema::{self, Additional, ParsedSchema, Primitive, Schema};
-use super::symbols::{DefSymbols, Slot};
+use super::symbols::{DefSymbols, Namespace, Slot};
 use super::{module_basename, pascal_case, GenMeta, GeneratedFile};
 use crate::error::CliError;
 
@@ -27,8 +27,25 @@ pub(super) fn generate(
     let mut files = Vec::new();
     let mut modules: Vec<String> = Vec::new();
 
+    // `index.ts` re-exports every module with `export *`, so all modules
+    // share one namespace. Every tool's fixed exports are bound first;
+    // definitions are then allocated around them and each other. (Two
+    // tools whose ids give the same prefix are refused before rendering.)
+    let mut ns = Namespace::default();
     for d in descriptors {
-        match render_module(d, meta) {
+        let prefix = pascal_case(&d.tool_id);
+        for fixed in [
+            format!("{prefix}Request"),
+            format!("{prefix}Response"),
+            format!("{prefix}Meta"),
+            format!("call{prefix}"),
+        ] {
+            ns.reserve(&fixed);
+        }
+    }
+
+    for d in descriptors {
+        match render_module(d, meta, &mut ns) {
             Ok(contents) => {
                 let base = module_basename(&d.tool_id);
                 files.push(GeneratedFile {
@@ -56,7 +73,7 @@ pub(super) fn generate(
 }
 
 /// Render one tool's `.ts` module, or a human reason it was skipped.
-fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
+fn render_module(d: &ToolDescriptor, meta: &GenMeta, ns: &mut Namespace) -> Result<String, String> {
     let prefix = pascal_case(&d.tool_id);
 
     // Input schema is guaranteed present (mod.rs filtered None away).
@@ -67,7 +84,7 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
         None => None,
     };
 
-    let defs = DefSymbols::new(&prefix, &input, output.as_ref());
+    let defs = DefSymbols::new(&prefix, &input, output.as_ref(), ns);
     let ctx = Ctx {
         defs: &defs,
         slot: Slot::Input,
@@ -577,7 +594,7 @@ mod tests {
                 r##"{"type":"object","properties":{"results":{"type":"array","items":{"$ref":"#/$defs/Result"}}},"$defs":{"Result":{"type":"object","properties":{"url":{"type":"string"},"title":{"type":"string"}},"required":["url","title"]}}}"##,
             ),
         );
-        let m = render_module(&d, &meta()).expect("render module");
+        let m = render_module(&d, &meta(), &mut Namespace::default()).expect("render module");
 
         // Request: required vs optional fields.
         assert!(m.contains("export interface AcmeWebSearchRequest {"), "{m}");
@@ -608,7 +625,7 @@ mod tests {
             r#"{"type":"object","properties":{"q":{"type":"string"}}}"#,
             None,
         );
-        let m = render_module(&d, &meta()).expect("render");
+        let m = render_module(&d, &meta(), &mut Namespace::default()).expect("render");
         assert!(
             m.contains("export type AcmeWebSearchResponse = unknown;"),
             "{m}"

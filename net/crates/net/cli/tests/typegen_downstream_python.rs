@@ -611,3 +611,37 @@ assert reply.p == 7 and isinstance(reply.p, int), reply
 "#,
     );
 }
+
+/// TG-03: within one module, definitions `foo-bar` / `foo_bar` (both
+/// `FooBar`), a definition named `Request` (the generated request's name)
+/// and a definition `RequestX` (the name the inline object of property `x`
+/// is hoisted to) each keep a declaration of their own. Before the fix
+/// each later declaration replaced the earlier one.
+#[test]
+fn colliding_generated_symbols_are_allocated_distinct_names() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"type":"object","properties":{
+        "a":{"$ref":"#/$defs/foo-bar"},"b":{"$ref":"#/$defs/foo_bar"},"c":{"$ref":"#/$defs/Request"},
+        "d":{"$ref":"#/$defs/RequestX"},
+        "x":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}
+    },"required":["a","b","c","d","x"],"$defs":{
+        "foo-bar":{"type":"string"},"foo_bar":{"type":"integer"},
+        "Request":{"type":"object","properties":{"r":{"type":"boolean"}},"required":["r"]},
+        "RequestX":{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]}
+    }}"##;
+    let work = generate_package(json!([descriptor("tg/three", input, Some(input))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_three import TgThreeRequest, call_tg_three
+wire = {"a": "s", "b": 1, "c": {"r": True}, "d": {"s": "t"}, "x": {"n": 2}}
+sent, reply = call(call_tg_three, TgThreeRequest.model_validate(wire), wire)
+assert sent == wire, sent
+assert reply.model_dump(by_alias=True) == wire, reply
+"#,
+    );
+}

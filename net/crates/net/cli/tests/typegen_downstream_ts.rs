@@ -354,3 +354,37 @@ export const wrong: TgTwoRequest = { p: { n: 1 }, m: "a" };
 "#,
     );
 }
+
+/// TG-03: generated symbols never rebind one another. Within a tool,
+/// definitions `foo-bar` and `foo_bar` both sanitize to `FooBar`, and a
+/// definition named `Request` is the generated request's name; across
+/// tools, `acme`'s definition `WebSearchRequest` is `acme/web_search`'s
+/// request name in the shared `index.ts` barrel. Before the fix each pair
+/// was declared twice (or exported twice), which tsc rejects.
+#[test]
+fn colliding_generated_symbols_are_allocated_distinct_names() {
+    let first = r##"{"type":"object","properties":{
+        "a":{"$ref":"#/$defs/foo-bar"},"b":{"$ref":"#/$defs/foo_bar"},"c":{"$ref":"#/$defs/Request"}
+    },"required":["a","b","c"],"$defs":{
+        "foo-bar":{"type":"string"},"foo_bar":{"type":"integer"},
+        "Request":{"type":"object","properties":{"r":{"type":"boolean"}},"required":["r"]}
+    }}"##;
+    let second = r##"{"type":"object","properties":{"w":{"$ref":"#/$defs/WebSearchRequest"}},
+        "required":["w"],"$defs":{"WebSearchRequest":{"type":"string"}}}"##;
+    let third = r#"{"type":"object","properties":{"q":{"type":"number"}},"required":["q"]}"#;
+    typecheck(
+        json!([
+            descriptor("tg/three", first, None),
+            descriptor("acme", second, None),
+            descriptor("acme/web_search", third, None),
+        ]),
+        r#"import type { TgThreeRequest, AcmeRequest, AcmeWebSearchRequest } from "./generated/index";
+
+export const three: TgThreeRequest = { a: "s", b: 1, c: { r: true } };
+export const acme: AcmeRequest = { w: "s" };
+export const search: AcmeWebSearchRequest = { q: 1 };
+// @ts-expect-error `b` is the integer definition, not the string one
+export const wrong: TgThreeRequest = { a: "s", b: "s", c: { r: true } };
+"#,
+    );
+}

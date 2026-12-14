@@ -10,6 +10,13 @@
 //!   declared once;
 //! - a name both slots define differently gets `{Prefix}Input{Name}` and
 //!   `{Prefix}Output{Name}`, and each slot's `$ref`s resolve to its own.
+//!
+//! Every symbol is then allocated from a [`Namespace`] holding the names
+//! already in use (the generated request / response / helper names, the
+//! renderer's imports, other definitions, and for TypeScript every other
+//! tool's exports): distinct definitions whose names sanitize alike
+//! (`foo-bar` and `foo_bar`), or a definition named `Request`, get the
+//! next free `Name2`, `Name3`, … instead of rebinding a name.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +43,12 @@ pub(super) struct DefSymbols {
 impl DefSymbols {
     /// Name every definition of `input` and `output` for a tool whose
     /// symbols start with `prefix`.
-    pub(super) fn new(prefix: &str, input: &ParsedSchema, output: Option<&ParsedSchema>) -> Self {
+    pub(super) fn new(
+        prefix: &str,
+        input: &ParsedSchema,
+        output: Option<&ParsedSchema>,
+        ns: &mut Namespace,
+    ) -> Self {
         let in_defs: BTreeMap<&str, &Schema> =
             input.defs.iter().map(|(n, s)| (n.as_str(), s)).collect();
         let out_defs: BTreeMap<&str, &Schema> = output
@@ -48,27 +60,26 @@ impl DefSymbols {
             prefix: prefix.to_string(),
             ..Default::default()
         };
-        for (slot, defs, qualifier) in [
-            (Slot::Input, &in_defs, "Input"),
-            (Slot::Output, &out_defs, "Output"),
+        // Source order (input, then output), so allocation is stable.
+        let no_defs = Vec::new();
+        let out_list = output.map_or(&no_defs, |o| &o.defs);
+        for (slot, defs, other, qualifier) in [
+            (Slot::Input, &input.defs, &out_defs, "Input"),
+            (Slot::Output, out_list, &in_defs, "Output"),
         ] {
-            let other = if slot == Slot::Input {
-                &out_defs
-            } else {
-                &in_defs
-            };
-            for name in defs.keys() {
-                let conflicting = other.contains_key(name) && !shared.contains(*name);
-                let symbol = if conflicting {
-                    format!("{prefix}{qualifier}{}", pascal_case(name))
+            for (name, _) in defs {
+                let symbol = if slot == Slot::Output && shared.contains(name.as_str()) {
+                    symbols.input[name].clone()
+                } else if other.contains_key(name.as_str()) && !shared.contains(name.as_str()) {
+                    ns.alloc(&format!("{prefix}{qualifier}{}", pascal_case(name)))
                 } else {
-                    format!("{prefix}{}", pascal_case(name))
+                    ns.alloc(&format!("{prefix}{}", pascal_case(name)))
                 };
                 let map = match slot {
                     Slot::Input => &mut symbols.input,
                     Slot::Output => &mut symbols.output,
                 };
-                map.insert((*name).to_string(), symbol);
+                map.insert(name.clone(), symbol);
             }
         }
         symbols.shared = shared.into_iter().map(str::to_string).collect();
@@ -101,6 +112,31 @@ impl DefSymbols {
     /// input's, so the output slot must not declare it again.
     pub(super) fn is_shared(&self, name: &str) -> bool {
         self.shared.contains(name)
+    }
+}
+
+/// The names already bound in one generated scope (a Python module, or the
+/// TypeScript barrel every module is re-exported through).
+#[derive(Debug, Default)]
+pub(super) struct Namespace {
+    taken: BTreeSet<String>,
+}
+
+impl Namespace {
+    /// Claim `name` exactly; `false` if it is already bound.
+    pub(super) fn reserve(&mut self, name: &str) -> bool {
+        self.taken.insert(name.to_string())
+    }
+
+    /// Claim `wanted`, or the first free `wanted2`, `wanted3`, ….
+    pub(super) fn alloc(&mut self, wanted: &str) -> String {
+        if self.reserve(wanted) {
+            return wanted.to_string();
+        }
+        (2u32..)
+            .map(|n| format!("{wanted}{n}"))
+            .find(|candidate| self.reserve(candidate))
+            .unwrap_or_else(|| wanted.to_string())
     }
 }
 
@@ -161,7 +197,24 @@ mod tests {
     fn symbols(input: &str, output: &str) -> DefSymbols {
         let i = schema::parse(input).expect("input");
         let o = schema::parse(output).expect("output");
-        DefSymbols::new("T", &i, Some(&o))
+        DefSymbols::new("T", &i, Some(&o), &mut Namespace::default())
+    }
+
+    #[test]
+    fn definitions_never_rebind_a_taken_name() {
+        // TG-03: `foo-bar` and `foo_bar` both sanitized to `TFooBar`, and a
+        // definition named `Request` became the generated request type.
+        let mut ns = Namespace::default();
+        assert!(ns.reserve("TRequest"));
+        let i = schema::parse(
+            r#"{"$defs":{"foo-bar":{"type":"string"},"foo_bar":{"type":"integer"},"Request":{}}}"#,
+        )
+        .expect("input");
+        let s = DefSymbols::new("T", &i, None, &mut ns);
+        assert_eq!(s.get(Slot::Input, "foo-bar"), "TFooBar");
+        assert_eq!(s.get(Slot::Input, "foo_bar"), "TFooBar2");
+        assert_eq!(s.get(Slot::Input, "Request"), "TRequest2");
+        assert_eq!(ns.alloc("TFooBar"), "TFooBar3");
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use net_sdk::tool::ToolDescriptor;
 
 use super::schema::{self, Additional, ParsedSchema, Primitive, Schema};
-use super::symbols::{DefSymbols, Slot};
+use super::symbols::{DefSymbols, Namespace, Slot};
 use super::{module_basename, pascal_case, GenMeta, GeneratedFile};
 use crate::error::CliError;
 
@@ -110,16 +110,20 @@ struct Builder {
     defs: DefSymbols,
     /// The slot being lowered: a `$ref` resolves within its own schema.
     slot: Slot,
+    /// Every name bound in the generated module; hoisted classes are
+    /// allocated from it so they never rebind a definition or each other.
+    ns: Namespace,
     decls: Vec<Decl>,
     needs_any: bool,
     needs_literal: bool,
 }
 
 impl Builder {
-    fn new(defs: DefSymbols) -> Self {
+    fn new(defs: DefSymbols, ns: Namespace) -> Self {
         Self {
             defs,
             slot: Slot::Input,
+            ns,
             decls: Vec::new(),
             needs_any: false,
             needs_literal: false,
@@ -149,8 +153,9 @@ impl Builder {
                 format!("tuple[{}]", parts.join(", "))
             }
             Schema::Object(obj) => {
-                self.class_for(suggested, obj, None, vec!["BaseModel".into()]);
-                suggested.to_string()
+                let name = self.ns.alloc(suggested);
+                self.class_for(&name, obj, None, vec!["BaseModel".into()]);
+                name
             }
             Schema::Enum(values) => self.literal(values),
             // PEP 586 forbids float members in `Literal[...]`; a float const
@@ -289,7 +294,23 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
         None => None,
     };
 
-    let mut b = Builder::new(DefSymbols::new(&prefix, &input, output.as_ref()));
+    // The module's own fixed names are bound first, so no definition or
+    // hoisted class can take them.
+    let mut ns = Namespace::default();
+    for fixed in [
+        req_name.as_str(),
+        resp_name.as_str(),
+        "BaseModel",
+        "ConfigDict",
+        "Field",
+        "Any",
+        "Literal",
+        "annotations",
+    ] {
+        ns.reserve(fixed);
+    }
+    let defs = DefSymbols::new(&prefix, &input, output.as_ref(), &mut ns);
+    let mut b = Builder::new(defs, ns);
     emit_defs(&mut b, &input, Slot::Input);
     if let Some(o) = &output {
         emit_defs(&mut b, o, Slot::Output);
