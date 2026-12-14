@@ -77,3 +77,45 @@ describe('stores sharing a node', () => {
     for (const host of hosts) await host.close();
   });
 });
+
+describe('a join still waiting for its handle', () => {
+  it('ignores a sibling store’s terminal notice (STORE-05)', async () => {
+    // The player reads `north` and starts joining `south` on the same
+    // host. Before `south` has answered, `north` closes: its goodbye
+    // names north's handle, and the joiner that has no handle yet must
+    // not take it as its own.
+    const mesh = createLocalMesh();
+    const hostNode = mesh.node(HOST);
+    const host = (store: string) =>
+      hostStore({
+        definition,
+        store,
+        transport: hostNode,
+        initialState: { n: store === 'south' ? 2 : 1 },
+        maxEventBytes: 8104,
+        authorize: () => true,
+        actions: { name: () => ({ store }) },
+        inputs: {},
+      });
+    const north = host('north');
+    const south = host('south');
+    const playerNode = mesh.node(PLAYER);
+    const join = (store: string) =>
+      joinStore({ definition, store, transport: playerNode, host: HOST, audience: [], key: 'p', maxEventBytes: 8104 });
+    const reader = join('north');
+    await reader.ready();
+
+    const joining = join('south');
+    const goodbye = north.close();
+    await goodbye;
+
+    await expect(reader.ready()).rejects.toMatchObject({ code: 'owner-lost' });
+    await expect(joining.ready()).resolves.toBeUndefined();
+    expect(joining.getState()).toEqual({ n: 2 });
+    await expect(joining.act('name', {})).resolves.toEqual({ store: 'south' });
+
+    await joining.close();
+    await reader.close();
+    await south.close();
+  });
+});

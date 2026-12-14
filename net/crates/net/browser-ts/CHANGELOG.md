@@ -51,6 +51,12 @@ the README on why it is a sibling package rather than a sub-path.
   threw (say, an initial state the validator refuses), the store's name
   stayed taken on that transport, and a corrected retry was refused as
   `already hosted`. The name is now taken only once construction succeeds.
+- **A join still waiting for its handle ignores another store's
+  goodbye.** Every store on a host reaches a page's joiners on one stream.
+  A `joinStore` that had not yet learned its handle took a sibling
+  store's closing notice as its own and closed, although its own store
+  was live. Before its handle is known, a joiner now accepts only messages
+  that answer its own join.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 

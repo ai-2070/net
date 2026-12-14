@@ -436,6 +436,17 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     if ('h' in message && message.h !== undefined && this.#handle !== null && message.h !== this.#handle) {
       return this.#drop('foreign-handle');
     }
+    // Before a handle is learned, a message naming one is this join's
+    // only when it ANSWERS this join — correlated by the slot's `q`, as
+    // the manifest that teaches the handle is (STORE-05). Every store on
+    // a host reaches every joiner of it on one stream, so a sibling
+    // store's goodbye (`no {h, owner-lost}`, no `q`) used to land here
+    // with the gate above disabled, and closed a join whose own store
+    // was live.
+    if ('h' in message && message.h !== undefined && this.#handle === null) {
+      const q = 'q' in message ? message.q : undefined;
+      if (q === undefined || q !== this.#slot) return this.#drop('foreign-handle');
+    }
 
     switch (message.k) {
       case 'man':
