@@ -209,9 +209,9 @@ impl Builder {
         bases: Vec<String>,
     ) {
         let mut fields = Vec::with_capacity(obj.properties.len());
-        for (prop, prop_schema) in &obj.properties {
+        let names = py_field_names(obj.properties.iter().map(|(prop, _)| prop.as_str()));
+        for ((prop, prop_schema), (safe, alias)) in obj.properties.iter().zip(names) {
             let ty = self.ty(prop_schema, &format!("{name}{}", pascal_case(prop)));
-            let (safe, alias) = py_field_name(prop);
             fields.push(FieldDecl {
                 name: safe,
                 alias,
@@ -726,6 +726,41 @@ fn is_py_hard_keyword(s: &str) -> bool {
     is_py_keyword(s) && !matches!(s, "match" | "case")
 }
 
+/// `(attribute, alias)` for each of one class's properties, in order. Every
+/// attribute is unique within the class: two wire names that sanitize to
+/// one attribute (`a-b` and `a_b`, `class` and `class_`) would otherwise
+/// leave a single model field for two distinct properties. A property
+/// whose name is already a safe attribute keeps it; a sanitized one takes
+/// the first free `name`, `name_2`, `name_3`, … and keeps its wire name as
+/// the alias.
+fn py_field_names<'a>(props: impl Iterator<Item = &'a str>) -> Vec<(String, Option<String>)> {
+    let props: Vec<&str> = props.collect();
+    let mut taken = std::collections::BTreeSet::new();
+    let mut out: Vec<Option<(String, Option<String>)>> = vec![None; props.len()];
+    // Names usable as-is first, so a sanitized sibling never displaces one.
+    for (slot, prop) in out.iter_mut().zip(&props) {
+        if let (safe, None) = py_field_name(prop) {
+            if taken.insert(safe.clone()) {
+                *slot = Some((safe, None));
+            }
+        }
+    }
+    for (slot, prop) in out.iter_mut().zip(&props) {
+        if slot.is_some() {
+            continue;
+        }
+        let (base, _) = py_field_name(prop);
+        let mut candidate = base.clone();
+        let mut n = 2;
+        while !taken.insert(candidate.clone()) {
+            candidate = format!("{base}_{n}");
+            n += 1;
+        }
+        *slot = Some((candidate, Some((*prop).to_string())));
+    }
+    out.into_iter().flatten().collect()
+}
+
 /// Map a schema property name to a `(safe_attr, alias_if_changed)`. Invalid
 /// identifiers / Python keywords get a sanitized attr + the original kept as
 /// a Pydantic `alias`.
@@ -1040,6 +1075,23 @@ mod tests {
             .contents;
         assert!(root.contains("from . import async_ as async_"), "{root}");
         assert!(files.iter().any(|f| f.rel_path == "async_/call.py"));
+    }
+
+    #[test]
+    fn sanitized_property_names_get_distinct_attributes() {
+        // TG-04: `a-b` / `a_b` and `class` / `class_` each collapsed to one
+        // attribute, leaving a single model field for two wire properties.
+        let names = py_field_names(["a-b", "a_b", "class", "class_", "x"].into_iter());
+        assert_eq!(
+            names,
+            vec![
+                ("a_b_2".to_string(), Some("a-b".to_string())),
+                ("a_b".to_string(), None),
+                ("class__2".to_string(), Some("class".to_string())),
+                ("class_".to_string(), None),
+                ("x".to_string(), None),
+            ]
+        );
     }
 
     #[test]

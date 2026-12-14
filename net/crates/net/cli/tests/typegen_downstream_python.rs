@@ -461,3 +461,33 @@ assert from_call.TOOL_ID == "from", from_call.TOOL_ID
 "#,
     );
 }
+
+/// TG-04: distinct required wire properties that sanitize to one attribute
+/// (`a-b` and `a_b`, `class` and `class_`) each keep a model field and
+/// round-trip under their own wire names. Before the fix the later
+/// declaration replaced the earlier one, so the model had one field for
+/// two required properties and the dump lost a key.
+#[test]
+fn colliding_sanitized_property_names_round_trip() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r#"{"type":"object","properties":{
+        "a-b":{"type":"string"},"a_b":{"type":"integer"},
+        "class":{"type":"string"},"class_":{"type":"boolean"}
+    },"required":["a-b","a_b","class","class_"]}"#;
+    let work = generate_package(json!([descriptor("tg/four", input, Some(input))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_four import TgFourRequest, call_tg_four
+wire = {"a-b": "s", "a_b": 1, "class": "c", "class_": True}
+request = TgFourRequest.model_validate(wire)
+sent, reply = call(call_tg_four, request, wire)
+assert sent == wire, sent
+assert reply.model_dump(by_alias=True) == wire, reply
+"#,
+    );
+}
