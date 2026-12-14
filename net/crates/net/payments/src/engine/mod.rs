@@ -528,6 +528,19 @@ struct EngineState {
     /// only by the two redemption gates.
     #[serde(default)]
     redemptions: BTreeMap<String, RedemptionTombstone>,
+    /// The last claim generation handed out, across every record and every
+    /// record lifetime. A record released and created again would otherwise
+    /// restart at 1, and an attempt still holding the first lifetime's 1
+    /// could release the new claim (PAY-02 review). `0` on a legacy store.
+    #[serde(default)]
+    last_claim_generation: u64,
+}
+
+/// A claim generation no attempt has held for this record or any other:
+/// above `last`, the store's counter, and above `held`, the record's current
+/// one (a legacy record may predate the counter).
+fn next_claim_generation(last: u64, held: u64) -> u64 {
+    last.max(held).wrapping_add(1)
 }
 
 impl RedemptionTombstone {
@@ -1331,6 +1344,7 @@ impl PaymentEngine {
                 // attempt's hash and has to move with the record. Applied
                 // once the borrow ends.
                 let mut rebind_consumed_from: Option<String> = None;
+                let last_generation = s.last_claim_generation;
                 let claim: Claim = 'claim: {
                     if let Some(rec) = s.quotes.get_mut(&quote_id) {
                         if let Some(reason) = &rec.frozen {
@@ -1464,7 +1478,8 @@ impl PaymentEngine {
                                 rec.payload_b64 = BASE64.encode(payload.bytes());
                             }
                             rec.in_flight_since_ns = Some(now_ns);
-                            rec.claim_generation = rec.claim_generation.wrapping_add(1);
+                            rec.claim_generation =
+                                next_claim_generation(last_generation, rec.claim_generation);
                             break 'claim Claim::Fresh(rec.claim_generation);
                         }
                         if expired {
@@ -1477,7 +1492,8 @@ impl PaymentEngine {
                         // it.
                         rec.in_flight = true;
                         rec.in_flight_since_ns = Some(now_ns);
-                        rec.claim_generation = rec.claim_generation.wrapping_add(1);
+                        rec.claim_generation =
+                            next_claim_generation(last_generation, rec.claim_generation);
                         break 'claim Claim::Fresh(rec.claim_generation);
                     }
                     // No record at all: nothing to reconcile, so an expired
@@ -1523,7 +1539,7 @@ impl PaymentEngine {
                         billing: None,
                         billing_published: false,
                         settle_ambiguous: false,
-                        claim_generation: 1,
+                        claim_generation: next_claim_generation(last_generation, 0),
                     };
                     s.consumed.insert(payload_hash.clone(), quote_id.clone());
                     s.quotes.insert(quote_id.clone(), record);
@@ -1545,8 +1561,11 @@ impl PaymentEngine {
                              indefinitely by design and are the likely cause"
                         );
                     }
-                    Claim::Fresh(1)
+                    Claim::Fresh(next_claim_generation(last_generation, 0))
                 };
+                if let Claim::Fresh(generation) = claim {
+                    s.last_claim_generation = generation;
+                }
                 // The stale-takeover rebind, now that `rec` is released.
                 if let Some(dead) = rebind_consumed_from {
                     s.consumed.remove(&dead);
@@ -1642,7 +1661,8 @@ impl PaymentEngine {
                 } else {
                     // Timeout / unavailable / off-protocol: the transfer may
                     // have settled. Keep the evidence (PAY-03).
-                    self.mark_settle_ambiguous(&quote.quote_id, now_ns).await?;
+                    self.mark_settle_ambiguous(&quote.quote_id, &payload_hash, generation, now_ns)
+                        .await?;
                 }
                 return Ok(PaymentDecision::FacilitatorFailure {
                     kind: e.kind,
@@ -1710,7 +1730,12 @@ impl PaymentEngine {
                 .quotes
                 .get_mut(&quote_id)
                 .ok_or_else(|| EngineError::State("record vanished mid-settle".into()))?;
-            let tx_key = format!("{quoted_network}|{transaction}");
+            // The evidence branches below record the transaction under the
+            // network it actually settled on: the facilitator's network is
+            // not validated against the quote's until further down, and a
+            // wrong-network receipt keyed under the quoted network would
+            // poison that network's real transaction of the same id.
+            let tx_key = format!("{settle_network}|{transaction}");
             if current.payload_hash != payload_hash {
                 // Taken over by a different authorization: this is a
                 // second payment for one quote. It is not this record's
@@ -3022,14 +3047,42 @@ impl PaymentEngine {
     /// the record and its replay entry, in flight from now, so a duplicate
     /// sees `InProgress` and only the same payload can re-run after the
     /// TTL.
-    async fn mark_settle_ambiguous(&self, quote_id: &str, now_ns: u64) -> Result<(), EngineError> {
+    ///
+    /// Only for this attempt's own claim (`generation`). A record taken
+    /// over since belongs to its successor (PAY-02 review):
+    /// - by the same authorization (`payload_hash`), the rail settles it at
+    ///   most once, so the successor's outcome stands; the record is only
+    ///   marked ambiguous, keeping it from release, and the successor's
+    ///   in-flight state is left alone;
+    /// - by a different authorization, this attempt may have paid and the
+    ///   successor may pay again: two payments for one quote, so the quote
+    ///   freezes and serves nobody until an operator reconciles them, as a
+    ///   superseded attempt's completed settlement does.
+    async fn mark_settle_ambiguous(
+        &self,
+        quote_id: &str,
+        payload_hash: &str,
+        generation: u64,
+        now_ns: u64,
+    ) -> Result<(), EngineError> {
         let quote_id = quote_id.to_string();
+        let payload_hash = payload_hash.to_string();
         mutate_json::<EngineState, _, _>(&self.state_path, move |s| {
             if let Some(rec) = s.quotes.get_mut(&quote_id) {
-                if rec.chain.is_empty() && rec.billing.is_none() {
-                    rec.settle_ambiguous = true;
+                if !rec.chain.is_empty() || rec.billing.is_some() {
+                    return;
+                }
+                rec.settle_ambiguous = true;
+                if rec.claim_generation == generation {
                     rec.in_flight = true;
                     rec.in_flight_since_ns = Some(now_ns);
+                } else if rec.payload_hash != payload_hash {
+                    rec.frozen.get_or_insert_with(|| {
+                        "a superseded settlement attempt ended ambiguously after another \
+                         authorization took the claim over; the quote may be paid twice, \
+                         reconcile both before serving"
+                            .to_string()
+                    });
                 }
             }
         })
