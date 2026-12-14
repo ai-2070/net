@@ -3087,7 +3087,12 @@ struct DispatchCtx {
     /// arrived direct anns is a non-sequitur (`from_node ==
     /// ann.node_id` on the direct path, so there's only one peer
     /// that can produce one).
-    seen_announcements: Arc<DashMap<(u64, u64, bool), std::time::Instant>>,
+    ///
+    /// The direct axis carries the receiving session's id (DISC-04),
+    /// so the dedup is scoped to one incarnation of the origin: a
+    /// restarted origin on a new session, whose version counter starts
+    /// over, is not dropped as a repeat of its previous life.
+    seen_announcements: Arc<DashMap<AnnouncementDedupKey, std::time::Instant>>,
     /// The latest signature-verified announcement of each OTHER origin,
     /// as this node forwards it (hop count already incremented), so a peer
     /// that attaches later is not blind to what was flooded before it
@@ -12037,6 +12042,11 @@ fn tenant_of(peers: &DashMap<u64, PeerInfo>, node_id: u64) -> Option<super::rtc:
     peers.get(&node_id)?.admission.tenant()
 }
 
+/// The capability-announcement dedup key: `(origin, version, direct)`,
+/// where `direct` is `Some(session id)` for an announcement received
+/// directly from its origin and `None` for a forwarded one (DISC-04).
+type AnnouncementDedupKey = (u64, u64, Option<u64>);
+
 /// One announcement a hub holds for replay (see
 /// `MeshNode::relay_announcements`), with the tenant its origin was
 /// enrolled for when it was held.
@@ -14568,7 +14578,12 @@ pub struct MeshNode {
     /// arrived direct anns is a non-sequitur (`from_node ==
     /// ann.node_id` on the direct path, so there's only one peer
     /// that can produce one).
-    seen_announcements: Arc<DashMap<(u64, u64, bool), std::time::Instant>>,
+    ///
+    /// The direct axis carries the receiving session's id (DISC-04),
+    /// so the dedup is scoped to one incarnation of the origin: a
+    /// restarted origin on a new session, whose version counter starts
+    /// over, is not dropped as a repeat of its previous life.
+    seen_announcements: Arc<DashMap<AnnouncementDedupKey, std::time::Instant>>,
     /// The latest signature-verified announcement of each other origin,
     /// in its forwarded form, replayed to every newly attached peer
     /// (never refreshed: only while still unexpired by its origin's own
@@ -45987,8 +46002,21 @@ impl MeshNode {
         // the direct path is a distinct key processed exactly once.
         // Insert happens AFTER validation so a malformed
         // announcement doesn't poison the cache.
+        //
+        // DISC-04: the direct key is scoped to the session it arrived
+        // on. An origin that restarts under the same identity starts its
+        // version counter over on a NEW session; keyed by `is_direct`
+        // alone, its fresh announcements collided with the previous
+        // incarnation's and were dropped until an unseen version or the
+        // dedup retention expired. Forwarded replay protection is
+        // unchanged.
         let is_direct = ann.hop_count == 0;
-        let dedup_key = (ann.node_id, ann.version, is_direct);
+        let direct_session = is_direct.then(|| {
+            ctx.peers
+                .get(&from_node)
+                .map_or(0, |peer| peer.value().session.session_id())
+        });
+        let dedup_key = (ann.node_id, ann.version, direct_session);
         if ctx.seen_announcements.contains_key(&dedup_key) {
             return;
         }
@@ -71611,6 +71639,47 @@ mod identity_readiness_tests {
         assert!(node.relay_announcements.get(&peer).is_some());
     }
 
+    /// DISC-04: an origin that restarts on a new session and re-announces
+    /// a version its previous incarnation already used is processed, not
+    /// dropped as a duplicate: its identity is pinned again.
+    #[tokio::test]
+    async fn a_restarted_origin_on_a_new_session_is_not_deduplicated() {
+        use super::super::behavior::capability::{CapabilityAnnouncement, CapabilitySet};
+        let (node, _root) = publisher().await;
+        let ctx = node.dispatch_ctx();
+        let origin = EntityKeypair::generate();
+        let peer = origin.node_id();
+        let announce = |tag: &str| {
+            let mut ann = CapabilityAnnouncement::new(
+                peer,
+                origin.entity_id().clone(),
+                1,
+                CapabilitySet::new().add_tag(tag),
+            )
+            .with_ttl(300);
+            ann.sign(&origin);
+            MeshNode::handle_capability_announcement(&ann.to_bytes(), peer, &ctx);
+        };
+
+        install_incarnation(&node, peer, 0xD150_0001);
+        announce("first-life");
+        assert!(node.peer_entity_ids.get(&peer).is_some(), "pinned");
+
+        // Failure cleanup drops the pin; the origin restarts on a new
+        // session, its version counter back at 1.
+        node.peer_entity_ids.remove(&peer);
+        install_incarnation(&node, peer, 0xD150_0002);
+        announce("second-life");
+        assert!(
+            node.peer_entity_ids.get(&peer).is_some(),
+            "the new incarnation's announcement was processed"
+        );
+        // A copy on the SAME session is still a duplicate.
+        assert!(node
+            .seen_announcements
+            .contains_key(&(peer, 1, Some(0xD150_0002))));
+    }
+
     /// cubic, PR #1210: a blob-heat flood past the per-announce cap is
     /// refused before ANY side effect of the inbound handler, not after
     /// the TOFU pin, the dedup cache and the forward already ran. The same
@@ -71642,7 +71711,9 @@ mod identity_readiness_tests {
         let (over, v) = announce(MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE + 1, 1);
         assert!(node.peer_entity_ids.get(&over).is_none(), "no TOFU pin");
         assert!(
-            !node.seen_announcements.contains_key(&(over, v, true)),
+            !node
+                .seen_announcements
+                .contains_key(&(over, v, Some(0xB10B + v))),
             "no dedup-cache entry"
         );
         assert!(
