@@ -6,7 +6,8 @@
 //! read from its stdout. A background reader task demultiplexes stdout —
 //! routing responses to the awaiting caller by JSON-RPC `id`, forwarding
 //! `tools/list_changed` notifications to subscribers, and politely rejecting
-//! any (unsupported) server-initiated request.
+//! any (unsupported) server-initiated request. A background writer task is
+//! the only writer of stdin, so every line goes out whole.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -17,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::McpError;
@@ -37,15 +38,24 @@ pub struct StdioMcpClient {
     client_info: Implementation,
     /// Reader task handle. Detached on drop; it ends on stdout EOF.
     _reader: JoinHandle<()>,
+    /// Writer task handle. Detached on drop; it ends when the last frame
+    /// sender (held by [`Inner`]) is gone, or on a write error.
+    _writer: JoinHandle<()>,
     /// Kept so the child lives as long as the client. `kill_on_drop(true)`
     /// tears it down when this struct drops. `None` only for a client built
     /// over in-memory pipes in tests.
     _child: Option<Child>,
 }
 
-/// The server's stdin as the client writes it: a child pipe, or an in-memory
-/// pipe in tests.
-type ServerStdin = Box<dyn AsyncWrite + Send + Unpin>;
+/// One framed message for the writer task, and where it reports the write.
+struct Frame {
+    line: String,
+    written: oneshot::Sender<std::io::Result<()>>,
+}
+
+/// Frames queued ahead of the writer. Small: each caller waits for its own
+/// frame's write anyway, so this only bounds what cancelled callers leave.
+const FRAME_QUEUE: usize = 32;
 
 /// In-flight requests, and whether any more can be answered.
 #[derive(Default)]
@@ -63,7 +73,8 @@ type PendingTable = parking_lot::Mutex<Pending>;
 
 /// Shared state the client methods and the reader task both touch.
 struct Inner {
-    stdin: Mutex<ServerStdin>,
+    /// The writer task's queue: the only way to the server's stdin.
+    frames: mpsc::Sender<Frame>,
     /// In-flight requests. A synchronous lock, never held across an await,
     /// so a [`PendingSlot`] can release its entry from `Drop`.
     pending: PendingTable,
@@ -77,15 +88,21 @@ struct Inner {
 
 impl Inner {
     /// Write one framed JSON message (line + `\n`) to the server's stdin.
-    async fn write_line(&self, line: &str) -> Result<(), McpError> {
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
+    ///
+    /// The writer task performs the write (MCP-04). A caller cancelled while
+    /// waiting here no longer cancels a half-written frame: the writer
+    /// finishes every frame it starts, so the next message never lands on
+    /// an unterminated fragment.
+    async fn write_line(&self, line: String) -> Result<(), McpError> {
+        let (written, outcome) = oneshot::channel();
+        self.frames
+            .send(Frame { line, written })
             .await
-            .map_err(McpError::Io)?;
-        stdin.write_all(b"\n").await.map_err(McpError::Io)?;
-        stdin.flush().await.map_err(McpError::Io)?;
-        Ok(())
+            .map_err(|_| stdin_closed())?;
+        match outcome.await {
+            Ok(result) => result.map_err(McpError::Io),
+            Err(_) => Err(stdin_closed()),
+        }
     }
 }
 
@@ -144,8 +161,10 @@ impl StdioMcpClient {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
+        let (frames, queue) = mpsc::channel(FRAME_QUEUE);
+        let writer = tokio::spawn(write_loop(stdin, queue));
         let inner = Arc::new(Inner {
-            stdin: Mutex::new(Box::new(stdin)),
+            frames,
             pending: parking_lot::Mutex::new(Pending::default()),
             next_id: AtomicI64::new(1),
             list_changed_tx: broadcast::channel(LIST_CHANGED_CAP).0,
@@ -157,6 +176,7 @@ impl StdioMcpClient {
             inner,
             client_info,
             _reader: reader,
+            _writer: writer,
             _child: child,
         }
     }
@@ -227,7 +247,7 @@ impl StdioMcpClient {
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let note = JsonRpcNotification::new(method, params);
         let line = serde_json::to_string(&note).map_err(McpError::Decode)?;
-        self.inner.write_line(&line).await
+        self.inner.write_line(line).await
     }
 
     /// Send a request and await its typed result.
@@ -268,7 +288,7 @@ impl StdioMcpClient {
 
         let req = JsonRpcRequest::new(id, method, params);
         let line = serde_json::to_string(&req).map_err(McpError::Decode)?;
-        self.inner.write_line(&line).await?;
+        self.inner.write_line(line).await?;
 
         match rx.await {
             Ok(Ok(value)) => Ok(value),
@@ -299,6 +319,39 @@ impl Drop for PendingSlot<'_> {
 /// Serialize a value into JSON, mapping the error into [`McpError::Decode`].
 fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, McpError> {
     serde_json::to_value(v).map_err(McpError::Decode)
+}
+
+/// The error for a frame the writer will never write: its task has ended,
+/// after a write error or with the client.
+fn stdin_closed() -> McpError {
+    McpError::Transport("the server's stdin is closed".into())
+}
+
+/// The writer task: the only writer of the server's stdin (MCP-04).
+///
+/// Writes each queued frame whole: line, newline, flush. A frame is written
+/// to the end once started, whether or not its caller is still waiting, so a
+/// cancelled request cannot leave a fragment for the next message to land
+/// on. A frame whose caller left before it was started is never sent. After
+/// a failed write the framing of the stream is unknown, so the writer stops
+/// for good and every later write fails.
+async fn write_loop<W: AsyncWrite + Unpin>(mut stdin: W, mut frames: mpsc::Receiver<Frame>) {
+    while let Some(Frame { line, written }) = frames.recv().await {
+        if written.is_closed() {
+            continue;
+        }
+        let result = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        }
+        .await;
+        let failed = result.is_err();
+        let _ = written.send(result);
+        if failed {
+            break;
+        }
+    }
 }
 
 /// Upper bound on a single stdout line (one JSON-RPC message) from the wrapped
@@ -433,7 +486,7 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
         // child is itself blocked writing a full stdout, not reading stdin),
         // both pipes would wedge — a two-pipe deadlock hanging every in-flight
         // request. Spawning keeps the reader draining; `write_line` still
-        // serializes on the stdin mutex, so replies and client requests can't
+        // goes through the one writer task, so replies and client requests can't
         // interleave mid-line.
         (Some(_method), Some(id)) => {
             let inner = Arc::clone(inner);
@@ -484,7 +537,7 @@ async fn reply_method_not_found(inner: &Arc<Inner>, id: Value) {
     });
     // Best-effort: if the pipe is gone the connection is ending anyway.
     if let Ok(line) = serde_json::to_string(&reply) {
-        let _ = inner.write_line(&line).await;
+        let _ = inner.write_line(line).await;
     }
 }
 
@@ -679,5 +732,36 @@ mod transport_tests {
             outcome.map(|tools| tools.len())
         );
         assert_eq!(pending(&client), 0);
+    }
+
+    /// MCP-04: a request cancelled part way through its write does not
+    /// corrupt the framing of the next one. The write ran in the caller's
+    /// future, so a timeout dropped it mid-frame, and the next message was
+    /// appended to the unterminated fragment: one malformed line the server
+    /// could not parse, and a request it never answered.
+    #[tokio::test]
+    async fn a_request_cancelled_mid_write_leaves_the_framing_intact() {
+        // A pipe far smaller than the request, and a server not reading yet.
+        let (client, mut server) = connect(64);
+        let big = serde_json::json!({ "message": "x".repeat(64 * 1024) });
+        let cut =
+            tokio::time::timeout(Duration::from_millis(100), client.call_tool("echo", big)).await;
+        assert!(cut.is_err(), "the premise: the write is still under way");
+
+        let next = tokio::spawn(async move {
+            let tools = client.list_tools().await;
+            (client, tools)
+        });
+        // Every line the server reads is one whole JSON message.
+        let first = server.read_request().await;
+        assert_eq!(first["method"], spec::method::TOOLS_CALL);
+        let second = server.read_request().await;
+        assert_eq!(second["method"], spec::method::TOOLS_LIST);
+        server.answer(&second).await;
+        let (_client, tools) = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the next request is answered")
+            .expect("the caller ran");
+        assert!(tools.expect("answered").is_empty());
     }
 }
