@@ -38227,22 +38227,15 @@ impl MeshNode {
         }
     }
 
-    /// Bridge from session-layer `node_id: u64` to entity-layer
-    /// `[u8; 32]` (the ed25519 public key, used as the
-    /// `ProximityGraph` key). `mesh_rpc`'s `LowestLatency` policy
-    /// and `filter_unhealthy` option use this to look up
-    /// proximity / health data per RPC candidate.
-    ///
-    /// Returns `None` for nodes the local mesh has not yet seen
-    /// an `IdentityEnvelope` from (typically: a node we know
-    /// about via capability announcement but haven't completed
-    /// a handshake with). Callers treat `None` as "no
-    /// proximity-derivable signal," not as "node is dead."
+    /// The `ProximityGraph` key for a session-layer node id: the
+    /// graph is seeded with `node_id_to_graph_id`, independently of
+    /// identity pins. `mesh_rpc`'s `LowestLatency` policy and
+    /// `filter_unhealthy` option look candidates up by this (SEL-01:
+    /// they used the Ed25519 entity id, which the graph is not keyed
+    /// by, so every lookup missed).
     #[cfg(feature = "cortex")]
-    pub(super) fn entity_id_for_node(&self, node_id: u64) -> Option<[u8; 32]> {
-        self.peer_entity_ids
-            .get(&node_id)
-            .map(|e| *e.value().as_bytes())
+    pub(super) fn proximity_key(node_id: u64) -> [u8; 32] {
+        node_id_to_graph_id(node_id)
     }
 
     /// Install a `ChannelConfigRegistry` whose `can_subscribe` /
