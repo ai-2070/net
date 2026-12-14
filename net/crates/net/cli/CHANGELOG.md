@@ -8,6 +8,12 @@ full per-release story for the whole system lives in the release notes; this
 is the subset that reaches this binary's command surface — flags, exit codes,
 and output shape.
 
+## Unreleased — bug audit Mediums, Phase G
+
+- `--no-color` also turns off ANSI colour in the diagnostics on stderr
+  (warnings, and the logs `-v` enables). It used to reach table and text
+  output only; `NO_COLOR` already covered both (CINF-02).
+
 ## Unreleased — local file-safety fixes
 
 - `anchor serve` caches ACME certificates per issuing directory
