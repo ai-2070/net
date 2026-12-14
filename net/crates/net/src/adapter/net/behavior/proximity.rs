@@ -565,6 +565,9 @@ pub struct ProximityGraph {
     local_load_level: AtomicU64,
     /// Statistics
     stats: ProximityStats,
+    /// When admission last reclaimed expired dedup entries (SEL-03).
+    /// Throttles that sweep to once per quarter `dedup_timeout`.
+    dedup_reclaimed_at: parking_lot::Mutex<Option<Instant>>,
 }
 
 /// Proximity graph statistics
@@ -604,7 +607,39 @@ impl ProximityGraph {
             local_capabilities: RwLock::new(None),
             local_load_level: AtomicU64::new(0),
             stats: ProximityStats::default(),
+            dedup_reclaimed_at: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Reclaim dedup entries past `dedup_timeout`, at most once per
+    /// quarter of it (SEL-03). Called when admission finds the dedup
+    /// cache full: expired entries no longer deduplicate anything, but
+    /// the only sweep was the 60 s GC, so at the defaults (5 s
+    /// pingwaves, 10 s dedup lifetime, 40 000 slots) about 8 000 live
+    /// origins filled the cache with entries that were already dead
+    /// and then were refused — below the 10 000-node cap — until their
+    /// node entries aged past `node_timeout` and live topology was
+    /// removed. Returns whether a sweep ran.
+    fn reclaim_expired_dedup(&self) -> bool {
+        let now = Instant::now();
+        {
+            let mut last = self.dedup_reclaimed_at.lock();
+            if last.is_some_and(|at| now.duration_since(at) < self.config.dedup_timeout / 4) {
+                return false;
+            }
+            *last = Some(now);
+        }
+        let mut removed = 0usize;
+        self.seen_pingwaves.retain(|_, seen| {
+            if now.duration_since(*seen) > self.config.dedup_timeout {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.num_seen.fetch_sub(removed, Ordering::Relaxed);
+        true
     }
 
     /// Get local node ID
@@ -809,10 +844,16 @@ impl ProximityGraph {
         // the opposite of the policy stated above. `reserved_dedup_slots`
         // is the headroom that keeps that from happening; the absolute
         // ceiling still binds everyone, so the memory bound is unchanged.
-        let seen = self.num_seen.load(Ordering::Relaxed);
         let known_origin = self.nodes.contains_key(&pw.origin_id);
-        if seen >= self.config.max_seen_pingwaves
-            || (!known_origin && seen >= self.unreserved_dedup_capacity())
+        let over_capacity = |seen: usize| {
+            seen >= self.config.max_seen_pingwaves
+                || (!known_origin && seen >= self.unreserved_dedup_capacity())
+        };
+        // SEL-03: a full cache first gives back its expired entries, so
+        // capacity tracks what is actually retained.
+        if over_capacity(self.num_seen.load(Ordering::Relaxed))
+            && (!self.reclaim_expired_dedup()
+                || over_capacity(self.num_seen.load(Ordering::Relaxed)))
         {
             self.stats.pingwaves_dropped.fetch_add(1, Ordering::Relaxed);
             return PingwaveAdmission::RejectedCapacity;
@@ -1708,6 +1749,37 @@ mod tests {
     /// loop grew all three without limit, for the process lifetime,
     /// on unauthenticated UDP admitted from a registered source
     /// address.
+    /// SEL-03: a dedup cache full of EXPIRED entries refused a known,
+    /// live origin's next pingwave. Expired entries deduplicate
+    /// nothing, but only the 60 s GC reclaimed them, so below the node
+    /// cap live topology stopped refreshing and aged out. A full cache
+    /// now reclaims its expired entries before refusing.
+    #[test]
+    fn a_dedup_cache_full_of_expired_entries_still_admits_live_topology() {
+        let my_id = make_node_id(1);
+        let config = ProximityConfig {
+            max_seen_pingwaves: 4,
+            dedup_timeout: Duration::from_millis(40),
+            node_timeout: Duration::from_secs(600),
+            ..Default::default()
+        };
+        let graph = ProximityGraph::new(my_id, config);
+        let from: PeerAddr = PeerAddr::Udp("127.0.0.1:9000".parse().unwrap());
+        let origin = make_node_id(7);
+        for seq in 1..=4u64 {
+            let admitted =
+                graph.admit_pingwave_from(EnhancedPingwave::new(origin, seq, 3), origin, from);
+            assert!(!matches!(admitted, PingwaveAdmission::RejectedCapacity));
+        }
+        // Every entry is past its dedup lifetime; the GC has not run.
+        std::thread::sleep(Duration::from_millis(60));
+        let admitted = graph.admit_pingwave_from(EnhancedPingwave::new(origin, 5, 3), origin, from);
+        assert!(
+            !matches!(admitted, PingwaveAdmission::RejectedCapacity),
+            "a live origin's pingwave must not be refused for expired dedup entries"
+        );
+    }
+
     #[test]
     fn pingwave_flood_cannot_grow_the_graph_past_its_caps() {
         let my_id = make_node_id(1);
