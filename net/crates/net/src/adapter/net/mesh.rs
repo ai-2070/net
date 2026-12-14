@@ -57284,6 +57284,11 @@ impl Adapter for MeshNode {
         })
     }
 
+    /// The inbound queues pop what they return.
+    fn consumes_on_poll(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "mesh"
     }

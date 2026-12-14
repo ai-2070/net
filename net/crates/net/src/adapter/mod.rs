@@ -201,6 +201,18 @@ pub trait Adapter: Send + Sync {
     async fn is_healthy(&self) -> bool {
         true
     }
+
+    /// Whether [`poll_shard`](Adapter::poll_shard) removes what it returns.
+    ///
+    /// A consume-once adapter (an in-memory inbound queue) hands each
+    /// event over exactly once and ignores `from_id`, so a caller cannot
+    /// fetch an event again by rolling its cursor back. The poll merger
+    /// reads this to never fetch more than it returns: it neither
+    /// over-fetches nor cuts a page short for such an adapter. The
+    /// default, `false`, is a log a cursor can re-read.
+    fn consumes_on_poll(&self) -> bool {
+        false
+    }
 }
 
 /// Wrapper to make `Box<dyn Adapter>` implement Adapter.
@@ -237,6 +249,10 @@ impl Adapter for Box<dyn Adapter> {
 
     async fn is_healthy(&self) -> bool {
         (**self).is_healthy().await
+    }
+
+    fn consumes_on_poll(&self) -> bool {
+        (**self).consumes_on_poll()
     }
 }
 

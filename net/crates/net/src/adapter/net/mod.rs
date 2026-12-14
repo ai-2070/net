@@ -1619,6 +1619,11 @@ impl Adapter for NetAdapter {
         })
     }
 
+    /// The inbound queues pop what they return.
+    fn consumes_on_poll(&self) -> bool {
+        true
+    }
+
     async fn flush(&self) -> Result<(), AdapterError> {
         // For reliable streams, wait for all pending ACKs
         // Currently a no-op since we're fire-and-forget by default
