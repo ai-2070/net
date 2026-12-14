@@ -46,5 +46,75 @@
       "payloadHex": "0102",
       "json": "{\"type\":\"stream_data\",\"peer_node\":\"300\",\"incarnation\":\"1\",\"stream_id\":\"9\",\"seq\":\"1\",\"payload\":\"AQI=\"}"
     }
+  ],
+  "capabilityEvents": [
+    {
+      "note": "a whole-set announcement, as the leaf verified it",
+      "json": "{\"type\":\"announcement\",\"announcement\":{\"node_id\":\"4897956864890756102\",\"entity_id\":\"8146640f02493af4fbc54fe33388e75dc2c937ae0b7727cc2b2afb1b75199a3e\",\"capabilities\":[\"chat\",\"leaf\",\"net.stream.fragment_reassembly@1\",\"transport:rtc\"],\"rtc_addr\":null,\"noise_pubkey\":\"e606d7ea293b0ce5dd7a32714e7de10fb8a01d6f23a6a93c1e32b06b12d8b319\",\"version\":\"7\",\"complete\":true,\"tools\":[],\"metadata\":{}}}",
+      "decoded": {
+        "type": "announcement",
+        "nodeId": "4897956864890756102",
+        "entityId": "8146640f02493af4fbc54fe33388e75dc2c937ae0b7727cc2b2afb1b75199a3e",
+        "capabilities": [
+          "chat",
+          "leaf",
+          "net.stream.fragment_reassembly@1",
+          "transport:rtc"
+        ],
+        "rtcAddr": null,
+        "noisePubkey": "e606d7ea293b0ce5dd7a32714e7de10fb8a01d6f23a6a93c1e32b06b12d8b319",
+        "version": "7",
+        "complete": true,
+        "tools": [],
+        "metadata": {},
+        "verified": true
+      }
+    },
+    {
+      "note": "an origin that announces as parts, still incomplete",
+      "json": "{\"type\":\"announcement\",\"announcement\":{\"node_id\":\"18446744073709551613\",\"entity_id\":\"abababababababababababababababababababababababababababababababab\",\"capabilities\":[\"ai-tool:search\",\"leaf\"],\"rtc_addr\":\"198.51.100.7:4433\",\"noise_pubkey\":null,\"version\":\"1765700000123\",\"complete\":false,\"tools\":[\"search\"],\"metadata\":{\"region\":\"eu-west\"}}}",
+      "decoded": {
+        "type": "announcement",
+        "nodeId": "18446744073709551613",
+        "entityId": "abababababababababababababababababababababababababababababababab",
+        "capabilities": [
+          "ai-tool:search",
+          "leaf"
+        ],
+        "rtcAddr": "198.51.100.7:4433",
+        "noisePubkey": null,
+        "version": "1765700000123",
+        "complete": false,
+        "tools": [
+          "search"
+        ],
+        "metadata": {
+          "region": "eu-west"
+        },
+        "verified": true
+      }
+    },
+    {
+      "note": "one entry of a parts origin, a u64 node id past 2^53",
+      "json": "{\"type\":\"capability_entry\",\"node_id\":\"18446744073709551615\",\"kind\":\"tool\",\"id\":\"search\",\"change\":\"added\"}",
+      "decoded": {
+        "type": "capability_entry",
+        "nodeId": "18446744073709551615",
+        "kind": "tool",
+        "id": "search",
+        "change": "added"
+      }
+    },
+    {
+      "note": "a parts origin's completeness",
+      "json": "{\"type\":\"capability_complete\",\"node_id\":\"9007199254740993\",\"complete\":true,\"era\":\"1765700000123\",\"revision\":4}",
+      "decoded": {
+        "type": "capability_complete",
+        "nodeId": "9007199254740993",
+        "complete": true,
+        "era": "1765700000123",
+        "revision": 4
+      }
+    }
   ]
 }

@@ -36,6 +36,12 @@
 //! - **Refresh parts** (§5): extend the expiry of the entries asserted in
 //!   their era at or below their revision, never past their own signed
 //!   expiry.
+//! - **What a stream may hold** (slice 7, the leaf's store caps): at most
+//!   [`ReceiverProfile::max_entries_per_stream`] entries and
+//!   [`ReceiverProfile::max_stream_bytes`] of entry bodies per stream. An
+//!   upsert past either is skipped silently (rule 7) and the version it
+//!   supersedes leaves ([`RemovalReason::OverBudget`]). The native profile
+//!   sets neither: the core's per-origin entry store holds its own budgets.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -66,35 +72,56 @@ pub struct ReceiverProfile {
     /// How far ahead of the receiver's clock an era may be before
     /// refreshes stop extending its entries (§4).
     pub future_skew_ms: u64,
+    /// Entries one stream may hold. An upsert of a new entry past it is
+    /// skipped silently (rule 7). `usize::MAX` for no cap.
+    pub max_entries_per_stream: usize,
+    /// Entry body bytes one stream may hold. An upsert that would push
+    /// the stream past it is skipped silently, and the version it
+    /// supersedes leaves. `usize::MAX` for no cap.
+    pub max_stream_bytes: usize,
 }
 
 impl ReceiverProfile {
     /// A native node: 16 partials per peer, 1 MiB entries, a 5 s window.
+    /// No per-stream caps here: the core's per-origin entry store
+    /// (`EntryStoreLimits`) holds the native budgets.
     pub const NATIVE: Self = Self {
         max_partials_per_peer: 16,
         max_entry_bytes: 1024 * 1024,
         multipart_window_ms: 5_000,
         max_revisions: 256,
         future_skew_ms: 30_000,
+        max_entries_per_stream: usize::MAX,
+        max_stream_bytes: usize::MAX,
     };
 
-    /// A browser leaf: 8 partials per peer, 256 KiB entries, 5 s.
+    /// A browser leaf: 8 partials per peer, 256 KiB entries, 5 s; per
+    /// origin at most 8,192 entries (`MAX_CAPABILITY_TAGS`: every entry
+    /// but a `meta` costs a tag) and 8 MiB of bodies (the native
+    /// per-origin body budget).
     pub const BROWSER: Self = Self {
         max_partials_per_peer: 8,
         max_entry_bytes: 256 * 1024,
         multipart_window_ms: 5_000,
         max_revisions: 256,
         future_skew_ms: 30_000,
+        max_entries_per_stream: 8_192,
+        max_stream_bytes: 8 * 1024 * 1024,
     };
 
     /// An ESP32 leaf (`embedded`): 4 partials per peer, 16 KiB entries,
-    /// 3 s — 64 KiB of partial-entry memory per peer at worst.
+    /// 3 s — 64 KiB of partial-entry memory per peer at worst; per origin
+    /// at most 32 entries and 16 KiB of bodies, so an anchor's `node`
+    /// entry (always first in an era) lands and a large tool set does
+    /// not take the heap.
     pub const EMBEDDED: Self = Self {
         max_partials_per_peer: 4,
         max_entry_bytes: 16 * 1024,
         multipart_window_ms: 3_000,
         max_revisions: 256,
         future_skew_ms: 30_000,
+        max_entries_per_stream: 32,
+        max_stream_bytes: 16 * 1024,
     };
 }
 
@@ -182,6 +209,11 @@ pub enum RemovalReason {
     EraSweep,
     /// Its expiry passed.
     Expired,
+    /// A newer version of it arrived over the stream's local budget
+    /// ([`ReceiverProfile::max_entries_per_stream`],
+    /// [`ReceiverProfile::max_stream_bytes`]) and was skipped; the
+    /// version it superseded is not kept either.
+    OverBudget,
 }
 
 /// What the receiver tells its caller, in order.
@@ -281,6 +313,8 @@ pub struct ReceiverCounters {
     /// Reassembled entries whose record did not hash to the slices'
     /// entry key, dropped.
     pub entries_key_mismatch: u64,
+    /// Upserts skipped because the stream was at its entry or byte cap.
+    pub records_over_stream_budget: u64,
 }
 
 /// One revision whose parts are not all present.
@@ -381,6 +415,8 @@ struct StreamState {
     revisions: BTreeMap<u32, Bitmap>,
     highest_revision: u32,
     entries: HashMap<EntryKey, Entry>,
+    /// The body bytes of `entries`.
+    held_bytes: usize,
     tombstones: HashMap<EntryKey, Tombstone>,
     /// Multi-part entries of this era skipped for interest, so their
     /// later slices are not buffered either.
@@ -398,6 +434,7 @@ impl StreamState {
             revisions: BTreeMap::new(),
             highest_revision: 0,
             entries: HashMap::new(),
+            held_bytes: 0,
             tombstones: HashMap::new(),
             skipped: HashSet::new(),
             complete: false,
@@ -415,6 +452,23 @@ impl StreamState {
                 .tombstones
                 .values()
                 .all(|t| u64::from(t.expiry) <= secs)
+    }
+
+    fn insert_entry(&mut self, key: EntryKey, entry: Entry) -> bool {
+        self.held_bytes += entry.body.len();
+        match self.entries.insert(key, entry) {
+            Some(old) => {
+                self.held_bytes -= old.body.len();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn remove_entry(&mut self, key: &EntryKey) -> Option<Entry> {
+        let old = self.entries.remove(key)?;
+        self.held_bytes -= old.body.len();
+        Some(old)
     }
 
     fn compute_complete(&self) -> bool {
@@ -520,6 +574,24 @@ impl CapPartReceiver {
             .get(&stream)
             .into_iter()
             .flat_map(|s| s.entries.iter())
+    }
+
+    /// Whether part `part_number` of `(era, revision)` on `stream` was
+    /// received (refreshes are never "held": each carries its own
+    /// expiry). A caller may drop such a part before verifying it — the
+    /// held copy was verified — which is the per-part dedup of §3.
+    pub fn holds_part(&self, stream: StreamId, era: u64, revision: u32, part_number: u16) -> bool {
+        self.streams.get(&stream).is_some_and(|s| {
+            s.era == era
+                && s.revisions
+                    .get(&revision)
+                    .is_some_and(|b| part_number < b.part_count && b.get(part_number))
+        })
+    }
+
+    /// Entry body bytes `stream` holds.
+    pub fn stream_bytes(&self, stream: StreamId) -> usize {
+        self.streams.get(&stream).map_or(0, |s| s.held_bytes)
     }
 
     /// Partial entries `peer` has open.
@@ -687,8 +759,14 @@ impl CapPartReceiver {
         let (old_era, old_revision) = (state.era, state.highest_revision);
         let fresh = StreamState::new(era, now, &self.profile);
         let entries = core::mem::take(&mut state.entries);
-        *state = StreamState { entries, ..fresh };
+        let held_bytes = state.held_bytes;
+        *state = StreamState {
+            entries,
+            held_bytes,
+            ..fresh
+        };
         if lower {
+            state.held_bytes = 0;
             let mut gone: Vec<(EntryKey, Entry)> = state.entries.drain().collect();
             gone.sort_by_key(|(key, _)| *key);
             for (key, entry) in gone {
@@ -751,7 +829,7 @@ impl CapPartReceiver {
                         expiry,
                     },
                 );
-                if let Some(entry) = state.entries.remove(&key) {
+                if let Some(entry) = state.remove_entry(&key) {
                     self.events.push(ReceiverEvent::EntryRemoved {
                         stream,
                         key,
@@ -762,6 +840,27 @@ impl CapPartReceiver {
             }
             Some(body) => {
                 state.tombstones.remove(&key);
+                // The stream's local caps (slice 7): a new entry past the
+                // entry cap, or any upsert past the byte cap, is skipped
+                // silently — and the version it supersedes leaves, since
+                // the origin no longer asserts it.
+                let held = state.entries.get(&key).map(|e| e.body.len());
+                let over_count =
+                    held.is_none() && state.entries.len() >= self.profile.max_entries_per_stream;
+                let over_bytes = (state.held_bytes - held.unwrap_or(0)).saturating_add(body.len())
+                    > self.profile.max_stream_bytes;
+                if over_count || over_bytes {
+                    self.counters.records_over_stream_budget += 1;
+                    if let Some(entry) = state.remove_entry(&key) {
+                        self.events.push(ReceiverEvent::EntryRemoved {
+                            stream,
+                            key,
+                            entry,
+                            reason: RemovalReason::OverBudget,
+                        });
+                    }
+                    return;
+                }
                 let entry = Entry {
                     kind: record.kind,
                     id: record.id.to_string(),
@@ -770,7 +869,7 @@ impl CapPartReceiver {
                     revision,
                     expiry,
                 };
-                let replaced = state.entries.insert(key, entry.clone()).is_some();
+                let replaced = state.insert_entry(key, entry.clone());
                 self.events.push(ReceiverEvent::EntryUpserted {
                     stream,
                     key,
@@ -983,7 +1082,7 @@ impl CapPartReceiver {
                 .collect();
             gone.sort();
             for key in gone {
-                if let Some(entry) = state.entries.remove(&key) {
+                if let Some(entry) = state.remove_entry(&key) {
                     self.events.push(ReceiverEvent::EntryRemoved {
                         stream,
                         key,
@@ -1025,7 +1124,7 @@ impl CapPartReceiver {
                 .collect();
             gone.sort();
             for key in gone {
-                if let Some(entry) = state.entries.remove(&key) {
+                if let Some(entry) = state.remove_entry(&key) {
                     self.events.push(ReceiverEvent::EntryRemoved {
                         stream,
                         key,

@@ -39,6 +39,7 @@
 pub mod anchor_control_plane;
 pub mod announce;
 pub mod bootstrap;
+pub mod cap_parts;
 pub mod channel;
 pub mod clock;
 pub mod collections;

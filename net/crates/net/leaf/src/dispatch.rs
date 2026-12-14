@@ -2,9 +2,10 @@
 //!
 //! Plan §7's list, in one place — routing envelopes addressed to
 //! itself (unwrapped), plain events, channel membership (`0x0A00`),
-//! stream window (`0x0B00`), capability announcement (`0x0C00`), fold
-//! (`0x1000`), the nRPC wire types, RTC signal (`0x0D02`), and
-//! unknown subprotocols dropped with a counter.
+//! stream window (`0x0B00`), capability announcement (`0x0C00`), capability
+//! part and repair (`0x0C05`, `0x0C06`), fold (`0x1000`), the nRPC wire
+//! types, RTC signal (`0x0D02`), and unknown subprotocols dropped with a
+//! counter.
 //!
 //! # Non-forwarding is a role, not a TTL
 //!
@@ -25,6 +26,9 @@
 //! callback live in [`crate::node`].
 
 use bytes::Bytes;
+use net_wire::cap_part::{
+    RepairMessage, SUBPROTOCOL_CAPABILITY_PART, SUBPROTOCOL_CAPABILITY_REPAIR,
+};
 use net_wire::channel::membership::{self, MembershipMsg, SUBPROTOCOL_CHANNEL_MEMBERSHIP};
 use net_wire::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use net_wire::stream_window::{
@@ -74,6 +78,11 @@ pub enum Subprotocol {
     StreamAck,
     /// `0x0C00` — a signed capability announcement.
     CapabilityAnnouncement,
+    /// `0x0C05` — one signed capability part (slice 7 of the parts
+    /// design).
+    CapabilityPart,
+    /// `0x0C06` — a capability repair message (`Want` / `NotHeld`).
+    CapabilityRepair,
     /// `0x0D02` — an RTC signalling envelope.
     RtcSignal,
     /// `0x1000` — a fold frame, which is how an announcement
@@ -92,6 +101,8 @@ impl Subprotocol {
             SUBPROTOCOL_STREAM_RESET => Some(Self::StreamReset),
             SUBPROTOCOL_STREAM_ACK => Some(Self::StreamAck),
             SUBPROTOCOL_CAPABILITY_ANN => Some(Self::CapabilityAnnouncement),
+            SUBPROTOCOL_CAPABILITY_PART => Some(Self::CapabilityPart),
+            SUBPROTOCOL_CAPABILITY_REPAIR => Some(Self::CapabilityRepair),
             SUBPROTOCOL_RTC_SIGNAL => Some(Self::RtcSignal),
             SUBPROTOCOL_FOLD => Some(Self::Fold),
             _ => None,
@@ -108,6 +119,8 @@ impl Subprotocol {
             Self::StreamReset => SUBPROTOCOL_STREAM_RESET,
             Self::StreamAck => SUBPROTOCOL_STREAM_ACK,
             Self::CapabilityAnnouncement => SUBPROTOCOL_CAPABILITY_ANN,
+            Self::CapabilityPart => SUBPROTOCOL_CAPABILITY_PART,
+            Self::CapabilityRepair => SUBPROTOCOL_CAPABILITY_REPAIR,
             Self::RtcSignal => SUBPROTOCOL_RTC_SIGNAL,
             Self::Fold => SUBPROTOCOL_FOLD,
         }
@@ -135,6 +148,12 @@ pub enum Decoded {
     Announcement(Bytes),
     /// A fold frame, which carries an announcement in practice.
     Fold(Bytes),
+    /// A capability part, still unverified — decoding and verification
+    /// are the node's step ([`crate::cap_parts::verify_part`]), because
+    /// the decoded part borrows these bytes.
+    Part(Bytes),
+    /// A structurally valid capability repair message.
+    Repair(RepairMessage),
     /// A structurally valid signalling envelope, not yet verified.
     Signal(SignalEnvelope),
 }
@@ -241,6 +260,10 @@ pub fn decode(subprotocol: Subprotocol, payload: Bytes) -> Result<Decoded> {
             .map_err(|e| LeafError::Wire(format!("stream ack: {e}"))),
         Subprotocol::CapabilityAnnouncement => Ok(Decoded::Announcement(payload)),
         Subprotocol::Fold => Ok(Decoded::Fold(payload)),
+        Subprotocol::CapabilityPart => Ok(Decoded::Part(payload)),
+        Subprotocol::CapabilityRepair => RepairMessage::decode(&payload)
+            .map(Decoded::Repair)
+            .map_err(|e| LeafError::Wire(format!("capability repair: {e}"))),
         Subprotocol::RtcSignal => signal::decode(&payload).map(Decoded::Signal),
     }
 }
@@ -317,6 +340,8 @@ mod tests {
             (0x0B02, Subprotocol::StreamReset),
             (0x0B03, Subprotocol::StreamAck),
             (0x0C00, Subprotocol::CapabilityAnnouncement),
+            (0x0C05, Subprotocol::CapabilityPart),
+            (0x0C06, Subprotocol::CapabilityRepair),
             (0x0D02, Subprotocol::RtcSignal),
             (0x1000, Subprotocol::Fold),
         ] {

@@ -7655,8 +7655,11 @@ jobs:
           # doctests are 0). No test in the leaf is `#[cfg(unix)]`/
           # `#[cfg(windows)]`, so the count is platform-independent.
           # Raise it in the SAME commit as the witnesses it counts.
-          if [ "$total" -lt 498 ]; then
-            echo "::error::the leaf's native surface ran $total tests, floor is 498 — \
+          # 527 since capability-parts slice 7: the measured inventory of
+          # this command (+11 `cap_parts::tests`, +11 `node::parts_tests`,
+          # and the leaf suites added since 498 was set).
+          if [ "$total" -lt 527 ]; then
+            echo "::error::the leaf's native surface ran $total tests, floor is 527 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi

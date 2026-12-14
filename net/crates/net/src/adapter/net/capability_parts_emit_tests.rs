@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::adapter::net::identity::EntityKeypair;
+use bytes::Bytes;
 use net_wire::cap_part::{
-    CapPartReceiver, Now, Part, PartPayload, PartRange, ReceiverProfile, RevisionId, StreamId,
+    CapPartReceiver, Emitted, EntryKind, Now, Part, PartPayload, PartRange, ReceiverProfile,
+    RevisionId, StreamId, Want, COMPACT_AFTER_REVISIONS,
 };
 
 const NOW_MS: u64 = 1_800_000_000_000;

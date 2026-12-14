@@ -86,6 +86,8 @@ export {
 } from './events.js';
 export type {
   AnnouncementEvent,
+  CapabilityCompleteEvent,
+  CapabilityEntryEvent,
   ChannelMessageEvent,
   ConnectedEvent,
   DisconnectedEvent,

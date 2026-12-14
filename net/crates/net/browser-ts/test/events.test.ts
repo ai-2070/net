@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { EventHub, parseEvent, toBase64, type LeafEvent } from '../src/events.js';
+import { CAPABILITY_EVENT_VECTORS } from './leaf-abi.js';
 
 const PAYLOAD = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0xff]);
 
@@ -73,17 +74,22 @@ describe('parseEvent', () => {
     expect(event.type === 'rtc_failure' && event.error.kind).toBe('ice-timeout');
   });
 
-  it('parses an announcement, capabilities and verification included', () => {
-    const event = parseEvent(
-      '{"type":"announcement","node_id":"18446744073709551615","capabilities":["transcribe","summarise"],"rtc_addr":null,"verified":true}',
-    );
-    expect(event).toEqual({
-      type: 'announcement',
-      nodeId: '18446744073709551615',
-      capabilities: ['transcribe', 'summarise'],
-      rtcAddr: null,
-      verified: true,
-    });
+  // Gap 4 of the capability-parts design: the leaf emits the
+  // announcement NESTED, and this decoder used to read its fields from
+  // the top level — every one came back empty. The vectors are the
+  // exact strings `LeafEvent::to_json` emits, generated from Rust by
+  // `leaf/tests/ts_abi_fixture.rs`, with what each must decode to.
+  it.each(CAPABILITY_EVENT_VECTORS)('decodes the leaf’s real event: $note', ({ json, decoded }) => {
+    expect(parseEvent(json)).toEqual(decoded);
+  });
+
+  it('reads the announcement from the nested object, not the top level', () => {
+    const whole = CAPABILITY_EVENT_VECTORS[0];
+    expect(whole).toBeDefined();
+    const event = parseEvent(whole?.json ?? '');
+    expect(event.type === 'announcement' && event.nodeId).toMatch(/^\d+$/);
+    expect(event.type === 'announcement' && event.capabilities).toContain('leaf');
+    expect(event.type === 'announcement' && event.noisePubkey).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('passes an unknown tag through instead of dropping it', () => {

@@ -108,6 +108,18 @@ export interface NodeDescriptor {
   readonly noisePubkey: string | null;
   /** The announcement's version counter, exact decimal. */
   readonly version: string | null;
+  /**
+   * Whether everything the node announced has reached this leaf.
+   * Always `true` for a whole-set announcement; `false` while a node
+   * that announces as signed capability parts still has parts missing.
+   * A positive match on an incomplete node is real (the entries it
+   * matched on did arrive); a negative one is not yet proof of absence.
+   */
+  readonly complete: boolean;
+  /** The ids of its `tool` entries, when it announces as parts. */
+  readonly tools: readonly string[];
+  /** Its metadata. */
+  readonly metadata: Readonly<Record<string, string>>;
 }
 
 /**
@@ -1569,7 +1581,8 @@ export async function refineIceFailure(error: LeafError, context: RefineContext)
 
 /**
  * Parse `query`'s JSON array — `{ node_id, entity_id, capabilities,
- * rtc_addr, noise_pubkey, version }` per entry, with `node_id` and
+ * rtc_addr, noise_pubkey, version, complete, tools, metadata }` per
+ * entry, with `node_id` and
  * `version` kept as exact decimal strings. Exported for the unit tests.
  *
  * `peerIdHex` is derived beside the decimal `nodeId`, never instead
@@ -1598,7 +1611,22 @@ export function parseDescriptors(json: string): NodeDescriptor[] {
       rtcAddr: text(fields.rtc_addr),
       noisePubkey: text(fields.noise_pubkey),
       version: text(fields.version),
+      complete: fields.complete !== false,
+      tools: Array.isArray(fields.tools)
+        ? fields.tools.filter((item): item is string => typeof item === 'string')
+        : [],
+      metadata: stringValues(fields.metadata),
     });
+  }
+  return out;
+}
+
+/** An object's string values, everything else dropped. */
+function stringValues(value: unknown): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string') out[key] = item;
   }
   return out;
 }

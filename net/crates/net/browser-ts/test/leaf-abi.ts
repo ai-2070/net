@@ -44,6 +44,24 @@ export interface StreamDataVector {
 /** Every pinned `stream_data` event, generated from Rust. */
 export const STREAM_DATA_VECTORS: readonly StreamDataVector[] = fixture.streamData;
 
+/**
+ * One capability event vector: the exact string Rust emits and what
+ * `parseEvent` must make of it (slice 7 of the capability-parts
+ * design — the announcement event is nested, and the parts events are
+ * per entry).
+ */
+export interface CapabilityEventVector {
+  /** Why this vector is in the set. */
+  readonly note: string;
+  /** The exact string Rust emits. */
+  readonly json: string;
+  /** The decoded event, as the TypeScript surface types it. */
+  readonly decoded: unknown;
+}
+
+/** Every pinned capability event, generated from Rust. */
+export const CAPABILITY_EVENT_VECTORS: readonly CapabilityEventVector[] = fixture.capabilityEvents;
+
 /** Hex, as the bytes a consumer must end up with. */
 function hexBytes(hex: string): Uint8Array {
   const out = new Uint8Array(hex.length / 2);

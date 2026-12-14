@@ -345,6 +345,9 @@ describe('createLocalMesh', () => {
       rtcAddr: null,
       noisePubkey: null,
       version: '1',
+      complete: true,
+      tools: [],
+      metadata: {},
     });
     // Not its own announcement, as a leaf does not hear itself.
     expect(await host.query('my-game.host')).toEqual([]);

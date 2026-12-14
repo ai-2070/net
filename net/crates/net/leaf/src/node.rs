@@ -21,6 +21,10 @@ use bytes::Bytes;
 use net_wire::clock::Instant;
 
 use crate::announce::{self, AnnouncementStore, VerifiedAnnouncement, SUBPROTOCOL_CAPABILITY_ANN};
+use crate::cap_parts::{
+    self, EntryChangeKind, PartsChange, TokenBucket, PART_VERIFY_BUDGET_PER_SEC,
+    REPAIR_SERVE_BUDGET_PER_SEC, SUBPROTOCOL_CAPABILITY_PART, SUBPROTOCOL_CAPABILITY_REPAIR,
+};
 use crate::channel::{reply_channel, request_channel, Channel, SUBPROTOCOL_MEMBERSHIP};
 use crate::clock;
 use crate::control_plane::{NodeId, SignalEnvelope};
@@ -45,6 +49,7 @@ use crate::rpc_wire::{self, EventMeta, RpcFrame, RpcRequestPayload, RpcStatus};
 use crate::session::{event_frame_bytes, rtc_addr, PendingHandshake, SessionTable};
 use crate::signal::{self, SeenSignals};
 use crate::stream::{stream_id_from_label, Reliability, RxStream, StreamRecord};
+use net_wire::cap_part::{Emitted, NotHeld, Now as PartsNow, Part, PartEmitter, RepairMessage};
 use net_wire::channel::membership::{self, AckReason, MembershipMsg};
 use net_wire::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use net_wire::stream_window::{
@@ -143,6 +148,35 @@ pub enum LeafEvent {
     },
     /// A verified announcement was ingested.
     Announcement(VerifiedAnnouncement),
+    /// One capability entry of an origin that announces as signed
+    /// parts landed, changed or left (slice 7 of the parts design) —
+    /// the per-entry form of [`Self::Announcement`]: each entry is
+    /// usable on its own as it verifies (rule 4).
+    CapabilityEntry {
+        /// The origin.
+        node_id: NodeId,
+        /// The entry's kind: `node`, `service`, `tool`, `model`,
+        /// `tags`, `meta`, or a number for a kind this build does not
+        /// know.
+        kind: String,
+        /// The entry's id (a tool id, a service name, a tag namespace,
+        /// a metadata key; `""` for `node`).
+        id: String,
+        /// What happened to it.
+        change: EntryChangeKind,
+    },
+    /// An origin that announces as parts became complete — every part
+    /// of its era up to its latest revision held — or stopped being.
+    CapabilityCompleteness {
+        /// The origin.
+        node_id: NodeId,
+        /// Whether it is now complete.
+        complete: bool,
+        /// Its era.
+        era: u64,
+        /// The highest revision of that era seen.
+        revision: u32,
+    },
     /// A verified signalling envelope arrived for this leaf.
     Signal(SignalEnvelope),
     /// Something was refused. Carries the reason's stable name.
@@ -215,6 +249,24 @@ impl StreamFailure {
     }
 }
 
+/// What one [`LeafNode::announce_capabilities`] sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnnounceReport {
+    /// What the emitter did: a new era, a diff, a refresh, or nothing.
+    pub emitted: Emitted,
+    /// Capability parts sent to the peer now.
+    pub parts_sent: usize,
+    /// Parts queued behind the peer's stream credit, sent as it returns
+    /// ([`LeafNode::tick`]); a peer that misses one asks for it by
+    /// `Want`.
+    pub parts_pending: usize,
+    /// The bytes of every part this announce emitted.
+    pub part_bytes: usize,
+    /// Whether the whole-set `0x0C00` copy went too (only when it fits
+    /// one packet).
+    pub legacy_sent: bool,
+}
+
 impl LeafEvent {
     /// The JSON one `on_event` callback receives.
     pub fn to_json(&self) -> String {
@@ -272,6 +324,25 @@ impl LeafEvent {
             Self::Announcement(a) => {
                 format!("{{\"type\":\"announcement\",\"announcement\":{}}}", a.to_json())
             }
+            Self::CapabilityEntry {
+                node_id,
+                kind,
+                id,
+                change,
+            } => format!(
+                "{{\"type\":\"capability_entry\",\"node_id\":\"{node_id}\",\"kind\":{},\"id\":{},\"change\":\"{}\"}}",
+                json_string(kind),
+                json_string(id),
+                change.as_str()
+            ),
+            Self::CapabilityCompleteness {
+                node_id,
+                complete,
+                era,
+                revision,
+            } => format!(
+                "{{\"type\":\"capability_complete\",\"node_id\":\"{node_id}\",\"complete\":{complete},\"era\":\"{era}\",\"revision\":{revision}}}"
+            ),
             Self::Signal(envelope) => format!(
                 "{{\"type\":\"signal\",\"from\":\"{}\",\"to\":\"{}\",\"dialog\":\"{}\",\"kind\":{},\"payload\":\"{}\",\"not_after\":\"{}\"}}",
                 envelope.from,
@@ -597,6 +668,24 @@ pub struct LeafNode {
     /// Monotonic announcement version. Starts at 1: the fold rejects
     /// generation 0 outright.
     announcement_version: u64,
+    /// This leaf's own announcement as signed parts (slice 7 of the
+    /// parts design): the shared `net-mesh-wire` emitter, which also
+    /// keeps the current era's parts to answer `Want`s with.
+    part_emitter: PartEmitter,
+    /// Part verifications each session peer may still cost this
+    /// second (decision 12, [`PART_VERIFY_BUDGET_PER_SEC`]).
+    part_verify_budget: Map<NodeId, TokenBucket>,
+    /// Own parts each session peer may still draw by `Want` this second
+    /// ([`REPAIR_SERVE_BUDGET_PER_SEC`]).
+    part_serve_budget: Map<NodeId, TokenBucket>,
+    /// The monotonic origin the parts path measures its windows from.
+    mono_epoch: Instant,
+    /// Own parts an announce could not send yet because the peer's
+    /// stream credit ran out mid-burst (`0x0C05` is credit-gated like
+    /// any non-feedback stream). Sent in order as credit returns, from
+    /// [`Self::tick`]; dropped when a new era supersedes them or the
+    /// peer's session goes.
+    pending_parts: VecDeque<(NodeId, Bytes)>,
     /// The peer's published RTC socket, per peer, for the
     /// `UdpBlocked` evidence and the `connected` event.
     peer_rtc_addr: Map<NodeId, String>,
@@ -762,6 +851,11 @@ impl LeafNode {
             outbound: VecDeque::new(),
             events: Vec::new(),
             announcement_version: 1,
+            part_emitter: PartEmitter::new(),
+            part_verify_budget: Map::new(),
+            part_serve_budget: Map::new(),
+            mono_epoch: clock::now(),
+            pending_parts: VecDeque::new(),
             peer_rtc_addr: Map::new(),
             peer_rtc_addrs: Map::new(),
             relays: Map::new(),
@@ -1551,6 +1645,12 @@ impl LeafNode {
         // incarnation to retire it; the peer is still the right key
         // for those.
         self.calls.fail_peer(peer);
+        // Its partial capability entries can no longer complete from
+        // it, and its budgets die with it.
+        self.announcements.parts_mut().forget_peer(peer);
+        self.part_verify_budget.remove(&peer);
+        self.part_serve_budget.remove(&peer);
+        self.pending_parts.retain(|(p, _)| *p != peer);
         self.org_calls.fail_peer(peer, RetireReason::SessionLost);
         self.org_serves.fail_peer(peer, RetireReason::SessionLost);
         self.stream_kinds.retain(|(p, _), _| *p != peer);
@@ -1684,7 +1784,71 @@ impl LeafNode {
         self.org_calls.advance(now_unix_ns);
         self.org_serves.advance(now_unix_ns);
         self.pump_org_frames();
+        self.tick_capability_parts(now);
         expired.len()
+    }
+
+    /// The parts path's clock reading: monotonic ms since this node
+    /// started, and wall-clock ms.
+    fn parts_now(&self, now: Instant) -> PartsNow {
+        PartsNow {
+            mono_ms: u64::try_from(now.saturating_duration_since(self.mono_epoch).as_millis())
+                .unwrap_or(u64::MAX),
+            unix_ms: clock::now_unix_nanos() / 1_000_000,
+        }
+    }
+
+    /// Capability-parts housekeeping: expired partials and entries
+    /// leave (rule 10), and the repair client asks the delivering peer
+    /// for whatever a quiet stream is missing (rule 6).
+    fn tick_capability_parts(&mut self, now: Instant) {
+        self.flush_pending_parts();
+        let at = self.parts_now(now);
+        let mut changes = Vec::new();
+        self.announcements.parts_mut().tick(at, &mut changes);
+        self.push_parts_changes(changes);
+        for (peer, want) in self.announcements.parts_mut().due_wants(at.mono_ms) {
+            let Ok(message) = RepairMessage::Want(want).encode() else {
+                continue;
+            };
+            let _ = self.send_subprotocol(
+                peer,
+                u64::from(SUBPROTOCOL_CAPABILITY_REPAIR),
+                SUBPROTOCOL_CAPABILITY_REPAIR,
+                0,
+                &message,
+                false,
+            );
+        }
+    }
+
+    fn push_parts_changes(&mut self, changes: Vec<PartsChange>) {
+        for change in changes {
+            self.events.push(match change {
+                PartsChange::Entry {
+                    origin,
+                    kind,
+                    id,
+                    change,
+                } => LeafEvent::CapabilityEntry {
+                    node_id: origin,
+                    kind: cap_parts::kind_name(kind),
+                    id,
+                    change,
+                },
+                PartsChange::Completeness {
+                    origin,
+                    complete,
+                    era,
+                    revision,
+                } => LeafEvent::CapabilityCompleteness {
+                    node_id: origin,
+                    complete,
+                    era,
+                    revision,
+                },
+            });
+        }
     }
 
     /// Reap pending handshakes past their deadline, and the
@@ -3221,6 +3385,252 @@ impl LeafNode {
         )
     }
 
+    /// Announce this leaf's capabilities to `peer` — as signed
+    /// capability parts (slice 7 of the parts design), then, during the
+    /// transition release, the whole-set `0x0C00` copy **only when it
+    /// fits one packet** (decision 11, the native order: parts first, so
+    /// a receiver that speaks parts ignores the copy instead of folding
+    /// it first).
+    ///
+    /// The first call sends the whole era; each later one sends only
+    /// what changed since — a diff of the changed entries and
+    /// tombstones (a follower joining a leader tab changes one `tags`
+    /// entry: one part), or one 121-byte refresh part when nothing
+    /// changed. The emitter keeps the era to answer `Want`s with, so a
+    /// peer that missed a part asks for exactly that part.
+    ///
+    /// Refused with [`LeafError::AnnouncementTooLarge`], sending
+    /// nothing and consuming no version, when an entry is over what a
+    /// native receiver buffers or the bodies are over its per-origin
+    /// budget ([`cap_parts::check_announceable`]). A set over one
+    /// packet is no longer refused: it goes out as parts alone.
+    pub fn announce_capabilities(
+        &mut self,
+        peer: NodeId,
+        capabilities: &[String],
+    ) -> Result<AnnounceReport> {
+        let tags = announce::announced_tags(capabilities);
+        let entries = cap_parts::entries_for_tags(&tags, Some(*self.identity.noise().public_key()));
+        cap_parts::check_announceable(&entries)?;
+        if self.sessions.get(peer).is_none() {
+            return Err(LeafError::Session(format!("no session with {peer:#x}")));
+        }
+        let version = self.announcement_version;
+        let now_ns = clock::now_unix_nanos();
+        let ttl = announce::DEFAULT_TTL_SECS;
+        let legacy = match announce::build_announcement(
+            &self.identity,
+            capabilities,
+            version,
+            now_ns,
+            ttl,
+        ) {
+            Ok(bytes) => Some(bytes),
+            Err(LeafError::AnnouncementTooLarge { .. }) => None,
+            Err(e) => return Err(e),
+        };
+        let expiry = u32::try_from(now_ns / 1_000_000_000 + u64::from(ttl)).unwrap_or(u32::MAX);
+        let identity = &self.identity;
+        let sign = |message: &[u8]| identity.entity().sign(message);
+        let emitted = self
+            .part_emitter
+            .sync(
+                *identity.entity().entity_id(),
+                identity.node_id(),
+                version,
+                &entries,
+                b"",
+                expiry,
+                ttl,
+                now_ns / 1_000_000,
+                &sign,
+            )
+            .map_err(|e| LeafError::Wire(format!("capability parts: {e}")))?;
+        self.announcement_version = self.announcement_version.saturating_add(1);
+        if matches!(emitted, Emitted::Era { .. }) {
+            // A new era supersedes whatever of the last one is unsent.
+            self.pending_parts.clear();
+        }
+        let parts = self.part_emitter.take_broadcast();
+        self.pending_parts
+            .extend(parts.iter().map(|part| (peer, part.clone())));
+        let parts_sent = self.flush_pending_parts();
+        let legacy_sent = match &legacy {
+            Some(bytes) => {
+                self.send_subprotocol(
+                    peer,
+                    u64::from(SUBPROTOCOL_CAPABILITY_ANN),
+                    SUBPROTOCOL_CAPABILITY_ANN,
+                    0,
+                    bytes,
+                    true,
+                )?;
+                true
+            }
+            None => false,
+        };
+        Ok(AnnounceReport {
+            emitted,
+            parts_sent,
+            parts_pending: self.pending_parts.len(),
+            part_bytes: parts.iter().map(Bytes::len).sum(),
+            legacy_sent,
+        })
+    }
+
+    /// Send queued own parts, in order, until one does not fit the
+    /// peer's stream credit (it stays at the head for the next try).
+    /// Returns how many went out.
+    fn flush_pending_parts(&mut self) -> usize {
+        let mut sent = 0;
+        while let Some((peer, part)) = self.pending_parts.front().cloned() {
+            match self.send_capability_part(peer, &part) {
+                Ok(()) => {
+                    sent += 1;
+                    self.pending_parts.pop_front();
+                }
+                Err(LeafError::Backpressure { .. }) => break,
+                // No session (it went between the announce and now):
+                // nothing to send it on, so it is dropped — the next
+                // session's announce resends what is current.
+                Err(_) => {
+                    self.pending_parts.pop_front();
+                }
+            }
+        }
+        sent
+    }
+
+    /// One capability part to `peer`: its own datagram on `0x0C05`,
+    /// unreliable — a lost part is repaired by `Want` (rule 6), not by
+    /// retransmit.
+    fn send_capability_part(&mut self, peer: NodeId, part: &[u8]) -> Result<()> {
+        self.send_subprotocol(
+            peer,
+            u64::from(SUBPROTOCOL_CAPABILITY_PART),
+            SUBPROTOCOL_CAPABILITY_PART,
+            0,
+            part,
+            false,
+        )
+    }
+
+    /// This leaf's own `(era, revision)` as parts, once it announced.
+    pub fn own_parts_era(&self) -> Option<(u64, u32)> {
+        self.part_emitter.current()
+    }
+
+    /// The emitter's counters (parts signed, eras, revisions,
+    /// refreshes).
+    pub fn own_parts_counters(&self) -> net_wire::cap_part::EmitCounters {
+        self.part_emitter.counters()
+    }
+
+    /// The per-entry announcement store's counters and receiver.
+    pub fn capability_parts(&self) -> &cap_parts::PartsStore {
+        self.announcements.parts()
+    }
+
+    /// One inbound capability part (`0x0C05`) from session peer `peer`.
+    ///
+    /// In order: decode; the origin derived from the signing key (this
+    /// leaf's own parts are never stored); a DIRECT part (hop 0) must
+    /// come from its origin's own session; a part already held is
+    /// dropped before verifying (§3's dedup — the held copy verified);
+    /// the per-peer verification budget (decision 12) before the
+    /// signature; the signature; then the store. The leaf never
+    /// forwards a part.
+    fn ingest_capability_part(&mut self, peer: NodeId, bytes: &[u8], now: Instant) {
+        let Ok(part) = Part::decode(bytes) else {
+            self.refuse_part();
+            return;
+        };
+        let origin = crate::identity::node_id_for_entity(&part.header.entity_id);
+        if origin == self.node_id() {
+            return;
+        }
+        if part.header.hop_count == 0 && origin != peer {
+            self.refuse_part();
+            return;
+        }
+        if self.announcements.parts().is_duplicate(origin, &part) {
+            return;
+        }
+        let at = self.parts_now(now);
+        let budget = self
+            .part_verify_budget
+            .entry(peer)
+            .or_insert_with(|| TokenBucket::new(PART_VERIFY_BUDGET_PER_SEC, at.mono_ms));
+        if !budget.take(at.mono_ms) {
+            self.counters.drop_for(DropReason::CapabilityPartOverBudget);
+            return;
+        }
+        if cap_parts::verify_decoded(&part).is_err() {
+            self.refuse_part();
+            return;
+        }
+        let mut changes = Vec::new();
+        self.announcements
+            .ingest_part(peer, origin, &part, at, &mut changes);
+        self.push_parts_changes(changes);
+    }
+
+    fn refuse_part(&mut self) {
+        self.counters.drop_for(DropReason::CapabilityPartRefused);
+        self.events.push(LeafEvent::Dropped {
+            reason: DropReason::CapabilityPartRefused,
+        });
+    }
+
+    /// One inbound repair message (`0x0C06`). A `Want` for this leaf's
+    /// own parts is answered from its emitter — the parts verbatim at
+    /// hop 0, or `NotHeld` with what it holds — under the per-peer
+    /// serve budget ([`REPAIR_SERVE_BUDGET_PER_SEC`]). A `Want` for any
+    /// other origin is not answered: the leaf holds no one else's parts
+    /// to serve (it never forwards), and an honest asker asks only the
+    /// peers that delivered parts of that origin. A `NotHeld` needs no
+    /// answer: the repair client asks again next round.
+    fn handle_capability_repair(&mut self, peer: NodeId, message: RepairMessage, now: Instant) {
+        let RepairMessage::Want(want) = message else {
+            return;
+        };
+        if want.target.origin != self.node_id() {
+            return;
+        }
+        let at = self.parts_now(now);
+        let answer = self.part_emitter.lookup(&want);
+        let budget = self
+            .part_serve_budget
+            .entry(peer)
+            .or_insert_with(|| TokenBucket::new(REPAIR_SERVE_BUDGET_PER_SEC, at.mono_ms));
+        match answer {
+            Ok(parts) => {
+                let allowed = parts.iter().take_while(|_| budget.take(at.mono_ms)).count();
+                for part in parts.iter().take(allowed) {
+                    let _ = self.send_capability_part(peer, part);
+                }
+            }
+            Err((held_era, held_revision)) => {
+                let message = RepairMessage::NotHeld(NotHeld {
+                    target: want.target,
+                    held_era,
+                    held_revision,
+                })
+                .encode();
+                if let (true, Ok(message)) = (budget.take(at.mono_ms), message) {
+                    let _ = self.send_subprotocol(
+                        peer,
+                        u64::from(SUBPROTOCOL_CAPABILITY_REPAIR),
+                        SUBPROTOCOL_CAPABILITY_REPAIR,
+                        0,
+                        &message,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
     /// Ingest an announcement the control plane returned, verifying
     /// it first.
     ///
@@ -3847,6 +4257,12 @@ impl LeafNode {
             Decoded::Announcement(bytes) | Decoded::Fold(bytes) => {
                 self.ingest_announcement(&bytes);
             }
+            Decoded::Part(bytes) => {
+                self.ingest_capability_part(peer, &bytes, now);
+            }
+            Decoded::Repair(message) => {
+                self.handle_capability_repair(peer, message, now);
+            }
             Decoded::Signal(envelope) => {
                 self.accept_signal(envelope, now);
             }
@@ -4434,6 +4850,10 @@ fn json_string_or_null(s: Option<&str>) -> String {
         None => "null".to_string(),
     }
 }
+
+#[cfg(test)]
+#[path = "node_parts_tests.rs"]
+mod parts_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5897,6 +6317,11 @@ mod tests {
     /// send, folded by the anchor and then lost on every native link
     /// beyond it. It is refused, typed, before anything is sent — at
     /// the builder and at the send.
+    ///
+    /// **Since slice 7** this pins the whole-set (`0x0C00`) API only:
+    /// `announce_capabilities` — what a leader's union now goes through
+    /// — sends such a union as capability parts and leaves the
+    /// whole-set copy out (`parts_tests::a_union_over_one_packet_goes_out_as_parts_alone`).
     ///
     /// Inverse: drop `check_announcement_size` from
     /// `announce::build_announcement` — the union builds and the send

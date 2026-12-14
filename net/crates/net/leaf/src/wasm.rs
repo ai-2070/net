@@ -2716,16 +2716,19 @@ impl LeafNode {
     /// Build, sign and publish this leaf's announcement.
     ///
     /// `capabilities` become tags alongside the mandatory `leaf` and
-    /// `transport:rtc`; `reflex_addr` and `rtc_addr` stay absent.
+    /// `transport:rtc`; `reflex_addr` and `rtc_addr` stay absent. The
+    /// announcement goes out as signed capability parts, plus the
+    /// whole-set `0x0C00` copy while it fits one packet (the transition
+    /// release); a later call sends only what changed
+    /// ([`crate::node::LeafNode::announce_capabilities`]).
     pub async fn announce(&self, capabilities: Vec<String>) -> Result<(), JsError> {
         with_node(&self.inner, |guard| {
             guard.admit()?;
-            let announcement = guard.node.build_announcement(&capabilities)?;
             let peer = guard.anchor;
             // v1's control plane has no publish endpoint; §7's
             // reachability path is the data one — the anchor floods
             // what it receives.
-            guard.node.announce_to_peer(peer, &announcement)?;
+            guard.node.announce_capabilities(peer, &capabilities)?;
             guard.pump();
             Ok::<_, LeafError>(())
         })
@@ -2734,7 +2737,10 @@ impl LeafNode {
 
     /// Answer a capability query from the announcements this leaf
     /// verified. A JSON array of
-    /// `{ node_id, entity_id, capabilities, rtc_addr, noise_pubkey, version }`.
+    /// `{ node_id, entity_id, capabilities, rtc_addr, noise_pubkey, version,
+    /// complete, tools, metadata }` — `complete` is `false` while an
+    /// origin that announces as parts still has parts missing, and
+    /// `tools` lists such an origin's tool ids.
     pub async fn query(&self, capability: String) -> Result<String, JsError> {
         Ok(self.inner.borrow().node.query(&capability))
     }

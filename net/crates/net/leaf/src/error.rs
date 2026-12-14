@@ -111,20 +111,25 @@ pub enum LeafError {
         /// This connection's peer RTC endpoint, as announced.
         peer_rtc_addr: String,
     },
-    /// The signed capability announcement does not fit one packet.
+    /// The capability announcement is over a bound no receiver would
+    /// carry it past. Nothing was sent.
     ///
-    /// Capability announcements are not fragmented on the native
-    /// mesh: an anchor folds one it reassembled from this leaf's RTC
-    /// fragments, but no native peer beyond it could receive it, so
-    /// the leaf refuses to build or send it (gap 1 of
-    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). A browser
-    /// leader announcing the union of many followers' capabilities is
-    /// the case that reaches it. Nothing was sent.
+    /// Two places raise it (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`):
+    ///
+    /// - **the whole-set document** ([`crate::announce::build_announcement`],
+    ///   [`crate::node::LeafNode::announce_to_peer`]) over one packet,
+    ///   [`MAX_ANNOUNCEMENT_WIRE_BYTES`](crate::announce::MAX_ANNOUNCEMENT_WIRE_BYTES)
+    ///   — a `0x0C00` announcement is never fragmented (gap 1, slice 0).
+    ///   [`crate::node::LeafNode::announce_capabilities`] does not
+    ///   raise this one: it sends such a set as capability parts and
+    ///   leaves the whole-set copy out;
+    /// - **the parts form** ([`crate::cap_parts::check_announceable`]):
+    ///   one entry over what a native receiver buffers, an id over 255
+    ///   bytes, or bodies over a native receiver's per-origin budget.
     AnnouncementTooLarge {
-        /// The signed announcement's size in bytes.
+        /// The offending size in bytes.
         bytes: usize,
-        /// The most one announcement may carry,
-        /// [`MAX_ANNOUNCEMENT_WIRE_BYTES`](crate::announce::MAX_ANNOUNCEMENT_WIRE_BYTES).
+        /// The bound it is over.
         limit: usize,
     },
 }
@@ -312,9 +317,10 @@ impl fmt::Display for LeafError {
             ),
             Self::AnnouncementTooLarge { bytes, limit } => write!(
                 f,
-                "announcement too large: the signed announcement is {bytes} bytes and one \
-                 packet carries at most {limit} (capability announcements are not \
-                 fragmented; announce fewer or shorter capabilities). Nothing was sent"
+                "announcement too large: {bytes} bytes against a bound of {limit} (a \
+                 whole-set announcement must fit one packet; as capability parts, one entry \
+                 must fit what a native receiver buffers; announce fewer or shorter \
+                 capabilities). Nothing was sent"
             ),
         }
     }

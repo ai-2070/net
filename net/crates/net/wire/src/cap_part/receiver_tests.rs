@@ -1115,3 +1115,104 @@ fn any_order_loss_and_duplication_converges_to_the_origins_set() {
         assert_eq!(rx.partial_bytes(), 0, "seed {seed}: nothing left buffered");
     }
 }
+
+// ─────────────────────── slice 7: per-stream caps ───────────────────────
+
+/// A stream at its entry cap skips a NEW entry silently (rule 7); an
+/// entry it already holds still updates in place, and a byte-cap breach
+/// drops the version the skipped upsert superseded. The stream's byte
+/// count follows every insert, replacement and removal.
+#[test]
+fn a_stream_holds_at_most_its_entry_and_byte_caps() {
+    let profile = ReceiverProfile {
+        max_entries_per_stream: 2,
+        max_stream_bytes: 100,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let (a, b, c) = (body("a", 30), body("b", 30), body("c", 30));
+    let records = [
+        EntryRecord::upsert(EntryKind::TOOL, "a", &a),
+        EntryRecord::upsert(EntryKind::TOOL, "b", &b),
+        EntryRecord::upsert(EntryKind::TOOL, "c", &c),
+    ];
+    for part in emit(ERA, 0, &records, EXPIRY) {
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    assert_eq!(held_ids(&rx), ["a", "b"], "the third entry is past the cap");
+    assert_eq!(upserted_ids(&rx.take_events()), ["a", "b"]);
+    assert_eq!(rx.counters().records_over_stream_budget, 1);
+    assert_eq!(rx.stream_bytes(stream()), 60);
+    assert!(
+        rx.is_complete(stream()),
+        "a skip is silent: the emission itself arrived whole"
+    );
+
+    // An entry already held may change at the cap.
+    let a2 = body("a2", 40);
+    for part in emit(
+        ERA,
+        1,
+        &[EntryRecord::upsert(EntryKind::TOOL, "a", &a2)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert_eq!(upserted_ids(&rx.take_events()), ["a"]);
+    assert_eq!(rx.stream_bytes(stream()), 70);
+
+    // Past the byte cap: skipped, and the superseded version leaves.
+    let b2 = body("b2", 80);
+    for part in emit(
+        ERA,
+        2,
+        &[EntryRecord::upsert(EntryKind::TOOL, "b", &b2)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert_eq!(
+        removed(&rx.take_events()),
+        [("b".to_string(), RemovalReason::OverBudget)]
+    );
+    assert_eq!(held_ids(&rx), ["a"]);
+    assert_eq!(rx.stream_bytes(stream()), 40);
+    assert_eq!(rx.counters().records_over_stream_budget, 2);
+
+    // A tombstone frees its bytes.
+    for part in emit(
+        ERA,
+        3,
+        &[EntryRecord::tombstone(EntryKind::TOOL, "a")],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert_eq!(rx.stream_bytes(stream()), 0);
+}
+
+/// `holds_part` is true exactly for a part of the stream's current era
+/// that arrived — the pre-verification dedup a caller keys on.
+#[test]
+fn holds_part_names_exactly_what_arrived() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let one = body("one", 600);
+    let two = body("two", 600);
+    let parts = emit(
+        ERA,
+        0,
+        &[
+            EntryRecord::upsert(EntryKind::TOOL, "one", &one),
+            EntryRecord::upsert(EntryKind::TOOL, "two", &two),
+        ],
+        EXPIRY,
+    );
+    assert_eq!(parts.len(), 2);
+    assert!(!rx.holds_part(stream(), ERA, 0, 0));
+    deliver(&mut rx, &parts[1], now());
+    assert!(rx.holds_part(stream(), ERA, 0, 1));
+    assert!(!rx.holds_part(stream(), ERA, 0, 0), "not yet arrived");
+    assert!(!rx.holds_part(stream(), ERA + 1, 0, 1), "another era");
+    assert!(!rx.holds_part(stream(), ERA, 1, 1), "another revision");
+    assert!(!rx.holds_part(stream(), ERA, 0, 9), "past the part count");
+}
