@@ -387,11 +387,14 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
    * ever — the page waited out its own deadline with the real reason
    * on the floor. Every path that cannot send now ends here.
    */
+  function transportError(error: unknown): StoreError {
+    return error instanceof StoreError
+      ? error
+      : new StoreError('indeterminate', `the transport could not carry a store frame: ${String(error)}`);
+  }
+
   function fail(error: unknown): void {
-    const reason =
-      error instanceof StoreError
-        ? error
-        : new StoreError('indeterminate', `the transport could not carry a store frame: ${String(error)}`);
+    const reason = transportError(error);
     for (const waiter of readyWaiters.splice(0, readyWaiters.length)) waiter.reject(reason);
     // The transition's callers too: a slot-less one (the construction
     // join) has no `outstanding` entry to reject it from below.
@@ -400,6 +403,8 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       outstanding.delete(q);
       waiter.reject(reason);
     }
+    // And the view is no longer known to be current (STORE-14).
+    if (!closed) replica.sever(reason);
   }
 
   /** Send, and report a failure to whoever is waiting. */
@@ -732,7 +737,14 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       answered.catch(() => undefined);
       // The frame goes out AFTER the correlation is registered, or a
       // reply that arrives immediately has nothing to resolve.
-      await send([frame]);
+      try {
+        await send([frame]);
+      } catch (error) {
+        // The caller hears the transport's own error, and the view stops
+        // claiming to be current (STORE-14).
+        if (!closed) replica.sever(transportError(error));
+        throw error;
+      }
       return (await answered) as never;
     },
     input: (name, value) => {

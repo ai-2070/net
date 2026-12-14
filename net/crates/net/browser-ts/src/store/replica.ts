@@ -146,9 +146,11 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
    * 130-200 bytes: the manifest, far too small to be one of the
    * multi-kilobyte chunks.
    *
-   * Never cleared: `tick` reads it only for a state with no open
-   * assembly, and every path into `joining` or `installing` stamps it
-   * on entry, so a stale value cannot be read.
+   * `tick` reads it only for a state with no open assembly, and every
+   * path into `joining` or `installing` that asks for something stamps
+   * it on entry, so a stale value cannot be read. It is cleared where
+   * nothing was asked and nothing may be re-asked on the deadline's
+   * own initiative: the ladder's terminal, and {@link sever}.
    */
   #askedAt: number | null = null;
   #reasks = 0;
@@ -379,6 +381,29 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
         }),
       },
     ];
+  }
+
+  /**
+   * The transport could not carry this caller's frames (STORE-14).
+   *
+   * A `ready` replica learned that only from a frame: a host that
+   * vanished without a goodbye sends none, and a failed send changed
+   * nothing here, so the view stayed `ready` and not stale, `ready()`
+   * resolved and inputs were admitted — indefinitely, because the
+   * recovery clock does not run while `ready`. Now the view is RETAINED
+   * and marked stale (`reconnecting`, the same reading a lost session
+   * gives), and the replica stops being `ready`, which is what fences
+   * inputs and holds `ready()`. Nothing is re-sent on its own: recovery
+   * is the caller's `reconnect()` (or a fresh transition), so no
+   * ambiguous request is replayed. A replica mid-transition is left
+   * alone; its own re-ask ladder already ends in an answer.
+   */
+  sever(error: StoreError | null = null): void {
+    if (this.#state !== 'ready') return;
+    this.#state = 'installing';
+    this.#slot = null;
+    this.#askedAt = null;
+    this.deps.core.setStatus({ phase: 'reconnecting', stale: this.#published(), error });
   }
 
   /**

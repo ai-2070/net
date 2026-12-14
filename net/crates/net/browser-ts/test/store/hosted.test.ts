@@ -1195,6 +1195,51 @@ describe('an action round trip', () => {
     expect(queued.type).toBe('queued');
     expect(host.getState().crew['heading']).toBe(91);
   });
+
+  it('stops claiming a current view once a send fails, until the caller reconnects (STORE-14)', async () => {
+    // The host vanishes without a goodbye: nothing arrives to say so,
+    // and the caller's own sends are the only evidence.
+    const { net, host, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+
+    expect(joined.input('helm', { heading: 7 }).type).toBe('queued');
+    await flush(20);
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    expect(joined.getState().hull).toBe(FULL.hull);
+    expect(joined.input('helm', { heading: 8 })).toEqual({ type: 'dropped', reason: 'not-ready' });
+    let ready = false;
+    void joined.ready().then(() => {
+      ready = true;
+    });
+    await flush(20);
+    expect(ready).toBe(false);
+
+    // Explicit recovery: the caller reconnects, and only then is the
+    // view current and an input admitted again.
+    net.repair(CALLER_NODE);
+    await joined.reconnect();
+    await joined.ready();
+    expect(ready).toBe(true);
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    expect(joined.input('helm', { heading: 9 }).type).not.toBe('dropped');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(9);
+    await joined.close();
+  });
+
+  it('marks the view stale when an action cannot be sent (STORE-14)', async () => {
+    const { net, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+
+    await expect(joined.act('fire', { power: 1 })).rejects.toThrow('event too large');
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    expect(joined.input('helm', { heading: 1 })).toEqual({ type: 'dropped', reason: 'not-ready' });
+    await joined.close();
+  });
 });
 
 describe('the lease is store machinery', () => {

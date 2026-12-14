@@ -39,6 +39,14 @@ the README on why it is a sibling package rather than a sub-path.
   would hear about. Code that writes during teardown (a world region's
   `storeRegion` commit, a lease-renewal timer) has to stop before it
   closes the host, or handle the error.
+- **A replica whose sends fail stops reporting a current view.** When the
+  transport cannot carry a replica's frame (an input, a keep-alive, an
+  action), a `ready` replica keeps its last state but reports
+  `{ phase: 'reconnecting', stale: true }` with the transport error, drops
+  inputs as `not-ready` and holds `ready()` until `reconnect()` installs
+  a fresh view. Nothing is re-sent on its own. Before, a host that
+  vanished without a goodbye left the replica `ready` and not stale for
+  good.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
