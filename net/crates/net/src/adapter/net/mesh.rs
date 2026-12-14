@@ -2195,15 +2195,17 @@ struct RetainedChain {
     /// prefix-channel defect (M1), one hash further along.
     grant_hash: ChannelHash,
     signatures_verified: AtomicBool,
-    /// Process-unique identity of this retained chain. A re-subscribe
-    /// that replaces the chain gets a new one, which is how a cleanup
-    /// that inspected the old chain recognises it was replaced before
-    /// it evicts (CHAN-02).
-    generation: u64,
 }
 
-/// Source of [`RetainedChain::generation`].
-static NEXT_RETAINED_CHAIN_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Per-membership subscription generations, keyed like the roster pair
+/// `(node_id, channel_hash)`: a fresh value for every accepted Subscribe,
+/// token-gated or not. A cleanup that read the membership's generation
+/// before deciding to evict recognises a re-subscribe accepted after its
+/// check (CHAN-02).
+type SubscriptionGenerations = DashMap<(u64, ChannelHash), u64>;
+
+/// Source of [`SubscriptionGenerations`] values.
+static NEXT_SUBSCRIPTION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl RetainedChain {
     fn new(chain: TokenChain, grant_hash: ChannelHash) -> Self {
@@ -2211,20 +2213,8 @@ impl RetainedChain {
             chain,
             grant_hash,
             signatures_verified: AtomicBool::new(false),
-            generation: NEXT_RETAINED_CHAIN_GENERATION.fetch_add(1, Ordering::Relaxed),
         }
     }
-}
-
-/// What a subscriber re-check saw of the membership's retained chain
-/// before it decided to evict (CHAN-02).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InspectedChain {
-    /// The decision did not read the chain (a structural re-check on a
-    /// channel with no token gate).
-    Unread,
-    /// The chain the decision read: absent, or this generation.
-    Seen(Option<u64>),
 }
 
 #[cfg(test)]
@@ -2245,16 +2235,20 @@ thread_local! {
 /// all three: the renewed subscriber was acknowledged and then silently
 /// lost delivery. The eviction now runs under the membership's fence
 /// entry, which the Subscribe path decides and applies under, and only
-/// if the retained chain is still the one the re-check saw. Returns
-/// whether it evicted.
+/// if the membership's subscription generation is still the one the
+/// re-check read before it decided (`inspected`). Every accepted
+/// Subscribe gets a new generation, so this covers a cap-only
+/// re-subscribe as well as one that replaced a token chain (CHAN-02
+/// review). Returns whether it evicted.
 #[allow(clippy::too_many_arguments)]
 fn evict_subscription_unless_replaced(
     node_id: u64,
     channel_id: &ChannelId,
-    inspected: InspectedChain,
+    inspected: Option<u64>,
     guard: &AuthGuard,
     roster: &SubscriberRoster,
     subscriber_chains: &DashMap<(u64, ChannelHash), RetainedChain>,
+    subscription_generations: &SubscriptionGenerations,
     membership_fence: &DashMap<(u64, ChannelHash), MembershipFence>,
 ) -> bool {
     #[cfg(test)]
@@ -2266,14 +2260,13 @@ fn evict_subscription_unless_replaced(
     // Held, not inserted: a vacant entry still holds the shard, which is
     // what serialises this with `fenced_membership_op`.
     let _membership = membership_fence.entry(key);
-    if let InspectedChain::Seen(generation) = inspected {
-        if subscriber_chains.get(&key).map(|r| r.generation) != generation {
-            return false;
-        }
+    if subscription_generations.get(&key).map(|g| *g) != inspected {
+        return false;
     }
     guard.revoke_channel(subscriber_principal(node_id), name);
     roster.remove(channel_id, node_id);
     subscriber_chains.remove(&key);
+    subscription_generations.remove(&key);
     true
 }
 
@@ -3187,6 +3180,9 @@ struct DispatchCtx {
     /// gets the subscriber evicted without the peer re-presenting.
     /// Entries are dropped on unsubscribe / roster removal.
     subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>>,
+    /// The generation of every accepted subscription (CHAN-02); see
+    /// [`SubscriptionGenerations`].
+    subscription_generations: Arc<SubscriptionGenerations>,
     /// Per-packet authorization fast path. `authorize_subscribe`
     /// writes on success (via `allow_channel`) so the publish
     /// fan-out can use the bloom filter + verified cache to admit
@@ -5670,6 +5666,7 @@ fn sweep_expired_subscribers(
     peer_entity_ids: &DashMap<u64, EntityId>,
     channel_configs: Option<&Arc<ChannelConfigRegistry>>,
     subscriber_chains: &DashMap<(u64, ChannelHash), RetainedChain>,
+    subscription_generations: &SubscriptionGenerations,
     membership_fence: &DashMap<(u64, ChannelHash), MembershipFence>,
 ) {
     let Some(configs) = channel_configs else {
@@ -5688,7 +5685,12 @@ fn sweep_expired_subscribers(
                 continue;
             };
             let cfg = &resolved.config;
-            let evict = |inspected| {
+            // Read BEFORE anything the decision rests on (CHAN-02): a
+            // re-subscribe accepted after this read moves it.
+            let inspected = subscription_generations
+                .get(&(node_id, name.hash()))
+                .map(|g| *g);
+            let evict = || {
                 evict_subscription_unless_replaced(
                     node_id,
                     &channel_id,
@@ -5696,6 +5698,7 @@ fn sweep_expired_subscribers(
                     guard,
                     roster,
                     subscriber_chains,
+                    subscription_generations,
                     membership_fence,
                 )
             };
@@ -5706,10 +5709,9 @@ fn sweep_expired_subscribers(
                 Some(SubscriptionMode::QueueGroup(group)) => Some(group),
                 _ => None,
             };
-            let retained = subscriber_chains
+            let admitted_grant = subscriber_chains
                 .get(&(node_id, name.hash()))
-                .map(|r| (r.grant_hash, r.generation));
-            let admitted_grant = retained.map(|(grant, _)| grant);
+                .map(|r| r.grant_hash);
             if !cfg.retains_subscription(
                 name.as_str(),
                 name.hash(),
@@ -5718,9 +5720,7 @@ fn sweep_expired_subscribers(
                 group.as_ref().map(|g| g.as_str()),
                 admitted_grant,
             ) {
-                if !evict(InspectedChain::Seen(
-                    retained.map(|(_, generation)| generation),
-                )) {
+                if !evict() {
                     continue;
                 }
                 tracing::debug!(
@@ -5754,14 +5754,12 @@ fn sweep_expired_subscribers(
             // A `TokenBound` queue-group worker's grant names the group,
             // not the channel, so re-asking about the channel here would
             // evict every worker on the first sweep.
-            let (authorized, inspected) = match subscriber_chains.get(&(node_id, name.hash())) {
-                Some(r) => (
-                    cfg.reverify_subscribe(&r.chain, &entity_id, r.grant_hash, revocation, skew),
-                    InspectedChain::Seen(Some(r.generation)),
-                ),
-                None => (false, InspectedChain::Seen(None)),
-            };
-            if !authorized && evict(inspected) {
+            let authorized = subscriber_chains
+                .get(&(node_id, name.hash()))
+                .is_some_and(|r| {
+                    cfg.reverify_subscribe(&r.chain, &entity_id, r.grant_hash, revocation, skew)
+                });
+            if !authorized && evict() {
                 tracing::debug!(
                     node_id = format!("{:#x}", node_id),
                     channel = name.as_str(),
@@ -15076,6 +15074,8 @@ pub struct MeshNode {
     /// channel_hash)`. Shared with `MeshNode`; see the field of the
     /// same name there.
     subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>>,
+    /// Shared with `MeshNode`; see the field of the same name there.
+    subscription_generations: Arc<SubscriptionGenerations>,
     /// This node's own publish credentials, keyed by `channel_hash`.
     /// Installed via [`MeshNode::set_publish_chain`] for channels where
     /// the node's PUBLISH grant was *delegated* (owner → … → this node)
@@ -15624,6 +15624,8 @@ impl MeshNode {
         let subscriber_chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>> =
             Arc::new(DashMap::new());
         let subscriber_chains_failure = subscriber_chains.clone();
+        let subscription_generations: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let subscription_generations_failure = subscription_generations.clone();
         // Hoisted out of the `Self { .. }` literal so the failure
         // closure — which runs before `Self` exists — can hold a clone
         // and evict a failed peer's entries.
@@ -16069,6 +16071,7 @@ impl MeshNode {
                     // with them.
                     capability_fold_failure.evict_node(node_id, "failure-detector");
                     if failure_applies() {
+                        subscription_generations_failure.retain(|(nid, _), _| *nid != node_id);
                         evict_failed_peer_channel_state(
                             node_id,
                             &subscriber_chains_failure,
@@ -16728,6 +16731,7 @@ impl MeshNode {
             session_id_to_node,
             token_cache: None,
             subscriber_chains,
+            subscription_generations,
             published_chains: Arc::new(DashMap::new()),
             auth_guard: Arc::new(AuthGuard::new()),
             unregistered_warned: Arc::new(AtomicBool::new(false)),
@@ -30205,6 +30209,7 @@ impl MeshNode {
         let peer_entity_ids = self.peer_entity_ids.clone();
         let channel_configs = self.channel_configs.clone();
         let subscriber_chains = self.subscriber_chains.clone();
+        let subscription_generations = self.subscription_generations.clone();
         let membership_fence = self.membership_fence.clone();
         let interval = self.config.token_sweep_interval;
         let shutdown = self.shutdown.clone();
@@ -30238,6 +30243,7 @@ impl MeshNode {
                             &peer_entity_ids,
                             channel_configs.as_ref(),
                             &subscriber_chains,
+                            &subscription_generations,
                             &membership_fence,
                         );
                     }
@@ -30422,6 +30428,7 @@ impl MeshNode {
             session_id_to_node: self.session_id_to_node.clone(),
             token_cache: self.token_cache.clone(),
             subscriber_chains: self.subscriber_chains.clone(),
+            subscription_generations: self.subscription_generations.clone(),
             auth_guard: self.auth_guard.clone(),
             auth_failures: self.auth_failures.clone(),
             #[cfg(feature = "webrtc")]
@@ -39435,6 +39442,7 @@ impl MeshNode {
                     // Drop the retained subscribe chain so it can't be
                     // re-validated by the sweep and doesn't leak memory.
                     ctx.subscriber_chains.remove(&(from_node, id.hash()));
+                    ctx.subscription_generations.remove(&(from_node, id.hash()));
                     ctx.roster.remove(&id, from_node);
                     (true, ())
                 });
@@ -48402,6 +48410,12 @@ impl MeshNode {
                 crate::adapter::net::channel::QueueGroupName::new(name),
             ),
         };
+        // A new generation for this membership (CHAN-02): a cleanup
+        // that read the previous one will not evict this subscription.
+        ctx.subscription_generations.insert(
+            (from_node, id.hash()),
+            NEXT_SUBSCRIPTION_GENERATION.fetch_add(1, Ordering::Relaxed),
+        );
         ctx.roster.add_with_mode(id, from_node, mode);
     }
 
@@ -48805,7 +48819,7 @@ impl MeshNode {
         // this filter with no alternate-member retry, so a denied peer
         // left rostered would keep taking its group's copy (see the
         // chain-failure arm below).
-        let evict = |peer_id: u64, inspected: InspectedChain| {
+        let evict = |peer_id: u64, inspected: Option<u64>| {
             evict_subscription_unless_replaced(
                 peer_id,
                 publisher.channel(),
@@ -48813,6 +48827,7 @@ impl MeshNode {
                 &auth_guard,
                 &self.roster,
                 &self.subscriber_chains,
+                &self.subscription_generations,
                 &self.membership_fence,
             );
         };
@@ -48854,6 +48869,17 @@ impl MeshNode {
             if !admitted {
                 return false;
             }
+            // The membership's generation, read BEFORE anything an
+            // eviction below rests on (CHAN-02): a re-subscribe accepted
+            // after this read moves it, and the eviction then spares it.
+            // Only channels that can evict here pay the lookup.
+            let inspected = if policy_recheck {
+                self.subscription_generations
+                    .get(&(*peer_id, channel_hash))
+                    .map(|g| *g)
+            } else {
+                None
+            };
             // (2b) The current admission policy (CPOL-01). An origin
             // binding, a restricted queue-group policy, or the hash a
             // retained grant must answer may all have changed since this
@@ -48873,17 +48899,12 @@ impl MeshNode {
                 } else {
                     None
                 };
-                let (admitted_grant, inspected) = if require_token {
-                    let retained = self
-                        .subscriber_chains
+                let admitted_grant = if require_token {
+                    self.subscriber_chains
                         .get(&(*peer_id, channel_hash))
-                        .map(|r| (r.grant_hash, r.generation));
-                    (
-                        retained.map(|(grant, _)| grant),
-                        InspectedChain::Seen(retained.map(|(_, generation)| generation)),
-                    )
+                        .map(|r| r.grant_hash)
                 } else {
-                    (None, InspectedChain::Unread)
+                    None
                 };
                 if !cfg.retains_subscription(
                     channel_name.as_str(),
@@ -48911,12 +48932,9 @@ impl MeshNode {
             // path anchored to the channel's root of trust, same as
             // the subscribe path and the periodic sweep.
             let entity = self.peer_entity_ids.get(peer_id).map(|e| e.value().clone());
-            // Which chain the verdict below was reached on (CHAN-02).
-            let mut inspected = InspectedChain::Unread;
             let chain_ok = match (entity, self.token_cache.as_ref(), cfg_snapshot.as_ref()) {
                 (Some(entity), Some(cache), Some(cfg)) => {
                     let retained = self.subscriber_chains.get(&(*peer_id, channel_hash));
-                    inspected = InspectedChain::Seen(retained.as_ref().map(|r| r.generation));
                     retained.is_some_and(|r| {
                         let revocation = cache.revocation().as_ref();
                         let skew = cache.clock_skew_secs();
@@ -72556,6 +72574,7 @@ mod cpol01_sweep_tests {
             Some(&configs),
             &DashMap::new(),
             &DashMap::new(),
+            &DashMap::new(),
         );
 
         assert!(!roster.is_subscribed(other_node, &channel));
@@ -72599,6 +72618,7 @@ mod chan02_stale_eviction_tests {
         let roster = Arc::new(SubscriberRoster::new());
         let guard = Arc::new(AuthGuard::new());
         let chains: Arc<DashMap<(u64, ChannelHash), RetainedChain>> = Arc::new(DashMap::new());
+        let gens: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
         let peers = DashMap::new();
         peers.insert(node, subscriber.entity_id().clone());
         let configs = Arc::new(ChannelConfigRegistry::new());
@@ -72615,22 +72635,24 @@ mod chan02_stale_eviction_tests {
         );
         roster.add(channel.clone(), node);
         guard.allow_channel(subscriber_principal(node), &name);
+        gens.insert((node, hash), 1);
 
         // Between that decision and the eviction, a valid re-subscribe is
-        // accepted: new chain, grant and roster entry.
+        // accepted: new chain, grant, roster entry and generation.
         let replacement = RetainedChain::new(chain_from(&root), hash);
-        let replacement_generation = replacement.generation;
         {
-            let (roster, guard, chains, channel, name) = (
+            let (roster, guard, chains, gens, channel, name) = (
                 roster.clone(),
                 guard.clone(),
                 chains.clone(),
+                gens.clone(),
                 channel.clone(),
                 name.clone(),
             );
             BEFORE_SUBSCRIBER_EVICT.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move || {
                     chains.insert((node, hash), replacement);
+                    gens.insert((node, hash), 2);
                     guard.allow_channel(subscriber_principal(node), &name);
                     roster.add(channel, node);
                 }))
@@ -72644,6 +72666,7 @@ mod chan02_stale_eviction_tests {
             &peers,
             Some(&configs),
             &chains,
+            &gens,
             &DashMap::new(),
         );
         assert!(
@@ -72651,11 +72674,11 @@ mod chan02_stale_eviction_tests {
             "precondition: the sweep reached the eviction"
         );
 
-        assert_eq!(
-            chains.get(&(node, hash)).map(|r| r.generation),
-            Some(replacement_generation),
+        assert!(
+            chains.get(&(node, hash)).is_some(),
             "the replacement chain survives"
         );
+        assert_eq!(gens.get(&(node, hash)).map(|g| *g), Some(2));
         assert!(
             roster.is_subscribed(node, &channel),
             "the replacement stays rostered"
@@ -72670,6 +72693,7 @@ mod chan02_stale_eviction_tests {
             &peers,
             Some(&configs),
             &chains,
+            &gens,
             &DashMap::new(),
         );
         assert!(roster.is_subscribed(node, &channel));
@@ -72705,6 +72729,8 @@ mod chan02_stale_eviction_tests {
         roster.add(channel.clone(), node);
         guard.allow_channel(subscriber_principal(node), &name);
 
+        let gens = DashMap::new();
+        gens.insert((node, hash), 1);
         sweep_expired_subscribers(
             &roster,
             &guard,
@@ -72712,11 +72738,85 @@ mod chan02_stale_eviction_tests {
             &peers,
             Some(&configs),
             &chains,
+            &gens,
             &DashMap::new(),
         );
         assert!(!roster.is_subscribed(node, &channel));
         assert!(chains.get(&(node, hash)).is_none());
+        assert!(gens.get(&(node, hash)).is_none());
         assert!(!guard.is_authorized_full(subscriber_principal(node), &name));
+    }
+
+    /// CHAN-02 review: a re-subscribe on a channel with no token gate
+    /// carries no chain, so the old chain-identity check could not see it.
+    /// The membership generation moves on every accepted Subscribe, so a
+    /// structural eviction decided before it spares it.
+    #[test]
+    fn a_structural_eviction_spares_a_cap_only_resubscribe() {
+        let subscriber = EntityKeypair::generate();
+        let name = ChannelName::new("svc.chan02.caponly").unwrap();
+        let channel = ChannelId::new(name.clone());
+        let hash = name.hash();
+        let node = 9u64;
+        let roster = Arc::new(SubscriberRoster::new());
+        let guard = Arc::new(AuthGuard::new());
+        let chains: DashMap<(u64, ChannelHash), RetainedChain> = DashMap::new();
+        let gens: Arc<SubscriptionGenerations> = Arc::new(DashMap::new());
+        let peers = DashMap::new();
+        peers.insert(node, subscriber.entity_id().clone());
+        let configs = Arc::new(ChannelConfigRegistry::new());
+        // Queue groups are now refused, so the sweep decides to evict the
+        // peer's queue-group membership.
+        configs.insert(
+            ChannelConfig::new(channel.clone()).with_queue_group_policy(QueueGroupPolicy::Deny),
+        );
+        roster.add_with_mode(
+            channel.clone(),
+            node,
+            SubscriptionMode::QueueGroup(crate::adapter::net::channel::QueueGroupName::new(
+                "workers",
+            )),
+        );
+        guard.allow_channel(subscriber_principal(node), &name);
+        gens.insert((node, hash), 1);
+
+        // Before it evicts, the peer re-subscribes as a broadcast
+        // subscriber, which the policy admits.
+        {
+            let (roster, guard, gens, channel, name) = (
+                roster.clone(),
+                guard.clone(),
+                gens.clone(),
+                channel.clone(),
+                name.clone(),
+            );
+            BEFORE_SUBSCRIBER_EVICT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    gens.insert((node, hash), 2);
+                    guard.allow_channel(subscriber_principal(node), &name);
+                    roster.add_with_mode(channel, node, SubscriptionMode::Broadcast);
+                }))
+            });
+        }
+        sweep_expired_subscribers(
+            &roster,
+            &guard,
+            None,
+            &peers,
+            Some(&configs),
+            &chains,
+            &gens,
+            &DashMap::new(),
+        );
+        assert!(
+            BEFORE_SUBSCRIBER_EVICT.with(|h| h.borrow().is_none()),
+            "precondition: the sweep reached the eviction"
+        );
+        assert!(
+            roster.is_subscribed(node, &channel),
+            "the acknowledged re-subscribe keeps its membership"
+        );
+        assert!(guard.is_authorized_full(subscriber_principal(node), &name));
     }
 }
 
