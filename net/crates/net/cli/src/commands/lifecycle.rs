@@ -1270,7 +1270,7 @@ fn spawn_joined_link(
                     let track = channel_tracks.entry(c.id()).or_insert_with(|| {
                         super::channel_link::ChannelTrack::new(c.initial_on, c.life.clone())
                     });
-                    super::channel_link::lost_session(track, &c.link);
+                    super::channel_link::lost_session(&node, &c.cred, track, &c.link);
                 }
                 match super::enrollment::attach_contact(&node, &contact, JOIN_ATTACH_WAIT).await {
                     Ok(path) => {

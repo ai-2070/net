@@ -358,23 +358,8 @@ pub(crate) async fn keep(
     let life = track.life.clone();
     // Held for the whole pass: a leave waits for it before its remote stop.
     let _ops = life.quiesce().await;
-    if life.is_left() || link.lock().state != "active" {
+    if life.is_left() || !refresh_local(node, cred, link) {
         return;
-    }
-    if now_unix() >= cred.expires_at() {
-        let mut l = link.lock();
-        l.state = "expired".to_string();
-        l.subscribed = None;
-        l.publish_ready = Some(false);
-        return;
-    }
-    if cred.publishes() && link.lock().publish_installed == Some(true) {
-        let ready = locally_trusted(node, &cred.offer);
-        let mut l = link.lock();
-        l.publish_ready = Some(ready);
-        if ready {
-            l.publish_detail = None;
-        }
     }
     let now = now_unix();
     if cred.subscribes() && track.on != Some(session) && now >= track.retry_at {
@@ -411,6 +396,38 @@ pub(crate) async fn keep(
     }
 }
 
+/// Refresh the fields that derive from local time and this node's own
+/// config: an active credential past its expiry becomes `expired`, and
+/// publish readiness follows whether this node still trusts the root.
+/// Returns whether the link is still active.
+///
+/// Called on every supervisor pass, with or without a live session
+/// (CLINK-01): it used to run only inside [`keep`], which needs a
+/// session, so a link whose publisher stayed unreachable kept reporting
+/// `active` and `publish_ready: true` after its credential expired or
+/// local trust was withdrawn.
+pub(crate) fn refresh_local(node: &MeshNode, cred: &ChannelCred, link: &SharedChannel) -> bool {
+    if link.lock().state != "active" {
+        return false;
+    }
+    if now_unix() >= cred.expires_at() {
+        let mut l = link.lock();
+        l.state = "expired".to_string();
+        l.subscribed = None;
+        l.publish_ready = Some(false);
+        return false;
+    }
+    if cred.publishes() && link.lock().publish_installed == Some(true) {
+        let ready = locally_trusted(node, &cred.offer);
+        let mut l = link.lock();
+        l.publish_ready = Some(ready);
+        if ready {
+            l.publish_detail = None;
+        }
+    }
+    true
+}
+
 /// A caller-requested publish on `channel` cleared the local gate.
 pub(crate) fn published(link: &SharedChannel, channel: &str) {
     let mut l = link.lock();
@@ -419,13 +436,24 @@ pub(crate) fn published(link: &SharedChannel, channel: &str) {
     }
 }
 
-/// There is no live session: no subscription holds.
-pub(crate) fn lost_session(track: &mut ChannelTrack, link: &SharedChannel) {
+/// There is no live session: no subscription holds. Local fields are
+/// still refreshed ([`refresh_local`], CLINK-01).
+pub(crate) fn lost_session(
+    node: &MeshNode,
+    cred: &ChannelCred,
+    track: &mut ChannelTrack,
+    link: &SharedChannel,
+) {
     track.on = None;
     track.retry_at = 0;
-    let mut l = link.lock();
-    if l.state == "active" && l.subscribed.is_some() {
-        l.subscribed = None;
+    {
+        let mut l = link.lock();
+        if l.state == "active" && l.subscribed.is_some() {
+            l.subscribed = None;
+        }
+    }
+    if !track.life.is_left() {
+        refresh_local(node, cred, link);
     }
 }
 
@@ -598,6 +626,68 @@ mod tests {
             );
             assert!(left.is_left());
         }
+    }
+
+    /// CLINK-01: with no session to the publisher, the supervisor's pass
+    /// still refreshes publish readiness from this node's own trust.
+    #[tokio::test]
+    async fn readiness_refreshes_without_a_live_session() {
+        let root = EntityKeypair::generate();
+        let operator = net_sdk::identity::Identity::generate();
+        let device = net_sdk::identity::Identity::generate();
+        let channel = net::adapter::net::channel::ChannelName::new("fleet.status").unwrap();
+        let grant = PermissionToken::try_issue(
+            &root,
+            operator.entity_id().clone(),
+            TokenScope::PUBLISH.union(TokenScope::DELEGATE),
+            channel.hash(),
+            DAY,
+            1,
+        )
+        .unwrap();
+        let issuer = ChannelLeafIssuer::new(grant, (**operator.keypair()).clone()).unwrap();
+        let chain = issuer
+            .issue(device.entity_id(), TokenScope::PUBLISH)
+            .unwrap();
+        let mesh = net_sdk::MeshBuilder::new("127.0.0.1:0", &[0x53; 32])
+            .unwrap()
+            .identity(device.clone())
+            .build()
+            .await
+            .unwrap();
+        let cred = ChannelCred {
+            offer: ChannelOffer {
+                channel: channel.clone(),
+                root: root.entity_id().clone(),
+                rights: TokenScope::PUBLISH,
+            },
+            chain,
+        };
+        let registry = mesh
+            .node()
+            .channel_configs()
+            .expect("the SDK installs a channel registry")
+            .clone();
+        registry.insert(
+            net::adapter::net::channel::ChannelConfig::new(
+                net::adapter::net::channel::ChannelId::new(channel.clone()),
+            )
+            .with_token_roots(vec![root.entity_id().clone()]),
+        );
+        let link = start(mesh.node(), &cred, false, None, Duration::from_secs(1)).await;
+        assert_eq!(link.publish_ready, Some(true), "precondition: trusted");
+        let link: SharedChannel = Arc::new(parking_lot::Mutex::new(link));
+
+        // Offline, local trust is withdrawn.
+        registry.remove_by_name(channel.as_str());
+        let mut track = ChannelTrack::new(None, Arc::new(ChannelLife::new(false)));
+        lost_session(mesh.node(), &cred, &mut track, &link);
+        assert_eq!(
+            link.lock().publish_ready,
+            Some(false),
+            "a supervisor pass without a session still refreshes readiness"
+        );
+        assert_eq!(link.lock().state, "active");
     }
 
     /// CLINK-02: a supervisor subscribe in flight when a leave arrives is
