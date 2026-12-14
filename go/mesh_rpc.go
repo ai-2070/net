@@ -1264,11 +1264,11 @@ func spawnCtxCancelWatcher(
 	return cancel, watcherDone
 }
 
-// handleLeases keeps a parent's native handle (a MeshRpc's or an
-// OrgClient's) alive past the parent's Close while streams it opened still
-// hold a streamCancel on it. Leases are taken under the parent's read lock
-// with the handle live, and closeWith runs under its write lock, so no
-// lease starts after Close.
+// handleLeases keeps a parent's native cancel handle (a MeshRpc's own
+// handle, or an OrgClient's nodeCanceller) alive past the parent's Close
+// while streams it opened still hold a streamCancel on it. Leases are taken
+// under the parent's read lock with the handle live, and closeWith runs
+// under its write lock, so no lease starts after Close.
 type handleLeases struct {
 	mu   sync.Mutex
 	n    int
@@ -1307,17 +1307,55 @@ func (l *handleLeases) closeWith(free func()) {
 	free()
 }
 
+// nodeCanceller fires substrate cancel tokens on a mesh node through a
+// native handle of its own: a bare MeshRpc handle, which is only an Arc of
+// the node. The token registry is per mesh (MeshNode::cancel), so a token
+// reserved through any handle on the node is cancelled through this one.
+//
+// OrgClient streams fire through it rather than through the client's own
+// handle. Freeing the native OrgClient is the step that drops its
+// consumer-audience lease, and Close must do that at once; it cannot wait
+// for the last stream the client opened to let go of its cancel lease. The
+// canceller is what the streams lease instead.
+type nodeCanceller struct {
+	h *C.MeshRpcHandle
+}
+
+// newNodeCanceller returns nil when the node is shutting down or freed.
+func newNodeCanceller(node *MeshNode) *nodeCanceller {
+	arcPtr := node.arcClonePtr()
+	if arcPtr == nil {
+		return nil
+	}
+	h := C.net_rpc_new(arcPtr) // consumes arcPtr
+	if h == nil {
+		return nil
+	}
+	return &nodeCanceller{h: h}
+}
+
+func (n *nodeCanceller) cancel(token uint64) {
+	C.net_rpc_cancel_call(n.h, C.uint64_t(token))
+}
+
+// free must run once, after the last cancel.
+func (n *nodeCanceller) free() {
+	C.net_rpc_free(n.h)
+	n.h = nil
+}
+
 // streamCancel fires a streaming call's substrate cancel token: the wake a
 // streamHandleGuard runs on teardown, so Close or a ctx cancel reaches an op
 // parked in native code.
 //
-// It fires through the parent's native handle on a lease (handleLeases), not
-// through the parent's lock and current handle. The wake used to TryRLock
-// the parent and read its handle: after the parent's Close the handle was
-// nil, and with the parent's Close queued the TryRLock failed, so the one
-// wake attempt was lost and the op stayed parked until the call's deadline
-// (bug audit 2026-11-14 GRPC-02). Native parent free only drops one handle;
-// it never ended the streams, so they need their own way to fire.
+// It fires through a native handle of the parent's on a lease
+// (handleLeases), not through the parent's lock and current handle. The
+// wake used to TryRLock the parent and read its handle: after the parent's
+// Close the handle was nil, and with the parent's Close queued the TryRLock
+// failed, so the one wake attempt was lost and the op stayed parked until
+// the call's deadline (bug audit 2026-11-14 GRPC-02). Native parent free
+// only drops one handle; it never ended the streams, so they need their own
+// way to fire.
 //
 // Reference counted: the guard owning the call holds one reference and
 // releases it after the native free; a split duplex call's shared

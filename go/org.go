@@ -572,11 +572,19 @@ type OrgClient struct {
 	mu     sync.RWMutex
 	handle *C.NetOrgClient
 	closed atomic.Bool
-	// leases defers the native free past Close while a stream this client
-	// opened can still fire its cancel token through the handle (see
-	// streamCancel).
+	// canceller fires the cancel tokens of the streams this client opened.
+	// It is a native handle of its own, not the client's: Close frees the
+	// client (and with it the consumer-audience lease) at once, while a
+	// stream that outlives the client can still wake its parked op.
+	canceller *nodeCanceller
+	// leases defers the canceller's free past Close while a stream this
+	// client opened still holds a streamCancel on it.
 	leases *handleLeases
 }
+
+// orgClientFreedHook, when set (tests only), runs right after Close frees
+// the native client.
+var orgClientFreedHook func()
 
 // NewOrgClient binds a credential set to a mesh node. It CONSUMES creds (on
 // both success and failure) — do not reuse or Close it afterward. Requires an
@@ -593,11 +601,17 @@ func NewOrgClient(node *MeshNode, creds *OrgCredentials) (*OrgClient, error) {
 	if credsHandle == nil {
 		return nil, errors.New("net.NewOrgClient: credentials already consumed or closed")
 	}
+	canceller := newNodeCanceller(node)
+	if canceller == nil {
+		C.net_org_credentials_free(&credsHandle)
+		return nil, errors.New("net.NewOrgClient: node is shutting down or freed")
+	}
 	arcPtr := node.arcClonePtr()
 	if arcPtr == nil {
 		// The bind would have consumed both; since we never called it, release
 		// the credential handle we took so it does not leak.
 		C.net_org_credentials_free(&credsHandle)
+		canceller.free()
 		return nil, errors.New("net.NewOrgClient: node is shutting down or freed")
 	}
 
@@ -607,9 +621,10 @@ func NewOrgClient(node *MeshNode, creds *OrgCredentials) (*OrgClient, error) {
 	// net_org_bind CONSUMES arcPtr and ch (NULLing ch) on both paths.
 	code := C.net_org_bind(arcPtr, &ch, &out, &errPtr)
 	if err := orgErrorFromCall(code, errPtr); err != nil {
+		canceller.free()
 		return nil, err
 	}
-	client := &OrgClient{handle: out, leases: &handleLeases{}}
+	client := &OrgClient{handle: out, canceller: canceller, leases: &handleLeases{}}
 	runtime.SetFinalizer(client, (*OrgClient).finalize)
 	return client, nil
 }
@@ -638,11 +653,18 @@ func (c *OrgClient) Close() {
 	defer c.mu.Unlock()
 	runtime.SetFinalizer(c, nil)
 	if c.handle != nil {
-		// Freed now, or by the last stream still holding a cancel lease
-		// on it. No new lease can start: they are taken under c.mu.
-		h := c.handle
-		c.handle = nil
-		c.leases.closeWith(func() { C.net_org_client_free(&h) })
+		// The client goes now, open streams or not: freeing it releases
+		// the consumer-audience lease, which is what Close promises.
+		C.net_org_client_free(&c.handle) // NULLs c.handle
+		if orgClientFreedHook != nil {
+			orgClientFreedHook()
+		}
+		// The canceller goes now, or with the last stream still holding
+		// a cancel lease on it. No new lease can start: they are taken
+		// under c.mu with the client handle live.
+		canceller := c.canceller
+		c.canceller = nil
+		c.leases.closeWith(canceller.free)
 	}
 }
 
@@ -832,25 +854,27 @@ func watchOrgCallCancel(ctx context.Context, token uint64) (*inflightCancel, fun
 // Token 0 (closed client / reservation failed) yields a nil streamCancel
 // and the uncancellable call. The caller owns the returned reference.
 //
-// The wake fires through the client's handle on a lease, so it works after
-// the client's Close and never takes c.mu (bug audit 2026-11-14 GRPC-02;
-// the TryRLock it replaced lost the wake behind a queued Close). It
-// captures only the leased handle and the token, never the call struct or
-// `c`, so finalizers stay live.
+// The wake fires through the client's nodeCanceller on a lease, so it
+// works after the client's Close and never takes c.mu (bug audit
+// 2026-11-14 GRPC-02; the TryRLock it replaced lost the wake behind a
+// queued Close). It leases the canceller, not the client's own handle, so
+// a stream left open does not keep the client (and its consumer-audience
+// lease) alive past Close. It captures only the canceller and the token,
+// never the call struct or `c`, so finalizers stay live.
 func (c *OrgClient) reserveStreamCancel() (uint64, *streamCancel) {
 	var token uint64
-	var leased *C.NetOrgClient
+	var leased *nodeCanceller
 	if err := c.withHandle(func(h *C.NetOrgClient) {
 		token = uint64(C.net_org_reserve_cancel_token(h))
 		if token != 0 {
 			c.leases.acquire()
-			leased = h
+			leased = c.canceller
 		}
 	}); err != nil || token == 0 {
 		return 0, nil
 	}
 	return token, newStreamCancel(func() {
-		C.net_org_cancel_call(leased, C.uint64_t(token))
+		leased.cancel(token)
 	}, c.leases)
 }
 
