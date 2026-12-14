@@ -51989,6 +51989,26 @@ impl MeshNode {
         let stream_id = next_transfer_stream_id_to(self.node_id(), holder);
         let (tx, rx) = tokio::sync::oneshot::channel();
         engine.register_pending(stream_id, holder, hash, tx);
+        // BLOB-02: the registration is owned by this call however it
+        // ends. Cleanup used to run only in the result and timeout arms,
+        // so a caller that dropped the future (discovery's 10 s probe
+        // timeout, shorter than the 15 s idle timeout, or any
+        // application timeout) left the pending buffer, its sender and
+        // the receive stream behind with nothing polling their timeout.
+        // Cancelling is idempotent and a no-op once the transfer settled.
+        struct PendingFetch<'a> {
+            engine: &'a super::dataforts::blob::transfer::BlobTransferEngine,
+            stream_id: u64,
+        }
+        impl Drop for PendingFetch<'_> {
+            fn drop(&mut self) {
+                self.engine.cancel_pending(self.stream_id);
+            }
+        }
+        let _pending = PendingFetch {
+            engine: &engine,
+            stream_id,
+        };
 
         // Open the receive stream RELIABLE up front so it tracks SACK and
         // NACKs lost sequences. The holder sends RELIABLE data; the
