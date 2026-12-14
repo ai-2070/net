@@ -3206,24 +3206,35 @@ impl CapabilityFilter {
         }
 
         // Remaining predicates need the model projection — decode lazily.
-        if self.min_context_length.is_some() || !self.require_modalities.is_empty() {
-            let views = caps.views();
+        self.passes_model_predicates(caps)
+    }
 
-            if let Some(min_ctx) = self.min_context_length {
-                let has_sufficient = views.models().iter().any(|m| m.context_length >= min_ctx);
-                if !has_sufficient {
-                    return false;
-                }
+    /// Whether `caps` satisfies the predicates that need the decoded
+    /// model projection: [`Self::min_context_length`] and
+    /// [`Self::require_modalities`]. `true` when neither is set.
+    ///
+    /// Shared with the fold-backed discovery path, which evaluates them
+    /// against the canonical model tags a fold entry keeps (DISC-02).
+    pub(crate) fn passes_model_predicates(&self, caps: &CapabilitySet) -> bool {
+        if self.min_context_length.is_none() && self.require_modalities.is_empty() {
+            return true;
+        }
+        let views = caps.views();
+
+        if let Some(min_ctx) = self.min_context_length {
+            let has_sufficient = views.models().iter().any(|m| m.context_length >= min_ctx);
+            if !has_sufficient {
+                return false;
             }
+        }
 
-            for modality in &self.require_modalities {
-                let has_modality = views
-                    .models()
-                    .iter()
-                    .any(|m| m.modalities.contains(modality));
-                if !has_modality {
-                    return false;
-                }
+        for modality in &self.require_modalities {
+            let has_modality = views
+                .models()
+                .iter()
+                .any(|m| m.modalities.contains(modality));
+            if !has_modality {
+                return false;
             }
         }
 
