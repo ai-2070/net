@@ -761,21 +761,24 @@ fn py_field_names<'a>(props: impl Iterator<Item = &'a str>) -> Vec<(String, Opti
     out.into_iter().flatten().collect()
 }
 
-/// Map a schema property name to a `(safe_attr, alias_if_changed)`. Invalid
-/// identifiers / Python keywords get a sanitized attr + the original kept as
-/// a Pydantic `alias`.
+/// Map a schema property name to a `(safe_attr, alias_if_changed)`. A name
+/// that is not a safe Pydantic field attribute gets a sanitized attribute
+/// and keeps the original as the `Field(alias=…)`.
+///
+/// A valid Python identifier is not enough. Pydantic treats a leading
+/// underscore as a private attribute (not a field, so `_id` would vanish
+/// from the wire), `model_config` and the other `BaseModel` attributes
+/// collide with the model's own API, and an optional field named after a
+/// type its annotation uses (`str: str | None = None`) shadows that type
+/// when the annotation is evaluated.
 fn py_field_name(name: &str) -> (String, Option<String>) {
-    let valid = !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_py_keyword(name);
-    if valid {
+    let identifier = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if identifier && !is_py_keyword(name) && !name.starts_with("model_") && !is_reserved_attr(name)
+    {
         return (name.to_string(), None);
     }
-    let mut safe: String = name
+    let sanitized: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -785,13 +788,50 @@ fn py_field_name(name: &str) -> (String, Option<String>) {
             }
         })
         .collect();
-    if safe.chars().next().is_none_or(|c| c.is_ascii_digit()) {
-        safe.insert(0, '_');
+    let mut safe = match sanitized.trim_start_matches('_') {
+        "" => "field".to_string(),
+        rest => rest.to_string(),
+    };
+    if safe.starts_with(|c: char| c.is_ascii_digit()) || safe.starts_with("model_") {
+        safe.insert_str(0, "field_");
     }
-    if is_py_keyword(&safe) {
+    if is_py_keyword(&safe) || is_reserved_attr(&safe) {
         safe.push('_');
     }
     (safe, Some(name.to_string()))
+}
+
+/// Attribute names a generated model field may not take: every public
+/// `BaseModel` attribute (Pydantic v2, including the deprecated v1 API
+/// still present on the class), and the names generated annotations
+/// refer to.
+fn is_reserved_attr(s: &str) -> bool {
+    matches!(
+        s,
+        "construct"
+            | "copy"
+            | "dict"
+            | "from_orm"
+            | "json"
+            | "parse_file"
+            | "parse_obj"
+            | "parse_raw"
+            | "schema"
+            | "schema_json"
+            | "update_forward_refs"
+            | "validate"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "list"
+            | "tuple"
+            | "Any"
+            | "Literal"
+            | "BaseModel"
+            | "ConfigDict"
+            | "Field"
+    )
 }
 
 fn is_py_keyword(s: &str) -> bool {
@@ -1091,6 +1131,28 @@ mod tests {
                 ("class_".to_string(), None),
                 ("x".to_string(), None),
             ]
+        );
+    }
+
+    #[test]
+    fn private_and_model_reserved_names_get_public_attributes() {
+        // TG-05: `_id` passed the identifier check and became a Pydantic
+        // private attribute; `model_config` collided with the model's own
+        // configuration.
+        assert_eq!(py_field_name("_id"), ("id".into(), Some("_id".into())));
+        assert_eq!(
+            py_field_name("model_config"),
+            ("field_model_config".into(), Some("model_config".into()))
+        );
+        assert_eq!(py_field_name("json"), ("json_".into(), Some("json".into())));
+        assert_eq!(py_field_name("str"), ("str_".into(), Some("str".into())));
+        assert_eq!(py_field_name("3d"), ("field_3d".into(), Some("3d".into())));
+        assert_eq!(py_field_name("__"), ("field".into(), Some("__".into())));
+        assert_eq!(py_field_name("query"), ("query".into(), None));
+        // `_id` and a literal `id` still get distinct attributes.
+        assert_eq!(
+            py_field_names(["_id", "id"].into_iter()),
+            vec![("id_2".into(), Some("_id".into())), ("id".into(), None)]
         );
     }
 

@@ -315,11 +315,14 @@ def call(helper, request, reply=None):
     return mesh.sent, result
 "#;
 
-/// Run `PROBE_PRELUDE` + `body` in `work`; panic with its output on failure.
+/// Run `PROBE_PRELUDE` + `body` in `work`, with Python `UserWarning`s as
+/// errors; panic with its output on failure.
 fn probe(py: &str, work: &Path, body: &str) {
     let script = format!("{PROBE_PRELUDE}\n{body}\n");
     let out = Command::new(py)
-        .args(["-c", &script])
+        // A Pydantic UserWarning on import (a field shadowing a `BaseModel`
+        // attribute, a protected namespace) is a generator defect too.
+        .args(["-W", "error::UserWarning", "-c", &script])
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .current_dir(work)
         .output()
@@ -488,6 +491,38 @@ request = TgFourRequest.model_validate(wire)
 sent, reply = call(call_tg_four, request, wire)
 assert sent == wire, sent
 assert reply.model_dump(by_alias=True) == wire, reply
+"#,
+    );
+}
+
+/// TG-05: valid identifiers Pydantic cannot use as field names. `_id`
+/// (a private attribute, not a field), `model_config` (the model's own
+/// configuration), `json` (a `BaseModel` method) and an optional `str`
+/// (which shadows the `str` in its own annotation) all round-trip under
+/// their wire names. Before the fix `_id` was silently dropped and
+/// `model_config` broke the class.
+#[test]
+fn pydantic_reserved_property_names_round_trip() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r#"{"type":"object","properties":{
+        "_id":{"type":"string"},"model_config":{"type":"string"},
+        "json":{"type":"integer"},"str":{"type":"string"},"3d":{"type":"boolean"}
+    },"required":["_id","model_config","json","3d"]}"#;
+    let work = generate_package(json!([descriptor("tg/five", input, Some(input))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_five import TgFiveRequest, call_tg_five
+wire = {"_id": "i", "model_config": "m", "json": 1, "str": "s", "3d": True}
+request = TgFiveRequest.model_validate(wire)
+sent, reply = call(call_tg_five, request, wire)
+assert sent == wire, sent
+assert reply.model_dump(by_alias=True) == wire, reply
+TgFiveRequest.model_validate({k: v for k, v in wire.items() if k != "str"})
 "#,
     );
 }
