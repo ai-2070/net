@@ -14,8 +14,9 @@
 //! snow uses. `tests::narrow_and_default_resolvers_interoperate` runs a
 //! handshake with one resolver on each side.
 //!
-//! Only the ESP-IDF build selects it (see [`noise_builder`]); every
-//! other target keeps `Builder::new`.
+//! The size-constrained builds select it (see [`noise_builder`]):
+//! ESP-IDF firmware and the wasm32 browser bundle. Native builds keep
+//! `Builder::new`; a few KiB of dead code does not matter there.
 
 use blake2::{Blake2s256, Digest};
 use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
@@ -82,13 +83,13 @@ impl Hash for HashBlake2s {
 }
 
 /// The handshake builder for this target: [`NarrowResolver`] on
-/// ESP-IDF, snow's default everywhere else.
+/// ESP-IDF and wasm32, snow's default on native targets.
 pub fn noise_builder<'b>(params: NoiseParams) -> Builder<'b> {
-    #[cfg(target_os = "espidf")]
+    #[cfg(any(target_os = "espidf", target_arch = "wasm32"))]
     {
         Builder::with_resolver(params, Box::new(NarrowResolver))
     }
-    #[cfg(not(target_os = "espidf"))]
+    #[cfg(not(any(target_os = "espidf", target_arch = "wasm32")))]
     {
         Builder::new(params)
     }

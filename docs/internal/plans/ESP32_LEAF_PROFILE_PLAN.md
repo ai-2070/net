@@ -28,7 +28,7 @@ Everything device-specific is opt-in, so native and browser builds are unchanged
 |---|---|---|
 | `cfg(target_os = "espidf")` | `wire/Cargo.toml`, `wire/src/aead.rs` | Pure-Rust packet encryption (RustCrypto `chacha20poly1305`), as on wasm. snow is limited to the algorithms the handshake uses. The clock stays `std::time`. |
 | `cfg(not(target_has_atomic = "64"))` | `wire/src/atomic64.rs` | `AtomicU64` from `portable-atomic`'s lock-based fallback, plus the `update` method `core` has and it lacks. |
-| `cfg(target_os = "espidf")` | `wire/src/noise_resolver.rs` | `NarrowResolver`, which offers BLAKE2s only, so snow cannot link BLAKE2b. |
+| `cfg(any(target_os = "espidf", target_arch = "wasm32"))` | `wire/src/noise_resolver.rs` | `NarrowResolver`, which offers BLAKE2s only, so snow cannot link BLAKE2b. The browser build uses it too (decision 1). |
 | `precomputed-tables` (default on) | leaf | curve25519-dalek's basepoint tables. Firmware turns default features off to drop them. |
 | `compact-collections` | leaf | `collections::{Map, Set}` become vector-backed instead of hashed. |
 | `compact-buffers` | wire, forwarded by the leaf | 1.5 KiB initial packet buffer, one pre-warmed builder per session, four `DashMap` shards. |
@@ -43,6 +43,15 @@ net-mesh-leaf = { version = "…", default-features = false, features = ["embedd
 ### Decisions for the owner
 
 1. **Use `NarrowResolver` on wasm32 too?** It would take about 20 KiB off the browser bundle. The handshake is the same, and `noise_resolver::tests::narrow_and_default_resolvers_interoperate` runs it against snow's default resolver in both directions. **Recommendation: yes, once the browser test runner has been run against it.** It is ESP-IDF-only today because that runner was not run.
+   **Decided 2026-12-14: yes, done.** `noise_builder` now selects it on `target_arch = "wasm32"` as well. The browser runner was run first, as CI runs it (`wasm-bindgen-test-runner` 0.2.130, headless Chrome 158 with a matching chromedriver, `--features mock-control-plane`). Results:
+   - `wasm_leaf`: 16 passed (floor 16).
+   - `wasm_anchorless`: 2 passed (floor 2). This is a direct browser-to-browser session with a Noise handshake and an nRPC call.
+   - `wasm_leader`: 41 passed (floor 41).
+   - `wasm_rtc_conservation`: 2 passed (floor 2).
+   - Leaf wasm lib: 33 passed (floor 13).
+   - `net-mesh-wire`'s wasm tests (Node): 3/3, including `routed_round_trip_runs_on_wasm`.
+
+   Size, release `net_leaf.wasm` before `wasm-bindgen`: −35 132 B raw, −9 733 B gzipped (2 179 842 → 2 144 710 B).
 2. **Pre-warm one builder per session in the browser as well (`POOL_SIZE` 1)?** **Recommendation: no.** The browser is not short of memory, and the current value was chosen deliberately (comment at `leaf/src/session.rs:46`).
 
 ## The slices
