@@ -255,9 +255,9 @@ function mesh() {
               return new Promise<void>(() => {});
             }
             if (permanentTo.has(`${self}->${target}`)) {
-              // NOT a stale handle: the leaf's own wording for a
-              // permanent refusal, which a new stream cannot repair.
-              throw new Error('event too large: 9000 bytes exceeds the 8104 ceiling');
+              // NOT a stale handle: the session is gone, in the leaf's own
+              // wording, which a new stream on it cannot repair.
+              throw new Error(`session: no session with 0x${target}`);
             }
             if (stale.get(self) === generation) {
               // The real refusal's shape: the leaf rejects a stream
@@ -1281,8 +1281,9 @@ describe('an action round trip', () => {
     await flush(20);
     expect(ready).toBe(false);
 
-    // Explicit recovery: the caller reconnects, and only then is the
-    // view current and an input admitted again.
+    // Explicit recovery: the caller reconnects rather than waiting for
+    // the replica's own clock (below), and only once the resume installs
+    // is the view current and an input admitted again.
     net.repair(CALLER_NODE);
     await joined.reconnect();
     await joined.ready();
@@ -1299,10 +1300,66 @@ describe('an action round trip', () => {
     await joined.ready();
     net.failPermanently(CALLER_NODE, HOST_NODE);
 
-    await expect(joined.act('fire', { power: 1 })).rejects.toThrow('event too large');
+    await expect(joined.act('fire', { power: 1 })).rejects.toThrow('no session with');
 
     expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
     expect(joined.input('helm', { heading: 1 })).toEqual({ type: 'dropped', reason: 'not-ready' });
+    await joined.close();
+  });
+
+  it('heals a severed view on its own clock while the host is alive (STORE-14 review)', async () => {
+    // One send fails once — the session dropped and came back — while the
+    // host keeps committing. Nothing in a game calls `reconnect()`, and
+    // the keep-alives keep the lease, so no `closed` rejoin comes either:
+    // the replica's own clock is the only thing left to recover it.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    expect(joined.getStatus()).toMatchObject({ phase: 'reconnecting', stale: true });
+    net.repair(CALLER_NODE);
+
+    host.setState({ ...host.getState(), hull: 4 });
+    await flush(20);
+    // Severed, so the delta is not applied over a view it may have gaps in.
+    expect(joined.getState().hull).toBe(FULL.hull);
+
+    time.advance(11_000);
+    await flush(40);
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+    expect(joined.getState().hull).toBe(4);
+    // The same handle, resynchronized: no fresh join, nothing replayed.
+    expect(net.joins(HOST_NODE)).toHaveLength(1);
+    expect(host.counts().handles).toBe(1);
+    expect(net.kinds(HOST_NODE).filter(kind => kind === 'in')).toHaveLength(0);
+    // And the view is live again: later commits arrive as deltas.
+    host.setState({ ...host.getState(), hull: 3 });
+    await flush(20);
+    expect(joined.getState().hull).toBe(3);
+    expect(joined.input('helm', { heading: 9 }).type).toBe('queued');
+    await joined.close();
+  });
+
+  it('ends a severed replica with a typed timeout when nothing ever answers (STORE-14 review)', async () => {
+    // The other side of self-healing: a host that is really gone gets
+    // the same bounded ladder as an unanswered join, not endless asking.
+    const { net, time, joined } = wired();
+    await joined.ready();
+    net.failPermanently(CALLER_NODE, HOST_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+
+    for (let i = 0; i < 6; i += 1) {
+      time.advance(11_000);
+      await flush(20);
+    }
+
+    expect(joined.getStatus()).toMatchObject({ phase: 'failed', error: { code: 'timeout' } });
+    const ready = joined.ready();
+    time.advance(1_000);
+    await expect(ready).rejects.toMatchObject({ code: 'timeout' });
     await joined.close();
   });
 });

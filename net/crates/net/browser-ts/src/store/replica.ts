@@ -148,12 +148,21 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
    *
    * `tick` reads it only for a state with no open assembly, and every
    * path into `joining` or `installing` that asks for something stamps
-   * it on entry, so a stale value cannot be read. It is cleared where
-   * nothing was asked and nothing may be re-asked on the deadline's
-   * own initiative: the ladder's terminal, and {@link sever}.
+   * it on entry, so a stale value cannot be read. {@link sever} stamps
+   * it too, though nothing was asked: its deadline is when the severed
+   * replica asks. It is cleared where nothing may be re-asked on the
+   * deadline's own initiative: the ladder's terminal.
    */
   #askedAt: number | null = null;
   #reasks = 0;
+  /**
+   * A failed send took this replica out of `ready`, and nothing has
+   * been asked since (STORE-14): `installing` with no transition in
+   * flight. The first `tick` past the deadline asks for the view again,
+   * and an equal `setAudience` has nothing to wait for. Cleared by
+   * every request that takes the slot, and by every terminal.
+   */
+  #severed = false;
   /**
    * Bumped by every caller-initiated transition.
    *
@@ -313,6 +322,7 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     }
 
     this.#desired = next;
+    this.#severed = false;
     const h = this.#handle;
     // Immediately, whatever the owner later says.
     this.#retireAssembly();
@@ -374,6 +384,7 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     // and its ledger were discarded, or an exhausted ladder fenced it.
     this.#askedAt = this.deps.now();
     this.#reasks = 0;
+    this.#severed = false;
     this.#state = 'installing';
     this.deps.core.setStatus({ phase: 'reconnecting', stale: this.#published() });
     return [
@@ -401,16 +412,29 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
    * recovery clock does not run while `ready`. Now the view is RETAINED
    * and marked stale (`reconnecting`, the same reading a lost session
    * gives), and the replica stops being `ready`, which is what fences
-   * inputs and holds `ready()`. Nothing is re-sent on its own: recovery
-   * is the caller's `reconnect()` (or a fresh transition), so no
-   * ambiguous request is replayed. A replica mid-transition is left
-   * alone; its own re-ask ladder already ends in an answer.
+   * inputs and holds `ready()`.
+   *
+   * And the recovery clock starts. One failed send is not proof the
+   * host is gone — the session may come back, and the host may be
+   * committing all along — while a severed replica drops every delta
+   * and every unsolicited refresh. Waiting for the caller's
+   * `reconnect()` left the view stale for good under a live host,
+   * because the keep-alives kept the lease (so no `closed` rejoin came)
+   * and nothing in a game calls `reconnect()` on its own. So one
+   * {@link ASSEMBLY_DEADLINE_MS} after the failure, `tick` asks for the
+   * view again: a `resync` on the handle it holds, never a replay of
+   * the frame that failed, so nothing ambiguous is re-sent. An
+   * unanswered resync climbs the re-ask ladder like any other
+   * transition, to the same typed terminal. A replica mid-transition is
+   * left alone; its own ladder already ends in an answer.
    */
   sever(error: StoreError | null = null): void {
     if (this.#state !== 'ready') return;
     this.#state = 'installing';
     this.#slot = null;
-    this.#askedAt = null;
+    this.#severed = true;
+    this.#askedAt = this.deps.now();
+    this.#reasks = 0;
     this.deps.core.setStatus({ phase: 'reconnecting', stale: this.#published(), error });
   }
 
@@ -488,6 +512,13 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     // manifest that would have opened one never arrived.
     if (this.#askedAt === null || now - this.#askedAt < ASSEMBLY_DEADLINE_MS) return [];
     if (this.#state !== 'joining' && this.#state !== 'installing') return [];
+    if (this.#severed) {
+      // A failed send took this replica out of `ready` and nothing has
+      // been asked since (STORE-14). Its handle may well be live — the
+      // keep-alives went on — so the first ask keeps it: a resync, not
+      // a join. If that goes unanswered, the ladder below takes over.
+      return this.#resync('severed');
+    }
     if (this.#reasks >= MAX_JOIN_REASKS) {
       // Asked and re-asked, and nothing answered. The caller gets a
       // terminal answer rather than more silence: `#clearView` is
@@ -526,6 +557,7 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     this.#epoch += 1;
     this.#retireAssembly();
     this.#slot = null;
+    this.#severed = false;
     this.#state = 'fenced';
     // Recovery knowledge from a cancelled epoch must never make the
     // next installation ask for work the caller cancelled. `join`
@@ -770,6 +802,7 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     // survives, and the caller's next request lifts the fence.
     this.#retireAssembly();
     this.#slot = null;
+    this.#severed = false;
     this.#state = 'fenced';
     this.#clearView('failed', new StoreError(code, `the request was refused: ${code}`));
     return { out: [], dropped: `refused-${code}` };
@@ -792,6 +825,7 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     const q = this.deps.newQ();
     this.#slot = q;
     this.#askedAt = this.deps.now();
+    this.#severed = false;
     this.#state = 'installing';
     this.#skipped = null;
     this.#behind = false;
@@ -845,6 +879,7 @@ export class StoreReplica<S extends object, A extends ActionSpec, I extends Inpu
     this.#skipped = null;
     this.#behind = false;
     this.#slot = null;
+    this.#severed = false;
   }
 
   #retireAssembly(): void {

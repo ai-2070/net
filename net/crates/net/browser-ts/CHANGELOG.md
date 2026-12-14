@@ -43,10 +43,15 @@ the README on why it is a sibling package rather than a sub-path.
   transport cannot carry a replica's frame (an input, a keep-alive, an
   action), a `ready` replica keeps its last state but reports
   `{ phase: 'reconnecting', stale: true }` with the transport error, drops
-  inputs as `not-ready` and holds `ready()` until `reconnect()` installs
-  a fresh view. Nothing is re-sent on its own. Before, a host that
-  vanished without a goodbye left the replica `ready` and not stale for
-  good.
+  inputs as `not-ready` and holds `ready()` until a fresh view is
+  installed. Ten seconds after the failure the replica asks for one
+  itself (a resync on the handle it holds), so a host that is still
+  there brings the view back without the page doing anything;
+  `reconnect()` asks at once. An unanswered ask is re-asked like an
+  unanswered join, and a host that never answers ends the replica
+  `failed` with a `timeout` error. The frame that failed is never re-sent.
+  Before, a host that vanished without a goodbye left the replica
+  `ready` and not stale for good.
 - **A failed `hostStore` no longer keeps its name.** When construction
   threw (say, an initial state the validator refuses), the store's name
   stayed taken on that transport, and a corrected retry was refused as
