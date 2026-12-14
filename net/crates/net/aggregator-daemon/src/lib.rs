@@ -604,6 +604,7 @@ pub async fn boot(cli: Cli) -> Result<BootedDaemon, DaemonError> {
     // One source subnet per daemon (D0). Also normalizes every group's
     // and template's `source_subnet` to it.
     let scope = scope::resolve(&mut config)?;
+    check_unique_template_names(&config.templates)?;
 
     // Boot the MeshNode, install the registry, expose the RPC
     // service. Order matters: `set_aggregator_registry` and
@@ -855,6 +856,26 @@ fn check_known_fold_kind(kind: u16, name: &str) -> Result<(), DaemonError> {
             ),
         }),
     }
+}
+
+/// Refuse two `[[template]]` blocks with one name.
+///
+/// BUG_AUDIT_2026_11_14 AGDA-04: the config contract requires unique
+/// names, but each template was validated on its own and the index
+/// (`build_template_index`) silently kept the last of a duplicate pair,
+/// so the first definition was unreachable by Spawn and Scale with no
+/// diagnostic.
+fn check_unique_template_names(templates: &[TemplateConfig]) -> Result<(), DaemonError> {
+    for (i, tpl) in templates.iter().enumerate() {
+        if templates[..i].iter().any(|t| t.name == tpl.name) {
+            return Err(DaemonError::AggregatorConfig {
+                name: tpl.name.clone(),
+                error: "two [[template]] blocks share this name; template names must be unique"
+                    .into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a fold-kind list that names a kind twice.
@@ -1696,6 +1717,28 @@ psk_hex = \"{SENTINEL}\" trailing
             AggregatorSpec::from_group(&group(vec![1, 1]), global_scope()),
             Err(DaemonError::AggregatorConfig { .. })
         ));
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-04: two templates with one name are
+    /// refused instead of the last silently replacing the first.
+    #[test]
+    fn duplicate_template_names_are_refused() {
+        let tpl = |kind: u16| TemplateConfig {
+            name: "primary".into(),
+            source_subnet: String::new(),
+            fold_kinds: vec![kind],
+            summary_interval_ms: 50,
+        };
+        match check_unique_template_names(&[tpl(1), tpl(3)]) {
+            Err(DaemonError::AggregatorConfig { name, error }) => {
+                assert_eq!(name, "primary");
+                assert!(error.contains("unique"), "msg was: {error}");
+            }
+            other => panic!("expected AggregatorConfig, got {other:?}"),
+        }
+        let mut other = tpl(3);
+        other.name = "secondary".into();
+        assert!(check_unique_template_names(&[tpl(1), other]).is_ok());
     }
 
     #[tokio::test]
