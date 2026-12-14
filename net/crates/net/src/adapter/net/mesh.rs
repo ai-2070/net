@@ -2666,6 +2666,10 @@ struct DispatchCtx {
     router: Arc<NetRouter>,
     failure_detector: Arc<FailureDetector>,
     inbound: InboundQueues,
+    /// The node's shutdown flag. The routed responder reads it under the
+    /// peer's `peers` entry guard and installs nothing once it is set
+    /// (NHS-05; see `MeshNode::install_peer_locked`).
+    shutdown: Arc<AtomicBool>,
     /// Cleared when a routed rotation replaces a peer's session.
     #[cfg(feature = "cortex")]
     reply_cache: PeerReplyCache,
@@ -27528,7 +27532,12 @@ impl MeshNode {
         // `peer_addr` itself, so the address is its own and the
         // session is an authenticated adjacency.
         let peer_addr = PeerAddr::Udp(peer_addr);
-        self.install_direct(peer_node_id, peer_addr, keys, Some(handshake_hash), None);
+        let outcome =
+            self.install_direct(peer_node_id, peer_addr, keys, Some(handshake_hash), None);
+        if !outcome.owned {
+            // Unconditional, so only shutdown refuses it (NHS-05).
+            return Err(self.install_refused());
+        }
         self.note_peer_flags(peer_node_id, session_id, peer_flags);
 
         // Direct-handshake-only post-install wiring. Routed
@@ -28092,6 +28101,21 @@ impl MeshNode {
         &self.rtc_install_pause
     }
 
+    /// The error for a handshake whose session install was refused.
+    ///
+    /// An install with no expectation about the incumbent is refused only
+    /// by shutdown (NHS-05): the handshake completed, but the node it
+    /// would join has been torn down, so the caller must not see success.
+    fn install_refused(&self) -> AdapterError {
+        if self.is_shutdown() {
+            AdapterError::Connection(
+                "the node shut down before the handshake's session could be installed".into(),
+            )
+        } else {
+            AdapterError::Connection("the session install lost to a newer incarnation".into())
+        }
+    }
+
     /// Record what the peer said about itself in the handshake that
     /// created its session `session_id` (NHS-02): whether it answers
     /// incumbency probes. A no-op when that session is no longer the one
@@ -28378,6 +28402,17 @@ impl MeshNode {
         // index) and bail, so a lost upgrade leaves the working
         // session untouched.
         let displaced: Option<PeerInfo> = match self.peers.entry(peer_node_id) {
+            // NHS-05: a node that has shut down publishes no session. A
+            // handshake that completed while shutdown ran (its future
+            // paused between the reply and this install) used to publish
+            // a fresh, unretired session after teardown and report
+            // success. The flag is read under the entry's shard lock, and
+            // shutdown raises it before its retirement sweep reads every
+            // shard: an install that takes the lock first is swept, and
+            // one that takes it after the sweep's read sees the flag.
+            _ if self.shutdown.load(Ordering::Acquire) => {
+                return PeerTransitionOutcome::lost();
+            }
             Entry::Occupied(mut occ) => {
                 match expectation {
                     // H2: `Absent` is a real expectation, not the
@@ -28730,16 +28765,18 @@ impl MeshNode {
         let peer_addr = peer_endpoint
             .udp()
             .ok_or_else(|| AdapterError::Connection("accept: peer is not a UDP endpoint".into()))?;
-        let session_id = self
-            .install_direct(
-                peer_node_id,
-                peer_endpoint,
-                keys,
-                Some(handshake_hash),
-                None,
-            )
-            .session_id
-            .unwrap_or_default();
+        let outcome = self.install_direct(
+            peer_node_id,
+            peer_endpoint,
+            keys,
+            Some(handshake_hash),
+            None,
+        );
+        if !outcome.owned {
+            // Unconditional, so only shutdown refuses it (NHS-05).
+            return Err(self.install_refused());
+        }
+        let session_id = outcome.session_id.unwrap_or_default();
         self.note_peer_flags(peer_node_id, session_id, peer_flags);
 
         let peer_graph_id = node_id_to_graph_id(peer_node_id);
@@ -30605,6 +30642,7 @@ impl MeshNode {
     fn dispatch_ctx(&self) -> DispatchCtx {
         DispatchCtx {
             local_node_id: self.node_id,
+            shutdown: self.shutdown.clone(),
             peers: self.peers.clone(),
             addr_to_node: self.addr_to_node.clone(),
             peer_addrs: self.peer_addrs.clone(),
@@ -33649,6 +33687,16 @@ impl MeshNode {
             || {
                 let committed = ctx.peer_transitions.with(peer_node_id, || {
                     let registered: Option<u64> = match ctx.peers.entry(peer_node_id) {
+                        // NHS-05: a node that has shut down publishes no
+                        // session, read under the entry guard as
+                        // `install_peer_locked` does. No msg2 goes out.
+                        _ if ctx.shutdown.load(std::sync::atomic::Ordering::Acquire) => {
+                            tracing::debug!(
+                                peer_node_id,
+                                "routed handshake: the node has shut down; not installing"
+                            );
+                            None
+                        }
                         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
                             // NHS-02: does the msg1 prove it comes from
                             // the holder of the session it would replace?
@@ -56107,7 +56155,7 @@ impl MeshNode {
         // failure_detector / announcement push — see `connect`'s wiring
         // for the direct-handshake-only bookkeeping.
         let session_id = keys.session_id;
-        self.install_routed(
+        let outcome = self.install_routed(
             dest_node_id,
             via,
             keys,
@@ -56115,6 +56163,10 @@ impl MeshNode {
             None,
             hops > 0,
         );
+        if !outcome.owned {
+            // Unconditional, so only shutdown refuses it (NHS-05).
+            return Err(self.install_refused());
+        }
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
         // A peer behind a BLIND relay learns this node's own announcement
         // (its direct hint included) now rather than at the next
@@ -56267,8 +56319,16 @@ impl MeshNode {
                 hops > 0,
             )
         };
+        if !outcome.owned {
+            // A lost compare-and-swap is `Ok(false)`, as before; a node
+            // that shut down meanwhile is an error (NHS-05).
+            if self.is_shutdown() {
+                return Err(self.install_refused());
+            }
+            return Ok(false);
+        }
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
-        Ok(outcome.owned)
+        Ok(true)
     }
 
     // ── Background direct-path upgrade (Stage 3) ─────────────────────────
@@ -58338,6 +58398,12 @@ impl Adapter for MeshNode {
         // flag is not that predicate: see
         // `retire_session_receive_lifetime` for why the two are
         // separate.
+        //
+        // NHS-05: the sweep is also the barrier against a concurrent
+        // install. The flag rose above, before this loop reads any
+        // `peers` shard, and every install reads it under its entry's
+        // shard lock: one that locked first is retired here, one that
+        // locks after sees the flag and installs nothing.
         for entry in self.peers.iter() {
             entry.value().session.retire_receive_lifetime();
             entry.value().session.deactivate();
@@ -64245,6 +64311,124 @@ mod routed_handshake_pending_tests {
             matches!(c_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
             "C's result channel must stay open"
         );
+    }
+}
+
+#[cfg(test)]
+mod shutdown_install_tests {
+    //! NHS-05: a handshake that completes after its node shut down
+    //! publishes no session and does not report success.
+    use super::super::handshake_payload::encode_routed_msg1;
+    use super::*;
+    use crate::adapter::Adapter;
+    use std::net::SocketAddr;
+
+    const PSK: [u8; 32] = [0x6Fu8; 32];
+
+    async fn node() -> Arc<MeshNode> {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        Arc::new(
+            MeshNode::new(EntityKeypair::generate(), MeshNodeConfig::new(addr, PSK))
+                .await
+                .expect("MeshNode::new"),
+        )
+    }
+
+    /// The audit's schedule: `connect` has sent msg1 and is waiting for
+    /// msg2 when another task completes `shutdown`. The reply then
+    /// arrives, and the connect used to install a fresh, unretired
+    /// session on the torn-down node and return `Ok`.
+    #[tokio::test]
+    async fn a_connect_that_completes_after_shutdown_installs_nothing() {
+        let a = node().await;
+        let b = node().await;
+        let (b_addr, b_pub, b_id, a_id) =
+            (b.local_addr(), *b.public_key(), b.node_id(), a.node_id());
+
+        let connecting = tokio::spawn({
+            let a = Arc::clone(&a);
+            async move { a.connect(b_addr, &b_pub, b_id).await }
+        });
+        // msg1 is out (B's socket queues it); A waits for the reply.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!connecting.is_finished(), "the premise: A is waiting");
+        a.shutdown().await.expect("shutdown");
+
+        // B answers now; A's connect resumes past the shutdown.
+        b.accept(a_id).await.expect("B accepts");
+        let connected = tokio::time::timeout(Duration::from_secs(10), connecting)
+            .await
+            .expect("the connect finishes")
+            .expect("the connect task ran");
+        assert!(
+            connected.is_err(),
+            "a connect completed after shutdown reported success"
+        );
+        assert!(
+            a.peers.get(&b_id).is_none(),
+            "a session was published on a node that has shut down"
+        );
+    }
+
+    /// The same barrier on the direct install itself, and on the routed
+    /// responder's commit, which installs from the receive path.
+    #[tokio::test]
+    async fn no_install_path_publishes_a_session_after_shutdown() {
+        let n = node().await;
+        let ctx = n.dispatch_ctx();
+        n.shutdown().await.expect("shutdown");
+
+        let peer = 0x0B11_C000_0000_0002u64;
+        let (keys, _) = make_keys();
+        let outcome = n.install_direct(
+            peer,
+            PeerAddr::Udp("127.0.0.1:9".parse().unwrap()),
+            keys,
+            None,
+            None,
+        );
+        assert!(!outcome.owned);
+        assert!(
+            n.peers.get(&peer).is_none(),
+            "a direct install after shutdown"
+        );
+
+        // A routed msg1 for a peer with no session: a first install.
+        let routed = 0x0B11_C000_0000_0003u64;
+        let prologue = handshake_prologue(routing_id(routed), routing_id(n.node_id));
+        let mut noise =
+            NoiseHandshake::initiator_with_prologue(&PSK, &ctx.static_keypair.public, &prologue)
+                .unwrap();
+        let msg1 = noise
+            .write_message(&encode_routed_msg1(routed, None))
+            .unwrap();
+        let source = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
+        let mut builder = PacketBuilder::new(&[0u8; 32], 0);
+        let parsed = ParsedPacket::parse(builder.build_handshake(&msg1), source)
+            .expect("handshake packet parses");
+        let header = RoutingHeader::new(n.node_id, routed as u32, DEFAULT_HANDSHAKE_TTL);
+        MeshNode::handle_routed_handshake(&parsed, &header, source, &ctx);
+        assert!(
+            n.peers.get(&routed).is_none(),
+            "a routed responder install after shutdown"
+        );
+    }
+
+    fn make_keys() -> (
+        crate::adapter::net::crypto::SessionKeys,
+        crate::adapter::net::crypto::SessionKeys,
+    ) {
+        let responder_kp = StaticKeypair::generate();
+        let mut initiator = NoiseHandshake::initiator(&PSK, &responder_kp.public).unwrap();
+        let mut responder = NoiseHandshake::responder(&PSK, &responder_kp).unwrap();
+        let msg1 = initiator.write_message(&[]).unwrap();
+        responder.read_message(&msg1).unwrap();
+        let msg2 = responder.write_message(&[]).unwrap();
+        initiator.read_message(&msg2).unwrap();
+        (
+            initiator.into_session_keys().unwrap(),
+            responder.into_session_keys().unwrap(),
+        )
     }
 }
 
