@@ -46307,9 +46307,14 @@ impl MeshNode {
                         // increase over a record that had already expired
                         // kept replaying nothing (the record is filtered
                         // as expired) while refusing every fresh,
-                        // lower-numbered announcement.
-                        if held.get().ann.version < held_ann.ann.version
-                            || held.get().ann.is_expired()
+                        // lower-numbered announcement. Only a NEWER one
+                        // by its signed timestamp, though: a delayed,
+                        // superseded announcement with a long ttl is not
+                        // a restart and must not take the slot.
+                        let held_ann_ref = &held.get().ann;
+                        if held_ann_ref.version < held_ann.ann.version
+                            || (held_ann_ref.is_expired()
+                                && held_ann.ann.timestamp_ns > held_ann_ref.timestamp_ns)
                         {
                             held.insert(held_ann);
                         }
@@ -71708,6 +71713,34 @@ mod identity_readiness_tests {
         MeshNode::prune_expired_relay_announcements(&node.relay_announcements);
         assert!(node.relay_announcements.get(&other.node_id()).is_none());
         assert!(node.relay_announcements.get(&peer).is_some());
+
+        // A delayed, superseded announcement — lower version, OLDER
+        // signed timestamp, still within its own long ttl — does not take
+        // the slot from an expired record (review): it is not a restart.
+        let fresh_ts = node
+            .relay_announcements
+            .get(&peer)
+            .map(|h| h.ann.timestamp_ns)
+            .unwrap();
+        if let Some(mut held) = node.relay_announcements.get_mut(&peer) {
+            held.ann.ttl_secs = 1;
+            held.ann.timestamp_ns = fresh_ts.saturating_sub(10_000_000_000);
+        }
+        let mut delayed = CapabilityAnnouncement::new(
+            peer,
+            origin.entity_id().clone(),
+            3,
+            CapabilitySet::new().add_tag("superseded"),
+        )
+        .with_ttl(3_600);
+        delayed.timestamp_ns = fresh_ts.saturating_sub(20_000_000_000);
+        delayed.sign(&origin);
+        MeshNode::handle_capability_announcement(&delayed.to_bytes(), peer, &ctx);
+        assert_eq!(
+            node.relay_announcements.get(&peer).map(|h| h.ann.version),
+            Some(5),
+            "an older announcement is not mistaken for a restart"
+        );
     }
 
     /// DISC-04: an origin that restarts on a new session and re-announces
