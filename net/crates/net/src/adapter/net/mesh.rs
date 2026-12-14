@@ -4973,6 +4973,21 @@ async fn await_punch_observer_outcome(
     }
 }
 
+/// Run one punch train's keep-alive sender and observer to completion,
+/// holding its concurrent-train reservation until BOTH have ended
+/// (NAT-10). The global ceiling counts live trains; the sender is the
+/// half that puts packets on the wire, and it outlives an observer that
+/// a keep-alive or a replacement ends early.
+#[cfg(feature = "nat-traversal")]
+async fn run_punch_train<S, O>(train_slot: Option<TrainSlot>, sender: S, observer: O)
+where
+    S: std::future::Future<Output = ()>,
+    O: std::future::Future<Output = ()>,
+{
+    let _train_slot = train_slot;
+    tokio::join!(sender, observer);
+}
+
 /// RAII single-flight gate over an `AtomicBool`.
 ///
 /// [`SweepGuard::try_enter`] returns `Some(guard)` iff the flag was
@@ -47152,7 +47167,7 @@ impl MeshNode {
             sender_node_id: local_node_id,
             punch_id: 0, // reserved; no generator wiring yet
         });
-        tokio::spawn(async move {
+        let sender = async move {
             let start = tokio::time::Instant::now();
             // Count sends and surface the first error. A train that
             // cannot leave the host (no route inside the namespace,
@@ -47200,19 +47215,14 @@ impl MeshNode {
                     .send_to(&keepalive_payload[..], peer_reflex)
                     .await;
             }
-        });
+        };
 
         // Observer task: waits for the receive loop to fire the
         // oneshot. On success emits the PunchAck; on timeout /
         // cancellation defers to `await_punch_observer_outcome`
         // for cleanup so the map-eviction race against a
         // replacement observer is handled in one place.
-        tokio::spawn(async move {
-            // Hold the concurrent-train slot (if any) for the whole
-            // observer lifetime — it releases on drop when this task
-            // ends, so `concurrent_trains` reflects trains that are
-            // still plausibly live (≤ punch_deadline).
-            let _train_slot = train_slot;
+        let observer = async move {
             // The receive loop only fires this observer for a
             // keep-alive whose `sender_node_id` matches `peer` (the
             // expected id was stored alongside the oneshot at insert
@@ -47272,7 +47282,14 @@ impl MeshNode {
                     tracing::debug!(dest = %coord_addr, error = %e, "rendezvous: ack send to coordinator failed");
                 }
             }
-        });
+        };
+        // Both halves run under ONE owner that holds the concurrent-train
+        // slot until BOTH end (NAT-10). The slot used to live in the
+        // observer task alone, so an early keep-alive (or an observer
+        // replacement) released it while the sender task kept firing to
+        // the deadline, and repeated introductions could stack live send
+        // trains past `punch_trains_concurrent_max`.
+        tokio::spawn(run_punch_train(train_slot, sender, observer));
     }
 
     /// Coordinator-side: forward a `PunchAck` whose `to_peer`
@@ -57466,6 +57483,39 @@ mod punch_observer_tests {
             !survivor.value().1.is_closed(),
             "the live entry is B's, whose receiver is still waiting",
         );
+    }
+
+    /// NAT-10: the concurrent-train slot was held by the observer task
+    /// alone, so an observer that ended early (keep-alive arrived, or
+    /// replaced) released it while the sender kept firing. The slot
+    /// now stays counted until the sender ends too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_train_slot_outlives_an_early_observer_until_the_sender_ends() {
+        use std::sync::atomic::Ordering;
+        let budgets = Arc::new(RendezvousBudgets::default());
+        let slot = budgets.try_train_slot(1).expect("first slot");
+        assert!(budgets.try_train_slot(1).is_none(), "ceiling of one");
+
+        let (stop_sender, sender_stopped) = oneshot::channel::<()>();
+        let train = tokio::spawn(run_punch_train(
+            Some(slot),
+            async move {
+                let _ = sender_stopped.await;
+            },
+            async {},
+        ));
+        // The observer has finished; the sender is still running.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            budgets.concurrent_trains.load(Ordering::Acquire),
+            1,
+            "a live sender keeps its train counted against the ceiling",
+        );
+        assert!(budgets.try_train_slot(1).is_none());
+
+        stop_sender.send(()).unwrap();
+        train.await.unwrap();
+        assert_eq!(budgets.concurrent_trains.load(Ordering::Acquire), 0);
     }
 
     /// Idempotent-by-peer check: after a timeout-eviction,
