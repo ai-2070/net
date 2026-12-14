@@ -94,6 +94,14 @@ fn group_err(e: SdkGroupError) -> PyErr {
     PyErr::new::<GroupError, _>(format!("daemon: group: {}", group_err_str(&e)))
 }
 
+/// Member indices as a Python `list[int]`. PyO3 converts a `Vec<u8>` to
+/// `bytes`, so returning the core's indices as they are handed Python
+/// `b""` where the stubs and the SDK promise `[]` (bug audit 2026-11-14
+/// PFACE-01).
+fn member_indices(indices: Vec<u8>) -> Vec<u32> {
+    indices.into_iter().map(u32::from).collect()
+}
+
 /// A `GroupError` for a config value this binding rejects before the SDK
 /// sees it (`invalid-config`). These used to raise the base `DaemonError`
 /// via `daemon_err`, so `except GroupError:` missed them even though the
@@ -292,8 +300,9 @@ impl PyReplicaGroup {
     /// Same GIL-blocking concern as `scale_to` —
     /// re-spawning replicas can take seconds when the registry
     /// is contended.
-    fn on_node_failure(&self, py: Python<'_>, failed_node_id: u64) -> PyResult<Vec<u8>> {
+    fn on_node_failure(&self, py: Python<'_>, failed_node_id: u64) -> PyResult<Vec<u32>> {
         py.detach(|| self.inner.on_node_failure(failed_node_id))
+            .map(member_indices)
             .map_err(group_err)
     }
 
@@ -387,8 +396,9 @@ impl PyForkGroup {
         py.detach(|| self.inner.scale_to(n)).map_err(group_err)
     }
 
-    fn on_node_failure(&self, py: Python<'_>, failed_node_id: u64) -> PyResult<Vec<u8>> {
+    fn on_node_failure(&self, py: Python<'_>, failed_node_id: u64) -> PyResult<Vec<u32>> {
         py.detach(|| self.inner.on_node_failure(failed_node_id))
+            .map(member_indices)
             .map_err(group_err)
     }
 
