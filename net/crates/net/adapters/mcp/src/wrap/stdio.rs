@@ -6,7 +6,8 @@
 //! read from its stdout. A background reader task demultiplexes stdout —
 //! routing responses to the awaiting caller by JSON-RPC `id`, forwarding
 //! `tools/list_changed` notifications to subscribers, and politely rejecting
-//! any (unsupported) server-initiated request.
+//! any (unsupported) server-initiated request. A background writer task is
+//! the only writer of stdin, so every line goes out whole.
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -15,9 +16,9 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{broadcast, oneshot, watch, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::McpError;
@@ -30,23 +31,56 @@ use crate::spec::{
 /// "something changed, re-read `tools/list`", not a lossless event log.
 const LIST_CHANGED_CAP: usize = 16;
 
-/// A running, connected stdio MCP server. Dropping it kills the child
-/// process (via `kill_on_drop`), which closes stdout and ends the reader.
+/// A running, connected stdio MCP server. Dropping it, or calling
+/// [`shutdown`](Self::shutdown), kills the child process and ends the reader
+/// and writer tasks.
 pub struct StdioMcpClient {
     inner: Arc<Inner>,
     client_info: Implementation,
-    /// Reader task handle. Detached on drop; it ends on stdout EOF.
-    _reader: JoinHandle<()>,
-    /// Kept so the child lives as long as the client. `kill_on_drop(true)`
-    /// tears it down when this struct drops.
-    _child: Child,
+    /// Reader task handle. Aborted by [`Self::shutdown`]; otherwise it ends
+    /// on stdout EOF.
+    reader: JoinHandle<()>,
+    /// Writer task handle. Aborted by [`Self::shutdown`]; otherwise it ends
+    /// when the last frame sender (held by [`Inner`]) is gone, or on a write
+    /// error.
+    writer: JoinHandle<()>,
+    /// Kept so the child lives as long as the client, and killed by
+    /// [`Self::shutdown`] (and by `kill_on_drop` with this struct). `None`
+    /// only for a client built over in-memory pipes in tests.
+    child: parking_lot::Mutex<Option<Child>>,
 }
+
+/// One framed message for the writer task, and where it reports the write.
+struct Frame {
+    line: String,
+    written: oneshot::Sender<std::io::Result<()>>,
+}
+
+/// Frames queued ahead of the writer. Small: each caller waits for its own
+/// frame's write anyway, so this only bounds what cancelled callers leave.
+const FRAME_QUEUE: usize = 32;
+
+/// In-flight requests, and whether any more can be answered.
+#[derive(Default)]
+struct Pending {
+    /// Set when the reader exits. No response can arrive after that, so a
+    /// request is refused instead of registered (MCP-07). Under the same
+    /// lock as `waiting`, so no request registers after the reader's final
+    /// clear.
+    closed: bool,
+    /// Keyed by the id we assigned, awaiting a response.
+    waiting: HashMap<i64, oneshot::Sender<Result<Value, JsonRpcError>>>,
+}
+
+type PendingTable = parking_lot::Mutex<Pending>;
 
 /// Shared state the client methods and the reader task both touch.
 struct Inner {
-    stdin: Mutex<ChildStdin>,
-    /// In-flight requests, keyed by the id we assigned, awaiting a response.
-    pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, JsonRpcError>>>>,
+    /// The writer task's queue: the only way to the server's stdin.
+    frames: mpsc::Sender<Frame>,
+    /// In-flight requests. A synchronous lock, never held across an await,
+    /// so a [`PendingSlot`] can release its entry from `Drop`.
+    pending: PendingTable,
     next_id: AtomicI64,
     /// Fires once per `notifications/tools/list_changed` from the server.
     list_changed_tx: broadcast::Sender<()>,
@@ -56,16 +90,45 @@ struct Inner {
 }
 
 impl Inner {
+    /// The connection is over: fail every outstanding request (dropping the
+    /// senders resolves each awaiting `rx` to a transport error rather than
+    /// hanging forever), refuse new ones, and signal closure.
+    ///
+    /// The table is closed in the same critical section as it is cleared,
+    /// so a request that has not registered yet is refused rather than left
+    /// waiting (MCP-07).
+    fn close(&self) {
+        {
+            let mut pending = self.pending.lock();
+            pending.closed = true;
+            pending.waiting.clear();
+        }
+        // Signal closure so a driver can withdraw the wrapped tools. Use
+        // `send_replace`, not `send`: `send` drops the value when there are no
+        // receivers, so if the server exits before anyone calls `closed()` the
+        // stored value would stay `false` and a later `closed()` would wait on
+        // `changed()` forever (the sender lives as long as the client, so it
+        // never resolves). `send_replace` always stores `true`, so a later
+        // `subscribe()` observes it immediately.
+        self.closed_tx.send_replace(true);
+    }
+
     /// Write one framed JSON message (line + `\n`) to the server's stdin.
-    async fn write_line(&self, line: &str) -> Result<(), McpError> {
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
+    ///
+    /// The writer task performs the write (MCP-04). A caller cancelled while
+    /// waiting here no longer cancels a half-written frame: the writer
+    /// finishes every frame it starts, so the next message never lands on
+    /// an unterminated fragment.
+    async fn write_line(&self, line: String) -> Result<(), McpError> {
+        let (written, outcome) = oneshot::channel();
+        self.frames
+            .send(Frame { line, written })
             .await
-            .map_err(McpError::Io)?;
-        stdin.write_all(b"\n").await.map_err(McpError::Io)?;
-        stdin.flush().await.map_err(McpError::Io)?;
-        Ok(())
+            .map_err(|_| stdin_closed())?;
+        match outcome.await {
+            Ok(result) => result.map_err(McpError::Io),
+            Err(_) => Err(stdin_closed()),
+        }
     }
 }
 
@@ -103,21 +166,45 @@ impl StdioMcpClient {
             .take()
             .ok_or_else(|| McpError::Transport("child stdout pipe missing".into()))?;
 
+        Ok(Self::from_transport(
+            stdout,
+            stdin,
+            Some(child),
+            client_info,
+        ))
+    }
+
+    /// Connect over an already-open transport: `stdout` is what the server
+    /// writes, `stdin` what it reads. [`spawn`](Self::spawn) passes a child's
+    /// pipes; tests pass in-memory ones.
+    fn from_transport<R, W>(
+        stdout: R,
+        stdin: W,
+        child: Option<Child>,
+        client_info: Implementation,
+    ) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let (frames, queue) = mpsc::channel(FRAME_QUEUE);
+        let writer = tokio::spawn(write_loop(stdin, queue));
         let inner = Arc::new(Inner {
-            stdin: Mutex::new(stdin),
-            pending: Mutex::new(HashMap::new()),
+            frames,
+            pending: parking_lot::Mutex::new(Pending::default()),
             next_id: AtomicI64::new(1),
             list_changed_tx: broadcast::channel(LIST_CHANGED_CAP).0,
             closed_tx: watch::channel(false).0,
         });
         let reader = tokio::spawn(read_loop(Arc::clone(&inner), stdout));
 
-        Ok(Self {
+        Self {
             inner,
             client_info,
-            _reader: reader,
-            _child: child,
-        })
+            reader,
+            writer,
+            child: parking_lot::Mutex::new(child),
+        }
     }
 
     /// Perform the MCP `initialize` handshake: send our identity + the pinned
@@ -182,11 +269,32 @@ impl StdioMcpClient {
         let _ = rx.changed().await;
     }
 
+    /// Stop the wrapped server now, however many references to this client
+    /// remain (MCP-03): kill the child, fail every outstanding request with
+    /// a transport error, refuse new ones, and end the reader and writer
+    /// tasks. [`closed`](Self::closed) resolves. Idempotent.
+    ///
+    /// Dropping the last reference does the same. A publication's tool
+    /// handlers, and any clone a caller took through
+    /// [`PublicationHandle::client`](super::PublicationHandle::client), keep
+    /// the client alive, so withdrawing or dropping the publication calls
+    /// this rather than relying on the last reference: a hung call held one
+    /// for as long as it hung.
+    pub fn shutdown(&self) {
+        if let Some(child) = self.child.lock().as_mut() {
+            // Best effort: an error means the child has already exited.
+            let _ = child.start_kill();
+        }
+        self.reader.abort();
+        self.writer.abort();
+        self.inner.close();
+    }
+
     /// Send a fire-and-forget notification (no response expected).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let note = JsonRpcNotification::new(method, params);
         let line = serde_json::to_string(&note).map_err(McpError::Decode)?;
-        self.inner.write_line(&line).await
+        self.inner.write_line(line).await
     }
 
     /// Send a request and await its typed result.
@@ -204,15 +312,30 @@ impl StdioMcpClient {
     async fn request_raw(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().await.insert(id, tx);
+        {
+            let mut pending = self.inner.pending.lock();
+            // MCP-07: once the reader has gone, nothing can answer. A
+            // request written to a server that closed its stdout but
+            // still reads its stdin used to wait forever.
+            if pending.closed {
+                return Err(McpError::Transport(
+                    "connection closed: the server's stdout has ended".into(),
+                ));
+            }
+            pending.waiting.insert(id, tx);
+        }
+        // MCP-05: the slot owns the entry from here on, so every way out of
+        // this future releases it: an error, an answer, and a caller that
+        // times out or drops the call before or after it was written. Only
+        // a reply or the connection's end used to.
+        let _slot = PendingSlot {
+            pending: &self.inner.pending,
+            id,
+        };
 
         let req = JsonRpcRequest::new(id, method, params);
         let line = serde_json::to_string(&req).map_err(McpError::Decode)?;
-        if let Err(e) = self.inner.write_line(&line).await {
-            // The request never went out — reclaim the slot so it can't leak.
-            self.inner.pending.lock().await.remove(&id);
-            return Err(e);
-        }
+        self.inner.write_line(line).await?;
 
         match rx.await {
             Ok(Ok(value)) => Ok(value),
@@ -226,9 +349,62 @@ impl StdioMcpClient {
     }
 }
 
+/// One request's entry in the pending table, removed when the request's
+/// future ends, however it ends (MCP-05). The reader removes an answered
+/// entry first; removing an absent id is a no-op.
+struct PendingSlot<'a> {
+    pending: &'a PendingTable,
+    id: i64,
+}
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().waiting.remove(&self.id);
+    }
+}
+
 /// Serialize a value into JSON, mapping the error into [`McpError::Decode`].
 fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, McpError> {
     serde_json::to_value(v).map_err(McpError::Decode)
+}
+
+impl Drop for StdioMcpClient {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The error for a frame the writer will never write: its task has ended,
+/// after a write error or with the client.
+fn stdin_closed() -> McpError {
+    McpError::Transport("the server's stdin is closed".into())
+}
+
+/// The writer task: the only writer of the server's stdin (MCP-04).
+///
+/// Writes each queued frame whole: line, newline, flush. A frame is written
+/// to the end once started, whether or not its caller is still waiting, so a
+/// cancelled request cannot leave a fragment for the next message to land
+/// on. A frame whose caller left before it was started is never sent. After
+/// a failed write the framing of the stream is unknown, so the writer stops
+/// for good and every later write fails.
+async fn write_loop<W: AsyncWrite + Unpin>(mut stdin: W, mut frames: mpsc::Receiver<Frame>) {
+    while let Some(Frame { line, written }) = frames.recv().await {
+        if written.is_closed() {
+            continue;
+        }
+        let result = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        }
+        .await;
+        let failed = result.is_err();
+        let _ = written.send(result);
+        if failed {
+            break;
+        }
+    }
 }
 
 /// Upper bound on a single stdout line (one JSON-RPC message) from the wrapped
@@ -239,7 +415,7 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, McpError> {
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The background reader: demultiplex the server's stdout until EOF.
-async fn read_loop(inner: Arc<Inner>, stdout: ChildStdout) {
+async fn read_loop<R: AsyncRead + Unpin>(inner: Arc<Inner>, stdout: R) {
     let mut reader = BufReader::new(stdout);
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -263,17 +439,7 @@ async fn read_loop(inner: Arc<Inner>, stdout: ChildStdout) {
             Ok(None) | Err(_) => break,
         }
     }
-    // Fail every outstanding request: dropping the senders resolves each
-    // awaiting `rx` to a transport error rather than hanging forever.
-    inner.pending.lock().await.clear();
-    // Signal closure so a driver can withdraw the wrapped tools. Use
-    // `send_replace`, not `send`: `send` drops the value when there are no
-    // receivers, so if the server exits before anyone calls `closed()` the
-    // stored value would stay `false` and a later `closed()` would wait on
-    // `changed()` forever (the sender lives as long as the client, so it never
-    // resolves). `send_replace` always stores `true`, so a later `subscribe()`
-    // observes it immediately.
-    inner.closed_tx.send_replace(true);
+    inner.close();
 }
 
 /// Read one `\n`-terminated line (newline stripped) into `buf`, buffering at
@@ -357,7 +523,7 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
         // child is itself blocked writing a full stdout, not reading stdin),
         // both pipes would wedge — a two-pipe deadlock hanging every in-flight
         // request. Spawning keeps the reader draining; `write_line` still
-        // serializes on the stdin mutex, so replies and client requests can't
+        // goes through the one writer task, so replies and client requests can't
         // interleave mid-line.
         (Some(_method), Some(id)) => {
             let inner = Arc::clone(inner);
@@ -373,7 +539,8 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
         // Response to one of our requests (id, no method).
         (None, Some(id)) => match id.as_i64() {
             Some(id) => {
-                if let Some(tx) = inner.pending.lock().await.remove(&id) {
+                let answered = inner.pending.lock().waiting.remove(&id);
+                if let Some(tx) = answered {
                     let payload = match msg.error {
                         Some(err) => Err(err),
                         None => Ok(msg.result.unwrap_or(Value::Null)),
@@ -387,7 +554,7 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
             // protocol violation. It can never match a pending call, so that
             // call would hang forever waiting for its real reply — fail every
             // in-flight call instead (each `rx` resolves to a transport error).
-            None => inner.pending.lock().await.clear(),
+            None => inner.pending.lock().waiting.clear(),
         },
         // Neither method nor id — malformed; ignore.
         (None, None) => {}
@@ -407,7 +574,7 @@ async fn reply_method_not_found(inner: &Arc<Inner>, id: Value) {
     });
     // Best-effort: if the pipe is gone the connection is ending anyway.
     if let Ok(line) = serde_json::to_string(&reply) {
-        let _ = inner.write_line(&line).await;
+        let _ = inner.write_line(line).await;
     }
 }
 
@@ -469,5 +636,199 @@ mod tests {
         // Over the cap → discarded, reported as an over-length line.
         assert_eq!(read_line(&mut r, 16).await, None);
         assert_eq!(read_line(&mut r, 16).await.as_deref(), Some("<EOF>"));
+    }
+}
+
+/// The client against an in-memory "server": the test holds the server's end
+/// of both pipes and decides what it reads and answers.
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::DuplexStream;
+
+    /// What the test holds: the server's stdin (what the client wrote) and
+    /// its stdout (what the client reads).
+    struct Server {
+        stdin: BufReader<DuplexStream>,
+        stdout: DuplexStream,
+    }
+
+    impl Server {
+        /// The next line the client wrote, as JSON.
+        async fn read_request(&mut self) -> Value {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(5), self.stdin.read_line(&mut line))
+                .await
+                .expect("the client wrote a line")
+                .expect("read the server's stdin");
+            assert!(n > 0, "the client closed the server's stdin");
+            serde_json::from_str(&line).expect("each line the client writes is one JSON message")
+        }
+
+        /// Answer request `request` with an empty result.
+        async fn answer(&mut self, request: &Value) {
+            let reply = serde_json::json!({
+                "jsonrpc": spec::JSONRPC_VERSION,
+                "id": request["id"],
+                "result": { "tools": [] },
+            });
+            self.stdout
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write the server's stdout");
+        }
+    }
+
+    /// A connected client whose stdin pipe holds `stdin_capacity` bytes.
+    fn connect(stdin_capacity: usize) -> (StdioMcpClient, Server) {
+        let (client_stdin, server_stdin) = tokio::io::duplex(stdin_capacity);
+        let (server_stdout, client_stdout) = tokio::io::duplex(64 * 1024);
+        let client = StdioMcpClient::from_transport(
+            client_stdout,
+            client_stdin,
+            None,
+            Implementation {
+                name: "transport-test".to_string(),
+                version: "0.0.0".to_string(),
+            },
+        );
+        let server = Server {
+            stdin: BufReader::new(server_stdin),
+            stdout: server_stdout,
+        };
+        (client, server)
+    }
+
+    fn pending(client: &StdioMcpClient) -> usize {
+        client.inner.pending.lock().waiting.len()
+    }
+
+    /// MCP-05: a request whose caller gives up leaves nothing behind, whether
+    /// it was abandoned before its line was written or while waiting for an
+    /// answer that never comes. Each used to stay in the pending table until
+    /// the connection ended.
+    #[tokio::test]
+    async fn an_abandoned_request_releases_its_pending_entry() {
+        // A pipe too small for the request: the write blocks, the server is
+        // not reading, and the caller gives up mid-write.
+        let (client, _server) = connect(8);
+        let abandoned = tokio::time::timeout(Duration::from_millis(100), client.list_tools()).await;
+        assert!(abandoned.is_err(), "the premise: the write cannot finish");
+        assert_eq!(pending(&client), 0, "a request abandoned mid-write");
+
+        // The request reaches the server, which never answers it.
+        let (client, mut server) = connect(64 * 1024);
+        let waiting = tokio::spawn(async move {
+            let abandoned =
+                tokio::time::timeout(Duration::from_millis(200), client.list_tools()).await;
+            (client, abandoned.is_err())
+        });
+        let request = server.read_request().await;
+        assert_eq!(request["method"], spec::method::TOOLS_LIST);
+        let (client, timed_out) = waiting.await.expect("the caller ran");
+        assert!(timed_out, "the premise: no answer came");
+        assert_eq!(pending(&client), 0, "a request abandoned unanswered");
+
+        // The connection still works: the next request is answered.
+        let next = tokio::spawn(async move {
+            let tools = client.list_tools().await;
+            (client, tools)
+        });
+        let request = server.read_request().await;
+        server.answer(&request).await;
+        let (client, tools) = next.await.expect("the caller ran");
+        assert!(tools.expect("answered").is_empty());
+        assert_eq!(pending(&client), 0);
+    }
+
+    /// MCP-07: a request made after the server's stdout ended fails at once.
+    /// A server that closes stdout but keeps reading stdin used to accept
+    /// the request and leave its caller waiting forever: the only reader had
+    /// exited, and its final clear had already run.
+    #[tokio::test]
+    async fn a_request_after_stdout_closed_fails_instead_of_hanging() {
+        let (client, server) = connect(64 * 1024);
+        let Server { stdin, stdout } = server;
+        // Still reading: the request's write would succeed.
+        let _draining = tokio::spawn(async move {
+            let mut lines = stdin.lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+        drop(stdout);
+        tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("the client saw stdout close");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
+            .await
+            .expect("a request after stdout closed must not hang");
+        assert!(
+            matches!(outcome, Err(McpError::Transport(_))),
+            "expected a transport error, got {:?}",
+            outcome.map(|tools| tools.len())
+        );
+        assert_eq!(pending(&client), 0);
+    }
+
+    /// MCP-04: a request cancelled part way through its write does not
+    /// corrupt the framing of the next one. The write ran in the caller's
+    /// future, so a timeout dropped it mid-frame, and the next message was
+    /// appended to the unterminated fragment: one malformed line the server
+    /// could not parse, and a request it never answered.
+    #[tokio::test]
+    async fn a_request_cancelled_mid_write_leaves_the_framing_intact() {
+        // A pipe far smaller than the request, and a server not reading yet.
+        let (client, mut server) = connect(64);
+        let big = serde_json::json!({ "message": "x".repeat(64 * 1024) });
+        let cut =
+            tokio::time::timeout(Duration::from_millis(100), client.call_tool("echo", big)).await;
+        assert!(cut.is_err(), "the premise: the write is still under way");
+
+        let next = tokio::spawn(async move {
+            let tools = client.list_tools().await;
+            (client, tools)
+        });
+        // Every line the server reads is one whole JSON message.
+        let first = server.read_request().await;
+        assert_eq!(first["method"], spec::method::TOOLS_CALL);
+        let second = server.read_request().await;
+        assert_eq!(second["method"], spec::method::TOOLS_LIST);
+        server.answer(&second).await;
+        let (_client, tools) = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the next request is answered")
+            .expect("the caller ran");
+        assert!(tools.expect("answered").is_empty());
+    }
+
+    /// MCP-03: `shutdown` ends the connection whatever else holds the
+    /// client: a call waiting on a server that never answers (and never
+    /// closes its stdout) fails at once, and later calls are refused.
+    #[tokio::test]
+    async fn shutdown_fails_a_hung_call_and_refuses_new_ones() {
+        let (client, mut server) = connect(64 * 1024);
+        let client = Arc::new(client);
+        let hung = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.call_tool("slow", serde_json::json!({})).await }
+        });
+        let request = server.read_request().await;
+        assert_eq!(request["method"], spec::method::TOOLS_CALL);
+
+        client.shutdown();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), hung)
+            .await
+            .expect("the hung call ends with the shutdown")
+            .expect("the caller ran");
+        assert!(matches!(outcome, Err(McpError::Transport(_))));
+        tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("closed() resolves");
+        assert!(matches!(
+            client.list_tools().await,
+            Err(McpError::Transport(_))
+        ));
+        assert_eq!(pending(&client), 0);
     }
 }

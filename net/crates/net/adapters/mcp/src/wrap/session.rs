@@ -636,6 +636,15 @@ impl ServerPublisher {
         // One writer at a time to the announced set / merged catalog.
         let _sync = self.shared.sync.lock().await;
 
+        // MCP-02: the cleanup owner exists before the contribution does. If
+        // this future is dropped at any await below (a caller's timeout on
+        // the announce), its drop withdraws the contribution, so no later
+        // sync by a sibling announces a tool set nothing serves.
+        let registration = Registration {
+            mesh: Arc::clone(&self.mesh),
+            shared: Arc::clone(&self.shared),
+            id,
+        };
         self.shared.insert(
             id,
             Contribution {
@@ -723,11 +732,7 @@ impl ServerPublisher {
             payment_admission: config.payment_admission,
             tools,
             skipped,
-            registration: Registration {
-                mesh: Arc::clone(&self.mesh),
-                shared: Arc::clone(&self.shared),
-                id,
-            },
+            registration,
         })
     }
 
@@ -799,6 +804,15 @@ impl ServerPublisher {
         // One writer at a time to the announced set / merged catalog.
         let _sync = self.shared.sync.lock().await;
 
+        // MCP-02: the cleanup owner exists before the contribution does. If
+        // this future is dropped at any await below (a caller's timeout on
+        // the announce), its drop withdraws the contribution, so no later
+        // sync by a sibling announces a tool set nothing serves.
+        let registration = Registration {
+            mesh: Arc::clone(&self.mesh),
+            shared: Arc::clone(&self.shared),
+            id,
+        };
         self.shared.insert(
             id,
             Contribution {
@@ -880,11 +894,7 @@ impl ServerPublisher {
             payment_admission: config.payment_admission,
             tools: served,
             skipped,
-            registration: Registration {
-                mesh: Arc::clone(&self.mesh),
-                shared: Arc::clone(&self.shared),
-                id,
-            },
+            registration,
         })
     }
 }
@@ -909,6 +919,10 @@ fn lower_local_tools(tools: &[Tool], ctx: &LoweringContext) -> (Vec<LoweredTool>
 /// later publish / refresh / withdraw re-announces a dead publication's
 /// tools. Split from [`PublicationHandle`] so `withdraw(self)` can consume the
 /// handle while Drop stays idempotent.
+///
+/// A publish creates it before inserting the contribution and moves it into
+/// the handle on success, so a publish that fails or is dropped mid-way is
+/// de-registered by the same drop (MCP-02).
 struct Registration {
     mesh: Arc<Mesh>,
     shared: Arc<PublisherShared>,
@@ -925,6 +939,52 @@ impl Drop for Registration {
     }
 }
 
+/// Puts a publication's prior contribution back unless the refresh that
+/// swapped it commits (MCP-02).
+///
+/// The explicit failures of a refresh restored the prior contribution before
+/// re-announcing it, but a refresh future dropped at one of its awaits (the
+/// announce, the catalog swap, a rollback re-announce) ran none of that: the
+/// shared map kept the new tool set with no handler serving it, and the
+/// next sync by any sibling publication announced it again. Like
+/// [`Registration`], the drop reconciles the map only; the announcement
+/// follows at the next registry change.
+struct ContributionRollback<'a> {
+    shared: &'a PublisherShared,
+    id: u64,
+    /// `Some(prior)` while armed.
+    prior: Option<Option<Contribution>>,
+}
+
+impl<'a> ContributionRollback<'a> {
+    fn armed(shared: &'a PublisherShared, id: u64, prior: Option<Contribution>) -> Self {
+        Self {
+            shared,
+            id,
+            prior: Some(prior),
+        }
+    }
+
+    /// Restore the prior contribution now (an explicit failure, before it
+    /// re-announces). Later calls, and the drop, do nothing.
+    fn restore(&mut self) {
+        if let Some(prior) = self.prior.take() {
+            self.shared.restore(self.id, prior);
+        }
+    }
+
+    /// Keep the new contribution.
+    fn commit(mut self) {
+        self.prior = None;
+    }
+}
+
+impl Drop for ContributionRollback<'_> {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 /// A live publication: the announced + served tools of one wrapped MCP
 /// server. [`withdraw`](Self::withdraw) to reverse everything immediately;
 /// dropping the handle stops the nRPC services and the wrapped process but
@@ -934,8 +994,8 @@ pub struct PublicationHandle {
     /// This publication's quote authority. FIRST, so it is withdrawn before
     /// the handlers below are released (see [`PublishedOffers`]).
     offers: PublishedOffers,
-    /// The connected client. Held so the wrapped process outlives the
-    /// publication; dropping it kills the child.
+    /// The connected client. Held so the wrapped process lives as long as
+    /// the publication; the handle's `Drop` shuts it down (MCP-03).
     client: Arc<StdioMcpClient>,
     /// `tool_id -> serve handle`. Dropping a handle reverses its `serve_rpc`.
     /// Keyed so [`refresh`](Self::refresh) can reconcile against the new set.
@@ -979,6 +1039,10 @@ impl PublicationHandle {
     }
 
     /// The wrapped client (e.g. to subscribe to `tools/list_changed`).
+    ///
+    /// A clone of it does not keep the wrapped server running: withdrawing
+    /// or dropping the publication shuts the client down (see
+    /// [`StdioMcpClient::shutdown`]), and calls through a clone then fail.
     pub fn client(&self) -> &Arc<StdioMcpClient> {
         &self.client
     }
@@ -1014,13 +1078,18 @@ impl PublicationHandle {
                 scope: self.scope.clone(),
             },
         );
+        // MCP-02: armed until the refresh commits. A refresh dropped at one
+        // of its awaits puts the prior contribution back, as its explicit
+        // failures do; it used to stay swapped, advertising tools with no
+        // handler served.
+        let mut rollback = ContributionRollback::armed(shared, id, prior);
 
         // Re-announce the union and refresh the merged describe catalog so
         // demand-side describes see the new schemas/status ("always
         // up-to-date types" for describe too). On failure, put the prior
         // contribution back and re-announce the prior union.
         if let Err(e) = shared.sync_mesh(mesh).await {
-            shared.restore(id, prior.clone());
+            rollback.restore();
             return Err(rollback_result(e, shared.sync_mesh(mesh).await));
         }
 
@@ -1057,7 +1126,7 @@ impl PublicationHandle {
                         for served in &added {
                             self.handles.remove(served);
                         }
-                        shared.restore(id, prior.clone());
+                        rollback.restore();
                         let serve_err = WrapError::Serve {
                             tool: tool_id,
                             reason: e.to_string(),
@@ -1075,7 +1144,7 @@ impl PublicationHandle {
             for served in &added {
                 self.handles.remove(served);
             }
-            shared.restore(id, prior.clone());
+            rollback.restore();
             return Err(rollback_result(e, shared.sync_mesh(mesh).await));
         }
         // Withdraw tools that vanished (dropping the handle reverses serve_rpc).
@@ -1089,6 +1158,7 @@ impl PublicationHandle {
             self.handles.remove(tool_id);
         }
 
+        rollback.commit();
         self.tools = self.handles.keys().cloned().collect();
         self.tools.sort();
         self.skipped = skipped;
@@ -1116,10 +1186,21 @@ impl PublicationHandle {
         shared.remove(self.registration.id);
         let result = shared.sync_mesh(&mesh).await;
         shared.drop_describe_if_idle();
-        // `self` drops here: tool handles reverse their serve_rpc, the client
-        // kills the wrapped process, and the Registration drop is a no-op
-        // (already de-registered).
+        // `self` drops here: the client is shut down (the wrapped process
+        // killed, its calls failed), tool handles reverse their serve_rpc,
+        // and the Registration drop is a no-op (already de-registered).
         result
+    }
+}
+
+impl Drop for PublicationHandle {
+    /// Stop the wrapped server with the publication (MCP-03). Dropping the
+    /// handle's own `Arc` is not enough: every served tool handler holds
+    /// one, a call hung inside a handler keeps it, and so does any clone of
+    /// [`PublicationHandle::client`]. The child, its pending calls and its
+    /// credentials outlived the withdrawal for as long as any of those did.
+    fn drop(&mut self) {
+        self.client.shutdown();
     }
 }
 
@@ -1206,9 +1287,14 @@ impl LocalPublicationHandle {
                 scope: self.scope.clone(),
             },
         );
+        // MCP-02: armed until the refresh commits. A refresh dropped at one
+        // of its awaits puts the prior contribution back, as its explicit
+        // failures do; it used to stay swapped, advertising tools with no
+        // handler served.
+        let mut rollback = ContributionRollback::armed(shared, id, prior);
 
         if let Err(e) = shared.sync_mesh(mesh).await {
-            shared.restore(id, prior.clone());
+            rollback.restore();
             return Err(rollback_result(e, shared.sync_mesh(mesh).await));
         }
 
@@ -1243,7 +1329,7 @@ impl LocalPublicationHandle {
                         for served in &added {
                             self.handles.remove(served);
                         }
-                        shared.restore(id, prior.clone());
+                        rollback.restore();
                         let serve_err = WrapError::Serve {
                             tool: tool_id,
                             reason: e.to_string(),
@@ -1261,7 +1347,7 @@ impl LocalPublicationHandle {
             for served in &added {
                 self.handles.remove(served);
             }
-            shared.restore(id, prior.clone());
+            rollback.restore();
             return Err(rollback_result(e, shared.sync_mesh(mesh).await));
         }
         // Withdraw tools that vanished (dropping the handle reverses serve_rpc).
@@ -1275,6 +1361,7 @@ impl LocalPublicationHandle {
             self.handles.remove(tool_id);
         }
 
+        rollback.commit();
         self.tools = self.handles.keys().cloned().collect();
         self.tools.sort();
         self.skipped = skipped;
@@ -1580,5 +1667,146 @@ mod tests {
                 "announced metadata must not carry secret-shaped values: {value:?}",
             );
         }
+    }
+
+    /// The cancellation witnesses below (MCP-02) need a real mesh: the
+    /// publication announces through it.
+    async fn local_mesh(psk: u8) -> Arc<Mesh> {
+        Arc::new(
+            net_sdk::mesh::MeshBuilder::new("127.0.0.1:0", &[psk; 32])
+                .expect("mesh builder")
+                .build()
+                .await
+                .expect("build mesh"),
+        )
+    }
+
+    fn test_impl() -> Implementation {
+        Implementation {
+            name: "session-test".to_string(),
+            version: "0.0.0".to_string(),
+        }
+    }
+
+    struct Answers;
+
+    #[async_trait::async_trait]
+    impl ToolInvoker for Answers {
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: serde_json::Value,
+        ) -> Result<crate::spec::CallToolResult, McpError> {
+            Ok(crate::spec::CallToolResult::text_ok("ok"))
+        }
+    }
+
+    fn local_ctx() -> LoweringContext {
+        LoweringContext {
+            server_version: "1.0.0".to_string(),
+            credential_status: super::super::CredentialStatus::None,
+            substitutability: Substitutability::ProviderLocal,
+            pricing: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn contributed_tools(shared: &PublisherShared) -> Vec<Vec<String>> {
+        shared
+            .contributions
+            .lock()
+            .values()
+            .map(|c| {
+                c.lowered
+                    .iter()
+                    .map(|lt| lt.descriptor.tool_id.clone())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Poll `op` until `reached` holds, failing if `op` completes first: it
+    /// is parked behind the catalog read lock the test holds, after the
+    /// change `reached` looks for.
+    async fn park<F: std::future::Future + Unpin>(op: &mut F, reached: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the operation never reached the catalog swap"
+            );
+            let polled = tokio::time::timeout(std::time::Duration::from_millis(20), &mut *op).await;
+            assert!(
+                polled.is_err(),
+                "the operation finished past a held catalog"
+            );
+        }
+    }
+
+    /// MCP-02: a publication dropped after it inserted its contribution
+    /// (here, parked at the catalog swap, after the announce) leaves nothing
+    /// in the merged state. The cleanup owner used to be built only on
+    /// success, so the contribution stayed, ownerless, and any sibling's
+    /// next sync announced it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_publication_leaves_no_contribution() {
+        let mesh = local_mesh(0x51).await;
+        let publisher = ServerPublisher::new(Arc::clone(&mesh));
+        let shared = Arc::clone(&publisher.shared);
+        let held = shared.catalog.read().await;
+
+        let tools = [tool("echo", "echo it")];
+        let mut publish = Box::pin(publisher.publish_tools(
+            &tools,
+            Arc::new(Answers),
+            local_ctx(),
+            WrapConfig::owner_only(test_impl(), 7),
+        ));
+        park(&mut publish, || !shared.contributions.lock().is_empty()).await;
+        drop(publish);
+        drop(held);
+
+        assert!(
+            shared.contributions.lock().is_empty(),
+            "the cancelled publication left {:?}",
+            contributed_tools(&shared)
+        );
+        assert!(shared.describe.lock().is_none(), "nor its describe service");
+    }
+
+    /// MCP-02: a refresh dropped after it swapped in the new tool set puts
+    /// the prior one back. It stayed swapped: the merged state advertised
+    /// `write`, which nothing served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_refresh_restores_the_prior_contribution() {
+        let mesh = local_mesh(0x52).await;
+        let publisher = ServerPublisher::new(Arc::clone(&mesh));
+        let shared = Arc::clone(&publisher.shared);
+        let mut publication = publisher
+            .publish_tools(
+                &[tool("echo", "echo it")],
+                Arc::new(Answers),
+                local_ctx(),
+                WrapConfig::owner_only(test_impl(), 7),
+            )
+            .await
+            .expect("publish");
+        assert_eq!(contributed_tools(&shared), vec![vec!["echo".to_string()]]);
+
+        let held = shared.catalog.read().await;
+        let new_tools = [tool("write", "writes")];
+        let mut refresh = Box::pin(publication.refresh(&new_tools));
+        park(&mut refresh, || {
+            contributed_tools(&shared) == vec![vec!["write".to_string()]]
+        })
+        .await;
+        drop(refresh);
+        drop(held);
+
+        assert_eq!(
+            contributed_tools(&shared),
+            vec![vec!["echo".to_string()]],
+            "the cancelled refresh left its tool set in place"
+        );
+        assert_eq!(publication.tools(), ["echo".to_string()]);
     }
 }

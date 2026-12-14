@@ -342,6 +342,55 @@ async fn refresh_reconciles_the_tool_set_on_list_changed() {
     }
 }
 
+/// MCP-03: withdrawing a publication stops its wrapped server even while a
+/// call hangs in it and a caller holds a clone of its client. The handle
+/// only dropped its own reference to the client, and a hung call (and the
+/// clone) kept the child, the pending call and its credentials alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawing_a_publication_stops_a_hung_wrapped_server() {
+    let host = Arc::new(build_mesh(&[0x47u8; 32]).await);
+    let publisher = ServerPublisher::new(Arc::clone(&host));
+    let publication = publisher
+        .publish_server(
+            FIXTURE,
+            &[],
+            &[],
+            WrapConfig::owner_only(client_info(), host.origin_hash()),
+        )
+        .await
+        .expect("publish the fixture");
+
+    // A clone of the client, and a call that will not answer for ten
+    // minutes: the fixture sleeps inside `slow` without reading its stdin.
+    let client = Arc::clone(publication.client());
+    let hung = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.call_tool("slow", json!({ "ms": 600_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!hung.is_finished(), "the premise: the call is hung");
+
+    publication.withdraw().await.expect("withdraw");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), hung)
+        .await
+        .expect("the hung call ends with the withdrawal")
+        .expect("the caller ran");
+    assert!(outcome.is_err(), "the hung call fails: {outcome:?}");
+    tokio::time::timeout(Duration::from_secs(10), client.closed())
+        .await
+        .expect("the wrapped server is gone");
+    assert!(
+        client.list_tools().await.is_err(),
+        "the clone no longer reaches a server"
+    );
+
+    drop(publisher);
+    if let Ok(host) = Arc::try_unwrap(host) {
+        host.shutdown().await.ok();
+    }
+}
+
 /// A trivial admission gate so a priced config clears the
 /// "priced-without-gate" guard and reaches the pricing-key validation.
 struct AdmitAllPayments;

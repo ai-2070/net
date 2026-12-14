@@ -153,3 +153,38 @@ fn local_still_says_the_runtime_was_created_by_this_command() {
         "`--local` produced no caveat on stderr:\n{stderr}"
     );
 }
+
+/// CINF-02: `--no-color` reaches the diagnostics on stderr, not just the
+/// table and text output. The formatter's own default reads `NO_COLOR` only,
+/// so with the variable unset the flag left the ephemeral-identity warning
+/// below in ANSI colour.
+#[test]
+fn no_color_strips_ansi_from_the_warnings_on_stderr() {
+    let dir = empty_config();
+    let out = Command::cargo_bin(BIN)
+        .unwrap()
+        .env_remove("NO_COLOR")
+        .env_remove("NET_MESH_LOG")
+        .args([
+            "snapshot",
+            "get",
+            "--local",
+            "--no-color",
+            "--output",
+            "text",
+        ])
+        .arg("--config")
+        .arg(dir.path().join("config.toml"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        stderr.contains("ephemeral keypair"),
+        "the premise: the run warns about its identity:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "`--no-color` left ANSI escapes on stderr:\n{stderr:?}"
+    );
+}

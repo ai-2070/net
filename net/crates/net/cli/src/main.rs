@@ -104,7 +104,8 @@ struct Cli {
     #[arg(long, short = 'v', global = true, action = clap::ArgAction::Count)]
     verbose: u8,
 
-    /// Disable ANSI colour in table / text output.
+    /// Disable ANSI colour in table / text output and in the diagnostics
+    /// written to stderr.
     ///
     /// Setting `NO_COLOR` in the environment to any non-empty value does the
     /// same thing, per the <https://no-color.org> convention.
@@ -295,7 +296,7 @@ async fn main() -> ExitCode {
     // profile. `ConfigFile::load` reads it from there rather than
     // taking it as an argument — see `config::set_insecure_permissions`.
     config::set_insecure_permissions(cli.insecure_config_permissions);
-    install_tracing(cli.verbose, cli.quiet);
+    install_tracing(cli.verbose, cli.quiet, cli.no_color);
 
     match dispatch(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -468,7 +469,11 @@ async fn dispatch_inner(cli: Cli, deadline: Option<deadline::Deadline>) -> Resul
 /// Wire tracing-subscriber to the `-v` count. `-q` short-circuits
 /// to `error` level so the binary stays silent on the diagnostic
 /// channel; explicit `-v` always overrides.
-fn install_tracing(verbose: u8, quiet: bool) {
+///
+/// `no_color` is the resolved `--no-color` / `NO_COLOR` setting (CINF-02).
+/// The formatter's own default reads only `NO_COLOR`, so `--no-color`
+/// alone still printed coloured warnings.
+fn install_tracing(verbose: u8, quiet: bool, no_color: bool) {
     use tracing_subscriber::{fmt, EnvFilter};
 
     let level = if quiet && verbose == 0 {
@@ -488,6 +493,7 @@ fn install_tracing(verbose: u8, quiet: bool) {
     let _ = fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        .with_ansi(!no_color)
         .compact()
         .try_init();
 }

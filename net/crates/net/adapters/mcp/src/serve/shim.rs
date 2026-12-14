@@ -18,6 +18,7 @@
 //! the CLI drives it over real stdio.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
@@ -41,6 +42,13 @@ use crate::spec::{
 /// tests via [`Shim::with_pin_poll_interval`].
 const DEFAULT_PIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Every this many pin-store polls, the serve loop re-describes the promoted
+/// tools in the background and emits `tools/list_changed` when they differ
+/// from what the host was last given (MSRV-01): a pinned provider that came
+/// back, went away, or changed a schema. Every fifth poll, so the describes
+/// stay well below one per pin per poll (every five seconds by default).
+const CATALOG_CHECK_EVERY_POLLS: u32 = 5;
+
 /// Max approved pins described concurrently when building the promoted-tool
 /// list, so a `tools/list` bounds its latency to the slowest single describe
 /// rather than the sum (mirrors the gateway's own search fan-out).
@@ -60,8 +68,15 @@ pub struct Shim<G> {
     /// How often to poll the pin store for changes (emitting list_changed).
     pin_poll_interval: Duration,
     /// Set once the host sends `notifications/initialized`. Tracked for
-    /// completeness; the stateless shim answers regardless.
-    initialized: bool,
+    /// completeness; the stateless shim answers regardless. Atomic so
+    /// request handling needs only `&self`, beside a background catalog
+    /// check that borrows the shim too.
+    initialized: AtomicBool,
+    /// The promoted tools (as JSON) the host was last given or, after a
+    /// background check, last known to have: the baseline a fresh describe
+    /// is compared with to decide on `tools/list_changed` (MSRV-01). `None`
+    /// when unknown, so the next value is a baseline, not a change.
+    advertised: parking_lot::Mutex<Option<Value>>,
 }
 
 impl<G: CapabilityGateway> Shim<G> {
@@ -76,7 +91,8 @@ impl<G: CapabilityGateway> Shim<G> {
             },
             pin_store_path: None,
             pin_poll_interval: DEFAULT_PIN_POLL_INTERVAL,
-            initialized: false,
+            initialized: AtomicBool::new(false),
+            advertised: parking_lot::Mutex::new(None),
         }
     }
 
@@ -102,9 +118,10 @@ impl<G: CapabilityGateway> Shim<G> {
     }
 
     /// A stable signature of the currently-approved pin set (sorted display
-    /// ids). Changing it is what triggers a `tools/list_changed` — so only an
-    /// approval/removal that changes the *promoted* tools notifies the host,
-    /// not a mere pending request.
+    /// ids). Changing it triggers a `tools/list_changed` at once — so an
+    /// approval or removal notifies the host, a mere pending request does
+    /// not. The promoted tools can also change under the same approvals; the
+    /// background catalog check covers that (see [`Self::serve`]).
     async fn approved_signature(&self) -> Vec<String> {
         match self.load_pins().await {
             Some(store) => {
@@ -138,9 +155,17 @@ impl<G: CapabilityGateway> Shim<G> {
     /// notifications produce none. Concurrently — via one `select!`, so no
     /// extra task or shared writer — the loop polls the pin store and emits
     /// `tools/list_changed` when an out-of-band `net mcp pin approve` changes
-    /// the promoted tool set, so the host refreshes without re-listing on a
+    /// the approved set, so the host refreshes without re-listing on a
     /// timer of its own.
-    pub async fn serve<R, W>(mut self, reader: R, mut writer: W) -> std::io::Result<()>
+    ///
+    /// The promoted tools also depend on what the approved capabilities'
+    /// providers describe: an unreachable one is left out, and a provider
+    /// can change a schema. Every few polls the loop re-describes them in the background, polled beside the input so
+    /// a slow describe never holds up a request, and emits
+    /// `tools/list_changed` when they differ from what the host was last
+    /// given (MSRV-01). Only approvals used to count, so a provider that
+    /// came back after the host listed never reached the host's catalog.
+    pub async fn serve<R, W>(self, reader: R, mut writer: W) -> std::io::Result<()>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
@@ -153,6 +178,10 @@ impl<G: CapabilityGateway> Shim<G> {
             .as_ref()
             .map(|_| tokio::time::interval(self.pin_poll_interval));
         let mut last_sig = self.approved_signature().await;
+        // The background re-describe in flight, and the polls before the
+        // next one starts (the first poll starts one).
+        let mut catalog_check = None;
+        let mut polls_to_check: u32 = 0;
 
         loop {
             tokio::select! {
@@ -169,6 +198,30 @@ impl<G: CapabilityGateway> Shim<G> {
                     let sig = self.approved_signature().await;
                     if sig != last_sig {
                         last_sig = sig;
+                        // The host re-lists now. A describe in flight saw
+                        // the old approvals, and the old baseline is moot.
+                        catalog_check = None;
+                        *self.advertised.lock() = None;
+                        let note = JsonRpcNotification::new(method::TOOLS_LIST_CHANGED, None);
+                        write_line(&mut writer, &line_of(&note)).await?;
+                    }
+                    if catalog_check.is_none() {
+                        if polls_to_check == 0 {
+                            polls_to_check = CATALOG_CHECK_EVERY_POLLS;
+                            catalog_check = Some(Box::pin(self.promoted_catalog()));
+                        } else {
+                            polls_to_check -= 1;
+                        }
+                    }
+                }
+                catalog = async {
+                    match catalog_check.as_mut() {
+                        Some(check) => check.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    catalog_check = None;
+                    if self.note_promoted(catalog) {
                         let note = JsonRpcNotification::new(method::TOOLS_LIST_CHANGED, None);
                         write_line(&mut writer, &line_of(&note)).await?;
                     }
@@ -178,9 +231,23 @@ impl<G: CapabilityGateway> Shim<G> {
         Ok(())
     }
 
+    /// The promoted tools as JSON: what `tools/list` would give the host now.
+    async fn promoted_catalog(&self) -> Value {
+        to_value_or_null(&self.promoted_pinned_tools().await)
+    }
+
+    /// Record `catalog` as the promoted tools the host has, returning whether
+    /// it differs from what the host had (a known baseline that changed).
+    fn note_promoted(&self, catalog: Value) -> bool {
+        let mut advertised = self.advertised.lock();
+        let changed = advertised.as_ref().is_some_and(|before| *before != catalog);
+        *advertised = Some(catalog);
+        changed
+    }
+
     /// Handle one raw line. Returns the response line to write, or `None` for
     /// notifications / stray responses that need no reply.
-    async fn handle_line(&mut self, line: &str) -> Option<String> {
+    async fn handle_line(&self, line: &str) -> Option<String> {
         let msg: IncomingMessage = match serde_json::from_str(line) {
             Ok(m) => m,
             Err(e) => {
@@ -213,19 +280,14 @@ impl<G: CapabilityGateway> Shim<G> {
         }
     }
 
-    fn handle_notification(&mut self, msg: &IncomingMessage) {
+    fn handle_notification(&self, msg: &IncomingMessage) {
         if msg.method.as_deref() == Some(method::INITIALIZED) {
-            self.initialized = true;
+            self.initialized.store(true, Ordering::Relaxed);
         }
         // `notifications/cancelled`, `tools/list_changed`, … — nothing to do.
     }
 
-    async fn handle_request(
-        &mut self,
-        id: RequestId,
-        method: &str,
-        params: Option<Value>,
-    ) -> String {
+    async fn handle_request(&self, id: RequestId, method: &str, params: Option<Value>) -> String {
         match method {
             method::INITIALIZE => {
                 // The client sends `notifications/initialized` next; be lenient
@@ -248,8 +310,11 @@ impl<G: CapabilityGateway> Shim<G> {
             method::TOOLS_LIST => {
                 // Meta-tools first, then every approved-pinned capability as a
                 // first-class typed tool (its own name + real schema).
+                let promoted = self.promoted_pinned_tools().await;
+                // What the host now has: the baseline for list_changed.
+                self.note_promoted(to_value_or_null(&promoted));
                 let mut tools = meta_tools::meta_tools();
-                tools.extend(self.promoted_pinned_tools().await);
+                tools.extend(promoted);
                 success_line(id, json!({ "tools": to_value_or_null(&tools) }))
             }
             method::TOOLS_CALL => self.handle_tools_call(id, params).await,
@@ -726,6 +791,10 @@ mod tests {
         caps: Vec<CapabilityDetail>,
         deny: HashSet<String>,
         invoke_calls: Arc<AtomicUsize>,
+        /// Capabilities whose provider is unreachable: `describe` fails.
+        offline: Arc<parking_lot::Mutex<HashSet<String>>>,
+        /// Input schemas a provider has since changed to.
+        schemas: Arc<parking_lot::Mutex<std::collections::HashMap<String, Value>>>,
     }
 
     impl InMemoryGateway {
@@ -734,6 +803,8 @@ mod tests {
                 caps,
                 deny: HashSet::new(),
                 invoke_calls: Arc::new(AtomicUsize::new(0)),
+                offline: Arc::default(),
+                schemas: Arc::default(),
             }
         }
         fn deny(mut self, id: &str) -> Self {
@@ -774,9 +845,20 @@ mod tests {
         }
 
         async fn describe(&self, id: &CapabilityId) -> Result<CapabilityDetail, GatewayError> {
-            self.find(id)
+            if self.offline.lock().contains(&id.display()) {
+                return Err(GatewayError::Transport(format!(
+                    "no reachable provider for `{}`",
+                    id.display()
+                )));
+            }
+            let mut detail = self
+                .find(id)
                 .cloned()
-                .ok_or_else(|| GatewayError::NotFound(id.display()))
+                .ok_or_else(|| GatewayError::NotFound(id.display()))?;
+            if let Some(schema) = self.schemas.lock().get(&id.display()) {
+                detail.input_schema = schema.clone();
+            }
+            Ok(detail)
         }
 
         async fn invoke(
@@ -1742,5 +1824,136 @@ mod tests {
         let without = denied_result("no quote attached", None);
         assert!(without.is_error);
         assert!(without.structured_content.is_none());
+    }
+
+    /// A shim over `gateway` with `nodeb/secret` approved in its pin store,
+    /// driven over an in-memory pipe. Returns the host's ends and the serve
+    /// task; the host has initialized and listed the tools once.
+    async fn serve_with_secret_pinned(
+        gateway: InMemoryGateway,
+    ) -> (
+        tempfile::TempDir,
+        tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        Value,
+    ) {
+        let (dir, path) = pin_path();
+        {
+            let mut store = PinStore::load(&path).await.unwrap();
+            store.approve(&CapabilityId::parse("nodeb/secret").unwrap());
+            store.save().await.unwrap();
+        }
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_rd, server_wr) = tokio::io::split(server);
+        let shim = Shim::new(gateway)
+            .with_pin_store(path)
+            .with_pin_poll_interval(Duration::from_millis(20));
+        let handle =
+            tokio::spawn(async move { shim.serve(BufReader::new(server_rd), server_wr).await });
+        let (client_rd, mut client_wr) = tokio::io::split(client);
+        let mut reader = BufReader::new(client_rd).lines();
+        for request in [
+            req(1, method::INITIALIZE, json!({})),
+            req(2, method::TOOLS_LIST, json!({})),
+        ] {
+            client_wr
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let init: Value =
+            serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init["id"], 1);
+        let listed: Value =
+            serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(listed["id"], 2);
+        (dir, reader, client_wr, handle, listed)
+    }
+
+    fn promoted_count(listed: &Value) -> usize {
+        listed["result"]["tools"].as_array().unwrap().len() - meta_tools::meta_tools().len()
+    }
+
+    /// The next line within `wait`, if any.
+    async fn next_within(
+        reader: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        wait: Duration,
+    ) -> Option<Value> {
+        tokio::time::timeout(wait, reader.next_line())
+            .await
+            .ok()
+            .map(|line| serde_json::from_str(&line.unwrap().unwrap()).unwrap())
+    }
+
+    /// MSRV-01: a pinned provider that was unreachable when the host listed
+    /// its tools, and comes back with the approvals unchanged, reaches the
+    /// host as `tools/list_changed`. Only an approval change used to notify,
+    /// so the host kept a catalog without that tool indefinitely.
+    #[tokio::test]
+    async fn a_pinned_provider_that_recovers_emits_tools_list_changed() {
+        let gateway = gateway_with_echo_and_secret();
+        gateway.offline.lock().insert("nodeb/secret".to_string());
+        let offline = Arc::clone(&gateway.offline);
+        let (_dir, mut reader, mut client_wr, handle, listed) =
+            serve_with_secret_pinned(gateway).await;
+        assert_eq!(promoted_count(&listed), 0, "the premise: listed without it");
+
+        // Nothing changes yet: no notification over several checks.
+        assert!(next_within(&mut reader, Duration::from_millis(300))
+            .await
+            .is_none());
+
+        offline.lock().clear();
+        let note = next_within(&mut reader, Duration::from_secs(3))
+            .await
+            .expect("list_changed once the provider is back");
+        assert_eq!(note["method"], method::TOOLS_LIST_CHANGED);
+
+        // The host re-lists and sees the tool; no further notification.
+        client_wr
+            .write_all(format!("{}\n", req(3, method::TOOLS_LIST, json!({}))).as_bytes())
+            .await
+            .unwrap();
+        let relisted = next_within(&mut reader, Duration::from_secs(3))
+            .await
+            .expect("the re-list is answered");
+        assert_eq!(relisted["id"], 3);
+        assert_eq!(promoted_count(&relisted), 1);
+        assert!(next_within(&mut reader, Duration::from_millis(300))
+            .await
+            .is_none());
+
+        client_wr.shutdown().await.unwrap();
+        drop(client_wr);
+        handle.await.unwrap().unwrap();
+    }
+
+    /// MSRV-01: a pinned tool whose schema changes under the same approval
+    /// reaches the host as `tools/list_changed`, so it does not keep building
+    /// arguments from the old schema.
+    #[tokio::test]
+    async fn a_pinned_tools_schema_change_emits_tools_list_changed() {
+        let gateway = gateway_with_echo_and_secret();
+        let schemas = Arc::clone(&gateway.schemas);
+        let (_dir, mut reader, mut client_wr, handle, listed) =
+            serve_with_secret_pinned(gateway).await;
+        assert_eq!(promoted_count(&listed), 1);
+        assert!(next_within(&mut reader, Duration::from_millis(300))
+            .await
+            .is_none());
+
+        schemas.lock().insert(
+            "nodeb/secret".to_string(),
+            json!({ "type": "object", "properties": { "body": { "type": "string" } } }),
+        );
+        let note = next_within(&mut reader, Duration::from_secs(3))
+            .await
+            .expect("list_changed once the schema changed");
+        assert_eq!(note["method"], method::TOOLS_LIST_CHANGED);
+
+        client_wr.shutdown().await.unwrap();
+        drop(client_wr);
+        handle.await.unwrap().unwrap();
     }
 }

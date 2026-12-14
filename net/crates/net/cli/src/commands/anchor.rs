@@ -1280,6 +1280,61 @@ fn default_acme_cache_dir() -> Result<PathBuf, CliError> {
 #[cfg(feature = "rtc-bootstrap")]
 const DEFAULT_NATIVE_BIND: &str = "127.0.0.1:0";
 
+/// The DNS name `anchor serve` orders an ACME certificate for: the host of
+/// `--url`, and only the host (TLS-01). A port
+/// (`https://anchor.example.com:8443`, and `8443` is the listener's default),
+/// user info, a path, a query or a fragment is no part of the name, and a
+/// directory refuses an identifier that carries one.
+#[cfg(feature = "rtc-bootstrap")]
+fn acme_domain(url: &str) -> Result<String, CliError> {
+    let refuse = |why: &str| {
+        invalid_args(format!(
+            "--url {url:?} names no host to order an ACME certificate for: {why}"
+        ))
+    };
+    let rest = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .ok_or_else(|| refuse("it is not an https:// URL"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_and_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_and_port.starts_with('[') {
+        return Err(refuse("an IP address is not a DNS name"));
+    }
+    let host = match host_and_port.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => return Err(refuse("its port is not a number")),
+        None => host_and_port,
+    };
+    if host.is_empty() {
+        return Err(refuse("its host is empty"));
+    }
+    // An IPv4 literal is no DNS identifier either: the directory would be
+    // asked for a `dns` identifier `203.0.113.7` and refuse the order late.
+    // A numeric last label (`10.1`, which URL parsers read as an IPv4
+    // shorthand) can be no public DNS name, so it is refused with it.
+    if host.parse::<std::net::IpAddr>().is_ok()
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(refuse("an IP address is not a DNS name"));
+    }
+    // ACME DNS identifiers carry no trailing dot (RFC 8555 §7.1.4); refuse
+    // the absolute form rather than order a name other than the one the
+    // URL clients are handed.
+    if host.ends_with('.') {
+        return Err(refuse(
+            "its host ends with a dot; give the name without the trailing dot",
+        ));
+    }
+    Ok(host.to_string())
+}
+
 #[cfg(feature = "rtc-bootstrap")]
 fn resolve_serve(args: &ServeArgs) -> Result<ResolvedServe, CliError> {
     use net_sdk::rtc_bootstrap::{AcmeConfig, BootstrapTls};
@@ -1309,13 +1364,7 @@ fn resolve_serve(args: &ServeArgs) -> Result<ResolvedServe, CliError> {
             key_pem: key.clone(),
         },
         (None, _, Some(directory)) => {
-            let domain = args
-                .url
-                .trim_start_matches("https://")
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .to_string();
+            let domain = acme_domain(&args.url)?;
             let acme = AcmeConfig::new(
                 directory.clone(),
                 domain,
@@ -2228,6 +2277,73 @@ mod tests {
         ];
         argv.extend_from_slice(extra);
         try_serve_args(&argv).expect("serve args parse")
+    }
+
+    /// `anchor serve` arguments asking for ACME with `url` as `--url`.
+    fn acme_serve_args(url: &str) -> ServeArgs {
+        try_serve_args(&[
+            "--psk-file",
+            "psk.hex",
+            "--url",
+            url,
+            "--credential-issuer",
+            hex_string(
+                net_sdk::identity::Identity::from_seed([0x61; 32])
+                    .entity_id()
+                    .as_bytes(),
+            )
+            .as_str(),
+            "--allow-origin",
+            "https://app.example.com",
+            "--acme-directory",
+            "https://acme.example.com/directory",
+            "--acme-email",
+            "ops@example.com",
+            "--acme-cache",
+            "acme-cache",
+        ])
+        .expect("serve args parse")
+    }
+
+    /// TLS-01: the ACME order names the host of `--url` and nothing
+    /// else. A port (the listener defaults to 8443), user info, a path or
+    /// a query used to ride into the DNS identifier and fail the order.
+    #[test]
+    fn the_acme_domain_is_the_url_host_without_its_port() {
+        for url in [
+            "https://anchor.example.com",
+            "https://anchor.example.com/",
+            "https://anchor.example.com:8443",
+            "https://anchor.example.com:443/bootstrap?x=1",
+            "HTTPS://anchor.example.com:8443#frag",
+            "https://user@anchor.example.com:8443",
+        ] {
+            let resolved = resolve_serve(&acme_serve_args(url)).expect("resolves");
+            let net_sdk::rtc_bootstrap::BootstrapTls::Acme(acme) = &resolved.tls else {
+                panic!("ACME was asked for");
+            };
+            assert_eq!(acme.domain, "anchor.example.com", "{url}");
+        }
+        for url in [
+            "http://anchor.example.com",
+            "https://",
+            "https://:8443",
+            "https://anchor.example.com:port",
+            "https://[2001:db8::1]:8443",
+            // TLS-01 review: an IPv4 literal (bare, with a port, or the
+            // numeric shorthand URL parsers accept) and an absolute name
+            // with its trailing dot are refused too.
+            "https://203.0.113.7",
+            "https://203.0.113.7:8443",
+            "https://10.1:8443",
+            "https://anchor.example.com.",
+            "https://anchor.example.com.:8443",
+        ] {
+            assert!(
+                resolve_serve(&acme_serve_args(url)).is_err(),
+                "{url} names no host to order for"
+            );
+        }
     }
 
     /// TLS-06: the default ACME cache is per-user state, never the
