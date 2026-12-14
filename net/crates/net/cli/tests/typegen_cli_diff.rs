@@ -229,3 +229,23 @@ fn diff_exit_code_trips_when_input_extras_are_closed() {
         "{report}"
     );
 }
+
+/// TG-18: widening a nullable enum while making it non-nullable must trip
+/// the gate. Before the fix the enum widening returned first, so the null
+/// callers lost went unflagged.
+#[test]
+fn diff_exit_code_trips_when_enum_widens_but_loses_null() {
+    let old =
+        r#"{"type":"object","properties":{"mode":{"oneOf":[{"enum":["a"]},{"type":"null"}]}}}"#;
+    let new = r#"{"type":"object","properties":{"mode":{"enum":["a","b"]}}}"#;
+    let (code, report) = gate(
+        json!([tool("acme/search", "1.0.0", old)]),
+        json!([tool("acme/search", "1.1.0", new)]),
+    );
+    assert_eq!(
+        code,
+        Some(14),
+        "dropping null must trip the gate:\n{report}"
+    );
+    assert!(report.contains("nullable → non-nullable"), "{report}");
+}

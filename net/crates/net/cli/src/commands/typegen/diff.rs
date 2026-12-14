@@ -389,6 +389,11 @@ fn type_change(old: &Schema, new: &Schema) -> Option<(String, bool)> {
     let (old_base, old_null) = strip_null(old);
     let (new_base, new_null) = strip_null(new);
 
+    // Membership and nullability are accumulated, not returned one at a
+    // time: an enum widened while null is dropped is still BREAKING.
+    let mut details: Vec<String> = Vec::new();
+    let mut breaking = false;
+
     // Enum value set comparison (on the non-null base).
     if let (Schema::Enum(ov), Schema::Enum(nv)) = (old_base, new_base) {
         let removed: Vec<String> = ov
@@ -402,15 +407,12 @@ fn type_change(old: &Schema, new: &Schema) -> Option<(String, bool)> {
             .map(|v| v.to_string())
             .collect();
         if !removed.is_empty() {
-            return Some((
-                format!("enum value(s) removed: {}", removed.join(", ")),
-                true,
-            ));
+            details.push(format!("enum value(s) removed: {}", removed.join(", ")));
+            breaking = true;
         }
         if !added.is_empty() {
-            return Some((format!("enum value(s) added: {}", added.join(", ")), false));
+            details.push(format!("enum value(s) added: {}", added.join(", ")));
         }
-        // identical enum sets; fall through to nullability check.
     } else {
         let oc = canonical(old_base);
         let nc = canonical(new_base);
@@ -420,12 +422,12 @@ fn type_change(old: &Schema, new: &Schema) -> Option<(String, bool)> {
     }
 
     if old_null && !new_null {
-        return Some(("nullable → non-nullable".into(), true));
+        details.push("nullable → non-nullable".into());
+        breaking = true;
+    } else if !old_null && new_null {
+        details.push("non-nullable → nullable".into());
     }
-    if !old_null && new_null {
-        return Some(("non-nullable → nullable".into(), false));
-    }
-    None
+    (!details.is_empty()).then(|| (details.join("; "), breaking))
 }
 
 /// Split a possibly-null union into `(base_schema, is_nullable)`.
@@ -728,6 +730,30 @@ mod tests {
             .changes
             .iter()
             .any(|c| c.detail.contains("added")));
+    }
+
+    #[test]
+    fn enum_widening_does_not_hide_nullability_narrowing() {
+        // TG-18: the added-member branch returned "not breaking" before the
+        // nullability check ran, so dropping null went unflagged.
+        let old =
+            r#"{"type":"object","properties":{"mode":{"oneOf":[{"enum":["a"]},{"type":"null"}]}}}"#;
+        let new = r#"{"type":"object","properties":{"mode":{"enum":["a","b"]}}}"#;
+        let r = diff(
+            &snap(vec![tool("t", "1.0.0", Some(old), None)]),
+            &snap(vec![tool("t", "1.1.0", Some(new), None)]),
+        );
+        assert_eq!(r.breaking_count, 1, "{:?}", r.changed);
+        let change = r.changed[0]
+            .changes
+            .iter()
+            .find(|c| c.path == "input.mode")
+            .expect("mode change");
+        assert!(change.breaking, "{change:?}");
+        assert!(
+            change.detail.contains("added") && change.detail.contains("nullable → non-nullable"),
+            "{change:?}"
+        );
     }
 
     #[test]
