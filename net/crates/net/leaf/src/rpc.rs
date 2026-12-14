@@ -27,7 +27,7 @@
 //! otherwise silent connection. One mechanism, two triggers, and the
 //! sweep is what the native test exercises.
 
-use std::collections::HashMap;
+use crate::collections::Map;
 
 use bytes::Bytes;
 use futures_channel::oneshot;
@@ -117,7 +117,7 @@ struct Pending {
 /// The call table: `call_id` → the pending call.
 #[derive(Default)]
 pub struct CallTable {
-    pending: HashMap<u64, Pending>,
+    pending: Map<u64, Pending>,
     next_call_id: u64,
 }
 
@@ -139,7 +139,7 @@ impl CallTable {
     /// stale-leader fencing, at the call-table level.
     pub fn with_seed(seed: u64) -> Self {
         Self {
-            pending: HashMap::new(),
+            pending: Map::new(),
             next_call_id: seed,
         }
     }

@@ -44,7 +44,7 @@
 //! [`NetHeader::validate`]: net_wire::protocol::NetHeader::validate
 //! [`LeafError::Wire`]: crate::error::LeafError::Wire
 
-use std::collections::HashMap;
+use crate::collections::Map;
 
 use bytes::{Bytes, BytesMut};
 use net_wire::clock::Instant;
@@ -371,11 +371,11 @@ impl Completed {
 /// Inbound reassembly, bounded in both directions.
 #[derive(Debug, Default)]
 pub struct Reassembler {
-    groups: HashMap<(u64, u16), Partial>,
+    groups: Map<(u64, u16), Partial>,
     /// Groups that finished, kept only long enough to tell their own
     /// retransmissions from a new group's first piece. See
     /// [`MAX_COMPLETED_GROUPS`].
-    completed: HashMap<(u64, u16), Completed>,
+    completed: Map<(u64, u16), Completed>,
     abandoned: Vec<Abandoned>,
 }
 

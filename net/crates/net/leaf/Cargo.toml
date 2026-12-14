@@ -39,6 +39,12 @@ default = ["precomputed-tables"]
 # build (ESP32) turns default features off and saves ~38 KiB of
 # rodata, measured on riscv32imac-esp-espidf, for slower signing.
 precomputed-tables = ["ed25519-dalek/fast", "x25519-dalek/precomputed-tables"]
+# `collections::Map`/`Set` become `Vec`-backed instead of hashed: one
+# hashbrown copy per table type is a real share of a firmware image.
+# Lookups become O(n) over tables that are bounded by protocol caps or
+# by the device's heap; the peer-growable ones stay hashed. See
+# `src/collections.rs`.
+compact-collections = []
 # The in-memory, genuinely anchorless `ControlPlane` used by the wasm
 # test runner (Stage 5 slice 6). Test-only: it is not compiled into a
 # shipped bundle, so a mock cannot become a production code path by

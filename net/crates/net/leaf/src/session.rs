@@ -19,9 +19,10 @@
 //! handshake. This module takes the key as an argument and never
 //! fetches one.
 
+use crate::collections::Map;
 use net_wire::atomic64::AtomicU64;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -1038,7 +1039,7 @@ impl LeafSession {
 /// the peer's identity.
 #[derive(Debug, Default)]
 pub struct SessionTable {
-    by_node: HashMap<NodeId, LeafSession>,
+    by_node: Map<NodeId, LeafSession>,
 }
 
 impl SessionTable {

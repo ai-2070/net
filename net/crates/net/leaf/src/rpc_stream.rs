@@ -63,8 +63,9 @@
 //! out through [`StreamCallRegistry::take_outbound`], time in through
 //! `advance(now)`. No timers, no runtime, no `unsafe`.
 
+use crate::collections::Map;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bytes::Bytes;
@@ -456,7 +457,7 @@ fn push_cancel(out: &Rc<RefCell<VecDeque<OutFrame>>>, core: &CallCore) {
 pub struct StreamCallRegistry {
     origin_hash: u64,
     next_call_id: u64,
-    calls: HashMap<u64, CallCore>,
+    calls: Map<u64, CallCore>,
     out: Rc<RefCell<VecDeque<OutFrame>>>,
 }
 
@@ -484,7 +485,7 @@ impl StreamCallRegistry {
         Self {
             origin_hash,
             next_call_id: call_id_seed ^ (1 << 63),
-            calls: HashMap::new(),
+            calls: Map::new(),
             out: Rc::new(RefCell::new(VecDeque::new())),
         }
     }

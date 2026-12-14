@@ -14,7 +14,8 @@
 //! browser is then needed only to prove the transport, which is what
 //! the Playwright matrix and the wasm runner are for.
 
-use std::collections::{HashMap, VecDeque};
+use crate::collections::{Map, Set};
+use std::collections::VecDeque;
 
 use bytes::Bytes;
 use net_wire::clock::Instant;
@@ -527,14 +528,14 @@ struct PendingMembership {
 pub struct LeafNode {
     identity: LeafIdentity,
     sessions: SessionTable,
-    handshakes: HashMap<NodeId, InFlightHandshake>,
+    handshakes: Map<NodeId, InFlightHandshake>,
     /// Responder establishments waiting for their initiator's
     /// establishment proof, keyed by the **claimed** peer id.
     ///
     /// One per claimed peer: a second message 1 for the same claim
     /// supersedes the first, and replacing the entry is what retires
     /// the predecessor's right to install.
-    provisional: HashMap<NodeId, ProvisionalAdmission>,
+    provisional: Map<NodeId, ProvisionalAdmission>,
     /// Peers whose provisional establishment was promoted by a
     /// verified proof since the driver last read this.
     ///
@@ -547,10 +548,10 @@ pub struct LeafNode {
     /// stream id. Keying on the peer would hand a replacement its
     /// predecessor's cursor, and the successor's sequence zero would
     /// be refused as a duplicate.
-    rx_streams: HashMap<(u64, u64), RxStream>,
+    rx_streams: Map<(u64, u64), RxStream>,
     calls: CallTable,
     /// What this leaf has registered each `(peer, stream id)` as.
-    stream_kinds: HashMap<(NodeId, u64), StreamKind>,
+    stream_kinds: Map<(NodeId, u64), StreamKind>,
     /// `(peer, stream id)` → the nonce of the `0x0A00` request whose
     /// registration is the one now in `stream_kinds`, so a refusal
     /// rolls back only the registration **its own request** created.
@@ -572,18 +573,18 @@ pub struct LeafNode {
     /// Subscribe while the local claim was gone, and the same keying
     /// could retire an nRPC reply-carrier reservation re-established
     /// after an earlier refusal.
-    channel_claims: HashMap<(NodeId, u64), u64>,
+    channel_claims: Map<(NodeId, u64), u64>,
     /// `(incarnation, stream id)` → the receiver's cumulative
     /// consumed-byte count as of the last stream-window frame this
     /// leaf sent, so *credit* is granted on a volume threshold
     /// rather than per packet.
-    grants_sent: HashMap<(u64, u64), u64>,
+    grants_sent: Map<(u64, u64), u64>,
     /// `(incarnation, stream id)` → the cumulative ack the last
     /// stream-window frame carried. The peer's retransmit window
     /// prunes against this number, and it is not a volume — see
     /// [`LeafNode::maybe_grant`] for why it cannot share the
     /// credit cadence.
-    acks_sent: HashMap<(u64, u64), u64>,
+    acks_sent: Map<(u64, u64), u64>,
     announcements: AnnouncementStore,
     seen_signals: SeenSignals,
     counters: LeafCounters,
@@ -594,11 +595,11 @@ pub struct LeafNode {
     announcement_version: u64,
     /// The peer's published RTC socket, per peer, for the
     /// `UdpBlocked` evidence and the `connected` event.
-    peer_rtc_addr: HashMap<NodeId, String>,
+    peer_rtc_addr: Map<NodeId, String>,
     /// Every endpoint the peer published, when there is more than one
     /// (a dual-stack anchor). Set and cleared beside
     /// [`Self::peer_rtc_addr`], for the same establishment.
-    peer_rtc_addrs: HashMap<NodeId, Vec<String>>,
+    peer_rtc_addrs: Map<NodeId, Vec<String>>,
     /// `peer` → the peer that **relays** for it: every packet for
     /// `peer` leaves wrapped in a routing envelope and addressed to
     /// the relay's transport instead (plan §9 step 3).
@@ -608,7 +609,7 @@ pub struct LeafNode {
     /// here. A direct DataChannel for `peer` is what removes the
     /// entry ([`Self::clear_peer_relay`]) — §9 step 4's replacement,
     /// from the addressing side.
-    relays: HashMap<NodeId, NodeId>,
+    relays: Map<NodeId, NodeId>,
     /// Subscribe nonces, so an Ack can be correlated.
     next_nonce: u64,
     /// The `0x0A00` requests this leaf is waiting for an Ack to, by
@@ -619,7 +620,7 @@ pub struct LeafNode {
     /// refused", and one that lands nowhere is indistinguishable from
     /// admission — the failure this table exists to end. Bounded by
     /// [`MEMBERSHIP_ACK_DEADLINE_MS`] and swept in [`Self::tick`].
-    pending_memberships: HashMap<u64, PendingMembership>,
+    pending_memberships: Map<u64, PendingMembership>,
     /// The delegation chain the anchor issued at enrollment. `None`
     /// means the session is still PROVISIONAL, and §12 refuses
     /// everything above the transport.
@@ -643,7 +644,7 @@ pub struct LeafNode {
     /// start refusing under load. Once per (peer, service) is the
     /// only correct cadence; cleared for a peer when its session
     /// goes, because the anchor's roster entry goes with it.
-    reply_subscriptions: std::collections::HashSet<(NodeId, u64)>,
+    reply_subscriptions: Set<(NodeId, u64)>,
     /// `(peer, carrier stream id)` the **nRPC plane owns** on the
     /// receive side.
     ///
@@ -660,7 +661,7 @@ pub struct LeafNode {
     /// cleared with `reply_subscriptions` when the session goes,
     /// because a carrier whose subscription the anchor forgot is not
     /// one the RPC plane still owns.
-    rpc_reply_carriers: std::collections::HashSet<(NodeId, u64)>,
+    rpc_reply_carriers: Set<(NodeId, u64)>,
     /// `(incarnation, stream id)` whose **send** half this leaf gave
     /// up on, and will not send on again.
     ///
@@ -679,7 +680,7 @@ pub struct LeafNode {
     /// [`Self::open_stream`] refuses to hand out a fresh handle for
     /// it, and a new session is what makes the id usable again —
     /// which is what [`Self::retire_incarnation`] clears it for.
-    send_failed: std::collections::HashSet<(u64, u64)>,
+    send_failed: Set<(u64, u64)>,
     /// `(incarnation, stream id)` whose **receive** half this leaf
     /// gave up on, and will not reassemble again.
     ///
@@ -696,7 +697,7 @@ pub struct LeafNode {
     /// was just reaped. A peer RESET **clears** it — that is the
     /// peer's send half restarting, which is exactly the case a
     /// new receive cursor is correct for.
-    recv_failed: std::collections::HashSet<(u64, u64)>,
+    recv_failed: Set<(u64, u64)>,
     /// The org-scoped streaming **caller** half: one sans-IO state
     /// machine per shape, its frames pumped onto the event plane
     /// beside the unary call table ([`crate::rpc_stream`]).
@@ -710,14 +711,14 @@ pub struct LeafNode {
     /// [`Self::rpc_reply_carriers`]. Written only by [`Self::org_serve`]
     /// and [`Self::resubscribe_served`]; exactly one plane owner per
     /// carrier.
-    served_carriers: HashMap<(NodeId, u64), String>,
+    served_carriers: Map<(NodeId, u64), String>,
     /// `(peer, canonical channel hash)` the peer SUBSCRIBED here — the
     /// leaf's mirror of core's `SubscriberRoster` for the channels it
     /// serves. Written by [`Self::handle_membership`]; read by
     /// [`Self::is_channel_subscriber`]. The leaf's response path is
     /// peer-addressed `DirectOnly`, so this roster never widens
     /// delivery — it is membership truth, not a fan-out list.
-    channel_subscribers: std::collections::HashSet<(NodeId, u64)>,
+    channel_subscribers: Set<(NodeId, u64)>,
     /// This leaf's entity as the org authority sees it
     /// (`AdmissionContext::provider`).
     org_entity: EntityId,
@@ -741,36 +742,36 @@ impl LeafNode {
         Self {
             identity,
             sessions: SessionTable::new(),
-            handshakes: HashMap::new(),
-            provisional: HashMap::new(),
+            handshakes: Map::new(),
+            provisional: Map::new(),
             verified_admissions: Vec::new(),
             reassembler: Reassembler::new(),
-            rx_streams: HashMap::new(),
+            rx_streams: Map::new(),
             calls: CallTable::with_seed(call_id_seed),
-            stream_kinds: HashMap::new(),
-            channel_claims: HashMap::new(),
-            grants_sent: HashMap::new(),
-            acks_sent: HashMap::new(),
+            stream_kinds: Map::new(),
+            channel_claims: Map::new(),
+            grants_sent: Map::new(),
+            acks_sent: Map::new(),
             announcements: AnnouncementStore::new(),
             seen_signals: SeenSignals::new(),
             counters: LeafCounters::new(),
             outbound: VecDeque::new(),
             events: Vec::new(),
             announcement_version: 1,
-            peer_rtc_addr: HashMap::new(),
-            peer_rtc_addrs: HashMap::new(),
-            relays: HashMap::new(),
+            peer_rtc_addr: Map::new(),
+            peer_rtc_addrs: Map::new(),
+            relays: Map::new(),
             next_nonce: 1,
-            pending_memberships: HashMap::new(),
-            reply_subscriptions: std::collections::HashSet::new(),
-            rpc_reply_carriers: std::collections::HashSet::new(),
-            send_failed: std::collections::HashSet::new(),
-            recv_failed: std::collections::HashSet::new(),
+            pending_memberships: Map::new(),
+            reply_subscriptions: Set::new(),
+            rpc_reply_carriers: Set::new(),
+            send_failed: Set::new(),
+            recv_failed: Set::new(),
             delegation_chain: None,
             org_calls,
             org_serves,
-            served_carriers: HashMap::new(),
-            channel_subscribers: std::collections::HashSet::new(),
+            served_carriers: Map::new(),
+            channel_subscribers: Set::new(),
             org_entity,
             org_revocation: crate::org::revocation::RevocationFacts::default(),
             org_replay: crate::org::replay::AdmissionReplayGuard::with_defaults(),

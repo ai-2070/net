@@ -34,7 +34,7 @@
 //! The browser witness drives the whole thing end to end against a
 //! real `context.setOffline`; the tests here pin the rule.
 
-use std::collections::HashMap;
+use crate::collections::{Map, Set};
 
 use net_wire::clock::Instant;
 
@@ -211,7 +211,7 @@ impl RetryLedger {
 #[derive(Debug)]
 pub struct RetryPolicy {
     /// Peer → the deadline of the episode that currently owns it.
-    episodes: HashMap<NodeId, Deadline>,
+    episodes: Map<NodeId, Deadline>,
     ledger: RetryLedger,
     window_ms: u64,
     /// Whether the page opted in. Until it does this owner starts
@@ -220,7 +220,7 @@ pub struct RetryPolicy {
     armed: bool,
     /// Peers whose repair this leaf currently owns, because it is
     /// the offerer of their live installed direct session.
-    owned: std::collections::HashSet<NodeId>,
+    owned: Set<NodeId>,
 }
 
 impl RetryPolicy {
@@ -228,11 +228,11 @@ impl RetryPolicy {
     /// `window_ms`.
     pub fn new(window_ms: u64) -> Self {
         Self {
-            episodes: HashMap::new(),
+            episodes: Map::new(),
             ledger: RetryLedger::default(),
             window_ms,
             armed: false,
-            owned: std::collections::HashSet::new(),
+            owned: Set::new(),
         }
     }
 
@@ -414,7 +414,7 @@ impl RetryPolicy {
 /// channel always carries a fresh identity.
 #[derive(Debug, Default)]
 pub struct LossReports {
-    filed: HashMap<NodeId, u64>,
+    filed: Map<NodeId, u64>,
 }
 
 impl LossReports {

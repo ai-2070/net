@@ -34,8 +34,9 @@
 //! through [`ServeRegistry::take_outbound`], time in through
 //! `advance(now)`. No timers, no runtime, no `unsafe`.
 
+use crate::collections::{Map, Set};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bytes::Bytes;
@@ -487,13 +488,13 @@ pub enum ServeError {
 /// pumps.
 pub struct ServeRegistry {
     origin_hash: u64,
-    services: HashMap<String, ServeOptions>,
-    handlers: HashMap<String, ServeHandler>,
+    services: Map<String, ServeOptions>,
+    handlers: Map<String, ServeHandler>,
     /// §3's opening reservations: keys held BEFORE any signature work
     /// and released on every refusal (the replay record, if one was
     /// inserted, stays consumed — Owner Q4).
-    openings: HashSet<(NodeId, u64, u64)>,
-    calls: HashMap<(NodeId, u64, u64), ServeCallState>,
+    openings: Set<(NodeId, u64, u64)>,
+    calls: Map<(NodeId, u64, u64), ServeCallState>,
     /// §6's failed-admission throttle (core's
     /// `MeshNode::admission_rate_limiter`): consulted BEFORE the
     /// signature work and charged on every denial except
@@ -521,10 +522,10 @@ impl ServeRegistry {
     pub fn new(origin_hash: u64) -> Self {
         Self {
             origin_hash,
-            services: HashMap::new(),
-            handlers: HashMap::new(),
-            openings: HashSet::new(),
-            calls: HashMap::new(),
+            services: Map::new(),
+            handlers: Map::new(),
+            openings: Set::new(),
+            calls: Map::new(),
             failure_limiter: AdmissionFailureLimiter::with_defaults(),
             live_key_refusals: 0,
             out: VecDeque::new(),
