@@ -212,7 +212,16 @@ pub struct AggregatorDaemon {
     /// earlier `Mutex<Option<Instant>>` that took 3 write-locks
     /// per tick to compute the same answer.
     start_instant: std::time::Instant,
+    /// Test seam: when set, `publish_summary` returns this instead of
+    /// publishing on the mesh.
+    #[cfg(test)]
+    publish_hook: parking_lot::Mutex<Option<PublishHook>>,
 }
+
+/// See `AggregatorDaemon::publish_hook`.
+#[cfg(test)]
+type PublishHook =
+    Arc<dyn Fn(&SummaryAnnouncement) -> Result<(), AggregatorPublishError> + Send + Sync>;
 
 impl AggregatorDaemon {
     /// Construct an aggregator bound to a live `MeshNode`. Fails
@@ -248,6 +257,8 @@ impl AggregatorDaemon {
             shutdown: Arc::new(AtomicBool::new(false)),
             background: parking_lot::Mutex::new(None),
             start_instant: std::time::Instant::now(),
+            #[cfg(test)]
+            publish_hook: parking_lot::Mutex::new(None),
         })
     }
 
@@ -335,15 +346,7 @@ impl AggregatorDaemon {
         let _tick = self.tick_lock.lock().await;
         let batch = self.produce_summaries();
         let novel = self.filter_novel(batch);
-        let mut published = 0;
-        let mut kept: Vec<SummaryAnnouncement> = Vec::with_capacity(novel.len());
-        for summary in novel {
-            self.publish_summary(&summary).await?;
-            published += 1;
-            kept.push(summary);
-        }
-        self.append_to_latest(kept);
-        Ok(published)
+        self.publish_batch(novel, None).await
     }
 
     /// Shutdown-aware variant of [`Self::tick_and_publish`].
@@ -365,21 +368,47 @@ impl AggregatorDaemon {
         let _tick = self.tick_lock.lock().await;
         let batch = self.produce_summaries();
         let novel = self.filter_novel(batch);
-        let mut published = 0;
+        self.publish_batch(novel, Some(shutdown)).await
+    }
+
+    /// Publish `novel` in order and append what was published to the
+    /// latest buffer, stopping early when `shutdown` is set.
+    ///
+    /// BUG_AUDIT_2026_11_14 AGG-02: on a publish error the summaries
+    /// already published are appended before the error is returned.
+    /// The `?` used to return first, so the published prefix never
+    /// reached the buffer: queries saw stale state, and the next tick
+    /// found those summaries novel again and republished them, every
+    /// tick, for as long as a later kind kept failing. The failed
+    /// summary and those after it are not appended, so they stay novel
+    /// and the next tick retries them (as [`Self::summarize_now`]
+    /// already did).
+    async fn publish_batch(
+        &self,
+        novel: Vec<SummaryAnnouncement>,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<usize, AggregatorPublishError> {
         let mut kept: Vec<SummaryAnnouncement> = Vec::with_capacity(novel.len());
+        let mut failure = None;
         for summary in novel {
-            if shutdown.load(Ordering::Acquire) {
+            if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
                 // Stop mid-batch; the summaries published so far
                 // still land in the latest buffer below so the
                 // local view stays consistent.
                 break;
             }
-            self.publish_summary(&summary).await?;
-            published += 1;
+            if let Err(e) = self.publish_summary(&summary).await {
+                failure = Some(e);
+                break;
+            }
             kept.push(summary);
         }
+        let published = kept.len();
         self.append_to_latest(kept);
-        Ok(published)
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(published),
+        }
     }
 
     /// One tick on demand, for the `SummarizeNow` query: produce, publish
@@ -537,6 +566,10 @@ impl AggregatorDaemon {
         &self,
         summary: &SummaryAnnouncement,
     ) -> Result<(), AggregatorPublishError> {
+        #[cfg(test)]
+        if let Some(hook) = self.publish_hook.lock().clone() {
+            return hook(summary);
+        }
         let channel = self.summary_channel_name(summary.fold_kind)?;
         let publisher = self
             .mesh
@@ -1182,6 +1215,54 @@ mod tests {
             agg.tick_once();
         }
         assert_eq!(agg.latest_summaries().len(), LATEST_SUMMARIES_CAP);
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-02: when a later kind's publish fails,
+    /// the kinds already published reach the latest buffer, are not
+    /// republished by the next tick, and the failed one is retried.
+    #[tokio::test]
+    async fn a_later_publish_error_keeps_the_published_prefix() {
+        use crate::adapter::net::behavior::fold::reservation::ReservationFold;
+        let mesh = build_mesh().await;
+        let kp = EntityKeypair::generate();
+        mesh.capability_fold()
+            .apply(sign_cap(&kp, 0xA, 1, NodeState::Idle))
+            .unwrap();
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_fold_kind(ReservationFold::KIND_ID)
+            .with_interval(Duration::from_secs(60));
+        let agg = AggregatorDaemon::new(cfg, mesh).expect("new");
+        let attempts: Arc<parking_lot::Mutex<Vec<u16>>> = Arc::default();
+        let log = attempts.clone();
+        *agg.publish_hook.lock() = Some(Arc::new(move |s: &SummaryAnnouncement| {
+            log.lock().push(s.fold_kind);
+            if s.fold_kind == ReservationFold::KIND_ID {
+                Err(AggregatorPublishError::Encode("injected".into()))
+            } else {
+                Ok(())
+            }
+        }));
+
+        assert!(agg.tick_and_publish().await.is_err());
+        let latest = agg.latest_summaries();
+        assert!(
+            latest
+                .iter()
+                .any(|s| s.fold_kind == CapabilityFold::KIND_ID),
+            "the published capability summary reaches the buffer"
+        );
+        assert!(!latest
+            .iter()
+            .any(|s| s.fold_kind == ReservationFold::KIND_ID));
+
+        attempts.lock().clear();
+        assert!(agg.tick_and_publish().await.is_err());
+        assert_eq!(
+            *attempts.lock(),
+            vec![ReservationFold::KIND_ID],
+            "the next tick retries only the failed kind"
+        );
     }
 
     #[tokio::test]
