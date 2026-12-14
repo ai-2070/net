@@ -61,6 +61,11 @@ static const cu_eval_case cu_eval_cases[] = {
     {"equals_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"equals\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"value\":\"3.12\"}],\"root_idx\":0}", "[\"software.runtime.python=3.10\",\"software.runtime.python=3.12\"]", "{}", 1},
     {"semver_at_least_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"semver_at_least\",\"key\":{\"axis\":\"software\",\"key\":\"runtime.python\"},\"version\":\"3.12\"}],\"root_idx\":0}", "[\"software.runtime.python=3.10\",\"software.runtime.python=3.12\"]", "{}", 1},
     {"numeric_at_least_multi_valued_key_matches_any_value", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":64.0}],\"root_idx\":0}", "[\"hardware.memory_gb=32\",\"hardware.memory_gb=128\"]", "{}", 1},
+    {"numeric_rejects_js_hex_integer_literal", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":100.0}],\"root_idx\":0}", "[\"hardware.memory_gb=0x100\"]", "{}", 0},
+    {"numeric_rejects_js_octal_integer_literal", "{\"nodes\":[{\"kind\":\"numeric_in_range\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"min\":1.0,\"max\":1000.0}],\"root_idx\":0}", "[\"hardware.memory_gb=0o777\"]", "{}", 0},
+    {"metadata_numeric_rejects_js_binary_integer_literal", "{\"nodes\":[{\"kind\":\"metadata_numeric_at_least\",\"key\":\"capacity\",\"threshold\":100.0}],\"root_idx\":0}", "[]", "{\"capacity\":\"0b1111111\"}", 0},
+    {"numeric_accepts_leading_dot_with_exponent", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":128.0}],\"root_idx\":0}", "[\"hardware.memory_gb=.128e3\"]", "{}", 1},
+    {"numeric_rejects_non_ascii_decimal_digits", "{\"nodes\":[{\"kind\":\"numeric_at_least\",\"key\":{\"axis\":\"hardware\",\"key\":\"memory_gb\"},\"threshold\":100.0}],\"root_idx\":0}", "[\"hardware.memory_gb=\331\241\331\240\331\240\"]", "{}", 0},
 };
 #define CU_EVAL_CASES_N (sizeof cu_eval_cases / sizeof cu_eval_cases[0])
 

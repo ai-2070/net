@@ -1004,6 +1004,14 @@ def _adapt_placement_filter(fn: PlacementFilterFn) -> PlacementFilterFn:
 _NUMERIC_RE = __import__("re").compile(r"^-?\d+(\.\d+)?$")
 
 
+# Rust's ``f64::from_str`` grammar: an optional sign, then either a
+# decimal (digits with an optional fraction, or a leading-dot fraction;
+# an optional exponent with at least one digit) or one of the special
+# literals, case-insensitively. ``[0-9]`` is ASCII-only in ``re``.
+_RUST_F64_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_RUST_F64_SPECIAL = re.compile(r"[+-]?(?:inf|infinity|nan)", re.IGNORECASE)
+
+
 def _try_parse_float(s: str) -> Optional[float]:
     """Parse a tag/metadata value as f64, matching Rust's
     ``value.parse::<f64>()`` semantics. Accepts decimal,
@@ -1034,9 +1042,12 @@ def _try_parse_float(s: str) -> Optional[float]:
     # (``float("1_000") == 1000.0``); Rust's ``f64::from_str``
     # rejects them. A peer announcing ``hardware.cpu_cores=1_000``
     # then evaluated NumericAtLeast differently across bindings.
-    # Hex floats aren't a Python concern (``float("0x1p3")`` already
-    # raises ValueError) but underscores need the explicit gate.
-    if "_" in s:
+    #
+    # TSDK-03: ``float()`` also reads non-ASCII decimal digits
+    # (``float("١٠٠") == 100.0``), which Rust rejects. Gate on Rust's
+    # whole grammar — the TS evaluator's ``RUST_F64_DECIMAL`` gate —
+    # rather than on the characters known to differ.
+    if not (_RUST_F64_DECIMAL.fullmatch(s) or _RUST_F64_SPECIAL.fullmatch(s)):
         return None
     try:
         return float(s)

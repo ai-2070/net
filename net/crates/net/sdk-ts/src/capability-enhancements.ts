@@ -1230,14 +1230,22 @@ function parseRustF64(s: string): number | undefined {
     return lower.startsWith('-') ? -Infinity : Infinity;
   }
   if (stripped === 'nan') return Number.NaN;
-  // `Number()` accepts the rest of f64::from_str's grammar (decimal,
-  // scientific, leading `+`/`-`, `.5`, `1.`). It also accepts `""`
-  // and whitespace-only as `0` — both already rejected above. Any
-  // other input that Rust's parse rejects falls through to NaN here
-  // (e.g. `"abc"`, `"1abc"`, `"0x1p3"`).
-  const n = Number(s);
-  return Number.isNaN(n) ? undefined : n;
+  // TSDK-03: gate on the rest of f64::from_str's grammar before
+  // `Number()` sees the string. `Number()` also accepts JavaScript-only
+  // integer literals (`0x100`, `0b11`, `0o17`), so a metadata value
+  // `capacity=0x100` passed `>= 100` here as 256 while Rust's parse
+  // rejected it.
+  if (!RUST_F64_DECIMAL.test(s)) return undefined;
+  return Number(s);
 }
+
+/**
+ * The decimal part of Rust's `f64::from_str` grammar: an optional sign,
+ * digits with an optional fraction (`1`, `1.`, `1.5`, `.5`, never a
+ * bare `.`), and an optional exponent (`e`/`E`, optional sign, at
+ * least one digit). The special literals are handled before this test.
+ */
+const RUST_F64_DECIMAL = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
 /**
  * Test whether the wire-format tag list carries any tag for `key` —

@@ -50,6 +50,11 @@ install time.
   and could reject a capability set the substrate matches, depending on tag
   order. They now match when any value satisfies the leaf, as in Rust. The
   trace and debug-report helpers share the change.
+- **Numeric predicates refuse JavaScript-only number syntax.** A tag or
+  metadata value written `0x100`, `0o777` or `0b1111111` is no longer read
+  as a number; Rust's `f64` parse refuses it, so a numeric leaf on it is
+  false, as in the substrate. Decimal, exponent, `inf` and `nan` forms are
+  unchanged.
 
 ### Added
 
