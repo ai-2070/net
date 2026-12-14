@@ -3172,16 +3172,20 @@ impl LeafNode {
     /// [`ControlPlane::publish_announcement`](crate::control_plane::ControlPlane::publish_announcement);
     /// [`Self::announce_to_peer`] additionally sends them to one peer
     /// over the session, which is the route-learning path §7 reuses.
+    ///
+    /// A refusal ([`LeafError::AnnouncementTooLarge`] for a set that
+    /// does not fit one packet) consumes no version.
     pub fn build_announcement(&mut self, capabilities: &[String]) -> Result<Vec<u8>> {
         let version = self.announcement_version;
-        self.announcement_version = self.announcement_version.saturating_add(1);
-        announce::build_announcement(
+        let signed = announce::build_announcement(
             &self.identity,
             capabilities,
             version,
             clock::now_unix_nanos(),
             announce::DEFAULT_TTL_SECS,
-        )
+        )?;
+        self.announcement_version = self.announcement_version.saturating_add(1);
+        Ok(signed)
     }
 
     /// Send an already-signed announcement to one peer as a
@@ -3199,7 +3203,14 @@ impl LeafNode {
     /// `find_best_node` reads. The stream id is the subprotocol id,
     /// which is what the core's own `build_subprotocol_packet` uses
     /// for control frames.
+    ///
+    /// Refused with [`LeafError::AnnouncementTooLarge`], sending
+    /// nothing, when `announcement` is over
+    /// [`announce::MAX_ANNOUNCEMENT_WIRE_BYTES`]: the reliable send
+    /// below would fragment it and the anchor would fold it, but no
+    /// native peer beyond the anchor could receive it.
     pub fn announce_to_peer(&mut self, peer: NodeId, announcement: &[u8]) -> Result<()> {
+        announce::check_announcement_size(announcement.len())?;
         self.send_subprotocol(
             peer,
             u64::from(SUBPROTOCOL_CAPABILITY_ANN),
@@ -5877,6 +5888,67 @@ mod tests {
             to.on_datagram(id, packet.packet, clock::now());
         }
         n
+    }
+
+    /// Announcement-parts slice 0, gap 1
+    /// (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): a leader tab
+    /// announces the union of its followers' capabilities, and a union
+    /// over one packet used to be fragmented by the reliable `0x0C00`
+    /// send, folded by the anchor and then lost on every native link
+    /// beyond it. It is refused, typed, before anything is sent — at
+    /// the builder and at the send.
+    ///
+    /// Inverse: drop `check_announcement_size` from
+    /// `announce::build_announcement` — the union builds and the send
+    /// fragments it (`take_outbound` is non-empty); drop it from
+    /// `announce_to_peer` — the hand-built oversize document is sent.
+    #[test]
+    fn a_leader_union_over_one_packet_is_refused_and_nothing_is_sent() {
+        use crate::leader::FollowerRegistry;
+
+        let (mut a, b) = pair();
+        let bid = b.node_id();
+        let mut registry = FollowerRegistry::new();
+        for follower in 0..40u64 {
+            let capabilities: Vec<String> = (0..4)
+                .map(|i| format!("follower-{follower:02}.capability-{i}.{}", "x".repeat(40)))
+                .collect();
+            registry.attach(follower, Vec::<String>::new(), capabilities);
+        }
+        let union = registry.capability_union();
+        assert!(
+            union.iter().map(String::len).sum::<usize>() > announce::MAX_ANNOUNCEMENT_WIRE_BYTES,
+            "the premise: a union no single packet can carry"
+        );
+        let version = a.announcement_version;
+
+        match a.build_announcement(&union) {
+            Err(LeafError::AnnouncementTooLarge { bytes, limit }) => {
+                assert_eq!(limit, announce::MAX_ANNOUNCEMENT_WIRE_BYTES);
+                assert!(bytes > limit, "{bytes} > {limit}");
+            }
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+        assert_eq!(
+            a.announcement_version, version,
+            "a refusal consumes no version"
+        );
+        assert!(a.take_outbound().is_empty(), "nothing was sent");
+
+        // A document built elsewhere is refused at the send as well.
+        let oversized = vec![b' '; announce::MAX_ANNOUNCEMENT_WIRE_BYTES + 1];
+        assert!(matches!(
+            a.announce_to_peer(bid, &oversized),
+            Err(LeafError::AnnouncementTooLarge { .. })
+        ));
+        assert!(a.take_outbound().is_empty(), "nothing was sent");
+
+        // The bound, not a ban: a union that fits is built and sent.
+        let fits = a
+            .build_announcement(&union[..8])
+            .expect("a smaller union fits");
+        a.announce_to_peer(bid, &fits).expect("sent");
+        assert_eq!(a.take_outbound().len(), 1, "one packet, unfragmented");
     }
 
     fn delivered(node: &mut LeafNode) -> Vec<Vec<u8>> {

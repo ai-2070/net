@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 use net_sdk::capabilities::{
     CapabilityAnnouncement, CapabilityGroupId as GroupId, CapabilitySet,
-    CapabilitySubnetId as SubnetId, CapabilityTagError, Tag, MAX_ALLOW_LIST_LEN, RESERVED_PREFIXES,
+    CapabilitySubnetId as SubnetId, CapabilityTagError, Tag, MAX_ALLOW_LIST_LEN,
+    MAX_ANNOUNCEMENT_WIRE_BYTES, RESERVED_PREFIXES,
 };
 use serde::Serialize;
 
@@ -449,6 +450,18 @@ async fn run_announce(
     //    `CapabilityAnnouncement::from_bytes` and folds via
     //    `CapabilityIndex::index`.
     let bytes = ann.to_bytes();
+    // Announcement-parts slice 0 (gap 2): no peer could receive an
+    // announcement over one packet — native nodes refuse to announce
+    // one, and a forwarder never floods one — so writing it would hand
+    // the operator a file that silently goes nowhere.
+    if bytes.len() > MAX_ANNOUNCEMENT_WIRE_BYTES {
+        return Err(invalid_args(format!(
+            "the signed announcement is {} bytes and one packet carries at most \
+             {MAX_ANNOUNCEMENT_WIRE_BYTES} (capability announcements are not \
+             fragmented; announce fewer or shorter tags). Nothing was written",
+            bytes.len()
+        )));
+    }
     write_announcement_output(args.out.as_deref(), &args.key, &bytes).await?;
     Ok(())
 }

@@ -64,7 +64,8 @@ use super::behavior::broadcast::{
     SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
 };
 use super::behavior::capability::{
-    CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ScopeFilter, MAX_CAPABILITY_HOPS,
+    CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ScopeFilter,
+    MAX_ANNOUNCEMENT_WIRE_BYTES, MAX_CAPABILITY_HOPS,
 };
 use super::behavior::loadbalance::HealthStatus;
 use super::behavior::proximity::{
@@ -2898,6 +2899,10 @@ struct DispatchCtx {
     /// SI-2a: over-cap refusal tally. See the matching field on
     /// `MeshNode`.
     sensing_over_cap: Arc<AtomicU64>,
+    /// Announcement-parts slice 0: announcements held but never
+    /// forwarded or replayed because they exceed one packet. See the
+    /// matching field on `MeshNode`.
+    oversized_announcement_drops: Arc<AtomicU64>,
     /// SI-2a: the owner root this node's sensing plane serves. See
     /// the matching field on `MeshNode`.
     sensing_local_root: sensing::AudienceScopeCommitment,
@@ -5996,13 +6001,9 @@ const MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE: usize = 256;
 #[cfg(feature = "dataforts")]
 const MAX_BLOB_HEAT_TAG_BYTES: usize = 4 * 1024;
 
-/// Room a forwarder needs beyond the origin's signed bytes: the
-/// serialized `"hop_count":N,` field it adds (at most 16 bytes of JSON).
-const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
-
-/// The largest signed capability announcement this node publishes: one
-/// unfragmented event, less the forwarding headroom (DISC-01).
-const MAX_ANNOUNCEMENT_WIRE_BYTES: usize = protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
+// `ANNOUNCEMENT_FORWARD_HEADROOM` and `MAX_ANNOUNCEMENT_WIRE_BYTES` moved to
+// `behavior::capability` (announcement-parts slice 0), so `net-mesh cap
+// announce` refuses at the same bound this node announces under.
 
 // `AddrInstallMode` used to live here, naming how `install_peer`
 // should touch `addr_to_node`. It is gone: the distinction it drew
@@ -14885,6 +14886,14 @@ pub struct MeshNode {
     /// dispatch-plane surface (the table itself reports per-call);
     /// SI-7 folds it into the full stats story.
     sensing_over_cap: Arc<AtomicU64>,
+    /// Announcement-parts slice 0 (gap 1 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): capability
+    /// announcements this node verified and folded but did not forward
+    /// (or replay) because their wire form is over one packet's event
+    /// limit. Only an RTC-reassembled announcement from a leaf can be
+    /// that large; forwarding it to a UDP peer would be a datagram every
+    /// receiver refuses, lost without trace.
+    oversized_announcement_drops: Arc<AtomicU64>,
     /// SI-2a: the owner-root commitment this node's sensing plane
     /// serves (plan §4.10): `config.sensing_owner_root`, defaulting
     /// to this node's own entity commitment. Precomputed once so the
@@ -16786,6 +16795,7 @@ impl MeshNode {
             sensing_interest_table,
             sensing_counters: Arc::new(sensing::SensingCounters::default()),
             sensing_over_cap: Arc::new(AtomicU64::new(0)),
+            oversized_announcement_drops: Arc::new(AtomicU64::new(0)),
             sensing_local_root,
             sensing_upstream_damper: Arc::new(DashMap::new()),
             #[cfg(feature = "redex")]
@@ -22329,6 +22339,18 @@ impl MeshNode {
     /// amplification bound, plan §5).
     pub fn sensing_over_cap_refusals(&self) -> u64 {
         self.sensing_over_cap.load(Ordering::Relaxed)
+    }
+
+    /// How many capability announcements this node folded but did not
+    /// forward or replay because their wire form exceeds one packet's
+    /// event limit ([`protocol::MAX_EVENT_SIZE`](net_wire::protocol::MAX_EVENT_SIZE)).
+    ///
+    /// Capability announcements are not fragmented on the native mesh,
+    /// so only one a leaf sent over RTC (where the transport reassembles
+    /// fragment groups) can be this large. Forwarding it would emit a
+    /// datagram no UDP receiver accepts.
+    pub fn oversized_announcement_drops(&self) -> u64 {
+        self.oversized_announcement_drops.load(Ordering::Relaxed)
     }
 
     /// Number of `(interest, provider)` branch keys currently in
@@ -30721,6 +30743,7 @@ impl MeshNode {
             sensing_interest_table: self.sensing_interest_table.clone(),
             sensing_counters: self.sensing_counters.clone(),
             sensing_over_cap: self.sensing_over_cap.clone(),
+            oversized_announcement_drops: self.oversized_announcement_drops.clone(),
             sensing_local_root: self.sensing_local_root,
             sensing_fleet_scope: self.config.sensing_owner_root.is_some(),
             sensing_upstream_damper: self.sensing_upstream_damper.clone(),
@@ -47062,51 +47085,69 @@ impl MeshNode {
             // signature remains valid because `signed_payload()`
             // zeros `hop_count` on verify.
             let fwd_bytes = forwarded.to_bytes();
-            // Only a signature-verified announcement is kept for replay:
-            // replay must carry origin authentication, not a forwarder's
-            // say-so. A newer version supersedes (withdrawal is a newer
-            // announcement without the capability).
-            if signature_verified {
-                // The origin's tenant as of NOW, while its session is
-                // still in the table (see `HeldAnnouncement`). One already
-                // recorded for this origin is kept when none resolves now
-                // (a newer version forwarded after its direct session
-                // closed): fail closed, never back to "meets everyone".
-                let held_ann = HeldAnnouncement {
-                    ann: forwarded,
-                    #[cfg(feature = "webrtc")]
-                    tenant: tenant_of(&ctx.peers, ann.node_id).or_else(|| {
-                        ctx.relay_announcements
-                            .get(&ann.node_id)
-                            .and_then(|held| held.value().tenant)
-                    }),
-                };
-                match ctx.relay_announcements.entry(ann.node_id) {
-                    dashmap::mapref::entry::Entry::Occupied(mut held) => {
-                        // DISC-03: an expired record never blocks its
-                        // replacement. An origin that restarted counts
-                        // versions from the start again; requiring an
-                        // increase over a record that had already expired
-                        // kept replaying nothing (the record is filtered
-                        // as expired) while refusing every fresh,
-                        // lower-numbered announcement. Only a NEWER one
-                        // by its signed timestamp, though: a delayed,
-                        // superseded announcement with a long ttl is not
-                        // a restart and must not take the slot.
-                        let held_ann_ref = &held.get().ann;
-                        if held_ann_ref.version < held_ann.ann.version
-                            || (held_ann_ref.is_expired()
-                                && held_ann.ann.timestamp_ns > held_ann_ref.timestamp_ns)
-                        {
-                            held.insert(held_ann);
+            // Announcement-parts slice 0 (gap 1): a leaf's announcement
+            // reassembled from RTC fragments can be larger than one
+            // packet's event. It is folded below, as any verified
+            // announcement is, but it is neither forwarded nor held for
+            // replay: every native receiver refuses a datagram whose
+            // payload is over the limit, so the flood would be lost
+            // silently on each link. Counted instead.
+            if fwd_bytes.len() > protocol::MAX_EVENT_SIZE {
+                ctx.oversized_announcement_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    origin = format!("{:#x}", ann.node_id),
+                    len = fwd_bytes.len(),
+                    limit = protocol::MAX_EVENT_SIZE,
+                    "capability: announcement over one packet; folded, not forwarded"
+                );
+            } else {
+                // Only a signature-verified announcement is kept for replay:
+                // replay must carry origin authentication, not a forwarder's
+                // say-so. A newer version supersedes (withdrawal is a newer
+                // announcement without the capability).
+                if signature_verified {
+                    // The origin's tenant as of NOW, while its session is
+                    // still in the table (see `HeldAnnouncement`). One already
+                    // recorded for this origin is kept when none resolves now
+                    // (a newer version forwarded after its direct session
+                    // closed): fail closed, never back to "meets everyone".
+                    let held_ann = HeldAnnouncement {
+                        ann: forwarded,
+                        #[cfg(feature = "webrtc")]
+                        tenant: tenant_of(&ctx.peers, ann.node_id).or_else(|| {
+                            ctx.relay_announcements
+                                .get(&ann.node_id)
+                                .and_then(|held| held.value().tenant)
+                        }),
+                    };
+                    match ctx.relay_announcements.entry(ann.node_id) {
+                        dashmap::mapref::entry::Entry::Occupied(mut held) => {
+                            // DISC-03: an expired record never blocks its
+                            // replacement. An origin that restarted counts
+                            // versions from the start again; requiring an
+                            // increase over a record that had already expired
+                            // kept replaying nothing (the record is filtered
+                            // as expired) while refusing every fresh,
+                            // lower-numbered announcement. Only a NEWER one
+                            // by its signed timestamp, though: a delayed,
+                            // superseded announcement with a long ttl is not
+                            // a restart and must not take the slot.
+                            let held_ann_ref = &held.get().ann;
+                            if held_ann_ref.version < held_ann.ann.version
+                                || (held_ann_ref.is_expired()
+                                    && held_ann.ann.timestamp_ns > held_ann_ref.timestamp_ns)
+                            {
+                                held.insert(held_ann);
+                            }
+                        }
+                        dashmap::mapref::entry::Entry::Vacant(slot) => {
+                            slot.insert(held_ann);
                         }
                     }
-                    dashmap::mapref::entry::Entry::Vacant(slot) => {
-                        slot.insert(held_ann);
-                    }
                 }
+                Self::forward_capability_announcement(fwd_bytes, ann.node_id, from_node, ctx);
             }
-            Self::forward_capability_announcement(fwd_bytes, ann.node_id, from_node, ctx);
         }
 
         // Strip substrate-reserved metadata keys from the local copy
@@ -47504,6 +47545,10 @@ impl MeshNode {
                 }
             })
             .map(|e| e.value().ann.to_bytes())
+            // Announcement-parts slice 0: the handler never holds one
+            // over a packet (it counts and drops it instead), and this
+            // keeps replay from ever emitting one whatever was held.
+            .filter(|bytes| bytes.len() <= protocol::MAX_EVENT_SIZE)
             .collect();
         if held.is_empty() {
             return;
@@ -59970,6 +60015,83 @@ mod fold_publisher_helpers_tests {
             .announcement_bytes_for_send_for_test()
             .expect("published");
         assert!(bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
+    }
+
+    /// Announcement-parts slice 0, gap 1
+    /// (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): an
+    /// announcement event larger than one packet that reaches the handler
+    /// is verified and folded, but it is neither forwarded nor held for
+    /// replay — every native receiver refuses such a datagram, so the
+    /// flood would be lost silently on each link — and the drop is
+    /// counted.
+    ///
+    /// The event is handed to the handler directly: no native ingress
+    /// delivers one today (a leaf's fragmented `0x0C00` frame is
+    /// dispatched piece by piece, before RTC reassembly, and never
+    /// decodes — `rtc_repairs::an_anchor_neither_folds_nor_forwards_a_
+    /// fragmented_leaf_announcement`). This pins the forwarder's own
+    /// guard, whatever ingress produces such an event later.
+    ///
+    /// Inverse: drop the size guard in `handle_capability_announcement`
+    /// — the anchor sends the 20 KB bytes to C on `0x0C00`, holds them
+    /// for replay, and the counter stays at 0.
+    #[tokio::test]
+    async fn an_announcement_over_one_packet_is_folded_but_never_forwarded() {
+        use crate::adapter::net::behavior::fold::capability::capability_tags_for;
+
+        let a = build_node_for_test().await;
+        let c = build_node_for_test().await;
+        let (a_id, c_id) = (a.node_id(), c.node_id());
+        let a_pub = *a.public_key();
+        let a_addr = a.local_addr();
+        let a_accept = a.clone();
+        let accept = tokio::spawn(async move { a_accept.accept(c_id).await });
+        c.connect(a_addr, &a_pub, a_id).await.expect("connect");
+        accept.await.expect("accept task").expect("accept");
+        a.start();
+        c.start();
+
+        // B: a direct peer of A, signing its own 20 KB announcement.
+        let b = EntityKeypair::generate();
+        let b_id = b.node_id();
+        let caps = CapabilitySet::new()
+            .add_tag("slice0.large")
+            .with_metadata("blob", "x".repeat(20_000));
+        let mut ann =
+            CapabilityAnnouncement::new(b_id, b.entity_id().clone(), 7, caps).with_ttl(300);
+        ann.sign(&b);
+        let bytes = ann.to_bytes();
+        assert!(bytes.len() > protocol::MAX_EVENT_SIZE, "the premise");
+
+        MeshNode::handle_capability_announcement(&bytes, b_id, &a.dispatch_ctx());
+
+        assert!(
+            capability_tags_for(&a.capability_fold, b_id)
+                .iter()
+                .any(|t| t == "slice0.large"),
+            "a verified announcement is folded whatever its size"
+        );
+        assert_eq!(a.oversized_announcement_drops(), 1, "the drop is counted");
+        assert_eq!(
+            a.relay_announcements_len(),
+            0,
+            "and it is not held for replay"
+        );
+
+        // Nothing went to C on the announcement stream (the forward is a
+        // spawned task, so give it the time it would have taken).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent_to_c = a
+            .peers
+            .get(&c_id)
+            .expect("C is A's peer")
+            .session
+            .try_stream(u64::from(SUBPROTOCOL_CAPABILITY_ANN))
+            .map_or(0, |stream| stream.current_tx_seq());
+        assert_eq!(
+            sent_to_c, 0,
+            "the anchor forwarded an over-packet announcement"
+        );
     }
 
     /// Slice 6: a local producer gets a meaningful refusal for an

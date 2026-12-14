@@ -111,6 +111,22 @@ pub enum LeafError {
         /// This connection's peer RTC endpoint, as announced.
         peer_rtc_addr: String,
     },
+    /// The signed capability announcement does not fit one packet.
+    ///
+    /// Capability announcements are not fragmented on the native
+    /// mesh: an anchor folds one it reassembled from this leaf's RTC
+    /// fragments, but no native peer beyond it could receive it, so
+    /// the leaf refuses to build or send it (gap 1 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). A browser
+    /// leader announcing the union of many followers' capabilities is
+    /// the case that reaches it. Nothing was sent.
+    AnnouncementTooLarge {
+        /// The signed announcement's size in bytes.
+        bytes: usize,
+        /// The most one announcement may carry,
+        /// [`MAX_ANNOUNCEMENT_WIRE_BYTES`](crate::announce::MAX_ANNOUNCEMENT_WIRE_BYTES).
+        limit: usize,
+    },
 }
 
 /// Why an RTC attempt did not produce a DataChannel.
@@ -293,6 +309,12 @@ impl fmt::Display for LeafError {
                  Omit iceServers to use the STUN endpoint the anchor announces (the \
                  stun_addr field of GET /rtc/anchor), or name a STUN server that is not \
                  this peer"
+            ),
+            Self::AnnouncementTooLarge { bytes, limit } => write!(
+                f,
+                "announcement too large: the signed announcement is {bytes} bytes and one \
+                 packet carries at most {limit} (capability announcements are not \
+                 fragmented; announce fewer or shorter capabilities). Nothing was sent"
             ),
         }
     }

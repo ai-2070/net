@@ -88,6 +88,36 @@ pub const TAG_FRAGMENT_REASSEMBLY: &str = "net.stream.fragment_reassembly@1";
 /// fixtures pin.
 pub const DEFAULT_TTL_SECS: u32 = 300;
 
+/// Room a native forwarder needs beyond the origin's signed bytes: the
+/// `"hop_count":N,` field it adds. The core's
+/// `behavior::capability::ANNOUNCEMENT_FORWARD_HEADROOM`.
+pub const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
+
+/// The largest signed announcement this leaf builds or sends: one
+/// unfragmented event, less [`ANNOUNCEMENT_FORWARD_HEADROOM`]. The
+/// core's `behavior::capability::MAX_ANNOUNCEMENT_WIRE_BYTES`, the
+/// bound every native producer announces under.
+///
+/// The leaf's own `0x0C00` send is reliable and would fragment past
+/// this transparently, and the anchor would reassemble and fold it,
+/// but no native peer beyond the anchor could ever receive it
+/// (gap 1 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). So
+/// it is refused here, typed, before anything is sent.
+pub const MAX_ANNOUNCEMENT_WIRE_BYTES: usize =
+    net_wire::protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
+
+/// `Ok` when a signed announcement of `len` bytes fits one packet,
+/// [`LeafError::AnnouncementTooLarge`] otherwise.
+pub fn check_announcement_size(len: usize) -> Result<()> {
+    if len > MAX_ANNOUNCEMENT_WIRE_BYTES {
+        return Err(LeafError::AnnouncementTooLarge {
+            bytes: len,
+            limit: MAX_ANNOUNCEMENT_WIRE_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Nanoseconds in a second.
 ///
 /// The unit `timestamp_ns` is stamped in, and — since the owner's
@@ -231,6 +261,9 @@ impl VerifiedAnnouncement {
 /// what makes the signature reproducible across processes (the
 /// core's `CapabilitySet` holds them in a `HashSet` and sorts on the
 /// way out for exactly this reason).
+///
+/// Refused with [`LeafError::AnnouncementTooLarge`] when the signed
+/// document is over [`MAX_ANNOUNCEMENT_WIRE_BYTES`].
 pub fn build_announcement(
     identity: &LeafIdentity,
     capabilities: &[String],
@@ -270,8 +303,10 @@ pub fn build_announcement(
             signed.insert("signature".into(), Value::String(hex_lower(&signature)));
         }
     }
-    serde_json::to_vec(&Value::Object(signed))
-        .map_err(|e| LeafError::Identity(format!("announcement encode: {e}")))
+    let bytes = serde_json::to_vec(&Value::Object(signed))
+        .map_err(|e| LeafError::Identity(format!("announcement encode: {e}")))?;
+    check_announcement_size(bytes.len())?;
+    Ok(bytes)
 }
 
 /// The signed fields of a leaf's announcement, in the core's

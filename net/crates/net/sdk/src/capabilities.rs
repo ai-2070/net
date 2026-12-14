@@ -141,7 +141,7 @@ pub use net::adapter::net::behavior::capability::{
     AcceleratorInfo, AcceleratorType, CapabilityAnnouncement, CapabilityFilter,
     CapabilityRequirement, CapabilitySet, GpuInfo, GpuVendor, HardwareCapabilities, Modality,
     ModelCapability, ResourceLimits, ScopeFilter, Signature64, SoftwareCapabilities,
-    ToolCapability, MAX_ALLOW_LIST_LEN,
+    ToolCapability, MAX_ALLOW_LIST_LEN, MAX_ANNOUNCEMENT_WIRE_BYTES,
 };
 
 // v0.4 capability-auth identity types. Aliased on re-export to

@@ -96,6 +96,7 @@ Other code already works around the same limit:
 These exist today. Each needs closing whatever is decided below.
 
 1. **A leaf can get an oversized announcement into the native mesh.** A browser leader tab announces the union of its followers' capabilities (`leaf/src/leader.rs:1866-1870`), and the leaf fragments a large announcement instead of refusing it. The anchor's RTC ingress reassembles any subprotocol (`src/adapter/net/rtc/fragment.rs`), verifies it, folds it, then forwards it re-serialized with no size check. Every UDP receiver refuses a packet whose `payload_len` is over `MAX_PAYLOAD_SIZE`, so the forward is lost silently. This was established by reading the code, not by a test.
+   - **Measured at slice 0 (the code wins):** the anchor does not get that far. The `0x0C00` arm of `process_local_packet` (`mesh.rs:35088`) returns before the RTC reassembly (`reassemble_rtc_fragments`, called further down the same function), so each fragment of the group is handed to `handle_capability_announcement` on its own and fails to decode. The oversized leaf announcement is neither folded nor forwarded: it is lost silently at the first hop (`rtc_repairs::an_anchor_neither_folds_nor_forwards_a_fragmented_leaf_announcement`). The leaf-side refusal is therefore the fix that matters; the forwarder guard stays as the bound for any ingress that ever does deliver such an event.
 2. **`cap announce` emits files no peer could receive** (no size check).
 3. **Org-scoped envelopes that are too large are dropped silently.** A seal failure (`DescriptorTooLarge`) only logs and drops the envelope for that round (`mesh.rs:25943-25948`, `26075-26080`), and the caller is not told.
 4. Unrelated, noticed in passing: the leaf emits `{"type":"announcement","announcement":{…}}` (`leaf/src/node.rs:272-273`), but the browser TS decoder reads `node_id`, `capabilities` and `verified` from the top level (`browser-ts/src/events.ts:256-263`), and its test uses a flat fixture.
@@ -631,6 +632,12 @@ These slices are the implementation plan, in landing order. Every slice leaves m
   - `cap announce` with 9 KB of metadata exits non-zero with the limit in the message.
 - **CI and vectors:** none changed.
 - **Exit:** the three witnesses are green.
+- **Done 2026-12-14:** `fix(discovery): capability parts slice 0 — no announcement over one packet is built, written or forwarded`. As landed, with the deviations:
+  - `MAX_ANNOUNCEMENT_WIRE_BYTES` (and `ANNOUNCEMENT_FORWARD_HEADROOM`) moved from private consts in `mesh.rs` to `pub` in `capability.rs`, re-exported by `net_sdk::capabilities`, so the CLI refuses at the bound the node announces under. The leaf mirrors it as `announce::MAX_ANNOUNCEMENT_WIRE_BYTES` (`net_wire::protocol::MAX_EVENT_SIZE − 16`).
+  - Native: `handle_capability_announcement` folds an over-packet event but neither forwards nor holds it for replay, and counts it (`MeshNode::oversized_announcement_drops`); `replay_relay_announcements_once` also filters by size.
+  - The anchor witness was adapted to the code (gap 1, "Measured at slice 0"): `rtc_repairs::an_anchor_neither_folds_nor_forwards_a_fragmented_leaf_announcement` pins what really happens to a fragmented 20 KB leaf announcement (lost at the anchor, nothing reaches the anchor's UDP peer), and the forwarder guard is pinned by `mesh::fold_publisher_helpers_tests::an_announcement_over_one_packet_is_folded_but_never_forwarded`, which hands the handler the event directly (RED with the guard removed: counter, replay hold and a `0x0C00` send to the UDP peer).
+  - Leaf: `LeafError::AnnouncementTooLarge { bytes, limit }` (proxy-encoded as `announcement_too_large`) from `announce::build_announcement` and `LeafNode::announce_to_peer`; a refusal consumes no version. Witness `node::tests::a_leader_union_over_one_packet_is_refused_and_nothing_is_sent` (RED for each of the two checks removed).
+  - CLI: `cap announce` has no metadata flag, so its witness (`cli/tests/cap_announce.rs::cap_announce_refuses_an_announcement_over_one_packet`) fills the 9 KB with tags; it exits 2 naming the limit and writes nothing.
 
 ### Slice 1: the part codec (`net-mesh-wire`)
 

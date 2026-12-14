@@ -380,3 +380,56 @@ fn cap_announce_still_replaces_an_older_announcement() {
         .collect();
     assert_eq!(names.len(), 2, "staging residue left behind: {names:?}");
 }
+
+/// Announcement-parts slice 0, gap 2
+/// (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): `cap announce`
+/// used to sign and write announcements no peer could receive. Over one
+/// packet it now exits non-zero, names the limit, and writes nothing.
+///
+/// The plan's witness says "9 KB of metadata"; `cap announce` has no
+/// metadata flag, so the 9 KB is carried by tags — the size check is
+/// on the signed bytes, whatever fills them.
+///
+/// Inverse: drop the size check in `cap.rs` — the command succeeds and
+/// writes the oversize file.
+#[test]
+fn cap_announce_refuses_an_announcement_over_one_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = generate_identity(&dir);
+    let out_path = dir.path().join("announcement.json");
+    let limit = net_sdk::capabilities::MAX_ANNOUNCEMENT_WIRE_BYTES;
+
+    let mut command = Command::cargo_bin("net-mesh").unwrap();
+    command
+        .args(["cap", "announce"])
+        .arg("--key")
+        .arg(&key_path);
+    // 40 distinct tags of ~230 bytes: about 9.2 KB of capability data.
+    for i in 0..40 {
+        command.args(["--tag", &format!("slice0.big.{i:02}.{}", "x".repeat(220))]);
+    }
+    let output = command.arg("--out").arg(&out_path).output().unwrap();
+    assert!(
+        !output.status.success(),
+        "an announcement over one packet must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&limit.to_string()),
+        "the refusal names the limit ({limit}): {stderr}"
+    );
+    assert!(!out_path.exists(), "nothing was written");
+
+    // The bound, not a ban: the same command with fewer tags writes.
+    Command::cargo_bin("net-mesh")
+        .unwrap()
+        .args(["cap", "announce"])
+        .arg("--key")
+        .arg(&key_path)
+        .args(["--tag", "slice0.small"])
+        .arg("--out")
+        .arg(&out_path)
+        .assert()
+        .success();
+    assert!(std::fs::read(&out_path).unwrap().len() <= limit);
+}
