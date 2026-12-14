@@ -582,3 +582,32 @@ assert reply.x.v == "s" and reply.y == [1, 2], reply
 "#,
     );
 }
+
+/// TG-02: input and output schemas each define `Payload` (a string in the
+/// input, an integer in the output), and both define an identical enum
+/// `Mode`. Each slot's `$ref` resolves to its own `Payload`; `Mode` is one
+/// declaration. Before the fix both slots emitted `TgTwoPayload` into one
+/// module, the output's replaced the input's, and the request rejected its
+/// own valid string.
+#[test]
+fn input_and_output_definitions_resolve_in_their_own_slot() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"type":"object","properties":{"p":{"$ref":"#/$defs/Payload"},"m":{"$ref":"#/$defs/Mode"}},
+        "required":["p","m"],"$defs":{"Payload":{"type":"string"},"Mode":{"enum":["a","b"]}}}"##;
+    let output = r##"{"type":"object","properties":{"p":{"$ref":"#/$defs/Payload"},"m":{"$ref":"#/$defs/Mode"}},
+        "required":["p","m"],"$defs":{"Payload":{"type":"integer"},"Mode":{"enum":["a","b"]}}}"##;
+    let work = generate_package(json!([descriptor("tg/two", input, Some(output))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_two import TgTwoRequest, call_tg_two
+sent, reply = call(call_tg_two, TgTwoRequest(p="s", m="a"), {"p": 7, "m": "b"})
+assert sent == {"p": "s", "m": "a"}, sent
+assert reply.p == 7 and isinstance(reply.p, int), reply
+"#,
+    );
+}

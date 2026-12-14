@@ -12,6 +12,7 @@
 use net_sdk::tool::ToolDescriptor;
 
 use super::schema::{self, Additional, ParsedSchema, Primitive, Schema};
+use super::symbols::{DefSymbols, Slot};
 use super::{module_basename, pascal_case, GenMeta, GeneratedFile};
 use crate::error::CliError;
 
@@ -66,7 +67,15 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
         None => None,
     };
 
-    let ctx = Ctx { prefix: &prefix };
+    let defs = DefSymbols::new(&prefix, &input, output.as_ref());
+    let ctx = Ctx {
+        defs: &defs,
+        slot: Slot::Input,
+    };
+    let out_ctx = Ctx {
+        defs: &defs,
+        slot: Slot::Output,
+    };
     let mut out = String::new();
 
     out.push_str(&header(d, meta));
@@ -75,7 +84,7 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
     // $defs first (request/response may reference them).
     emit_defs(&mut out, &input, &ctx);
     if let Some(o) = &output {
-        emit_defs(&mut out, o, &ctx);
+        emit_defs(&mut out, o, &out_ctx);
     }
 
     // Request.
@@ -100,7 +109,7 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
                 o.doc.as_deref().or(Some("Response body")),
                 d,
                 false,
-                &ctx,
+                &out_ctx,
             ));
         }
         None => {
@@ -119,10 +128,12 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta) -> Result<String, String> {
     Ok(out)
 }
 
-/// Per-tool render context — the PascalCase prefix used to name `$ref`
-/// targets so cross-tool `index.ts` re-exports don't collide.
+/// Per-tool render context: the symbol of every `$def` and the schema slot
+/// being rendered, so a `$ref` resolves within its own input or output
+/// schema.
 struct Ctx<'a> {
-    prefix: &'a str,
+    defs: &'a DefSymbols,
+    slot: Slot,
 }
 
 fn header(d: &ToolDescriptor, meta: &GenMeta) -> String {
@@ -139,11 +150,15 @@ fn header(d: &ToolDescriptor, meta: &GenMeta) -> String {
     )
 }
 
-/// Emit every `$def` of `parsed` as a named interface/type, prefixed with
-/// the tool name to keep `index.ts`'s `export *` collision-free.
+/// Emit every `$def` of `parsed` as a named interface/type under its
+/// allocated symbol. An output definition shared with the input (declared
+/// identically in both) is emitted once, with the input's.
 fn emit_defs(out: &mut String, parsed: &ParsedSchema, ctx: &Ctx) {
     for (name, schema) in &parsed.defs {
-        let ty_name = format!("{}{}", ctx.prefix, pascal_case(name));
+        if ctx.slot == Slot::Output && ctx.defs.is_shared(name) {
+            continue;
+        }
+        let ty_name = ctx.defs.get(ctx.slot, name);
         out.push_str(&render_type_decl(&ty_name, schema, None, ctx));
         out.push('\n');
     }
@@ -249,7 +264,7 @@ fn render_type(schema: &Schema, ctx: &Ctx) -> String {
         Schema::Const(v) => literal(v),
         Schema::Union(branches) => union(branches, ctx, " | "),
         Schema::Intersection(parts) => union(parts, ctx, " & "),
-        Schema::Ref(name) => format!("{}{}", ctx.prefix, pascal_case(name)),
+        Schema::Ref(name) => ctx.defs.get(ctx.slot, name),
         Schema::Unknown => "unknown".into(),
     }
 }
@@ -427,7 +442,14 @@ mod tests {
     fn ty(json: &str) -> String {
         let value: serde_json::Value = serde_json::from_str(json).expect("json");
         let root = schema::parse_node(&value).expect("parse");
-        render_type(&root, &Ctx { prefix: "X" })
+        let defs = DefSymbols::empty("X");
+        render_type(
+            &root,
+            &Ctx {
+                defs: &defs,
+                slot: Slot::Input,
+            },
+        )
     }
 
     fn descriptor(input: &str, output: Option<&str>) -> ToolDescriptor {
@@ -530,7 +552,12 @@ mod tests {
         let root = schema::parse(r#"{"type":"object","additionalProperties":false}"#)
             .expect("parse")
             .root;
-        let decl = render_type_decl("Foo", &root, None, &Ctx { prefix: "X" });
+        let defs = DefSymbols::empty("X");
+        let ctx = Ctx {
+            defs: &defs,
+            slot: Slot::Input,
+        };
+        let decl = render_type_decl("Foo", &root, None, &ctx);
         assert_eq!(decl, "export type Foo = Record<string, never>;\n");
     }
 

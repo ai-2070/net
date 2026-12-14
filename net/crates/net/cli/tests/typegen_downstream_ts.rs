@@ -331,3 +331,26 @@ export const bad: TgThirteenRequest = { x: { v: "s" }, y: "no" };
 "#,
     );
 }
+
+/// TG-02: input and output schemas each define `Payload` differently and
+/// share an identical enum `Mode`. Before the fix both slots declared
+/// `TgTwoPayload` and `TgTwoMode` in one module, which tsc rejects as
+/// conflicting declarations.
+#[test]
+fn input_and_output_definitions_resolve_in_their_own_slot() {
+    let input = r##"{"type":"object","properties":{"p":{"$ref":"#/$defs/Payload"},"m":{"$ref":"#/$defs/Mode"}},
+        "required":["p","m"],"$defs":{"Payload":{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]},"Mode":{"enum":["a","b"]}}}"##;
+    let output = r##"{"type":"object","properties":{"p":{"$ref":"#/$defs/Payload"},"m":{"$ref":"#/$defs/Mode"}},
+        "required":["p","m"],"$defs":{"Payload":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]},"Mode":{"enum":["a","b"]}}}"##;
+    typecheck(
+        json!([descriptor("tg/two", input, Some(output))]),
+        r#"import type { TgTwoRequest, TgTwoResponse, TgTwoMode } from "./generated/index";
+
+export const req: TgTwoRequest = { p: { s: "x" }, m: "a" };
+export const resp: TgTwoResponse = { p: { n: 1 }, m: "b" };
+export const mode: TgTwoMode = "a";
+// @ts-expect-error the request's Payload is the input's
+export const wrong: TgTwoRequest = { p: { n: 1 }, m: "a" };
+"#,
+    );
+}

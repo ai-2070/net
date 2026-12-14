@@ -21,6 +21,7 @@ mod diff;
 mod live;
 mod python;
 mod schema;
+mod symbols;
 mod ts;
 
 use std::path::{Path, PathBuf};

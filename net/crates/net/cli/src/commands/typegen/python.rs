@@ -11,6 +11,7 @@
 use net_sdk::tool::ToolDescriptor;
 
 use super::schema::{self, Additional, ParsedSchema, Primitive, Schema};
+use super::symbols::{DefSymbols, Slot};
 use super::{module_basename, pascal_case, GenMeta, GeneratedFile};
 use crate::error::CliError;
 
@@ -105,16 +106,20 @@ enum Extra {
 /// Lowers parsed schemas into a dependency-ordered [`Decl`] list, hoisting
 /// inline objects into named classes.
 struct Builder {
-    prefix: String,
+    /// The symbol of every `$def`, per schema slot.
+    defs: DefSymbols,
+    /// The slot being lowered: a `$ref` resolves within its own schema.
+    slot: Slot,
     decls: Vec<Decl>,
     needs_any: bool,
     needs_literal: bool,
 }
 
 impl Builder {
-    fn new(prefix: &str) -> Self {
+    fn new(defs: DefSymbols) -> Self {
         Self {
-            prefix: prefix.to_string(),
+            defs,
+            slot: Slot::Input,
             decls: Vec::new(),
             needs_any: false,
             needs_literal: false,
@@ -173,7 +178,7 @@ impl Builder {
                 self.needs_any = true;
                 "Any".into()
             }
-            Schema::Ref(name) => format!("{}{}", self.prefix, pascal_case(name)),
+            Schema::Ref(name) => self.defs.get(self.slot, name),
             Schema::Unknown => {
                 self.needs_any = true;
                 "Any".into()
@@ -246,7 +251,7 @@ impl Builder {
                 let bases: Vec<String> = parts
                     .iter()
                     .map(|p| match p {
-                        Schema::Ref(n) => format!("{}{}", self.prefix, pascal_case(n)),
+                        Schema::Ref(n) => self.defs.get(self.slot, n),
                         _ => "BaseModel".into(),
                     })
                     .collect();
@@ -284,11 +289,12 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
         None => None,
     };
 
-    let mut b = Builder::new(&prefix);
-    emit_defs(&mut b, &input);
+    let mut b = Builder::new(DefSymbols::new(&prefix, &input, output.as_ref()));
+    emit_defs(&mut b, &input, Slot::Input);
     if let Some(o) = &output {
-        emit_defs(&mut b, o);
+        emit_defs(&mut b, o, Slot::Output);
     }
+    b.slot = Slot::Input;
     b.lower_named(
         &req_name,
         &input.root,
@@ -303,6 +309,7 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
 
     let has_response_model = match &output {
         Some(o) => {
+            b.slot = Slot::Output;
             b.lower_named(
                 &resp_name,
                 &o.root,
@@ -433,9 +440,16 @@ fn py_identifiers(expr: &str) -> Vec<&str> {
     out
 }
 
-fn emit_defs(b: &mut Builder, parsed: &ParsedSchema) {
+/// Lower every `$def` of `parsed` (one schema slot) under its allocated
+/// symbol. An output definition shared with the input is lowered once,
+/// with the input's.
+fn emit_defs(b: &mut Builder, parsed: &ParsedSchema, slot: Slot) {
+    b.slot = slot;
     for (name, schema) in &parsed.defs {
-        let ty_name = format!("{}{}", b.prefix, pascal_case(name));
+        if slot == Slot::Output && b.defs.is_shared(name) {
+            continue;
+        }
+        let ty_name = b.defs.get(slot, name);
         b.lower_named(&ty_name, schema, None);
     }
 }
