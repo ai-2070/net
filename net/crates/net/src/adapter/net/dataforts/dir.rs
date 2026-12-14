@@ -673,13 +673,7 @@ pub async fn fetch_dir_with(
     options: FetchDirOptions,
 ) -> Result<DirStats, DirError> {
     // BLOB-11: bounded before anything is fetched or allocated.
-    if manifest_ref.size() > MAX_DIR_MANIFEST_BYTES {
-        return Err(DirError::Manifest(format!(
-            "the directory manifest advertises {} bytes; at most {MAX_DIR_MANIFEST_BYTES} are \
-             fetched",
-            manifest_ref.size()
-        )));
-    }
+    check_dir_manifest_ref(manifest_ref)?;
     let manifest_bytes = transfer_fetch_blob(node, source, manifest_ref).await?;
     let manifest = DirManifest::decode(&manifest_bytes)?;
     check_unique_entry_paths(&manifest.entries)?;
@@ -1034,6 +1028,28 @@ async fn transfer_fetch_blob(
             "dir transfer: BlobRef::Tree not supported by the directory wrapper".into(),
         ))),
     }
+}
+
+/// Refuse a directory-manifest reference that could make the fetch
+/// materialize more than [`MAX_DIR_MANIFEST_BYTES`] (BLOB-11). Bounded by
+/// whichever is larger of the reference's cached total and the sum of its
+/// chunk sizes, so a hand-built reference whose cached total understates
+/// its chunk list is refused too (a decoded one has the two equal).
+/// Every path that fetches a manifest to decode it calls this first.
+pub fn check_dir_manifest_ref(manifest_ref: &BlobRef) -> Result<(), DirError> {
+    let advertised = match manifest_ref {
+        BlobRef::Manifest { chunks, .. } => manifest_ref
+            .size()
+            .max(chunks.iter().map(|c| u64::from(c.size)).sum()),
+        _ => manifest_ref.size(),
+    };
+    if advertised > MAX_DIR_MANIFEST_BYTES {
+        return Err(DirError::Manifest(format!(
+            "the directory manifest advertises {advertised} bytes; at most \
+             {MAX_DIR_MANIFEST_BYTES} are fetched"
+        )));
+    }
+    Ok(())
 }
 
 /// The buffer reserved before a multi-chunk blob's first chunk arrives:
@@ -1559,6 +1575,20 @@ mod tests {
             "{err}"
         );
         assert!(!dest.exists());
+
+        // A hand-built reference whose cached total understates its chunk
+        // list is bounded by the chunks (review).
+        let understated = BlobRef::Manifest {
+            version: super::super::blob::BLOB_REF_VERSION_V2_MANIFEST,
+            uri: "mesh://understated".into(),
+            encoding: Encoding::Replicated,
+            chunks: vec![chunk; count],
+            total_size: 1,
+        };
+        assert!(matches!(
+            check_dir_manifest_ref(&understated),
+            Err(DirError::Manifest(_))
+        ));
     }
 
     /// SEC-04 / LINUX-01. `DirEntry::File.mode` is whatever the
