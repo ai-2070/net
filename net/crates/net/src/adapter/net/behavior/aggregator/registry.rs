@@ -370,7 +370,7 @@ impl AggregatorRegistry {
         &self,
         name: &str,
         target_replica_count: u8,
-        mut factory: F,
+        factory: F,
     ) -> Result<Arc<AggregatorGroupEntry>, AggregatorRegistryError>
     where
         F: FnMut(u8) -> Arc<AggregatorDaemon> + Send,
@@ -383,10 +383,50 @@ impl AggregatorRegistry {
         let entry = self
             .get(name)
             .ok_or_else(|| AggregatorRegistryError::NotFound(name.to_string()))?;
+        self.scale_entry(&entry, target_replica_count, |_| Ok(()), factory)
+            .await
+    }
+
+    /// Resize the group of one retained `entry`: check it is still the
+    /// registered incarnation of its name, run `validate` against its
+    /// live group, then grow or shrink it — all under the entry's group
+    /// lock, so the group that was validated is the group that is
+    /// resized.
+    ///
+    /// Returns `NotFound` when `entry` has been unregistered (its group
+    /// was taken) or its name now belongs to another entry, `validate`'s
+    /// error as is, and otherwise what [`Self::scale_group`] returns.
+    ///
+    /// BUG_AUDIT_2026_11_14 AGG-04: the daemon's Scale handler validated
+    /// a retained entry and then scaled by a fresh name lookup. If the
+    /// group was unregistered and its name reused in between, the old
+    /// group's factory grew the new one, making a mixed-kind group.
+    pub async fn scale_entry<F, V>(
+        &self,
+        entry: &Arc<AggregatorGroupEntry>,
+        target_replica_count: u8,
+        validate: V,
+        mut factory: F,
+    ) -> Result<Arc<AggregatorGroupEntry>, AggregatorRegistryError>
+    where
+        F: FnMut(u8) -> Arc<AggregatorDaemon> + Send,
+        V: FnOnce(&LifecycleGroup<AggregatorDaemon>) -> Result<(), AggregatorRegistryError>,
+    {
+        if target_replica_count == 0 {
+            return Err(AggregatorRegistryError::ScaleFailed(
+                "target_replica_count must be > 0".into(),
+            ));
+        }
+        let name = entry.name.as_str();
         let mut group_guard = entry.group.lock().await;
-        let group = group_guard
-            .as_mut()
-            .ok_or_else(|| AggregatorRegistryError::NotFound(name.to_string()))?;
+        let still_registered = self
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(&current, entry));
+        let group = match group_guard.as_mut() {
+            Some(group) if still_registered => group,
+            _ => return Err(AggregatorRegistryError::NotFound(name.to_string())),
+        };
+        validate(group)?;
         let current = group.replica_count();
         let target = target_replica_count as usize;
         if target > current {
@@ -419,7 +459,7 @@ impl AggregatorRegistry {
         // No-op when target == current — operator gets the
         // existing snapshot back.
         drop(group_guard);
-        Ok(entry)
+        Ok(Arc::clone(entry))
     }
 
     /// Remove a group and return the underlying `LifecycleGroup`
@@ -638,5 +678,67 @@ mod tests {
             "monitor must stop ticking after unregister"
         );
         group.stop().await;
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-04: scaling a retained entry whose name
+    /// has since been unregistered and reused refuses, and leaves the
+    /// new group alone.
+    #[tokio::test]
+    async fn scaling_a_replaced_entry_does_not_touch_its_successor() {
+        let registry = AggregatorRegistry::new();
+        let old = registry
+            .register("a", spawn_group_2(50).await)
+            .expect("register old");
+        registry
+            .unregister("a")
+            .await
+            .expect("unregister")
+            .stop()
+            .await;
+        let new = registry
+            .register("a", spawn_group_2(50).await)
+            .expect("register new");
+
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_millis(50));
+        let factory = move |_idx: u8| {
+            Arc::new(AggregatorDaemon::new(cfg.clone(), mesh.clone()).expect("new"))
+        };
+        match registry.scale_entry(&old, 3, |_| Ok(()), factory).await {
+            Err(AggregatorRegistryError::NotFound(n)) => assert_eq!(n, "a"),
+            Err(other) => panic!("expected NotFound, got {other:?}"),
+            Ok(_) => panic!("a replaced entry must not be scaled"),
+        }
+        assert_eq!(new.replica_count().await, 2, "the successor is untouched");
+
+        // A validation refusal is returned as is, and resizes nothing.
+        let mesh = build_mesh().await;
+        let cfg = AggregatorConfig::new(SubnetId::GLOBAL)
+            .with_fold_kind(CapabilityFold::KIND_ID)
+            .with_interval(Duration::from_millis(50));
+        let factory = move |_idx: u8| {
+            Arc::new(AggregatorDaemon::new(cfg.clone(), mesh.clone()).expect("new"))
+        };
+        let refused = registry
+            .scale_entry(
+                &new,
+                3,
+                |_| Err(AggregatorRegistryError::ScaleFailed("no".into())),
+                factory,
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(AggregatorRegistryError::ScaleFailed(_))
+        ));
+        assert_eq!(new.replica_count().await, 2);
+        registry
+            .unregister("a")
+            .await
+            .expect("unregister")
+            .stop()
+            .await;
     }
 }

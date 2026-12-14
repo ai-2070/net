@@ -1289,30 +1289,6 @@ fn make_scaler(
             if req.target_replica_count as usize == existing_entry.replica_count().await {
                 return Ok(snapshot_group(&existing_entry).await);
             }
-            // Validate the resolved spec against the existing
-            // group's live config. Read from the first replica's
-            // AggregatorConfig — every replica shares the same
-            // spec, so any one is representative.
-            {
-                let snap = existing_entry.snapshot().await;
-                if let Some(replica) = snap.replicas.first() {
-                    let cfg = replica.config();
-                    if cfg.source_subnet != spec.source_subnet {
-                        return Err(RegistryRpcError::ScaleRejected(format!(
-                            "template `{}` source_subnet {} does not match \
-                             existing group's source_subnet {}",
-                            req.template_name, spec.source_subnet, cfg.source_subnet
-                        )));
-                    }
-                    if cfg.fold_kinds != spec.fold_kinds {
-                        return Err(RegistryRpcError::ScaleRejected(format!(
-                            "template `{}` fold_kinds differ from existing \
-                             group's fold_kinds",
-                            req.template_name
-                        )));
-                    }
-                }
-            }
             let aggregator_cfg = spec.aggregator_config();
             let factory_mesh = mesh.clone();
             let factory_cfg = aggregator_cfg.clone();
@@ -1323,8 +1299,37 @@ fn make_scaler(
                         .expect("aggregator config validated by AggregatorSpec resolution"),
                 )
             };
+            // Validate the resolved spec against the live config of the
+            // same retained entry that is resized, under its group lock
+            // (AGG-04). Read from the first replica's AggregatorConfig —
+            // every replica shares the same spec, so any one is
+            // representative.
+            let template_name = req.template_name.clone();
+            let validate = |group: &net::adapter::net::behavior::lifecycle::LifecycleGroup<
+                AggregatorDaemon,
+            >| {
+                use net::adapter::net::behavior::aggregator::AggregatorRegistryError as E;
+                if let Some(replica) = group.replica(0) {
+                    let cfg = replica.config();
+                    if cfg.source_subnet != spec.source_subnet {
+                        return Err(E::ScaleFailed(format!(
+                            "template `{}` source_subnet {} does not match \
+                             existing group's source_subnet {}",
+                            template_name, spec.source_subnet, cfg.source_subnet
+                        )));
+                    }
+                    if cfg.fold_kinds != spec.fold_kinds {
+                        return Err(E::ScaleFailed(format!(
+                            "template `{}` fold_kinds differ from existing \
+                             group's fold_kinds",
+                            template_name
+                        )));
+                    }
+                }
+                Ok(())
+            };
             let entry = registry
-                .scale_group(&req.group_name, req.target_replica_count, factory)
+                .scale_entry(&existing_entry, req.target_replica_count, validate, factory)
                 .await
                 .map_err(|e| match e {
                     net::adapter::net::behavior::aggregator::AggregatorRegistryError::NotFound(g) => {
