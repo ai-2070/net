@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -38,15 +38,24 @@ pub struct StdioMcpClient {
     /// Reader task handle. Detached on drop; it ends on stdout EOF.
     _reader: JoinHandle<()>,
     /// Kept so the child lives as long as the client. `kill_on_drop(true)`
-    /// tears it down when this struct drops.
-    _child: Child,
+    /// tears it down when this struct drops. `None` only for a client built
+    /// over in-memory pipes in tests.
+    _child: Option<Child>,
 }
+
+/// The server's stdin as the client writes it: a child pipe, or an in-memory
+/// pipe in tests.
+type ServerStdin = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// In-flight requests, keyed by the id we assigned, awaiting a response.
+type PendingTable = parking_lot::Mutex<HashMap<i64, oneshot::Sender<Result<Value, JsonRpcError>>>>;
 
 /// Shared state the client methods and the reader task both touch.
 struct Inner {
-    stdin: Mutex<ChildStdin>,
-    /// In-flight requests, keyed by the id we assigned, awaiting a response.
-    pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, JsonRpcError>>>>,
+    stdin: Mutex<ServerStdin>,
+    /// In-flight requests. A synchronous lock, never held across an await,
+    /// so a [`PendingSlot`] can release its entry from `Drop`.
+    pending: PendingTable,
     next_id: AtomicI64,
     /// Fires once per `notifications/tools/list_changed` from the server.
     list_changed_tx: broadcast::Sender<()>,
@@ -103,21 +112,42 @@ impl StdioMcpClient {
             .take()
             .ok_or_else(|| McpError::Transport("child stdout pipe missing".into()))?;
 
+        Ok(Self::from_transport(
+            stdout,
+            stdin,
+            Some(child),
+            client_info,
+        ))
+    }
+
+    /// Connect over an already-open transport: `stdout` is what the server
+    /// writes, `stdin` what it reads. [`spawn`](Self::spawn) passes a child's
+    /// pipes; tests pass in-memory ones.
+    fn from_transport<R, W>(
+        stdout: R,
+        stdin: W,
+        child: Option<Child>,
+        client_info: Implementation,
+    ) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
         let inner = Arc::new(Inner {
-            stdin: Mutex::new(stdin),
-            pending: Mutex::new(HashMap::new()),
+            stdin: Mutex::new(Box::new(stdin)),
+            pending: parking_lot::Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             list_changed_tx: broadcast::channel(LIST_CHANGED_CAP).0,
             closed_tx: watch::channel(false).0,
         });
         let reader = tokio::spawn(read_loop(Arc::clone(&inner), stdout));
 
-        Ok(Self {
+        Self {
             inner,
             client_info,
             _reader: reader,
             _child: child,
-        })
+        }
     }
 
     /// Perform the MCP `initialize` handshake: send our identity + the pinned
@@ -204,15 +234,19 @@ impl StdioMcpClient {
     async fn request_raw(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().await.insert(id, tx);
+        self.inner.pending.lock().insert(id, tx);
+        // MCP-05: the slot owns the entry from here on, so every way out of
+        // this future releases it: an error, an answer, and a caller that
+        // times out or drops the call before or after it was written. Only
+        // a reply or the connection's end used to.
+        let _slot = PendingSlot {
+            pending: &self.inner.pending,
+            id,
+        };
 
         let req = JsonRpcRequest::new(id, method, params);
         let line = serde_json::to_string(&req).map_err(McpError::Decode)?;
-        if let Err(e) = self.inner.write_line(&line).await {
-            // The request never went out — reclaim the slot so it can't leak.
-            self.inner.pending.lock().await.remove(&id);
-            return Err(e);
-        }
+        self.inner.write_line(&line).await?;
 
         match rx.await {
             Ok(Ok(value)) => Ok(value),
@@ -223,6 +257,20 @@ impl StdioMcpClient {
                 "connection closed before response".into(),
             )),
         }
+    }
+}
+
+/// One request's entry in the pending table, removed when the request's
+/// future ends, however it ends (MCP-05). The reader removes an answered
+/// entry first; removing an absent id is a no-op.
+struct PendingSlot<'a> {
+    pending: &'a PendingTable,
+    id: i64,
+}
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.id);
     }
 }
 
@@ -239,7 +287,7 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, McpError> {
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The background reader: demultiplex the server's stdout until EOF.
-async fn read_loop(inner: Arc<Inner>, stdout: ChildStdout) {
+async fn read_loop<R: AsyncRead + Unpin>(inner: Arc<Inner>, stdout: R) {
     let mut reader = BufReader::new(stdout);
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -265,7 +313,7 @@ async fn read_loop(inner: Arc<Inner>, stdout: ChildStdout) {
     }
     // Fail every outstanding request: dropping the senders resolves each
     // awaiting `rx` to a transport error rather than hanging forever.
-    inner.pending.lock().await.clear();
+    inner.pending.lock().clear();
     // Signal closure so a driver can withdraw the wrapped tools. Use
     // `send_replace`, not `send`: `send` drops the value when there are no
     // receivers, so if the server exits before anyone calls `closed()` the
@@ -373,7 +421,8 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
         // Response to one of our requests (id, no method).
         (None, Some(id)) => match id.as_i64() {
             Some(id) => {
-                if let Some(tx) = inner.pending.lock().await.remove(&id) {
+                let answered = inner.pending.lock().remove(&id);
+                if let Some(tx) = answered {
                     let payload = match msg.error {
                         Some(err) => Err(err),
                         None => Ok(msg.result.unwrap_or(Value::Null)),
@@ -387,7 +436,7 @@ async fn dispatch_line(inner: &Arc<Inner>, line: &str) {
             // protocol violation. It can never match a pending call, so that
             // call would hang forever waiting for its real reply — fail every
             // in-flight call instead (each `rx` resolves to a transport error).
-            None => inner.pending.lock().await.clear(),
+            None => inner.pending.lock().clear(),
         },
         // Neither method nor id — malformed; ignore.
         (None, None) => {}
@@ -469,5 +518,109 @@ mod tests {
         // Over the cap → discarded, reported as an over-length line.
         assert_eq!(read_line(&mut r, 16).await, None);
         assert_eq!(read_line(&mut r, 16).await.as_deref(), Some("<EOF>"));
+    }
+}
+
+/// The client against an in-memory "server": the test holds the server's end
+/// of both pipes and decides what it reads and answers.
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::DuplexStream;
+
+    /// What the test holds: the server's stdin (what the client wrote) and
+    /// its stdout (what the client reads).
+    struct Server {
+        stdin: BufReader<DuplexStream>,
+        stdout: DuplexStream,
+    }
+
+    impl Server {
+        /// The next line the client wrote, as JSON.
+        async fn read_request(&mut self) -> Value {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(5), self.stdin.read_line(&mut line))
+                .await
+                .expect("the client wrote a line")
+                .expect("read the server's stdin");
+            assert!(n > 0, "the client closed the server's stdin");
+            serde_json::from_str(&line).expect("each line the client writes is one JSON message")
+        }
+
+        /// Answer request `request` with an empty result.
+        async fn answer(&mut self, request: &Value) {
+            let reply = serde_json::json!({
+                "jsonrpc": spec::JSONRPC_VERSION,
+                "id": request["id"],
+                "result": { "tools": [] },
+            });
+            self.stdout
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write the server's stdout");
+        }
+    }
+
+    /// A connected client whose stdin pipe holds `stdin_capacity` bytes.
+    fn connect(stdin_capacity: usize) -> (StdioMcpClient, Server) {
+        let (client_stdin, server_stdin) = tokio::io::duplex(stdin_capacity);
+        let (server_stdout, client_stdout) = tokio::io::duplex(64 * 1024);
+        let client = StdioMcpClient::from_transport(
+            client_stdout,
+            client_stdin,
+            None,
+            Implementation {
+                name: "transport-test".to_string(),
+                version: "0.0.0".to_string(),
+            },
+        );
+        let server = Server {
+            stdin: BufReader::new(server_stdin),
+            stdout: server_stdout,
+        };
+        (client, server)
+    }
+
+    fn pending(client: &StdioMcpClient) -> usize {
+        client.inner.pending.lock().len()
+    }
+
+    /// MCP-05: a request whose caller gives up leaves nothing behind, whether
+    /// it was abandoned before its line was written or while waiting for an
+    /// answer that never comes. Each used to stay in the pending table until
+    /// the connection ended.
+    #[tokio::test]
+    async fn an_abandoned_request_releases_its_pending_entry() {
+        // A pipe too small for the request: the write blocks, the server is
+        // not reading, and the caller gives up mid-write.
+        let (client, _server) = connect(8);
+        let abandoned = tokio::time::timeout(Duration::from_millis(100), client.list_tools()).await;
+        assert!(abandoned.is_err(), "the premise: the write cannot finish");
+        assert_eq!(pending(&client), 0, "a request abandoned mid-write");
+
+        // The request reaches the server, which never answers it.
+        let (client, mut server) = connect(64 * 1024);
+        let waiting = tokio::spawn(async move {
+            let abandoned =
+                tokio::time::timeout(Duration::from_millis(200), client.list_tools()).await;
+            (client, abandoned.is_err())
+        });
+        let request = server.read_request().await;
+        assert_eq!(request["method"], spec::method::TOOLS_LIST);
+        let (client, timed_out) = waiting.await.expect("the caller ran");
+        assert!(timed_out, "the premise: no answer came");
+        assert_eq!(pending(&client), 0, "a request abandoned unanswered");
+
+        // The connection still works: the next request is answered.
+        let next = tokio::spawn(async move {
+            let tools = client.list_tools().await;
+            (client, tools)
+        });
+        let request = server.read_request().await;
+        server.answer(&request).await;
+        let (client, tools) = next.await.expect("the caller ran");
+        assert!(tools.expect("answered").is_empty());
+        assert_eq!(pending(&client), 0);
     }
 }
