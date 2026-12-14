@@ -382,6 +382,10 @@ struct Open {
     /// Writes to the state file that failed (the game still works until
     /// the next restart).
     state_write_errors: AtomicU64,
+    /// Requests for a game that did not exist yet, refused by the aggregate
+    /// window before the game was created (ANCHOR-05): no game holds their
+    /// `credentials_refused`.
+    new_games_refused: AtomicU64,
     /// Serializes every write of the state file. Appends and rewrites
     /// used to race: a line appended between a rewrite's snapshot and its
     /// rename was lost, and two rewrites shared one `.tmp` (SDK audit
@@ -498,6 +502,7 @@ impl GameRegistry {
             config: open,
             window: Mutex::new((0, 0)),
             state_write_errors: AtomicU64::new(0),
+            new_games_refused: AtomicU64::new(0),
             state_lock: Mutex::new(()),
         });
         if self.open_count() > 0 {
@@ -539,23 +544,33 @@ impl GameRegistry {
     /// one. One write lock over both maps (games, then roots, the order
     /// every writer takes), so two first requests for one open game
     /// cannot each create it.
-    fn insert(&self, key: String, game: Game) -> Arc<Game> {
+    /// Insert `game` under `key`, or return the game already there. The
+    /// flag says whether this call inserted it.
+    fn insert(&self, key: String, game: Game) -> (Arc<Game>, bool) {
         let mut games = self.games.write();
         if let Some(existing) = games.get(&key) {
-            return Arc::clone(existing);
+            return (Arc::clone(existing), false);
         }
         let game = Arc::new(game);
         self.by_root
             .write()
             .insert(*game.root.entity_id().as_bytes(), key.clone());
         games.insert(key, Arc::clone(&game));
-        game
+        (game, true)
     }
 
-    fn create_open(&self, origin: &str, game: &str, issue_per_minute: u32, now: u64) -> Arc<Game> {
+    /// The open game `(origin, game)`, created if absent, and whether this
+    /// call created it: a concurrent request may create it first.
+    fn create_open(
+        &self,
+        origin: &str,
+        game: &str,
+        issue_per_minute: u32,
+        now: u64,
+    ) -> (Arc<Game>, bool) {
         let key = open_key(origin, game);
         if let Some(existing) = self.games.read().get(&key) {
-            return Arc::clone(existing);
+            return (Arc::clone(existing), false);
         }
         let root = Identity::from_seed(Self::open_root_seed(&self.secret, origin, game));
         #[cfg(feature = "webrtc")]
@@ -616,16 +631,21 @@ impl GameRegistry {
                 return Err(GameAnchorError::OpenGamesFull);
             }
         }
-        let created = self.create_open(origin, game, open.config.issue_per_minute, now);
+        // `created` is this call's own insertion, not "it was absent when
+        // looked up": a request that loses the race to create the game must
+        // not withdraw the winner's incarnation (ANCHOR-05 review).
+        let (entry, created) = self.create_open(origin, game, open.config.issue_per_minute, now);
         // One appended line, not a full rewrite: rewriting the whole
         // registry on every admission wrote quadratic data while filling
         // the capacity (cubic review of PR #1228). Reclamation still
         // rewrites (compacts) the file. Both run under the state lock, and
         // a rewrite snapshots the games inside it, so a game is never lost
-        // between the two; a duplicate line (two racing admissions of one
-        // game) is skipped on load.
-        self.append_state(origin, game);
-        Ok((created, true))
+        // between the two. Only the creator appends; a duplicate line is
+        // still skipped on load.
+        if created {
+            self.append_state(origin, game);
+        }
+        Ok((entry, created))
     }
 
     /// Remove the open game `entry`, which this request created, if nothing
@@ -1003,6 +1023,10 @@ impl GameRegistry {
             && is_valid_origin(origin)
             && self.open_window_spent(now)
         {
+            // No game exists to count this on: count it on the registry.
+            if let Some(open) = self.open.as_ref() {
+                open.new_games_refused.fetch_add(1, Ordering::Relaxed);
+            }
             return Err(GameAnchorError::RateLimited(game.to_string()));
         }
         for _ in 0..OPEN_ISSUE_ATTEMPTS {
@@ -1234,6 +1258,7 @@ impl GameRegistry {
             games: self.open_count(),
             capacity: open.config.capacity,
             state_write_errors: open.state_write_errors.load(Ordering::Relaxed),
+            new_games_refused: open.new_games_refused.load(Ordering::Relaxed),
         })
     }
 
@@ -1274,6 +1299,10 @@ pub struct OpenGameStats {
     /// State-file writes that failed; those games are forgotten on the
     /// next restart.
     pub state_write_errors: u64,
+    /// Requests for a new game id the aggregate issuance window refused
+    /// before the game was created. No game exists to carry their
+    /// `credentials_refused`, so they are counted here.
+    pub new_games_refused: u64,
 }
 
 impl Game {
@@ -2144,6 +2173,11 @@ mod tests {
             Some(1),
             "only the game that issued holds a slot"
         );
+        assert_eq!(
+            games.open_stats().map(|s| s.new_games_refused),
+            Some(3),
+            "refusals of games never created are still counted"
+        );
         assert_eq!(games.open_root_of(SITE_A, "second"), None);
 
         // The next minute admits a new game: the registry was not filled.
@@ -2151,6 +2185,22 @@ mod tests {
             .issue_open_credential_at(SITE_B, "fifth", &issuer, &params(), NOW + 60)
             .unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// ANCHOR-05 review: a request that loses the race to create an open
+    /// game reported `created` anyway, so a rate-limited loser withdrew the
+    /// winner's unissued incarnation. Only the call that inserted the game
+    /// says it created it.
+    #[test]
+    fn only_the_creating_call_reports_created() {
+        let games = open_registry(OpenGames::new(None));
+        let (first, created) = games.open_game_tracked(SITE_A, "raced", NOW).unwrap();
+        assert!(created);
+        // The loser of the race reaches the creation step after the winner
+        // inserted the game.
+        let (second, created) = games.create_open(SITE_A, "raced", 60, NOW);
+        assert!(!created, "the game already existed");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     /// A refusal that lands after the creation (the window filled between
