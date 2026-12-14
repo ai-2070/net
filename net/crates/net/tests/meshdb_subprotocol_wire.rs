@@ -324,14 +324,15 @@ async fn federated_latest_query_over_wire_returns_empty_for_unknown_origin() {
 
 /// Pin: a query against a node with no `MeshDbServer` installed
 /// surfaces an `ExecutorError` rather than hanging. The dispatcher
-/// returns `NoServer` for the inbound request frame; the server
-/// side never sends a response; the caller's stream stays empty
-/// until the test's drain timeout fires. We verify it terminates
-/// within a generous timeout window — the test's job is to assert
-/// "doesn't hang forever", not to validate a specific timeout
-/// value.
+/// returns `NoServer` for the inbound request frame and the server
+/// side never answers; the federated executor gives up on the target
+/// after its response timeout (MDB-09 review: before that timeout
+/// existed, such a call waited forever) and, with no other target,
+/// fails typed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn federated_query_with_no_server_eventually_terminates() {
+    use net::adapter::net::behavior::meshdb::error::MeshError;
+
     let a = build_node().await;
     let b = build_node().await;
     handshake(&a, &b).await;
@@ -339,33 +340,19 @@ async fn federated_query_with_no_server_eventually_terminates() {
     // B has a router installed but NO server.
     let (_d_b, _t_b) = enable_meshdb_on_mesh(&b, None);
     let (_d_a, transport) = enable_meshdb_on_mesh(&a, None);
-    let fed = FederatedMeshQueryExecutor::new(transport);
+    let fed = FederatedMeshQueryExecutor::new(transport)
+        .with_response_timeout(Duration::from_millis(500));
 
     let plan = atomic_plan(OperatorPlan::LatestRead { origin: 0xCAFE }, b.node_id());
-    let running = fed.execute(plan).await.expect("federated execute");
-
-    use futures::StreamExt;
-    let mut stream = running.rows;
-    // Caller waits up to 2 s for a row — none should arrive. Then
-    // the caller drops the stream, which cleans up the dispatcher's
-    // inflight entry via the ResponseStreamGuard.
-    let timeout_result = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
-    // Either the timeout fires (most likely — server silently drops
-    // the request), or a `MeshError::QueryCancelled` arrives. Both
-    // are acceptable "doesn't hang forever" outcomes.
-    match timeout_result {
-        Err(_) => {
-            // Timeout: server dropped the request silently; the
-            // test asserts the caller didn't deadlock waiting on
-            // the channel.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), fed.execute(plan))
+        .await
+        .expect("the query waited on a node that never answers");
+    match outcome {
+        Err(MeshError::ExecutorError { node, detail }) => {
+            assert_eq!(node, b.node_id());
+            assert!(detail.contains("no response"), "got {detail}");
         }
-        Ok(None) => {
-            // Stream closed; equivalent to server-side close.
-        }
-        Ok(Some(Err(_))) => {
-            // Server surfaced a typed error — fine.
-        }
-        Ok(Some(Ok(row))) => panic!("unexpected row from a server-less peer: {row:?}"),
+        other => panic!("expected ExecutorError, got {:?}", other.map(|_| ())),
     }
 }
 
