@@ -445,8 +445,7 @@ fn render_class_py(c: &ClassDecl) -> String {
 fn render_alias_py(a: &AliasDecl) -> String {
     let mut s = String::new();
     if let Some(doc) = &a.doc {
-        // A `#` comment can't span lines; flatten any newlines.
-        s.push_str(&format!("# {}\n", doc.replace('\n', " ")));
+        s.push_str(&format!("# {}\n", comment_safe(doc)));
     }
     s.push_str(&format!("{} = {}\n", a.name, a.ty));
     s
@@ -502,8 +501,8 @@ fn field_annotation(f: &FieldDecl) -> String {
 /// The ` = …` value for a `.py` field (default / `Field(alias=…)`).
 fn field_default(f: &FieldDecl) -> String {
     match (&f.alias, f.required) {
-        (Some(alias), true) => format!(" = Field(alias=\"{alias}\")"),
-        (Some(alias), false) => format!(" = Field(default=None, alias=\"{alias}\")"),
+        (Some(alias), true) => format!(" = Field(alias={})", py_str(alias)),
+        (Some(alias), false) => format!(" = Field(default=None, alias={})", py_str(alias)),
         (None, true) => String::new(),
         (None, false) => " = None".into(),
     }
@@ -617,11 +616,27 @@ fn docstring_header(d: &ToolDescriptor, meta: &GenMeta) -> String {
     )
 }
 
-/// Make a string safe to embed inside a Python `"""..."""` docstring:
-/// backslashes (e.g. Windows paths — `\t`, `\U`…) become literal, and a
-/// `"""` run can't close the docstring early.
+/// Make a string safe to embed inside a Python `"""..."""` docstring. The
+/// same encoder as [`py_str`], but newlines stay literal so a multi-line
+/// description reads naturally: every backslash (e.g. Windows paths —
+/// `\t`, `\U`…) becomes literal, every quote is escaped so nothing can
+/// close the docstring early (not even a quote just before the closing
+/// `"""`), and every other control character is escaped.
 fn doc_safe(s: &str) -> String {
-    s.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        push_py_escaped(&mut out, c, true);
+    }
+    out
+}
+
+/// Make a string safe for a one-line `#` comment: a comment ends at a line
+/// break and source may not contain NUL, so every control character
+/// becomes a space.
+fn comment_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_py_control(c) { ' ' } else { c })
+        .collect()
 }
 
 // ── value / identifier helpers ──────────────────────────────────────
@@ -647,10 +662,47 @@ fn py_literal(v: &serde_json::Value) -> String {
     }
 }
 
-/// A Rust string as a Python double-quoted string literal.
+/// A Rust string as a Python double-quoted string literal. The one
+/// encoder for every schema- or descriptor-controlled string that lands in
+/// generated source (aliases, enum / const members, metadata): backslash,
+/// quote and every control character — line breaks included — are escaped,
+/// so the literal cannot end early or change value.
 fn py_str(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        push_py_escaped(&mut out, c, false);
+    }
+    out.push('"');
+    out
+}
+
+/// Push `c` escaped for the inside of a Python double-quoted (or
+/// triple-double-quoted, with `keep_newline`) string literal.
+fn push_py_escaped(out: &mut String, c: char, keep_newline: bool) {
+    match c {
+        '\\' => out.push_str("\\\\"),
+        '"' => out.push_str("\\\""),
+        '\n' if keep_newline => out.push('\n'),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if is_py_control(c) => {
+            let code = c as u32;
+            if code <= 0xff {
+                out.push_str(&format!("\\x{code:02x}"));
+            } else {
+                out.push_str(&format!("\\u{code:04x}"));
+            }
+        }
+        c => out.push(c),
+    }
+}
+
+/// C0 / C1 control characters, DEL, and the Unicode line / paragraph
+/// separators: none may appear raw inside a one-line literal or comment.
+fn is_py_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// Map a schema property name to a `(safe_attr, alias_if_changed)`. Invalid
@@ -906,6 +958,26 @@ mod tests {
             t2.call_py.contains("return await mesh.call(TOOL_ID"),
             "{}",
             t2.call_py
+        );
+    }
+
+    #[test]
+    fn aliases_literals_and_docs_are_fully_escaped() {
+        // TG-08: aliases were inserted raw, `py_str` escaped only quotes and
+        // backslashes, and a docstring ending in a quote closed early.
+        assert_eq!(py_str("a\nb\r\t\u{0}\"\\"), r#""a\nb\r\t\x00\"\\""#);
+        assert_eq!(doc_safe("ends in a quote\""), r#"ends in a quote\""#);
+        assert_eq!(doc_safe("two\nlines"), "two\nlines");
+        assert_eq!(comment_safe("a\nb\u{0}c"), "a b c");
+        let d = descriptor(
+            r#"{"type":"object","properties":{"say \"hi\"\\now":{"type":"string"}},"required":["say \"hi\"\\now"]}"#,
+            None,
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        assert!(
+            t.models_py.contains(r#"Field(alias="say \"hi\"\\now")"#),
+            "{}",
+            t.models_py
         );
     }
 

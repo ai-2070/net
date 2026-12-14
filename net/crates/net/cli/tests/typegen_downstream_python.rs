@@ -215,3 +215,184 @@ fn generated_python_compiles_and_typechecks() {
         String::from_utf8_lossy(&mypy.stderr)
     );
 }
+
+// ── per-defect fixtures (bug audit TG-*) ────────────────────────────
+//
+// Each fixture generates a package from one or more tool descriptors and
+// runs a probe under the real interpreter: the package imports (so every
+// generated module executes, not only parses), and the probe round-trips a
+// value through the generated models and call helper. Like the E-3 check
+// above, they skip when Python + Pydantic v2 are absent; CI's `cli-tests`
+// job installs both.
+
+/// A snapshot descriptor for `tool_id` with the given input / output schema.
+fn descriptor(tool_id: &str, input: &str, output: Option<&str>) -> serde_json::Value {
+    json!({
+        "tool_id": tool_id, "name": tool_id, "version": "1.0.0",
+        "description": "fixture", "input_schema": input, "output_schema": output,
+        "requires": [], "estimated_time_ms": 0, "stateless": true,
+        "streaming": false, "tags": [], "node_count": 1
+    })
+}
+
+/// Python + Pydantic v2, or `None` (the fixture then skips).
+fn python_with_pydantic() -> Option<String> {
+    let py = python()?;
+    tool_available(
+        &py,
+        &[
+            "-c",
+            "import pydantic, sys; sys.exit(int(pydantic.VERSION.split('.')[0]) != 2)",
+        ],
+    )
+    .then_some(py)
+}
+
+/// Generate a Python package named `generated` under a fresh work dir.
+fn generate_package(descriptors: serde_json::Value) -> TempDir {
+    let home = TempDir::new().expect("home");
+    let work = TempDir::new().expect("work");
+    let snap = work.path().join("tools.snapshot");
+    let snapshot = json!({
+        "format_version": 1,
+        "captured_at": "2026-06-04T10:00:00Z",
+        "source_query": { "tags": [], "tools": [] },
+        "descriptors": descriptors,
+    });
+    std::fs::write(&snap, serde_json::to_vec_pretty(&snapshot).expect("ser")).expect("snap");
+    let out = work.path().join("generated");
+    let output = AssertCommand::cargo_bin("net-mesh")
+        .expect("cargo_bin")
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args([
+            "typegen",
+            "generate",
+            "--language",
+            "python",
+            "--from-snapshot",
+            snap.to_str().expect("snap"),
+            "--out",
+            out.to_str().expect("out"),
+        ])
+        .output()
+        .expect("invoke net-mesh");
+    assert!(
+        output.status.success(),
+        "generate failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("skipped"),
+        "a fixture tool was skipped: {stderr}"
+    );
+    work
+}
+
+/// The probe prelude: imports the whole generated package (every tool
+/// module executes) and defines `call(helper, request, reply)`, which runs
+/// a call helper against an in-memory mesh that records the wire input and
+/// answers with `reply`.
+const PROBE_PRELUDE: &str = r#"
+import asyncio, json, sys
+sys.path.insert(0, ".")
+import generated  # noqa: F401  (imports every tool package)
+
+class Mesh:
+    def __init__(self, reply):
+        self.reply = reply
+        self.sent = None
+    async def call(self, tool_id, input):
+        json.dumps(input)  # the wire value must be JSON-serializable
+        self.sent = input
+        return self.reply
+
+def call(helper, request, reply=None):
+    mesh = Mesh(reply)
+    result = asyncio.run(helper(mesh, request))
+    return mesh.sent, result
+"#;
+
+/// Run `PROBE_PRELUDE` + `body` in `work`; panic with its output on failure.
+fn probe(py: &str, work: &Path, body: &str) {
+    let script = format!("{PROBE_PRELUDE}\n{body}\n");
+    let out = Command::new(py)
+        .args(["-c", &script])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(work)
+        .output()
+        .expect("run python probe");
+    assert!(
+        out.status.success(),
+        "python probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `mypy --strict` (Pydantic plugin) over `consumer` in `work`, when mypy is
+/// installed. Returns whether it ran.
+fn mypy_strict(py: &str, work: &Path, consumer: &str) -> bool {
+    if !tool_available(py, &["-m", "mypy", "--version"]) {
+        eprintln!("mypy not installed; strict typing portion skipped");
+        return false;
+    }
+    std::fs::write(work.join("consumer.py"), consumer).expect("consumer");
+    std::fs::write(
+        work.join("mypy.ini"),
+        "[mypy]\nstrict = True\nplugins = pydantic.mypy\n",
+    )
+    .expect("mypy.ini");
+    let out = Command::new(py)
+        .args(["-m", "mypy", "--config-file", "mypy.ini", "consumer.py"])
+        .current_dir(work)
+        .output()
+        .expect("run mypy");
+    assert!(
+        out.status.success(),
+        "mypy --strict rejected the generated python:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
+/// TG-08: a property name with quotes and a backslash (a `Field(alias=…)`),
+/// enum members with a newline, a tab and NUL, and a description ending in
+/// a quote all land in generated source. Before the fix the alias was
+/// inserted raw and the newline was emitted literally inside a one-line
+/// string, so the package did not even parse.
+#[test]
+fn quotes_backslashes_and_control_characters_are_escaped() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let key = "say \"hi\"\\now";
+    let input = json!({
+        "type": "object",
+        "description": "a description that ends in a quote\"",
+        "properties": {
+            key: {"type": "string"},
+            "mode": {"enum": ["line1\nline2", "tab\there", "nul\u{0}"]}
+        },
+        "required": [key, "mode"]
+    })
+    .to_string();
+    let work = generate_package(json!([descriptor("tg/eight", &input, None)]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_eight import TgEightRequest, call_tg_eight
+key = 'say "hi"\\now'
+for mode in ["line1\nline2", "tab\there", "nul\x00"]:
+    request = TgEightRequest.model_validate({key: "v", "mode": mode})
+    sent, _ = call(call_tg_eight, request)
+    assert sent == {key: "v", "mode": mode}, sent
+assert TgEightRequest.__doc__ == 'a description that ends in a quote"', TgEightRequest.__doc__
+"#,
+    );
+}
