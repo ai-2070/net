@@ -1516,8 +1516,15 @@ async fn a_short_lived_consumer_does_not_truncate_shared_leader_demand() {
     .await;
     b.register_capability_interest(&spec, r_id, interval, Duration::from_secs(1))
         .expect("B registers");
-    // Past B's ttl (and long enough for B's frame to land).
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // B's demand reached the leader (its own row in the leader's relay
+    // table), so the intake that used to overwrite the Leader row ran.
+    await_condition(Duration::from_secs(5), "B's interest reaches R", || {
+        r.sensing_leader_branch_downstreams(&branch)
+            .is_some_and(|rows| rows.contains(&DownstreamId::Peer(b_id)))
+    })
+    .await;
+    // Past B's 1 s ttl.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let leader_row = r
         .sensing_downstream_entry(&branch, DownstreamId::Leader)
         .expect("the Leader row survives B's expiry");

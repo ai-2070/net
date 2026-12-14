@@ -50330,7 +50330,6 @@ impl MeshNode {
         Self::check_announcement_fits(&probe)
     }
 
-    /// [`Self::check_announceable`] for an already augmented public set.
     /// Refuse an announcement whose signed wire form a peer could not
     /// receive in one packet, or could not forward once a hop count is
     /// added (DISC-01). Capability announcements are not fragmented.
@@ -50347,6 +50346,7 @@ impl MeshNode {
         Ok(())
     }
 
+    /// [`Self::check_announceable`] for an already augmented public set.
     fn check_augmented_announceable(&self, public: &CapabilitySet) -> Result<(), AdapterError> {
         let fits = |caps: &CapabilitySet, what: &str| {
             super::behavior::fold::capability_bridge::validate_capability_set_tags(caps).map_err(

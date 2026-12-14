@@ -233,12 +233,12 @@ pub enum EntryKind {
     Dir {
         /// Unix permission bits, or 0 when stored on a non-Unix host.
         ///
-        /// Recorded but **not applied** on fetch (BLOB-12): every
-        /// directory [`fetch_dir`] reconstructs, the root included, is
-        /// created private (`0o700` on Unix) whatever mode was stored.
-        /// A private or read-only subdirectory therefore comes back
-        /// owner-writable; restore stricter modes yourself if the tree
-        /// depends on them.
+        /// Recorded but **not applied** on fetch (BLOB-12): [`fetch_dir`]
+        /// creates the tree's root private (`0o700` on Unix) and every
+        /// subdirectory with the process umask default, whatever mode
+        /// was stored. A private or read-only subdirectory therefore
+        /// comes back with the umask default; restore stricter modes
+        /// yourself if the tree depends on them.
         mode: u32,
     },
     /// A symbolic link. `target` is stored verbatim (may be relative or
@@ -646,8 +646,9 @@ fn mode_of(_meta: &std::fs::Metadata) -> u32 {
 /// to stay within the destination.
 ///
 /// **Directory modes do not round-trip** (BLOB-12): a stored directory's
-/// mode is carried in the manifest but not applied, so subdirectories come
-/// back with the private default rather than their source permissions.
+/// mode is carried in the manifest but not applied: the root is private
+/// (above) and subdirectories take the process umask default rather than
+/// their source permissions.
 /// File modes are applied (with the SEC-04 masking above).
 pub async fn fetch_dir(
     node: &Arc<MeshNode>,

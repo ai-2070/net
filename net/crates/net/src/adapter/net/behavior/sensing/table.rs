@@ -76,7 +76,11 @@ pub enum DownstreamId {
 pub struct DownstreamEntry {
     /// The downstream's own D.
     pub requested_sample_interval: Duration,
-    /// Its subscription lifetime.
+    /// Its subscription lifetime as registered on THIS row. For a row a
+    /// rendezvous replacement moved onto a new branch this is the
+    /// lifetime it had left when it moved, not the consumer's declared
+    /// ttl (SENSE-03: a move keeps the original `expires_at`). The
+    /// consumer's next refresh restores the declared value.
     pub soft_state_ttl: Duration,
     /// `last_refresh + ttl` — two missed ttl/2 refreshes.
     pub expires_at: Instant,
