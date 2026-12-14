@@ -13,6 +13,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
+use super::action::MeshOsAction;
 use super::event::{
     AdminEvent, AvoidScope, BlobAnnouncement, ChainId, DaemonHealth, DaemonIntent,
     DaemonIntentUpdate, DaemonLifecycleSignal, DaemonRef, LocalReplicaIntent,
@@ -575,17 +576,62 @@ pub struct DesiredState {
     /// run-anywhere case stays a plain intent map and existing call
     /// sites are untouched.
     pub(crate) desired_daemon_nodes: HashMap<DaemonRef, NodeId>,
+    /// Bumped by every fold below. The event loop republishes its
+    /// view for the executor when it changes (MOS-10).
+    pub(crate) generation: u64,
 }
 
 impl DesiredState {
     /// Fold a placement-intent input event (cluster-wide count).
     pub fn apply(&mut self, intent: &PlacementIntent) {
+        self.generation = self.generation.wrapping_add(1);
         self.desired_replicas
             .insert(intent.chain, intent.desired_replicas);
     }
 
+    /// The intent `daemon` has on `this_node`: its desired intent, or
+    /// `Stop` when it is pinned to another node (a pinned daemon only
+    /// runs on its pin target). `None` when no intent is known.
+    pub(crate) fn effective_daemon_intent(
+        &self,
+        daemon: &DaemonRef,
+        this_node: NodeId,
+    ) -> Option<DaemonIntent> {
+        let intent = *self.desired_daemons.get(daemon)?;
+        Some(match self.desired_daemon_nodes.get(daemon) {
+            Some(pinned) if *pinned != this_node => DaemonIntent::Stop,
+            _ => intent,
+        })
+    }
+
+    /// Whether the current desired state contradicts `action`, which
+    /// was emitted against an earlier one: a start for a daemon whose
+    /// intent here is now `Stop` (or whose pin moved away), a stop
+    /// for one that is now `Run`, a pull for a chain this node should
+    /// now drop, a drop for one it should now hold. Only an explicit
+    /// opposite intent supersedes; an action whose intent is simply
+    /// unknown is left to run. Other kinds are never superseded.
+    pub(crate) fn supersedes(&self, action: &MeshOsAction, this_node: NodeId) -> bool {
+        match action {
+            MeshOsAction::StartDaemon { daemon } => {
+                self.effective_daemon_intent(daemon, this_node) == Some(DaemonIntent::Stop)
+            }
+            MeshOsAction::StopDaemon { daemon, .. } => {
+                self.effective_daemon_intent(daemon, this_node) == Some(DaemonIntent::Run)
+            }
+            MeshOsAction::PullReplica { chain, .. } => {
+                self.desired_local_replicas.get(chain) == Some(&LocalReplicaIntent::Drop)
+            }
+            MeshOsAction::DropReplica { chain } => {
+                self.desired_local_replicas.get(chain) == Some(&LocalReplicaIntent::Hold)
+            }
+            _ => false,
+        }
+    }
+
     /// Fold a daemon-intent input event.
     pub fn apply_daemon_intent(&mut self, update: &DaemonIntentUpdate) {
+        self.generation = self.generation.wrapping_add(1);
         self.desired_daemons
             .insert(update.daemon.clone(), update.intent);
         // Maintain the sparse node-pin companion. A later run-anywhere
@@ -604,6 +650,7 @@ impl DesiredState {
 
     /// Fold a per-node replica intent input event.
     pub fn apply_local_replica_intent(&mut self, update: &LocalReplicaIntentUpdate) {
+        self.generation = self.generation.wrapping_add(1);
         self.desired_local_replicas
             .insert(update.chain, update.intent);
     }
@@ -618,6 +665,7 @@ impl DesiredState {
             if *node != this_node {
                 return;
             }
+            self.generation = self.generation.wrapping_add(1);
             for chain in chains {
                 self.desired_local_replicas
                     .insert(*chain, LocalReplicaIntent::Drop);
@@ -975,6 +1023,54 @@ mod tests {
             0,
         );
         assert_eq!(state.daemons.len(), 2);
+    }
+
+    /// MOS-10: the desired state supersedes an action only on an
+    /// explicit opposite intent, and a pin moved away counts as `Stop`.
+    #[test]
+    fn desired_state_supersedes_only_on_an_opposite_intent() {
+        const THIS: NodeId = 1;
+        let d = DaemonRef {
+            id: 7,
+            name: "telemetry".into(),
+        };
+        let start = MeshOsAction::StartDaemon { daemon: d.clone() };
+        let stop = MeshOsAction::StopDaemon {
+            daemon: d.clone(),
+            reason: "x".into(),
+            deadline: Instant::now(),
+        };
+        let mut desired = DesiredState::default();
+        assert!(
+            !desired.supersedes(&start, THIS),
+            "unknown intent: left to run"
+        );
+        assert!(!desired.supersedes(&stop, THIS));
+        let update = |intent, node| DaemonIntentUpdate {
+            daemon: d.clone(),
+            intent,
+            node,
+        };
+        desired.apply_daemon_intent(&update(DaemonIntent::Run, None));
+        assert!(!desired.supersedes(&start, THIS));
+        assert!(desired.supersedes(&stop, THIS));
+        desired.apply_daemon_intent(&update(DaemonIntent::Run, Some(2)));
+        assert!(desired.supersedes(&start, THIS), "pin moved away");
+        desired.apply_daemon_intent(&update(DaemonIntent::Stop, None));
+        assert!(desired.supersedes(&start, THIS));
+        assert!(!desired.supersedes(&stop, THIS));
+
+        let pull = MeshOsAction::PullReplica {
+            chain: 5,
+            source: 2,
+        };
+        let drop = MeshOsAction::DropReplica { chain: 5 };
+        desired.apply_local_replica_intent(&LocalReplicaIntentUpdate {
+            chain: 5,
+            intent: LocalReplicaIntent::Drop,
+        });
+        assert!(desired.supersedes(&pull, THIS));
+        assert!(!desired.supersedes(&drop, THIS));
     }
 
     #[test]

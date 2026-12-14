@@ -135,10 +135,9 @@ fn diff_daemons(
         // elsewhere can only ever tear down a misplaced replica, never
         // the live one on `n`. Unpinned (run-anywhere) daemons keep their
         // desired intent unchanged.
-        let effective_intent = match desired.desired_daemon_nodes.get(daemon) {
-            Some(pinned) if *pinned != this_node => DaemonIntent::Stop,
-            _ => *intent,
-        };
+        let effective_intent = desired
+            .effective_daemon_intent(daemon, this_node)
+            .unwrap_or(*intent);
         let status = actual.daemons.get(daemon);
         match effective_intent {
             DaemonIntent::Run => match status.map(|s| s.lifecycle).unwrap_or_default() {

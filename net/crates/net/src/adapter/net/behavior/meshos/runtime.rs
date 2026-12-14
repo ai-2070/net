@@ -533,6 +533,10 @@ impl MeshOsRuntime {
         // which rolls back the suppression it committed (MOS-04).
         let unapplied: super::executor::UnappliedActions = Arc::default();
         exec = exec.with_unapplied_feedback(Arc::clone(&unapplied));
+        // Deferred actions are revalidated against the loop's desired
+        // state before their retry (MOS-10).
+        let desired_view: super::executor::DesiredView = Arc::default();
+        exec = exec.with_desired_view(Arc::clone(&desired_view), this_node);
         let stats = exec.stats_arc();
         // Share the executor's failures ring with the loop so
         // the snapshot publish path copies executor-side
@@ -543,6 +547,7 @@ impl MeshOsRuntime {
             .with_scheduler_registry(scheduler.clone())
             .with_executor_failures(exec.recent_failures_handle())
             .with_executor_unapplied(unapplied)
+            .with_desired_view(desired_view)
             .with_executor_failure_writer(
                 exec.failure_seq_handle(),
                 exec.failure_appender_handle(),

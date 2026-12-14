@@ -201,6 +201,12 @@ impl ExecutorStats {
 /// [`ActionExecutor::with_unapplied_feedback`].
 pub type UnappliedActions = Arc<Mutex<Vec<PendingAction>>>;
 
+/// The event loop's current desired state, republished whenever it
+/// changes, so the executor can drop a deferred action the desired
+/// state has since withdrawn (MOS-10). See
+/// [`ActionExecutor::with_desired_view`].
+pub type DesiredView = Arc<arc_swap::ArcSwap<super::state::DesiredState>>;
+
 /// Whether the event loop commits suppression state for `action` at
 /// handoff, so its failure has to be fed back.
 fn carries_suppression(action: &MeshOsAction) -> bool {
@@ -290,6 +296,10 @@ pub struct ActionExecutor<D: ActionDispatcher> {
     /// Where actions that ended unapplied are reported back to the
     /// loop. `None` (the default) reports nothing.
     unapplied: Option<UnappliedActions>,
+    /// The loop's desired state and this node's id, for revalidating
+    /// deferred actions before their retry. `None` (the default)
+    /// retries them as they were.
+    desired: Option<(DesiredView, super::event::NodeId)>,
 }
 
 impl<D: ActionDispatcher> ActionExecutor<D> {
@@ -314,7 +324,34 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             stats: Arc::new(ExecutorStats::default()),
             chain_appender: Arc::new(NoOpActionChainAppender),
             unapplied: None,
+            desired: None,
         }
+    }
+
+    /// Revalidate each deferred action against `desired` (the event
+    /// loop's view, given to
+    /// [`MeshOsLoop::with_desired_view`](super::event_loop::MeshOsLoop::with_desired_view);
+    /// the runtime wires both) before its retry. An action the
+    /// desired state now contradicts — a start for a daemon whose
+    /// intent here became `Stop` or whose pin moved away, a stop for
+    /// one that became `Run`, a pull or drop for a chain whose local
+    /// intent flipped — is not dispatched; it ends as a recorded
+    /// failure.
+    pub fn with_desired_view(
+        mut self,
+        desired: DesiredView,
+        this_node: super::event::NodeId,
+    ) -> Self {
+        self.desired = Some((desired, this_node));
+        self
+    }
+
+    /// Whether the desired state now contradicts a deferred action
+    /// (MOS-10).
+    fn superseded(&self, action: &MeshOsAction) -> bool {
+        self.desired
+            .as_ref()
+            .is_some_and(|(view, this_node)| view.load().supersedes(action, *this_node))
     }
 
     /// Report actions that end without being applied (gated, failed
@@ -436,6 +473,16 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                 _ = sleep_until_opt(next_deadline), if next_deadline.is_some() => {
                     // SAFETY: peek above returned Some.
                     let due = self.deferred.pop().expect("deferred heap non-empty");
+                    // BUG_AUDIT_2026_11_14 MOS-10: a deferred action is
+                    // checked against the current desired state before
+                    // its retry. It used to be dispatched as emitted, so
+                    // a start whose intent had since become Stop (or
+                    // whose pin had moved) still ran, and while the
+                    // daemon was Stopped reconcile had no stop to undo it.
+                    if self.superseded(&due.action.action) {
+                        self.drop_superseded(due);
+                        continue;
+                    }
                     self.handle_one_retry(due.action, due.defer_count).await;
                 }
                 _ = idle_tick.tick() => {
@@ -445,6 +492,19 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
         }
         self.cancel_deferred_at_close();
         Arc::clone(&self.stats)
+    }
+
+    /// End a deferred action the desired state withdrew (MOS-10): not
+    /// dispatched, counted in `failed`, recorded on the failure ring and
+    /// the action chain.
+    fn drop_superseded(&mut self, entry: DeferredEntry) {
+        ExecutorStats::inc(&self.stats.failed);
+        let reason =
+            "superseded: the desired state changed while the action was deferred".to_string();
+        self.record_failure(format!("action-id:{}", entry.action.id.0), reason.clone());
+        let r = append_failed(&self.chain_appender, &entry.action, reason, None);
+        self.record_chain_append(entry.action.id.0, "superseded", r);
+        self.note_unapplied(&entry.action);
     }
 
     /// The input closed with deferred actions still waiting for their
@@ -1182,6 +1242,55 @@ mod tests {
         assert_eq!(stats.dispatched.load(Ordering::Relaxed), 1);
         let reported: Vec<u64> = unapplied.lock().iter().map(|p| p.id.0).collect();
         assert_eq!(reported, vec![1], "only the failed MarkAvoid is reported");
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-10: a `StartDaemon` deferred by a retry
+    /// hint is not dispatched once the desired intent has become `Stop`;
+    /// it ends as a recorded failure.
+    #[tokio::test]
+    async fn a_deferred_start_withdrawn_by_desired_state_is_not_dispatched() {
+        use super::super::event::{DaemonIntent, DaemonIntentUpdate};
+        use super::super::state::DesiredState;
+        let d = dref("telemetry", 1);
+        let intent = |intent| DaemonIntentUpdate {
+            daemon: d.clone(),
+            intent,
+            node: None,
+        };
+        let mut desired = DesiredState::default();
+        desired.apply_daemon_intent(&intent(DaemonIntent::Run));
+        let view: DesiredView = Arc::new(arc_swap::ArcSwap::from_pointee(desired.clone()));
+
+        let (tx, rx) = mpsc::channel(8);
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        dispatcher.fail_next(DispatchError::retry("busy", Duration::from_millis(100)));
+        let exec = ActionExecutor::new(rx, fast_cfg(), Arc::clone(&dispatcher))
+            .with_desired_view(Arc::clone(&view), 1);
+        let ring = exec.recent_failures_handle();
+        let task = tokio::spawn(exec.run());
+        tx.send(pending(9, MeshOsAction::StartDaemon { daemon: d.clone() }))
+            .await
+            .unwrap();
+        for _ in 0..400 {
+            if dispatcher.fail_next.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The intent becomes Stop while the start waits for its retry.
+        desired.apply_daemon_intent(&intent(DaemonIntent::Stop));
+        view.store(Arc::new(desired));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+
+        let stats = task.await.expect("join");
+        assert!(dispatcher.log().is_empty(), "the withdrawn start never ran");
+        assert_eq!(stats.dispatched.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 1);
+        assert!(ring
+            .read()
+            .iter()
+            .any(|r| r.source == "action-id:9" && r.reason.contains("superseded")));
     }
 
     #[tokio::test]

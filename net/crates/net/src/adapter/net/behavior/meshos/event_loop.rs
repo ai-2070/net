@@ -197,6 +197,10 @@ pub struct MeshOsLoop {
     /// handoff. Drained at the start of every reconcile pass, which
     /// rolls that state back (MOS-04). `None` without an executor.
     executor_unapplied: Option<super::executor::UnappliedActions>,
+    /// Where the desired state is republished for the executor when
+    /// it changes (MOS-10), and the generation last published.
+    desired_view: Option<super::executor::DesiredView>,
+    published_desired_generation: u64,
     /// Shared failure-seq counter — same counter the executor
     /// uses. The loop stamps its own runtime-side failures
     /// (e.g. migration-abort dispatcher errors) with this so
@@ -629,6 +633,8 @@ impl MeshOsLoop {
             dropped_actions: Arc::new(AtomicU64::new(0)),
             executor_failures: None,
             executor_unapplied: None,
+            desired_view: None,
+            published_desired_generation: 0,
             executor_failure_seq: None,
             executor_failure_appender: None,
             control_sink: None,
@@ -717,6 +723,28 @@ impl MeshOsLoop {
     pub fn with_executor_unapplied(mut self, unapplied: super::executor::UnappliedActions) -> Self {
         self.executor_unapplied = Some(unapplied);
         self
+    }
+
+    /// Publish the desired state into `view` now and whenever it
+    /// changes, for an executor given the same view through
+    /// [`ActionExecutor::with_desired_view`](super::executor::ActionExecutor::with_desired_view)
+    /// to revalidate deferred actions against (MOS-10).
+    pub fn with_desired_view(mut self, view: super::executor::DesiredView) -> Self {
+        view.store(Arc::new(self.desired.clone()));
+        self.published_desired_generation = self.desired.generation;
+        self.desired_view = Some(view);
+        self
+    }
+
+    /// Republish the desired state if it changed since the last
+    /// publication (MOS-10).
+    fn publish_desired_view(&mut self) {
+        if let Some(view) = self.desired_view.as_ref() {
+            if self.desired.generation != self.published_desired_generation {
+                view.store(Arc::new(self.desired.clone()));
+                self.published_desired_generation = self.desired.generation;
+            }
+        }
     }
 
     /// Attach the executor's failure-seq counter + chain
@@ -1091,6 +1119,11 @@ impl MeshOsLoop {
     }
 
     fn apply(&mut self, event: &MeshOsEvent) {
+        self.apply_event(event);
+        self.publish_desired_view();
+    }
+
+    fn apply_event(&mut self, event: &MeshOsEvent) {
         // ICE-signed commits get their own gate: verify the
         // bundle before folding the inner AdminEvent. The
         // outcome (accepted, rejected, unverified) lands on the
