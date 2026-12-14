@@ -53,6 +53,7 @@ net-mesh-leaf = { version = "…", default-features = false, features = ["embedd
 
    Size, release `net_leaf.wasm` before `wasm-bindgen`: −35 132 B raw, −9 733 B gzipped (2 179 842 → 2 144 710 B).
 2. **Pre-warm one builder per session in the browser as well (`POOL_SIZE` 1)?** **Recommendation: no.** The browser is not short of memory, and the current value was chosen deliberately (comment at `leaf/src/session.rs:46`).
+   **Decided 2026-12-14: no; the browser keeps four.** One pre-warmed builder stays `compact-buffers`-only. A browser tab has the heap to spare. The two per-builder savings that cost nothing landed for every target in E5: the Noise scratch sized to the message, and the heartbeat scratch allocated on first use. Revisit only if a browser heap profile shows the pool mattering.
 
 ## The slices
 
