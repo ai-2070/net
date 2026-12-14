@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
+use crate::adapter::net::cancel_registry::CancelLease;
 use crate::adapter::net::cortex::rpc::{
     ProtectedStreamOwners, StreamSendTerminal, StreamTerminalReason,
 };
@@ -7010,6 +7011,10 @@ impl MeshNode {
         // 2 format! + 2 ChannelName::new + xxhash per call.
         let route = self.rpc_route_or_no_route(target_node_id, service)?;
         let self_origin = self.identity_origin_hash();
+        // CANCEL-02: own the token's registry entry from the first setup
+        // step until the stream's cancel watcher takes it over, so a failed
+        // or dropped constructor releases it.
+        let cancel_lease = CancelLease::new(self.cancel_registry(), opts.cancel_token.unwrap_or(0));
         until_cancelled(
             self,
             &opts,
@@ -7058,6 +7063,7 @@ impl MeshNode {
         let observer = StreamingObserverState::new(Arc::clone(self), target_node_id, service, 0);
         let cancel_keep_alive =
             arm_stream_cancel(self, &opts, &pending, call_id, credit_sem.as_ref());
+        cancel_lease.transfer();
         // See `remember_cancel_publish_runtime`.
         remember_cancel_publish_runtime();
         Ok(ClientStreamCallRaw {
@@ -7663,6 +7669,10 @@ impl MeshNode {
         // 2 format! + 2 ChannelName::new + xxhash per call.
         let route = self.rpc_route_or_no_route(target_node_id, service)?;
         let self_origin = self.identity_origin_hash();
+        // CANCEL-02: own the token's registry entry from the first setup
+        // step until the stream's cancel watcher takes it over, so a failed
+        // or dropped constructor releases it.
+        let cancel_lease = CancelLease::new(self.cancel_registry(), opts.cancel_token.unwrap_or(0));
         until_cancelled(
             self,
             &opts,
@@ -7715,6 +7725,7 @@ impl MeshNode {
         // existing CANCEL-on-drop semantics.
         let cancel_keep_alive =
             arm_stream_cancel(self, &opts, &pending, call_id, credit_sem.as_ref());
+        cancel_lease.transfer();
         // This handle may be dropped by a foreign thread — a Python
         // object freed by GC, an FFI release — so record the runtime now,
         // while we are certainly on one.
@@ -7792,6 +7803,10 @@ impl MeshNode {
         // xxhash per call.
         let route = self.rpc_route_or_no_route(target_node_id, service)?;
         let self_origin = self.identity_origin_hash();
+        // CANCEL-02: own the token's registry entry from the first setup
+        // step until the stream's cancel watcher takes it over, so a failed
+        // or dropped constructor releases it.
+        let cancel_lease = CancelLease::new(self.cancel_registry(), opts.cancel_token.unwrap_or(0));
         until_cancelled(
             self,
             &opts,
@@ -7891,6 +7906,7 @@ impl MeshNode {
         // Cancel keep-alive lives on the returned RpcStream so the
         // watcher exits cleanly when the stream drops without cancel.
         let cancel_keep_alive = arm_stream_cancel(self, &opts, &pending, call_id, None);
+        cancel_lease.transfer();
         // See `remember_cancel_publish_runtime` — a stream handed to a
         // binding can be dropped off-runtime.
         remember_cancel_publish_runtime();
@@ -8662,6 +8678,9 @@ impl MeshNode {
         // entry once the call resolves so the registry doesn't
         // grow unboundedly.
         let cancel_token = opts.cancel_token.unwrap_or(0);
+        // CANCEL-02: released on every exit, a future dropped by an outer
+        // timeout included; registered entries are never GC'd.
+        let _cancel_lease = CancelLease::new(self.cancel_registry(), cancel_token);
         let cancel_notify = self.cancel_registry().register_notify(cancel_token);
 
         // The pending entry owns all incomplete fragments. Retire it on

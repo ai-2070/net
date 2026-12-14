@@ -866,3 +866,86 @@ async fn shutdown_wakes_a_parked_accept() {
         .expect("an accept on a shut-down node returns at once");
     assert!(late.is_err());
 }
+
+// =====================================================================
+// Bug audit 2026-11-14 CANCEL-02: a registered token is released on
+// every exit, not only when the call resolves.
+// =====================================================================
+
+/// A unary call dropped by an outer timeout after it registered its token
+/// used to leave the entry behind for the mesh's lifetime: the release ran
+/// only after the internal `select!` finished, and GC keeps every entry with
+/// a registered `Notify`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unary_call_dropped_by_an_outer_timeout_releases_its_token() {
+    let (a, b, _serving) = build_pair().await;
+    let target = b.node_id();
+    let token = a.reserve_cancel_token();
+    let opts = CallOptions {
+        cancel_token: Some(token),
+        ..CallOptions::default()
+    };
+    // Boxed so `drop(call)` drops the future itself, not a pinned borrow.
+    let mut call = Box::pin(a.call(target, "silent.svc", Bytes::from_static(b"req"), opts));
+    // Drive the call until it is parked mid-flight with its token registered.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while a.cancel_registry_len() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the call never registered its token"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut call)
+                .await
+                .is_err(),
+            "a call to a silent handler must stay parked"
+        );
+    }
+    drop(call);
+    assert_eq!(
+        a.cancel_registry_len(),
+        0,
+        "dropping the call future must release its token"
+    );
+}
+
+/// A streaming constructor dropped while its setup waits on a silent peer
+/// used to strand the entry `until_cancelled` registered: only the cancel arm
+/// released it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streaming_constructor_dropped_mid_setup_releases_its_token() {
+    use net::adapter::Adapter;
+    let (a, b, _serving) = build_pair().await;
+    let target = b.node_id();
+    b.shutdown().await.expect("silence the peer");
+    for shape in 0..3 {
+        let token = a.reserve_cancel_token();
+        let opts = CallOptions {
+            cancel_token: Some(token),
+            ..CallOptions::default()
+        };
+        let setup = async {
+            match shape {
+                0 => a
+                    .call_streaming(target, "never.stream", Bytes::from_static(b"x"), opts)
+                    .await
+                    .map(|_| ()),
+                1 => a
+                    .call_client_stream(target, "never.cs", opts)
+                    .await
+                    .map(|_| ()),
+                _ => a.call_duplex(target, "never.dx", opts).await.map(|_| ()),
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_millis(300), setup).await;
+        assert!(
+            r.is_err(),
+            "shape {shape}: setup against a silent peer parks"
+        );
+        assert_eq!(
+            a.cancel_registry_len(),
+            0,
+            "shape {shape}: a dropped constructor must release its token"
+        );
+    }
+}
