@@ -344,8 +344,12 @@ pub struct SubscriberRoster {
     /// update, with the name of the operation, so a test can run a
     /// concurrent mutation in that window.
     #[cfg(test)]
-    between_indexes: parking_lot::Mutex<Option<Arc<dyn Fn(&'static str) + Send + Sync>>>,
+    between_indexes: parking_lot::Mutex<Option<IndexHook>>,
 }
+
+/// The [`SubscriberRoster`] test seam's hook type.
+#[cfg(test)]
+type IndexHook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Number of [`SubscriberRoster`] lifecycle-lock stripes.
 const PEER_LOCK_STRIPES: usize = 64;
