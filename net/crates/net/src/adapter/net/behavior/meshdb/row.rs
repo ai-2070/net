@@ -35,6 +35,13 @@
 //!   flatten with `.` separators (e.g. `dataforts.a.b.c`).
 //!   Arrays flatten with `.[i]` (Phase E-3 territory; not yet
 //!   surfaced).
+//!
+//! Each name carries one value, the same on both surfaces. The
+//! intrinsic `origin` and `seq` are reserved: a payload field
+//! flattening to either name is not exposed, so `seq` always means
+//! the envelope's sequence, as it does for numeric aggregates. Where
+//! two payload leaves flatten to one name (`{"a.b":1,"a":{"b":2}}`),
+//! the first one flattened is exposed.
 
 use std::collections::BTreeMap;
 
@@ -68,12 +75,22 @@ pub fn synthetic_row_view(row: &ResultRow) -> (Vec<Tag>, BTreeMap<String, String
 
 /// Push a single (key, value) pair as both a synthetic tag
 /// (`dataforts.<key>=<value>`) and a metadata entry.
+///
+/// A key already present is left alone. The intrinsic `origin` and
+/// `seq` are pushed first, so a payload field of the same name
+/// cannot shadow them. Pre-fix the payload value was appended as a
+/// second tag while overwriting the metadata entry, so a tag
+/// predicate could match either value and a metadata predicate saw
+/// only the payload's (BUG_AUDIT_2026_11_14 MDB-06).
 fn push_field(
     tags: &mut Vec<Tag>,
     metadata: &mut BTreeMap<String, String>,
     key: &str,
     value: &str,
 ) {
+    if metadata.contains_key(key) {
+        return;
+    }
     tags.push(Tag::AxisValue {
         axis: TaxonomyAxis::Dataforts,
         key: key.to_string(),
@@ -195,6 +212,23 @@ pub fn extract_string_projection(row: &ResultRow, path: &str) -> Option<String> 
     }
 }
 
+/// The join-key projection of the leaf at `path`: the same
+/// canonical form as [`extract_string_projection`], except that a
+/// JSON `null` leaf has no key (`None`), exactly like a missing one.
+/// A NULL join key matches nothing, not even another NULL, so two
+/// `{"k": null}` rows must not pair up (BUG_AUDIT_2026_11_14 MDB-05).
+/// Distinct-count keeps its own projection, where `null` is a value.
+pub(crate) fn extract_join_key_projection(row: &ResultRow, path: &str) -> Option<String> {
+    match path {
+        "origin" | "seq" => extract_string_projection(row, path),
+        _ => {
+            let value: serde_json::Value = serde_json::from_slice(&row.payload).ok()?;
+            let leaf = walk_json_path(&value, path)?;
+            (!leaf.is_null()).then(|| leaf.to_string())
+        }
+    }
+}
+
 fn extract_string_from_payload(payload: &[u8], path: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
     let leaf = walk_json_path(&value, path)?;
@@ -240,6 +274,25 @@ mod tests {
             Some(&"abcdef0123456789".to_string())
         );
         assert_eq!(metadata.get("seq"), Some(&"42".to_string()));
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-06: the intrinsic names are reserved,
+    // and each name has exactly one tag, equal to its metadata entry.
+    #[test]
+    fn payload_fields_do_not_shadow_intrinsic_names() {
+        let row = row_with_payload(0xAB, 42, r#"{"origin":"x","seq":1,"n":7}"#);
+        let (tags, metadata) = synthetic_row_view(&row);
+        for (key, want) in [("origin", "00000000000000ab"), ("seq", "42"), ("n", "7")] {
+            let values: Vec<&str> = tags
+                .iter()
+                .filter_map(|t| match t {
+                    Tag::AxisValue { key: k, value, .. } if k == key => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(values, vec![want], "tags for {key}");
+            assert_eq!(metadata.get(key).map(String::as_str), Some(want), "{key}");
+        }
     }
 
     #[test]

@@ -73,7 +73,9 @@ pub enum CachePolicy {
     /// capability-index-version mismatch.
     Permanent,
     /// TTL-bounded; entry expires after `ttl` regardless of
-    /// the capability-index version.
+    /// the capability-index version. On a request it is also the
+    /// freshness bound: a cached result older than `ttl` is not
+    /// served to that request, whatever policy stored it.
     TimeBound {
         /// Wall-clock duration after which the entry is treated
         /// as stale.
@@ -164,9 +166,24 @@ impl CachedResult {
     /// Whether the entry has aged past its TTL. `Permanent`
     /// never expires by time.
     pub fn is_expired(&self) -> bool {
-        match self.policy {
+        Self::aged_past(self.inserted_at, self.policy)
+    }
+
+    /// Whether this entry may answer a request made under
+    /// `requested`: it has not expired under the policy it was
+    /// stored with, and it is no older than the request's own TTL.
+    /// A `Permanent` request accepts any unexpired entry; a
+    /// `TimeBound { ttl }` request refuses an entry older than
+    /// `ttl`, however long the policy it was stored under would
+    /// keep it (BUG_AUDIT_2026_11_14 MDB-07).
+    pub fn is_fresh_for(&self, requested: CachePolicy) -> bool {
+        !self.is_expired() && !Self::aged_past(self.inserted_at, requested)
+    }
+
+    fn aged_past(inserted_at: Instant, policy: CachePolicy) -> bool {
+        match policy {
             CachePolicy::Permanent => false,
-            CachePolicy::TimeBound { ttl } => self.inserted_at.elapsed() >= ttl,
+            CachePolicy::TimeBound { ttl } => inserted_at.elapsed() >= ttl,
         }
     }
 
@@ -396,6 +413,13 @@ impl LruInner {
         self.detach(idx);
         self.by_key.remove(&key);
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        // Release the rows now. The slot stays allocated for reuse,
+        // and pre-fix its value kept every row until the slot was
+        // reused or the cache cleared, so an evicted or expired
+        // result stayed resident outside the byte accounting
+        // (BUG_AUDIT_2026_11_14 MDB-08).
+        self.nodes[idx].value.rows = Vec::new();
+        self.nodes[idx].bytes = 0;
         self.free.push(idx);
     }
 
@@ -545,6 +569,50 @@ mod tests {
         cache.insert(key(2, 0), make_result(make_rows(1), CachePolicy::Permanent));
         // Bound forces one eviction.
         assert!(cache.len() <= 1);
+    }
+
+    /// Rows still held by slots that no live entry owns.
+    fn rows_held_by_free_slots(cache: &LruResultCache) -> usize {
+        let g = cache.inner.lock();
+        g.free
+            .iter()
+            .map(|&idx| g.nodes[idx].value.rows.capacity())
+            .sum()
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-08: an evicted or expired entry
+    // releases its rows when it leaves the cache, not when its slot
+    // is next reused. Pre-fix the freed slot kept the whole result.
+    #[test]
+    fn removed_entries_release_their_rows() {
+        // Byte pressure: the second insert evicts the first.
+        let one_entry = make_result(make_rows(64), CachePolicy::Permanent).approx_bytes();
+        let cache = LruResultCache::new(usize::MAX, one_entry);
+        cache.insert(
+            key(1, 0),
+            make_result(make_rows(64), CachePolicy::Permanent),
+        );
+        cache.insert(
+            key(2, 0),
+            make_result(make_rows(64), CachePolicy::Permanent),
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.inner.lock().free.len(), 1, "one slot freed");
+        assert_eq!(rows_held_by_free_slots(&cache), 0, "evicted rows released");
+
+        // Lazy TTL expiry on lookup.
+        let cache = LruResultCache::default();
+        let stale = CachedResult::new(
+            make_rows(64),
+            Instant::now(),
+            CachePolicy::TimeBound {
+                ttl: Duration::ZERO,
+            },
+        );
+        cache.insert(key(3, 0), stale);
+        assert!(cache.get(&key(3, 0)).is_none());
+        assert_eq!(cache.inner.lock().free.len(), 1, "one slot freed");
+        assert_eq!(rows_held_by_free_slots(&cache), 0, "expired rows released");
     }
 
     #[test]

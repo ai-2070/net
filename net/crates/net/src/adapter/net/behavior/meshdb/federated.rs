@@ -181,7 +181,13 @@ impl<T: MeshDbTransport + 'static> MeshQueryExecutor for FederatedMeshQueryExecu
             // Discovered) yield `None` here; we bypass the
             // cache entirely rather than panic.
             if let Some(key) = super::cache::CacheKey::for_plan(&plan, version) {
-                if let Some(cached) = cache.get(&key) {
+                // An entry older than this request's own TTL is a
+                // miss (BUG_AUDIT_2026_11_14 MDB-07); the re-run
+                // below replaces it.
+                if let Some(cached) = cache
+                    .get(&key)
+                    .filter(|c| c.is_fresh_for(options.cache_policy))
+                {
                     let rows = stream_results_cancellable(
                         cached.rows.into_iter().map(Ok).collect(),
                         handle.clone(),
@@ -360,7 +366,6 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         handle: QueryHandle,
     ) -> Result<RunningQuery, MeshError> {
         use super::planner::CostEstimate;
-        use super::query::{JoinKind, JoinedRowPayload, SeqNum};
 
         let OperatorPlan::HashJoin {
             left,
@@ -417,49 +422,23 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             return Err(MeshError::QueryCancelled);
         }
 
-        let pairs = match (strategy, kind) {
-            (super::planner::JoinStrategy::HashBroadcast, JoinKind::Inner) => {
-                federated_hash_join(left_rows, right_rows, &key_mode, false, false)?
-            }
-            (super::planner::JoinStrategy::HashBroadcast, JoinKind::LeftOuter) => {
-                federated_hash_join(left_rows, right_rows, &key_mode, true, false)?
-            }
-            (super::planner::JoinStrategy::HashBroadcast, JoinKind::RightOuter) => {
-                federated_hash_join(right_rows, left_rows, &key_mode, true, true)?
-            }
-            (super::planner::JoinStrategy::HashBroadcast, JoinKind::FullOuter) => {
-                federated_full_outer(left_rows, right_rows, &key_mode)?
-            }
-            (super::planner::JoinStrategy::SortMerge, k) => {
-                federated_sort_merge(left_rows, right_rows, &key_mode, k)?
-            }
-        };
-
-        let mut out: Vec<Result<ResultRow, MeshError>> = Vec::new();
-        for (l, r) in pairs {
-            let payload =
-                postcard::to_allocvec(&JoinedRowPayload { left: l, right: r }).map_err(|e| {
-                    MeshError::ExecutorError {
-                        node: 0,
-                        detail: format!("encode JoinedRowPayload: {e}"),
-                    }
-                })?;
-            out.push(Ok(ResultRow {
-                origin: 0,
-                seq: SeqNum(0),
-                payload,
-            }));
-        }
+        // The local executor's join, not a copy of it: one
+        // implementation keeps both paths' outer-join semantics the
+        // same (BUG_AUDIT_2026_11_14 MDB-04).
+        let joined = super::executor::join_rows(
+            left_rows,
+            right_rows,
+            &key_mode,
+            kind,
+            strategy,
+            "broadcast-hash-federated",
+        )?;
+        let out: Vec<Result<ResultRow, MeshError>> = joined.into_iter().map(Ok).collect();
 
         let rows = stream_results_cancellable(out, handle.clone());
         Ok(RunningQuery { handle, rows })
     }
 }
-
-/// One `(left, right)` pair before encoding as a
-/// [`super::query::JoinedRowPayload`]. Either side can be
-/// `None` for outer-join unmatched rows.
-type JoinedPair = (Option<ResultRow>, Option<ResultRow>);
 
 impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
     /// Phase E-2 federated row filter: fetch the inner sub-plan
@@ -550,7 +529,9 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
         plan: ExecutionPlan,
         handle: QueryHandle,
     ) -> Result<RunningQuery, MeshError> {
-        use super::executor::{execute_aggregate_distinct, execute_aggregate_reduction};
+        use super::executor::{
+            execute_aggregate_distinct, execute_aggregate_reduction, AGGREGATE_MEMORY_BYTES,
+        };
         use super::planner::CostEstimate;
 
         let output_rows = match plan.root.operator {
@@ -572,7 +553,13 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 if handle.is_cancelled() {
                     return Err(MeshError::QueryCancelled);
                 }
-                execute_aggregate_reduction(&rows, group_by.as_ref(), &field_path, kind)?
+                execute_aggregate_reduction(
+                    &rows,
+                    group_by.as_ref(),
+                    &field_path,
+                    kind,
+                    AGGREGATE_MEMORY_BYTES,
+                )?
             }
             OperatorPlan::AggregateDistinct {
                 input,
@@ -591,7 +578,12 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 if handle.is_cancelled() {
                     return Err(MeshError::QueryCancelled);
                 }
-                execute_aggregate_distinct(&rows, group_by.as_ref(), &field_path)?
+                execute_aggregate_distinct(
+                    &rows,
+                    group_by.as_ref(),
+                    &field_path,
+                    AGGREGATE_MEMORY_BYTES,
+                )?
             }
             _ => unreachable!("execute_aggregate_e4_federated dispatched on wrong operator"),
         };
@@ -813,156 +805,6 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
     }
 }
 
-/// Hash-join body for the federated executor. Returns the
-/// matched (and optionally unmatched) `(left, right)` pairs
-/// before encoding so the caller can wrap them in
-/// [`super::query::JoinedRowPayload`].
-fn federated_hash_join(
-    build_rows: Vec<ResultRow>,
-    probe_rows: Vec<ResultRow>,
-    key_mode: &super::planner::JoinKeyMode,
-    emit_unmatched_build: bool,
-    swap: bool,
-) -> Result<Vec<JoinedPair>, MeshError> {
-    let mut build =
-        super::executor::build_hash_join_table(build_rows, key_mode, "broadcast-hash-federated")?;
-
-    let mut out = Vec::new();
-    for p in probe_rows {
-        let Some(key) = try_encode_join_key_federated(&p, key_mode) else {
-            continue;
-        };
-        if let Some(entries) = build.get_mut(&key) {
-            for (b, matched) in entries.iter_mut() {
-                *matched = true;
-                if swap {
-                    out.push((Some(p.clone()), Some(b.clone())));
-                } else {
-                    out.push((Some(b.clone()), Some(p.clone())));
-                }
-            }
-        }
-    }
-    if emit_unmatched_build {
-        for entries in build.into_values() {
-            for (b, matched) in entries {
-                if !matched {
-                    if swap {
-                        out.push((None, Some(b)));
-                    } else {
-                        out.push((Some(b), None));
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Full-outer mirror for [`federated_hash_join`].
-fn federated_full_outer(
-    left_rows: Vec<ResultRow>,
-    right_rows: Vec<ResultRow>,
-    key_mode: &super::planner::JoinKeyMode,
-) -> Result<Vec<JoinedPair>, MeshError> {
-    let mut right_map =
-        super::executor::build_hash_join_table(right_rows, key_mode, "broadcast-hash-federated")?;
-
-    let mut out = Vec::new();
-    for l in left_rows {
-        let Some(key) = try_encode_join_key_federated(&l, key_mode) else {
-            out.push((Some(l), None));
-            continue;
-        };
-        match right_map.get_mut(&key) {
-            Some(entries) => {
-                for (r, matched) in entries.iter_mut() {
-                    *matched = true;
-                    out.push((Some(l.clone()), Some(r.clone())));
-                }
-            }
-            None => out.push((Some(l), None)),
-        }
-    }
-    for entries in right_map.into_values() {
-        for (r, matched) in entries {
-            if !matched {
-                out.push((None, Some(r)));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Phase D-2 sort-merge mirror for the federated executor.
-fn federated_sort_merge(
-    left_rows: Vec<ResultRow>,
-    right_rows: Vec<ResultRow>,
-    key_mode: &super::planner::JoinKeyMode,
-    kind: super::query::JoinKind,
-) -> Result<Vec<JoinedPair>, MeshError> {
-    use super::query::JoinKind;
-    let mut left: Vec<(Vec<u8>, ResultRow)> = left_rows
-        .into_iter()
-        .filter_map(|r| try_encode_join_key_federated(&r, key_mode).map(|k| (k, r)))
-        .collect();
-    let mut right: Vec<(Vec<u8>, ResultRow)> = right_rows
-        .into_iter()
-        .filter_map(|r| try_encode_join_key_federated(&r, key_mode).map(|k| (k, r)))
-        .collect();
-    left.sort_by(|a, b| a.0.cmp(&b.0));
-    right.sort_by(|a, b| a.0.cmp(&b.0));
-    let emit_l = matches!(kind, JoinKind::LeftOuter | JoinKind::FullOuter);
-    let emit_r = matches!(kind, JoinKind::RightOuter | JoinKind::FullOuter);
-    let mut out = Vec::new();
-    let (mut li, mut ri) = (0usize, 0usize);
-    while li < left.len() && ri < right.len() {
-        match left[li].0.cmp(&right[ri].0) {
-            std::cmp::Ordering::Less => {
-                if emit_l {
-                    out.push((Some(left[li].1.clone()), None));
-                }
-                li += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                if emit_r {
-                    out.push((None, Some(right[ri].1.clone())));
-                }
-                ri += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                let key = left[li].0.clone();
-                let mut lj = li;
-                while lj < left.len() && left[lj].0 == key {
-                    lj += 1;
-                }
-                let mut rj = ri;
-                while rj < right.len() && right[rj].0 == key {
-                    rj += 1;
-                }
-                for l in &left[li..lj] {
-                    for r in &right[ri..rj] {
-                        out.push((Some(l.1.clone()), Some(r.1.clone())));
-                    }
-                }
-                li = lj;
-                ri = rj;
-            }
-        }
-    }
-    if emit_l {
-        for (_, l) in &left[li..] {
-            out.push((Some(l.clone()), None));
-        }
-    }
-    if emit_r {
-        for (_, r) in &right[ri..] {
-            out.push((None, Some(r.clone())));
-        }
-    }
-    Ok(out)
-}
-
 /// Maximum bytes a single federated drain will accumulate before
 /// surfacing `QueryBudgetExceeded`. Mirrors the hash-join memory
 /// budget (`HASH_JOIN_MEMORY_BYTES = 256 MiB`); the federated
@@ -972,20 +814,17 @@ fn federated_sort_merge(
 /// millions of rows OOM'd the aggregator before the grouped
 /// processing surfaced any output. The cap lands on the consumer
 /// side rather than the producer so a misestimating planner can
-/// be caught at runtime.
-const AGGREGATE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// be caught at runtime. The local executor caps an exact
+/// aggregate's input at the same figure
+/// ([`super::executor::AGGREGATE_MEMORY_BYTES`]); a local count,
+/// sum or average folds its input instead.
+const AGGREGATE_MAX_BYTES: usize = super::executor::AGGREGATE_MEMORY_BYTES as usize;
 
-/// Approximate byte cost of a single `ResultRow`. Used by
-/// `drain_rows` to maintain an O(1) running budget — the row
-/// payload itself plus a small constant for the envelope. We
-/// don't try to walk the row's fields here; the constant is a
-/// generous over-approximation that keeps `AGGREGATE_MAX_BYTES`
-/// the cap that bites.
+/// Approximate byte cost of a single `ResultRow`: the payload plus
+/// 64 bytes for the fixed-shape header. The local aggregate input
+/// cap uses the same measure.
 fn approximate_row_bytes(row: &ResultRow) -> usize {
-    // `ResultRow.payload` is the per-row Bytes column; everything
-    // else (entity_id, seq, timestamp) sits inside a fixed-shape
-    // header. 64 bytes covers the header + alignment slack.
-    row.payload.len().saturating_add(64)
+    super::executor::approximate_row_bytes(row) as usize
 }
 
 /// Drain a [`ResultStream`] into a `Vec<ResultRow>`. Errors
@@ -1040,41 +879,14 @@ fn stream_results_cancellable(
     Box::pin(stream)
 }
 
-/// Federated mirror of `executor::try_encode_join_key`. The
-/// two stay in lockstep by construction (key bytes are
-/// intentionally the same).
+/// The local executor's key encoder, so local and federated group
+/// and probe keys are byte-identical by construction rather than by
+/// a hand-kept copy.
 fn try_encode_join_key_federated(
     row: &ResultRow,
     mode: &super::planner::JoinKeyMode,
 ) -> Option<Vec<u8>> {
-    use super::planner::JoinKeyMode;
-    // Mirrors the local executor's `try_encode_join_key`,
-    // including the canonicalization of
-    // `Field("origin"|"seq"|"origin,seq")` to the matching
-    // row-intrinsic encoding. The two functions must produce
-    // byte-identical output for the same (row, mode) pair so
-    // local and federated probe tables cross-correlate.
-    match mode {
-        JoinKeyMode::Origin => Some(row.origin.to_le_bytes().to_vec()),
-        JoinKeyMode::Seq => Some(row.seq.0.to_le_bytes().to_vec()),
-        JoinKeyMode::OriginSeq => {
-            let mut v = Vec::with_capacity(16);
-            v.extend_from_slice(&row.origin.to_le_bytes());
-            v.extend_from_slice(&row.seq.0.to_le_bytes());
-            Some(v)
-        }
-        JoinKeyMode::Field(path) => match path.as_str() {
-            "origin" => Some(row.origin.to_le_bytes().to_vec()),
-            "seq" => Some(row.seq.0.to_le_bytes().to_vec()),
-            "origin,seq" => {
-                let mut v = Vec::with_capacity(16);
-                v.extend_from_slice(&row.origin.to_le_bytes());
-                v.extend_from_slice(&row.seq.0.to_le_bytes());
-                Some(v)
-            }
-            _ => super::row::extract_string_projection(row, path).map(String::into_bytes),
-        },
-    }
+    super::executor::try_encode_join_key(row, mode)
 }
 
 /// Translate a [`MeshDbResponse`] stream into the row stream
@@ -1826,6 +1638,158 @@ mod tests {
         assert_eq!(unmatched, 1);
         // The unmatched-left row must always have left=Some.
         assert!(decoded.iter().all(|j| j.left.is_some()));
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-07, federated path: the federated
+    // cache honours the requesting call's TTL too.
+    #[tokio::test]
+    async fn federated_cache_hit_honours_the_requests_own_ttl() {
+        use super::super::cache::{CachePolicy, LruResultCache, ResultCache};
+        use super::super::executor::ExecuteOptions;
+        use std::time::Duration;
+
+        let a = 0xAAAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        reader.append(a, SeqNum(1), b"v1".to_vec());
+        let transport = Arc::new(LoopbackTransport::new());
+        transport.register(0xA, Arc::new(LocalMeshQueryExecutor::new(reader.clone())));
+        let cache: Arc<dyn ResultCache> = Arc::new(LruResultCache::default());
+        let fed = FederatedMeshQueryExecutor::with_cache(transport, cache, Arc::new(|| 0));
+
+        let run = |policy| {
+            let fed = &fed;
+            async move {
+                let opts = ExecuteOptions {
+                    bypass_cache: false,
+                    cache_policy: policy,
+                };
+                let running = fed
+                    .execute_with(plan_between(a, 1, 10, vec![0xA]), opts)
+                    .await
+                    .unwrap();
+                collect_rows(running.rows).await.len()
+            }
+        };
+
+        assert_eq!(run(CachePolicy::Permanent).await, 1);
+        reader.append(a, SeqNum(2), b"v2".to_vec());
+        let an_hour = CachePolicy::TimeBound {
+            ttl: Duration::from_secs(3600),
+        };
+        assert_eq!(run(an_hour).await, 1, "a fresh-enough entry is a hit");
+        let zero = CachePolicy::TimeBound {
+            ttl: Duration::ZERO,
+        };
+        assert_eq!(run(zero).await, 2, "an entry older than the TTL is a miss");
+    }
+
+    /// A federated `HashJoin` over two remote `BetweenRead` leaves,
+    /// joining on payload field `k`.
+    fn federated_field_join_plan(
+        a: u64,
+        b: u64,
+        kind: super::super::query::JoinKind,
+        strategy: super::super::planner::JoinStrategy,
+    ) -> ExecutionPlan {
+        use super::super::planner::JoinKeyMode;
+        let leaf = |origin: u64, node: u64| {
+            Box::new(OperatorNode {
+                operator: OperatorPlan::BetweenRead {
+                    origin,
+                    start: SeqNum(1),
+                    end: SeqNum(10),
+                },
+                target_nodes: vec![node],
+                cost: CostEstimate::default(),
+            })
+        };
+        ExecutionPlan {
+            root: OperatorNode {
+                operator: OperatorPlan::HashJoin {
+                    left: leaf(a, 0xA),
+                    right: leaf(b, 0xB),
+                    key_mode: JoinKeyMode::Field("k".to_string()),
+                    kind,
+                    strategy,
+                    watermark: std::time::Duration::from_secs(5),
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            },
+            total_cost: CostEstimate::default(),
+        }
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-04: a federated outer join keeps a
+    // preserved-side row whose join field is missing, under both
+    // strategies. The federated executor had its own copies of the
+    // join loops, which dropped them: hash LeftOuter/RightOuter lost
+    // the preserved build rows, hash FullOuter the right ones, and
+    // sort-merge both.
+    #[tokio::test]
+    async fn federated_outer_joins_keep_preserved_missing_key_rows() {
+        use super::super::planner::JoinStrategy;
+        use super::super::query::{JoinKind, JoinedRowPayload};
+
+        let a = 0xAAAA;
+        let b = 0xBBBB;
+        for strategy in [JoinStrategy::HashBroadcast, JoinStrategy::SortMerge] {
+            for kind in [
+                JoinKind::LeftOuter,
+                JoinKind::RightOuter,
+                JoinKind::FullOuter,
+            ] {
+                let node_a = local_executor_with(&[
+                    (a, 1, br#"{"k":"v"}"#.as_slice()),
+                    (a, 2, br#"{"other":1}"#.as_slice()),
+                ]);
+                let node_b = local_executor_with(&[
+                    (b, 1, br#"{"k":"v"}"#.as_slice()),
+                    (b, 2, br#"{"other":2}"#.as_slice()),
+                ]);
+                let transport = Arc::new(LoopbackTransport::new());
+                transport.register(0xA, node_a);
+                transport.register(0xB, node_b);
+                let fed = FederatedMeshQueryExecutor::new(transport);
+
+                let running = fed
+                    .execute(federated_field_join_plan(a, b, kind, strategy))
+                    .await
+                    .unwrap();
+                let decoded: Vec<JoinedRowPayload> = collect_rows(running.rows)
+                    .await
+                    .into_iter()
+                    .map(|r| postcard::from_bytes(&r.unwrap().payload).unwrap())
+                    .collect();
+
+                let matched = decoded
+                    .iter()
+                    .filter(|j| j.left.is_some() && j.right.is_some())
+                    .count();
+                assert_eq!(matched, 1, "{strategy:?} {kind:?}: {decoded:?}");
+                let left_no_key = decoded.iter().any(|j| {
+                    j.right.is_none() && j.left.as_ref().map(|l| l.seq) == Some(SeqNum(2))
+                });
+                let right_no_key = decoded.iter().any(|j| {
+                    j.left.is_none() && j.right.as_ref().map(|r| r.seq) == Some(SeqNum(2))
+                });
+                let keeps_left = matches!(kind, JoinKind::LeftOuter | JoinKind::FullOuter);
+                let keeps_right = matches!(kind, JoinKind::RightOuter | JoinKind::FullOuter);
+                assert_eq!(
+                    left_no_key, keeps_left,
+                    "{strategy:?} {kind:?}: left missing-key row: {decoded:?}"
+                );
+                assert_eq!(
+                    right_no_key, keeps_right,
+                    "{strategy:?} {kind:?}: right missing-key row: {decoded:?}"
+                );
+                assert_eq!(
+                    decoded.len(),
+                    1 + usize::from(keeps_left) + usize::from(keeps_right),
+                    "{strategy:?} {kind:?}: {decoded:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

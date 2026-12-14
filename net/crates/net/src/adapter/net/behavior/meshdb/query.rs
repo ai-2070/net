@@ -343,9 +343,10 @@ pub enum AggregateFn {
         /// Field whose distinct values are counted.
         field: Expr,
     },
-    /// Exact distinct count. Bounded by the executor's
-    /// per-group memory budget; falls back to
-    /// `MeshError::QueryBudgetExceeded` past the threshold.
+    /// Exact distinct count. Bounded by the executor's aggregate
+    /// working-memory budget
+    /// ([`super::executor::AGGREGATE_MEMORY_BYTES`], across all
+    /// groups); fails with `MeshError::QueryBudgetExceeded` past it.
     DistinctCountExact {
         /// Field whose distinct values are counted.
         field: Expr,
@@ -360,8 +361,10 @@ pub enum AggregateFn {
         p: f64,
     },
     /// Exact percentile. Sorts every value in the group and
-    /// picks the nearest-rank quantile. Bounded by the
-    /// executor's per-group memory budget; the approximate
+    /// picks the nearest-rank quantile. Bounded by the executor's
+    /// aggregate working-memory budget
+    /// ([`super::executor::AGGREGATE_MEMORY_BYTES`], across all
+    /// groups; `MeshError::QueryBudgetExceeded` past it); the approximate
     /// `PercentileTDigest` ships once a consumer's data volume
     /// justifies the fixed-memory tradeoff.
     PercentileExact {

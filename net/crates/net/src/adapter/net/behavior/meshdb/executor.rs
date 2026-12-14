@@ -157,7 +157,10 @@ pub struct ExecuteOptions {
     /// Skip cache lookup AND writeback. Default `false`.
     pub bypass_cache: bool,
     /// Cache policy for this query. Default
-    /// `CachePolicy::TimeBound { ttl: 5s }`.
+    /// `CachePolicy::TimeBound { ttl: 5s }`. It governs both the
+    /// entry this query writes back and the entries it accepts: a
+    /// `TimeBound { ttl }` query is not served a cached result older
+    /// than `ttl` (see `CachedResult::is_fresh_for`).
     pub cache_policy: super::cache::CachePolicy,
 }
 
@@ -209,6 +212,11 @@ pub struct LocalMeshQueryExecutor<R: ChainReader> {
     /// Passed in at construction so the executor doesn't pull
     /// in `CapabilityIndex` as a hard dep (tests can mock).
     capability_version: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Working-memory budget for each exact aggregate (reduction,
+    /// distinct): its materialized input, and separately its
+    /// per-group state.
+    /// [`AGGREGATE_MEMORY_BYTES`] outside tests.
+    aggregate_memory_bytes: u64,
 }
 
 impl<R: ChainReader> LocalMeshQueryExecutor<R> {
@@ -221,6 +229,7 @@ impl<R: ChainReader> LocalMeshQueryExecutor<R> {
             next_id: AtomicU64::new(1),
             cache: None,
             capability_version: None,
+            aggregate_memory_bytes: AGGREGATE_MEMORY_BYTES,
         }
     }
 
@@ -239,7 +248,16 @@ impl<R: ChainReader> LocalMeshQueryExecutor<R> {
             next_id: AtomicU64::new(1),
             cache: Some(cache),
             capability_version: Some(capability_version),
+            aggregate_memory_bytes: AGGREGATE_MEMORY_BYTES,
         }
+    }
+
+    /// Shrink the aggregate working-memory budget, so a test can
+    /// cross it without allocating 256 MiB.
+    #[cfg(test)]
+    fn with_aggregate_memory_bytes(mut self, bytes: u64) -> Self {
+        self.aggregate_memory_bytes = bytes;
+        self
     }
 
     fn allocate_id(&self) -> QueryId {
@@ -267,13 +285,24 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
             // Discovered) yield `None` here; we bypass the
             // cache entirely rather than panic.
             if let Some(key) = super::cache::CacheKey::for_plan(&plan, version) {
-                if let Some(cached) = cache.get(&key) {
+                // An entry older than this request's own TTL is a
+                // miss, however long its stored policy keeps it
+                // (BUG_AUDIT_2026_11_14 MDB-07). The re-run below
+                // replaces it.
+                if let Some(cached) = cache
+                    .get(&key)
+                    .filter(|c| c.is_fresh_for(options.cache_policy))
+                {
                     let handle = QueryHandle::new(self.allocate_id());
                     let rows = stream_from_vec(cached.rows, handle.clone());
                     return Ok(RunningQuery { handle, rows });
                 }
                 // Miss: execute + write back.
-                let rows = collect_operator_rows(&plan.root, self.reader.as_ref())?;
+                let rows = collect_operator_rows(
+                    &plan.root,
+                    self.reader.as_ref(),
+                    self.aggregate_memory_bytes,
+                )?;
                 cache.insert(
                     key,
                     super::cache::CachedResult::new(
@@ -294,7 +323,12 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
         }
         // Cache-less path (no cache wired, or bypass requested).
         let handle = QueryHandle::new(self.allocate_id());
-        let rows = walk_operator(&plan.root, self.reader.clone(), handle.clone())?;
+        let rows = walk_operator(
+            &plan.root,
+            self.reader.clone(),
+            handle.clone(),
+            self.aggregate_memory_bytes,
+        )?;
         Ok(RunningQuery { handle, rows })
     }
 }
@@ -311,8 +345,9 @@ fn walk_operator<R: ChainReader + 'static>(
     node: &OperatorNode,
     reader: Arc<R>,
     handle: QueryHandle,
+    aggregate_budget: u64,
 ) -> Result<ResultStream, MeshError> {
-    let rows = collect_operator_rows(node, reader.as_ref())?;
+    let rows = collect_operator_rows(node, reader.as_ref(), aggregate_budget)?;
     Ok(stream_from_vec(rows, handle))
 }
 
@@ -323,9 +358,15 @@ fn walk_operator<R: ChainReader + 'static>(
 /// hashing). Every operator the local executor handles for
 /// Phase D-1 is finite + synchronous, so a single pass is
 /// fine.
+///
+/// `aggregate_budget` bounds each exact aggregate's materialized
+/// input and, separately, its per-group working state (see
+/// [`AGGREGATE_MEMORY_BYTES`]). Count, sum and average fold their
+/// input instead ([`for_each_input_row`]).
 fn collect_operator_rows<R: ChainReader + ?Sized>(
     node: &OperatorNode,
     reader: &R,
+    aggregate_budget: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
     match &node.operator {
         OperatorPlan::AtRead { origin, seq } => Ok(reader
@@ -372,10 +413,26 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             kind,
             strategy,
             ..
-        } => execute_hash_join(left, right, key_mode, *kind, *strategy, reader),
+        } => execute_hash_join(
+            left,
+            right,
+            key_mode,
+            *kind,
+            *strategy,
+            reader,
+            aggregate_budget,
+        ),
+        // Count, sum and average keep one accumulator per group, not
+        // their input, so they fold rows as they are read and take no
+        // input cap: a cap checked after the input exists would only
+        // turn a cheap answer into an error (MDB-10 review).
         OperatorPlan::AggregateCount { input, group_by } => {
-            let rows = collect_operator_rows(input, reader)?;
-            execute_aggregate_count(&rows, group_by.as_ref())
+            let mut acc = CountAccumulator::new(group_by.as_ref());
+            for_each_input_row(input, reader, aggregate_budget, &mut |row| {
+                acc.push(&row);
+                Ok(())
+            })?;
+            acc.finish()
         }
         OperatorPlan::AggregateNumeric {
             input,
@@ -383,8 +440,12 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             field_path,
             kind,
         } => {
-            let rows = collect_operator_rows(input, reader)?;
-            execute_aggregate_numeric(&rows, group_by.as_ref(), field_path, *kind)
+            let mut acc = NumericAccumulator::new(group_by.as_ref(), field_path);
+            for_each_input_row(input, reader, aggregate_budget, &mut |row| {
+                acc.push(&row);
+                Ok(())
+            })?;
+            acc.finish(*kind)
         }
         OperatorPlan::AggregateReduction {
             input,
@@ -392,28 +453,153 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             field_path,
             kind,
         } => {
-            let rows = collect_operator_rows(input, reader)?;
-            execute_aggregate_reduction(&rows, group_by.as_ref(), field_path, *kind)
+            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
+            execute_aggregate_reduction(
+                &rows,
+                group_by.as_ref(),
+                field_path,
+                *kind,
+                aggregate_budget,
+            )
         }
         OperatorPlan::AggregateDistinct {
             input,
             group_by,
             field_path,
         } => {
-            let rows = collect_operator_rows(input, reader)?;
-            execute_aggregate_distinct(&rows, group_by.as_ref(), field_path)
+            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
+            execute_aggregate_distinct(&rows, group_by.as_ref(), field_path, aggregate_budget)
         }
         OperatorPlan::Window { input, spec } => {
-            let rows = collect_operator_rows(input, reader)?;
+            let rows = collect_operator_rows(input, reader, aggregate_budget)?;
             execute_window(rows, spec)
         }
         OperatorPlan::Filter { input, predicate } => {
-            let rows = collect_operator_rows(input, reader)?;
+            let rows = collect_operator_rows(input, reader, aggregate_budget)?;
             execute_filter(rows, predicate)
         }
         OperatorPlan::NotYetImplemented { detail, .. } => Err(MeshError::PlannerError {
             detail: format!("operator not yet implemented: {detail}"),
         }),
+    }
+}
+
+/// Feed `node`'s rows to `f` one at a time, without collecting
+/// them into a `Vec<ResultRow>` where the operator allows it: a
+/// range read hands each row on as it leaves the reader's output
+/// (whose payloads are then freed one by one), and a filter passes
+/// on only the rows its predicate admits. Every other operator is
+/// collected first, as [`collect_operator_rows`] would.
+///
+/// The [`ChainReader`] returns a range as one `Vec`, so this does
+/// not bound the read itself; it keeps a consumer that only folds
+/// its input (count, sum, average) from holding a second copy.
+fn for_each_input_row<R: ChainReader + ?Sized>(
+    node: &OperatorNode,
+    reader: &R,
+    aggregate_budget: u64,
+    f: &mut dyn FnMut(ResultRow) -> Result<(), MeshError>,
+) -> Result<(), MeshError> {
+    match &node.operator {
+        OperatorPlan::BetweenRead { origin, start, end } => {
+            for (seq, payload) in reader.read_range(*origin, *start, *end) {
+                f(ResultRow {
+                    origin: *origin,
+                    seq,
+                    payload,
+                })?;
+            }
+            Ok(())
+        }
+        OperatorPlan::Filter { input, predicate } => {
+            let predicate = decode_filter_predicate(predicate)?;
+            for_each_input_row(input, reader, aggregate_budget, &mut |row| {
+                if filter_admits(&predicate, &row) {
+                    f(row)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        _ => {
+            for row in collect_operator_rows(node, reader, aggregate_budget)? {
+                f(row)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Materialize an exact aggregate's input (reduction, distinct),
+/// refusing it once its approximate size passes `limit`: the local
+/// mirror of the federated executor's drain cap, which already
+/// bounds the input a federated aggregate pulls in
+/// (BUG_AUDIT_2026_11_14 MDB-10).
+///
+/// The reader returns a range as one `Vec`, so the range itself is
+/// allocated before this check runs; the check stops the aggregate
+/// from building on an input past the bound. Count, sum and average
+/// do not come through here: they fold their input row by row
+/// ([`for_each_input_row`]) and hold only per-group state.
+fn collect_aggregate_input<R: ChainReader + ?Sized>(
+    input: &OperatorNode,
+    reader: &R,
+    limit: u64,
+) -> Result<Vec<ResultRow>, MeshError> {
+    let rows = collect_operator_rows(input, reader, limit)?;
+    let mut used: u64 = 0;
+    for row in &rows {
+        used = used.saturating_add(approximate_row_bytes(row));
+        if used > limit {
+            return Err(MeshError::QueryBudgetExceeded {
+                metric: super::error::BudgetMetric::MaxBytesScanned,
+                used,
+                limit,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Approximate in-memory size of one row: its payload plus a
+/// generous 64 bytes for the fixed-shape header. The one measure
+/// the aggregate input caps use, local and federated.
+pub(super) fn approximate_row_bytes(row: &ResultRow) -> u64 {
+    (row.payload.len() as u64).saturating_add(64)
+}
+
+/// Per-aggregate working-memory accountant: every allocation an
+/// exact aggregate keeps (a group's entry, a value in a percentile
+/// or min/max bag, a value in a distinct set) is charged before it
+/// is made, and the aggregate fails with
+/// [`MeshError::QueryBudgetExceeded`] instead of growing past
+/// `limit` (BUG_AUDIT_2026_11_14 MDB-10).
+struct WorkingMemory {
+    used: u64,
+    limit: u64,
+}
+
+impl WorkingMemory {
+    /// Bytes charged for a group's entry, on top of its key.
+    const GROUP_OVERHEAD: u64 = 64;
+    /// Bytes charged for one distinct value, on top of its text.
+    const DISTINCT_VALUE_OVERHEAD: u64 = 64;
+
+    fn new(limit: u64) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), MeshError> {
+        let used = self.used.saturating_add(bytes);
+        if used > self.limit {
+            return Err(MeshError::QueryBudgetExceeded {
+                metric: super::error::BudgetMetric::MaxBytesScanned,
+                used,
+                limit: self.limit,
+            });
+        }
+        self.used = used;
+        Ok(())
     }
 }
 
@@ -431,24 +617,51 @@ fn execute_hash_join<R: ChainReader + ?Sized>(
     kind: JoinKind,
     strategy: JoinStrategy,
     reader: &R,
+    aggregate_budget: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let left_rows = collect_operator_rows(left, reader)?;
-    let right_rows = collect_operator_rows(right, reader)?;
+    let left_rows = collect_operator_rows(left, reader, aggregate_budget)?;
+    let right_rows = collect_operator_rows(right, reader, aggregate_budget)?;
+    join_rows(
+        left_rows,
+        right_rows,
+        key_mode,
+        kind,
+        strategy,
+        "broadcast-hash",
+    )
+}
 
+/// Join two materialized inputs and encode each output pair as a
+/// [`JoinedRowPayload`] row. The one join implementation: the local
+/// executor and the federated executor both call it, so a preserved
+/// outer side keeps its rows (missing key included) under every
+/// strategy on both paths (BUG_AUDIT_2026_11_14 MDB-04: the federated
+/// executor had its own copies of these loops, which dropped them).
+///
+/// `hash_label` names the strategy in a
+/// [`MeshError::JoinMemoryExceeded`] from the hash build side.
+pub(crate) fn join_rows(
+    left_rows: Vec<ResultRow>,
+    right_rows: Vec<ResultRow>,
+    key_mode: &JoinKeyMode,
+    kind: JoinKind,
+    strategy: JoinStrategy,
+    hash_label: &str,
+) -> Result<Vec<ResultRow>, MeshError> {
     match (strategy, kind) {
         (JoinStrategy::HashBroadcast, JoinKind::Inner) => {
-            hash_join_one_sided(left_rows, right_rows, key_mode, false, false)
+            hash_join_one_sided(left_rows, right_rows, key_mode, false, false, hash_label)
         }
         (JoinStrategy::HashBroadcast, JoinKind::LeftOuter) => {
-            hash_join_one_sided(left_rows, right_rows, key_mode, true, false)
+            hash_join_one_sided(left_rows, right_rows, key_mode, true, false, hash_label)
         }
         // RightOuter is symmetric: swap sides, build on right,
         // probe with left, and swap labels back when encoding.
         (JoinStrategy::HashBroadcast, JoinKind::RightOuter) => {
-            hash_join_one_sided(right_rows, left_rows, key_mode, true, true)
+            hash_join_one_sided(right_rows, left_rows, key_mode, true, true, hash_label)
         }
         (JoinStrategy::HashBroadcast, JoinKind::FullOuter) => {
-            hash_join_full_outer(left_rows, right_rows, key_mode)
+            hash_join_full_outer(left_rows, right_rows, key_mode, hash_label)
         }
         (JoinStrategy::SortMerge, k) => sort_merge_join(left_rows, right_rows, key_mode, k),
     }
@@ -467,6 +680,7 @@ fn hash_join_one_sided(
     key_mode: &JoinKeyMode,
     emit_unmatched_build: bool,
     swap: bool,
+    hash_label: &str,
 ) -> Result<Vec<ResultRow>, MeshError> {
     // Extract each build row's join key exactly ONCE. Keyed rows go
     // into the probe table; for OUTER joins (build = the *preserved*
@@ -486,7 +700,7 @@ fn hash_join_one_sided(
             None => {}
         }
     }
-    let mut build = build_hash_join_table_from_keyed(keyed_build, "broadcast-hash")?;
+    let mut build = build_hash_join_table_from_keyed(keyed_build, hash_label)?;
 
     let mut out = Vec::new();
     for p in probe_rows {
@@ -532,13 +746,27 @@ fn hash_join_one_sided(
 }
 
 /// Full-outer hash-join: emits matched pairs + unmatched rows
-/// from both sides.
+/// from both sides, a row with no extractable key included on
+/// either side.
 fn hash_join_full_outer(
     left_rows: Vec<ResultRow>,
     right_rows: Vec<ResultRow>,
     key_mode: &JoinKeyMode,
+    hash_label: &str,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let mut right_map = build_hash_join_table(right_rows, key_mode, "broadcast-hash")?;
+    // A right row with no key matches nothing, but full outer
+    // preserves the right side, so it is carried aside and emitted
+    // unmatched rather than dropped by the table build
+    // (BUG_AUDIT_2026_11_14 MDB-04).
+    let mut keyed_right: Vec<(Vec<u8>, ResultRow)> = Vec::with_capacity(right_rows.len());
+    let mut no_key_right_rows: Vec<ResultRow> = Vec::new();
+    for row in right_rows {
+        match try_encode_join_key(&row, key_mode) {
+            Some(key) => keyed_right.push((key, row)),
+            None => no_key_right_rows.push(row),
+        }
+    }
+    let mut right_map = build_hash_join_table_from_keyed(keyed_right, hash_label)?;
 
     let mut out = Vec::new();
     for l in left_rows {
@@ -568,6 +796,9 @@ fn hash_join_full_outer(
             }
         }
     }
+    for r in no_key_right_rows {
+        out.push(encode_joined_row(None, Some(r))?);
+    }
     Ok(out)
 }
 
@@ -580,120 +811,162 @@ fn execute_filter(
     rows: Vec<ResultRow>,
     wire: &crate::adapter::net::behavior::predicate::PredicateWire,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    use crate::adapter::net::behavior::predicate::EvalContext;
-
-    let predicate = wire
-        .clone()
-        .into_predicate()
-        .map_err(|e| MeshError::PlannerError {
-            detail: format!("Filter predicate rebuild failed: {e:?}"),
-        })?;
+    let predicate = decode_filter_predicate(wire)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let (tags, metadata) = super::row::synthetic_row_view(&row);
-        let ctx = EvalContext::new(&tags, &metadata);
-        if predicate.evaluate(&ctx) {
+        if filter_admits(&predicate, &row) {
             out.push(row);
         }
     }
     Ok(out)
 }
 
-/// Phase E-1 count aggregate. Groups `rows` by the row-
-/// intrinsic key (or single bucket when `group_by` is `None`),
-/// then emits one sentinel row per group whose `payload` is a
-/// postcard-encoded [`AggregateRowPayload`].
+/// Rebuild a `Filter` operator's typed predicate from its wire form.
+fn decode_filter_predicate(
+    wire: &crate::adapter::net::behavior::predicate::PredicateWire,
+) -> Result<crate::adapter::net::behavior::predicate::Predicate, MeshError> {
+    wire.clone()
+        .into_predicate()
+        .map_err(|e| MeshError::PlannerError {
+            detail: format!("Filter predicate rebuild failed: {e:?}"),
+        })
+}
+
+/// Whether `predicate` admits `row`, evaluated against the row's
+/// synthetic view.
+fn filter_admits(
+    predicate: &crate::adapter::net::behavior::predicate::Predicate,
+    row: &ResultRow,
+) -> bool {
+    use crate::adapter::net::behavior::predicate::EvalContext;
+
+    let (tags, metadata) = super::row::synthetic_row_view(row);
+    predicate.evaluate(&EvalContext::new(&tags, &metadata))
+}
+
+/// Phase E-1 count aggregate, fed one row at a time. Groups rows
+/// by the row-intrinsic key (or a single bucket when `group_by` is
+/// `None`), then emits one sentinel row per group whose `payload`
+/// is a postcard-encoded [`AggregateRowPayload`]. It holds only a
+/// count per group, never the rows.
 ///
 /// Ordering: ungrouped emits exactly one row. Grouped emits
 /// rows in deterministic order (lex on the encoded group key)
 /// so the cache-key contract from locked decision #4 holds.
+struct CountAccumulator<'a> {
+    group_by: Option<&'a JoinKeyMode>,
+    /// Ungrouped total.
+    total: u64,
+    /// BTreeMap so iteration order is deterministic (lex on
+    /// encoded key bytes). Per-group count accumulates as u64,
+    /// saturating to guard against pathological row counts.
+    counts: std::collections::BTreeMap<Vec<u8>, (GroupKey, u64)>,
+}
+
+impl<'a> CountAccumulator<'a> {
+    fn new(group_by: Option<&'a JoinKeyMode>) -> Self {
+        Self {
+            group_by,
+            total: 0,
+            counts: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn push(&mut self, row: &ResultRow) {
+        match self.group_by {
+            None => self.total = self.total.saturating_add(1),
+            Some(mode) => {
+                let Some(key_bytes) = try_encode_join_key(row, mode) else {
+                    return;
+                };
+                let entry = self
+                    .counts
+                    .entry(key_bytes)
+                    .or_insert_with(|| (group_key_for(row, mode), 0));
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Vec<ResultRow>, MeshError> {
+        if self.group_by.is_none() {
+            let payload = encode_aggregate_payload(None, AggregateValue::Count(self.total))?;
+            return Ok(vec![ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            }]);
+        }
+        let mut out = Vec::with_capacity(self.counts.len());
+        for (_, (group, count)) in self.counts {
+            let payload = encode_aggregate_payload(Some(group), AggregateValue::Count(count))?;
+            out.push(ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// [`CountAccumulator`] over an in-memory row slice.
+#[cfg(test)]
 fn execute_aggregate_count(
     rows: &[ResultRow],
     group_by: Option<&JoinKeyMode>,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    use std::collections::BTreeMap;
-
-    match group_by {
-        None => {
-            let payload = encode_aggregate_payload(None, AggregateValue::Count(rows.len() as u64))?;
-            Ok(vec![ResultRow {
-                origin: 0,
-                seq: SeqNum(0),
-                payload,
-            }])
-        }
-        Some(mode) => {
-            // BTreeMap so iteration order is deterministic
-            // (lex on encoded key bytes). Per-group count
-            // accumulates as u64 — saturating to guard
-            // against pathological row counts.
-            let mut counts: BTreeMap<Vec<u8>, (GroupKey, u64)> = BTreeMap::new();
-            for row in rows {
-                let Some(key_bytes) = try_encode_join_key(row, mode) else {
-                    continue;
-                };
-                let key = group_key_for(row, mode);
-                let entry = counts.entry(key_bytes).or_insert((key, 0));
-                entry.1 = entry.1.saturating_add(1);
-            }
-            let mut out = Vec::with_capacity(counts.len());
-            for (_, (group, count)) in counts {
-                let payload = encode_aggregate_payload(Some(group), AggregateValue::Count(count))?;
-                out.push(ResultRow {
-                    origin: 0,
-                    seq: SeqNum(0),
-                    payload,
-                });
-            }
-            Ok(out)
-        }
+    let mut acc = CountAccumulator::new(group_by);
+    for row in rows {
+        acc.push(row);
     }
+    acc.finish()
 }
 
-/// Phase E-3 numeric aggregate (Sum / Avg) over `rows`,
-/// extracting the field at `field_path` per row.
+/// Phase E-3 numeric aggregate (Sum / Avg), fed one row at a time,
+/// extracting the field at `field_path` per row. It holds only a
+/// sum and a count per group, never the rows.
 ///
 /// Rows whose field is missing / non-coercible are skipped
 /// silently — they neither contribute to the numerator nor the
 /// denominator. An ungrouped query over zero rows yields one
 /// row carrying `Sum(0.0)` or `Avg(None)` respectively.
-fn execute_aggregate_numeric(
-    rows: &[ResultRow],
-    group_by: Option<&JoinKeyMode>,
-    field_path: &str,
-    kind: NumericAggregateKind,
-) -> Result<Vec<ResultRow>, MeshError> {
-    use std::collections::BTreeMap;
+struct NumericAccumulator<'a> {
+    group_by: Option<&'a JoinKeyMode>,
+    field_path: &'a str,
+    /// Per-group accumulator: (sum, count_of_numeric_rows).
+    acc: std::collections::BTreeMap<Vec<u8>, (Option<GroupKey>, f64, u64)>,
+}
 
-    // Per-group accumulator: (sum, count_of_numeric_rows).
-    let mut acc: BTreeMap<Vec<u8>, (Option<GroupKey>, f64, u64)> = BTreeMap::new();
+impl<'a> NumericAccumulator<'a> {
+    fn new(group_by: Option<&'a JoinKeyMode>, field_path: &'a str) -> Self {
+        Self {
+            group_by,
+            field_path,
+            acc: std::collections::BTreeMap::new(),
+        }
+    }
 
-    for row in rows {
-        let Some(value) = super::row::extract_numeric(row, field_path) else {
-            continue;
+    fn push(&mut self, row: &ResultRow) {
+        let Some(value) = super::row::extract_numeric(row, self.field_path) else {
+            return;
         };
-        let (key_bytes, group) = match group_by {
+        let (key_bytes, group) = match self.group_by {
             None => (Vec::new(), None),
             Some(mode) => {
                 let Some(bytes) = try_encode_join_key(row, mode) else {
-                    continue;
+                    return;
                 };
                 (bytes, Some(group_key_for(row, mode)))
             }
         };
-        let entry = acc.entry(key_bytes).or_insert((group, 0.0, 0));
+        let entry = self.acc.entry(key_bytes).or_insert((group, 0.0, 0));
         entry.1 += value;
         entry.2 = entry.2.saturating_add(1);
     }
 
-    // Ungrouped queries always emit exactly one row, even on
-    // empty input. Grouped queries skip empty buckets.
-    if group_by.is_none() {
-        let (sum, count) = acc
-            .get(&Vec::<u8>::new())
-            .map(|(_, s, c)| (*s, *c))
-            .unwrap_or((0.0, 0));
-        let value = match kind {
+    fn finish(self, kind: NumericAggregateKind) -> Result<Vec<ResultRow>, MeshError> {
+        let value_of = |sum: f64, count: u64| match kind {
             NumericAggregateKind::Sum => AggregateValue::Sum(sum),
             NumericAggregateKind::Avg => {
                 if count == 0 {
@@ -703,34 +976,34 @@ fn execute_aggregate_numeric(
                 }
             }
         };
-        let payload = encode_aggregate_payload(None, value)?;
-        return Ok(vec![ResultRow {
-            origin: 0,
-            seq: SeqNum(0),
-            payload,
-        }]);
-    }
 
-    let mut out = Vec::with_capacity(acc.len());
-    for (_, (group, sum, count)) in acc {
-        let value = match kind {
-            NumericAggregateKind::Sum => AggregateValue::Sum(sum),
-            NumericAggregateKind::Avg => {
-                if count == 0 {
-                    AggregateValue::Avg(None)
-                } else {
-                    AggregateValue::Avg(Some(sum / count as f64))
-                }
-            }
-        };
-        let payload = encode_aggregate_payload(group, value)?;
-        out.push(ResultRow {
-            origin: 0,
-            seq: SeqNum(0),
-            payload,
-        });
+        // Ungrouped queries always emit exactly one row, even on
+        // empty input. Grouped queries skip empty buckets.
+        if self.group_by.is_none() {
+            let (sum, count) = self
+                .acc
+                .get(&Vec::<u8>::new())
+                .map(|(_, s, c)| (*s, *c))
+                .unwrap_or((0.0, 0));
+            let payload = encode_aggregate_payload(None, value_of(sum, count))?;
+            return Ok(vec![ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            }]);
+        }
+
+        let mut out = Vec::with_capacity(self.acc.len());
+        for (_, (group, sum, count)) in self.acc {
+            let payload = encode_aggregate_payload(group, value_of(sum, count))?;
+            out.push(ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            });
+        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// Phase E-4 reduction aggregate (Min / Max / nearest-rank
@@ -738,14 +1011,21 @@ fn execute_aggregate_numeric(
 /// group's bag, then reduces. `Percentile` sorts the bag using
 /// `total_cmp` (NaN-safe) and picks the `floor(p * (n-1))`th
 /// element.
+///
+/// The bags are charged against `memory_limit` before they grow
+/// (8 bytes a value, plus each group's entry), so a large input
+/// fails with [`MeshError::QueryBudgetExceeded`] rather than
+/// allocating without bound.
 pub(super) fn execute_aggregate_reduction(
     rows: &[ResultRow],
     group_by: Option<&JoinKeyMode>,
     field_path: &str,
     kind: NumericReductionKind,
+    memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
     use std::collections::BTreeMap;
 
+    let mut memory = WorkingMemory::new(memory_limit);
     let mut acc: BTreeMap<Vec<u8>, (Option<GroupKey>, Vec<f64>)> = BTreeMap::new();
     for row in rows {
         let Some(value) = super::row::extract_numeric(row, field_path) else {
@@ -760,6 +1040,10 @@ pub(super) fn execute_aggregate_reduction(
                 (bytes, Some(group_key_for(row, mode)))
             }
         };
+        if !acc.contains_key(&key_bytes) {
+            memory.charge(key_bytes.len() as u64 + WorkingMemory::GROUP_OVERHEAD)?;
+        }
+        memory.charge(std::mem::size_of::<f64>() as u64)?;
         acc.entry(key_bytes)
             .or_insert((group, Vec::new()))
             .1
@@ -814,13 +1098,20 @@ pub(super) fn execute_aggregate_reduction(
 /// Phase E-4 exact distinct count over the canonical string
 /// projection of `field_path`. Each group accumulates a
 /// `BTreeSet<String>` of projections.
+///
+/// Each new group and each new distinct value is charged against
+/// `memory_limit` before it is stored, so a high-cardinality input
+/// fails with [`MeshError::QueryBudgetExceeded`] rather than
+/// allocating without bound.
 pub(super) fn execute_aggregate_distinct(
     rows: &[ResultRow],
     group_by: Option<&JoinKeyMode>,
     field_path: &str,
+    memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
     use std::collections::{BTreeMap, BTreeSet};
 
+    let mut memory = WorkingMemory::new(memory_limit);
     let mut acc: BTreeMap<Vec<u8>, (Option<GroupKey>, BTreeSet<String>)> = BTreeMap::new();
     for row in rows {
         let Some(value) = super::row::extract_string_projection(row, field_path) else {
@@ -835,10 +1126,14 @@ pub(super) fn execute_aggregate_distinct(
                 (bytes, Some(group_key_for(row, mode)))
             }
         };
-        acc.entry(key_bytes)
-            .or_insert((group, BTreeSet::new()))
-            .1
-            .insert(value);
+        if !acc.contains_key(&key_bytes) {
+            memory.charge(key_bytes.len() as u64 + WorkingMemory::GROUP_OVERHEAD)?;
+        }
+        let set = &mut acc.entry(key_bytes).or_insert((group, BTreeSet::new())).1;
+        if !set.contains(&value) {
+            memory.charge(value.len() as u64 + WorkingMemory::DISTINCT_VALUE_OVERHEAD)?;
+            set.insert(value);
+        }
     }
 
     if group_by.is_none() {
@@ -991,17 +1286,29 @@ fn encode_joined_row(
 /// Tunable in Phase D-2 once a consumer drives the value.
 pub const HASH_JOIN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Working-memory budget of one aggregate, per query. It bounds two
+/// things separately: the input an exact aggregate (reduction,
+/// distinct) materializes locally, and the per-group state it keeps
+/// across all its groups (percentile and min/max value bags,
+/// exact-distinct sets). Past either, the query fails with
+/// [`MeshError::QueryBudgetExceeded`] (metric `MaxBytesScanned`).
+/// The federated drain caps every aggregate's drained input at the
+/// same figure. A local count, sum or average is not capped: it
+/// folds its input as it is read and keeps one accumulator per
+/// group. The same 256 MiB as [`HASH_JOIN_MEMORY_BYTES`].
+pub const AGGREGATE_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Hash-join probe table: key bytes → list of (row, matched-flag).
 /// The bool tracks whether the row has been matched by any probe
 /// — used by outer-join paths to emit unmatched-build rows.
 pub(crate) type HashJoinTable = std::collections::HashMap<Vec<u8>, Vec<(ResultRow, bool)>>;
 
-/// Build the hash-join probe table from a side of rows.
+/// Build the hash-join probe table from rows whose join key has
+/// ALREADY been extracted. The caller extracts each key first so a
+/// row with no key can be routed aside: an outer join still emits it
+/// on its preserved side, an inner join drops it.
 ///
-/// Shared by the local executor's three hash-join variants
-/// (one-sided / full-outer / payload-keyed) and by the
-/// federated executor's mirror helpers. Encapsulates:
-/// - key extraction (rows with no extractable key are dropped),
+/// Encapsulates:
 /// - per-row approximate-byte accounting against
 ///   [`HASH_JOIN_MEMORY_BYTES`],
 /// - the `Vec<(ResultRow, bool)>` shape carrying the
@@ -1010,23 +1317,6 @@ pub(crate) type HashJoinTable = std::collections::HashMap<Vec<u8>, Vec<(ResultRo
 /// `strategy_label` flows into [`MeshError::JoinMemoryExceeded`]
 /// so the diagnostic identifies the caller (broadcast-hash vs
 /// broadcast-hash-federated).
-pub(crate) fn build_hash_join_table(
-    rows: Vec<ResultRow>,
-    key_mode: &JoinKeyMode,
-    strategy_label: &str,
-) -> Result<HashJoinTable, MeshError> {
-    let keyed: Vec<(Vec<u8>, ResultRow)> = rows
-        .into_iter()
-        .filter_map(|row| try_encode_join_key(&row, key_mode).map(|k| (k, row)))
-        .collect();
-    build_hash_join_table_from_keyed(keyed, strategy_label)
-}
-
-/// Build the probe table from rows whose join key has ALREADY been
-/// extracted, applying the same `HASH_JOIN_MEMORY_BYTES` bound as
-/// [`build_hash_join_table`]. Callers that must inspect each row's key
-/// first (outer joins routing out no-key preserved rows) use this to
-/// avoid extracting the key twice.
 fn build_hash_join_table_from_keyed(
     keyed: Vec<(Vec<u8>, ResultRow)>,
     strategy_label: &str,
@@ -1049,8 +1339,12 @@ fn build_hash_join_table_from_keyed(
 
 /// Try to extract the join key from a [`ResultRow`] under the
 /// given mode. `None` when `JoinKeyMode::Field` resolves to a
-/// missing key, a non-JSON payload, or a non-scalar leaf. Row-
-/// intrinsic modes never fail.
+/// missing key, an explicit JSON `null`, or a non-JSON payload: a
+/// NULL key matches nothing, not even another NULL
+/// (BUG_AUDIT_2026_11_14 MDB-05). Row-intrinsic modes never fail.
+///
+/// The federated executor calls this same function, so local and
+/// federated keys are byte-identical.
 ///
 /// `JoinKeyMode::Field("origin")` / `Field("seq")` /
 /// `Field("origin,seq")` canonicalize to the matching
@@ -1062,7 +1356,7 @@ fn build_hash_join_table_from_keyed(
 /// planner path that emitted `Field("origin")` directly would
 /// produce a probe table whose keys didn't cross-correlate
 /// with a sibling `JoinKeyMode::Origin` table.
-fn try_encode_join_key(row: &ResultRow, mode: &JoinKeyMode) -> Option<Vec<u8>> {
+pub(super) fn try_encode_join_key(row: &ResultRow, mode: &JoinKeyMode) -> Option<Vec<u8>> {
     match mode {
         JoinKeyMode::Origin => Some(row.origin.to_le_bytes().to_vec()),
         JoinKeyMode::Seq => Some(row.seq.0.to_le_bytes().to_vec()),
@@ -1081,7 +1375,7 @@ fn try_encode_join_key(row: &ResultRow, mode: &JoinKeyMode) -> Option<Vec<u8>> {
                 v.extend_from_slice(&row.seq.0.to_le_bytes());
                 Some(v)
             }
-            _ => super::row::extract_string_projection(row, path).map(String::into_bytes),
+            _ => super::row::extract_join_key_projection(row, path).map(String::into_bytes),
         },
     }
 }
@@ -1429,6 +1723,54 @@ mod tests {
         let key =
             super::super::cache::CacheKey::for_plan(&plan, 0).expect("postcard-encodable plan");
         assert!(cache.get(&key).is_some(), "permanent never expires by time");
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-07: a cache hit honours the requesting
+    // call's freshness bound, not only the policy the entry was stored
+    // under. Pre-fix a `TimeBound { ttl: 0 }` request was served the
+    // entry a `Permanent` request had stored, missing the newer row.
+    #[tokio::test]
+    async fn cache_hit_honours_the_requests_own_ttl() {
+        use super::super::cache::{CachePolicy, LruResultCache, ResultCache};
+        use std::time::Duration;
+
+        let reader = Arc::new(InMemoryChainReader::default());
+        reader.append(0xAA, SeqNum(1), b"v1".to_vec());
+        let cache: Arc<dyn ResultCache> = Arc::new(LruResultCache::default());
+        let version_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 0);
+        let executor =
+            LocalMeshQueryExecutor::with_cache(reader.clone(), cache.clone(), version_fn);
+        let plan = atomic_plan(OperatorPlan::BetweenRead {
+            origin: 0xAA,
+            start: SeqNum(1),
+            end: SeqNum(10),
+        });
+        let run = |policy| {
+            let executor = &executor;
+            let plan = plan.clone();
+            async move {
+                let opts = ExecuteOptions {
+                    bypass_cache: false,
+                    cache_policy: policy,
+                };
+                collect_rows(executor.execute_with(plan, opts).await.unwrap().rows)
+                    .await
+                    .len()
+            }
+        };
+
+        assert_eq!(run(CachePolicy::Permanent).await, 1);
+        reader.append(0xAA, SeqNum(2), b"v2".to_vec());
+        // An entry younger than the request's TTL is still served.
+        let an_hour = CachePolicy::TimeBound {
+            ttl: Duration::from_secs(3600),
+        };
+        assert_eq!(run(an_hour).await, 1, "a fresh-enough entry is a hit");
+        // A zero TTL accepts no cached entry: the query re-runs.
+        let zero = CachePolicy::TimeBound {
+            ttl: Duration::ZERO,
+        };
+        assert_eq!(run(zero).await, 2, "an entry older than the TTL is a miss");
     }
 
     #[tokio::test]
@@ -2258,7 +2600,8 @@ mod tests {
         // Right matches the keyed left row.
         let right = vec![json_row(0x200, 9, r#"{"k":"v"}"#)];
 
-        let out = hash_join_one_sided(left, right, &key_mode, true, false).unwrap();
+        let out =
+            hash_join_one_sided(left, right, &key_mode, true, false, "broadcast-hash").unwrap();
         let decoded: Vec<JoinedRowPayload> = out
             .iter()
             .map(|r| postcard::from_bytes(&r.payload).unwrap())
@@ -2296,7 +2639,8 @@ mod tests {
         ];
 
         // RightOuter dispatches as build-on-right with swap=true.
-        let out = hash_join_one_sided(right, left, &key_mode, true, true).unwrap();
+        let out =
+            hash_join_one_sided(right, left, &key_mode, true, true, "broadcast-hash").unwrap();
         let decoded: Vec<JoinedRowPayload> = out
             .iter()
             .map(|r| postcard::from_bytes(&r.payload).unwrap())
@@ -2326,7 +2670,8 @@ mod tests {
         ];
         let right = vec![json_row(0x200, 9, r#"{"k":"v"}"#)];
 
-        let out = hash_join_one_sided(left, right, &key_mode, false, false).unwrap();
+        let out =
+            hash_join_one_sided(left, right, &key_mode, false, false, "broadcast-hash").unwrap();
         let decoded: Vec<JoinedRowPayload> = out
             .iter()
             .map(|r| postcard::from_bytes(&r.payload).unwrap())
@@ -2371,6 +2716,94 @@ mod tests {
             .find(|j| j.right.as_ref().map(|r| r.seq) == Some(SeqNum(9)))
             .expect("no-key right must be emitted");
         assert!(right_no_key.left.is_none());
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-04: the hash full-outer join keeps a
+    // right row whose join field is missing. Pre-fix the right-side
+    // table build dropped it, while the left side's no-key rows were
+    // already kept.
+    #[test]
+    fn hash_join_full_outer_emits_no_key_rows_on_both_sides() {
+        use crate::adapter::net::behavior::meshdb::planner::JoinKeyMode;
+        use crate::adapter::net::behavior::meshdb::query::JoinedRowPayload;
+
+        let key_mode = JoinKeyMode::Field("k".to_string());
+        let left = vec![
+            json_row(0x100, 1, r#"{"k":"v"}"#),
+            json_row(0x100, 2, r#"{"missing":1}"#), // no key
+        ];
+        let right = vec![
+            json_row(0x200, 8, r#"{"k":"v"}"#),
+            json_row(0x200, 9, r#"{"other":1}"#), // no key
+        ];
+
+        let out = hash_join_full_outer(left, right, &key_mode, "broadcast-hash").unwrap();
+        let decoded: Vec<JoinedRowPayload> = out
+            .iter()
+            .map(|r| postcard::from_bytes(&r.payload).unwrap())
+            .collect();
+        // matched(v,v) + left-only(seq2) + right-only(seq9) = 3.
+        assert_eq!(decoded.len(), 3, "decoded = {decoded:?}");
+        let left_no_key = decoded
+            .iter()
+            .find(|j| j.left.as_ref().map(|l| l.seq) == Some(SeqNum(2)))
+            .expect("no-key left must be emitted");
+        assert!(left_no_key.right.is_none());
+        let right_no_key = decoded
+            .iter()
+            .find(|j| j.right.as_ref().map(|r| r.seq) == Some(SeqNum(9)))
+            .expect("no-key right must be emitted");
+        assert!(right_no_key.left.is_none());
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-05: an explicit JSON null is a NULL
+    // join key and matches nothing, not even another null. Pre-fix
+    // it keyed as the bytes `null`, so every null row on one side
+    // paired with every null row on the other. Under an outer join
+    // the null rows still appear, unmatched.
+    #[test]
+    fn explicit_null_join_keys_match_nothing() {
+        use crate::adapter::net::behavior::meshdb::planner::JoinKeyMode;
+        use crate::adapter::net::behavior::meshdb::query::{JoinKind, JoinedRowPayload};
+
+        let key_mode = JoinKeyMode::Field("k".to_string());
+        for strategy in [JoinStrategy::HashBroadcast, JoinStrategy::SortMerge] {
+            for kind in [
+                JoinKind::Inner,
+                JoinKind::LeftOuter,
+                JoinKind::RightOuter,
+                JoinKind::FullOuter,
+            ] {
+                let left = vec![
+                    json_row(0x100, 1, r#"{"k":null}"#),
+                    json_row(0x100, 2, r#"{"k":null}"#),
+                ];
+                let right = vec![json_row(0x200, 9, r#"{"k":null}"#)];
+                let out =
+                    join_rows(left, right, &key_mode, kind, strategy, "broadcast-hash").unwrap();
+                let decoded: Vec<JoinedRowPayload> = out
+                    .iter()
+                    .map(|r| postcard::from_bytes(&r.payload).unwrap())
+                    .collect();
+                assert!(
+                    decoded
+                        .iter()
+                        .all(|j| j.left.is_none() || j.right.is_none()),
+                    "{strategy:?} {kind:?}: a null key matched: {decoded:?}"
+                );
+                let expected = match kind {
+                    JoinKind::Inner => 0,
+                    JoinKind::LeftOuter => 2,
+                    JoinKind::RightOuter => 1,
+                    JoinKind::FullOuter => 3,
+                };
+                assert_eq!(
+                    decoded.len(),
+                    expected,
+                    "{strategy:?} {kind:?}: {decoded:?}"
+                );
+            }
+        }
     }
 
     // Sort-merge LeftOuter must preserve the no-key left but NOT
@@ -3002,6 +3435,204 @@ mod tests {
         assert_eq!(decoded.value, AggregateValue::DistinctCount(3));
     }
 
+    // BUG_AUDIT_2026_11_14 MDB-10: an exact aggregate's per-group
+    // state is charged before it grows, and the aggregate fails with
+    // `QueryBudgetExceeded` rather than allocating past its budget.
+    // Pre-fix the bags and distinct sets grew without accounting.
+    #[test]
+    fn exact_aggregates_fail_past_their_working_memory_budget() {
+        use crate::adapter::net::behavior::meshdb::query::NumericReductionKind;
+
+        let rows: Vec<ResultRow> = (0..100u64)
+            .map(|i| json_row(0xAA, i, &format!(r#"{{"v":{i}}}"#)))
+            .collect();
+        // 100 distinct values at >= 65 bytes each, 100 bag values at 8.
+        let small = 4 * 1024;
+        let ample = 1024 * 1024;
+        let over = |r: Result<Vec<ResultRow>, MeshError>| matches!(r, Err(MeshError::QueryBudgetExceeded { used, limit, .. }) if used > limit);
+
+        assert!(over(execute_aggregate_distinct(&rows, None, "v", small)));
+        assert!(execute_aggregate_distinct(&rows, None, "v", ample).is_ok());
+
+        let p50 = NumericReductionKind::Percentile { p: 0.5 };
+        assert!(over(execute_aggregate_reduction(
+            &rows, None, "v", p50, 512
+        )));
+        assert!(execute_aggregate_reduction(&rows, None, "v", p50, ample).is_ok());
+
+        // Grouped by seq: 100 groups of one value, each group charged.
+        let by_seq = Some(&JoinKeyMode::Seq);
+        assert!(over(execute_aggregate_distinct(&rows, by_seq, "v", small)));
+        assert!(over(execute_aggregate_reduction(
+            &rows,
+            by_seq,
+            "v",
+            NumericReductionKind::Max,
+            small
+        )));
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-10: the local executor caps an exact
+    // aggregate's materialized input, as the federated drain already
+    // did. Pre-fix the local path aggregated any input size.
+    #[tokio::test]
+    async fn local_aggregate_input_is_capped() {
+        use crate::adapter::net::behavior::meshdb::planner::CostEstimate;
+        use crate::adapter::net::behavior::meshdb::query::NumericReductionKind;
+
+        let chain = 0xAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        for seq in 0..100u64 {
+            reader.append(chain, SeqNum(seq), vec![b'x'; 100]);
+        }
+        // A reduction whose bags stay empty (the payloads carry no
+        // `v`), so only the input cap can bite.
+        let plan = ExecutionPlan {
+            root: OperatorNode {
+                operator: OperatorPlan::AggregateReduction {
+                    input: Box::new(OperatorNode {
+                        operator: OperatorPlan::BetweenRead {
+                            origin: chain,
+                            start: SeqNum(0),
+                            end: SeqNum(1000),
+                        },
+                        target_nodes: vec![],
+                        cost: CostEstimate::default(),
+                    }),
+                    group_by: None,
+                    field_path: "v".to_string(),
+                    kind: NumericReductionKind::Max,
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            },
+            total_cost: CostEstimate::default(),
+        };
+
+        // 100 rows at 164 approximate bytes each = 16 400 bytes.
+        let capped =
+            LocalMeshQueryExecutor::new(reader.clone()).with_aggregate_memory_bytes(16 * 1024);
+        match capped.execute(plan.clone()).await {
+            Err(MeshError::QueryBudgetExceeded { used, limit, .. }) => {
+                assert_eq!(limit, 16 * 1024);
+                assert!(used > limit);
+            }
+            other => panic!("expected QueryBudgetExceeded, got {:?}", other.map(|_| ())),
+        }
+        let roomy = LocalMeshQueryExecutor::new(reader).with_aggregate_memory_bytes(17 * 1024);
+        assert!(roomy.execute(plan).await.is_ok());
+    }
+
+    // MDB-10 review: count, sum and average hold one accumulator per
+    // group, not their input, so the exact aggregates' input cap does
+    // not apply to them. With it applied, a local count over an input
+    // past the budget read the whole range and then failed with
+    // `QueryBudgetExceeded` (the same peak memory as answering), where
+    // it had returned the count before MDB-10.
+    #[tokio::test]
+    async fn local_count_sum_avg_fold_their_input_past_the_aggregate_budget() {
+        use crate::adapter::net::behavior::meshdb::query::{
+            AggregateRowPayload, AggregateValue, NumericAggregateKind,
+        };
+        use crate::adapter::net::behavior::predicate::Predicate;
+        use crate::adapter::net::behavior::tag::{TagKey, TaxonomyAxis};
+
+        async fn values(
+            executor: &LocalMeshQueryExecutor<InMemoryChainReader>,
+            op: OperatorPlan,
+        ) -> Vec<AggregateValue> {
+            let running = executor
+                .execute(atomic_plan(op))
+                .await
+                .expect("count/sum/avg are not input-capped");
+            collect_rows(running.rows)
+                .await
+                .into_iter()
+                .map(|r| {
+                    postcard::from_bytes::<AggregateRowPayload>(&r.unwrap().payload)
+                        .unwrap()
+                        .value
+                })
+                .collect()
+        }
+
+        let chain = 0xAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        let pad = "x".repeat(100);
+        for seq in 0..100u64 {
+            let payload = format!(r#"{{"v":{seq},"pad":"{pad}"}}"#);
+            reader.append(chain, SeqNum(seq), payload.into_bytes());
+        }
+        // 100 rows of > 170 approximate bytes against a 1 KiB budget.
+        let executor = LocalMeshQueryExecutor::new(reader).with_aggregate_memory_bytes(1024);
+        let range = || {
+            Box::new(OperatorNode {
+                operator: OperatorPlan::BetweenRead {
+                    origin: chain,
+                    start: SeqNum(0),
+                    end: SeqNum(1000),
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            })
+        };
+        let numeric = |kind| OperatorPlan::AggregateNumeric {
+            input: range(),
+            group_by: None,
+            field_path: "v".to_string(),
+            kind,
+        };
+
+        let count = OperatorPlan::AggregateCount {
+            input: range(),
+            group_by: None,
+        };
+        assert_eq!(
+            values(&executor, count).await,
+            vec![AggregateValue::Count(100)]
+        );
+        let per_seq = OperatorPlan::AggregateCount {
+            input: range(),
+            group_by: Some(JoinKeyMode::Seq),
+        };
+        let per_seq = values(&executor, per_seq).await;
+        assert_eq!(per_seq.len(), 100);
+        assert!(per_seq.iter().all(|v| *v == AggregateValue::Count(1)));
+        assert_eq!(
+            values(&executor, numeric(NumericAggregateKind::Sum)).await,
+            vec![AggregateValue::Sum(4950.0)]
+        );
+        assert_eq!(
+            values(&executor, numeric(NumericAggregateKind::Avg)).await,
+            vec![AggregateValue::Avg(Some(49.5))]
+        );
+
+        // A filter between the range and the count is folded too.
+        let seq_7 = Predicate::Equals {
+            key: TagKey {
+                axis: TaxonomyAxis::Dataforts,
+                key: "seq".to_string(),
+            },
+            value: "7".to_string(),
+        }
+        .to_wire();
+        let filtered = OperatorPlan::AggregateCount {
+            input: Box::new(OperatorNode {
+                operator: OperatorPlan::Filter {
+                    input: range(),
+                    predicate: seq_7,
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            }),
+            group_by: None,
+        };
+        assert_eq!(
+            values(&executor, filtered).await,
+            vec![AggregateValue::Count(1)]
+        );
+    }
+
     #[tokio::test]
     async fn aggregate_reduction_empty_input_returns_none() {
         use crate::adapter::net::behavior::meshdb::planner::CostEstimate;
@@ -3081,6 +3712,46 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].seq, SeqNum(2));
         assert_eq!(rows[0].payload, b"p-2");
+    }
+
+    // BUG_AUDIT_2026_11_14 MDB-06: a payload field named like an
+    // intrinsic does not shadow it, and the tag and metadata surfaces
+    // agree. Envelope seq 42 with payload `{"seq":1}`: pre-fix a tag
+    // predicate `seq == 1` matched (the payload's value rode along as
+    // a second tag) while a metadata predicate `seq == 42` did not
+    // (the payload's value overwrote the metadata entry).
+    #[test]
+    fn filter_payload_field_cannot_shadow_intrinsic_seq() {
+        use crate::adapter::net::behavior::predicate::Predicate;
+        use crate::adapter::net::behavior::tag::{TagKey, TaxonomyAxis};
+
+        let row = json_row(0xCAFE, 42, r#"{"seq":1,"origin":"payload"}"#);
+        let tag_eq = |key: &str, value: &str| {
+            Predicate::Equals {
+                key: TagKey {
+                    axis: TaxonomyAxis::Dataforts,
+                    key: key.to_string(),
+                },
+                value: value.to_string(),
+            }
+            .to_wire()
+        };
+        let meta_eq = |key: &str, value: &str| Predicate::metadata_equals(key, value).to_wire();
+        let keeps = |wire| !execute_filter(vec![row.clone()], &wire).unwrap().is_empty();
+
+        assert!(keeps(tag_eq("seq", "42")), "tag seq == envelope seq");
+        assert!(keeps(meta_eq("seq", "42")), "metadata seq == envelope seq");
+        assert!(
+            !keeps(tag_eq("seq", "1")),
+            "tag seq must not see the payload"
+        );
+        assert!(
+            !keeps(meta_eq("seq", "1")),
+            "metadata seq must not see the payload"
+        );
+        assert!(keeps(meta_eq("origin", "000000000000cafe")));
+        assert!(!keeps(tag_eq("origin", "payload")));
+        assert!(!keeps(meta_eq("origin", "payload")));
     }
 
     #[tokio::test]
