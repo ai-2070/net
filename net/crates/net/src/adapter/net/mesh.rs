@@ -56488,6 +56488,23 @@ impl MeshNode {
         }
     }
 
+    /// Up to `limit` peers a reflex probe can be answered by: DIRECT
+    /// adjacencies over UDP, which is exactly what `probe_reflex`
+    /// accepts (NAT-11). A routed peer never sees our datagram's source,
+    /// and a direct RTC or blind-relay peer is refused by
+    /// `probe_reflex` outright, so either in the sample would spend one
+    /// of the sweep's two observations on a guaranteed failure (NAT-11
+    /// review).
+    #[cfg(feature = "nat-traversal")]
+    fn reflex_sample_peers(&self, limit: usize) -> Vec<u64> {
+        self.peers
+            .iter()
+            .filter(|e| e.value().is_direct() && e.value().addr().udp().is_some())
+            .map(|e| *e.key())
+            .take(limit)
+            .collect()
+    }
+
     /// The current NAT classification for this node. `Unknown`
     /// until the classification sweep has run; updated atomically
     /// by the sweep and by [`Self::reclassify_nat`]. Read-only for
@@ -57038,16 +57055,7 @@ impl MeshNode {
         // — a misread still falls back to the routed path on punch
         // failure.
         //
-        // Only DIRECT peers can observe our reflex (NAT-11): a probe
-        // to a routed peer cannot be answered by that peer, and one in
-        // the sample cost the sweep an observation.
-        let peers: Vec<u64> = self
-            .peers
-            .iter()
-            .filter(|e| e.value().is_direct())
-            .map(|e| *e.key())
-            .take(2)
-            .collect();
+        let peers = self.reflex_sample_peers(2);
         if peers.len() < 2 {
             return;
         }
@@ -60219,6 +60227,48 @@ mod heartbeat_aead_tests {
         );
         let live = node.peers.get(&peer_id).unwrap().session.clone();
         assert!(!live.is_receive_lifetime_retired(), "the successor is live");
+    }
+
+    /// NAT-11 review: the reflex sample must hold only peers
+    /// `probe_reflex` accepts. A direct peer whose endpoint is not UDP
+    /// (here a blind-relay channel; an RTC endpoint is the same case)
+    /// passed the old direct-only filter and was then refused by the
+    /// probe, costing the sweep an observation.
+    #[cfg(feature = "nat-traversal")]
+    #[tokio::test]
+    async fn the_reflex_sample_skips_direct_peers_without_a_udp_endpoint() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = MeshNode::new(
+            EntityKeypair::generate(),
+            MeshNodeConfig::new(addr, [0x2Eu8; 32]),
+        )
+        .await
+        .expect("MeshNode::new");
+        let relay: SocketAddr = "10.6.6.6:9100".parse().unwrap();
+        for (peer_id, channel) in [(0xFEED_1001u64, 1u32), (0xFEED_1002u64, 2u32)] {
+            let (keys, _) = make_session_keys();
+            node.install_direct(
+                peer_id,
+                PeerAddr::Relayed { relay, channel },
+                keys,
+                None,
+                None,
+            );
+        }
+        let udp_peer = 0xFEED_1003u64;
+        let (keys, _) = make_session_keys();
+        node.install_direct(
+            udp_peer,
+            PeerAddr::Udp("10.6.6.7:9100".parse().unwrap()),
+            keys,
+            None,
+            None,
+        );
+        assert_eq!(
+            node.reflex_sample_peers(4),
+            vec![udp_peer],
+            "only a direct UDP peer can answer a reflex probe"
+        );
     }
 
     /// PART-02: a heartbeat verified under incarnation E1 but recorded
