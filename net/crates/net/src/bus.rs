@@ -2484,14 +2484,33 @@ async fn dispatch_batch(
     timeout: Duration,
     retries: u32,
 ) -> bool {
+    dispatch_batch_measured(adapter, batch, shard_id, timeout, retries)
+        .await
+        .is_some()
+}
+
+/// [`dispatch_batch`], returning how long the attempt the adapter
+/// accepted took, or `None` when the batch was dropped.
+///
+/// Only the accepting attempt is timed: failed attempts, timeouts and
+/// the `retry_backoff` sleeps between them are not the sink's flush
+/// latency (see [`dispatch_batch_timed`]).
+async fn dispatch_batch_measured(
+    adapter: &dyn Adapter,
+    batch: Arc<Batch>,
+    shard_id: u16,
+    timeout: Duration,
+    retries: u32,
+) -> Option<Duration> {
     // Retry attempts clone the `Arc` (refcount bump only); the final
     // attempt moves it. Pre-fix the batch was `Batch` and every retry
     // deep-cloned the events `Vec` — at the common `retries == 0`
     // path this was a wasted N×Bytes refcount bump + Vec alloc on
     // every batch.
     for attempt in 0..retries {
+        let attempt_started = std::time::Instant::now();
         match tokio::time::timeout(timeout, adapter.on_batch(Arc::clone(&batch))).await {
-            Ok(Ok(())) => return true,
+            Ok(Ok(())) => return Some(attempt_started.elapsed()),
             Ok(Err(e)) => {
                 if !e.is_retryable() {
                     // Tag with a `reason` field so this
@@ -2515,7 +2534,7 @@ async fn dispatch_batch(
                         reason,
                         "Non-retryable error from adapter, dropping batch"
                     );
-                    return false;
+                    return None;
                 }
                 tracing::warn!(shard_id, error = %e, attempt, "Batch dispatch failed, retrying");
             }
@@ -2534,8 +2553,9 @@ async fn dispatch_batch(
     // return); here we tag retry-exhausted vs timeout-after-
     // retries with distinct `reason` fields so log-based
     // observability tools can break the drops out by cause.
+    let attempt_started = std::time::Instant::now();
     match tokio::time::timeout(timeout, adapter.on_batch(batch)).await {
-        Ok(Ok(())) => true,
+        Ok(Ok(())) => Some(attempt_started.elapsed()),
         Ok(Err(e)) => {
             tracing::error!(
                 shard_id,
@@ -2544,7 +2564,7 @@ async fn dispatch_batch(
                 attempts = retries + 1,
                 "Failed to dispatch batch after exhausting retries, dropping"
             );
-            false
+            None
         }
         Err(_) => {
             tracing::error!(
@@ -2553,19 +2573,25 @@ async fn dispatch_batch(
                 attempts = retries + 1,
                 "Adapter on_batch timed out on final attempt, dropping batch"
             );
-            false
+            None
         }
     }
 }
 
-/// [`dispatch_batch`], recording how long it took (all attempts,
-/// whatever the outcome) as the shard's flush latency.
+/// [`dispatch_batch`], recording the accepting attempt's duration as
+/// the shard's flush latency.
 ///
 /// BUG_AUDIT_2026_11_14 ING-03: nothing in production called
 /// `ShardMetricsCollector::record_flush`, so `avg_flush_latency_us`
 /// stayed zero and the advertised flush-latency scale-up trigger never
 /// fired for a slow adapter. The batch worker's ordinary, final and
 /// timeout dispatches go through here.
+///
+/// Only the attempt the adapter accepted is recorded. Timing the whole
+/// call (failed attempts, timeouts, backoff sleeps) made a failing
+/// backend read as an overloaded shard, and the bus scaled up against
+/// a sink that more shards cannot help. A dropped batch records
+/// nothing.
 async fn dispatch_batch_timed(
     adapter: &dyn Adapter,
     batch: Arc<Batch>,
@@ -2574,12 +2600,15 @@ async fn dispatch_batch_timed(
     retries: u32,
     flush_metrics: Option<&crate::shard::ShardMetricsCollector>,
 ) -> bool {
-    let started = std::time::Instant::now();
-    let dispatched = dispatch_batch(adapter, batch, shard_id, timeout, retries).await;
-    if let Some(metrics) = flush_metrics {
-        metrics.record_flush(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+    match dispatch_batch_measured(adapter, batch, shard_id, timeout, retries).await {
+        Some(latency) => {
+            if let Some(metrics) = flush_metrics {
+                metrics.record_flush(u64::try_from(latency.as_micros()).unwrap_or(u64::MAX));
+            }
+            true
+        }
+        None => false,
     }
-    dispatched
 }
 
 struct BatchWorkerParams {
@@ -3391,53 +3420,95 @@ mod tests {
         );
     }
 
-    /// BUG_AUDIT_2026_11_14 ING-03: a batch dispatch feeds the shard's
-    /// flush-latency metric, whatever its outcome, so the flush-latency
-    /// scale-up trigger sees a slow adapter.
+    /// Adapter for the flush-latency tests: every call sleeps `delay`,
+    /// then the first `failures` calls fail with `make_err()`.
+    struct SlowAdapter {
+        delay: Duration,
+        failures: std::sync::atomic::AtomicU32,
+        make_err: fn() -> AdapterError,
+    }
+
+    impl SlowAdapter {
+        fn new(delay: Duration, failures: u32, make_err: fn() -> AdapterError) -> Self {
+            Self {
+                delay,
+                failures: std::sync::atomic::AtomicU32::new(failures),
+                make_err,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::adapter::Adapter for SlowAdapter {
+        async fn init(&mut self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn on_batch(&self, _batch: Arc<Batch>) -> Result<(), AdapterError> {
+            tokio::time::sleep(self.delay).await;
+            let failed = self
+                .failures
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if failed {
+                return Err((self.make_err)());
+            }
+            Ok(())
+        }
+        async fn flush(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        async fn poll_shard(
+            &self,
+            _shard_id: u16,
+            _from_id: Option<&str>,
+            _limit: usize,
+        ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
+            Ok(crate::adapter::ShardPollResult::empty())
+        }
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        async fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 ING-03: an accepted batch feeds the shard's
+    /// flush-latency metric, so the flush-latency scale-up trigger sees
+    /// a slow adapter. A refused batch records nothing: its duration is
+    /// not the sink's flush latency.
     #[tokio::test]
     async fn dispatch_feeds_the_flush_latency_metric() {
-        struct SlowAdapter {
-            fail: bool,
-        }
-        #[async_trait::async_trait]
-        impl crate::adapter::Adapter for SlowAdapter {
-            async fn init(&mut self) -> Result<(), AdapterError> {
-                Ok(())
-            }
-            async fn on_batch(&self, _batch: Arc<Batch>) -> Result<(), AdapterError> {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                if self.fail {
-                    return Err(AdapterError::Connection("refused".into()));
-                }
-                Ok(())
-            }
-            async fn flush(&self) -> Result<(), AdapterError> {
-                Ok(())
-            }
-            async fn shutdown(&self) -> Result<(), AdapterError> {
-                Ok(())
-            }
-            async fn poll_shard(
-                &self,
-                _shard_id: u16,
-                _from_id: Option<&str>,
-                _limit: usize,
-            ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
-                Ok(crate::adapter::ShardPollResult::empty())
-            }
-            fn name(&self) -> &'static str {
-                "slow"
-            }
-            async fn is_healthy(&self) -> bool {
-                true
-            }
-        }
-
         let collector = crate::shard::ShardMetricsCollector::new(0, 1024);
         let batch = Arc::new(Batch::new(0, vec![], 0));
+        let slow = SlowAdapter::new(Duration::from_millis(30), 0, || {
+            AdapterError::Connection("refused".into())
+        });
         assert!(
-            dispatch_batch_timed(
-                &SlowAdapter { fail: false },
+            dispatch_batch_timed(&slow, batch, 0, Duration::from_secs(1), 0, Some(&collector))
+                .await
+        );
+        let metrics = collector.collect_and_reset();
+        assert!(
+            metrics.avg_flush_latency_us >= 25_000,
+            "a 30 ms dispatch reads as flush latency: {}",
+            metrics.avg_flush_latency_us
+        );
+
+        let batch = Arc::new(Batch::new(0, vec![], 0));
+        let refusing = SlowAdapter::new(Duration::from_millis(30), 1, || {
+            AdapterError::Connection("refused".into())
+        });
+        assert!(
+            !dispatch_batch_timed(
+                &refusing,
                 batch,
                 0,
                 Duration::from_secs(1),
@@ -3447,26 +3518,48 @@ mod tests {
             .await
         );
         let metrics = collector.collect_and_reset();
-        assert!(
-            metrics.avg_flush_latency_us >= 25_000,
-            "a 30 ms dispatch reads as flush latency: {}",
-            metrics.avg_flush_latency_us
+        assert_eq!(
+            metrics.avg_flush_latency_us, 0,
+            "a refused batch is not a flush"
         );
+        assert_eq!(metrics.flush_busy_ratio, 0.0);
+    }
 
-        // A refused batch is timed too.
-        let batch = Arc::new(Batch::new(0, vec![], 0));
+    /// Review of #1598: timing the whole `dispatch_batch` call counted
+    /// failed attempts and the `retry_backoff` sleep (~100 ms) as flush
+    /// latency, so a flapping backend read as an overloaded shard. Only
+    /// the accepting attempt is timed.
+    #[tokio::test]
+    async fn flush_latency_excludes_failed_attempts_and_backoff() {
+        let collector = crate::shard::ShardMetricsCollector::new(0, 1024);
+        // Each attempt takes 5 ms; the first fails retryably, so the
+        // call spends one 75-125 ms backoff before the accepted attempt.
+        let flapping = SlowAdapter::new(Duration::from_millis(5), 1, || {
+            AdapterError::Transient("busy".into())
+        });
+        let started = std::time::Instant::now();
         assert!(
-            !dispatch_batch_timed(
-                &SlowAdapter { fail: true },
-                batch,
+            dispatch_batch_timed(
+                &flapping,
+                Arc::new(Batch::new(0, vec![], 0)),
                 0,
                 Duration::from_secs(1),
-                0,
+                3,
                 Some(&collector)
             )
             .await
         );
-        assert!(collector.collect_and_reset().avg_flush_latency_us >= 25_000);
+        assert!(
+            started.elapsed() >= Duration::from_millis(70),
+            "the call did back off once"
+        );
+        let metrics = collector.collect_and_reset();
+        assert!(
+            metrics.avg_flush_latency_us < 60_000,
+            "backoff and the failed attempt leaked into flush latency: {} us",
+            metrics.avg_flush_latency_us
+        );
+        assert!(metrics.avg_flush_latency_us >= 4_000);
     }
 
     /// Sanity: a retryable error *does* go through the full retry

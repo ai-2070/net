@@ -24,6 +24,20 @@ use crate::consumer::filter::{CompiledFilter, Filter};
 use crate::error::{AdapterError, ConsumerError};
 use crate::event::StoredEvent;
 
+/// The merge order of `(insertion_ts, shard_id, id)` keys, the same order
+/// [`merge_by_insertion_ts`] interleaves shards by. Borrowed, so a scan
+/// over a page compares keys without cloning ids.
+fn merge_key_cmp(a: (u64, u16, &str), b: (u64, u16, &str)) -> CmpOrdering {
+    a.0.cmp(&b.0)
+        .then(a.1.cmp(&b.1))
+        .then_with(|| compare_stream_ids(a.2, b.2))
+}
+
+/// An event's merge key, borrowed.
+fn merge_key(e: &StoredEvent) -> (u64, u16, &str) {
+    (e.insertion_ts, e.shard_id, e.id.as_str())
+}
+
 /// Order `events` by `(insertion_ts, shard_id, id)` WITHOUT reordering any
 /// shard's events relative to each other: each shard's events keep the
 /// order the adapter returned them in (its storage order), and shards
@@ -408,7 +422,10 @@ impl CompositeCursor {
 pub struct ConsumeRequest {
     /// Start cursor (opaque to caller). None means from the beginning.
     pub from_id: Option<String>,
-    /// Maximum number of events to return.
+    /// Maximum number of events to return. With a consume-once adapter
+    /// ([`Adapter::consumes_on_poll`]) a page can hold up to `limit` plus
+    /// the number of shards polled, less one: each shard is asked for its
+    /// rounded-up share, and nothing it hands over may be dropped.
     pub limit: usize,
     /// Optional filter to apply.
     pub filter: Option<Filter>,
@@ -638,7 +655,20 @@ impl PollMerger {
         // surface it on the response so callers building
         // observability around large polls can detect under-
         // delivery.
-        let over_fetch_factor = if request.filter.is_some() { 3 } else { 2 };
+        // A consume-once adapter (`Adapter::consumes_on_poll`) loses
+        // every event it hands over: nothing fetched may be cut from the
+        // page, because the cursor rollback that re-fetches cut events
+        // does not exist for it. It is not over-fetched, and its page is
+        // everything fetched (below), up to `limit` plus one less than
+        // the number of shards polled, from the per-shard rounding.
+        let consume_once = self.adapter.consumes_on_poll();
+        let over_fetch_factor = if consume_once {
+            1
+        } else if request.filter.is_some() {
+            3
+        } else {
+            2
+        };
         let unclamped_per_shard = request
             .limit
             .div_ceil(shards.len())
@@ -707,6 +737,26 @@ impl PollMerger {
         } else {
             None
         };
+        // The ordered-merge horizon (POLL-02): the earliest LAST-FETCHED
+        // event among shards that reported more than they returned. Their
+        // unfetched events order after their last fetched one, but may order
+        // before another shard's fetched events, so nothing past the
+        // horizon can be returned yet in timestamp order. A shard reporting
+        // more with nothing fetched gives no bound (the stall case below).
+        //
+        // Only a shard whose fetched events are in merge order bounds the
+        // horizon. A writer restart can put a newer event (lower
+        // timestamp) after an older one in storage order, and then the
+        // last fetched key says nothing about what follows: taking it as
+        // the bound could put every fetched event past it, an empty page
+        // whose cursor never moves. From in-order shards alone, the
+        // smallest bound is at least that shard's first event, which is
+        // at least the merged page's first, so a bounded page is never
+        // empty.
+        //
+        // A consume-once adapter gets no horizon: cutting the page would
+        // drop what it has already handed over.
+        let mut horizon: Option<(u64, u16, String)> = None;
 
         for (shard_id, result) in shard_results {
             match result {
@@ -747,6 +797,21 @@ impl PollMerger {
                     if has_more {
                         any_has_more = true;
                         shards_reporting_has_more.push(shard_id);
+                        let in_order = || {
+                            events
+                                .windows(2)
+                                .all(|w| merge_key_cmp(merge_key(&w[0]), merge_key(&w[1])).is_le())
+                        };
+                        if request.ordering == Ordering::InsertionTs && !consume_once {
+                            if let Some(last) = events.last().filter(|_| in_order()) {
+                                if horizon.as_ref().is_none_or(|h| {
+                                    merge_key_cmp(merge_key(last), (h.0, h.1, h.2.as_str())).is_lt()
+                                }) {
+                                    horizon =
+                                        Some((last.insertion_ts, last.shard_id, last.id.clone()));
+                                }
+                            }
+                        }
                     }
                     all_events.extend(events);
                 }
@@ -861,9 +926,27 @@ impl PollMerger {
             }
         }
 
-        // Truncate to requested limit
-        let had_extra = all_events.len() > request.limit;
-        all_events.truncate(request.limit);
+        // Truncate to the requested limit, and to the merge horizon
+        // (POLL-02): with fixed per-shard fetch windows, a shard whose
+        // window ran out holds unfetched events that order before other
+        // shards' fetched ones, and returning those let the next page move
+        // backward in time. The page ends at the horizon instead: a
+        // shorter, still-ordered continuation. Events cut here count as
+        // truncated, so the cursor rolls back for them as for the limit.
+        let within_horizon = match &horizon {
+            Some(h) => all_events
+                .iter()
+                .position(|e| merge_key_cmp(merge_key(e), (h.0, h.1, h.2.as_str())).is_gt())
+                .unwrap_or(all_events.len()),
+            None => all_events.len(),
+        };
+        let keep = if consume_once {
+            all_events.len()
+        } else {
+            request.limit.min(within_horizon)
+        };
+        let had_extra = all_events.len() > keep;
+        all_events.truncate(keep);
 
         // Build the final cursor.
         //
@@ -2182,6 +2265,168 @@ mod tests {
         assert!(shard_ids.contains(&0));
         assert!(shard_ids.contains(&2));
         assert!(!shard_ids.contains(&1));
+    }
+
+    /// POLL-02: each shard is fetched through a fixed window (here
+    /// `ceil(6 / 3) * 2 = 4`). Shard 0 holds [1..6], shards 1 and 2 hold
+    /// [100, 101] and [200, 201]. Page one merged the four fetched from shard
+    /// 0 with shard 1's, returning [1, 2, 3, 4, 100, 101]; page two then
+    /// started [5, 6, ...], moving backward in time across pages. A page now
+    /// ends where a shard with unfetched events stops: every page is in
+    /// order, and so are the pages concatenated.
+    #[tokio::test]
+    async fn ordered_pages_never_move_backward_across_a_fetch_window() {
+        let adapter = Arc::new(MockAdapter::new());
+        let shard = |shard: u16, ts: &[u64]| -> Vec<StoredEvent> {
+            ts.iter()
+                .map(|&t| StoredEvent::from_value(format!("{t}-0"), json!({}), t, shard))
+                .collect()
+        };
+        adapter.add_events(0, shard(0, &[1, 2, 3, 4, 5, 6]));
+        adapter.add_events(1, shard(1, &[100, 101]));
+        adapter.add_events(2, shard(2, &[200, 201]));
+        let merger = PollMerger::new(adapter, vec![0, 1, 2]);
+
+        let mut seen = Vec::new();
+        let mut from: Option<String> = None;
+        for _ in 0..10 {
+            let mut request = ConsumeRequest::new(6).ordering(Ordering::InsertionTs);
+            if let Some(cursor) = &from {
+                request = request.from(cursor.clone());
+            }
+            let page = merger.poll(request).await.unwrap();
+            seen.extend(page.events.iter().map(|e| e.insertion_ts));
+            from = page.next_id;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![1, 2, 3, 4, 5, 6, 100, 101, 200, 201],
+            "pages concatenated must stay in timestamp order"
+        );
+    }
+
+    /// A writer restart can leave a shard's storage order out of timestamp
+    /// order. Its last fetched key is then no bound on what follows: taken
+    /// as the horizon, it put every fetched event past it, and the poll
+    /// returned an empty page with an unmoved cursor and `has_more` off,
+    /// so ordered polling stopped for good.
+    #[tokio::test]
+    async fn an_out_of_order_shard_does_not_wedge_ordered_polls() {
+        let adapter = Arc::new(MockAdapter::new());
+        let shard = |shard: u16, ts: &[u64]| -> Vec<StoredEvent> {
+            ts.iter()
+                .map(|&t| StoredEvent::from_value(format!("{t}-0"), json!({}), t, shard))
+                .collect()
+        };
+        // Shard 0 restarted after 900: its next events carry small stamps.
+        adapter.add_events(0, shard(0, &[900, 5, 7, 8]));
+        adapter.add_events(1, shard(1, &[1000]));
+        let merger = PollMerger::new(adapter, vec![0, 1]);
+
+        let mut seen = Vec::new();
+        let mut from: Option<String> = None;
+        for _ in 0..20 {
+            let mut request = ConsumeRequest::new(1).ordering(Ordering::InsertionTs);
+            if let Some(cursor) = &from {
+                request = request.from(cursor.clone());
+            }
+            let page = merger.poll(request).await.unwrap();
+            seen.extend(page.events.iter().map(|e| e.insertion_ts));
+            from = page.next_id;
+            if !page.has_more {
+                break;
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            vec![5, 7, 8, 900, 1000],
+            "every event is delivered once; ordered polling never stalls"
+        );
+    }
+
+    /// A consume-once adapter (an in-memory inbound queue) pops what it
+    /// returns and ignores the cursor. The merger used to over-fetch from
+    /// it and cut the page to the limit and to the merge horizon, relying
+    /// on a cursor rollback to fetch the cut events again: for this
+    /// adapter they were gone.
+    #[tokio::test]
+    async fn a_consume_once_adapter_loses_nothing_to_a_short_page() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueAdapter {
+            queues: Mutex<HashMap<u16, VecDeque<StoredEvent>>>,
+        }
+
+        #[async_trait]
+        impl Adapter for QueueAdapter {
+            async fn init(&mut self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn on_batch(&self, _batch: Arc<Batch>) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn flush(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn poll_shard(
+                &self,
+                shard_id: u16,
+                _from_id: Option<&str>,
+                limit: usize,
+            ) -> Result<ShardPollResult, AdapterError> {
+                let mut queues = self.queues.lock().unwrap();
+                let queue = queues.entry(shard_id).or_default();
+                let take = limit.min(queue.len());
+                let events: Vec<StoredEvent> = queue.drain(..take).collect();
+                Ok(ShardPollResult {
+                    next_id: events.last().map(|e| e.id.clone()),
+                    has_more: !queue.is_empty(),
+                    events,
+                })
+            }
+            fn consumes_on_poll(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &'static str {
+                "queue"
+            }
+        }
+
+        let event =
+            |shard: u16, t: u64| StoredEvent::from_value(format!("{t}-0"), json!({}), t, shard);
+        let mut queues = HashMap::new();
+        queues.insert(0, (1..=6).map(|t| event(0, t)).collect::<VecDeque<_>>());
+        queues.insert(1, [100, 101].into_iter().map(|t| event(1, t)).collect());
+        let adapter = Arc::new(QueueAdapter {
+            queues: Mutex::new(queues),
+        });
+        let merger = PollMerger::new(adapter, vec![0, 1]);
+
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            let page = merger
+                .poll(ConsumeRequest::new(3).ordering(Ordering::InsertionTs))
+                .await
+                .unwrap();
+            if page.events.is_empty() {
+                break;
+            }
+            seen.extend(page.events.iter().map(|e| e.insertion_ts));
+        }
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            vec![1, 2, 3, 4, 5, 6, 100, 101],
+            "every popped event reaches a page"
+        );
     }
 
     #[tokio::test]

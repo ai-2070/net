@@ -265,6 +265,38 @@ def test_fork_group_produces_unique_origins_with_verifiable_lineage() -> None:
         mesh.shutdown()
 
 
+def test_node_failure_returns_a_list_of_indices() -> None:
+    """Bug audit 2026-11-14 PFACE-01: the native methods returned
+    ``Vec<u8>``, which PyO3 converts to ``bytes``. A failure of a node
+    hosting no members came back as ``b""`` instead of ``[]``, so JSON,
+    list equality and list mutation all broke."""
+    rt, mesh = _runtime_with_peers(4)
+    try:
+        replicas = ReplicaGroup.spawn(
+            rt,
+            "noop",
+            replica_count=3,
+            group_seed=_seed(0x55),
+            lb_strategy="round-robin",
+        )
+        forks = ForkGroup.fork(
+            rt,
+            "noop",
+            parent_origin=0xABCD_EF02,
+            fork_seq=7,
+            fork_count=2,
+            lb_strategy="round-robin",
+        )
+        hosts_nothing = 0x7777_0000_0000_0001
+        for group in (replicas, forks):
+            got = group.on_node_failure(hosts_nothing)
+            assert isinstance(got, list), type(got)
+            assert got == []
+    finally:
+        rt.shutdown()
+        mesh.shutdown()
+
+
 def test_fork_group_fork_before_start_errors_not_ready() -> None:
     mesh = _mesh()
     rt = DaemonRuntime(mesh)

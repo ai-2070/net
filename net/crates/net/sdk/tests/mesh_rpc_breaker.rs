@@ -521,3 +521,84 @@ async fn a_stray_from_an_earlier_closed_period_does_not_retrip() {
     );
     assert_eq!(breaker.consecutive_failures(), 0);
 }
+
+/// Bug audit 2026-11-14 RESIL-01: a HalfOpen probe carried no identity. A
+/// probe pending across `reset()` reopened the breaker the operator had
+/// just closed when it failed, and one pending across a whole new
+/// failure/recovery cycle cleared the next probe's in-flight flag and
+/// closed the breaker on its stale success.
+#[tokio::test]
+async fn a_probe_from_before_a_reset_does_not_touch_the_breaker() {
+    let config = || CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        reset_after: Duration::from_millis(50),
+        ..CircuitBreakerConfig::default()
+    };
+    let trip = |breaker: Arc<CircuitBreaker>| async move {
+        let _ = breaker
+            .call(|| async { Err::<(), _>(RpcError::Timeout { elapsed_ms: 1 }) })
+            .await;
+        assert_eq!(breaker.state(), BreakerState::Open);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    let pending_probe = |breaker: Arc<CircuitBreaker>, ok: bool| {
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            breaker
+                .call(|| async move {
+                    let _ = go_rx.await;
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(RpcError::Timeout { elapsed_ms: 1 })
+                    }
+                })
+                .await
+        });
+        (go_tx, task)
+    };
+
+    // A failing probe completing after reset().
+    let breaker = Arc::new(CircuitBreaker::new(config()));
+    trip(Arc::clone(&breaker)).await;
+    let (go, probe) = pending_probe(Arc::clone(&breaker), false);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(breaker.state(), BreakerState::HalfOpen);
+    breaker.reset();
+    let _ = go.send(());
+    let _ = probe.await.unwrap();
+    assert_eq!(
+        breaker.state(),
+        BreakerState::Closed,
+        "a probe from before reset() must not reopen the reset breaker"
+    );
+
+    // A stale successful probe completing during the next cycle's probe.
+    let breaker = Arc::new(CircuitBreaker::new(config()));
+    trip(Arc::clone(&breaker)).await;
+    let (stale_go, stale) = pending_probe(Arc::clone(&breaker), true);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    breaker.reset();
+    trip(Arc::clone(&breaker)).await;
+    let (current_go, current) = pending_probe(Arc::clone(&breaker), true);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(breaker.state(), BreakerState::HalfOpen);
+    let _ = stale_go.send(());
+    let _ = stale.await.unwrap();
+    assert_eq!(
+        breaker.state(),
+        BreakerState::HalfOpen,
+        "a stale probe's success must not close the next cycle's HalfOpen"
+    );
+    assert!(
+        matches!(
+            breaker.call(|| async { Ok::<(), RpcError>(()) }).await,
+            Err(BreakerError::Open)
+        ),
+        "the current probe still owns HalfOpen: a second probe is refused"
+    );
+    let _ = current_go.send(());
+    current.await.unwrap().expect("current probe succeeds");
+    assert_eq!(breaker.state(), BreakerState::Closed);
+}

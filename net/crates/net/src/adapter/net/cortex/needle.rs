@@ -4,15 +4,16 @@
 //! check, allocating a fresh `String` and Unicode-case-folding every
 //! byte of the haystack on every match attempt.
 //!
-//! The fast path here is "needle is pure ASCII": ASCII
-//! `str::to_lowercase` is `eq_ignore_ascii_case` byte-for-byte (no
-//! Turkic dotless-I edge cases), and bytes ≥ 0x80 in the haystack
-//! never `eq_ignore_ascii_case` to any ASCII byte, so a byte-windowed
-//! `eq_ignore_ascii_case` scan over the haystack produces the same
-//! verdict as the legacy `haystack.to_lowercase().contains(needle)`
-//! — without allocating, without Unicode folding. ASCII-ness is a
-//! property of the needle (post-lowercase) so we precompute it once
-//! at filter-construction; the matcher reads a `bool`.
+//! The fast path here is "needle and haystack are both pure ASCII":
+//! ASCII `str::to_lowercase` is `eq_ignore_ascii_case` byte-for-byte
+//! (no Turkic dotless-I edge cases), so a byte-windowed
+//! `eq_ignore_ascii_case` scan produces the same verdict as the legacy
+//! `haystack.to_lowercase().contains(needle)`, without allocating and
+//! without Unicode folding. The haystack must be ASCII too (TVIEW-01):
+//! a non-ASCII character can lowercase to an ASCII one (the Kelvin sign
+//! K to `k`), which no byte comparison sees. The needle's ASCII-ness is
+//! precomputed once at filter construction; the haystack's is a cheap
+//! scan per match.
 //!
 //! Non-ASCII needles still flow through the legacy
 //! `to_lowercase().contains(...)` path because the Unicode
@@ -37,12 +38,17 @@ impl AsciiInsensitiveNeedle {
     }
 
     /// True if `haystack` contains the needle case-insensitively.
-    /// Fast-paths pure-ASCII needles via `eq_ignore_ascii_case` over
-    /// haystack byte windows (zero allocation, no Unicode folding);
-    /// falls back to the legacy `to_lowercase().contains(...)` shape
-    /// for non-ASCII needles.
+    /// Fast-paths the case where both the needle and the haystack are
+    /// ASCII, via `eq_ignore_ascii_case` over haystack byte windows (zero
+    /// allocation, no Unicode folding); every other input, a non-ASCII
+    /// needle or haystack, takes the legacy `to_lowercase().contains(...)`
+    /// shape.
     pub(super) fn matches(&self, haystack: &str) -> bool {
-        if self.is_ascii {
+        // Both sides must be ASCII for the byte scan (TVIEW-01): a
+        // non-ASCII haystack character can lowercase to an ASCII one (the
+        // Kelvin sign K to `k`, `İ` to `i` plus a combining dot), which no
+        // byte comparison sees.
+        if self.is_ascii && haystack.is_ascii() {
             let h = haystack.as_bytes();
             let n = self.lowercased.as_bytes();
             if n.is_empty() {
@@ -84,6 +90,12 @@ mod tests {
             ("naïve", "a NAÏVE approach"),
             ("Ω", "math symbols: Ω ω"),
             ("DEPLOY", "Deploy to production"),
+            // TVIEW-01: non-ASCII haystack characters that lowercase to
+            // ASCII, against ASCII needles (and a needle that lowercases to
+            // ASCII itself).
+            ("k", "\u{212A}elvin"),
+            ("\u{212A}", "\u{212A}elvin"),
+            ("i", "\u{130}stanbul"),
         ];
         for (needle, haystack) in cases {
             let reference = haystack.to_lowercase().contains(&needle.to_lowercase());

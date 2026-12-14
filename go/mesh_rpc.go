@@ -642,6 +642,10 @@ type MeshRpc struct {
 	// closed snapshot for the cheap pre-check; the lock-guarded
 	// `handle != nil` is the load-bearing invariant.
 	closed atomic.Bool
+	// leases defers the native free past Close while a stream this
+	// MeshRpc opened can still fire its cancel token through the handle
+	// (see streamCancel).
+	leases *handleLeases
 }
 
 // NewMeshRpc wraps a live `*MeshNode` in an nRPC consumer. The
@@ -670,7 +674,7 @@ func NewMeshRpc(node *MeshNode) (*MeshRpc, error) {
 		// gate above should make this unreachable, but be defensive.
 		return nil, errors.New("net_rpc_new returned NULL")
 	}
-	r := &MeshRpc{handle: h}
+	r := &MeshRpc{handle: h, leases: &handleLeases{}}
 	runtime.SetFinalizer(r, (*MeshRpc).finalize)
 	return r, nil
 }
@@ -717,8 +721,11 @@ func (r *MeshRpc) Close() {
 	defer r.mu.Unlock()
 	runtime.SetFinalizer(r, nil)
 	if r.handle != nil {
-		C.net_rpc_free(r.handle)
+		// Freed now, or by the last stream still holding a cancel lease
+		// on it. No new lease can start: they are taken under r.mu.
+		h := r.handle
 		r.handle = nil
+		r.leases.closeWith(func() { C.net_rpc_free(h) })
 	}
 }
 
@@ -1128,6 +1135,11 @@ func (g *streamHandleGuard) closing() bool {
 	return g.state.Load()&1 != 0
 }
 
+// busy reports whether an op is in flight.
+func (g *streamHandleGuard) busy() bool {
+	return g.state.Load()>>1 != 0
+}
+
 // enter registers an in-flight op. Returns false if teardown has
 // already been requested (the op must abort without touching the
 // handle). On true the caller MUST pair it with exactly one leave().
@@ -1193,14 +1205,26 @@ func (g *streamHandleGuard) requestFreeWaking(wake bool, cause teardownCause) {
 		if s&1 != 0 {
 			return // already closing — another caller owns the free
 		}
-		if g.state.CompareAndSwap(s, s|1) {
-			if s>>1 == 0 { // no ops in flight
+		switch {
+		case s>>1 == 0: // no ops in flight
+			if g.state.CompareAndSwap(s, s|1) {
 				g.free()
-			} else if wake && g.wake != nil {
-				// Wake the parked op; its leave() then runs the free.
-				g.wake()
+				return
 			}
-			return
+		case wake && g.wake != nil:
+			// Wake the parked op; its leave() then runs the free. The
+			// wake counts itself in flight, so the free (which releases
+			// what the wake fires through, see streamCancel) cannot run
+			// until the wake has returned.
+			if g.state.CompareAndSwap(s, (s|1)+2) {
+				g.wake()
+				g.leave()
+				return
+			}
+		default:
+			if g.state.CompareAndSwap(s, s|1) {
+				return
+			}
 		}
 	}
 }
@@ -1240,31 +1264,165 @@ func spawnCtxCancelWatcher(
 	return cancel, watcherDone
 }
 
-// reserveStreamCancel reserves a substrate cancel token for a streaming
-// call and returns it with the wake hook its streamHandleGuard fires on
-// teardown. Token 0 (closed MeshRpc / reservation failed) yields a nil
-// hook and the non-cancellable constructor path.
+// handleLeases keeps a parent's native cancel handle (a MeshRpc's own
+// handle, or an OrgClient's nodeCanceller) alive past the parent's Close
+// while streams it opened still hold a streamCancel on it. Leases are taken
+// under the parent's read lock with the handle live, and closeWith runs
+// under its write lock, so no lease starts after Close.
+type handleLeases struct {
+	mu   sync.Mutex
+	n    int
+	free func() // the deferred native free, set by closeWith
+}
+
+func (l *handleLeases) acquire() {
+	l.mu.Lock()
+	l.n++
+	l.mu.Unlock()
+}
+
+func (l *handleLeases) release() {
+	l.mu.Lock()
+	l.n--
+	var free func()
+	if l.n == 0 && l.free != nil {
+		free, l.free = l.free, nil
+	}
+	l.mu.Unlock()
+	if free != nil {
+		free()
+	}
+}
+
+// closeWith frees now if no lease is held, else leaves the free to the
+// last release.
+func (l *handleLeases) closeWith(free func()) {
+	l.mu.Lock()
+	if l.n != 0 {
+		l.free = free
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+	free()
+}
+
+// nodeCanceller fires substrate cancel tokens on a mesh node through a
+// native handle of its own: a bare MeshRpc handle, which is only an Arc of
+// the node. The token registry is per mesh (MeshNode::cancel), so a token
+// reserved through any handle on the node is cancelled through this one.
 //
-// The hook captures only `r`, never the call struct (finalizers stay
-// live). It takes r.mu with TryRLock: a MeshRpc whose own Close is
-// already queued is being torn down anyway, and blocking here behind it
-// is exactly the deadlock the unary path had.
-func (r *MeshRpc) reserveStreamCancel() (uint64, func()) {
+// OrgClient streams fire through it rather than through the client's own
+// handle. Freeing the native OrgClient is the step that drops its
+// consumer-audience lease, and Close must do that at once; it cannot wait
+// for the last stream the client opened to let go of its cancel lease. The
+// canceller is what the streams lease instead.
+type nodeCanceller struct {
+	h *C.MeshRpcHandle
+}
+
+// newNodeCanceller returns nil when the node is shutting down or freed.
+func newNodeCanceller(node *MeshNode) *nodeCanceller {
+	arcPtr := node.arcClonePtr()
+	if arcPtr == nil {
+		return nil
+	}
+	h := C.net_rpc_new(arcPtr) // consumes arcPtr
+	if h == nil {
+		return nil
+	}
+	return &nodeCanceller{h: h}
+}
+
+func (n *nodeCanceller) cancel(token uint64) {
+	C.net_rpc_cancel_call(n.h, C.uint64_t(token))
+}
+
+// free must run once, after the last cancel.
+func (n *nodeCanceller) free() {
+	C.net_rpc_free(n.h)
+	n.h = nil
+}
+
+// streamCancel fires a streaming call's substrate cancel token: the wake a
+// streamHandleGuard runs on teardown, so Close or a ctx cancel reaches an op
+// parked in native code.
+//
+// It fires through a native handle of the parent's on a lease
+// (handleLeases), not through the parent's lock and current handle. The
+// wake used to TryRLock the parent and read its handle: after the parent's
+// Close the handle was nil, and with the parent's Close queued the TryRLock
+// failed, so the one wake attempt was lost and the op stayed parked until
+// the call's deadline (bug audit 2026-11-14 GRPC-02). Native parent free
+// only drops one handle; it never ended the streams, so they need their own
+// way to fire.
+//
+// Reference counted: the guard owning the call holds one reference and
+// releases it after the native free; a split duplex call's shared
+// lifetime takes its own (splitLife). The last release drops the lease. A
+// nil *streamCancel (token 0) is valid and does nothing.
+type streamCancel struct {
+	fireFn func()
+	drop   func()
+	refs   atomic.Int32
+}
+
+func newStreamCancel(fire func(), leases *handleLeases) *streamCancel {
+	sc := &streamCancel{fireFn: fire, drop: leases.release}
+	sc.refs.Store(1)
+	return sc
+}
+
+func (s *streamCancel) fire() {
+	if s != nil {
+		s.fireFn()
+	}
+}
+
+func (s *streamCancel) retain() {
+	if s != nil {
+		s.refs.Add(1)
+	}
+}
+
+func (s *streamCancel) release() {
+	if s != nil && s.refs.Add(-1) == 0 {
+		s.drop()
+	}
+}
+
+// wakeHook is the guard's wake: nil when there is no token.
+func (s *streamCancel) wakeHook() func() {
+	if s == nil {
+		return nil
+	}
+	return s.fire
+}
+
+// reserveStreamCancel reserves a substrate cancel token for a streaming
+// call and returns it with the streamCancel its streamHandleGuard fires on
+// teardown. Token 0 (closed MeshRpc / reservation failed) yields a nil
+// streamCancel and the non-cancellable constructor path. The caller owns
+// the returned reference: it goes to the call's guard, or is released if
+// construction fails.
+//
+// The closure captures only the leased handle and the token, never the
+// call struct or `r` (finalizers stay live).
+func (r *MeshRpc) reserveStreamCancel() (uint64, *streamCancel) {
 	var token uint64
+	var leased *C.MeshRpcHandle
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
 		token = uint64(C.net_rpc_reserve_cancel_token(h))
+		if token != 0 {
+			r.leases.acquire()
+			leased = h
+		}
 	}); err != nil || token == 0 {
 		return 0, nil
 	}
-	return token, func() {
-		if !r.mu.TryRLock() {
-			return
-		}
-		defer r.mu.RUnlock()
-		if r.handle != nil {
-			C.net_rpc_cancel_call(r.handle, C.uint64_t(token))
-		}
-	}
+	return token, newStreamCancel(func() {
+		C.net_rpc_cancel_call(leased, C.uint64_t(token))
+	}, r.leases)
 }
 
 // watchStreamConstruction arms ctx cancellation for the span a streaming
@@ -1374,7 +1532,7 @@ func (r *MeshRpc) CallStreaming(
 	cReq, freeReq := bytesToCBytes(req)
 	defer freeReq()
 
-	cancelToken, wake := r.reserveStreamCancel()
+	cancelToken, sc := r.reserveStreamCancel()
 	// Arm ctx for the blocking construction itself; stopped on every exit.
 	constructing, stopConstructing := watchStreamConstruction(ctx, cancelToken)
 	defer stopConstructing()
@@ -1396,9 +1554,11 @@ func (r *MeshRpc) CallStreaming(
 			&outErr,
 		)
 	}); err != nil {
+		sc.release()
 		return nil, err
 	}
 	if code != 0 {
+		sc.release()
 		msg := readCError(outErr)
 		return nil, streamConstructError(ctx, parseRpcError(msg))
 	}
@@ -1406,8 +1566,9 @@ func (r *MeshRpc) CallStreaming(
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_stream_close(handlePtr)
 		C.net_rpc_stream_free(handlePtr)
+		sc.release()
 	})
-	guard.wake = wake
+	guard.wake = sc.wakeHook()
 	stream := &RpcStream{
 		rpc:    r,
 		handle: outStream,
@@ -1443,7 +1604,7 @@ func (r *MeshRpc) CallServiceStreaming(
 	cReq, freeReq := bytesToCBytes(req)
 	defer freeReq()
 
-	cancelToken, wake := r.reserveStreamCancel()
+	cancelToken, sc := r.reserveStreamCancel()
 	// Arm ctx for the blocking construction itself; stopped on every exit.
 	constructing, stopConstructing := watchStreamConstruction(ctx, cancelToken)
 	defer stopConstructing()
@@ -1464,9 +1625,11 @@ func (r *MeshRpc) CallServiceStreaming(
 			&outErr,
 		)
 	}); err != nil {
+		sc.release()
 		return nil, err
 	}
 	if code != 0 {
+		sc.release()
 		msg := readCError(outErr)
 		return nil, streamConstructError(ctx, parseRpcError(msg))
 	}
@@ -1474,8 +1637,9 @@ func (r *MeshRpc) CallServiceStreaming(
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_stream_close(handlePtr)
 		C.net_rpc_stream_free(handlePtr)
+		sc.release()
 	})
-	guard.wake = wake
+	guard.wake = sc.wakeHook()
 	stream := &RpcStream{
 		rpc:    r,
 		handle: outStream,
@@ -1633,8 +1797,25 @@ type ServeOptions struct {
 	// N ms" so the in-flight slot doesn't leak. Zero means
 	// "use default" (60s); set to a large value to disable
 	// effectively (not recommended — a stuck handler holds a
-	// runtime worker indefinitely).
+	// runtime worker indefinitely). A positive value is rounded up
+	// to whole milliseconds, so a sub-millisecond timeout is 1 ms,
+	// never the default.
 	HandlerTimeout time.Duration
+}
+
+// serveTimeoutMs converts ServeOptions.HandlerTimeout to the native
+// millisecond cap, where 0 selects the 60 s default. A positive timeout
+// under a millisecond rounds UP to 1 ms: truncating it to 0 swapped a
+// short cap for the default (bug audit 2026-11-14 GRPC-06).
+func serveTimeoutMs(d time.Duration) uint64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := d.Milliseconds()
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	return uint64(ms)
 }
 
 // Serve registers `handler` for `service` with binding defaults.
@@ -1671,14 +1852,7 @@ func (r *MeshRpc) ServeWithOptions(service string, handler Handler, opts ServeOp
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
 
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 
 	var outErr *C.char
 	var handle *C.ServeHandleC
@@ -1877,7 +2051,7 @@ func (r *MeshRpc) CallClientStream(
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
 
-	cancelToken, wake := r.reserveStreamCancel()
+	cancelToken, sc := r.reserveStreamCancel()
 	// Arm ctx for the blocking construction itself; stopped on every exit.
 	constructing, stopConstructing := watchStreamConstruction(ctx, cancelToken)
 	defer stopConstructing()
@@ -1898,17 +2072,20 @@ func (r *MeshRpc) CallClientStream(
 			&outErr,
 		)
 	}); err != nil {
+		sc.release()
 		return nil, err
 	}
 	if code != 0 {
+		sc.release()
 		msg := readCError(outErr)
 		return nil, streamConstructError(ctx, parseRpcError(msg))
 	}
 	handlePtr := outHandle
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_client_stream_free(handlePtr)
+		sc.release()
 	})
-	guard.wake = wake
+	guard.wake = sc.wakeHook()
 	call := &ClientStreamCall{
 		rpc:    r,
 		handle: outHandle,
@@ -2045,6 +2222,10 @@ type DuplexCall struct {
 	guard       *streamHandleGuard
 	cancel      context.CancelFunc
 	watcherDone chan struct{}
+	// sc fires the call's cancel token and ctx is the caller's; Split
+	// hands both to the halves' shared lifetime (splitLife).
+	sc  *streamCancel
+	ctx context.Context
 	// Split/Recv handshake (sequentially consistent atomics): Split raises
 	// splitting, then backs out if a Recv is in flight; a Recv counts
 	// itself in, then backs out if a Split has started. One of the two
@@ -2065,7 +2246,7 @@ func (r *MeshRpc) CallDuplex(
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
 
-	cancelToken, wake := r.reserveStreamCancel()
+	cancelToken, sc := r.reserveStreamCancel()
 	// Arm ctx for the blocking construction itself; stopped on every exit.
 	constructing, stopConstructing := watchStreamConstruction(ctx, cancelToken)
 	defer stopConstructing()
@@ -2087,22 +2268,27 @@ func (r *MeshRpc) CallDuplex(
 			&outErr,
 		)
 	}); err != nil {
+		sc.release()
 		return nil, err
 	}
 	if code != 0 {
+		sc.release()
 		msg := readCError(outErr)
 		return nil, streamConstructError(ctx, parseRpcError(msg))
 	}
 	handlePtr := outHandle
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_duplex_free(handlePtr)
+		sc.release()
 	})
-	guard.wake = wake
+	guard.wake = sc.wakeHook()
 	call := &DuplexCall{
 		rpc:    r,
 		handle: outHandle,
 		callID: uint64(C.net_rpc_duplex_call_id(outHandle)),
 		guard:  guard,
+		sc:     sc,
+		ctx:    ctx,
 	}
 	runtime.SetFinalizer(call, (*DuplexCall).finalize)
 
@@ -2224,6 +2410,10 @@ func (d *DuplexCall) Split() (*DuplexSink, *DuplexStream, error) {
 		return nil, nil, ErrStreamDone
 	}
 	runtime.SetFinalizer(d, nil)
+	// The halves' shared lifetime takes its own reference on the call's
+	// cancel capability BEFORE the original guard can free (and release
+	// the original's reference) below.
+	d.sc.retain()
 	var outSink *C.DuplexSinkHandleC
 	var outStream *C.DuplexStreamHandleC
 	var outErr *C.char
@@ -2238,6 +2428,7 @@ func (d *DuplexCall) Split() (*DuplexSink, *DuplexStream, error) {
 		d.cancel()
 	}
 	if code != 0 {
+		d.sc.release()
 		msg := readCError(outErr)
 		switch code {
 		case -6:
@@ -2251,24 +2442,91 @@ func (d *DuplexCall) Split() (*DuplexSink, *DuplexStream, error) {
 	// blocking Recv/Send cgo call, and the free never runs while an op
 	// is in flight (same #1 use-after-free fix as DuplexCall).
 	sinkHandle := outSink
+	streamHandle := outStream
+	life := &splitLife{
+		sc:     d.sc,
+		sink:   newStreamHandleGuard(func() { C.net_rpc_duplex_sink_free(sinkHandle) }),
+		stream: newStreamHandleGuard(func() { C.net_rpc_duplex_stream_free(streamHandle) }),
+	}
+	life.open.Store(2)
+	life.watch(d.ctx)
 	sink := &DuplexSink{
 		rpc:       d.rpc,
 		handle:    outSink,
 		callID:    d.callID,
 		orgErrors: d.orgErrors,
-		guard:     newStreamHandleGuard(func() { C.net_rpc_duplex_sink_free(sinkHandle) }),
+		guard:     life.sink,
+		life:      life,
 	}
-	streamHandle := outStream
 	stream := &DuplexStream{
 		rpc:       d.rpc,
 		handle:    outStream,
 		callID:    d.callID,
 		orgErrors: d.orgErrors,
-		guard:     newStreamHandleGuard(func() { C.net_rpc_duplex_stream_free(streamHandle) }),
+		guard:     life.stream,
+		life:      life,
 	}
 	runtime.SetFinalizer(sink, (*DuplexSink).finalize)
 	runtime.SetFinalizer(stream, (*DuplexStream).finalize)
 	return sink, stream, nil
+}
+
+// splitLife is what the two halves of a split duplex call share: the call's
+// cancel capability and the caller's ctx, which outlive either half alone.
+//
+// Split used to free the original wrapper, stop its ctx watcher and give
+// the halves neither a watcher nor a wake (bug audit 2026-11-14 GRPC-01).
+// A ctx cancelled after Split never reached the native token, and closing
+// both halves while a Recv was parked left that Recv (and the stream half's
+// free) waiting for the server. Now a ctx cancel marks both halves torn
+// down and fires the token; and when the last half closes with an op still
+// in flight, the token fires so that op returns and its half frees. Closing
+// ONE half fires nothing: the call lives on in the other, and the native
+// side cancels only when both halves are gone.
+//
+// The watcher goroutine captures only this struct and the guards, never the
+// halves, so their finalizers stay live.
+type splitLife struct {
+	sc           *streamCancel // nil when the call has no token
+	sink, stream *streamHandleGuard
+	open         atomic.Int32 // halves not yet closed (or finished)
+	stopWatch    context.CancelFunc
+}
+
+// watch arms the caller's ctx for the halves. No-op when ctx cannot fire.
+func (l *splitLife) watch(ctx context.Context) {
+	if ctx == nil || ctx.Done() == nil {
+		return
+	}
+	watchCtx, stop := context.WithCancel(ctx)
+	l.stopWatch = stop
+	l.sc.retain() // the watcher's own reference
+	go func() {
+		defer l.sc.release()
+		<-watchCtx.Done()
+		if ctx.Err() == nil {
+			return // stopped because both halves closed
+		}
+		l.sink.requestFreeByCtx()
+		l.stream.requestFreeByCtx()
+		l.sc.fire() // wake an op parked in either half
+	}()
+}
+
+// halfDone records that one half was closed or finished; each half calls it
+// once. The last one stops the ctx watch, wakes any op still in flight, and
+// drops the shared reference on the cancel capability.
+func (l *splitLife) halfDone() {
+	if l.open.Add(-1) != 0 {
+		return
+	}
+	if l.stopWatch != nil {
+		l.stopWatch()
+	}
+	if l.sink.busy() || l.stream.busy() {
+		l.sc.fire()
+	}
+	l.sc.release()
 }
 
 // Close releases the call. Idempotent.
@@ -2296,6 +2554,10 @@ type DuplexSink struct {
 	// guard serializes Send/Finish against the FFI free without holding
 	// a lock across the blocking cgo call. See streamHandleGuard.
 	guard *streamHandleGuard
+	// life is shared with the stream half; done latches this half's
+	// one halfDone call.
+	life *splitLife
+	done atomic.Bool
 }
 
 // CallID returns the server-assigned id.
@@ -2338,6 +2600,10 @@ func (s *DuplexSink) Finish() error {
 	// op (and any racing Send) has left — never while one is in flight.
 	s.guard.requestFree()
 	s.guard.leave()
+	// Finished is this half's end; nothing calls Close for it after this.
+	if !s.done.Swap(true) {
+		s.life.halfDone()
+	}
 	switch code {
 	case 0:
 		return nil
@@ -2355,6 +2621,9 @@ func (s *DuplexSink) Finish() error {
 func (s *DuplexSink) Close() {
 	runtime.SetFinalizer(s, nil)
 	s.guard.requestFree()
+	if !s.done.Swap(true) {
+		s.life.halfDone()
+	}
 }
 
 func (s *DuplexSink) finalize() { s.Close() }
@@ -2370,6 +2639,10 @@ type DuplexStream struct {
 	// guard serializes Recv against the FFI free without holding a lock
 	// across the blocking cgo call. See streamHandleGuard.
 	guard *streamHandleGuard
+	// life is shared with the sink half; done latches this half's one
+	// halfDone call.
+	life *splitLife
+	done atomic.Bool
 }
 
 // CallID returns the server-assigned id.
@@ -2410,6 +2683,9 @@ func (s *DuplexStream) Recv() ([]byte, error) {
 func (s *DuplexStream) Close() {
 	runtime.SetFinalizer(s, nil)
 	s.guard.requestFree()
+	if !s.done.Swap(true) {
+		s.life.halfDone()
+	}
 }
 
 func (s *DuplexStream) finalize() { s.Close() }
@@ -2742,14 +3018,7 @@ func (r *MeshRpc) ServeStreamingWithOptions(service string, handler StreamingHan
 	handlerRegistry.Store(hID, handler)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
@@ -2796,14 +3065,7 @@ func (r *MeshRpc) ServeClientStreamWithOptions(service string, handler ClientStr
 	handlerRegistry.Store(hID, handler)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
@@ -2847,14 +3109,7 @@ func (r *MeshRpc) ServeDuplexWithOptions(service string, handler DuplexHandler, 
 	handlerRegistry.Store(hID, handler)
 	cService := stringToCBytes(service)
 	defer C.free(cService.ptr)
-	var timeoutMs uint64
-	if opts.HandlerTimeout > 0 {
-		ms := opts.HandlerTimeout.Milliseconds()
-		if ms < 0 {
-			ms = 0
-		}
-		timeoutMs = uint64(ms)
-	}
+	timeoutMs := serveTimeoutMs(opts.HandlerTimeout)
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
@@ -2911,13 +3166,14 @@ func (r *MeshRpc) ServeDuplexWithOptions(service string, handler DuplexHandler, 
 // =====================================================================
 
 // newRpcStreamFromOrg wraps a handle minted by net_org_call_streaming.
-func newRpcStreamFromOrg(p unsafe.Pointer, wake func()) *RpcStream {
+func newRpcStreamFromOrg(p unsafe.Pointer, sc *streamCancel) *RpcStream {
 	handle := (*C.RpcStreamHandleC)(p)
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_stream_close(handle)
 		C.net_rpc_stream_free(handle)
+		sc.release()
 	})
-	guard.wake = wake
+	guard.wake = sc.wakeHook()
 	stream := &RpcStream{
 		handle:    handle,
 		callID:    uint64(C.net_rpc_stream_call_id(handle)),
@@ -2930,12 +3186,13 @@ func newRpcStreamFromOrg(p unsafe.Pointer, wake func()) *RpcStream {
 
 // newClientStreamCallFromOrg wraps a handle minted by
 // net_org_call_client_stream.
-func newClientStreamCallFromOrg(p unsafe.Pointer, wake func()) *ClientStreamCall {
+func newClientStreamCallFromOrg(p unsafe.Pointer, sc *streamCancel) *ClientStreamCall {
 	handle := (*C.ClientStreamCallHandleC)(p)
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_client_stream_free(handle)
+		sc.release()
 	})
-	guard.wake = wake
+	guard.wake = sc.wakeHook()
 	call := &ClientStreamCall{
 		handle:    handle,
 		callID:    uint64(C.net_rpc_client_stream_call_id(handle)),
@@ -2947,16 +3204,18 @@ func newClientStreamCallFromOrg(p unsafe.Pointer, wake func()) *ClientStreamCall
 }
 
 // newDuplexCallFromOrg wraps a handle minted by net_org_call_duplex.
-func newDuplexCallFromOrg(p unsafe.Pointer, wake func()) *DuplexCall {
+func newDuplexCallFromOrg(p unsafe.Pointer, sc *streamCancel) *DuplexCall {
 	handle := (*C.DuplexCallHandleC)(p)
 	guard := newStreamHandleGuard(func() {
 		C.net_rpc_duplex_free(handle)
+		sc.release()
 	})
-	guard.wake = wake
+	guard.wake = sc.wakeHook()
 	call := &DuplexCall{
 		handle:    handle,
 		callID:    uint64(C.net_rpc_duplex_call_id(handle)),
 		guard:     guard,
+		sc:        sc,
 		orgErrors: true,
 	}
 	runtime.SetFinalizer(call, (*DuplexCall).finalize)

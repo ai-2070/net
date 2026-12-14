@@ -816,7 +816,15 @@ func TypedServeStreaming[Req, Resp any](
 	shim := func(rawReq []byte, rawSink *ResponseSinkSend) error {
 		req, err := jsonDecodeTyped[Req](rawReq)
 		if err != nil {
-			return fmt.Errorf("nrpc:bad_request: decode failed: %w", err)
+			// The same Application(NrpcTypedBadRequest) envelope unary
+			// TypedServe emits. The old `nrpc:bad_request:` prefix was not
+			// one the native classifier recognizes, so the caller saw
+			// Internal (bug audit 2026-11-14 GRPC-05).
+			body := mustMarshalBody(struct {
+				Err    string `json:"error"`
+				Detail string `json:"detail"`
+			}{Err: "invalid_request", Detail: err.Error()})
+			return AppError(NrpcTypedBadRequest, body)
 		}
 		typedSink := &TypedResponseSink[Resp]{raw: rawSink}
 		return handler(req, typedSink)

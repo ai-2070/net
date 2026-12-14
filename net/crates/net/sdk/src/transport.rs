@@ -278,6 +278,7 @@ pub async fn fetch_blob(
             let mut buf = BytesMut::with_capacity(initial_blob_capacity(*total_size));
             for chunk in chunks {
                 let bytes = node.transfer_fetch_chunk(source, chunk.hash).await?;
+                check_chunk_len(chunk.hash, chunk.size, &bytes)?;
                 buf.extend_from_slice(&bytes);
             }
             Ok(buf.freeze())
@@ -286,6 +287,27 @@ pub async fn fetch_blob(
             "BlobRef::Tree not supported by the transport wrapper".into(),
         )),
     }
+}
+
+/// Refuse a manifest chunk whose verified bytes are not the length the
+/// manifest declares for it.
+///
+/// The transfer verifies each chunk against its hash, not against the
+/// manifest's `ChunkRef::size`, so a structurally valid manifest whose size
+/// claims disagree with the stored content (a one-byte last chunk over
+/// two-byte content) used to come back as a successful fetch of a blob with
+/// a different layout. The core's own manifest fetch already refuses this;
+/// these wrappers now do too (bug audit 2026-11-14 SDKX-01).
+fn check_chunk_len(hash: [u8; 32], declared: u32, bytes: &Bytes) -> Result<(), TransferError> {
+    if bytes.len() as u64 == u64::from(declared) {
+        return Ok(());
+    }
+    Err(TransferError::Substrate(format!(
+        "chunk {} fetched size {} != declared {}",
+        hex32(&hash),
+        bytes.len(),
+        declared
+    )))
 }
 
 /// Initial buffer for a manifest fetch. The manifest's `total_size` is a
@@ -329,6 +351,7 @@ pub async fn fetch_blob_discovered(
             let mut buf = BytesMut::with_capacity(initial_blob_capacity(*total_size));
             for chunk in chunks {
                 let bytes = discovered(chunk.hash).await?;
+                check_chunk_len(chunk.hash, chunk.size, &bytes)?;
                 buf.extend_from_slice(&bytes);
             }
             Ok(buf.freeze())
@@ -359,9 +382,15 @@ pub fn fetch_blob_stream(
     // its state so a fetch only happens on demand, and so an error can
     // be surfaced AND end the stream (a `take_while` would drop the
     // error item; `then` alone would keep fetching after it).
-    let items: Vec<Result<[u8; 32], TransferError>> = match blob_ref {
-        BlobRef::Small { hash, .. } => vec![Ok(*hash)],
-        BlobRef::Manifest { chunks, .. } => chunks.iter().map(|c| Ok(c.hash)).collect(),
+    // A manifest chunk carries its declared size, checked like the
+    // buffered fetch does (SDKX-01); a Small reference has no per-chunk
+    // claim.
+    type Item = Result<([u8; 32], Option<u32>), TransferError>;
+    let items: Vec<Item> = match blob_ref {
+        BlobRef::Small { hash, .. } => vec![Ok((*hash, None))],
+        BlobRef::Manifest { chunks, .. } => {
+            chunks.iter().map(|c| Ok((c.hash, Some(c.size)))).collect()
+        }
         BlobRef::Tree { .. } => vec![Err(TransferError::Substrate(
             "BlobRef::Tree not supported by the transport wrapper".into(),
         ))],
@@ -371,17 +400,23 @@ pub fn fetch_blob_stream(
         async move {
             let next = remaining.next()?; // exhausted → end the stream
             let out = match next {
-                Ok(hash) => node
+                Ok((hash, declared)) => node
                     .transfer_fetch_chunk(source, hash)
                     .await
-                    .map_err(TransferError::from),
+                    .map_err(TransferError::from)
+                    .and_then(|bytes| {
+                        if let Some(declared) = declared {
+                            check_chunk_len(hash, declared, &bytes)?;
+                        }
+                        Ok(bytes)
+                    }),
                 Err(e) => Err(e),
             };
             // First error terminates the stream after it's surfaced:
             // once a chunk fails the blob can't be completed, so drop the
             // rest and fetch nothing further.
             let rest = if out.is_err() {
-                Vec::<Result<[u8; 32], TransferError>>::new().into_iter()
+                Vec::<Item>::new().into_iter()
             } else {
                 remaining
             };
@@ -472,6 +507,91 @@ mod tests {
             TransferError::from(DirError::UnsafePath("../escape".into())),
             TransferError::Substrate(_)
         ));
+    }
+
+    /// Bug audit 2026-11-14 SDKX-01: the wrappers checked each chunk's hash
+    /// but never its declared length. A manifest claiming a one-byte last
+    /// chunk over two-byte content came back as a successful two-byte fetch
+    /// from `fetch_blob`, `fetch_blob_discovered` and `fetch_blob_stream`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chunk_longer_than_its_manifest_claim_is_refused() {
+        use futures::StreamExt;
+        use net::adapter::net::dataforts::blob::{BlobAdapter, ChunkRef};
+        use net::adapter::net::redex::Redex;
+
+        let psk = [0x42u8; 32];
+        let build = || async {
+            crate::mesh::MeshBuilder::new("127.0.0.1:0", &psk)
+                .unwrap()
+                .build()
+                .await
+                .unwrap()
+        };
+        let (holder, fetcher) = (build().await, build().await);
+        let (holder_id, fetcher_id) = (holder.inner().node_id(), fetcher.inner().node_id());
+        let holder_pub = *holder.inner().public_key();
+        let holder_addr = holder.inner().local_addr();
+        let (accepted, connected) = tokio::join!(holder.inner().accept(fetcher_id), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            fetcher
+                .inner()
+                .connect(holder_addr, &holder_pub, holder_id)
+                .await
+        });
+        accepted.expect("accept");
+        connected.expect("connect");
+        holder.start().expect("start");
+        fetcher.start().expect("start");
+
+        let holder_store = Arc::new(MeshBlobAdapter::new("h", Arc::new(Redex::new())));
+        serve_blob_transfer(&holder, holder_store.clone());
+        serve_blob_transfer(
+            &fetcher,
+            Arc::new(MeshBlobAdapter::new("f", Arc::new(Redex::new()))),
+        );
+        let content = b"ab";
+        let hash: [u8; 32] = blake3::hash(content).into();
+        holder_store
+            .store(&BlobRef::small("mesh://c", hash, 2), content)
+            .await
+            .expect("store");
+
+        // Structurally valid: a single (last) chunk may be short.
+        let lying = BlobRef::manifest(
+            "mesh://lying",
+            Encoding::Replicated,
+            vec![ChunkRef { hash, size: 1 }],
+        )
+        .expect("a one-byte last chunk is a valid manifest");
+        let refused = |r: Result<Bytes, TransferError>, path: &str| match r {
+            Err(TransferError::Substrate(m)) if m.contains("!= declared 1") => {}
+            other => panic!("{path}: want the declared-size refusal, got {other:?}"),
+        };
+        refused(fetch_blob(&fetcher, holder_id, &lying).await, "fetch_blob");
+        refused(
+            fetch_blob_discovered(&fetcher, &lying).await,
+            "fetch_blob_discovered",
+        );
+        let streamed: Vec<_> = fetch_blob_stream(&fetcher, holder_id, &lying)
+            .collect()
+            .await;
+        assert_eq!(streamed.len(), 1, "the refusal ends the stream");
+        refused(streamed.into_iter().next().unwrap(), "fetch_blob_stream");
+
+        // The honest manifest still fetches.
+        let honest = BlobRef::manifest(
+            "mesh://honest",
+            Encoding::Replicated,
+            vec![ChunkRef { hash, size: 2 }],
+        )
+        .unwrap();
+        assert_eq!(
+            fetch_blob(&fetcher, holder_id, &honest)
+                .await
+                .unwrap()
+                .as_ref(),
+            content
+        );
     }
 
     #[test]

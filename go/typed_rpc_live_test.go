@@ -442,3 +442,113 @@ func TestTypedRpcLive_TypedCallCtxCancelReturnsContextCanceled(t *testing.T) {
 		t.Fatal("TypedCall did not return after cancel()")
 	}
 }
+
+// Bug audit 2026-11-14 GRPC-04: the streaming and duplex bridges built
+// RpcHandlerError::Internal from a handler error directly, so an AppError
+// lost its application status (the unary bridge already parsed it).
+func TestTypedRpcLive_StreamingHandlersKeepAppErrorStatus(t *testing.T) {
+	_, b, rpcA, rpcB := typedRpcPair(t)
+	raw := rpcB.Raw()
+
+	sh, err := raw.ServeStreaming("apperr.stream", func(_ []byte, _ *ResponseSinkSend) error {
+		return AppError(0x8002, []byte("rejected"))
+	})
+	if err != nil {
+		t.Fatalf("ServeStreaming: %v", err)
+	}
+	defer sh.Close()
+	dh, err := raw.ServeDuplex("apperr.duplex", func(_ *RequestStreamRecv, _ *ResponseSinkSend) error {
+		return AppError(0x8002, []byte("rejected"))
+	})
+	if err != nil {
+		t.Fatalf("ServeDuplex: %v", err)
+	}
+	defer dh.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	wantStatus := func(shape string, err error) {
+		t.Helper()
+		var rpcErr *RpcError
+		if !errors.As(err, &rpcErr) || rpcErr.Status == nil || *rpcErr.Status != 0x8002 {
+			t.Fatalf("%s: err = %v, want a server_error with status 0x8002", shape, err)
+		}
+	}
+
+	stream, err := rpcA.Raw().CallStreaming(ctx, b.NodeID(), "apperr.stream", []byte("x"), StreamOptions{})
+	if err != nil {
+		t.Fatalf("CallStreaming: %v", err)
+	}
+	defer stream.Close()
+	_, err = stream.Recv()
+	wantStatus("streaming", err)
+
+	call, err := rpcA.Raw().CallDuplex(ctx, b.NodeID(), "apperr.duplex", DuplexOptions{})
+	if err != nil {
+		t.Fatalf("CallDuplex: %v", err)
+	}
+	defer call.Close()
+	if err := call.Send([]byte("go")); err != nil {
+		t.Fatalf("duplex Send: %v", err)
+	}
+	if err := call.FinishSending(); err != nil {
+		t.Fatalf("duplex FinishSending: %v", err)
+	}
+	_, err = call.Recv()
+	wantStatus("duplex", err)
+}
+
+// Bug audit 2026-11-14 GRPC-05: a struct-typed TypedServeStreaming endpoint
+// answered a malformed request with `nrpc:bad_request: ...`, a prefix the
+// native classifier does not know, so the caller saw Internal rather than
+// NrpcTypedBadRequest.
+func TestTypedRpcLive_TypedStreamingDecodeFailureIsBadRequest(t *testing.T) {
+	_, b, rpcA, rpcB := typedRpcPair(t)
+	h, err := TypedServeStreaming[docTokenArgs, string](rpcB, "badreq.stream",
+		func(docTokenArgs, *TypedResponseSink[string]) error { return nil })
+	if err != nil {
+		t.Fatalf("TypedServeStreaming: %v", err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	stream, err := rpcA.Raw().CallStreaming(ctx, b.NodeID(), "badreq.stream", []byte("{not json"), StreamOptions{})
+	if err != nil {
+		t.Fatalf("CallStreaming: %v", err)
+	}
+	defer stream.Close()
+	_, err = stream.Recv()
+	var rpcErr *RpcError
+	if !errors.As(err, &rpcErr) || rpcErr.Status == nil || *rpcErr.Status != NrpcTypedBadRequest {
+		t.Fatalf("err = %v, want a server_error with status NrpcTypedBadRequest", err)
+	}
+}
+
+// Bug audit 2026-11-14 GRPC-06: a positive HandlerTimeout under a
+// millisecond truncated to 0, which selects the native 60 s default, so a
+// slow handler ran to completion instead of being cut off.
+func TestTypedRpcLive_SubMillisecondHandlerTimeoutIsHonoured(t *testing.T) {
+	_, b, rpcA, rpcB := typedRpcPair(t)
+	h, err := rpcB.Raw().ServeWithOptions("subms.timeout", func(req []byte) ([]byte, error) {
+		time.Sleep(500 * time.Millisecond)
+		return req, nil
+	}, ServeOptions{HandlerTimeout: 500 * time.Microsecond})
+	if err != nil {
+		t.Fatalf("ServeWithOptions: %v", err)
+	}
+	defer h.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	body, err := rpcA.Raw().Call(ctx, b.NodeID(), "subms.timeout", []byte("x"))
+	if err == nil {
+		t.Fatalf("Call = %q, want the handler cut off by its sub-millisecond timeout", body)
+	}
+	if !strings.Contains(err.Error(), "did not respond within 1") {
+		t.Fatalf("err = %v, want the 1 ms handler-timeout error", err)
+	}
+	if got := serveTimeoutMs(500 * time.Microsecond); got != 1 {
+		t.Fatalf("serveTimeoutMs(500µs) = %d, want 1", got)
+	}
+}

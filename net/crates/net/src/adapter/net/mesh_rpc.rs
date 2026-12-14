@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
+use crate::adapter::net::cancel_registry::CancelLease;
 use crate::adapter::net::cortex::rpc::{
     ProtectedStreamOwners, StreamSendTerminal, StreamTerminalReason,
 };
@@ -7010,6 +7011,10 @@ impl MeshNode {
         // 2 format! + 2 ChannelName::new + xxhash per call.
         let route = self.rpc_route_or_no_route(target_node_id, service)?;
         let self_origin = self.identity_origin_hash();
+        // CANCEL-02: own the token's registry entry from the first setup
+        // step until the stream's cancel watcher takes it over, so a failed
+        // or dropped constructor releases it.
+        let cancel_lease = CancelLease::new(self.cancel_registry(), opts.cancel_token.unwrap_or(0));
         until_cancelled(
             self,
             &opts,
@@ -7058,6 +7063,7 @@ impl MeshNode {
         let observer = StreamingObserverState::new(Arc::clone(self), target_node_id, service, 0);
         let cancel_keep_alive =
             arm_stream_cancel(self, &opts, &pending, call_id, credit_sem.as_ref());
+        cancel_lease.transfer();
         // See `remember_cancel_publish_runtime`.
         remember_cancel_publish_runtime();
         Ok(ClientStreamCallRaw {
@@ -7663,6 +7669,10 @@ impl MeshNode {
         // 2 format! + 2 ChannelName::new + xxhash per call.
         let route = self.rpc_route_or_no_route(target_node_id, service)?;
         let self_origin = self.identity_origin_hash();
+        // CANCEL-02: own the token's registry entry from the first setup
+        // step until the stream's cancel watcher takes it over, so a failed
+        // or dropped constructor releases it.
+        let cancel_lease = CancelLease::new(self.cancel_registry(), opts.cancel_token.unwrap_or(0));
         until_cancelled(
             self,
             &opts,
@@ -7715,6 +7725,7 @@ impl MeshNode {
         // existing CANCEL-on-drop semantics.
         let cancel_keep_alive =
             arm_stream_cancel(self, &opts, &pending, call_id, credit_sem.as_ref());
+        cancel_lease.transfer();
         // This handle may be dropped by a foreign thread — a Python
         // object freed by GC, an FFI release — so record the runtime now,
         // while we are certainly on one.
@@ -7792,6 +7803,10 @@ impl MeshNode {
         // xxhash per call.
         let route = self.rpc_route_or_no_route(target_node_id, service)?;
         let self_origin = self.identity_origin_hash();
+        // CANCEL-02: own the token's registry entry from the first setup
+        // step until the stream's cancel watcher takes it over, so a failed
+        // or dropped constructor releases it.
+        let cancel_lease = CancelLease::new(self.cancel_registry(), opts.cancel_token.unwrap_or(0));
         until_cancelled(
             self,
             &opts,
@@ -7891,6 +7906,7 @@ impl MeshNode {
         // Cancel keep-alive lives on the returned RpcStream so the
         // watcher exits cleanly when the stream drops without cancel.
         let cancel_keep_alive = arm_stream_cancel(self, &opts, &pending, call_id, None);
+        cancel_lease.transfer();
         // See `remember_cancel_publish_runtime` — a stream handed to a
         // binding can be dropped off-runtime.
         remember_cancel_publish_runtime();
@@ -8518,19 +8534,54 @@ impl MeshNode {
         let metrics_registry = self.rpc_metrics_arc();
         let mut metrics_guard = CallMetricsGuard::new(metrics_registry.for_service(service));
 
+        // Cancellation is owned from HERE, before any setup await (bug audit
+        // 2026-11-14 CANCEL-01). It used to be registered only after the
+        // REQUEST was published, so a token cancelled before the call — the
+        // documented "returns without publishing" case — still reached the
+        // provider and ran its handler, and a cancel during a slow
+        // subscription or publish waited for both. Every setup await below
+        // races `cancelled`; a pre-cancelled token wins the first poll
+        // (`biased`), so nothing is published. The lease releases the entry
+        // on every exit (CANCEL-02).
+        let cancel_token = opts.cancel_token.unwrap_or(0);
+        let _cancel_lease = CancelLease::new(self.cancel_registry(), cancel_token);
+        let cancelled = {
+            let notify =
+                (cancel_token != 0).then(|| self.cancel_registry().register_notify(cancel_token));
+            async move {
+                match notify {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::pin!(cancelled);
+
         // Lazy reply-channel subscription — AFTER the request (incl. any proof)
         // is finalized + wire-validated, so a malformed protected call fails
         // before any subscription work. Once per (target, service); the reply
         // channel + hash come from the cached `RpcRoute` (an `Arc<str>` clone).
-        if let Err(e) = self
-            .ensure_reply_subscription(
+        let subscribed = tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                return Err(fire_unary_cancel_outcome(
+                    self,
+                    &mut metrics_guard,
+                    cancel_token,
+                    target_node_id,
+                    service,
+                    started_total,
+                    request_bytes_len,
+                ));
+            }
+            r = self.ensure_reply_subscription(
                 target_node_id,
                 service,
                 route.reply_channel.clone(),
                 route.reply_hash,
-            )
-            .await
-        {
+            ) => r,
+        };
+        if let Err(e) = subscribed {
             metrics_guard.record(CallOutcome::NoRoute);
             self.fire_rpc_observer_outbound(
                 target_node_id,
@@ -8602,16 +8653,31 @@ impl MeshNode {
         // Request channel hash + stream_id come from the cached
         // route — no `ChannelId::new` clone + xxhash per call.
         let payload_bytes = Bytes::from(buf);
-        if let Err(e) = self
-            .publish_to_peer(
+        // A cancel during the publish ends the call here; `guard.completed`
+        // stays false, so Drop sends CANCEL for a REQUEST that may have
+        // reached the wire (a no-op for the server if it did not).
+        let published = tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                return Err(fire_unary_cancel_outcome(
+                    self,
+                    &mut metrics_guard,
+                    cancel_token,
+                    target_node_id,
+                    service,
+                    started_total,
+                    request_bytes_len,
+                ));
+            }
+            r = self.publish_to_peer(
                 target_node_id,
                 route.request_channel_hash,
                 route.request_stream_id,
                 /* reliable */ true,
                 std::slice::from_ref(&payload_bytes),
-            )
-            .await
-        {
+            ) => r,
+        };
+        if let Err(e) = published {
             // The REQUEST never completed its publish, so a wire CANCEL
             // has nothing to cancel: mark the guard so Drop retires the
             // pending entry only.
@@ -8652,16 +8718,10 @@ impl MeshNode {
         // (hedge loser, `select!`-cancel, aborted `JoinHandle`) cleans up
         // from Drop exactly as the resolved paths do.
 
-        // Substrate cancel-token plumbing (v3 / C-S1). When the
-        // caller set `opts.cancel_token`, register a Notify against
-        // the per-mesh cancel_registry. The select! arm below
-        // observes the cancel signal and short-circuits to
-        // RpcError::Cancelled, leaving guard.completed = false so
-        // Drop fires CANCEL on the wire. Release the registry
-        // entry once the call resolves so the registry doesn't
-        // grow unboundedly.
-        let cancel_token = opts.cancel_token.unwrap_or(0);
-        let cancel_notify = self.cancel_registry().register_notify(cancel_token);
+        // Substrate cancel-token plumbing (v3 / C-S1): the select! arms
+        // below race the same `cancelled` the setup awaits raced, and
+        // short-circuit to RpcError::Cancelled, leaving
+        // guard.completed = false so Drop fires CANCEL on the wire.
 
         // The pending entry owns all incomplete fragments. Retire it on
         // session turnover even when the caller chose no deadline.
@@ -8692,7 +8752,7 @@ impl MeshNode {
                 None => {
                     tokio::select! {
                         biased;
-                        _ = cancel_notify.notified() => {
+                        _ = &mut cancelled => {
                             return Err(fire_unary_cancel_outcome(
                                 self,
                                 &mut metrics_guard,
@@ -8710,7 +8770,7 @@ impl MeshNode {
                     let timeout_at = deadline.saturating_duration_since(Instant::now());
                     tokio::select! {
                         biased;
-                        _ = cancel_notify.notified() => {
+                        _ = &mut cancelled => {
                             return Err(fire_unary_cancel_outcome(
                                 self,
                                 &mut metrics_guard,

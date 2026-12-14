@@ -89,7 +89,7 @@ use net_sdk::org::{
 // `*ClientStreamCall` / `*DuplexCall` wrap). See `rpc-ffi/src/handles.rs`.
 use net_rpc::{
     spawn_handler_thread, ClientStreamCallHandleC, DuplexCallHandleC, RpcRequestStreamHandleC,
-    RpcResponseSinkHandleC, RpcStreamHandleC,
+    RpcResponseSinkHandleC, RpcStreamHandleC, ThreadOwned,
 };
 // SSDK S4c — the subnet AUTHORITY surface rides libnet_org (it already
 // depends on net-sdk; the base libnet FFI lives inside the `net` crate
@@ -1579,15 +1579,14 @@ async fn org_streaming_dispatch(
     };
     // The per-call sink handle lives for the dispatcher call only; Rust
     // frees it here (the Go side MUST NOT `_free` it).
-    let sink_handle = Box::into_raw(Box::new(RpcResponseSinkHandleC::new(responses)));
-    // `*mut T` is not `Send` — smuggle the address through the closure as a
-    // `usize` (the pattern `rpc-ffi`'s shape bridges use).
-    let sink_addr = sink_handle as usize;
+    // Owned by the closure: freed after the dispatcher returns, or on drop
+    // if the handler thread never starts (bug audit 2026-11-14 GOFFI-04).
+    let sink_owned = ThreadOwned::new(RpcResponseSinkHandleC::new(responses));
 
     let join = tokio::time::timeout(
         timeout,
         spawn_handler_thread(move || -> Result<(), String> {
-            let sink_handle = sink_addr as *mut RpcResponseSinkHandleC;
+            let sink_handle = sink_owned.as_ptr();
             let mut err_ptr: *mut c_char = std::ptr::null_mut();
             let code = unsafe {
                 dispatcher(
@@ -1601,7 +1600,7 @@ async fn org_streaming_dispatch(
             };
             // Dropping the sink handle closes the response mpsc — the fold's
             // pump drains any final chunks then emits the terminal frame.
-            unsafe { drop(Box::from_raw(sink_handle)) };
+            drop(sink_owned);
             if code == NET_ORG_OK {
                 Ok(())
             } else {
@@ -1638,13 +1637,13 @@ async fn org_client_streaming_dispatch(
             "net_org_set_client_streaming_handler_dispatcher never called".into(),
         ));
     };
-    let stream_handle = Box::into_raw(Box::new(RpcRequestStreamHandleC::new(requests)));
-    let stream_addr = stream_handle as usize;
+    // Owned by the closure (GOFFI-04).
+    let stream_owned = ThreadOwned::new(RpcRequestStreamHandleC::new(requests));
 
     let join = tokio::time::timeout(
         timeout,
         spawn_handler_thread(move || -> Result<Vec<u8>, String> {
-            let stream_handle = stream_addr as *mut RpcRequestStreamHandleC;
+            let stream_handle = stream_owned.as_ptr();
             let mut resp_ptr: *mut u8 = std::ptr::null_mut();
             let mut resp_len: usize = 0;
             let mut err_ptr: *mut c_char = std::ptr::null_mut();
@@ -1660,7 +1659,7 @@ async fn org_client_streaming_dispatch(
             };
             // Free the per-call request-stream handle. Dropping any
             // unconsumed stream is the fold's CANCEL business, not ours.
-            unsafe { drop(Box::from_raw(stream_handle)) };
+            drop(stream_owned);
             if code == NET_ORG_OK {
                 if resp_ptr.is_null() {
                     return Ok(Vec::new());
@@ -1711,16 +1710,15 @@ async fn org_duplex_dispatch(
             "net_org_set_duplex_handler_dispatcher never called".into(),
         ));
     };
-    let stream_handle = Box::into_raw(Box::new(RpcRequestStreamHandleC::new(requests)));
-    let sink_handle = Box::into_raw(Box::new(RpcResponseSinkHandleC::new(responses)));
-    let stream_addr = stream_handle as usize;
-    let sink_addr = sink_handle as usize;
+    // Owned by the closure (GOFFI-04).
+    let stream_owned = ThreadOwned::new(RpcRequestStreamHandleC::new(requests));
+    let sink_owned = ThreadOwned::new(RpcResponseSinkHandleC::new(responses));
 
     let join = tokio::time::timeout(
         timeout,
         spawn_handler_thread(move || -> Result<(), String> {
-            let stream_handle = stream_addr as *mut RpcRequestStreamHandleC;
-            let sink_handle = sink_addr as *mut RpcResponseSinkHandleC;
+            let stream_handle = stream_owned.as_ptr();
+            let sink_handle = sink_owned.as_ptr();
             let mut err_ptr: *mut c_char = std::ptr::null_mut();
             let code = unsafe {
                 dispatcher(
@@ -1731,8 +1729,8 @@ async fn org_duplex_dispatch(
                     &mut err_ptr,
                 )
             };
-            unsafe { drop(Box::from_raw(stream_handle)) };
-            unsafe { drop(Box::from_raw(sink_handle)) };
+            drop(stream_owned);
+            drop(sink_owned);
             if code == NET_ORG_OK {
                 Ok(())
             } else {

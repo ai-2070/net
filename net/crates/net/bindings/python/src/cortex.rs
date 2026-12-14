@@ -1189,13 +1189,7 @@ impl PyRedexTailIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core watch behind
-        // it) alive. Drop it now; a pending read holds the lock and clears it
-        // itself once it sees the shutdown.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
     }
 }
 
@@ -1424,13 +1418,7 @@ impl PyAsyncRedexTailIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core watch behind
-        // it) alive. Drop it now; a pending read holds the lock and clears it
-        // itself once it sees the shutdown.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
     }
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1975,13 +1963,19 @@ impl PyTaskWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core watch behind
-        // it) alive. Drop it now; a pending read holds the lock and clears it
-        // itself once it sees the shutdown.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
+    }
+}
+
+/// Drop a watch iterator's stored stream on `close()` when no read holds it
+/// (TVIEW-02). `close()` only flagged and notified: a pending read clears the
+/// stream itself when woken, but an idle iterator kept it, and with it the
+/// core watch's receiver, its worker and its materialized results, which went
+/// on filtering and queueing until the object was destroyed. A read in flight
+/// holds the lock, sees the flag and clears the stream itself.
+fn release_idle_stream<T>(stream: &TokioMutex<Option<T>>) {
+    if let Ok(mut held) = stream.try_lock() {
+        *held = None;
     }
 }
 
@@ -2574,13 +2568,7 @@ impl PyMemoryWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core watch behind
-        // it) alive. Drop it now; a pending read holds the lock and clears it
-        // itself once it sees the shutdown.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
     }
 }
 
@@ -3223,13 +3211,7 @@ impl PyAsyncMemoryWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core watch behind
-        // it) alive. Drop it now; a pending read holds the lock and clears it
-        // itself once it sees the shutdown.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
     }
 
     /// Async alias for :meth:`close` so users can write
@@ -3613,13 +3595,7 @@ impl PyAsyncTaskWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core watch behind
-        // it) alive. Drop it now; a pending read holds the lock and clears it
-        // itself once it sees the shutdown.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
     }
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -3781,13 +3757,7 @@ impl PyAsyncToolWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
-        // With no read in flight nothing would observe the shutdown, and a
-        // retained iterator would keep the stream (and the core watch behind
-        // it) alive. Drop it now; a pending read holds the lock and clears it
-        // itself once it sees the shutdown.
-        if let Ok(mut stream) = self.inner.stream.try_lock() {
-            *stream = None;
-        }
+        release_idle_stream(&self.inner.stream);
     }
 
     /// Async alias for :meth:`close` so users can write

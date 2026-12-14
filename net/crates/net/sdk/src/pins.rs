@@ -638,6 +638,39 @@ enum WatchSignal {
     Backend,
 }
 
+/// What one watcher event means for the subscription.
+///
+/// - The watched directory itself removed or renamed away ends it
+///   (PSTORE-02). Linux reports that as a SUCCESSFUL event naming the
+///   directory, then drops the watch; filtered by the store's filename, it
+///   was discarded, nothing watched the replacement directory, and `next()`
+///   waited forever instead of returning `None`.
+/// - A read-only access is not a change (PSTORE-01). Linux reports every
+///   open of the store, including the watcher's own reload, so treating it
+///   as dirty fed each reload back into the next, without end. A close after
+///   writing still counts.
+/// - Any other event that names the store file (or carries no path, which
+///   some backends emit for directory-level changes) may be a change.
+#[cfg(feature = "pin-watch")]
+fn classify_event(
+    event: &notify::Event,
+    dir: &std::path::Path,
+    want: Option<&std::ffi::OsStr>,
+) -> Option<WatchSignal> {
+    use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
+    let names_dir = event.paths.iter().any(|p| p == dir);
+    match event.kind {
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) if names_dir => {
+            return Some(WatchSignal::Backend);
+        }
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+        EventKind::Access(_) => return None,
+        _ => {}
+    }
+    let touches = event.paths.is_empty() || event.paths.iter().any(|p| p.file_name() == want);
+    touches.then_some(WatchSignal::Dirty)
+}
+
 /// A live subscription to approved-pin changes in the machine-shared store.
 ///
 /// Backed by an OS file watcher over the store's directory (**not** polling),
@@ -756,15 +789,12 @@ impl PinStore {
         let want = path.file_name().map(|n| n.to_os_string());
 
         let (tx, dirty_rx) = tokio::sync::mpsc::unbounded_channel();
+        let watched_dir = dir.clone();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             match res {
                 Ok(event) => {
-                    // Fire on any event that names the store file (or carries no
-                    // path, which some backends emit for directory-level changes).
-                    let touches = event.paths.is_empty()
-                        || event.paths.iter().any(|p| p.file_name() == want.as_deref());
-                    if touches {
-                        let _ = tx.send(WatchSignal::Dirty);
+                    if let Some(signal) = classify_event(&event, &watched_dir, want.as_deref()) {
+                        let _ = tx.send(signal);
                     }
                 }
                 // A backend error can mean the watch has stopped delivering events
@@ -843,6 +873,65 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["p/b", "p/m", "p/y"],
         );
+    }
+
+    /// PSTORE-01 / PSTORE-02, as Linux's inotify backend reports them (so the
+    /// verdicts hold on every workstation, not just a Linux one).
+    #[cfg(feature = "pin-watch")]
+    #[test]
+    fn watcher_events_are_classified_by_what_they_mean() {
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind, ModifyKind, RemoveKind,
+        };
+        let dir = std::path::Path::new("/store");
+        let file = dir.join("pins.json");
+        let want = Some(std::ffi::OsStr::new("pins.json"));
+        let on = |kind: EventKind, path: &std::path::Path| {
+            classify_event(
+                &notify::Event::new(kind).add_path(path.to_path_buf()),
+                dir,
+                want,
+            )
+        };
+        // PSTORE-01: opening (or reading) the store is not a change; the
+        // watcher's own reload must not re-trigger it.
+        assert!(on(EventKind::Access(AccessKind::Open(AccessMode::Any)), &file).is_none());
+        assert!(on(EventKind::Access(AccessKind::Read), &file).is_none());
+        assert!(on(
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            &file
+        )
+        .is_none());
+        // Mutations still are.
+        for kind in [
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Create(CreateKind::File),
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        ] {
+            assert!(
+                matches!(on(kind, &file), Some(WatchSignal::Dirty)),
+                "{kind:?}"
+            );
+        }
+        // PSTORE-02: the watched directory removed or renamed away ends the
+        // subscription.
+        assert!(matches!(
+            on(EventKind::Remove(RemoveKind::Folder), dir),
+            Some(WatchSignal::Backend)
+        ));
+        assert!(matches!(
+            on(
+                EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any)),
+                dir
+            ),
+            Some(WatchSignal::Backend)
+        ));
+        // Another file in the directory is neither.
+        assert!(on(
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            &dir.join("other.json")
+        )
+        .is_none());
     }
 
     #[cfg(feature = "pin-watch")]

@@ -1270,3 +1270,58 @@ async fn test_regression_single_buffer_ingest_matches_legacy_two_buffer_layout()
          the legacy two-buffer path"
     );
 }
+
+/// CTX-04: a persistent restore from another store's snapshot published
+/// the incoming checkpoint before it decoded the embedded state. A valid
+/// envelope around corrupt state replaced the checkpoint and then failed,
+/// and every later ordinary open failed on it although the destination
+/// log was healthy. A refused restore leaves the store as it was.
+#[cfg(feature = "redex-disk")]
+#[tokio::test]
+async fn a_restore_of_corrupt_state_leaves_the_checkpoint_as_it_was() {
+    let mut base = std::env::temp_dir();
+    base.push(format!(
+        "cortex_tasks_corrupt_restore_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let cfg = RedexFileConfig::default().with_persistent(true);
+
+    {
+        let redex = Redex::new().with_persistent_dir(&base);
+        let tasks = TasksAdapter::open_with_config(&redex, ORIGIN, cfg.clone())
+            .await
+            .unwrap();
+        let seq = tasks.create(1, "healthy", 100).unwrap();
+        tasks.wait_for_seq(seq).await.unwrap();
+        tasks.close().unwrap();
+    }
+
+    // A well-formed snapshot envelope `(app_seq, inner)` whose embedded
+    // state is garbage.
+    let corrupt = postcard::to_allocvec(&(7u64, vec![0xFFu8; 32])).unwrap();
+    {
+        let redex = Redex::new().with_persistent_dir(&base);
+        let restored = TasksAdapter::open_from_snapshot_with_config(
+            &redex,
+            ORIGIN,
+            cfg.clone(),
+            &corrupt,
+            None,
+        )
+        .await;
+        assert!(restored.is_err(), "corrupt embedded state is refused");
+    }
+
+    let redex = Redex::new().with_persistent_dir(&base);
+    let tasks = TasksAdapter::open_with_config(&redex, ORIGIN, cfg)
+        .await
+        .expect("an ordinary open still succeeds after the refused restore");
+    tasks.wait_for_seq(0).await.unwrap();
+    assert_eq!(tasks.state().read().len(), 1);
+    let _ = std::fs::remove_dir_all(&base);
+}

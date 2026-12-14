@@ -453,3 +453,176 @@ def test_async_netmesh_shares_handshake_with_sync_netmesh(mesh_pair) -> None:
     # node_id getters also pass through.
     assert amesh_a.node_id == a.node_id
     assert amesh_b.node_id == b.node_id
+
+
+# ---------------------------------------------------------------------------
+# Bug audit 2026-11-14: async RPC handle lifecycle (BIND-01/02/03).
+# ---------------------------------------------------------------------------
+
+
+def _connected_pair(next_port):
+    """`mesh_pair` without the fixture: the caller owns both meshes, so a
+    test can release one of them."""
+    import threading
+    import time
+
+    def _mesh():
+        return NetMesh(
+            bind_addr=next_port(),
+            psk="42" * 32,
+            heartbeat_interval_ms=200,
+            permissive_channels=True,
+        )
+
+    a, b = _mesh(), _mesh()
+    t = threading.Thread(target=lambda: b.accept(a.node_id), daemon=True)
+    t.start()
+    time.sleep(0.05)
+    a.connect(b.local_addr, b.public_key, b.node_id)
+    t.join(timeout=5)
+    assert not t.is_alive(), "handshake did not finish"
+    a.start()
+    b.start()
+    return a, b
+
+
+def test_an_async_stream_keeps_its_mesh_reactor_alive(next_port) -> None:
+    """BIND-01: an opened async stream held only the node, not the mesh's
+    runtime. Released by its helper with the NetMesh and AsyncMeshRpc that
+    opened it, the last runtime owner went away and took the socket
+    reactor with it: the stream never saw the chunk the server sent."""
+    import gc
+    import time as _time
+
+    holder: dict = {}
+    # No local name for the caller's mesh: only `holder` refers to it.
+    holder["a"], b = _connected_pair(next_port)
+    srv = MeshRpc(b)
+
+    def _late(_req: bytes, sink) -> None:
+        _time.sleep(0.5)
+        sink.send(b"late")
+
+    h = srv.serve_streaming("outlive", _late, 60_000)
+
+    async def _open():
+        acli = AsyncMeshRpc(holder.pop("a"))
+        await asyncio.sleep(0.5)
+        return await acli.call_streaming(b.node_id, "outlive", b"go")
+
+    async def _run() -> bytes:
+        stream = await _open()
+        gc.collect()  # the NetMesh and AsyncMeshRpc are gone now
+        return await asyncio.wait_for(stream.__anext__(), timeout=5.0)
+
+    try:
+        assert asyncio.run(_run()) == b"late"
+    finally:
+        h.close()
+        b.shutdown()
+
+
+def test_close_wakes_a_pending_async_pull(mesh_pair) -> None:
+    """BIND-02: `close()` only set a flag and tried the lock a parked pull
+    held. The pull stayed parked until the server answered, and could
+    return that late chunk after the close."""
+    import time as _time
+
+    a, b = mesh_pair
+    srv = MeshRpc(b)
+
+    def _slow(_req: bytes, sink) -> None:
+        _time.sleep(3.0)
+        sink.send(b"after-close")
+
+    h = srv.serve_streaming("close-wakes", _slow, 60_000)
+
+    async def _run() -> float:
+        acli = AsyncMeshRpc(a)
+        await asyncio.sleep(0.5)
+        stream = await acli.call_streaming(b.node_id, "close-wakes", b"go")
+        pull = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.3)
+        started = _time.monotonic()
+        stream.close()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pull, timeout=2.0)
+        return _time.monotonic() - started
+
+    try:
+        assert asyncio.run(_run()) < 2.0
+    finally:
+        h.close()
+
+
+def test_close_wakes_a_pending_async_duplex_pull(mesh_pair) -> None:
+    """BIND-02 on the duplex shape and its split stream half."""
+
+    a, b = mesh_pair
+    srv = MeshRpc(b)
+
+    def _silent(stream, _sink) -> None:
+        for _ in stream:
+            pass
+
+    h = srv.serve_duplex("close-wakes-dx", _silent, 60_000)
+
+    async def _run() -> None:
+        acli = AsyncMeshRpc(a)
+        await asyncio.sleep(0.5)
+        call = await acli.call_duplex(b.node_id, "close-wakes-dx")
+        await call.send(b"go")
+        pull = asyncio.ensure_future(call.__anext__())
+        await asyncio.sleep(0.3)
+        call.close()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pull, timeout=2.0)
+
+        call = await acli.call_duplex(b.node_id, "close-wakes-dx")
+        await call.send(b"go")
+        sink, stream = call.into_split()
+        pull = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.3)
+        stream.close()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pull, timeout=2.0)
+        sink.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        h.close()
+
+
+def test_grant_on_an_async_stream_from_the_asyncio_thread(mesh_pair) -> None:
+    """BIND-03: `AsyncRpcStream.grant` called the core grant on the asyncio
+    thread with no Tokio runtime entered; the grant's publish is a
+    `tokio::spawn`, so it panicked instead of publishing credit."""
+    import time as _time
+
+    a, b = mesh_pair
+    srv = MeshRpc(b)
+
+    def _two(_req: bytes, sink) -> None:
+        sink.send(b"1")
+        sink.send(b"2")
+        _time.sleep(0.5)
+
+    h = srv.serve_streaming("grant-entry", _two, 60_000)
+
+    async def _run() -> list:
+        acli = AsyncMeshRpc(a)
+        await asyncio.sleep(0.5)
+        stream = await acli.call_streaming(
+            b.node_id, "grant-entry", b"go", {"stream_window_initial": 1}
+        )
+        assert stream.flow_controlled()
+        stream.grant(1)  # idle stream, ordinary asyncio thread
+        out = [await asyncio.wait_for(stream.__anext__(), timeout=3.0)]
+        out.append(await asyncio.wait_for(stream.__anext__(), timeout=3.0))
+        return out
+
+    try:
+        assert asyncio.run(_run()) == [b"1", b"2"]
+    finally:
+        h.close()

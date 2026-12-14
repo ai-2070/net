@@ -2781,11 +2781,11 @@ struct DispatchCtx {
     /// field doc on `MeshNode`.
     consumer_grant_audiences:
         Arc<arc_swap::ArcSwap<super::behavior::org_grant_registry::ConsumerGrantSnapshot>>,
-    /// Optional replication inbound router. See the matching
-    /// field doc on `MeshNode`.
+    /// The replication inbound routers, one per replicated `Redex` on
+    /// this mesh. See the matching field doc on `MeshNode`.
     #[cfg(feature = "redex")]
     replication_inbound_router:
-        Arc<parking_lot::RwLock<Option<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
+        Arc<parking_lot::RwLock<Vec<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
     /// Optional MeshDB inbound router. See the matching field doc
     /// on `MeshNode`. Same `parking_lot::RwLock<Option<Arc<dyn ...>>>`
     /// shape as the replication router; the hot path takes a
@@ -10912,9 +10912,9 @@ impl std::error::Error for SensingLeaseReleaseRefused {
 
 /// Why [`MeshNode::try_start`] started nothing.
 ///
-/// Every variant is retryable: the node is left stopped, exactly as
-/// before the call, and a later `try_start` proceeds normally once the
-/// condition clears.
+/// The node is left stopped, exactly as before the call.
+/// [`Self::AcceptInFlight`] is retryable: a later `try_start` proceeds
+/// normally once the condition clears. [`Self::ShutDown`] is terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StartRefused {
@@ -10922,6 +10922,9 @@ pub enum StartRefused {
     /// would race the responder for the peer's first handshake message,
     /// so the start was rolled back. Retry after the `accept()` returns.
     AcceptInFlight,
+    /// The node has been shut down (or a shutdown is under way). A
+    /// shut-down node never starts again, so this one is NOT retryable.
+    ShutDown,
 }
 
 impl std::fmt::Display for StartRefused {
@@ -10931,6 +10934,7 @@ impl std::fmt::Display for StartRefused {
                 "start refused: an accept() is in flight; nothing was started \
                  (retry once accept() returns)",
             ),
+            Self::ShutDown => f.write_str("start refused: the node has been shut down"),
         }
     }
 }
@@ -10946,6 +10950,8 @@ enum StartTransition {
     AlreadyStarted,
     /// Rolled back: an `accept()` is in flight.
     RefusedAcceptInFlight,
+    /// Refused: the node is shut down.
+    RefusedShutDown,
 }
 
 /// Everything Phase 1 decided that Phase 2 must still put on the wire.
@@ -15021,15 +15027,17 @@ pub struct MeshNode {
     /// tags that `announce_capabilities_with` overlays at broadcast
     /// time. `None` until the first `announce_*` call.
     user_caps: Arc<parking_lot::RwLock<Option<CapabilitySet>>>,
-    /// Optional per-node replication inbound router. `Redex`
-    /// installs one of these via [`Self::set_replication_inbound_router`]
-    /// when the first replicated channel opens; subsequent
-    /// `SUBPROTOCOL_REDEX` inbound frames route through it to
-    /// the right per-channel runtime task. `None` when no
-    /// replicated channels exist on this node; in that case
-    /// inbound `SUBPROTOCOL_REDEX` frames are dropped (the
-    /// substrate ignores them rather than spawning per-channel
-    /// state on demand).
+    /// The replication inbound routers (REPL-04). Each replicated
+    /// `Redex` sharing this mesh adds its own with
+    /// [`Self::add_replication_inbound_router`] when replication is
+    /// enabled and removes exactly that one with
+    /// [`Self::remove_replication_inbound_router`] when its wiring
+    /// drops; [`Self::set_replication_inbound_router`] replaces them
+    /// all. An inbound `SUBPROTOCOL_REDEX` frame goes to the first
+    /// router that owns its channel, and only to it. Empty when no
+    /// replicated channels exist on this node; inbound frames are then
+    /// dropped (the substrate ignores them rather than spawning
+    /// per-channel state on demand).
     ///
     /// `parking_lot::RwLock` (rather than `ArcSwapOption`) — the
     /// `dyn ReplicationInboundRouter` trait object behind the
@@ -15039,7 +15047,7 @@ pub struct MeshNode {
     /// + uncontended reads keep this in single-digit-nanoseconds.
     #[cfg(feature = "redex")]
     replication_inbound_router:
-        Arc<parking_lot::RwLock<Option<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
+        Arc<parking_lot::RwLock<Vec<Arc<dyn super::redex::ReplicationInboundRouter>>>>,
     /// Optional MeshDB inbound router. The MeshDB transport
     /// installs one of these via [`Self::set_meshdb_inbound_router`]
     /// to receive `SUBPROTOCOL_MESHDB` frames (both inbound
@@ -15314,6 +15322,17 @@ pub struct MeshNode {
     /// but it made every shutdown-ordering witness racy. It is only ever held
     /// across a `Vec` push or a `mem::take`, never across an await.
     tasks: Arc<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
+    /// Orders a start against shutdown. `start_inner` holds it across its
+    /// shutdown check, the router start, every spawn and the handle
+    /// publication; `shutdown` raises its flag under it. So a start either
+    /// publishes everything before the flag rises (and shutdown stops the
+    /// router and drains those handles), or sees the flag and starts
+    /// nothing. Without it a start that began on a live node could resume
+    /// after shutdown had stopped the router and drained the tasks, set the
+    /// router running again and publish tasks nobody would join (bug audit
+    /// 2026-11-14 FABI-02). A sync lock, never held across an await; taken
+    /// before `tasks` (and the routing slot), never after.
+    lifecycle_mu: parking_lot::Mutex<()>,
     /// Shutdown flag
     shutdown: Arc<AtomicBool>,
     /// Shutdown notifier
@@ -16887,7 +16906,7 @@ impl MeshNode {
             local_emission: Arc::new(ArcSwapOption::empty()),
             user_caps: Arc::new(parking_lot::RwLock::new(None)),
             #[cfg(feature = "redex")]
-            replication_inbound_router: Arc::new(parking_lot::RwLock::new(None)),
+            replication_inbound_router: Arc::new(parking_lot::RwLock::new(Vec::new())),
             #[cfg(feature = "meshdb")]
             meshdb_inbound_router: Arc::new(parking_lot::RwLock::new(None)),
             fold_router,
@@ -16941,6 +16960,7 @@ impl MeshNode {
             unregistered_warned: Arc::new(AtomicBool::new(false)),
             auth_failures: Arc::new(DashMap::new()),
             tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            lifecycle_mu: parking_lot::Mutex::new(()),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             pending_stream_grants: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -24246,6 +24266,14 @@ impl MeshNode {
         self.migration_handler.store(None);
     }
 
+    /// **Test-only.** The migration handler currently installed, so a test
+    /// can tell one instance from another (SUBP-02).
+    #[cfg(feature = "fixtures")]
+    #[doc(hidden)]
+    pub fn installed_migration_handler(&self) -> Option<Arc<MigrationSubprotocolHandler>> {
+        self.migration_handler.load_full()
+    }
+
     /// OA-1: install the node's persisted org revocation store so
     /// announcement ingest floor-checks owner certificates.
     /// MONOTONIC (review-8 §4) and lifecycle-coherent (review-9):
@@ -28790,6 +28818,9 @@ impl MeshNode {
     /// [`StartRefused::AcceptInFlight`] means nothing was started
     /// because an `accept()` is mid-handshake. The refusal is
     /// retryable: call again once that `accept()` returns.
+    /// [`StartRefused::ShutDown`] means the node was shut down (or a
+    /// shutdown was under way); nothing was started, and nothing ever
+    /// will be.
     pub fn try_start(self: &Arc<Self>) -> Result<(), StartRefused> {
         // Store the weak BEFORE the loops below are spawned — the
         // re-announce and change-announcer tasks read this holder each
@@ -28814,6 +28845,7 @@ impl MeshNode {
         match transition {
             StartTransition::Started | StartTransition::AlreadyStarted => Ok(()),
             StartTransition::RefusedAcceptInFlight => Err(StartRefused::AcceptInFlight),
+            StartTransition::RefusedShutDown => Err(StartRefused::ShutDown),
         }
     }
 
@@ -28826,6 +28858,11 @@ impl MeshNode {
     /// in-flight `accept()`.
     fn start_inner(&self) -> StartTransition {
         use std::sync::atomic::Ordering as AtOrd;
+        // Held to the end of this function: see `lifecycle_mu` (FABI-02).
+        let _lifecycle = self.lifecycle_mu.lock();
+        if self.shutdown.load(AtOrd::Acquire) {
+            return StartTransition::RefusedShutDown;
+        }
         if self.started.swap(true, AtOrd::SeqCst) {
             return StartTransition::AlreadyStarted;
         }
@@ -35180,22 +35217,26 @@ impl MeshNode {
         }
 
         // Replication: per-channel runtime tasks own the
-        // per-channel state. The router (installed by `Redex`
-        // via `MeshNode::set_replication_inbound_router`) maps
-        // `ChannelId → ReplicationRuntimeHandle` and dispatches
-        // each decoded `Inbound::*` synchronously. `None` router
-        // = no replicated channels on this node = drop.
+        // per-channel state. Each router (one per replicated `Redex`,
+        // added via `MeshNode::add_replication_inbound_router`) maps
+        // `ChannelId → ReplicationRuntimeHandle`; each decoded
+        // `Inbound::*` goes synchronously to the first router that
+        // owns its channel. No routers = no replicated channels on
+        // this node = drop.
         #[cfg(feature = "redex")]
         if parsed.header.subprotocol_id == super::redex::SUBPROTOCOL_REDEX {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             if events.is_empty() {
                 return;
             }
-            let router_guard = ctx.replication_inbound_router.read();
-            let Some(router) = router_guard.as_ref() else {
+            let routers = ctx.replication_inbound_router.read();
+            if routers.is_empty() {
                 // No replicated channels — drop silently.
                 return;
-            };
+            }
+            // One router per replicated `Redex` on this mesh (REPL-04);
+            // a frame goes to its channel's owner and no further.
+            let router = ReplicationRouterSet(&routers);
             // R-25: reject sentinel-zero from_node — `NodeId == 0`
             // is a valid id (MeshNodeConfig::new accepts the
             // [0u8; 32] PSK), so a caller that defaulted to `0`
@@ -35205,7 +35246,7 @@ impl MeshNode {
                 return;
             }
             for payload in events {
-                Self::dispatch_replication_payload(&payload, from_node, router.as_ref());
+                Self::dispatch_replication_payload(&payload, from_node, &router);
             }
             return;
         }
@@ -38969,6 +39010,29 @@ impl MeshNode {
         &self,
     ) -> &Arc<crate::adapter::net::cancel_registry::CancelRegistry> {
         &self.cancel_registry
+    }
+
+    /// A future that resolves once `token` is cancelled with
+    /// [`Self::cancel`]; never, for `token == 0`. A cancel that landed
+    /// before the first poll resolves it at once.
+    ///
+    /// For an operation that runs several calls under ONE caller token,
+    /// such as a hedged call. The registry wakes a single waiter per token,
+    /// so the token cannot be cloned into every child call: one child would
+    /// take the cancel and the others would run on. Instead the operation
+    /// awaits this, gives its children no token, and drops them when it
+    /// resolves (each dropped call sends its wire CANCEL). The token's
+    /// registry entry is released when the future is dropped.
+    #[cfg(feature = "cortex")]
+    pub fn cancelled(&self, token: u64) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let registry = Arc::clone(&self.cancel_registry);
+        async move {
+            if token == 0 {
+                return std::future::pending().await;
+            }
+            let _lease = crate::adapter::net::cancel_registry::CancelLease::new(&registry, token);
+            registry.register_notify(token).notified().await;
+        }
     }
 
     /// Number of in-flight calls currently registered with the
@@ -52706,7 +52770,8 @@ impl MeshNode {
     /// fetches (the `SUBPROTOCOL_BLOB_TRANSFER` control branch + the
     /// transfer-stream data divert route to the engine) and can issue
     /// them via [`Self::transfer_fetch_chunk`]. Idempotent — re-install
-    /// replaces the engine.
+    /// replaces the engine, and the replacement takes over the fetches in
+    /// flight on the engine it replaces.
     ///
     /// Returns the installed engine handle — the same one stored on the
     /// node — so callers (e.g. the `blob.transfers` RPC install) can serve
@@ -52715,10 +52780,15 @@ impl MeshNode {
         self: &Arc<Self>,
         adapter: Arc<super::dataforts::blob::MeshBlobAdapter>,
     ) -> Arc<super::dataforts::blob::transfer::BlobTransferEngine> {
-        let engine = Arc::new(super::dataforts::blob::transfer::BlobTransferEngine::new(
-            self, adapter,
-        ));
-        *self.blob_transfer_engine.write() = Some(engine.clone());
+        use super::dataforts::blob::transfer::BlobTransferEngine;
+        let mut slot = self.blob_transfer_engine.write();
+        // A replacement takes over the fetches still waiting on the engine
+        // it replaces, so their replies still land (FABI-01).
+        let engine = Arc::new(match slot.as_ref() {
+            Some(previous) => BlobTransferEngine::replacing(self, adapter, previous),
+            None => BlobTransferEngine::new(self, adapter),
+        });
+        *slot = Some(engine.clone());
         engine
     }
 
@@ -52952,21 +53022,58 @@ impl MeshNode {
 
 #[cfg(feature = "net")]
 impl MeshNode {
-    /// Install (or replace) the `SUBPROTOCOL_REDEX` inbound
-    /// router. Used by `Redex` to register a per-node router
-    /// that owns the per-channel runtime registry; the mesh
-    /// dispatch hot-path consults this router on every inbound
-    /// `SUBPROTOCOL_REDEX` frame.
-    ///
-    /// Passing `None` un-installs the router — every subsequent
-    /// inbound replication frame is dropped silently until a new
-    /// router is installed.
+    /// Replace every `SUBPROTOCOL_REDEX` inbound router with `router`
+    /// (or none). Prefer [`Self::add_replication_inbound_router`]: two
+    /// replicated managers sharing this mesh each own their channels, and
+    /// a replace drops the other's (REPL-04).
     #[cfg(feature = "redex")]
     pub fn set_replication_inbound_router(
         &self,
         router: Option<Arc<dyn super::redex::ReplicationInboundRouter>>,
     ) {
-        *self.replication_inbound_router.write() = router;
+        *self.replication_inbound_router.write() = router.into_iter().collect();
+    }
+
+    /// Add a `SUBPROTOCOL_REDEX` inbound router beside any already
+    /// installed (REPL-04). Each inbound frame goes to the first router,
+    /// in the order added, that [owns](super::redex::ReplicationInboundRouter::owns)
+    /// its channel, and only to it. Adding the same router twice is a
+    /// no-op.
+    #[cfg(feature = "redex")]
+    pub fn add_replication_inbound_router(
+        &self,
+        router: Arc<dyn super::redex::ReplicationInboundRouter>,
+    ) {
+        let mut routers = self.replication_inbound_router.write();
+        if !routers.iter().any(|r| same_router(r, &router)) {
+            routers.push(router);
+        }
+    }
+
+    /// Test seam (REPL-04): offer one inbound replication event to the
+    /// installed routers exactly as the dispatch path does.
+    #[cfg(all(test, feature = "redex"))]
+    pub(crate) fn test_route_replication(
+        &self,
+        channel_id: super::redex::ChannelId,
+        inbound: super::redex::Inbound,
+    ) -> Result<(), super::redex::Inbound> {
+        use super::redex::ReplicationInboundRouter as _;
+        let routers = self.replication_inbound_router.read();
+        ReplicationRouterSet(&routers).try_route(channel_id, inbound)
+    }
+
+    /// Remove exactly `router` (by identity), leaving every other router
+    /// installed. Returns whether it was installed.
+    #[cfg(feature = "redex")]
+    pub fn remove_replication_inbound_router(
+        &self,
+        router: &Arc<dyn super::redex::ReplicationInboundRouter>,
+    ) -> bool {
+        let mut routers = self.replication_inbound_router.write();
+        let before = routers.len();
+        routers.retain(|r| !same_router(r, router));
+        routers.len() != before
     }
 
     /// Install (or replace) the `SUBPROTOCOL_MESHDB` inbound
@@ -58178,7 +58285,13 @@ impl Adapter for MeshNode {
     }
 
     async fn shutdown(&self) -> Result<(), AdapterError> {
-        self.shutdown.store(true, Ordering::Release);
+        // Under `lifecycle_mu`, so a start in progress finishes publishing
+        // before the flag rises (and its router and tasks are stopped and
+        // drained below), and every later start sees it (FABI-02).
+        {
+            let _lifecycle = self.lifecycle_mu.lock();
+            self.shutdown.store(true, Ordering::Release);
+        }
         // Q3/C9 (org-streaming slice 1.4): node shutdown retires every
         // live protected call of this node — typed
         // `ServeHandleDropped` — before the task drain.
@@ -58346,6 +58459,11 @@ impl Adapter for MeshNode {
             next_id: last_id,
             has_more,
         })
+    }
+
+    /// The inbound queues pop what they return.
+    fn consumes_on_poll(&self) -> bool {
+        true
     }
 
     fn name(&self) -> &'static str {
@@ -73543,6 +73661,30 @@ mod lifecycle_regression_tests {
         );
     }
 
+    /// Bug audit 2026-11-14 FABI-02: start never looked at the shutdown
+    /// flag, and nothing ordered it against shutdown's drain. A start that
+    /// ran after (or resumed after) a completed shutdown set the router
+    /// running again and published tasks nobody would join, and the router
+    /// loop watches its own running flag, not the node's shutdown. Now
+    /// start and shutdown serialize on `lifecycle_mu`, and a start that
+    /// finds the node shut down starts nothing.
+    #[tokio::test]
+    async fn a_start_after_shutdown_cannot_resurrect_router_work() {
+        let node = node().await;
+        crate::adapter::Adapter::shutdown(&*node)
+            .await
+            .expect("shutdown");
+        assert_eq!(node.try_start(), Err(StartRefused::ShutDown));
+        assert!(
+            !node.router.is_running(),
+            "a start after shutdown must not set the router running"
+        );
+        assert!(
+            node.tasks.lock().is_empty(),
+            "a start after shutdown must not publish tasks nobody joins"
+        );
+    }
+
     /// The identity-proof leg registers a pending nonce and awaits a
     /// reply. Every await in it is a cancellation point, and the
     /// removals used to sit on the exit paths — so a caller that
@@ -75695,6 +75837,42 @@ impl super::behavior::gang::QuorumTransport for MeshNode {
                     .await;
             }
         });
+    }
+}
+
+/// Router identity: the same allocation, whatever vtable the `Arc` carries.
+#[cfg(feature = "redex")]
+fn same_router(
+    a: &Arc<dyn super::redex::ReplicationInboundRouter>,
+    b: &Arc<dyn super::redex::ReplicationInboundRouter>,
+) -> bool {
+    std::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
+}
+
+/// Every replication router installed on a mesh (REPL-04). An inbound
+/// frame goes to the first router that owns its channel, and that
+/// router's answer is final: a full or closed inbox is not a refusal, so
+/// the frame never falls through to another runtime opened on the same
+/// channel, which would split the channel's stream and slip its
+/// backpressure. A frame no router owns is refused.
+#[cfg(feature = "redex")]
+struct ReplicationRouterSet<'a>(&'a [Arc<dyn super::redex::ReplicationInboundRouter>]);
+
+#[cfg(feature = "redex")]
+impl super::redex::ReplicationInboundRouter for ReplicationRouterSet<'_> {
+    fn try_route(
+        &self,
+        channel_id: super::redex::ChannelId,
+        inbound: super::redex::Inbound,
+    ) -> Result<(), super::redex::Inbound> {
+        match self.0.iter().find(|router| router.owns(channel_id)) {
+            Some(owner) => owner.try_route(channel_id, inbound),
+            None => Err(inbound),
+        }
+    }
+
+    fn owns(&self, channel_id: super::redex::ChannelId) -> bool {
+        self.0.iter().any(|router| router.owns(channel_id))
     }
 }
 

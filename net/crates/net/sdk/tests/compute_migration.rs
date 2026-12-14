@@ -1689,3 +1689,271 @@ async fn every_cloned_waiter_sees_a_terminal_failure() {
         );
     }
 }
+
+/// MIG-03: a timed-out `wait_with_timeout` aborted the orchestrator record
+/// without recording why. That waiter returned its own `Err`, but a clone's
+/// plain `wait` then read "record gone + no recorded failure" as success for
+/// the same aborted operation. The timeout is recorded with the abort, as
+/// `cancel` does, so every waiter sees the failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timed_out_wait_fails_every_clone() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    // The target never answers, so the migration stays in flight.
+    source_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+
+    let identity = Identity::generate();
+    let handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn on source");
+    let mig = source_rt
+        .start_migration(
+            handle.origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+        )
+        .await
+        .expect("start_migration");
+
+    let timed = mig
+        .clone()
+        .wait_with_timeout(Duration::from_millis(200))
+        .await;
+    assert!(
+        matches!(
+            &timed,
+            Err(DaemonError::Migration(net_sdk::compute::MigrationError::StateFailed(message)))
+                if message.contains("timed out")
+        ),
+        "the timed wait must fail with its own timeout: {timed:?}"
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), mig.wait())
+        .await
+        .expect("wait returns promptly");
+    assert!(
+        outcome.is_err(),
+        "a clone must not report the timed-out migration as completed: {outcome:?}"
+    );
+}
+
+/// MIG-04: the NotReady retry loop checked its budget, then slept the
+/// whole backoff (500 ms, doubling to 16 s) and re-initiated without
+/// checking again, so a retry began after its budget had expired. With a
+/// 300 ms budget the first backoff alone outlasts it: the loop gives up at
+/// the budget, having launched no second attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_never_starts_after_its_budget() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    target_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+    target_rt.simulate_not_ready(true);
+
+    let identity = Identity::generate();
+    let origin_hash = identity.keypair().origin_hash();
+    let _handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .expect_migration("counter", origin_hash, DaemonHostConfig::default())
+        .expect("expect_migration");
+
+    let mig = source_rt
+        .start_migration_with(
+            origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+            MigrationOpts {
+                retry_not_ready: Some(Duration::from_millis(300)),
+                ..MigrationOpts::default()
+            },
+        )
+        .await
+        .expect("start_migration_with");
+    let err = mig
+        .wait_with_timeout(Duration::from_secs(5))
+        .await
+        .expect_err("must give up");
+    // The attempt count alone is the witness: a full 500 ms backoff past
+    // the 300 ms budget launched a second attempt. Wall-clock time would
+    // also count the first attempt's own latency, which load can stretch.
+    match err {
+        DaemonError::MigrationFailed(MigrationFailureReason::NotReadyTimeout { attempts }) => {
+            assert_eq!(attempts, 1, "no attempt may start after the budget");
+        }
+        other => panic!("expected NotReadyTimeout, got {other:?}"),
+    }
+}
+
+/// MIG-02: a retriable NotReady failure was consumed by the first waiter to
+/// see it, so that one waiter would own the retry. Every other clone then
+/// found "record gone + no recorded failure" during the owner's backoff and
+/// returned `Ok` for a migration that had failed and not yet been retried.
+/// Against a target that never becomes ready, every clone fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clone_waits_out_another_clones_retry() {
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    target_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+    target_rt.simulate_not_ready(true);
+
+    let identity = Identity::generate();
+    let origin_hash = identity.keypair().origin_hash();
+    let _handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .expect_migration("counter", origin_hash, DaemonHostConfig::default())
+        .expect("expect_migration");
+
+    let mig = source_rt
+        .start_migration_with(
+            origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+            MigrationOpts {
+                retry_not_ready: Some(Duration::from_millis(1_200)),
+                ..MigrationOpts::default()
+            },
+        )
+        .await
+        .expect("start_migration_with");
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let mig = mig.clone();
+            tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(10), mig.wait())
+                    .await
+                    .expect("wait returns")
+            })
+        })
+        .collect();
+    for (i, waiter) in waiters.into_iter().enumerate() {
+        let outcome = waiter.await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(DaemonError::MigrationFailed(
+                    MigrationFailureReason::NotReadyTimeout { .. }
+                ))
+            ),
+            "waiter #{i} must see the retry exhausted, not success: {outcome:?}"
+        );
+    }
+}
+
+/// MIG-02 (review): the retry owner re-initiated inline, so a waiter
+/// cancelled after the orchestrator had created the new attempt's record,
+/// but before its first message went out, dropped its claim and handed the
+/// old `NotReady` back. The record nothing would ever drive stayed: every
+/// clone polled it, and one that claimed the reason found the origin
+/// already migrating. The re-initiation now runs as its own task, so the
+/// retry goes ahead without its waiter and a clone sees it complete.
+#[cfg(feature = "fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_retry_owner_does_not_strand_the_retry() {
+    use net_sdk::compute::retry_hold;
+
+    let pair = build_pair().await;
+    let Pair {
+        source_rt,
+        target_rt,
+    } = &pair;
+    source_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    target_rt
+        .register_factory("counter", counter_factory())
+        .unwrap();
+    source_rt.start().await.unwrap();
+    target_rt.start().await.unwrap();
+    source_rt.mesh().start().expect("mesh start");
+    target_rt.mesh().start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+    target_rt.simulate_not_ready(true);
+
+    let identity = Identity::generate();
+    let origin_hash = identity.keypair().origin_hash();
+    let _handle = source_rt
+        .spawn("counter", identity, DaemonHostConfig::default())
+        .await
+        .expect("spawn");
+    target_rt
+        .expect_migration("counter", origin_hash, DaemonHostConfig::default())
+        .expect("expect_migration");
+
+    let hold = retry_hold::hold_next(origin_hash);
+    let mig = source_rt
+        .start_migration_with(
+            origin_hash,
+            source_rt.mesh().inner().node_id(),
+            target_rt.mesh().inner().node_id(),
+            MigrationOpts {
+                retry_not_ready: Some(Duration::from_secs(20)),
+                ..MigrationOpts::default()
+            },
+        )
+        .await
+        .expect("start_migration_with");
+
+    // The first waiter claims the NotReady failure and reaches the hold.
+    let owner = tokio::spawn(mig.clone().wait());
+    tokio::time::timeout(Duration::from_secs(10), hold.paused.notified())
+        .await
+        .expect("the retry reaches the hold");
+    owner.abort();
+    let _ = owner.await;
+
+    // The new attempt can now succeed; let the re-initiation continue.
+    target_rt.simulate_not_ready(false);
+    hold.release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), mig.wait())
+        .await
+        .expect("a clone's wait returns");
+    assert!(
+        outcome.is_ok(),
+        "the retry went ahead without its cancelled waiter: {outcome:?}"
+    );
+}
