@@ -237,6 +237,51 @@ impl DaemonRegistry {
         Ok(())
     }
 
+    /// Report that the daemon at `origin_hash` has crashed: fire
+    /// [`DaemonLifecycleEvent::Crashed`] through the installed
+    /// lifecycle observer, with `reason` for operators.
+    ///
+    /// **Which errors are terminal is the caller's decision.** The
+    /// registry never classifies a [`Self::deliver`] error as a crash
+    /// by itself: a `process()` error is per-event, the host stays
+    /// registered and can process the next event, and callers such as
+    /// migration replay retry after one. A supervisor that decides a
+    /// daemon is dead (an error it treats as fatal, a panic it caught,
+    /// an exhausted retry budget) reports it here. That is what the
+    /// lifecycle consumers act on: MeshOS records the crash and backs
+    /// off, and the scheduler bridge fails the daemon's workflow task
+    /// (BUG_AUDIT_2026_11_14 GANG-11: no in-tree code emitted `Crashed`
+    /// before this).
+    ///
+    /// Does not unregister the daemon; call [`Self::unregister`] too
+    /// if the host should go. Like `unregister`, never blocks on the
+    /// host's mutex (safe inside a [`Self::with_host`] closure on the
+    /// same id): the name is read with `try_lock` and is empty when
+    /// the host is busy, so observers correlate by id.
+    ///
+    /// Returns `DaemonError::NotFound` if no daemon with this
+    /// `origin_hash` is registered; nothing is fired then.
+    pub fn report_crashed(
+        &self,
+        origin_hash: u64,
+        reason: impl Into<String>,
+    ) -> Result<(), DaemonError> {
+        let arc = self
+            .get_arc(origin_hash)
+            .ok_or(DaemonError::NotFound(origin_hash))?;
+        let name = arc
+            .try_lock()
+            .map(|h| h.name().to_string())
+            .unwrap_or_default();
+        self.fire(DaemonLifecycleEvent::Crashed {
+            id: origin_hash,
+            name,
+            at: Instant::now(),
+            reason: reason.into(),
+        });
+        Ok(())
+    }
+
     /// Clone the `Arc<Mutex<DaemonHost>>` out of the map, if
     /// present. Holding only the shard read lock long enough to
     /// clone the Arc — never across user work — is the whole
@@ -289,6 +334,11 @@ impl DaemonRegistry {
     /// swapped the entry between this caller's `get_arc` and its
     /// `arc.lock()`, returns `DaemonError::Stale` rather than
     /// silently mutating the orphaned host.
+    ///
+    /// A `process()` error is returned and counted, and the daemon
+    /// stays registered; no lifecycle event is fired. Whether it is a
+    /// crash is the caller's call, reported through
+    /// [`Self::report_crashed`].
     pub fn deliver(
         &self,
         origin_hash: u64,
@@ -907,5 +957,69 @@ mod tests {
             "deliver after replace must reach NEW host without Stale, got {:?}",
             result,
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 GANG-11: a process error is not a crash by
+    /// itself (the daemon stays registered and nothing is fired), and
+    /// `report_crashed` is the in-tree emitter that reaches the
+    /// lifecycle observer with the daemon's id, name and reason.
+    #[test]
+    fn a_reported_crash_reaches_the_lifecycle_observer() {
+        struct Failing;
+        impl MeshDaemon for Failing {
+            fn name(&self) -> &str {
+                "failing"
+            }
+            fn requirements(&self) -> CapabilityFilter {
+                CapabilityFilter::default()
+            }
+            fn process(&mut self, _event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError> {
+                Err(DaemonError::ProcessFailed("boom".into()))
+            }
+        }
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<DaemonLifecycleEvent>>);
+        impl DaemonLifecycleObserver for Recorder {
+            fn observe(&self, event: DaemonLifecycleEvent) {
+                self.0.lock().push(event);
+            }
+        }
+
+        let reg = DaemonRegistry::new();
+        let host = make_host(Failing);
+        let origin = host.origin_hash();
+        reg.register(host).unwrap();
+        let rec = Arc::new(Recorder::default());
+        reg.set_lifecycle_observer(Some(rec.clone()));
+
+        assert!(reg.deliver(origin, &make_event()).is_err());
+        assert!(
+            reg.contains(origin),
+            "a process error leaves the daemon registered"
+        );
+        assert!(
+            rec.0.lock().is_empty(),
+            "a process error fires nothing by itself"
+        );
+
+        reg.report_crashed(origin, "fatal: boom").unwrap();
+        let events = rec.0.lock().clone();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DaemonLifecycleEvent::Crashed {
+                id, name, reason, ..
+            } => {
+                assert_eq!(*id, origin);
+                assert_eq!(name, "failing");
+                assert_eq!(reason, "fatal: boom");
+            }
+            other => panic!("expected Crashed, got {other:?}"),
+        }
+
+        assert_eq!(
+            reg.report_crashed(0xDEAD, "x").unwrap_err(),
+            DaemonError::NotFound(0xDEAD)
+        );
+        assert_eq!(rec.0.lock().len(), 1, "an unknown id fires nothing");
     }
 }
