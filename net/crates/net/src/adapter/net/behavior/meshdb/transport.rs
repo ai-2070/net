@@ -794,6 +794,23 @@ impl MeshDbServer {
                     return;
                 }
 
+                // The plan came off the wire, not out of our planner:
+                // refuse the shapes only the planner rules out (a
+                // payload-field group_by, a zero window) before the
+                // executor sees them (MDB-10 review).
+                if let Err(error) = plan.check_executable() {
+                    let sender_clone = sender.clone();
+                    tokio::spawn(async move {
+                        let _ = sender_clone
+                            .send_frame(
+                                peer,
+                                MeshDbFrame::Response(MeshDbResponse::Error { call_id, error }),
+                            )
+                            .await;
+                    });
+                    return;
+                }
+
                 let cancel = Arc::new(Notify::new());
                 self.inflight.write().insert(
                     (peer, call_id),
@@ -1491,6 +1508,71 @@ mod tests {
             vec![SeqNum(1)],
             "a bypass read wrote back to the server cache"
         );
+    }
+
+    /// MDB-10 review: a server refuses a plan only the planner rules
+    /// out (here a count grouped by a payload field) with an error
+    /// frame, before its executor runs it. The executor used to hit
+    /// `unreachable!` on it, killing the per-call task (and, under
+    /// `panic = "abort"`, the node), and the caller never got an answer.
+    #[tokio::test]
+    async fn server_refuses_a_plan_the_planner_would_never_make() {
+        use futures::StreamExt;
+
+        let wire = Arc::new(InMemoryWire::default());
+        let dispatcher_a = Arc::new(MeshDbWireDispatcher::new(Arc::new(SenderTo {
+            wire: wire.clone(),
+            local_node: 0xA,
+        })));
+        wire.register(0xA, dispatcher_a.clone());
+        let reader_b = Arc::new(InMemoryChainReader::default());
+        reader_b.append(0xCAFE, SeqNum(1), br#"{"v":1}"#.to_vec());
+        let dispatcher_b = Arc::new(MeshDbWireDispatcher::new(Arc::new(SenderTo {
+            wire: wire.clone(),
+            local_node: 0xB,
+        })));
+        dispatcher_b.set_server(Some(MeshDbServer::new(
+            Arc::new(LocalMeshQueryExecutor::new(reader_b)),
+            MeshDbAccessPolicy::AllPeersMayReadEveryChain,
+        )));
+        wire.register(0xB, dispatcher_b);
+
+        let plan = atomic_plan(OperatorPlan::AggregateCount {
+            input: Box::new(OperatorNode {
+                operator: OperatorPlan::BetweenRead {
+                    origin: 0xCAFE,
+                    start: SeqNum(0),
+                    end: SeqNum(10),
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            }),
+            group_by: Some(
+                crate::adapter::net::behavior::meshdb::planner::JoinKeyMode::Field("v".to_string()),
+            ),
+        });
+        let mut stream = dispatcher_a
+            .transport()
+            .send(
+                0xB,
+                MeshDbRequest::Execute {
+                    call_id: 0x77,
+                    plan,
+                    options: ExecuteOptions::default(),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("send"));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("the server never answered");
+        match first {
+            Some(MeshDbResponse::Error {
+                call_id: 0x77,
+                error: MeshError::PlannerError { detail },
+            }) => assert!(detail.contains("group_by"), "got {detail}"),
+            other => panic!("expected a PlannerError frame, got {other:?}"),
+        }
     }
 
     /// A version-1 frame (no version byte) is refused by version at

@@ -525,7 +525,7 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
         // input, so none is charged for it, and none fails on an input
         // it never keeps (MDB-10).
         OperatorPlan::AggregateCount { input, group_by } => {
-            let mut acc = CountAccumulator::new(group_by.as_ref(), budget.aggregate_limit);
+            let mut acc = CountAccumulator::new(group_by.as_ref(), budget.aggregate_limit)?;
             for_each_input_row(input, reader, budget, &mut |row| acc.push(row))?;
             acc.finish()
         }
@@ -536,7 +536,7 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             kind,
         } => {
             let mut acc =
-                NumericAccumulator::new(group_by.as_ref(), field_path, budget.aggregate_limit);
+                NumericAccumulator::new(group_by.as_ref(), field_path, budget.aggregate_limit)?;
             for_each_input_row(input, reader, budget, &mut |row| acc.push(row))?;
             acc.finish(*kind)
         }
@@ -547,7 +547,7 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             kind,
         } => {
             let mut acc =
-                ReductionAccumulator::new(group_by.as_ref(), field_path, budget.aggregate_limit);
+                ReductionAccumulator::new(group_by.as_ref(), field_path, budget.aggregate_limit)?;
             for_each_input_row(input, reader, budget, &mut |row| acc.push(row))?;
             acc.finish(*kind)
         }
@@ -557,7 +557,7 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             field_path,
         } => {
             let mut acc =
-                DistinctAccumulator::new(group_by.as_ref(), field_path, budget.aggregate_limit);
+                DistinctAccumulator::new(group_by.as_ref(), field_path, budget.aggregate_limit)?;
             for_each_input_row(input, reader, budget, &mut |row| acc.push(row))?;
             acc.finish()
         }
@@ -986,13 +986,14 @@ struct CountAccumulator<'a> {
 }
 
 impl<'a> CountAccumulator<'a> {
-    fn new(group_by: Option<&'a JoinKeyMode>, memory_limit: u64) -> Self {
-        Self {
+    fn new(group_by: Option<&'a JoinKeyMode>, memory_limit: u64) -> Result<Self, MeshError> {
+        check_group_by(group_by)?;
+        Ok(Self {
             group_by,
             memory: WorkingMemory::new(memory_limit),
             total: 0,
             counts: std::collections::BTreeMap::new(),
-        }
+        })
     }
 
     fn push(&mut self, row: &ResultRow) -> Result<(), MeshError> {
@@ -1007,7 +1008,8 @@ impl<'a> CountAccumulator<'a> {
             Some(entry) => entry.1 = entry.1.saturating_add(1),
             None => {
                 self.memory.charge_group(&key_bytes)?;
-                self.counts.insert(key_bytes, (group_key_for(row, mode), 1));
+                self.counts
+                    .insert(key_bytes, (group_key_for(row, mode)?, 1));
             }
         }
         Ok(())
@@ -1042,7 +1044,7 @@ pub(super) fn execute_aggregate_count(
     group_by: Option<&JoinKeyMode>,
     memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let mut acc = CountAccumulator::new(group_by, memory_limit);
+    let mut acc = CountAccumulator::new(group_by, memory_limit)?;
     for row in rows {
         acc.push(row)?;
     }
@@ -1068,20 +1070,25 @@ struct NumericAccumulator<'a> {
 }
 
 impl<'a> NumericAccumulator<'a> {
-    fn new(group_by: Option<&'a JoinKeyMode>, field_path: &'a str, memory_limit: u64) -> Self {
-        Self {
+    fn new(
+        group_by: Option<&'a JoinKeyMode>,
+        field_path: &'a str,
+        memory_limit: u64,
+    ) -> Result<Self, MeshError> {
+        check_group_by(group_by)?;
+        Ok(Self {
             group_by,
             field_path,
             memory: WorkingMemory::new(memory_limit),
             acc: std::collections::BTreeMap::new(),
-        }
+        })
     }
 
     fn push(&mut self, row: &ResultRow) -> Result<(), MeshError> {
         let Some(value) = super::row::extract_numeric(row, self.field_path) else {
             return Ok(());
         };
-        let Some((key_bytes, group)) = group_entry_key(row, self.group_by) else {
+        let Some((key_bytes, group)) = group_entry_key(row, self.group_by)? else {
             return Ok(());
         };
         if !self.acc.contains_key(&key_bytes) {
@@ -1143,7 +1150,7 @@ pub(super) fn execute_aggregate_numeric(
     kind: NumericAggregateKind,
     memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let mut acc = NumericAccumulator::new(group_by, field_path, memory_limit);
+    let mut acc = NumericAccumulator::new(group_by, field_path, memory_limit)?;
     for row in rows {
         acc.push(row)?;
     }
@@ -1156,12 +1163,14 @@ pub(super) fn execute_aggregate_numeric(
 fn group_entry_key(
     row: &ResultRow,
     group_by: Option<&JoinKeyMode>,
-) -> Option<(Vec<u8>, Option<GroupKey>)> {
+) -> Result<Option<(Vec<u8>, Option<GroupKey>)>, MeshError> {
     match group_by {
-        None => Some((Vec::new(), None)),
+        None => Ok(Some((Vec::new(), None))),
         Some(mode) => {
-            let bytes = try_encode_join_key(row, mode)?;
-            Some((bytes, Some(group_key_for(row, mode))))
+            let Some(bytes) = try_encode_join_key(row, mode) else {
+                return Ok(None);
+            };
+            Ok(Some((bytes, Some(group_key_for(row, mode)?))))
         }
     }
 }
@@ -1185,20 +1194,25 @@ struct ReductionAccumulator<'a> {
 }
 
 impl<'a> ReductionAccumulator<'a> {
-    fn new(group_by: Option<&'a JoinKeyMode>, field_path: &'a str, memory_limit: u64) -> Self {
-        Self {
+    fn new(
+        group_by: Option<&'a JoinKeyMode>,
+        field_path: &'a str,
+        memory_limit: u64,
+    ) -> Result<Self, MeshError> {
+        check_group_by(group_by)?;
+        Ok(Self {
             group_by,
             field_path,
             memory: WorkingMemory::new(memory_limit),
             acc: std::collections::BTreeMap::new(),
-        }
+        })
     }
 
     fn push(&mut self, row: &ResultRow) -> Result<(), MeshError> {
         let Some(value) = super::row::extract_numeric(row, self.field_path) else {
             return Ok(());
         };
-        let Some((key_bytes, group)) = group_entry_key(row, self.group_by) else {
+        let Some((key_bytes, group)) = group_entry_key(row, self.group_by)? else {
             return Ok(());
         };
         if !self.acc.contains_key(&key_bytes) {
@@ -1270,7 +1284,7 @@ pub(super) fn execute_aggregate_reduction(
     kind: NumericReductionKind,
     memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let mut acc = ReductionAccumulator::new(group_by, field_path, memory_limit);
+    let mut acc = ReductionAccumulator::new(group_by, field_path, memory_limit)?;
     for row in rows {
         acc.push(row)?;
     }
@@ -1295,20 +1309,25 @@ struct DistinctAccumulator<'a> {
 }
 
 impl<'a> DistinctAccumulator<'a> {
-    fn new(group_by: Option<&'a JoinKeyMode>, field_path: &'a str, memory_limit: u64) -> Self {
-        Self {
+    fn new(
+        group_by: Option<&'a JoinKeyMode>,
+        field_path: &'a str,
+        memory_limit: u64,
+    ) -> Result<Self, MeshError> {
+        check_group_by(group_by)?;
+        Ok(Self {
             group_by,
             field_path,
             memory: WorkingMemory::new(memory_limit),
             acc: std::collections::BTreeMap::new(),
-        }
+        })
     }
 
     fn push(&mut self, row: &ResultRow) -> Result<(), MeshError> {
         let Some(value) = super::row::extract_string_projection(row, self.field_path) else {
             return Ok(());
         };
-        let Some((key_bytes, group)) = group_entry_key(row, self.group_by) else {
+        let Some((key_bytes, group)) = group_entry_key(row, self.group_by)? else {
             return Ok(());
         };
         if !self.acc.contains_key(&key_bytes) {
@@ -1364,7 +1383,7 @@ pub(super) fn execute_aggregate_distinct(
     field_path: &str,
     memory_limit: u64,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    let mut acc = DistinctAccumulator::new(group_by, field_path, memory_limit);
+    let mut acc = DistinctAccumulator::new(group_by, field_path, memory_limit)?;
     for row in rows {
         acc.push(row)?;
     }
@@ -1434,28 +1453,29 @@ pub(super) fn execute_window(
 }
 
 /// Build the [`GroupKey`] identifier matching `mode` from a
-/// row. Shared between the three group-by-aware aggregate
-/// helpers. For `JoinKeyMode::Field` group_by is not supported
-/// (payload-keyed grouping needs a `GroupKey::Field` variant);
-/// the planner's `group_by_mode` rejects payload paths, so
-/// reaching this branch is a planner bug.
-fn group_key_for(row: &ResultRow, mode: &JoinKeyMode) -> GroupKey {
+/// row. Shared by the group-by-aware aggregates. There is no
+/// payload `GroupKey`, so `JoinKeyMode::Field` is refused with
+/// [`MeshError::PlannerError`]. The planner never produces it, but a
+/// server runs plans from the wire, so this must not panic
+/// (BUG_AUDIT_2026_11_14 MDB-10 review; it was `unreachable!`).
+fn group_key_for(row: &ResultRow, mode: &JoinKeyMode) -> Result<GroupKey, MeshError> {
     match mode {
-        JoinKeyMode::Origin => GroupKey::Origin(row.origin),
-        JoinKeyMode::Seq => GroupKey::Seq(row.seq),
-        JoinKeyMode::OriginSeq => GroupKey::OriginSeq {
+        JoinKeyMode::Origin => Ok(GroupKey::Origin(row.origin)),
+        JoinKeyMode::Seq => Ok(GroupKey::Seq(row.seq)),
+        JoinKeyMode::OriginSeq => Ok(GroupKey::OriginSeq {
             origin: row.origin,
             seq: row.seq,
-        },
-        JoinKeyMode::Field(path) => {
-            // The planner rejects payload-keyed group_by today
-            // (no GroupKey::Field variant). A future path that
-            // emits this would silently collapse every row into
-            // a per-origin bucket — fail fast instead.
-            unreachable!(
-                "JoinKeyMode::Field({path:?}) reached group_key_for; payload-keyed group_by is not supported"
-            )
-        }
+        }),
+        JoinKeyMode::Field(path) => Err(super::planner::unsupported_group_by(path)),
+    }
+}
+
+/// Refuse a `group_by` the aggregates cannot key, before anything is
+/// read: see [`group_key_for`].
+fn check_group_by(group_by: Option<&JoinKeyMode>) -> Result<(), MeshError> {
+    match group_by {
+        Some(JoinKeyMode::Field(path)) => Err(super::planner::unsupported_group_by(path)),
+        _ => Ok(()),
     }
 }
 
@@ -3968,6 +3988,91 @@ mod tests {
             group_by: None,
         };
         assert_eq!(values(filtered).await, vec![AggregateValue::Count(1)]);
+    }
+
+    // MDB-10 review: an aggregate grouped by a payload field is a plan
+    // the planner never makes, but a server runs plans from the wire.
+    // Every grouped accumulator reached `unreachable!` for it (the node
+    // aborts under `panic = "abort"`, and the panic fired inside the
+    // reader's visit, holding its lock). Each path now refuses it with
+    // `PlannerError`: the local executor's four aggregates and the
+    // slice forms the federated executor uses.
+    #[tokio::test]
+    async fn aggregates_grouped_by_a_payload_field_are_refused_not_panicked() {
+        use crate::adapter::net::behavior::meshdb::query::{
+            NumericAggregateKind, NumericReductionKind,
+        };
+
+        let chain = 0xAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        let mut rows = Vec::new();
+        for seq in 0..3u64 {
+            reader.append(chain, SeqNum(seq), br#"{"v":1}"#.to_vec());
+            rows.push(json_row(chain, seq, r#"{"v":1}"#));
+        }
+        let executor = LocalMeshQueryExecutor::new(reader);
+        let field = || Some(JoinKeyMode::Field("v".to_string()));
+        let range = || range_node(chain, 0, 10);
+        let planner_error = |r: Result<Vec<ResultRow>, MeshError>| matches!(r, Err(MeshError::PlannerError { ref detail }) if detail.contains("group_by"));
+
+        for op in [
+            OperatorPlan::AggregateCount {
+                input: range(),
+                group_by: field(),
+            },
+            OperatorPlan::AggregateNumeric {
+                input: range(),
+                group_by: field(),
+                field_path: "v".to_string(),
+                kind: NumericAggregateKind::Sum,
+            },
+            OperatorPlan::AggregateReduction {
+                input: range(),
+                group_by: field(),
+                field_path: "v".to_string(),
+                kind: NumericReductionKind::Max,
+            },
+            OperatorPlan::AggregateDistinct {
+                input: range(),
+                group_by: field(),
+                field_path: "v".to_string(),
+            },
+        ] {
+            let plan = atomic_plan(op);
+            assert!(planner_error(plan.check_executable().map(|()| Vec::new())));
+            match executor.execute(plan).await {
+                Err(MeshError::PlannerError { detail }) => assert!(detail.contains("group_by")),
+                other => panic!("expected PlannerError, got {:?}", other.map(|_| ())),
+            }
+        }
+
+        let by = JoinKeyMode::Field("v".to_string());
+        let limit = AGGREGATE_MEMORY_BYTES;
+        assert!(planner_error(execute_aggregate_count(
+            &rows,
+            Some(&by),
+            limit
+        )));
+        assert!(planner_error(execute_aggregate_numeric(
+            &rows,
+            Some(&by),
+            "v",
+            NumericAggregateKind::Avg,
+            limit
+        )));
+        assert!(planner_error(execute_aggregate_reduction(
+            &rows,
+            Some(&by),
+            "v",
+            NumericReductionKind::Min,
+            limit
+        )));
+        assert!(planner_error(execute_aggregate_distinct(
+            &rows,
+            Some(&by),
+            "v",
+            limit
+        )));
     }
 
     // MDB-10 (review of #1606): grouped count, sum and average charge
