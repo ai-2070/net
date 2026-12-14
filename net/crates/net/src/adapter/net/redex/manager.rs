@@ -1640,14 +1640,15 @@ mod tests {
         struct Router {
             owned: ChannelId,
             full: bool,
-            routed: AtomicUsize,
+            /// Every frame offered, accepted or not.
+            attempts: AtomicUsize,
         }
         impl ReplicationInboundRouter for Router {
             fn try_route(&self, _: ChannelId, inbound: Inbound) -> Result<(), Inbound> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
                 if self.full {
                     return Err(inbound);
                 }
-                self.routed.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             fn owns(&self, channel_id: ChannelId) -> bool {
@@ -1662,7 +1663,7 @@ mod tests {
             Arc::new(Router {
                 owned,
                 full,
-                routed: AtomicUsize::new(0),
+                attempts: AtomicUsize::new(0),
             })
         };
         let bystander = router(other, false);
@@ -1688,11 +1689,16 @@ mod tests {
             "the owner's full inbox is the answer"
         );
         assert_eq!(
-            second.routed.load(Ordering::SeqCst),
+            owner.attempts.load(Ordering::SeqCst),
+            1,
+            "the frame was offered to its channel's owner, once"
+        );
+        assert_eq!(
+            second.attempts.load(Ordering::SeqCst),
             0,
             "the frame did not spill to a second runtime on the channel"
         );
-        assert_eq!(bystander.routed.load(Ordering::SeqCst), 0);
+        assert_eq!(bystander.attempts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
