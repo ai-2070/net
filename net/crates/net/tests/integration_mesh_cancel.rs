@@ -949,3 +949,110 @@ async fn a_streaming_constructor_dropped_mid_setup_releases_its_token() {
         );
     }
 }
+
+// =====================================================================
+// Bug audit 2026-11-14 CANCEL-01: a unary call owns its cancellation from
+// before the REQUEST is published.
+// =====================================================================
+
+/// Counts the calls that reach it.
+struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl RpcHandler for Counting {
+    async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: Vec::new(),
+            body: Bytes::from_static(b"ok"),
+        })
+    }
+}
+
+/// The documented promise: a token cancelled before the call returns
+/// `Cancelled` without publishing the REQUEST. Unary setup used to check the
+/// token only after the publish, so the provider still ran the handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_cancelled_unary_call_never_reaches_the_provider() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (a, b, _serving) = build_pair().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let _count = b
+        .serve_rpc("count.svc", Arc::new(Counting(hits.clone())))
+        .expect("serve count.svc");
+    let target = b.node_id();
+
+    // A plain call first: the route and reply subscription exist, so the
+    // cancelled call below has nothing to wait for before its publish.
+    a.call(
+        target,
+        "count.svc",
+        Bytes::from_static(b"req"),
+        CallOptions::default(),
+    )
+    .await
+    .expect("control call");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let token = a.reserve_cancel_token();
+    a.cancel(token);
+    let opts = CallOptions {
+        cancel_token: Some(token),
+        ..CallOptions::default()
+    };
+    let result = a
+        .call(target, "count.svc", Bytes::from_static(b"req"), opts)
+        .await;
+    assert!(matches!(result, Err(RpcError::Cancelled)), "{result:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a pre-cancelled call must not publish its REQUEST"
+    );
+    assert_eq!(a.cancel_registry_len(), 0);
+}
+
+/// A cancel while the first reply subscription waits on a silent peer used
+/// to wait out the subscription; unary now races it, as streaming does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_ends_a_unary_call_waiting_on_its_reply_subscription() {
+    use net::adapter::Adapter;
+    let (a, b, _serving) = build_pair().await;
+    let target = b.node_id();
+    b.shutdown().await.expect("silence the peer");
+
+    let token = a.reserve_cancel_token();
+    let opts = CallOptions {
+        cancel_token: Some(token),
+        ..CallOptions::default()
+    };
+    let a2 = a.clone();
+    let call = tokio::spawn(async move {
+        a2.call(
+            target,
+            "never.subscribed.svc",
+            Bytes::from_static(b"x"),
+            opts,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !call.is_finished(),
+        "the subscription to a silent peer parks"
+    );
+    let started = std::time::Instant::now();
+    a.cancel(token);
+    let result = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("the call must return promptly after cancel")
+        .expect("spawn task panicked");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(result, Err(RpcError::Cancelled)), "{result:?}");
+}
