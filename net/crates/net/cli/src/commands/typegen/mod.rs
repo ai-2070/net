@@ -272,7 +272,11 @@ async fn run_generate(
     // Distinct tool ids can sanitize to the same module basename and would
     // silently overwrite each other's files. That's data loss, so refuse the
     // run and tell the operator exactly which ids clash.
-    let collisions = basename_collisions(&usable);
+    let module_name: fn(&str) -> String = match args.language {
+        Language::Ts => module_basename,
+        Language::Python => python::py_module_name,
+    };
+    let collisions = basename_collisions(&usable, module_name);
     if !collisions.is_empty() {
         let detail = collisions
             .iter()
@@ -574,15 +578,18 @@ fn filter_descriptors(
     filter_by_tools(by_tag, tools)
 }
 
-/// Groups of tool ids that sanitize to the same [`module_basename`] (only
-/// genuine collisions — groups of size ≥ 2 — are returned, sorted by basename
-/// for deterministic output).
-fn basename_collisions(descriptors: &[ToolDescriptor]) -> Vec<(String, Vec<String>)> {
+/// Groups of tool ids that sanitize to the same module name under the
+/// target language's `module_name` (only genuine collisions — groups of
+/// size ≥ 2 — are returned, sorted by basename for deterministic output).
+fn basename_collisions(
+    descriptors: &[ToolDescriptor],
+    module_name: fn(&str) -> String,
+) -> Vec<(String, Vec<String>)> {
     let mut groups: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for d in descriptors {
         groups
-            .entry(module_basename(&d.tool_id))
+            .entry(module_name(&d.tool_id))
             .or_default()
             .push(d.tool_id.clone());
     }
@@ -833,13 +840,24 @@ mod tests {
             desc("acme/web_search"),
             desc("acme/maps"),
         ];
-        let collisions = basename_collisions(&descriptors);
+        let collisions = basename_collisions(&descriptors, module_basename);
         assert_eq!(collisions.len(), 1, "{collisions:?}");
         assert_eq!(collisions[0].0, "acme_web_search");
         assert_eq!(
             collisions[0].1,
             vec!["acme/web-search".to_string(), "acme/web_search".to_string()]
         );
+    }
+
+    #[test]
+    fn python_module_collisions_count_the_keyword_suffix() {
+        // `from` becomes the Python package `from_`, which a literal
+        // `from_` tool id also names.
+        let descriptors = vec![desc("from"), desc("from_")];
+        assert!(basename_collisions(&descriptors, module_basename).is_empty());
+        let collisions = basename_collisions(&descriptors, python::py_module_name);
+        assert_eq!(collisions.len(), 1, "{collisions:?}");
+        assert_eq!(collisions[0].0, "from_");
     }
 
     #[test]

@@ -425,3 +425,39 @@ assert sent == {"x": None, "opt": None, "nested": {"y": None}}, sent
 "#,
     );
 }
+
+/// TG-06: tool ids that are Python reserved words still produce an
+/// importable package. Before the fix the root initializer read
+/// `from . import from as from`, a syntax error.
+#[test]
+fn keyword_tool_ids_produce_importable_packages() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r#"{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}"#;
+    let work = generate_package(json!([
+        descriptor("from", input, None),
+        descriptor("class", input, None),
+        descriptor("async", input, None),
+    ]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.from_ import FromRequest, call_from_
+from generated.class_ import ClassRequest, call_class_
+from generated.async_ import AsyncRequest, call_async_
+for model, helper, tool in [
+    (FromRequest, call_from_, "from"),
+    (ClassRequest, call_class_, "class"),
+    (AsyncRequest, call_async_, "async"),
+]:
+    mesh = Mesh(None)
+    asyncio.run(helper(mesh, model(q="x")))
+    assert mesh.sent == {"q": "x"}, mesh.sent
+import generated.from_.call as from_call
+assert from_call.TOOL_ID == "from", from_call.TOOL_ID
+"#,
+    );
+}

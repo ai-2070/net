@@ -26,7 +26,7 @@ pub(super) fn generate(
     for d in descriptors {
         match render_tool(d, meta) {
             Ok(tool) => {
-                let base = module_basename(&d.tool_id);
+                let base = py_module_name(&d.tool_id);
                 files.push(file(&format!("{base}/models.py"), tool.models_py));
                 files.push(file(&format!("{base}/models.pyi"), tool.models_pyi));
                 files.push(file(&format!("{base}/call.py"), tool.call_py));
@@ -337,7 +337,7 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
         has_request_model,
         has_response_model,
     );
-    let init_py = render_tool_init(&req_name, &resp_name, &module_basename(&d.tool_id));
+    let init_py = render_tool_init(&req_name, &resp_name, &py_module_name(&d.tool_id));
 
     Ok(ToolFiles {
         models_py,
@@ -530,7 +530,7 @@ fn render_call_py(
     has_request_model: bool,
     has_response_model: bool,
 ) -> String {
-    let fn_name = format!("call_{}", module_basename(&d.tool_id));
+    let fn_name = format!("call_{}", py_module_name(&d.tool_id));
     // `exclude_unset`, not `exclude_none`: a field the caller never set is
     // omitted, but an explicitly supplied null (valid for a nullable field)
     // reaches the wire.
@@ -706,6 +706,24 @@ fn push_py_escaped(out: &mut String, c: char, keep_newline: bool) {
 /// separators: none may appear raw inside a one-line literal or comment.
 fn is_py_control(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// The Python package name for a tool: [`module_basename`], with a trailing
+/// `_` when that is a reserved word. A package named `from` / `class` /
+/// `async` makes the root `from . import from as from` a syntax error.
+/// Soft keywords (`match`, `case`, `type`, `_`) are valid module names and
+/// stay as they are.
+pub(super) fn py_module_name(tool_id: &str) -> String {
+    let mut base = module_basename(tool_id);
+    if is_py_hard_keyword(&base) {
+        base.push('_');
+    }
+    base
+}
+
+/// Python's reserved words: never valid as an identifier.
+fn is_py_hard_keyword(s: &str) -> bool {
+    is_py_keyword(s) && !matches!(s, "match" | "case")
 }
 
 /// Map a schema property name to a `(safe_attr, alias_if_changed)`. Invalid
@@ -1000,6 +1018,28 @@ mod tests {
             t.call_py
         );
         assert!(!t.call_py.contains("exclude_none"), "{}", t.call_py);
+    }
+
+    #[test]
+    fn keyword_tool_ids_get_importable_module_names() {
+        // TG-06: `from` became module `from`, and the root initializer
+        // `from . import from as from` is a syntax error.
+        assert_eq!(py_module_name("from"), "from_");
+        assert_eq!(py_module_name("class"), "class_");
+        assert_eq!(py_module_name("None"), "None_");
+        assert_eq!(py_module_name("match"), "match");
+        assert_eq!(py_module_name("acme/web_search"), "acme_web_search");
+        let mut d = descriptor(r#"{"type":"object"}"#, None);
+        d.tool_id = "async".into();
+        let mut skipped = Vec::new();
+        let files = generate(&[d], &meta(), &mut skipped).expect("generate");
+        let root = &files
+            .iter()
+            .find(|f| f.rel_path == "__init__.py")
+            .expect("root init")
+            .contents;
+        assert!(root.contains("from . import async_ as async_"), "{root}");
+        assert!(files.iter().any(|f| f.rel_path == "async_/call.py"));
     }
 
     #[test]
