@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { decodeFrame, entityCodec, float32, hostNetcode, joinNetcode } from '../../src/netcode/index.js';
+import { decodeFrame, entityCodec, float32, hostNetcode, joinNetcode, joinShards } from '../../src/netcode/index.js';
 import type { NetcodeTransport } from '../../src/netcode/index.js';
 import { simNetwork } from './sim.js';
 
@@ -223,5 +223,47 @@ describe('NC-08: a finite value past the float32 range takes the JSON fallback',
     expect(player.latest()?.entities.near?.x).toBe(1.5);
     player.close();
     host.close();
+  });
+});
+
+describe('NC-07: an outstanding shard ready() waits on a shard added while it waits', () => {
+  it('does not resolve while the added shard has delivered nothing', async () => {
+    const net = simNetwork({ latencyMs: 20 });
+    const A = '00000000000000a0';
+    const B = '00000000000000b0';
+    const serve = (id: string, world: Record<string, Ship>) =>
+      hostNetcode<Ship, Move>({
+        transport: net.node(id),
+        label: LABEL,
+        now: () => Date.now(),
+        epoch: () => 2,
+        step: () => undefined,
+        snapshot: () => world,
+      });
+    const a = serve(A, { a1: { x: 1 } });
+    const match = joinShards<Ship, Move>({
+      transport: net.node(ALICE),
+      label: LABEL,
+      now: () => Date.now(),
+      assignment: { epoch: 1, hosts: { a: A }, owner: { a1: 'a' } },
+    });
+    let outcome: string | null = null;
+    match.ready().then(
+      () => (outcome = 'ready'),
+      (error: unknown) => (outcome = `failed: ${String(error)}`),
+    );
+    // A higher assignment adds shard b; a is kept, not replaced.
+    match.setAssignment({ epoch: 2, hosts: { a: A, b: B }, owner: { a1: 'a', b1: 'b' } });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(match.stats().shards.a!.snapshots).toBeGreaterThan(0);
+    expect(match.stats().shards.b!.snapshots).toBe(0);
+    expect(outcome).toBeNull();
+    // b's host comes up: now every current shard has delivered.
+    const b = serve(B, { b1: { x: 2 } });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(outcome).toBe('ready');
+    match.close();
+    a.close();
+    b.close();
   });
 });

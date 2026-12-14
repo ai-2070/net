@@ -21,6 +21,10 @@ the README on why it is a sibling package rather than a sub-path.
   the whole snapshot. The writer now refuses it, so that player gets JSON
   for that tick (`dropped['codec-write-failed']`), as for any value a
   codec cannot carry.
+- **`joinShards`' `ready()` waits on a shard added while it waits.** An
+  assignment that added a shard without replacing one let a pending
+  `ready()` resolve once the old shards had delivered, though the new one
+  had sent nothing.
 
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
