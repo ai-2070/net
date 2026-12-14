@@ -937,3 +937,51 @@ else:
 "#,
     );
 }
+
+/// TG-09 review: every optional field is annotated `T | None = None`, so
+/// `None` is how a caller writes "not set". With `exclude_unset` alone,
+/// `Request(q="a", limit=None)` sent `{"q": "a", "limit": null}`, which the
+/// schema (`limit: integer`) does not allow. A field whose schema admits
+/// null still sends an explicit `None`; the `$ref`, nested-model,
+/// `allOf`-subclass and `model_validate` paths behave the same way.
+#[test]
+fn none_on_a_non_nullable_optional_field_is_not_sent() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"type":"object","properties":{
+        "q":{"type":"string"},
+        "limit":{"type":"integer"},
+        "opt":{"type":["integer","null"]},
+        "mode":{"$ref":"#/$defs/Mode"},
+        "nmode":{"$ref":"#/$defs/NMode"},
+        "nested":{"type":"object","properties":{"y":{"type":"string"},"z":{"type":["string","null"]}}},
+        "sub":{"allOf":[{"$ref":"#/$defs/Base"},{"type":"object","properties":{"own":{"type":"integer"}}}]}
+    },"required":["q"],"$defs":{
+        "Mode":{"enum":["a","b"]},
+        "NMode":{"enum":["a",null]},
+        "Base":{"type":"object","properties":{"inherited":{"type":"string"}}}
+    }}"##;
+    let work = generate_package(json!([descriptor("tg/unset", input, None)]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_unset import TgUnsetRequest, call_tg_unset
+from generated.tg_unset.models import TgUnsetRequestNested, TgUnsetRequestSub
+request = TgUnsetRequest(
+    q="a", limit=None, opt=None, mode=None, nmode=None,
+    nested=TgUnsetRequestNested(y=None, z=None),
+    sub=TgUnsetRequestSub(inherited=None, own=None),
+)
+sent, _ = call(call_tg_unset, request)
+assert sent == {"q": "a", "opt": None, "nmode": None, "nested": {"z": None}, "sub": {}}, sent
+validated = TgUnsetRequest.model_validate({"q": "a", "limit": None, "opt": None})
+sent, _ = call(call_tg_unset, validated)
+assert sent == {"q": "a", "opt": None}, sent
+sent, _ = call(call_tg_unset, TgUnsetRequest(q="a", limit=3))
+assert sent == {"q": "a", "limit": 3}, sent
+"#,
+    );
+}

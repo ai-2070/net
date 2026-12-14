@@ -76,6 +76,9 @@ struct ClassDecl {
     bases: Vec<String>,
     fields: Vec<FieldDecl>,
     extra: Extra,
+    /// Optional fields whose schema does not admit null: `None` there
+    /// means "not set" (see `render_class_py`).
+    none_is_unset: Vec<String>,
 }
 
 struct FieldDecl {
@@ -254,14 +257,19 @@ impl Builder {
     ) {
         let obj = &obj.for_codegen();
         let mut fields = Vec::with_capacity(obj.properties.len());
+        let mut none_is_unset = Vec::new();
         let names = py_field_names(obj.properties.iter().map(|(prop, _)| prop.as_str()));
         for ((prop, prop_schema), (safe, alias)) in obj.properties.iter().zip(names) {
             let ty = self.ty(prop_schema, &format!("{name}{}", pascal_case(prop)));
+            let required = obj.required.contains(prop);
+            if !required && !self.admits_null(prop_schema, 0) {
+                none_is_unset.push(safe.clone());
+            }
             fields.push(FieldDecl {
                 name: safe,
                 alias,
                 ty,
-                required: obj.required.contains(prop),
+                required,
             });
         }
         let extra = match &obj.additional {
@@ -277,7 +285,29 @@ impl Builder {
             bases,
             fields,
             extra,
+            none_is_unset,
         }));
+    }
+
+    /// Whether `schema` admits JSON `null` (a `$ref` followed through the
+    /// slot's `$defs`; on a reference cycle, conservatively yes).
+    fn admits_null(&self, schema: &Schema, depth: u8) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        match schema {
+            Schema::Primitive(p) => *p == Primitive::Null,
+            Schema::Unknown => true,
+            Schema::Enum(values) => values.iter().any(serde_json::Value::is_null),
+            Schema::Const(v) => v.is_null(),
+            Schema::Union(branches) => branches.iter().any(|b| self.admits_null(b, depth + 1)),
+            Schema::Intersection(parts) => parts.iter().all(|p| self.admits_null(p, depth + 1)),
+            Schema::Ref(name) => self
+                .def_schemas
+                .get(&(self.slot, name.clone()))
+                .is_none_or(|s| self.admits_null(s, depth + 1)),
+            Schema::Object(_) | Schema::Array(_) | Schema::Tuple(_) => false,
+        }
     }
 
     /// Whether `schema` lowers to a Pydantic model class: an object, an
@@ -685,6 +715,12 @@ fn render_models_py(d: &ToolDescriptor, meta: &GenMeta, b: &Builder) -> String {
     if needs_field {
         pydantic.push("Field");
     }
+    if b.decls
+        .iter()
+        .any(|decl| matches!(decl, Decl::Class(c) if !c.none_is_unset.is_empty()))
+    {
+        pydantic.push("model_validator");
+    }
     out.push_str(&format!("from pydantic import {}\n", pydantic.join(", ")));
     if let Some(line) = typing_import(b) {
         out.push_str(&line);
@@ -743,6 +779,28 @@ fn render_class_py(c: &ClassDecl) -> String {
             f.name,
             field_annotation(f),
             value
+        ));
+    }
+    // Every optional field is annotated `T | None = None`, so `None` is how
+    // a caller writes "not set" (`Model(limit=None)`, or passing through an
+    // Optional variable). Where the schema does not admit null, sending it
+    // would be rejected by the provider: the field is marked unset instead,
+    // and the call helper's `exclude_unset` leaves it off the wire. A field
+    // whose schema admits null keeps an explicit `None`, sent as `null`.
+    // The method name carries the class name, so a subclass (an `allOf`
+    // class) adds its own validator rather than replacing its base's.
+    if !c.none_is_unset.is_empty() {
+        body = true;
+        let names: Vec<String> = c.none_is_unset.iter().map(|n| py_str(n)).collect();
+        s.push_str(&format!(
+            "\n    @model_validator(mode=\"after\")\n\
+             \x20   def _none_is_unset_{cls}(self) -> {cls}:\n\
+             \x20       for name in ({names},):\n\
+             \x20           if getattr(self, name) is None:\n\
+             \x20               self.__pydantic_fields_set__.discard(name)\n\
+             \x20       return self\n",
+            cls = c.name,
+            names = names.join(", "),
         ));
     }
     // A class with no docstring, no config, and no fields still needs a body.
@@ -1434,6 +1492,37 @@ mod tests {
             t.call_py
         );
         assert!(!t.call_py.contains("exclude_none"), "{}", t.call_py);
+    }
+
+    #[test]
+    fn none_on_a_non_nullable_optional_field_is_unset() {
+        // TG-09 review: with `exclude_unset`, `Model(limit=None)` — how the
+        // `int | None = None` annotation spells "not set" — went on the wire
+        // as `"limit": null`, which the schema does not allow.
+        let d = descriptor(
+            r#"{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer"},"opt":{"type":["integer","null"]},"any":{}},"required":["q"]}"#,
+            None,
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        let py = &t.models_py;
+        assert!(
+            py.contains("from pydantic import BaseModel, model_validator\n"),
+            "{py}"
+        );
+        assert!(
+            py.contains(
+                "    @model_validator(mode=\"after\")\n\
+                 \x20   def _none_is_unset_AcmeWebSearchRequest(self) -> AcmeWebSearchRequest:\n\
+                 \x20       for name in (\"limit\",):\n"
+            ),
+            "only the non-nullable optional field: {py}"
+        );
+        assert!(
+            t.call_py
+                .contains("input.model_dump(exclude_unset=True, by_alias=True)"),
+            "{}",
+            t.call_py
+        );
     }
 
     #[test]

@@ -154,7 +154,11 @@ written.
   types the annotations use (`str` → `str_`). Two properties never share
   an attribute (`a-b` beside `a_b` → `a_b_2`).
 - The Python call helper sends what the caller set: unset fields are
-  omitted, an explicit `None` is sent as `null`. A non-object request or
+  omitted, and an explicit `None` is sent as `null` when the field's
+  schema admits null. Every optional field is annotated `T | None = None`,
+  so on an optional field whose schema does not admit null, `None` (set
+  in the constructor or by `model_validate`) means "not set" and is
+  omitted rather than sent as a `null` the provider would reject. A non-object request or
   response (a string, an array, a union) goes through a Pydantic
   `TypeAdapter` of its declared type, and the structural client takes and
   returns JSON values.
