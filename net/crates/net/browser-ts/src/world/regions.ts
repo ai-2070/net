@@ -224,7 +224,12 @@ export function regionDirectory(options: RegionDirectoryOptions): RegionDirector
 /** One region of a player's world view. */
 export interface WorldRegion {
   readonly region: string;
-  /** `looking` (directory lookup pending), `unhosted`, `ambiguous`, `joining`, `ready`, or `failed`. */
+  /**
+   * `looking` (directory lookup pending), `unhosted`, `ambiguous`,
+   * `joining`, `ready`, or `failed`. A ready region whose replica turns
+   * terminal (its host's store closed or restarted) goes back to `failed`
+   * and is retried every `retryMs`, like one that never joined.
+   */
   readonly phase: 'looking' | 'unhosted' | 'ambiguous' | 'joining' | 'ready' | 'failed';
   readonly host: string | null;
 }
@@ -463,6 +468,36 @@ export function joinWorld<S extends object, A extends ActionSpec, I extends Inpu
         return;
       }
       entry.phase = 'ready';
+      // A ready replica that turns terminal (its host's store closed, or
+      // restarted at the same node: `owner-lost`) is not coming back on
+      // its own. The region is failed and acquired afresh under the retry
+      // policy (WORLD-06); an action in flight on the old replica is
+      // settled by its close, never re-sent.
+      const lost = () => {
+        if (held.get(region) !== entry || closed || entry.replica !== replica) return;
+        entry.stop?.();
+        entry.stop = null;
+        entry.replica = null;
+        entry.phase = 'failed';
+        void replica.close().catch(() => undefined);
+        remerge();
+        later();
+      };
+      const terminal = (phase: string) => phase === 'failed' || phase === 'closed';
+      const stopData = entry.stop;
+      // Deferred: the status is published from inside the replica's own
+      // frame, and the teardown closes that replica.
+      const stopStatus = replica.subscribeStatus(status => {
+        if (terminal(status.phase)) queueMicrotask(lost);
+      });
+      entry.stop = () => {
+        stopData?.();
+        stopStatus();
+      };
+      if (terminal(replica.getStatus().phase)) {
+        lost();
+        return;
+      }
       remerge();
     };
     void attempt();

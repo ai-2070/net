@@ -75,8 +75,17 @@ export interface ShardHostOptions<E extends Placed, I> {
      * restored keeps its record.
      */
     read?(npc: string): NpcPath | undefined;
-    /** Snapshots keep sending a path NPC this long after the switch, ms. Default 1000. */
+    /** Snapshots keep sending a path NPC to players this long after the switch, ms. Default 1000. */
     readonly announceMs?: number;
+    /**
+     * After the announce window, a path NPC still goes to players on one
+     * tick this often, ms. Default 1000. A client draws a path NPC only once
+     * it holds a snapshot entry of it, and the host cannot tell which
+     * players do: a player that joined, reloaded, took the NPC into its
+     * interest, or lost the window's snapshots after the switch gets one at
+     * the next refresh.
+     */
+    readonly refreshMs?: number;
   };
   /** Handoff outcomes: `moved` at the source is when the lobby raises the epoch (S5). */
   onHandoffEvent?(event: HandoffEvent): void;

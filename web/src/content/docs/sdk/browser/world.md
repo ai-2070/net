@@ -65,7 +65,8 @@ await view.act('fire', input);       // to the region the player is in
 - `act` goes to the region the player is in, and rejects if that region is not
   ready. `currentRegion()` names it; `regions()` reports each held region's
   phase: `looking`, `unhosted`, `ambiguous`, `joining`, `ready` or `failed`
-  (retried every `retryMs`, default 2000).
+  (retried every `retryMs`, default 2000). A ready region whose host's store
+  closes or restarts goes back to `failed` and is joined again the same way.
 - **No pop at borders.** An entity two regions briefly both hold shows once:
   `positionOf` picks the copy from the region that contains it. One that
   vanishes from a region the view still holds lingers at its last state for
@@ -127,7 +128,10 @@ duplicate an entity.
   so a player cannot forge an offer or a reply. `refresh` (for example
   `directory.lookup`) re-reads the directory when a region is unknown or a
   sender does not match it; the protocol's retry then succeeds. `dropped`
-  counts what was refused, by reason.
+  counts what was refused, by reason. Two regions on one node (each driver
+  with a link on the same node object and label) reach each other
+  in-process, since a node has no stream to itself and its directory leaves
+  it out.
 - **Timing** (`timing`): `retryMs` (250), `giveUpMs` (60 000) and
   `handledRetentionMs` (600 000), which must exceed `giveUpMs`. A target that
   forgot a decision could admit a late re-offer a second time. Forwarded
@@ -160,7 +164,10 @@ each neighbour its entities within `margin` of their shared border, read-only.
 `handoffs.ghosts()` and `onGhosts(listener)` give the neighbours' entities near
 this region's borders, for collisions or line of sight in the host's own
 simulation. They are not authoritative here: to act on one, `forward`. A
-neighbour that goes quiet has its ghosts expired.
+neighbour that goes quiet has its ghosts expired after five of its own rounds,
+whatever this region's cadence. Each frame states that round: `everyMs` rounded
+up to whole `tickMs`, since ghosts go out only on the tick (`everyMs: 0` is
+every tick).
 
 The pure protocol steps are exported too (`beginHandoff`, `onHandoffOffer`,
 `onHandoffReply`, `retryHandoffs`, `reofferHandoff`, `onForwardedAction`,

@@ -104,6 +104,9 @@ function frame() {
 - **`view()`** is everyone else interpolated at `hostNow − interpolationDelayMs`,
   and your own entity predicted. `predict` must be the host's own rule, or every
   snapshot corrects you; `stats().corrections` counts how often that happens.
+  A complete snapshot without your entity (despawned, or no longer visible to
+  you) ends the prediction until a snapshot carries it again; one that lost
+  your entity's chunk does not.
 - **Corrections blend in.** When reconciliation moves your entity, the view
   blends from where it was drawn to where the host puts it over
   `correctionSmoothingMs` (default 100; `0` snaps). Inputs keep applying during
@@ -115,7 +118,9 @@ function frame() {
   entities that leave it disappear from later snapshots, and so from `view()`.
   It throws `RangeError` over 256 keys or for a key over 64 characters. The set
   crosses the lossy carrier as a versioned frame, repeated until the host
-  acknowledges it.
+  acknowledges it, and sent again if the host stops acknowledging it (it timed
+  you out, or was re-created). A page reloaded under the same identity
+  numbers its set above the one the host kept for the page before it.
 
 | Option | Default | |
 |---|---|---|

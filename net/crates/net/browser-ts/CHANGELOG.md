@@ -14,6 +14,74 @@ missing method at the call site rather than at install time. Unlike
 `@net-mesh/sdk`, this package never depends on `@net-mesh/core` — see
 the README on why it is a sibling package rather than a sub-path.
 
+## Unreleased — netcode, world and lobby fixes (audit Mediums, H3/H4)
+
+- **A `float32()` value past the float32 range goes as JSON.** A finite
+  number such as `1e39` was written as an infinity, and the player refused
+  the whole snapshot. The writer now refuses it, so that player gets JSON
+  for that tick (`dropped['codec-write-failed']`), as for any value a
+  codec cannot carry.
+- **`joinShards`' `ready()` waits on a shard added while it waits.** An
+  assignment that added a shard without replacing one let a pending
+  `ready()` resolve once the old shards had delivered, though the new one
+  had sent nothing.
+- **A removed entity is no longer predicted.** A complete snapshot without
+  the player's own entity (despawned, or filtered out by `visible` or
+  interest) ends its local prediction, so `view()` stops drawing it and
+  `input()` no longer moves it; a later snapshot that carries it predicts
+  it again. A snapshot that lost the entity's chunk, or its binary name,
+  is not read as a removal.
+- **Interest survives the host forgetting it.** A player whose host timed
+  it out (or was re-created) went on receiving everything, because it had
+  already seen its interest acknowledged and never sent it again. The
+  player now follows the newest snapshot's echo down as well as up, and
+  sends its set again. A page reloaded under the same identity numbers its
+  set above the version the host kept for the page before it, which the
+  host would otherwise ignore as stale.
+- **A late player draws a path NPC** (the sharded-arena shard host
+  recipe). After a path NPC's announce window the recipe stopped sending
+  it to players, so a player that joined later had no snapshot entry for
+  `npcModes` to build the path pose on, and never drew it. The recipe now
+  sends a path NPC to players on one tick every `paths.refreshMs` (default
+  1000) after the announce window, so any player without an entry gets one
+  at the next refresh: one that joined late, a page reloaded under the same
+  identity, one whose interest took the NPC in later, or one whose stream
+  opened late or lost the window's snapshots. (A per-player window from
+  its first snapshot, as first done here, missed all but the first.) No
+  frame a player sends confirms which entities reached it, so the host
+  re-sends rather than tracks; the refresh also keeps hp and the rest
+  fresh. A game that copied the recipe should copy this too, and resolve
+  `npcModes` every frame, since a refresh entry is in the view for about
+  one tick.
+- **Every `lobby.close()` waits for the teardown.** A second call while
+  the first was still closing resolved at once, before the store was
+  closed and the lobby withdrawn. Every call now returns the same promise.
+- **Ghosts last for their sender's cadence.** A region expired a
+  neighbour's ghosts after five of its OWN ghosting rounds, so a neighbour
+  that ghosted less often vanished for part of every round. Ghost frames
+  now state the sender's cadence (`e`), and the receiver holds them for
+  five of the sender's rounds (a stated cadence is capped at 10 s). A
+  frame from an older sender, which states none, is judged as before. The
+  stated cadence is the one frames really go out at: `everyMs` rounded up
+  to whole `tickMs`, since ghosts are sent only on the tick, so an
+  `everyMs` under the tick (`0` is every tick) no longer has its ghosts
+  dropped between frames or its frames refused as malformed. A receiver
+  counts a stated cadence as at least one of its own ticks.
+- **A world region follows its host's restart.** A ready region whose
+  replica turned terminal (its host's store closed, or restarted at the
+  same node) stayed `ready` with an empty view, and `act` went to the dead
+  replica until the player moved away and back. It now goes to `failed`,
+  and is looked up and joined again every `retryMs`. An action in flight
+  on the old replica is settled by its close, not re-sent.
+- **Two regions on one node can hand off to each other.** The directory
+  leaves the node itself out, so a handoff between colocated regions froze
+  the entity and was dropped as `unknown-region` until it was given up. A
+  `regionHandoffs` driver now registers its region with its link
+  (`HandoffLink.serve`, optional for a custom link), and a message to a
+  region served on the same transport object and label is delivered
+  in-process, through the same validation and step driver. Ghosts and
+  forwarded actions between such regions take the same path.
+
 ## Unreleased — world and netcode fixes from the 2026-11-14 audit
 
 - **`joinWorld` announces the player.** A browser host refuses a relayed
