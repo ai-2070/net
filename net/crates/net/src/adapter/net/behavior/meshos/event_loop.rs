@@ -192,6 +192,11 @@ pub struct MeshOsLoop {
     /// constructed without an executor (e.g. unit tests) still
     /// publishes (with an empty ring).
     executor_failures: Option<Arc<RwLock<VecDeque<FailureRecord>>>>,
+    /// Actions the executor ended without applying (gated, failed,
+    /// out of retries) whose suppression state the loop committed at
+    /// handoff. Drained at the start of every reconcile pass, which
+    /// rolls that state back (MOS-04). `None` without an executor.
+    executor_unapplied: Option<super::executor::UnappliedActions>,
     /// Shared failure-seq counter — same counter the executor
     /// uses. The loop stamps its own runtime-side failures
     /// (e.g. migration-abort dispatcher errors) with this so
@@ -619,6 +624,7 @@ impl MeshOsLoop {
             log_ring: VecDeque::with_capacity(super::logs::DEFAULT_MAX_LOG_RING_RECORDS),
             dropped_actions: Arc::new(AtomicU64::new(0)),
             executor_failures: None,
+            executor_unapplied: None,
             executor_failure_seq: None,
             executor_failure_appender: None,
             control_sink: None,
@@ -694,6 +700,18 @@ impl MeshOsLoop {
         failures: Arc<RwLock<VecDeque<FailureRecord>>>,
     ) -> Self {
         self.executor_failures = Some(failures);
+        self
+    }
+
+    /// Attach the executor's unapplied-actions feedback (the same
+    /// handle given to
+    /// [`ActionExecutor::with_unapplied_feedback`](super::executor::ActionExecutor::with_unapplied_feedback)).
+    /// Suppression state the loop commits when it hands an action
+    /// over (an avoid entry, an applied backoff, a rebalance
+    /// cooldown) is rolled back when the executor reports that
+    /// action ended without being applied.
+    pub fn with_executor_unapplied(mut self, unapplied: super::executor::UnappliedActions) -> Self {
+        self.executor_unapplied = Some(unapplied);
         self
     }
 
@@ -1528,6 +1546,7 @@ impl MeshOsLoop {
     }
 
     async fn run_reconcile(&mut self) {
+        self.roll_back_unapplied();
         // Anchor every per-tick timestamp on `last_tick` (set by
         // `apply(Tick)` immediately before this call) so two
         // replays of the same event stream produce identical
@@ -1577,40 +1596,6 @@ impl MeshOsLoop {
                 .as_ref()
                 .map(|s| s as &dyn super::scheduler::PlacementScorer),
         );
-        // Record cooldowns for any RequestEviction we emit so
-        // the same chain doesn't flap on the next tick; track
-        // `ApplyBackoff` emissions so reconcile suppresses
-        // re-emit while the daemon stays in the same backoff
-        // window.
-        for action in &actions {
-            match action {
-                super::action::MeshOsAction::RequestEviction { chain, .. } => {
-                    self.actual.last_rebalance.insert(*chain, now);
-                }
-                super::action::MeshOsAction::ApplyBackoff { daemon, until } => {
-                    self.actual.applied_backoffs.insert(daemon.clone(), *until);
-                }
-                super::action::MeshOsAction::MarkAvoid { peer, reason, ttl } => {
-                    // Record the avoided peer so `diff_locality`'s
-                    // idempotence guard (`avoid_list.contains_key`)
-                    // is live: without this writeback no production
-                    // path populates `avoid_list`, so a persistently
-                    // degraded peer would re-emit `MarkAvoid` every
-                    // tick. Same writeback shape as `last_rebalance`
-                    // / `applied_backoffs`. The entry decays via the
-                    // existing Tick `gc_avoid_list` once `until`
-                    // elapses, so a recovered peer is re-evaluated.
-                    self.actual.avoid_list.insert(
-                        *peer,
-                        super::state::AvoidEntry {
-                            reason: reason.clone(),
-                            until: now.checked_add(*ttl).unwrap_or(now),
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
         // Drain queued force-evictions once reconcile has consumed
         // them (whether or not this node is the leader for each
         // chain), so non-leader observers don't accumulate stale
@@ -1673,7 +1658,12 @@ impl MeshOsLoop {
             // "emitted" picture in the snapshot.
             let pending_clone = pending.clone();
             match self.actions_tx.try_send(pending) {
-                Ok(()) => self.recent_emissions.push(pending_clone),
+                Ok(()) => {
+                    // Suppression state is committed only once the
+                    // executor has the action (MOS-04).
+                    self.commit_suppression(&pending_clone);
+                    self.recent_emissions.push(pending_clone);
+                }
                 Err(mpsc::error::TrySendError::Full(rejected)) => {
                     dropped_this_tick += 1;
                     if first_dropped_kind.is_none() {
@@ -1707,6 +1697,86 @@ impl MeshOsLoop {
         if self.recent_emissions.len() > self.config.action_queue_capacity {
             let overflow = self.recent_emissions.len() - self.config.action_queue_capacity;
             self.recent_emissions.drain(..overflow);
+        }
+    }
+
+    /// Commit the suppression state an action carries, once the
+    /// executor's queue has accepted it: a `RequestEviction`'s
+    /// rebalance cooldown, an `ApplyBackoff`'s applied window, a
+    /// `MarkAvoid`'s avoid entry. Reconcile reads these to avoid
+    /// re-emitting the same action every tick.
+    ///
+    /// BUG_AUDIT_2026_11_14 MOS-04: these were written for every
+    /// emitted action before the handoff, so an action the full queue
+    /// refused was still suppressed until its TTL, and the snapshot
+    /// claimed an avoidance the dispatcher never applied. A refused
+    /// action now commits nothing (the next pass emits it again), and
+    /// one the executor later ends without applying is rolled back by
+    /// [`Self::roll_back_unapplied`].
+    fn commit_suppression(&mut self, pending: &PendingAction) {
+        let now = pending.emitted_at;
+        match &pending.action {
+            super::action::MeshOsAction::RequestEviction { chain, .. } => {
+                self.actual.last_rebalance.insert(*chain, now);
+            }
+            super::action::MeshOsAction::ApplyBackoff { daemon, until } => {
+                self.actual.applied_backoffs.insert(daemon.clone(), *until);
+            }
+            super::action::MeshOsAction::MarkAvoid { peer, reason, ttl } => {
+                // Record the avoided peer so `diff_locality`'s
+                // idempotence guard (`avoid_list.contains_key`) is
+                // live: without this writeback no production path
+                // populates `avoid_list`, so a persistently degraded
+                // peer would re-emit `MarkAvoid` every tick. The entry
+                // decays via the Tick `gc_avoid_list` once `until`
+                // elapses, so a recovered peer is re-evaluated.
+                self.actual.avoid_list.insert(
+                    *peer,
+                    super::state::AvoidEntry {
+                        reason: reason.clone(),
+                        until: now.checked_add(*ttl).unwrap_or(now),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Roll back the suppression state of actions the executor ended
+    /// without applying (MOS-04). Each entry is removed only if it is
+    /// still the one that action committed — same deadline or
+    /// timestamp — so a newer commit for the same key survives.
+    fn roll_back_unapplied(&mut self) {
+        let Some(unapplied) = self.executor_unapplied.as_ref() else {
+            return;
+        };
+        let ended = std::mem::take(&mut *unapplied.lock());
+        for pending in ended {
+            let at = pending.emitted_at;
+            match &pending.action {
+                super::action::MeshOsAction::RequestEviction { chain, .. } => {
+                    if self.actual.last_rebalance.get(chain) == Some(&at) {
+                        self.actual.last_rebalance.remove(chain);
+                    }
+                }
+                super::action::MeshOsAction::ApplyBackoff { daemon, until } => {
+                    if self.actual.applied_backoffs.get(daemon) == Some(until) {
+                        self.actual.applied_backoffs.remove(daemon);
+                    }
+                }
+                super::action::MeshOsAction::MarkAvoid { peer, ttl, .. } => {
+                    let until = at.checked_add(*ttl).unwrap_or(at);
+                    if self
+                        .actual
+                        .avoid_list
+                        .get(peer)
+                        .is_some_and(|e| e.until == until)
+                    {
+                        self.actual.avoid_list.remove(peer);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1886,6 +1956,76 @@ mod tests {
         );
         assert!(lp.actual.forced_evictions.is_empty());
         assert!(lp.actual.forced_placements.is_empty());
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-04: a `MarkAvoid` the full action queue
+    /// refused commits no avoid entry (so the next pass emits it
+    /// again), and one the executor reports as ended unapplied has its
+    /// entry rolled back (and is emitted again). Before, the entry was
+    /// written for every emitted action, delivered or not, and
+    /// suppressed the action until its TTL.
+    #[tokio::test]
+    async fn avoid_suppression_follows_the_handoff_and_the_executor_outcome() {
+        use super::super::action::{ActionId, MaintenanceTransition, MeshOsAction};
+        let cfg = MeshOsConfig {
+            action_queue_capacity: 1,
+            ..fast_test_config()
+        };
+        let MeshOsLoopParts {
+            mesh_loop: lp,
+            handle: _handle,
+            mut actions_rx,
+            reader: _,
+        } = MeshOsLoop::new(cfg);
+        let unapplied: super::super::executor::UnappliedActions = Arc::default();
+        let mut lp = lp.with_executor_unapplied(Arc::clone(&unapplied));
+        let now = std::time::Instant::now();
+        lp.actual.last_tick = Some(now);
+        lp.actual.rtt.insert(42, StdDuration::from_millis(500));
+
+        // A full queue refuses the MarkAvoid.
+        lp.actions_tx
+            .try_send(PendingAction {
+                id: ActionId(9_999),
+                action: MeshOsAction::CommitMaintenanceTransition {
+                    node: 1,
+                    target: MaintenanceTransition::Active,
+                },
+                emitted_at: now,
+            })
+            .unwrap();
+        lp.run_reconcile().await;
+        assert!(
+            !lp.actual.avoid_list.contains_key(&42),
+            "an action the queue refused commits no avoid entry"
+        );
+
+        // With room, the next pass emits it again and commits it.
+        while actions_rx.try_recv().is_ok() {}
+        lp.run_reconcile().await;
+        let handed_over = actions_rx.try_recv().expect("MarkAvoid emitted again");
+        assert!(matches!(
+            handed_over.action,
+            MeshOsAction::MarkAvoid { peer: 42, .. }
+        ));
+        assert!(lp.actual.avoid_list.contains_key(&42));
+        lp.run_reconcile().await;
+        assert!(
+            actions_rx.try_recv().is_err(),
+            "a handed-over MarkAvoid suppresses re-emission"
+        );
+
+        // The executor reports it ended unapplied: the entry is rolled
+        // back and the action emitted again.
+        unapplied.lock().push(handed_over);
+        lp.run_reconcile().await;
+        let again = actions_rx
+            .try_recv()
+            .expect("MarkAvoid emitted again after the executor failed it");
+        assert!(matches!(
+            again.action,
+            MeshOsAction::MarkAvoid { peer: 42, .. }
+        ));
     }
 
     /// MOS-03 follow-up: two force-evictions queued for one chain both

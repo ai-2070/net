@@ -529,6 +529,10 @@ impl MeshOsRuntime {
         if let Some(appender) = failure_appender {
             exec = exec.with_failure_appender(appender);
         }
+        // Actions the executor ends unapplied flow back to the loop,
+        // which rolls back the suppression it committed (MOS-04).
+        let unapplied: super::executor::UnappliedActions = Arc::default();
+        exec = exec.with_unapplied_feedback(Arc::clone(&unapplied));
         let stats = exec.stats_arc();
         // Share the executor's failures ring with the loop so
         // the snapshot publish path copies executor-side
@@ -538,6 +542,7 @@ impl MeshOsRuntime {
             .with_probe_registry(probes.clone())
             .with_scheduler_registry(scheduler.clone())
             .with_executor_failures(exec.recent_failures_handle())
+            .with_executor_unapplied(unapplied)
             .with_executor_failure_writer(
                 exec.failure_seq_handle(),
                 exec.failure_appender_handle(),

@@ -192,6 +192,26 @@ impl ExecutorStats {
     }
 }
 
+/// Feedback from the executor to the event loop: actions the
+/// executor ended without applying (gated, failed without a retry,
+/// out of defer or retry budget, cancelled at close). The loop
+/// committed suppression state for some of them when it handed them
+/// over, and rolls that back when it drains this (MOS-04). Shared
+/// between the two halves by the runtime; see
+/// [`ActionExecutor::with_unapplied_feedback`].
+pub type UnappliedActions = Arc<Mutex<Vec<PendingAction>>>;
+
+/// Whether the event loop commits suppression state for `action` at
+/// handoff, so its failure has to be fed back.
+fn carries_suppression(action: &MeshOsAction) -> bool {
+    matches!(
+        action,
+        MeshOsAction::MarkAvoid { .. }
+            | MeshOsAction::ApplyBackoff { .. }
+            | MeshOsAction::RequestEviction { .. }
+    )
+}
+
 /// Internal heap entry — `Reverse<Instant>` so the smallest
 /// retry deadline is popped first.
 struct DeferredEntry {
@@ -267,6 +287,9 @@ pub struct ActionExecutor<D: ActionDispatcher> {
     /// Defaults to [`NoOpActionChainAppender`] — a real
     /// appender wires only when a chain consumer is set up.
     chain_appender: Arc<dyn ActionChainAppender>,
+    /// Where actions that ended unapplied are reported back to the
+    /// loop. `None` (the default) reports nothing.
+    unapplied: Option<UnappliedActions>,
 }
 
 impl<D: ActionDispatcher> ActionExecutor<D> {
@@ -290,6 +313,29 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             failure_appender: super::failure_chain::no_op_arc(),
             stats: Arc::new(ExecutorStats::default()),
             chain_appender: Arc::new(NoOpActionChainAppender),
+            unapplied: None,
+        }
+    }
+
+    /// Report actions that end without being applied (gated, failed
+    /// without a retry, out of defer or retry budget, cancelled at
+    /// close) into `unapplied`, for the event loop to roll back the
+    /// suppression state it committed at handoff. Give the same
+    /// handle to
+    /// [`MeshOsLoop::with_executor_unapplied`](super::event_loop::MeshOsLoop::with_executor_unapplied);
+    /// the runtime does. Only actions that carry suppression state
+    /// (`MarkAvoid`, `ApplyBackoff`, `RequestEviction`) are reported.
+    pub fn with_unapplied_feedback(mut self, unapplied: UnappliedActions) -> Self {
+        self.unapplied = Some(unapplied);
+        self
+    }
+
+    /// Report `action` as ended without being applied (MOS-04).
+    fn note_unapplied(&self, action: &PendingAction) {
+        if let Some(unapplied) = self.unapplied.as_ref() {
+            if carries_suppression(&action.action) {
+                unapplied.lock().push(action.clone());
+            }
         }
     }
 
@@ -423,6 +469,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
             self.record_failure(format!("action-id:{}", entry.action.id.0), reason.clone());
             let r = append_failed(&self.chain_appender, &entry.action, reason, None);
             self.record_chain_append(entry.action.id.0, "cancelled_at_close", r);
+            self.note_unapplied(&entry.action);
         }
     }
 
@@ -504,6 +551,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                     self.record_failure(format!("action-id:{}", action.id.0), reason.clone());
                     let r = append_failed(&self.chain_appender, &action, reason, None);
                     self.record_chain_append(action.id.0, "failed_defer_budget", r);
+                    self.note_unapplied(&action);
                     return;
                 }
                 ExecutorStats::inc(&self.stats.deferred);
@@ -531,6 +579,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                     Some(cooldown_ms),
                 );
                 self.record_chain_append(action.id.0, "gated", r);
+                self.note_unapplied(&action);
             }
         }
     }
@@ -592,6 +641,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                         self.record_failure(format!("action-id:{}", action.id.0), reason.clone());
                         let r = append_failed(&self.chain_appender, &action, reason, None);
                         self.record_chain_append(action.id.0, "failed_retry_budget", r);
+                        self.note_unapplied(&action);
                         return;
                     }
                     ExecutorStats::inc(&self.stats.dispatch_retries);
@@ -616,6 +666,7 @@ impl<D: ActionDispatcher> ActionExecutor<D> {
                     self.record_failure(format!("action-id:{}", action.id.0), err.reason);
                     let r = append_failed(&self.chain_appender, &action, reason, None);
                     self.record_chain_append(action.id.0, "failed", r);
+                    self.note_unapplied(&action);
                 }
             }
         }
@@ -1073,6 +1124,55 @@ mod tests {
                 .any(|r| r.source == "action-id:7" && r.reason.contains("cancelled")),
             "the cancellation is on the failure ring: {ring:?}"
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-04: a suppression-bearing action that
+    /// fails without a retry is reported back to the loop; a dispatched
+    /// one, and an action that carries no suppression, are not.
+    #[tokio::test]
+    async fn unapplied_suppression_actions_are_reported_back() {
+        let (tx, rx) = mpsc::channel(8);
+        let dispatcher = Arc::new(LoggingDispatcher::new());
+        let unapplied: UnappliedActions = Arc::default();
+        let exec = ActionExecutor::new(rx, fast_cfg(), Arc::clone(&dispatcher))
+            .with_unapplied_feedback(Arc::clone(&unapplied));
+        let task = tokio::spawn(exec.run());
+        let avoid = |id| {
+            pending(
+                id,
+                MeshOsAction::MarkAvoid {
+                    peer: 42,
+                    reason: "rtt".into(),
+                    ttl: Duration::from_secs(60),
+                },
+            )
+        };
+
+        dispatcher.fail_next(DispatchError::drop("refused"));
+        tx.send(avoid(1)).await.unwrap();
+        for _ in 0..400 {
+            if dispatcher.fail_next.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        dispatcher.fail_next(DispatchError::drop("refused"));
+        tx.send(pending(
+            2,
+            MeshOsAction::CommitMaintenanceTransition {
+                node: 1,
+                target: MaintenanceTransition::Active,
+            },
+        ))
+        .await
+        .unwrap();
+        tx.send(avoid(3)).await.unwrap();
+        drop(tx);
+        let stats = task.await.expect("join");
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.dispatched.load(Ordering::Relaxed), 1);
+        let reported: Vec<u64> = unapplied.lock().iter().map(|p| p.id.0).collect();
+        assert_eq!(reported, vec![1], "only the failed MarkAvoid is reported");
     }
 
     #[tokio::test]
