@@ -604,6 +604,7 @@ pub async fn boot(cli: Cli) -> Result<BootedDaemon, DaemonError> {
     // One source subnet per daemon (D0). Also normalizes every group's
     // and template's `source_subnet` to it.
     let scope = scope::resolve(&mut config)?;
+    check_unique_template_names(&config.templates)?;
 
     // Boot the MeshNode, install the registry, expose the RPC
     // service. Order matters: `set_aggregator_registry` and
@@ -701,19 +702,7 @@ pub async fn boot(cli: Cli) -> Result<BootedDaemon, DaemonError> {
     // `LifecycleGroup::spawn`), but groups themselves were
     // sequential. Boot of N groups of M replicas now takes
     // ~max(per-replica start latency) instead of N × max.
-    let spawn_futures = config.groups.iter().map(|group_cfg| {
-        let registry = registry.clone();
-        let mesh = mesh.clone();
-        async move {
-            let res = spawn_group(&registry, &mesh, group_cfg, scope).await;
-            (group_cfg.name.clone(), res)
-        }
-    });
-    let results = futures::future::join_all(spawn_futures).await;
-    for (name, res) in results {
-        res?;
-        tracing::info!(name, "group spawned + registered");
-    }
+    spawn_static_groups(&registry, &mesh, &config.groups, scope).await?;
 
     // NOTE: the mesh's receive loop is NOT started here.
     // Callers (`run()`, integration tests) call
@@ -766,9 +755,21 @@ impl AggregatorSpec {
                 error: "summary_interval_ms must be >= 10".into(),
             });
         }
+        // BUG_AUDIT_2026_11_14 AGDA-02: an empty list passed here and
+        // reached the per-replica factory, whose
+        // `AggregatorDaemon::new(..).expect(..)` panicked on
+        // `NoFoldKinds` instead of boot returning this typed error.
+        // Templates get the same refusal from their dry construction.
+        if group_cfg.fold_kinds.is_empty() {
+            return Err(DaemonError::AggregatorConfig {
+                name: group_cfg.name.clone(),
+                error: "fold_kinds must not be empty".into(),
+            });
+        }
         for kind in &group_cfg.fold_kinds {
             check_known_fold_kind(*kind, &group_cfg.name)?;
         }
+        check_no_duplicate_fold_kinds(&group_cfg.fold_kinds, &group_cfg.name)?;
         let group_seed = match &group_cfg.group_seed {
             Some(s) => decode_seed(s).map_err(|e| DaemonError::GroupSeedInvalid {
                 name: group_cfg.name.clone(),
@@ -845,6 +846,46 @@ fn check_known_fold_kind(kind: u16, name: &str) -> Result<(), DaemonError> {
     }
 }
 
+/// Refuse two `[[template]]` blocks with one name.
+///
+/// BUG_AUDIT_2026_11_14 AGDA-04: the config contract requires unique
+/// names, but each template was validated on its own and the index
+/// (`build_template_index`) silently kept the last of a duplicate pair,
+/// so the first definition was unreachable by Spawn and Scale with no
+/// diagnostic.
+fn check_unique_template_names(templates: &[TemplateConfig]) -> Result<(), DaemonError> {
+    for (i, tpl) in templates.iter().enumerate() {
+        if templates[..i].iter().any(|t| t.name == tpl.name) {
+            return Err(DaemonError::AggregatorConfig {
+                name: tpl.name.clone(),
+                error: "two [[template]] blocks share this name; template names must be unique"
+                    .into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a fold-kind list that names a kind twice.
+///
+/// BUG_AUDIT_2026_11_14 AGDA-03: duplicates were accepted, the daemon
+/// config deduplicated them (`AggregatorConfig::with_fold_kind`), and
+/// Scale compared that deduplicated live list with the template's raw
+/// one, so scaling a group spawned from `fold_kinds = [1, 1]` with the
+/// same template failed with "fold_kinds differ". Refused at load for
+/// templates and static groups alike.
+fn check_no_duplicate_fold_kinds(kinds: &[u16], name: &str) -> Result<(), DaemonError> {
+    for (i, kind) in kinds.iter().enumerate() {
+        if kinds[..i].contains(kind) {
+            return Err(DaemonError::AggregatorConfig {
+                name: name.to_string(),
+                error: format!("fold_kinds lists {kind:#06x} more than once"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Shared lifecycle-spawn + register-with-monitor path used by
 /// both the static `[[group]]` boot loop and the Spawn RPC's
 /// dynamic deployment. The monitor factory closure rebuilds an
@@ -883,9 +924,23 @@ async fn spawn_and_register(
         }
     };
     let monitor_interval = Duration::from_millis(spec.summary_interval_ms.saturating_mul(4));
-    registry
-        .register_with_monitor(spec.name.clone(), group, monitor_factory, monitor_interval)
-        .map_err(|e| SpawnAndRegisterError::RegisterFailed(format!("{e}")))
+    // A refused registration consumes the group without stopping it;
+    // its replicas' background loops would run on with no owner (AGDA-01).
+    let replicas = group.replicas();
+    match registry.register_with_monitor(
+        spec.name.clone(),
+        group,
+        monitor_factory,
+        monitor_interval,
+    ) {
+        Ok(entry) => Ok(entry),
+        Err(e) => {
+            for replica in replicas {
+                net::adapter::net::behavior::lifecycle::LifecycleDaemon::on_stop(&*replica).await;
+            }
+            Err(SpawnAndRegisterError::RegisterFailed(format!("{e}")))
+        }
+    }
 }
 
 /// Internal error from [`spawn_and_register`]. Each variant
@@ -895,6 +950,59 @@ async fn spawn_and_register(
 enum SpawnAndRegisterError {
     SpawnFailed(String),
     RegisterFailed(String),
+}
+
+/// Spawn and register every static `[[group]]`, all or none.
+///
+/// BUG_AUDIT_2026_11_14 AGDA-01: boot started every group with
+/// `join_all` and then returned on the first error, leaving the groups
+/// that had succeeded registered and running: their monitors, publishers
+/// and the mesh (whose socket is bound exclusively) outlived the failed
+/// boot, and an embedder that kept its runtime alive could not boot a
+/// corrected config on the same address. Every spec is now resolved
+/// before anything starts, and a later failure stops and unregisters
+/// the groups this call registered before the error is returned.
+async fn spawn_static_groups(
+    registry: &Arc<AggregatorRegistry>,
+    mesh: &Arc<MeshNode>,
+    groups: &[GroupConfig],
+    scope: scope::Scope,
+) -> Result<(), DaemonError> {
+    for group_cfg in groups {
+        AggregatorSpec::from_group(group_cfg, scope)?;
+    }
+    let spawn_futures = groups.iter().map(|group_cfg| {
+        let registry = registry.clone();
+        let mesh = mesh.clone();
+        async move {
+            let res = spawn_group(&registry, &mesh, group_cfg, scope).await;
+            (group_cfg.name.clone(), res)
+        }
+    });
+    let results = futures::future::join_all(spawn_futures).await;
+    let mut started = Vec::new();
+    let mut first_error = None;
+    for (name, res) in results {
+        match res {
+            Ok(()) => {
+                tracing::info!(name, "group spawned + registered");
+                started.push(name);
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    let Some(error) = first_error else {
+        return Ok(());
+    };
+    for name in started {
+        match registry.unregister(&name).await {
+            Ok(group) => group.stop().await,
+            Err(e) => tracing::warn!(name, error = %e, "rollback could not unregister group"),
+        }
+    }
+    Err(error)
 }
 
 async fn spawn_group(
@@ -982,6 +1090,7 @@ fn validate_template(tpl: &TemplateConfig, mesh: &Arc<MeshNode>) -> Result<(), D
     for kind in &tpl.fold_kinds {
         check_known_fold_kind(*kind, &tpl.name)?;
     }
+    check_no_duplicate_fold_kinds(&tpl.fold_kinds, &tpl.name)?;
     // Dry-build the AggregatorConfig + AggregatorDaemon::new to
     // catch anything the field-wise checks miss. The throwaway
     // daemon is dropped before returning; `new` doesn't mutate
@@ -1093,6 +1202,10 @@ fn make_spawner(
         let spawn_lock = spawn_lock.clone();
         Box::pin(async move {
             let _serialized = spawn_lock.lock().await;
+            // Admitted for the whole spawn, so a drain waits for it (AGG-05).
+            let _permit = registry.begin_mutation().await.ok_or_else(|| {
+                RegistryRpcError::SpawnRejected("the daemon is shutting down".into())
+            })?;
             check_spawn_limits(limits, req.replica_count, Some(registry.entries().len()))?;
             let template = resolve_template(&by_name, &req.template_name)?;
             let spec = AggregatorSpec::from_template(
@@ -1145,6 +1258,10 @@ fn make_scaler(
         let mesh = mesh.clone();
         let by_name = by_name.clone();
         Box::pin(async move {
+            // Admitted for the whole resize, so a drain waits for it (AGG-05).
+            let _permit = registry.begin_mutation().await.ok_or_else(|| {
+                RegistryRpcError::ScaleRejected("the daemon is shutting down".into())
+            })?;
             // Scale adds no group, so only the per-group ceiling
             // applies — but it applies here too, or Spawn(16) followed
             // by Scale(255) would walk straight around it.
@@ -1180,30 +1297,6 @@ fn make_scaler(
             if req.target_replica_count as usize == existing_entry.replica_count().await {
                 return Ok(snapshot_group(&existing_entry).await);
             }
-            // Validate the resolved spec against the existing
-            // group's live config. Read from the first replica's
-            // AggregatorConfig — every replica shares the same
-            // spec, so any one is representative.
-            {
-                let snap = existing_entry.snapshot().await;
-                if let Some(replica) = snap.replicas.first() {
-                    let cfg = replica.config();
-                    if cfg.source_subnet != spec.source_subnet {
-                        return Err(RegistryRpcError::ScaleRejected(format!(
-                            "template `{}` source_subnet {} does not match \
-                             existing group's source_subnet {}",
-                            req.template_name, spec.source_subnet, cfg.source_subnet
-                        )));
-                    }
-                    if cfg.fold_kinds != spec.fold_kinds {
-                        return Err(RegistryRpcError::ScaleRejected(format!(
-                            "template `{}` fold_kinds differ from existing \
-                             group's fold_kinds",
-                            req.template_name
-                        )));
-                    }
-                }
-            }
             let aggregator_cfg = spec.aggregator_config();
             let factory_mesh = mesh.clone();
             let factory_cfg = aggregator_cfg.clone();
@@ -1214,8 +1307,37 @@ fn make_scaler(
                         .expect("aggregator config validated by AggregatorSpec resolution"),
                 )
             };
+            // Validate the resolved spec against the live config of the
+            // same retained entry that is resized, under its group lock
+            // (AGG-04). Read from the first replica's AggregatorConfig —
+            // every replica shares the same spec, so any one is
+            // representative.
+            let template_name = req.template_name.clone();
+            let validate = |group: &net::adapter::net::behavior::lifecycle::LifecycleGroup<
+                AggregatorDaemon,
+            >| {
+                use net::adapter::net::behavior::aggregator::AggregatorRegistryError as E;
+                if let Some(replica) = group.replica(0) {
+                    let cfg = replica.config();
+                    if cfg.source_subnet != spec.source_subnet {
+                        return Err(E::ScaleFailed(format!(
+                            "template `{}` source_subnet {} does not match \
+                             existing group's source_subnet {}",
+                            template_name, spec.source_subnet, cfg.source_subnet
+                        )));
+                    }
+                    if cfg.fold_kinds != spec.fold_kinds {
+                        return Err(E::ScaleFailed(format!(
+                            "template `{}` fold_kinds differ from existing \
+                             group's fold_kinds",
+                            template_name
+                        )));
+                    }
+                }
+                Ok(())
+            };
             let entry = registry
-                .scale_group(&req.group_name, req.target_replica_count, factory)
+                .scale_entry(&existing_entry, req.target_replica_count, validate, factory)
                 .await
                 .map_err(|e| match e {
                     net::adapter::net::behavior::aggregator::AggregatorRegistryError::NotFound(g) => {
@@ -1260,6 +1382,10 @@ async fn wait_for_shutdown() {
 /// before continuing. Used by `run()`'s shutdown path and
 /// available for tests that want to drive a clean teardown.
 pub async fn drain_registry(registry: &Arc<AggregatorRegistry>) {
+    // AGG-05: refuse new Spawn / Scale operations and wait out the ones
+    // in flight before taking the inventory, so a group one of them
+    // registers is drained too rather than left running.
+    registry.close_mutations().await;
     for name in registry.names() {
         match registry.unregister(&name).await {
             Ok(group) => {
@@ -1608,6 +1734,85 @@ psk_hex = \"{SENTINEL}\" trailing
         }
     }
 
+    fn group(fold_kinds: Vec<u16>) -> GroupConfig {
+        GroupConfig {
+            name: "g".into(),
+            source_subnet: String::new(),
+            fold_kinds,
+            replica_count: 2,
+            summary_interval_ms: 50,
+            group_seed: None,
+        }
+    }
+
+    fn global_scope() -> scope::Scope {
+        scope::Scope {
+            subnet: net::adapter::net::SubnetId::GLOBAL,
+            summary_visibility: net::adapter::net::Visibility::ParentVisible,
+        }
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-02: a static group with no fold kinds
+    /// is a typed configuration error, not a factory panic at boot.
+    #[test]
+    fn a_static_group_with_no_fold_kinds_is_refused() {
+        match AggregatorSpec::from_group(&group(vec![]), global_scope()) {
+            Err(DaemonError::AggregatorConfig { name, error }) => {
+                assert_eq!(name, "g");
+                assert!(error.contains("fold_kinds"), "msg was: {error}");
+            }
+            other => panic!("expected AggregatorConfig, got {other:?}"),
+        }
+        assert!(AggregatorSpec::from_group(&group(vec![1]), global_scope()).is_ok());
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-03: a fold kind listed twice is refused
+    /// at load, for templates and static groups, rather than accepted and
+    /// then failing every Scale with "fold_kinds differ".
+    #[tokio::test]
+    async fn duplicate_fold_kinds_are_refused_at_load() {
+        let tpl = TemplateConfig {
+            name: "dup".into(),
+            source_subnet: "3.7".into(),
+            fold_kinds: vec![1, 1],
+            summary_interval_ms: 50,
+        };
+        let mesh = test_mesh().await;
+        match validate_template(&tpl, &mesh) {
+            Err(DaemonError::AggregatorConfig { name, error }) => {
+                assert_eq!(name, "dup");
+                assert!(error.contains("more than once"), "msg was: {error}");
+            }
+            other => panic!("expected AggregatorConfig, got {other:?}"),
+        }
+        assert!(matches!(
+            AggregatorSpec::from_group(&group(vec![1, 1]), global_scope()),
+            Err(DaemonError::AggregatorConfig { .. })
+        ));
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-04: two templates with one name are
+    /// refused instead of the last silently replacing the first.
+    #[test]
+    fn duplicate_template_names_are_refused() {
+        let tpl = |kind: u16| TemplateConfig {
+            name: "primary".into(),
+            source_subnet: String::new(),
+            fold_kinds: vec![kind],
+            summary_interval_ms: 50,
+        };
+        match check_unique_template_names(&[tpl(1), tpl(3)]) {
+            Err(DaemonError::AggregatorConfig { name, error }) => {
+                assert_eq!(name, "primary");
+                assert!(error.contains("unique"), "msg was: {error}");
+            }
+            other => panic!("expected AggregatorConfig, got {other:?}"),
+        }
+        let mut other = tpl(3);
+        other.name = "secondary".into();
+        assert!(check_unique_template_names(&[tpl(1), other]).is_ok());
+    }
+
     #[tokio::test]
     async fn validate_template_dry_new_catches_empty_fold_kinds() {
         // No fold_kinds → `AggregatorDaemon::new` returns
@@ -1627,6 +1832,70 @@ psk_hex = \"{SENTINEL}\" trailing
             }
             other => panic!("expected AggregatorConfig, got {other:?}"),
         }
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGDA-01: when one static group fails, the
+    /// groups already registered are stopped and unregistered, and a
+    /// group refused by spec validation starts nothing at all.
+    #[tokio::test]
+    async fn a_failed_static_boot_leaves_no_group_running() {
+        let mesh = test_mesh().await;
+        let registry = Arc::new(AggregatorRegistry::new());
+        // Same name twice: one registers, the other is refused.
+        let mut second = group(vec![3]);
+        second.replica_count = 1;
+        let err = spawn_static_groups(&registry, &mesh, &[group(vec![1]), second], global_scope())
+            .await
+            .expect_err("the duplicate registration fails boot");
+        assert!(matches!(err, DaemonError::Registry(_)), "{err:?}");
+        assert!(
+            registry.names().is_empty(),
+            "the group that registered is rolled back: {:?}",
+            registry.names()
+        );
+
+        // A spec error starts nothing.
+        let mut bad = group(vec![3]);
+        bad.name = "bad".into();
+        bad.replica_count = 0;
+        let err = spawn_static_groups(&registry, &mesh, &[group(vec![1]), bad], global_scope())
+            .await
+            .expect_err("replica_count 0 fails boot");
+        assert!(
+            matches!(err, DaemonError::AggregatorConfig { .. }),
+            "{err:?}"
+        );
+        assert!(registry.names().is_empty());
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-05: a drain waits for an admitted
+    /// mutation, and the group it registers is drained too.
+    #[tokio::test]
+    async fn drain_waits_for_an_admitted_spawn_and_drains_its_group() {
+        let mesh = test_mesh().await;
+        let registry = Arc::new(AggregatorRegistry::new());
+        let permit = registry.begin_mutation().await.expect("admitted");
+        let drain = {
+            let registry = registry.clone();
+            tokio::spawn(async move { drain_registry(&registry).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The in-flight spawn registers its group, then finishes.
+        let spec = AggregatorSpec::from_group(&group(vec![1]), global_scope()).expect("spec");
+        spawn_and_register(&spec, &registry, &mesh)
+            .await
+            .unwrap_or_else(|_| panic!("spawn"));
+        drop(permit);
+        drain.await.expect("join");
+        assert!(
+            registry.names().is_empty(),
+            "the group registered during the drain is drained: {:?}",
+            registry.names()
+        );
+        assert!(
+            registry.begin_mutation().await.is_none(),
+            "no spawn after a drain"
+        );
     }
 }
 

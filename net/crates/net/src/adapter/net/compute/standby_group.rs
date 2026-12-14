@@ -543,6 +543,8 @@ impl StandbyGroup {
         let requirements = daemon_factory().requirements();
         let mut exclude: HashSet<u64> = HashSet::new();
         exclude.insert(failed_node_id);
+        // CGRP-09: prefer a spare node over a surviving member's node.
+        let survivors = self.coord.surviving_member_nodes(failed_node_id);
 
         for &index in &affected {
             if index == self.active_index {
@@ -557,19 +559,23 @@ impl StandbyGroup {
             let keypair = EntityKeypair::from_bytes(self.members[index as usize].keypair_secret);
             let entity_id_bytes: NodeId = *keypair.entity_id().as_bytes();
 
-            let placement =
-                match GroupCoordinator::place_with_spread(scheduler, &requirements, &exclude) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(
-                            index,
-                            error = %e,
-                            "StandbyGroup::on_node_failure: place_with_spread failed; \
-                             slot left registered for later recovery (#7)"
-                        );
-                        continue;
-                    }
-                };
+            let placement = match GroupCoordinator::place_with_spread_preferring(
+                scheduler,
+                &requirements,
+                &exclude,
+                &survivors,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(
+                        index,
+                        error = %e,
+                        "StandbyGroup::on_node_failure: place_with_spread failed; \
+                         slot left registered for later recovery (#7)"
+                    );
+                    continue;
+                }
+            };
 
             // Standby keypairs are stored per-member; the new
             // origin_hash matches the old. Atomic upsert via
@@ -841,6 +847,8 @@ impl StandbyGroup {
 
         let mut exclude: HashSet<u64> = HashSet::new();
         exclude.insert(failed_node_id);
+        // CGRP-09: prefer a spare node over a surviving member's node.
+        let survivors = self.coord.surviving_member_nodes(failed_node_id);
 
         for &index in &affected {
             if index == self.active_index {
@@ -856,11 +864,12 @@ impl StandbyGroup {
                 optional: &optional,
             };
 
-            let decision = match GroupCoordinator::place_member(
+            let decision = match GroupCoordinator::place_member_preferring(
                 scheduler,
                 &artifact,
                 &requirements,
                 &exclude,
+                &survivors,
                 placement,
                 tie_break,
             ) {

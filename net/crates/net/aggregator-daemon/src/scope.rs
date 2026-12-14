@@ -142,14 +142,7 @@ fn check_audience(
             // "No restriction at this level": every peer has it.
             continue;
         }
-        let assignable = rules.iter().any(|rule| {
-            rule.level == level
-                && rule.values.iter().any(|(tag_value, v)| {
-                    // A mapping matching only the empty tag never fires
-                    // (`SubnetPolicy::can_assign_non_global`).
-                    *v == value && !(rule.tag_prefix.is_empty() && tag_value.is_empty())
-                })
-        });
+        let assignable = level_value_reachable(rules, level, value);
         if !assignable {
             return Err(DaemonError::SubnetUnreachable {
                 subnet: subnet.to_string(),
@@ -160,6 +153,41 @@ fn check_audience(
         }
     }
     Ok(())
+}
+
+/// Whether some peer can end up with `value` at `level` under the
+/// ordered rules.
+///
+/// Same-level rules are later-rule-wins (`SubnetPolicy` evaluates them
+/// in order and overwrites the level), so a mapping `tag → value` is
+/// effective only if no later rule at the same level also matches that
+/// tag: a peer carrying it is always rewritten by the later rule. The
+/// value is reachable iff some mapping to it survives that check; the
+/// one-tag set `{tag}` then lands on it, and conversely the winning tag
+/// of whichever rule writes the level last is such a mapping.
+///
+/// BUG_AUDIT_2026_11_14 AGG-07: this used to accept any mapping
+/// containing the value, so `region:eu → 3` followed by
+/// `region:eu → 4` passed a subnet-3 audience that no peer can reach.
+fn level_value_reachable(rules: &[SubnetRuleConfig], level: u8, value: u8) -> bool {
+    rules.iter().enumerate().any(|(i, rule)| {
+        rule.level == level
+            && rule.values.iter().any(|(tag_value, v)| {
+                // A mapping matching only the empty tag never fires
+                // (`SubnetPolicy::can_assign_non_global`).
+                if *v != value || (rule.tag_prefix.is_empty() && tag_value.is_empty()) {
+                    return false;
+                }
+                let tag = format!("{}{}", rule.tag_prefix, tag_value);
+                !rules[i + 1..].iter().any(|later| {
+                    later.level == level
+                        && tag
+                            .strip_prefix(later.tag_prefix.as_str())
+                            .and_then(|rest| later.values.get(rest))
+                            .is_some_and(|v| *v != 0)
+                })
+            })
+    })
 }
 
 /// The config spelling of `visibility`, for error messages.
@@ -339,6 +367,53 @@ mod tests {
         }
         // Global summaries reach everyone, so nothing is checked.
         outcome("5.1", "global").expect("global summaries");
+    }
+
+    /// BUG_AUDIT_2026_11_14 AGG-07: a mapping a later same-level rule
+    /// always overrides does not make its value reachable.
+    #[test]
+    fn a_shadowed_mapping_does_not_make_its_value_reachable() {
+        const SHADOWED: &str = r#"
+            [[subnet_rule]]
+            tag_prefix = "region:"
+            level = 0
+            values = { "eu" = 3 }
+
+            [[subnet_rule]]
+            tag_prefix = "region:"
+            level = 0
+            values = { "eu" = 4 }
+        "#;
+        let outcome = |subnet: &str| {
+            let mut c = config(&format!(
+                "subnet = \"{subnet}\"\nsummary_visibility = \"subnet-local\"\n{SHADOWED}"
+            ));
+            resolve(&mut c).map(|_| ())
+        };
+        match outcome("3") {
+            Err(DaemonError::SubnetUnreachable {
+                level: 0, value: 3, ..
+            }) => {}
+            other => panic!("expected 3 unreachable (shadowed by the later rule), got {other:?}"),
+        }
+        outcome("4").expect("the later rule's value is reachable");
+
+        // A later rule that matches other tags only does not shadow.
+        const DISJOINT: &str = r#"
+            [[subnet_rule]]
+            tag_prefix = "region:"
+            level = 0
+            values = { "eu" = 3 }
+
+            [[subnet_rule]]
+            tag_prefix = "zone:"
+            level = 0
+            values = { "eu" = 4 }
+        "#;
+        let mut c = config(&format!(
+            "subnet = \"3\"\nsummary_visibility = \"subnet-local\"\n{DISJOINT}"
+        ));
+        resolve(&mut c).expect("region:eu is not matched by the zone: rule");
     }
 
     #[test]
