@@ -819,13 +819,34 @@ impl GreedyRuntime {
         // hashes (`MeshNode::chain_hex`). `None` means "no hint
         // applies" — the admission code treats that as "target
         // not held" for fail-closed StrictRequired.
+        //
+        // PLMT-04: each declared target is resolved on its own. The gate
+        // takes one answer, so it is the answer for every declaration
+        // the policy makes binding: under `StrictRequired` both keys are
+        // requirements and must both be held; otherwise only the strict
+        // key can block. Resolving `strict.or_else(soft)` answered for
+        // the strict target alone, so a held strict target admitted a
+        // chain whose soft target — binding under `StrictRequired` — was
+        // not held.
         let colocation_target_held = {
             let meta = &chain_caps.metadata;
-            let hex = meta
-                .get(&self.inner.metadata_keys.colocate_with_strict)
-                .or_else(|| meta.get(&self.inner.metadata_keys.colocate_with));
-            hex.and_then(|h| u64::from_str_radix(h, 16).ok())
-                .map(|target| self.inner.cache.lock().contains_origin(target))
+            let held = |key: &str| {
+                meta.get(key).map(|hex| {
+                    u64::from_str_radix(hex, 16)
+                        .is_ok_and(|target| self.inner.cache.lock().contains_origin(target))
+                })
+            };
+            let strict = held(&self.inner.metadata_keys.colocate_with_strict);
+            let soft = held(&self.inner.metadata_keys.colocate_with);
+            let strict_required = matches!(
+                self.inner.config.colocation_policy,
+                crate::adapter::net::behavior::placement::ColocationPolicy::StrictRequired
+            );
+            match (strict_required, strict, soft) {
+                (true, Some(s), Some(f)) => Some(s && f),
+                (_, Some(s), _) => Some(s),
+                (_, None, f) => f,
+            }
         };
 
         // 1. Admission decision (pure).
@@ -1763,6 +1784,52 @@ mod tests {
         assert_eq!(
             outcome,
             DispatchOutcome::RejectedByAdmission(AdmitRejectReason::Colocation)
+        );
+    }
+
+    /// PLMT-04: under `StrictRequired`, a strict and a soft colocation
+    /// target are separate requirements — a held strict target does not
+    /// admit a chain whose soft target is not held.
+    #[tokio::test]
+    async fn each_colocation_declaration_is_resolved_on_its_own() {
+        use crate::adapter::net::behavior::tag::Tag;
+        let cfg = GreedyConfig::default()
+            .with_intent_match(super::super::IntentMatchPolicy::Disabled)
+            .with_colocation_policy(super::super::ColocationPolicy::StrictRequired);
+        let (rt, _sink) = build_runtime(cfg);
+        let scoped = || {
+            let mut caps = CapabilitySet::default();
+            caps.tags.insert(Tag::Reserved {
+                prefix: "scope:".to_string(),
+                body: "any".to_string(),
+            });
+            caps
+        };
+        rt.dispatch_event(&cn("test/held"), 0xCAFE, &scoped(), b"hello")
+            .await;
+
+        let mut follower = scoped();
+        follower.metadata.insert(
+            "colocate-with-strict".to_string(),
+            format!("{:016x}", 0xCAFEu64),
+        );
+        follower
+            .metadata
+            .insert("colocate-with".to_string(), format!("{:016x}", 0xBEEFu64));
+        assert_eq!(
+            rt.dispatch_event(&cn("test/both"), 0xF002, &follower, b"hi")
+                .await,
+            DispatchOutcome::RejectedByAdmission(AdmitRejectReason::Colocation),
+            "the soft target is binding under StrictRequired and is not held"
+        );
+
+        // Both held: admitted.
+        rt.dispatch_event(&cn("test/held-2"), 0xBEEF, &scoped(), b"hello")
+            .await;
+        assert_eq!(
+            rt.dispatch_event(&cn("test/both-2"), 0xF003, &follower, b"hi")
+                .await,
+            DispatchOutcome::Cached
         );
     }
 
