@@ -803,14 +803,6 @@ fn node_action_for(code: KeyCode) -> Option<NodeActionKind> {
     }
 }
 
-/// ICE commit pipeline shared by every ICE variant: simulate
-/// (binds `issued_at_ms` + `blast_hash`), sign with the
-/// deck's operator identity, commit the signed bundle. Errors
-/// surface in the audit ring as `Rejected` entries; on
-/// success the audit row reads `Accepted`. Failures at the
-/// simulate / commit boundary also flow into `toast_tx` so
-/// the operator sees the rejection in the footer immediately
-/// instead of waiting for the audit ring to update.
 /// The proposal an ICE confirmation approved, rebuilt from its parts for
 /// the commit (DECK-02). It used to be rebuilt from the action and
 /// simulated again: a new `issued_at_ms`, possibly a new blast radius,
@@ -828,12 +820,49 @@ fn approved_proposal(
     )
 }
 
+/// How long a confirmation may sit open before its proposal is too old to
+/// commit: the substrate's signing freshness window, less a margin for the
+/// commit's own latency and clock skew.
+const ICE_APPROVAL_MAX_AGE_MS: u64 =
+    net_sdk::deck::DEFAULT_SIGNING_FRESHNESS_WINDOW.as_millis() as u64 - 10_000;
+
+/// Whether a proposal simulated at `issued_at_ms` is too old to commit at
+/// `now_ms`. The commit signs the stamp the operator saw (DECK-02), so a
+/// confirmation left open past the freshness window would only be refused
+/// by the substrate as `envelope_expired`.
+fn approval_is_stale(issued_at_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(issued_at_ms) >= ICE_APPROVAL_MAX_AGE_MS
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// ICE commit pipeline shared by every ICE variant: rebuild the approved
+/// proposal (its `issued_at_ms` and blast radius, as shown), sign it with
+/// the deck's operator identity, commit the signed bundle. Errors surface
+/// in the audit ring as `Rejected` entries; on success the audit row reads
+/// `Accepted`. Failures at the commit boundary also flow into `toast_tx`
+/// so the operator sees the rejection in the footer immediately instead of
+/// waiting for the audit ring to update. A confirmation older than the
+/// signing freshness window is not sent: the operator proposes it again,
+/// which simulates afresh.
 async fn dispatch_ice(
     deck: &Arc<DeckClient>,
     approved: crate::widgets::confirm::ApprovedIce,
     toast_tx: std::sync::mpsc::Sender<String>,
 ) {
     let kind = approved.action.kind();
+    if approval_is_stale(approved.issued_at_ms, now_unix_ms()) {
+        let _ = toast_tx.send(format!(
+            "ICE {kind} not sent: the preview is older than the signing window; \
+             propose it again to re-simulate"
+        ));
+        return;
+    }
     let simulated = match approved_proposal(deck, approved) {
         Ok(s) => s,
         Err(err) => {
@@ -4426,6 +4455,26 @@ mod ice_confirmation_tests {
     /// so the commit carried a new stamp and whatever blast radius the
     /// state produced by then, a preview nobody reviewed. The commit must
     /// execute the proposal that was shown.
+    /// DECK-02 review: the commit signs the stamp the operator saw, and
+    /// nothing refreshed it, so a confirmation left open past the signing
+    /// freshness window was refused by the substrate as `envelope_expired`
+    /// after the operator confirmed. Such a confirmation is not sent.
+    #[test]
+    fn a_confirmation_past_the_signing_window_is_not_sent() {
+        let issued = 1_000_000;
+        assert!(!approval_is_stale(issued, issued));
+        assert!(!approval_is_stale(
+            issued,
+            issued + ICE_APPROVAL_MAX_AGE_MS - 1
+        ));
+        assert!(approval_is_stale(issued, issued + ICE_APPROVAL_MAX_AGE_MS));
+        assert!(
+            ICE_APPROVAL_MAX_AGE_MS
+                < net_sdk::deck::DEFAULT_SIGNING_FRESHNESS_WINDOW.as_millis() as u64,
+            "stale before the substrate would refuse it"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ice_confirmation_commits_the_proposal_it_showed() {
         let harness = crate::runtime::spawn().await.expect("harness");
