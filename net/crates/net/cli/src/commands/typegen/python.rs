@@ -113,6 +113,9 @@ struct Builder {
     /// Every name bound in the generated module; hoisted classes are
     /// allocated from it so they never rebind a definition or each other.
     ns: Namespace,
+    /// Each slot's `$defs`, so a `$ref` can be followed to what it lowers
+    /// to.
+    def_schemas: std::collections::BTreeMap<(Slot, String), Schema>,
     decls: Vec<Decl>,
     needs_any: bool,
     needs_literal: bool,
@@ -124,6 +127,7 @@ impl Builder {
             defs,
             slot: Slot::Input,
             ns,
+            def_schemas: Default::default(),
             decls: Vec::new(),
             needs_any: false,
             needs_literal: false,
@@ -171,8 +175,14 @@ impl Builder {
                     .collect::<Vec<_>>()
                     .join(" | ")
             }
-            // Inline intersections don't lower to a Python type cleanly;
-            // top-level allOf is handled as inheritance in `lower_named`.
+            // An `allOf` of model refs and inline objects is hoisted into a
+            // class (see `lower_named`); any other intersection has no
+            // Python type.
+            Schema::Intersection(_) if self.lowers_to_model(schema, 0) => {
+                let name = self.ns.alloc(suggested);
+                self.lower_named(&name, schema, None);
+                name
+            }
             Schema::Intersection(_) => {
                 self.needs_any = true;
                 "Any".into()
@@ -265,28 +275,64 @@ impl Builder {
         }));
     }
 
+    /// Whether `schema` lowers to a Pydantic model class: an object, an
+    /// `allOf` of model-valued parts, or a `$ref` to one (followed through
+    /// the current slot's `$defs`, bounded against reference cycles).
+    fn lowers_to_model(&self, schema: &Schema, depth: u8) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match schema {
+            Schema::Object(_) => true,
+            Schema::Ref(name) => self
+                .def_schemas
+                .get(&(self.slot, name.clone()))
+                .is_some_and(|s| self.lowers_to_model(s, depth + 1)),
+            Schema::Intersection(parts) => {
+                !parts.is_empty()
+                    && parts.iter().all(|p| {
+                        matches!(p, Schema::Object(_))
+                            || matches!(p, Schema::Ref(_)) && self.lowers_to_model(p, depth + 1)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// Lower a top-level named schema (a `$def`, Request, or Response).
     fn lower_named(&mut self, name: &str, schema: &Schema, doc: Option<&str>) {
         match schema {
             Schema::Object(obj) => self.class_for(name, obj, doc, vec!["BaseModel".into()]),
-            // `allOf` of refs → multiple inheritance.
-            Schema::Intersection(parts)
-                if parts.iter().all(|p| matches!(p, Schema::Ref(_))) && !parts.is_empty() =>
-            {
-                let bases: Vec<String> = parts
-                    .iter()
-                    .map(|p| match p {
-                        Schema::Ref(n) => self.defs.get(self.slot, n),
-                        _ => "BaseModel".into(),
-                    })
-                    .collect();
-                self.decls.push(Decl::Class(ClassDecl {
-                    name: name.to_string(),
-                    doc: doc.map(str::to_string),
-                    bases,
-                    fields: Vec::new(),
-                    extra: Extra::Allow,
-                }));
+            // `allOf` of model-valued `$ref`s and inline objects (including
+            // a node's own properties beside its `allOf`) → one class: the
+            // refs are its bases, the inline objects' properties its fields.
+            Schema::Intersection(parts) if self.lowers_to_model(schema, 0) => {
+                let mut bases: Vec<String> = Vec::new();
+                let mut merged = schema::ObjectSchema {
+                    properties: Vec::new(),
+                    required: Default::default(),
+                    // Extra keys belong to the other parts; as before for an
+                    // `allOf` class, they are allowed.
+                    additional: Additional::Allowed,
+                };
+                for part in parts {
+                    match part {
+                        Schema::Object(obj) => {
+                            for (prop, s) in &obj.properties {
+                                if !merged.properties.iter().any(|(p, _)| p == prop) {
+                                    merged.properties.push((prop.clone(), s.clone()));
+                                }
+                            }
+                            merged.required.extend(obj.required.iter().cloned());
+                        }
+                        // A model-valued ref: a base.
+                        other => bases.push(self.ty(other, &format!("{name}Base"))),
+                    }
+                }
+                if bases.is_empty() {
+                    bases.push("BaseModel".into());
+                }
+                self.class_for(name, &merged, doc, bases);
             }
             other => {
                 let ty = self.ty(other, &format!("{name}Inner"));
@@ -486,6 +532,9 @@ fn py_identifiers(expr: &str) -> Vec<&str> {
 /// with the input's.
 fn emit_defs(b: &mut Builder, parsed: &ParsedSchema, slot: Slot) {
     b.slot = slot;
+    for (name, schema) in &parsed.defs {
+        b.def_schemas.insert((slot, name.clone()), schema.clone());
+    }
     for (name, schema) in &parsed.defs {
         if slot == Slot::Output && b.defs.is_shared(name) {
             continue;

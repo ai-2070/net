@@ -205,12 +205,17 @@ array element so the change is visible.
 Supported (common subset): primitives + null, arrays, tuples
 (`prefixItems`), objects (`properties` / `required` / `additionalProperties`),
 `enum`, `const`, `oneOf` / `anyOf` (unions), `allOf` (TS: `A & B`
-wherever it appears; Python: inheritance **only** for a top-level
-`allOf` whose members are all `$ref`s — every other `allOf` (nested,
-property-level, or with inline members) types as `Any`), local `$ref`
-to `$defs`,
-`nullable: true` (OpenAPI dialect), and doc strings from `description` /
-`title`.
+wherever it appears; Python: a class when every member is an inline
+object or a `$ref` to a model — the refs become its bases and the inline
+objects' properties its fields — and `Any` for any other `allOf`), local
+`$ref` to `$defs`, `nullable: true` (OpenAPI dialect), and doc strings
+from `description` / `title`.
+
+Keywords beside a composition are combined with it, not dropped: an
+object's own `properties` / `required` next to an `allOf`, a `$ref` with
+sibling keywords (draft 2020-12), or `oneOf` together with `allOf` all
+render as the intersection of every constraint. A bare `type: object`
+beside a composition adds nothing and is omitted.
 
 `additionalProperties` is treated strictly: **absent** means "no extra
 properties in the generated type" (most tool schemas omit the keyword

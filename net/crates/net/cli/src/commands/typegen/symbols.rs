@@ -24,7 +24,7 @@ use super::pascal_case;
 use super::schema::{Additional, ParsedSchema, Schema};
 
 /// Which of a tool's two schemas a definition or reference belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Slot {
     Input,
     Output,

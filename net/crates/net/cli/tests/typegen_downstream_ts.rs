@@ -388,3 +388,24 @@ export const wrong: TgThreeRequest = { a: "s", b: "s", c: { r: true } };
 "#,
     );
 }
+
+/// TG-14: an object's own `required` property beside an `allOf` is kept.
+/// Before the fix the request type was only the `allOf` (`TgFourteenB`),
+/// so omitting the required `a` type-checked.
+#[test]
+fn composition_keeps_sibling_constraints() {
+    let input = r##"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],
+        "allOf":[{"$ref":"#/$defs/B"}],
+        "$defs":{"B":{"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}}}"##;
+    typecheck(
+        json!([descriptor("tg/fourteen", input, None)]),
+        r#"import type { TgFourteenRequest } from "./generated/index";
+
+export const ok: TgFourteenRequest = { a: "x", b: "y" };
+// @ts-expect-error the sibling `required: ["a"]` applies
+export const noA: TgFourteenRequest = { b: "y" };
+// @ts-expect-error the `allOf` member's `required: ["b"]` applies
+export const noB: TgFourteenRequest = { a: "x" };
+"#,
+    );
+}

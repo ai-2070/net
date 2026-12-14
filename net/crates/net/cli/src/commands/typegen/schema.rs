@@ -185,36 +185,77 @@ pub fn parse_node(value: &Value) -> Result<Schema, SchemaError> {
         }
     }
 
-    // `$ref` short-circuits everything else.
-    if let Some(Value::String(r)) = obj.get("$ref") {
-        return parse_ref(r);
-    }
+    // Every applicable keyword constrains the value, so they are combined
+    // rather than the first one found winning: a node with its own
+    // `properties` / `required` beside an `allOf`, or a 2020-12 `$ref`
+    // with siblings, is the intersection of all of them.
+    let mut parts: Vec<Schema> = Vec::new();
 
-    // `const` and `enum` are value-set schemas.
+    // The node's own type constraints. `const` / `enum` subsume a `type`
+    // beside them (the value set is the narrower constraint).
     if let Some(c) = obj.get("const") {
-        return Ok(Schema::Const(c.clone()));
+        parts.push(Schema::Const(c.clone()));
+    } else if let Some(Value::Array(values)) = obj.get("enum") {
+        parts.push(Schema::Enum(values.clone()));
+    } else {
+        parts.push(parse_typed(obj)?);
     }
-    if let Some(Value::Array(values)) = obj.get("enum") {
-        return Ok(Schema::Enum(values.clone()));
+    if let Some(Value::String(r)) = obj.get("$ref") {
+        parts.push(parse_ref(r)?);
     }
-
-    // Composition.
-    if let Some(Value::Array(branches)) = obj.get("oneOf").or_else(|| obj.get("anyOf")) {
-        let parsed = branches.iter().map(parse_node).collect::<Result<_, _>>()?;
-        return Ok(Schema::Union(parsed));
+    for key in ["oneOf", "anyOf"] {
+        if let Some(Value::Array(branches)) = obj.get(key) {
+            let parsed = branches.iter().map(parse_node).collect::<Result<_, _>>()?;
+            parts.push(Schema::Union(parsed));
+        }
     }
-    if let Some(Value::Array(parts)) = obj.get("allOf") {
-        let parsed = parts.iter().map(parse_node).collect::<Result<_, _>>()?;
-        return Ok(Schema::Intersection(parsed));
+    if let Some(Value::Array(all)) = obj.get("allOf") {
+        for part in all {
+            parts.push(parse_node(part)?);
+        }
     }
+    // A bare `type: object` (no properties, `required` or
+    // `additionalProperties`) beside a composition adds nothing: the
+    // members carry the shape.
+    if parts.len() > 1 && is_bare_object(&parts[0]) {
+        parts.remove(0);
+    }
+    let base = combine(parts);
 
     // `nullable: true` (OpenAPI dialect) wraps the type in a null union.
-    let nullable = matches!(obj.get("nullable"), Some(Value::Bool(true)));
-    let base = parse_typed(obj)?;
-    if nullable {
+    if matches!(obj.get("nullable"), Some(Value::Bool(true))) {
         return Ok(union_with_null(base));
     }
     Ok(base)
+}
+
+/// The intersection of a node's constraints. A part that admits anything
+/// adds nothing and is dropped — `{}`, or a union with an unconstrained
+/// branch. One remaining part is the node itself.
+fn combine(parts: Vec<Schema>) -> Schema {
+    if parts.len() == 1 {
+        return parts.into_iter().next().unwrap_or(Schema::Unknown);
+    }
+    let mut kept: Vec<Schema> = parts.into_iter().filter(|p| !admits_anything(p)).collect();
+    match kept.len() {
+        0 => Schema::Unknown,
+        1 => kept.remove(0),
+        _ => Schema::Intersection(kept),
+    }
+}
+
+fn admits_anything(schema: &Schema) -> bool {
+    match schema {
+        Schema::Unknown => true,
+        Schema::Union(branches) => branches.iter().any(admits_anything),
+        _ => false,
+    }
+}
+
+fn is_bare_object(schema: &Schema) -> bool {
+    matches!(schema, Schema::Object(o)
+        if o.properties.is_empty() && o.required.is_empty()
+            && o.additional == Additional::Unspecified)
 }
 
 /// Parse a node that carries an explicit (or array-of) `type`.
@@ -236,8 +277,14 @@ fn parse_typed(obj: &serde_json::Map<String, Value>) -> Result<Schema, SchemaErr
             "array" => parse_array(obj),
             scalar => Ok(Schema::Primitive(primitive(scalar)?)),
         },
-        // No `type`: infer object when `properties` present, else unknown.
-        None if obj.contains_key("properties") => Ok(Schema::Object(parse_object(obj)?)),
+        // No `type`: infer object when an object keyword is present, else
+        // unknown.
+        None if ["properties", "required", "additionalProperties"]
+            .iter()
+            .any(|k| obj.contains_key(*k)) =>
+        {
+            Ok(Schema::Object(parse_object(obj)?))
+        }
         None => Ok(Schema::Unknown),
         Some(other) => Err(SchemaError::Unsupported(format!(
             "`type` must be a string or array of strings, got {other}"
@@ -425,6 +472,51 @@ mod tests {
             p(r#"{"allOf":[{"type":"object"},{"type":"object"}]}"#),
             Schema::Intersection(v) if v.len() == 2
         ));
+    }
+
+    #[test]
+    fn composition_keeps_sibling_constraints() {
+        // TG-14: the first composition keyword short-circuited, so the
+        // node's own `required: ["a"]` (and a `$ref`'s siblings) vanished.
+        let s = p(
+            r##"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"allOf":[{"$ref":"#/$defs/B"}],"$defs":{"B":{}}}"##,
+        );
+        let Schema::Intersection(parts) = s else {
+            panic!("expected intersection, got {s:?}")
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&parts[0], Schema::Object(o) if o.required.contains("a")));
+        assert_eq!(parts[1], Schema::Ref("B".into()));
+        // A `$ref` with sibling properties.
+        let s = p(
+            r##"{"$ref":"#/$defs/B","properties":{"c":{"type":"integer"}},"required":["c"],"$defs":{"B":{}}}"##,
+        );
+        assert!(
+            matches!(&s, Schema::Intersection(v) if v.len() == 2),
+            "{s:?}"
+        );
+        // `oneOf` and `allOf` together: both kept.
+        let s =
+            p(r#"{"oneOf":[{"type":"string"},{"type":"integer"}],"allOf":[{"type":"number"}]}"#);
+        assert!(
+            matches!(&s, Schema::Intersection(v) if v.len() == 2),
+            "{s:?}"
+        );
+        // A bare `type: object` beside `allOf` adds nothing: unchanged shape.
+        assert_eq!(
+            p(
+                r##"{"type":"object","allOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}],"$defs":{"A":{},"B":{}}}"##
+            ),
+            Schema::Intersection(vec![Schema::Ref("A".into()), Schema::Ref("B".into())])
+        );
+        // `type` beside `enum` stays the enum; `nullable` applies to it.
+        assert_eq!(
+            p(r#"{"type":"string","enum":["a"],"nullable":true}"#),
+            Schema::Union(vec![
+                Schema::Enum(vec![Value::String("a".into())]),
+                Schema::Primitive(Primitive::Null)
+            ])
+        );
     }
 
     #[test]

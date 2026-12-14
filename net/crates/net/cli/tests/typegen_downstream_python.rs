@@ -675,3 +675,40 @@ for e, f in [([1, 2], 0.5), ({"a": None}, "half"), ("x", 0.5)]:
 "#,
     );
 }
+
+/// TG-14: an object's own `required` property beside an `allOf`, at the
+/// root and on a property, is kept. Before the fix the parser returned
+/// only the `allOf`, so the generated model accepted a request missing
+/// `a` (and, for the property, typed it `Any`).
+#[test]
+fn composition_keeps_sibling_constraints() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"type":"object","properties":{"a":{"type":"string"},
+        "inner":{"type":"object","properties":{"c":{"type":"integer"}},"required":["c"],"allOf":[{"$ref":"#/$defs/B"}]}},
+        "required":["a","inner"],"allOf":[{"$ref":"#/$defs/B"}],
+        "$defs":{"B":{"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}}}"##;
+    let work = generate_package(json!([descriptor("tg/fourteen", input, None)]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from pydantic import ValidationError
+from generated.tg_fourteen import TgFourteenRequest
+wire = {"a": "x", "b": "y", "inner": {"b": "z", "c": 1}}
+dumped = TgFourteenRequest.model_validate(wire).model_dump(by_alias=True, exclude_unset=True)
+assert dumped == wire, dumped
+for missing in [{"b": "y", "inner": wire["inner"]},
+                {"a": "x", "b": "y", "inner": {"b": "z"}},
+                {"a": "x", "inner": wire["inner"]}]:
+    try:
+        TgFourteenRequest.model_validate(missing)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError(f"accepted a request missing a required key: {missing}")
+"#,
+    );
+}
