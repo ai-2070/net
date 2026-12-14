@@ -65,9 +65,14 @@ pub const SUBPROTOCOL_MESHDB: u16 = 0x0F00;
 /// - Version 2 adds this byte and [`MeshDbRequest::Execute`]'s
 ///   `options` (BUG_AUDIT_2026_11_14 MDB-09).
 ///
-/// A version-1 peer reads `2` as an unknown frame tag and refuses
-/// the frame; this build refuses a frame that does not start with
-/// `2`. Versions are not negotiated: both ends must run the same
+/// A version-1 peer reads `2` as an unknown frame tag and drops the
+/// frame without an answer; the federated executor's response
+/// timeout ([`super::federated::DEFAULT_RESPONSE_TIMEOUT`]) ends such
+/// a call with an error and moves to the next target. This build
+/// refuses a frame that does not start with `2`, and answers a
+/// version-1 request with a version-1 `Error` frame, so a version-1
+/// caller fails at once; a version-1 response fails the call it
+/// names. Versions are not negotiated: both ends must run the same
 /// one. Start any future version above 2 for the same reason.
 pub const MESHDB_WIRE_VERSION: u8 = 2;
 
@@ -273,6 +278,62 @@ impl MeshDbFrame {
             return Err(MeshDbFrameError::TrailingBytes(rest.len()));
         }
         Ok(frame)
+    }
+}
+
+/// What a version-1 frame says, as far as answering it needs. A
+/// version-1 frame is the bare postcard encoding: the [`MeshDbFrame`]
+/// tag, the request or response tag, then (in every variant of both)
+/// the `call_id`, all varints. Nothing past the `call_id` is read, so
+/// the parts of the format that changed are never decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyFrame {
+    /// A version-1 `Execute` or `Resume`: a caller waiting for an
+    /// answer.
+    Request {
+        /// The request's call id.
+        call_id: u64,
+    },
+    /// A version-1 `Cancel`: nothing to answer.
+    Cancel,
+    /// A version-1 response to `call_id`.
+    Response {
+        /// The call it answers.
+        call_id: u64,
+    },
+}
+
+impl LegacyFrame {
+    /// Read the head of a version-1 frame, or `None` if `bytes` is
+    /// not one.
+    pub(crate) fn peek(bytes: &[u8]) -> Option<Self> {
+        let (frame_tag, rest): (u32, _) = postcard::take_from_bytes(bytes).ok()?;
+        let (inner_tag, rest): (u32, _) = postcard::take_from_bytes(rest).ok()?;
+        let (call_id, _): (u64, _) = postcard::take_from_bytes(rest).ok()?;
+        match (frame_tag, inner_tag) {
+            (0, 0 | 1) => Some(Self::Request { call_id }),
+            (0, 2) => Some(Self::Cancel),
+            (1, 0..=2) => Some(Self::Response { call_id }),
+            _ => None,
+        }
+    }
+
+    /// A version-1 `Error` response to `call_id`, which a version-1
+    /// caller decodes: `MeshDbFrame`, `MeshDbResponse` and
+    /// `MeshError` encode as they did, less the version byte.
+    pub(crate) fn encode_error(call_id: u64, error: MeshError) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(&MeshDbFrame::Response(MeshDbResponse::Error {
+            call_id,
+            error,
+        }))
+    }
+
+    /// The error either side reports for a version-1 peer.
+    pub(crate) fn mismatch_detail() -> String {
+        format!(
+            "the peer speaks MeshDB wire version 1 and this node version \
+             {MESHDB_WIRE_VERSION}; upgrade both ends together"
+        )
     }
 }
 

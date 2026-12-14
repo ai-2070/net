@@ -76,7 +76,29 @@ pub enum TransportError {
     /// timeout, framing error, etc).
     #[error("transport error: {0}")]
     Other(String),
+    /// The request was sent but the node sent nothing back within
+    /// the executor's response timeout: it is down, overloaded, on
+    /// another MeshDB wire version (which drops the frame), or has
+    /// no server. The federated executor falls back to the next
+    /// target on it, as on [`Self::NoRoute`].
+    #[error("node {node:#x} sent no response within {after:?}")]
+    NoResponse {
+        /// The node that stayed silent.
+        node: u64,
+        /// How long the executor waited.
+        after: std::time::Duration,
+    },
 }
+
+/// How long the federated executor waits for a remote node's first
+/// response, and then between responses, before it gives up on the
+/// node (BUG_AUDIT_2026_11_14 MDB-09 review). Without a bound, a
+/// node that never answers (another wire version drops the request
+/// without a reply) left the query waiting forever. A server
+/// materializes an atomic read before its first batch, and a read is
+/// bounded at 256 MiB, so 30 s is far past a healthy answer. Set it
+/// per executor with [`FederatedMeshQueryExecutor::with_response_timeout`].
+pub const DEFAULT_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Pluggable transport for cross-node MeshDB queries.
 ///
@@ -108,6 +130,8 @@ pub struct FederatedMeshQueryExecutor<T: MeshDbTransport> {
     transport: Arc<T>,
     cache: Option<Arc<dyn super::cache::ResultCache>>,
     capability_version: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// See [`DEFAULT_RESPONSE_TIMEOUT`].
+    response_timeout: std::time::Duration,
 }
 
 /// Process-global counter feeding every federated executor's
@@ -129,6 +153,7 @@ impl<T: MeshDbTransport> FederatedMeshQueryExecutor<T> {
             transport,
             cache: None,
             capability_version: None,
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
         }
     }
 
@@ -144,7 +169,18 @@ impl<T: MeshDbTransport> FederatedMeshQueryExecutor<T> {
             transport,
             cache: Some(cache),
             capability_version: Some(capability_version),
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
         }
+    }
+
+    /// Wait at most `timeout` for a remote node's first response
+    /// (then the next target is tried) and between its later
+    /// responses (then the query fails with
+    /// [`MeshError::ExecutorError`] naming the node). Default
+    /// [`DEFAULT_RESPONSE_TIMEOUT`].
+    pub fn with_response_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.response_timeout = timeout;
+        self
     }
 
     /// Mint a process-unique `call_id` for a new federated
@@ -309,26 +345,11 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             return Ok(RunningQuery { handle, rows });
         }
 
-        // A wire call id per atomic request, not the query handle's id
-        // (BUG_AUDIT_2026_11_14 MDB-01). A composite plan runs several
-        // atomic leaves concurrently under one shared handle (both sides
-        // of a join), and the wire transport demultiplexes responses by
-        // call id and refuses one already in flight: reusing the handle's
-        // id failed the second input. Cancellation stays shared through
-        // the handle, which every leaf's response stream watches.
-        let call_id = self.allocate_id();
-        // The caller's options ride the request, so the server runs
-        // the leaf with them: a `bypass_cache` read skips the
-        // server's cache too, not only this executor's
-        // (BUG_AUDIT_2026_11_14 MDB-09).
-        let request = MeshDbRequest::Execute {
-            call_id,
-            plan: plan.clone(),
-            options,
-        };
-
-        // Try each target in proximity order. NoRoute falls
-        // through; Other is bubbled up.
+        // Try each target in proximity order. A target that cannot be
+        // reached, or that sends nothing back within the response
+        // timeout, is skipped for the next (MDB-09 review: a silent
+        // target used to hold the query forever, and with no error
+        // the next target was never tried).
         let mut response_stream = None;
         let mut last_attempted: u64 = targets[0];
         let mut last_err: Option<TransportError> = None;
@@ -337,23 +358,45 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
                 return Err(MeshError::QueryCancelled);
             }
             last_attempted = target;
-            match self.transport.send(target, request.clone()).await {
-                Ok(s) => {
-                    response_stream = Some(s);
-                    break;
-                }
-                Err(err @ TransportError::NoRoute(_)) => {
+            // A wire call id per atomic request, not the query
+            // handle's id (BUG_AUDIT_2026_11_14 MDB-01): a composite
+            // plan runs several atomic leaves concurrently under one
+            // shared handle, and the wire transport refuses a call id
+            // already in flight. A fresh one per attempt, too, so a
+            // late answer from a target given up on cannot be taken
+            // for the next target's. The caller's options ride the
+            // request, so the server runs the leaf with them
+            // (BUG_AUDIT_2026_11_14 MDB-09).
+            let request = MeshDbRequest::Execute {
+                call_id: self.allocate_id(),
+                plan: plan.clone(),
+                options,
+            };
+            let mut stream = match self.transport.send(target, request).await {
+                Ok(s) => s,
+                Err(err) => {
                     last_err = Some(err);
                     continue;
                 }
-                Err(other) => {
-                    last_err = Some(other);
+            };
+            match tokio::time::timeout(self.response_timeout, stream.next()).await {
+                Ok(first) => {
+                    // Put the first response back in front of the rest.
+                    let rest: ResponseStream = Box::pin(futures::stream::iter(first).chain(stream));
+                    response_stream = Some((target, rest));
+                    break;
+                }
+                Err(_) => {
+                    last_err = Some(TransportError::NoResponse {
+                        node: target,
+                        after: self.response_timeout,
+                    });
                     continue;
                 }
             }
         }
 
-        let response_stream = match response_stream {
+        let (target, response_stream) = match response_stream {
             Some(s) => s,
             None => {
                 let detail = last_err
@@ -366,7 +409,12 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
             }
         };
 
-        let rows = translate_responses(response_stream, handle.clone());
+        let rows = translate_responses(
+            response_stream,
+            handle.clone(),
+            target,
+            self.response_timeout,
+        );
         Ok(RunningQuery { handle, rows })
     }
 }
@@ -801,11 +849,32 @@ fn stream_results_cancellable(
 /// forwards rows / errors over an mpsc channel. The
 /// [`QueryHandle`]'s cancel flag is checked between
 /// responses; on cancel, the task emits
-/// [`MeshError::QueryCancelled`] and exits.
-fn translate_responses(mut response_stream: ResponseStream, handle: QueryHandle) -> ResultStream {
+/// [`MeshError::QueryCancelled`] and exits. A gap longer than
+/// `idle` between responses ends the stream with
+/// [`MeshError::ExecutorError`] naming `node`, rather than waiting
+/// forever on a peer that stopped answering.
+fn translate_responses(
+    mut response_stream: ResponseStream,
+    handle: QueryHandle,
+    node: u64,
+    idle: std::time::Duration,
+) -> ResultStream {
     let (tx, rx) = mpsc::channel::<Result<ResultRow, MeshError>>(64);
     tokio::spawn(async move {
-        while let Some(response) = response_stream.next().await {
+        loop {
+            let response = match tokio::time::timeout(idle, response_stream.next()).await {
+                Ok(Some(response)) => response,
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = tx
+                        .send(Err(MeshError::ExecutorError {
+                            node,
+                            detail: format!("no response from the node within {idle:?}"),
+                        }))
+                        .await;
+                    return;
+                }
+            };
             if handle.is_cancelled() {
                 let _ = tx.send(Err(MeshError::QueryCancelled)).await;
                 return;
@@ -1256,7 +1325,13 @@ mod tests {
         let stream: ResponseStream = Box::pin(futures::stream::iter(frames));
         let handle = QueryHandle::new(1);
 
-        let out = collect_rows(translate_responses(stream, handle)).await;
+        let out = collect_rows(translate_responses(
+            stream,
+            handle,
+            0xA,
+            DEFAULT_RESPONSE_TIMEOUT,
+        ))
+        .await;
         assert_eq!(out.len(), 2, "expected exactly the two rows, got {out:?}");
         assert!(
             out.iter().all(|r| r.is_ok()),
@@ -1286,7 +1361,13 @@ mod tests {
         let stream: ResponseStream = Box::pin(futures::stream::iter(frames));
         let handle = QueryHandle::new(1);
 
-        let out = collect_rows(translate_responses(stream, handle)).await;
+        let out = collect_rows(translate_responses(
+            stream,
+            handle,
+            0xA,
+            DEFAULT_RESPONSE_TIMEOUT,
+        ))
+        .await;
         // The delivered row is forwarded, then a terminal truncation error.
         assert_eq!(
             out.len(),
@@ -1313,7 +1394,13 @@ mod tests {
         let stream: ResponseStream = Box::pin(futures::stream::empty());
         let handle = QueryHandle::new(1);
 
-        let out = collect_rows(translate_responses(stream, handle)).await;
+        let out = collect_rows(translate_responses(
+            stream,
+            handle,
+            0xA,
+            DEFAULT_RESPONSE_TIMEOUT,
+        ))
+        .await;
         assert_eq!(out.len(), 1, "expected a single error frame: {out:?}");
         match &out[0] {
             Err(MeshError::ExecutorError { detail, .. }) => {
@@ -1668,6 +1755,95 @@ mod tests {
             run(false).await,
             vec![SeqNum(1)],
             "a bypass read wrote back to the remote cache"
+        );
+    }
+
+    // MDB-09 review: a target that never answers (a peer on another
+    // wire version drops the request without a reply) held the query
+    // forever, and since its send had succeeded the next target was
+    // never tried. Now the first response is awaited for at most the
+    // response timeout, then the next target is tried; a single silent
+    // target fails with a typed error; and a target that stops
+    // answering mid-stream ends the stream with an error.
+    #[tokio::test]
+    async fn a_silent_target_times_out_and_the_next_is_tried() {
+        use super::super::executor::ExecuteOptions;
+        use std::time::Duration;
+
+        /// Answers with `first` (if any) and then never again.
+        struct Silent {
+            first: Option<ResultRow>,
+        }
+        #[async_trait]
+        impl MeshQueryExecutor for Silent {
+            async fn execute_with(
+                &self,
+                _plan: ExecutionPlan,
+                _options: ExecuteOptions,
+            ) -> Result<RunningQuery, MeshError> {
+                let head = futures::stream::iter(self.first.clone().map(Ok));
+                Ok(RunningQuery {
+                    handle: QueryHandle::new(0),
+                    rows: Box::pin(head.chain(futures::stream::pending())),
+                })
+            }
+        }
+
+        let chain = 0xBEEF;
+        let row = ResultRow {
+            origin: chain,
+            seq: SeqNum(1),
+            payload: b"c-1".to_vec(),
+        };
+        let transport = Arc::new(LoopbackTransport::new());
+        transport.register(0xA, Arc::new(Silent { first: None }));
+        transport.register(0xB, local_executor_with(&[(chain, 7, b"b-7")]));
+        transport.register(
+            0xC,
+            Arc::new(Silent {
+                first: Some(row.clone()),
+            }),
+        );
+        let fed = FederatedMeshQueryExecutor::new(transport)
+            .with_response_timeout(Duration::from_millis(100));
+        let bound = Duration::from_secs(5);
+
+        // The silent first target is given up on; the second answers.
+        let rows = tokio::time::timeout(bound, async {
+            let running = fed.execute(plan_latest(chain, vec![0xA, 0xB])).await;
+            collect_rows(running.expect("execute").rows).await
+        })
+        .await
+        .expect("the query waited on a silent target");
+        let rows: Vec<_> = rows.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payload, b"b-7");
+
+        // With only the silent target, the query fails, typed.
+        let alone = tokio::time::timeout(bound, fed.execute(plan_latest(chain, vec![0xA])))
+            .await
+            .expect("the query waited on a silent target");
+        match alone {
+            Err(MeshError::ExecutorError { node: 0xA, detail }) => {
+                assert!(detail.contains("no response"), "got {detail}")
+            }
+            other => panic!("expected ExecutorError, got {:?}", other.map(|_| ())),
+        }
+
+        // A target that answers once and then stalls ends the stream
+        // with an error after the row.
+        let rows = tokio::time::timeout(bound, async {
+            let running = fed.execute(plan_latest(chain, vec![0xC])).await;
+            collect_rows(running.expect("execute").rows).await
+        })
+        .await
+        .expect("the stream waited on a stalled target");
+        assert_eq!(rows.len(), 2, "got {rows:?}");
+        assert_eq!(rows[0].as_ref().unwrap(), &row);
+        assert!(
+            matches!(&rows[1], Err(MeshError::ExecutorError { node: 0xC, detail }) if detail.contains("no response")),
+            "got {:?}",
+            rows[1]
         );
     }
 

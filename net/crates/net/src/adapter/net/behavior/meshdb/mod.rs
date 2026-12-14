@@ -97,6 +97,7 @@ pub use executor::{
 };
 pub use federated::{
     FederatedMeshQueryExecutor, LoopbackTransport, MeshDbTransport, ResponseStream, TransportError,
+    DEFAULT_RESPONSE_TIMEOUT,
 };
 pub use planner::{
     ExecutionPlan, JoinKeyMode, JoinStrategy, LineageDirection, LineageEntry, MeshQueryPlanner,

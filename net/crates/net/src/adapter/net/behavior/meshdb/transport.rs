@@ -247,6 +247,17 @@ pub trait MeshDbWireSender: Send + Sync {
     /// `NoRoute` if the target isn't a known peer, `Other` for
     /// everything else.
     async fn send_frame(&self, target_node: u64, frame: MeshDbFrame) -> Result<(), TransportError>;
+
+    /// Ship bytes that are already an encoded frame. Used to answer a
+    /// peer on another wire version in that version's encoding, which
+    /// [`Self::send_frame`] cannot produce. The default refuses, so
+    /// such a peer then gets no answer (and times out instead).
+    async fn send_encoded(&self, target_node: u64, bytes: Vec<u8>) -> Result<(), TransportError> {
+        let _ = (target_node, bytes);
+        Err(TransportError::Other(
+            "this sender cannot ship pre-encoded frames".to_string(),
+        ))
+    }
 }
 
 /// State kept per in-flight outbound call. The dispatcher pushes
@@ -331,7 +342,19 @@ impl MeshDbInboundRouter for MeshDbWireDispatcher {
         if bytes.len() > MESHDB_MAX_INBOUND_FRAME_BYTES {
             return Err(MeshDbRouteError::FrameTooLarge(bytes.len()));
         }
-        let frame = MeshDbFrame::decode(bytes).map_err(MeshDbRouteError::Decode)?;
+        let frame = match MeshDbFrame::decode(bytes) {
+            Ok(frame) => frame,
+            Err(e) => {
+                // A version-1 frame (no version byte: its first byte is
+                // the frame tag, 0 or 1) is answered, not only dropped,
+                // so the call on the other side ends with an error
+                // instead of waiting forever (MDB-09 review).
+                if let MeshDbFrameError::WireVersion { got: 0 | 1, .. } = e {
+                    self.answer_version_one(from_node, bytes);
+                }
+                return Err(MeshDbRouteError::Decode(e));
+            }
+        };
         match frame {
             MeshDbFrame::Request(req) => {
                 let server = self.server.read().clone();
@@ -394,6 +417,63 @@ impl MeshDbInboundRouter for MeshDbWireDispatcher {
                 })?;
                 Ok(())
             }
+        }
+    }
+}
+
+impl MeshDbWireDispatcher {
+    /// End the call a version-1 frame belongs to with an error. A
+    /// version-1 request gets a version-1 `Error` reply (when this
+    /// node serves); a version-1 response fails the in-flight call it
+    /// names, if it came from the peer that call went to.
+    fn answer_version_one(&self, from_node: u64, bytes: &[u8]) {
+        use super::protocol::LegacyFrame;
+
+        match LegacyFrame::peek(bytes) {
+            Some(LegacyFrame::Request { call_id }) => {
+                if self.server.read().is_none() {
+                    return;
+                }
+                let Ok(reply) = LegacyFrame::encode_error(
+                    call_id,
+                    // node 0: a version-1 caller also names the peer it
+                    // called in place of node 0.
+                    MeshError::ExecutorError {
+                        node: 0,
+                        detail: LegacyFrame::mismatch_detail(),
+                    },
+                ) else {
+                    return;
+                };
+                let sender = self.sender.clone();
+                tokio::spawn(async move {
+                    let _ = sender.send_encoded(from_node, reply).await;
+                });
+            }
+            Some(LegacyFrame::Response { call_id }) => {
+                let Some(entry) = self.inflight.get(&call_id) else {
+                    return;
+                };
+                if entry.target_node != from_node {
+                    return;
+                }
+                let error = MeshDbResponse::Error {
+                    call_id,
+                    error: MeshError::ExecutorError {
+                        node: from_node,
+                        detail: LegacyFrame::mismatch_detail(),
+                    },
+                };
+                if let Err(mpsc::error::TrySendError::Full(_)) = entry.tx.try_send(error) {
+                    // As for any dropped frame (MDB-03): the call fails.
+                    entry
+                        .overflowed
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(entry);
+                    self.inflight.remove(&call_id);
+                }
+            }
+            Some(LegacyFrame::Cancel) | None => {}
         }
     }
 }
@@ -1102,6 +1182,13 @@ impl MeshNodeMeshDbSender {
 #[async_trait]
 impl MeshDbWireSender for MeshNodeMeshDbSender {
     async fn send_frame(&self, target_node: u64, frame: MeshDbFrame) -> Result<(), TransportError> {
+        let bytes = frame
+            .encode()
+            .map_err(|e| TransportError::Other(format!("frame encode: {e}")))?;
+        self.send_encoded(target_node, bytes).await
+    }
+
+    async fn send_encoded(&self, target_node: u64, bytes: Vec<u8>) -> Result<(), TransportError> {
         let mesh = self
             .mesh
             .upgrade()
@@ -1109,9 +1196,6 @@ impl MeshDbWireSender for MeshNodeMeshDbSender {
         if mesh.peer_addr(target_node).is_none() {
             return Err(TransportError::NoRoute(target_node));
         }
-        let bytes = frame
-            .encode()
-            .map_err(|e| TransportError::Other(format!("frame encode: {e}")))?;
         // Node-keyed. The target is already a node id; resolving it to
         // an address and back would reach only peers this node holds a
         // DIRECT session with, silently excluding every relayed one.
@@ -1572,6 +1656,124 @@ mod tests {
                 error: MeshError::PlannerError { detail },
             }) => assert!(detail.contains("group_by"), "got {detail}"),
             other => panic!("expected a PlannerError frame, got {other:?}"),
+        }
+    }
+
+    /// Records every frame it is asked to send, as encoded bytes.
+    #[derive(Default)]
+    struct RawCapture {
+        sent: parking_lot::Mutex<Vec<(u64, Vec<u8>)>>,
+    }
+
+    #[async_trait]
+    impl MeshDbWireSender for RawCapture {
+        async fn send_frame(
+            &self,
+            target_node: u64,
+            frame: MeshDbFrame,
+        ) -> Result<(), TransportError> {
+            let bytes = frame
+                .encode()
+                .map_err(|e| TransportError::Other(e.to_string()))?;
+            self.send_encoded(target_node, bytes).await
+        }
+        async fn send_encoded(
+            &self,
+            target_node: u64,
+            bytes: Vec<u8>,
+        ) -> Result<(), TransportError> {
+            self.sent.lock().push((target_node, bytes));
+            Ok(())
+        }
+    }
+
+    /// MDB-09 review: a version-1 caller's request to this (version-2)
+    /// server used to be dropped without an answer, and the caller
+    /// waited forever. It now gets a version-1 `Error` frame, keyed to
+    /// its call id, that a version-1 decoder reads.
+    #[tokio::test]
+    async fn a_version_one_request_gets_a_version_one_error_reply() {
+        let capture = Arc::new(RawCapture::default());
+        let dispatcher = Arc::new(MeshDbWireDispatcher::new(capture.clone()));
+        dispatcher.set_server(Some(MeshDbServer::new(
+            Arc::new(LocalMeshQueryExecutor::new(Arc::new(
+                InMemoryChainReader::default(),
+            ))),
+            MeshDbAccessPolicy::AllPeersMayReadEveryChain,
+        )));
+
+        // Version 1 had no version byte and no options: frame tag
+        // (Request = 0), request tag (Execute = 0), call id, plan.
+        let plan = atomic_plan(OperatorPlan::LatestRead { origin: 0xCAFE });
+        let v1_execute = postcard::to_allocvec(&(0u32, 0u32, 0x51u64, plan)).expect("encode");
+        let err = dispatcher
+            .try_route(0xA, &v1_execute)
+            .expect_err("v1 frame");
+        assert!(matches!(
+            err,
+            MeshDbRouteError::Decode(MeshDbFrameError::WireVersion { got: 0, .. })
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while capture.sent.lock().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let sent = std::mem::take(&mut *capture.sent.lock());
+        assert_eq!(sent.len(), 1, "no reply reached the version-1 caller");
+        let (to, bytes) = &sent[0];
+        assert_eq!(*to, 0xA);
+        // A version-1 decoder: bare postcard, no version byte.
+        match postcard::from_bytes::<MeshDbFrame>(bytes).expect("a version-1 frame") {
+            MeshDbFrame::Response(MeshDbResponse::Error {
+                call_id: 0x51,
+                error: MeshError::ExecutorError { detail, .. },
+            }) => assert!(detail.contains("version 1"), "got {detail}"),
+            other => panic!("expected a version-1 Error frame, got {other:?}"),
+        }
+    }
+
+    /// MDB-09 review: a version-1 response to an in-flight call fails
+    /// that call at once instead of being dropped (which left it
+    /// waiting), but only when it comes from the peer the call went to.
+    #[tokio::test]
+    async fn a_version_one_response_fails_the_call_it_names() {
+        use futures::StreamExt;
+
+        let dispatcher = Arc::new(MeshDbWireDispatcher::new(Arc::new(OkSender)));
+        let mut stream = dispatcher
+            .transport()
+            .send(
+                0xB,
+                MeshDbRequest::Execute {
+                    call_id: 0x61,
+                    plan: atomic_plan(OperatorPlan::LatestRead { origin: 0xAA }),
+                    options: ExecuteOptions::default(),
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("send registers"));
+
+        // Frame tag (Response = 1), response tag (End = 1), call id.
+        let v1_end = postcard::to_allocvec(&(1u32, 1u32, 0x61u64)).expect("encode");
+        // From another peer: ignored, the call stays open.
+        let _ = dispatcher.try_route(0xC, &v1_end);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), stream.next())
+                .await
+                .is_err(),
+            "a version-1 frame from another peer ended the call"
+        );
+        // From the called peer: the call fails, typed.
+        let _ = dispatcher.try_route(0xB, &v1_end);
+        match tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("the call kept waiting")
+        {
+            Some(MeshDbResponse::Error {
+                call_id: 0x61,
+                error: MeshError::ExecutorError { node: 0xB, detail },
+            }) => assert!(detail.contains("version 1"), "got {detail}"),
+            other => panic!("expected an Error for the call, got {other:?}"),
         }
     }
 
