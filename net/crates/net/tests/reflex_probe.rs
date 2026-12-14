@@ -145,3 +145,39 @@ async fn reflex_probe_is_bidirectional() {
     assert_eq!(from_a, a_bind, "A's reflex from B's POV");
     assert_eq!(from_b, b_bind, "B's reflex from A's POV");
 }
+
+/// NAT-11: a peer reached through a relay cannot observe our reflex.
+/// The probe used to go by address, and a routed peer's send address
+/// is its relay's, so the probe reached the relay, whose reply
+/// completed no waiter: a healthy route read as `ReflexTimeout` after
+/// the full timeout. It is now refused up front as not reachable for
+/// observation, and the relay is not probed in the peer's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reflex_probe_refuses_a_routed_peer_instead_of_probing_its_relay() {
+    let a = build_node().await;
+    let r = build_node().await;
+    let b = build_node().await;
+    handshake(&a, &r).await;
+    handshake(&r, &b).await;
+    a.connect_via(r.local_addr(), b.public_key(), b.node_id())
+        .await
+        .expect("routed session A -> R -> B");
+    assert_eq!(a.peer_addr(b.node_id()), Some(r.local_addr()));
+
+    let start = tokio::time::Instant::now();
+    let err = a
+        .probe_reflex(b.node_id())
+        .await
+        .expect_err("a routed peer cannot observe A's reflex");
+    assert!(
+        matches!(err, TraversalError::PeerNotReachable),
+        "expected PeerNotReachable, got {err:?}",
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "refused up front, not after the reflex timeout ({:?})",
+        start.elapsed(),
+    );
+    // The relay itself is still a fine observation anchor.
+    assert_eq!(a.probe_reflex(r.node_id()).await.unwrap(), a.local_addr());
+}

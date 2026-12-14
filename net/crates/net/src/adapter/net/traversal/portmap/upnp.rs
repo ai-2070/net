@@ -259,7 +259,59 @@ impl PortMapperClient for UpnpMapper {
         // IGD's `AddPortMapping` is idempotent as refresh:
         // re-issuing with the same internal/external port
         // refreshes the lease. No separate renewal verb.
-        self.install(mapping.internal_port, mapping.ttl).await
+        //
+        // The refresh must name the external port we already hold.
+        // Renewing through `install` called `add_any_port`, which
+        // asks for a fresh random port on every call, so each renewal
+        // created another mapping and the advertised one lapsed at
+        // its TTL (NAT-01).
+        let lease = mapping.ttl.as_secs().min(u32::MAX as u64) as u32;
+        let external_port = mapping.external.port();
+        let refreshed = tokio::time::timeout(UPNP_DEADLINE, async {
+            let gw = self.gateway().await?;
+            let local = SocketAddr::new(self.local_ip, mapping.internal_port);
+            // Re-read the WAN IP, as `install` does (Finding A3).
+            let external_ip = gw
+                .get_external_ip()
+                .await
+                .map_err(|_| PortMappingError::Transport("get_external_ip failed".into()))?;
+            match gw
+                .add_port(
+                    self.igd_protocol(),
+                    external_port,
+                    local,
+                    lease,
+                    UPNP_DESCRIPTION,
+                )
+                .await
+            {
+                Ok(()) => Ok::<_, PortMappingError>(Some(PortMapping {
+                    external: SocketAddr::new(external_ip, external_port),
+                    internal_port: mapping.internal_port,
+                    ttl: Duration::from_secs(lease as u64),
+                    protocol: Protocol::Upnp,
+                })),
+                // The port is now held by another client: ours lapsed
+                // and was reassigned. Nothing of ours is left to clean
+                // up there, so fall back to a fresh allocation below.
+                Err(igd_next::AddPortError::PortInUse) => Ok(None),
+                Err(e) => Err(add_port_err_to_port_mapping(e)),
+            }
+        })
+        .await;
+
+        match refreshed {
+            Ok(Ok(Some(mapping))) => Ok(mapping),
+            Ok(Ok(None)) => self.install(mapping.internal_port, mapping.ttl).await,
+            Ok(Err(e)) => {
+                self.invalidate_gateway();
+                Err(e)
+            }
+            Err(_) => {
+                self.invalidate_gateway();
+                Err(PortMappingError::Timeout)
+            }
+        }
     }
 
     async fn remove(&self, mapping: &PortMapping) {
@@ -290,6 +342,32 @@ fn search_err_to_port_mapping(err: igd_next::SearchError) -> PortMappingError {
         SearchError::Utf8Error(e) => PortMappingError::Transport(format!("IGD UTF-8: {e}")),
         SearchError::IoError(e) => PortMappingError::Transport(format!("IGD I/O: {e}")),
         other => PortMappingError::Transport(other.to_string()),
+    }
+}
+
+/// Mapper for `igd-next::AddPortError`, the fixed-port refresh that
+/// renewal issues (NAT-01). Initial allocation uses `add_any_port`
+/// (→ [`add_any_port_err_to_port_mapping`]).
+fn add_port_err_to_port_mapping(err: igd_next::AddPortError) -> PortMappingError {
+    use igd_next::AddPortError;
+    match err {
+        AddPortError::PortInUse => PortMappingError::Refused("port-in-use".into()),
+        AddPortError::SamePortValuesRequired => {
+            PortMappingError::Refused("same-port-required".into())
+        }
+        AddPortError::OnlyPermanentLeasesSupported => {
+            PortMappingError::Refused("only-permanent-leases-supported".into())
+        }
+        AddPortError::DescriptionTooLong => {
+            PortMappingError::Transport("description too long".into())
+        }
+        AddPortError::ExternalPortZeroInvalid | AddPortError::InternalPortZeroInvalid => {
+            PortMappingError::Transport("zero port invalid".into())
+        }
+        AddPortError::RequestError(e) => PortMappingError::Transport(format!("IGD request: {e}")),
+        AddPortError::ActionNotAuthorized => {
+            PortMappingError::Refused("action-not-authorized".into())
+        }
     }
 }
 
@@ -325,35 +403,7 @@ fn add_any_port_err_to_port_mapping(err: igd_next::AddAnyPortError) -> PortMappi
 mod tests {
     use super::*;
     use igd_next::AddPortError;
-
-    /// Test-only mapper for `igd-next::AddPortError`. Production uses
-    /// `add_any_port` (→ `add_any_port_err_to_port_mapping`), so the
-    /// fixed-port `AddPortError` mapping exists only to pin the
-    /// stable error vocabulary here (code review 2026-06-21,
-    /// Finding A2 — was a `#[allow(dead_code)]` fn in the module body).
-    fn add_port_err_to_port_mapping(err: AddPortError) -> PortMappingError {
-        match err {
-            AddPortError::PortInUse => PortMappingError::Refused("port-in-use".into()),
-            AddPortError::SamePortValuesRequired => {
-                PortMappingError::Refused("same-port-required".into())
-            }
-            AddPortError::OnlyPermanentLeasesSupported => {
-                PortMappingError::Refused("only-permanent-leases-supported".into())
-            }
-            AddPortError::DescriptionTooLong => {
-                PortMappingError::Transport("description too long".into())
-            }
-            AddPortError::ExternalPortZeroInvalid | AddPortError::InternalPortZeroInvalid => {
-                PortMappingError::Transport("zero port invalid".into())
-            }
-            AddPortError::RequestError(e) => {
-                PortMappingError::Transport(format!("IGD request: {e}"))
-            }
-            AddPortError::ActionNotAuthorized => {
-                PortMappingError::Refused("action-not-authorized".into())
-            }
-        }
-    }
+    use std::sync::Arc;
 
     #[test]
     fn error_mapping_no_response_is_unavailable() {
@@ -440,5 +490,221 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "probe should respect deadline; took {elapsed:?}",
         );
+    }
+
+    // ---- live SOAP round-trips against a mock IGD ----
+
+    const MOCK_SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
+
+    /// What the mock IGD saw: `(action, body)` per request.
+    type SeenRequests = Arc<parking_lot::Mutex<Vec<(String, String)>>>;
+
+    fn soap_envelope(inner: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?><s:Envelope \
+             xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>{inner}\
+             </s:Body></s:Envelope>"
+        )
+    }
+
+    fn xml_field(body: &str, name: &str) -> Option<String> {
+        let open = format!("<{name}>");
+        let start = body.find(&open)? + open.len();
+        let end = body[start..].find(&format!("</{name}>"))? + start;
+        Some(body[start..end].to_string())
+    }
+
+    /// A minimal IGD control endpoint. `AddAnyPortMapping` behaves
+    /// like a real gateway serving `igd-next`'s random request: it
+    /// grants a DIFFERENT port each call. `AddPortMapping` grants the
+    /// requested port unless it is in `taken`.
+    async fn spawn_mock_igd(
+        taken: Vec<u16>,
+    ) -> (Gateway<Tokio>, SeenRequests, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: SeenRequests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let next_any = Arc::new(std::sync::atomic::AtomicU16::new(40_000));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut conn, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen_srv);
+                let next_any = Arc::clone(&next_any);
+                let taken = taken.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, content_len) = loop {
+                        let n = conn.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (pos + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + content_len {
+                        let n = conn.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    let action = head
+                        .lines()
+                        .find(|l| l.to_lowercase().starts_with("soapaction:"))
+                        .and_then(|l| l.rsplit('#').next())
+                        .map(|a| a.trim().trim_matches('"').to_string())
+                        .unwrap_or_default();
+                    seen.lock().push((action.clone(), body.clone()));
+                    let inner = match action.as_str() {
+                        "GetExternalIPAddress" => format!(
+                            "<u:GetExternalIPAddressResponse xmlns:u=\"{MOCK_SERVICE}\">\
+                             <NewExternalIPAddress>198.51.100.4</NewExternalIPAddress>\
+                             </u:GetExternalIPAddressResponse>"
+                        ),
+                        "AddAnyPortMapping" => {
+                            let port = next_any.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            format!(
+                                "<u:AddAnyPortMappingResponse xmlns:u=\"{MOCK_SERVICE}\">\
+                                 <NewReservedPort>{port}</NewReservedPort>\
+                                 </u:AddAnyPortMappingResponse>"
+                            )
+                        }
+                        "AddPortMapping" => {
+                            let port = xml_field(&body, "NewExternalPort")
+                                .and_then(|p| p.parse::<u16>().ok())
+                                .unwrap_or(0);
+                            if taken.contains(&port) {
+                                "<s:Fault><detail><UPnPError><errorCode>718</errorCode>\
+                                 <errorDescription>ConflictInMappingEntry</errorDescription>\
+                                 </UPnPError></detail></s:Fault>"
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "<u:AddPortMappingResponse xmlns:u=\"{MOCK_SERVICE}\">\
+                                     </u:AddPortMappingResponse>"
+                                )
+                            }
+                        }
+                        "DeletePortMapping" => format!(
+                            "<u:DeletePortMappingResponse xmlns:u=\"{MOCK_SERVICE}\">\
+                             </u:DeletePortMappingResponse>"
+                        ),
+                        _ => String::new(),
+                    };
+                    let reply = soap_envelope(&inner);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = conn.write_all(response.as_bytes()).await;
+                    let _ = conn.shutdown().await;
+                });
+            }
+        });
+        let schema = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let mapping_args = [
+            "NewRemoteHost",
+            "NewExternalPort",
+            "NewProtocol",
+            "NewInternalPort",
+            "NewInternalClient",
+            "NewEnabled",
+            "NewPortMappingDescription",
+            "NewLeaseDuration",
+        ];
+        let mut control_schema = std::collections::HashMap::new();
+        control_schema.insert("AddAnyPortMapping".to_string(), schema(&mapping_args));
+        control_schema.insert("AddPortMapping".to_string(), schema(&mapping_args));
+        control_schema.insert(
+            "DeletePortMapping".to_string(),
+            schema(&["NewRemoteHost", "NewExternalPort", "NewProtocol"]),
+        );
+        let gw = Gateway {
+            addr,
+            root_url: "/".into(),
+            control_url: "/ctl".into(),
+            control_schema_url: "/scpd.xml".into(),
+            control_schema,
+            service_type: MOCK_SERVICE.into(),
+            provider: Tokio,
+        };
+        (gw, seen, handle)
+    }
+
+    /// NAT-01: renewal went through `install`, i.e. `add_any_port`,
+    /// which requests a fresh random external port, so every renewal
+    /// created another mapping and the advertised one lapsed. Renewal
+    /// now refreshes the port it already holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renew_refreshes_the_held_external_port() {
+        let (gw, seen, srv) = spawn_mock_igd(Vec::new()).await;
+        let mapper = UpnpMapper::new("10.0.0.5".parse().unwrap());
+        mapper.cache_gateway(gw);
+
+        let mapping = mapper
+            .install(9001, Duration::from_secs(3600))
+            .await
+            .unwrap();
+        let renewed = mapper.renew(&mapping).await.unwrap();
+        assert_eq!(
+            renewed.external, mapping.external,
+            "renewal must keep the advertised external port",
+        );
+
+        let seen = seen.lock().clone();
+        let any_calls = seen
+            .iter()
+            .filter(|(a, _)| a == "AddAnyPortMapping")
+            .count();
+        assert_eq!(any_calls, 1, "only the install allocates a port: {seen:?}");
+        let refresh = seen
+            .iter()
+            .find(|(a, _)| a == "AddPortMapping")
+            .expect("renewal refreshes with AddPortMapping");
+        assert_eq!(
+            xml_field(&refresh.1, "NewExternalPort").as_deref(),
+            Some(mapping.external.port().to_string().as_str()),
+        );
+        srv.abort();
+    }
+
+    /// NAT-01 fallback: if the held port now belongs to another
+    /// client (our lease lapsed and was reassigned), renewal takes a
+    /// fresh port rather than failing, and leaves the other client's
+    /// mapping alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renew_reallocates_when_the_held_port_was_reassigned() {
+        let (gw, seen, srv) = spawn_mock_igd(vec![40_000]).await;
+        let mapper = UpnpMapper::new("10.0.0.5".parse().unwrap());
+        mapper.cache_gateway(gw);
+
+        let mapping = mapper
+            .install(9001, Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(mapping.external.port(), 40_000);
+        let renewed = mapper.renew(&mapping).await.unwrap();
+        assert_ne!(renewed.external.port(), 40_000);
+        assert!(
+            !seen.lock().iter().any(|(a, _)| a == "DeletePortMapping"),
+            "a reassigned port is not ours to delete",
+        );
+        srv.abort();
     }
 }

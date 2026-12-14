@@ -518,6 +518,11 @@ pub struct ShardMapper {
     /// ensures every shard ever allocated has a globally unique id
     /// for the lifetime of this mapper.
     next_shard_id: AtomicU16,
+    /// When `evaluate_scaling` first saw the current unbroken stretch
+    /// of majority underutilization, or `None` outside one. Scale-down
+    /// waits until the stretch has lasted `policy.scale_down_delay`
+    /// (ING-02).
+    underutilized_since: parking_lot::Mutex<Option<Instant>>,
 }
 
 impl ShardMapper {
@@ -570,6 +575,7 @@ impl ShardMapper {
             // Initial shards occupy ids `[0, initial_shards)`, so the
             // first scale-up takes `initial_shards`.
             next_shard_id: AtomicU16::new(initial_shards),
+            underutilized_since: parking_lot::Mutex::new(None),
         };
         // Seed the selection table with the boot shards.
         mapper.rebuild_selection_table_locked(&mapper.shards.read());
@@ -789,17 +795,33 @@ impl ShardMapper {
             let shards_to_add = (overloaded_count / 2)
                 .max(1)
                 .min(self.policy.max_shards - active_count);
+            // Overload ends any stretch of underutilization (ING-02).
+            *self.underutilized_since.lock() = None;
             return ScalingDecision::ScaleUp(shards_to_add);
         }
 
         // Scale down if more than half of shards are underutilized
-        // and we're above minimum
+        // and we're above minimum, and have been for `scale_down_delay`.
+        //
+        // BUG_AUDIT_2026_11_14 ING-02: `scale_down_delay` was
+        // validated and documented but read by no decision, so one
+        // idle metrics window scaled down at once. Cooldown spaces
+        // operations and warmup measures activation age; neither
+        // measures how long the idleness has lasted.
+        let mut since = self.underutilized_since.lock();
         if underutilized_count > active_count / 2 && active_count > self.policy.min_shards {
+            let started = *since.get_or_insert(now);
+            if now.duration_since(started) < self.policy.scale_down_delay {
+                return ScalingDecision::None;
+            }
+            // The next scale-down waits a full delay again.
+            *since = None;
             let shards_to_remove = (underutilized_count / 2)
                 .max(1)
                 .min(active_count - self.policy.min_shards);
             return ScalingDecision::ScaleDown(shards_to_remove);
         }
+        *since = None;
 
         ScalingDecision::None
     }
@@ -2287,6 +2309,7 @@ mod tests {
             underutilized_threshold: 0.2,
             min_shards: 2,
             cooldown: Duration::from_nanos(1),
+            scale_down_delay: Duration::from_millis(1),
             ..Default::default()
         };
         let mapper = ShardMapper::new(4, 1024, policy).unwrap();
@@ -2300,8 +2323,56 @@ mod tests {
             }
         }
 
+        // The first idle sample starts the scale-down delay (ING-02).
+        assert!(matches!(mapper.evaluate_scaling(), ScalingDecision::None));
+        std::thread::sleep(Duration::from_millis(5));
         let decision = mapper.evaluate_scaling();
         assert!(matches!(decision, ScalingDecision::ScaleDown(_)));
+    }
+
+    /// BUG_AUDIT_2026_11_14 ING-02: scale-down waits until the shards
+    /// have stayed underutilized for `scale_down_delay`, and a busy
+    /// sample in between restarts the wait.
+    #[test]
+    fn scale_down_waits_out_the_underutilization_delay() {
+        let policy = ScalingPolicy {
+            underutilized_threshold: 0.2,
+            min_shards: 1,
+            cooldown: Duration::from_nanos(1),
+            scale_down_delay: Duration::from_millis(150),
+            ..Default::default()
+        };
+        let mapper = ShardMapper::new(4, 1024, policy).unwrap();
+        let set_idle = |idle: bool| {
+            let mut shards = mapper.shards.write();
+            for shard in shards.iter_mut() {
+                shard.last_metrics.fill_ratio = if idle { 0.05 } else { 0.5 };
+                shard.last_metrics.event_rate = if idle { 0 } else { 10 };
+            }
+        };
+
+        set_idle(true);
+        assert!(
+            matches!(mapper.evaluate_scaling(), ScalingDecision::None),
+            "one idle window is not sustained underutilization"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        set_idle(false);
+        assert!(matches!(mapper.evaluate_scaling(), ScalingDecision::None));
+        // 160 ms after the first idle sample, but the busy one in
+        // between restarted the delay: this idle sample starts it anew.
+        set_idle(true);
+        assert!(
+            matches!(mapper.evaluate_scaling(), ScalingDecision::None),
+            "the busy sample restarted the delay"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(matches!(mapper.evaluate_scaling(), ScalingDecision::None));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(
+            mapper.evaluate_scaling(),
+            ScalingDecision::ScaleDown(_)
+        ));
     }
 
     /// Regression: a freshly-activated shard must NOT
@@ -2332,6 +2403,7 @@ mod tests {
             underutilized_threshold: 0.2,
             min_shards: 1,
             cooldown: Duration::from_millis(100),
+            scale_down_delay: Duration::from_millis(1),
             ..Default::default()
         };
         let mapper = ShardMapper::new(3, 1024, policy).unwrap();
@@ -2383,7 +2455,10 @@ mod tests {
 
         // And evaluate_scaling must still produce ScaleDown
         // (driven by the 2 boot shards) — the fresh shard's
-        // placeholder doesn't get to vote.
+        // placeholder doesn't get to vote. The first idle sample
+        // starts the scale-down delay (ING-02); the second fires.
+        assert!(matches!(mapper.evaluate_scaling(), ScalingDecision::None));
+        std::thread::sleep(Duration::from_millis(5));
         let decision = mapper.evaluate_scaling();
         assert!(
             matches!(decision, ScalingDecision::ScaleDown(_)),

@@ -986,12 +986,37 @@ pub struct RecoveryStats {
     pub avg_recovery_ms: u64,
 }
 
+/// The recovery queue: arrival order plus a membership set, so the
+/// one-entry-per-node rule costs O(1) per failure instead of a scan of
+/// the whole queue (PART-07 review).
+#[derive(Debug, Default)]
+struct RecoveryQueue {
+    order: VecDeque<(u64, Instant)>,
+    members: std::collections::HashSet<u64>,
+}
+
+impl RecoveryQueue {
+    fn insert(&mut self, node_id: u64, at: Instant) {
+        if self.members.insert(node_id) {
+            self.order.push_back((node_id, at));
+        }
+    }
+
+    fn remove(&mut self, node_id: u64) {
+        if self.members.remove(&node_id) {
+            self.order.retain(|(queued, _)| *queued != node_id);
+        }
+    }
+}
+
 /// Recovery manager for handling node failures.
 pub struct RecoveryManager {
     /// Failed nodes and their recovery state
     failed_nodes: DashMap<u64, FailedNodeState>,
-    /// Pending recovery queue
-    recovery_queue: Mutex<VecDeque<(u64, Instant)>>,
+    /// Nodes waiting for recovery with no alternate route, oldest
+    /// first: at most one entry per node, removed on recovery or when an
+    /// alternate route appears
+    recovery_queue: Mutex<RecoveryQueue>,
     /// Stats
     reroutes: AtomicU64,
     retries: AtomicU64,
@@ -1016,7 +1041,7 @@ impl RecoveryManager {
     pub fn new() -> Self {
         Self {
             failed_nodes: DashMap::new(),
-            recovery_queue: Mutex::new(VecDeque::new()),
+            recovery_queue: Mutex::new(RecoveryQueue::default()),
             reroutes: AtomicU64::new(0),
             retries: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -1038,9 +1063,12 @@ impl RecoveryManager {
         self.failed_nodes
             .entry(node_id)
             .and_modify(|s| {
-                if !alternates.is_empty() {
-                    s.alternates = alternates.clone();
-                }
+                // Refresh the alternates even to EMPTY (PART-08): the
+                // caller is reporting the routes that exist now, and an
+                // empty list means the old reroute disappeared.
+                // Keeping it made `get_action` reroute through the
+                // obsolete path forever, bypassing retry/drop.
+                s.alternates = alternates.clone();
             })
             .or_insert_with(|| FailedNodeState {
                 failed_at: Instant::now(),
@@ -1049,19 +1077,25 @@ impl RecoveryManager {
             });
 
         if !alternates.is_empty() {
+            // A node that now has an alternate route is no longer
+            // waiting without one (PART-07 review).
+            self.recovery_queue.lock().remove(node_id);
             self.reroutes.fetch_add(1, Ordering::Relaxed);
             RecoveryAction::Reroute { via: alternates }
         } else {
             self.queued.fetch_add(1, Ordering::Relaxed);
-            self.recovery_queue
-                .lock()
-                .push_back((node_id, Instant::now()));
+            // One entry per queued node (PART-07): a repeat failure of a
+            // node already waiting does not add another, and recovery
+            // removes it. The queue had no drain, so every fail/recover
+            // cycle left an entry behind for the manager's lifetime.
+            self.recovery_queue.lock().insert(node_id, Instant::now());
             RecoveryAction::Queue
         }
     }
 
     /// Handle node recovery
     pub fn on_recovery(&self, node_id: u64) {
+        self.recovery_queue.lock().remove(node_id);
         if let Some((_, state)) = self.failed_nodes.remove(&node_id) {
             let recovery_time = state.failed_at.elapsed().as_millis() as u64;
             self.total_recovery_time_ms
@@ -1123,6 +1157,12 @@ impl RecoveryManager {
             queued: self.queued.load(Ordering::Relaxed),
             avg_recovery_ms: avg,
         }
+    }
+
+    /// Nodes currently waiting in the recovery queue (no alternate
+    /// route), at most one entry each.
+    pub fn queued_count(&self) -> usize {
+        self.recovery_queue.lock().order.len()
     }
 
     /// Get failed node count
@@ -1676,6 +1716,75 @@ mod tests {
                  (pre-fix on_failure reset retry_count to 0 on repeat)",
                 other
             ),
+        }
+    }
+
+    /// PART-07 review: a queued node whose repeat failure brings an
+    /// alternate route returned `Reroute` but stayed in the queue, so
+    /// `queued_count()` reported it as waiting without one.
+    #[test]
+    fn a_node_that_gains_an_alternate_leaves_the_recovery_queue() {
+        let mgr = RecoveryManager::new();
+        assert!(matches!(
+            mgr.on_failure(0x12, vec![]),
+            RecoveryAction::Queue
+        ));
+        assert_eq!(mgr.queued_count(), 1);
+        assert!(matches!(
+            mgr.on_failure(0x12, vec![0xA2]),
+            RecoveryAction::Reroute { .. }
+        ));
+        assert_eq!(
+            mgr.queued_count(),
+            0,
+            "a rerouted node is not waiting without an alternate"
+        );
+    }
+
+    /// PART-07: the recovery queue had no drain. Every no-alternate
+    /// failure appended an entry and recovery never removed it, so
+    /// fail/recover cycles grew it for the manager's lifetime.
+    #[test]
+    fn recovery_queue_entries_drain_on_recovery() {
+        let mgr = RecoveryManager::new();
+        for _ in 0..100 {
+            assert!(matches!(
+                mgr.on_failure(0x10, vec![]),
+                RecoveryAction::Queue
+            ));
+            mgr.on_recovery(0x10);
+        }
+        assert_eq!(mgr.queued_count(), 0, "recovered nodes leave the queue");
+
+        // A node that fails again while still waiting is queued once.
+        let _ = mgr.on_failure(0x11, vec![]);
+        let _ = mgr.on_failure(0x11, vec![]);
+        assert_eq!(mgr.queued_count(), 1);
+        assert_eq!(
+            mgr.stats().queued,
+            102,
+            "the Queue-action counter is unchanged"
+        );
+    }
+
+    /// PART-08: a repeat failure reporting NO alternates (the old
+    /// reroute is gone) kept the obsolete alternate, so every later
+    /// `get_action` rerouted through it and never reached retry/drop.
+    #[test]
+    fn an_empty_alternate_update_clears_the_obsolete_reroute() {
+        let mgr = RecoveryManager::new();
+        let node = 0x77u64;
+        assert!(matches!(
+            mgr.on_failure(node, vec![0xA1]),
+            RecoveryAction::Reroute { .. }
+        ));
+        assert!(matches!(
+            mgr.on_failure(node, vec![]),
+            RecoveryAction::Queue
+        ));
+        match mgr.get_action(node, 3) {
+            RecoveryAction::Retry { .. } => {}
+            other => panic!("the vanished alternate must not be rerouted through: {other:?}"),
         }
     }
 

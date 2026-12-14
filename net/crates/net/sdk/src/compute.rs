@@ -1800,6 +1800,57 @@ impl DaemonRuntime {
         self.inner.registry.clone()
     }
 
+    /// Snapshot the subscription ledgers of `origins`, the members a
+    /// group shrink is about to remove. Pair with
+    /// [`Self::teardown_removed_members`] once the core group has
+    /// unregistered them (CGRP-10).
+    #[cfg(feature = "groups")]
+    pub(crate) fn member_ledgers(&self, origins: &[u64]) -> Vec<(u64, Vec<SubscriptionBinding>)> {
+        origins
+            .iter()
+            .map(|&origin| {
+                let bindings = self
+                    .inner
+                    .registry
+                    .with_host(origin, |host| host.bindings_snapshot().subscriptions)
+                    .unwrap_or_default();
+                (origin, bindings)
+            })
+            .collect()
+    }
+
+    /// Leave the channels the removed group members held, as `stop`
+    /// does for a single daemon: each `(publisher, channel)` no other
+    /// local daemon still holds is unsubscribed, under the runtime's
+    /// membership lock. Members still registered (the shrink did not
+    /// remove them) are skipped.
+    ///
+    /// BUG_AUDIT_2026_11_14 CGRP-10: a group's scale-down unregistered
+    /// its trailing members directly in core and discarded their
+    /// ledgers, so this node stayed on the publishers' rosters, and
+    /// kept receiving the traffic, after the last interested member was
+    /// gone.
+    #[cfg(feature = "groups")]
+    pub(crate) fn teardown_removed_members(&self, removed: Vec<(u64, Vec<SubscriptionBinding>)>) {
+        for (origin, bindings) in removed {
+            if bindings.is_empty() || self.inner.registry.contains(origin) {
+                continue;
+            }
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let inner = self.inner.clone();
+                    handle.spawn(async move {
+                        teardown_subscriptions(inner, origin, bindings).await;
+                    });
+                }
+                Err(_) => eprintln!(
+                    "group scale-down: no tokio runtime to leave the channels of daemon {origin:#x}; \
+                     the publishers' session timeout will drop this node"
+                ),
+            }
+        }
+    }
+
     /// Look up a factory closure by kind. Used by group constructors
     /// to build members via the same factory the caller registered
     /// with `register_factory`.

@@ -182,6 +182,10 @@ impl CorrelatedFailureDetector {
         window_failures.dedup();
 
         if total_tracked == 0 {
+            // Nothing tracked means nothing can be failing en masse: leave
+            // mass-failure mode, as the below-threshold branch does. The
+            // early return kept recovery throttled indefinitely (PART-06).
+            self.in_mass_failure = false;
             return CorrelationVerdict::Independent {
                 failed_nodes: failed_nodes.to_vec(),
             };
@@ -365,6 +369,26 @@ mod tests {
         assert!(verdict.is_mass_failure());
         assert!(det.in_mass_failure());
         assert_eq!(det.recovery_budget(), 3); // default max_concurrent_migrations
+    }
+
+    /// PART-06: a verdict over zero tracked peers returned Independent
+    /// without leaving mass-failure mode, so recovery stayed throttled.
+    #[test]
+    fn zero_tracked_peers_leave_mass_failure_mode() {
+        let mut det = make_detector(0.30);
+        for i in 0..10 {
+            det.register_node(i, SubnetId::new(&[1]));
+        }
+        assert!(det.record_failures(&[0, 1, 2, 3], 10).is_mass_failure());
+        assert!(det.in_mass_failure());
+
+        let verdict = det.record_failures(&[], 0);
+        assert!(!verdict.is_mass_failure());
+        assert!(
+            !det.in_mass_failure(),
+            "an Independent verdict must not leave recovery throttled"
+        );
+        assert_eq!(det.recovery_budget(), usize::MAX);
     }
 
     #[test]

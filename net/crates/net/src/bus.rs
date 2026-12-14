@@ -2558,6 +2558,30 @@ async fn dispatch_batch(
     }
 }
 
+/// [`dispatch_batch`], recording how long it took (all attempts,
+/// whatever the outcome) as the shard's flush latency.
+///
+/// BUG_AUDIT_2026_11_14 ING-03: nothing in production called
+/// `ShardMetricsCollector::record_flush`, so `avg_flush_latency_us`
+/// stayed zero and the advertised flush-latency scale-up trigger never
+/// fired for a slow adapter. The batch worker's ordinary, final and
+/// timeout dispatches go through here.
+async fn dispatch_batch_timed(
+    adapter: &dyn Adapter,
+    batch: Arc<Batch>,
+    shard_id: u16,
+    timeout: Duration,
+    retries: u32,
+    flush_metrics: Option<&crate::shard::ShardMetricsCollector>,
+) -> bool {
+    let started = std::time::Instant::now();
+    let dispatched = dispatch_batch(adapter, batch, shard_id, timeout, retries).await;
+    if let Some(metrics) = flush_metrics {
+        metrics.record_flush(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    dispatched
+}
+
 struct BatchWorkerParams {
     shard_id: u16,
     rx: mpsc::Receiver<Vec<crate::event::InternalEvent>>,
@@ -2600,6 +2624,12 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
         stats,
         producer_nonce,
     } = params;
+    // The shard's scaling-metrics collector, when the bus scales
+    // dynamically: every dispatch's duration feeds its flush latency
+    // (ING-03).
+    let flush_metrics = shard_manager
+        .mapper()
+        .and_then(|mapper| mapper.metrics_collector(shard_id));
     tokio::spawn(async move {
         let mut worker = BatchWorker::new(shard_id, config.clone(), next_sequence, producer_nonce);
 
@@ -2616,12 +2646,13 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
                 Ok(Some(events)) => {
                     if let Some(batch) = worker.add_events(events) {
                         let batch_len = batch.len() as u64;
-                        if dispatch_batch(
+                        if dispatch_batch_timed(
                             &*adapter,
                             Arc::new(batch),
                             shard_id,
                             adapter_timeout,
                             batch_retries,
+                            flush_metrics.as_deref(),
                         )
                         .await
                         {
@@ -2654,12 +2685,13 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
                         let batch = worker.flush();
                         if !batch.is_empty() {
                             let batch_len = batch.len() as u64;
-                            if dispatch_batch(
+                            if dispatch_batch_timed(
                                 &*adapter,
                                 Arc::new(batch),
                                 shard_id,
                                 adapter_timeout,
                                 batch_retries,
+                                flush_metrics.as_deref(),
                             )
                             .await
                             {
@@ -2686,12 +2718,13 @@ fn spawn_batch_worker(params: BatchWorkerParams) -> JoinHandle<()> {
                     // expression of intent — no alloc.
                     if let Some(batch) = worker.check_timeout() {
                         let batch_len = batch.len() as u64;
-                        if dispatch_batch(
+                        if dispatch_batch_timed(
                             &*adapter,
                             Arc::new(batch),
                             shard_id,
                             adapter_timeout,
                             batch_retries,
+                            flush_metrics.as_deref(),
                         )
                         .await
                         {
@@ -3356,6 +3389,84 @@ mod tests {
             1,
             "Connection error must not be retried; expected exactly 1 on_batch call"
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 ING-03: a batch dispatch feeds the shard's
+    /// flush-latency metric, whatever its outcome, so the flush-latency
+    /// scale-up trigger sees a slow adapter.
+    #[tokio::test]
+    async fn dispatch_feeds_the_flush_latency_metric() {
+        struct SlowAdapter {
+            fail: bool,
+        }
+        #[async_trait::async_trait]
+        impl crate::adapter::Adapter for SlowAdapter {
+            async fn init(&mut self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn on_batch(&self, _batch: Arc<Batch>) -> Result<(), AdapterError> {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if self.fail {
+                    return Err(AdapterError::Connection("refused".into()));
+                }
+                Ok(())
+            }
+            async fn flush(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), AdapterError> {
+                Ok(())
+            }
+            async fn poll_shard(
+                &self,
+                _shard_id: u16,
+                _from_id: Option<&str>,
+                _limit: usize,
+            ) -> Result<crate::adapter::ShardPollResult, AdapterError> {
+                Ok(crate::adapter::ShardPollResult::empty())
+            }
+            fn name(&self) -> &'static str {
+                "slow"
+            }
+            async fn is_healthy(&self) -> bool {
+                true
+            }
+        }
+
+        let collector = crate::shard::ShardMetricsCollector::new(0, 1024);
+        let batch = Arc::new(Batch::new(0, vec![], 0));
+        assert!(
+            dispatch_batch_timed(
+                &SlowAdapter { fail: false },
+                batch,
+                0,
+                Duration::from_secs(1),
+                0,
+                Some(&collector)
+            )
+            .await
+        );
+        let metrics = collector.collect_and_reset();
+        assert!(
+            metrics.avg_flush_latency_us >= 25_000,
+            "a 30 ms dispatch reads as flush latency: {}",
+            metrics.avg_flush_latency_us
+        );
+
+        // A refused batch is timed too.
+        let batch = Arc::new(Batch::new(0, vec![], 0));
+        assert!(
+            !dispatch_batch_timed(
+                &SlowAdapter { fail: true },
+                batch,
+                0,
+                Duration::from_secs(1),
+                0,
+                Some(&collector)
+            )
+            .await
+        );
+        assert!(collector.collect_and_reset().avg_flush_latency_us >= 25_000);
     }
 
     /// Sanity: a retryable error *does* go through the full retry

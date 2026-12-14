@@ -348,6 +348,17 @@ impl GroupCoordinator {
             .collect()
     }
 
+    /// Nodes hosting members that are not on `failed_node_id`: the
+    /// placements a replacement for a failed member should avoid, so a
+    /// spare node is preferred over co-locating with a survivor (CGRP-09).
+    pub fn surviving_member_nodes(&self, failed_node_id: u64) -> HashSet<u64> {
+        self.members
+            .iter()
+            .map(|m| m.node_id)
+            .filter(|n| *n != failed_node_id)
+            .collect()
+    }
+
     /// Look up origin_hash from a LoadBalancer entity ID.
     ///
     /// O(1) via `origin_hash_by_entity_id` instead of the legacy
@@ -381,6 +392,59 @@ impl GroupCoordinator {
         Err(GroupError::PlacementFailed(
             "all candidate nodes are excluded by spread constraint".into(),
         ))
+    }
+
+    /// [`Self::place_with_spread`] that first tries to avoid `prefer_avoid`
+    /// as well as `exclude`, and falls back to `exclude` alone when that
+    /// leaves no candidate.
+    ///
+    /// BUG_AUDIT_2026_11_14 CGRP-09: a replacement for a failed member
+    /// excluded only the failed node (and earlier replacements), so it
+    /// could land on a node a surviving member already used while a spare
+    /// node stood idle; a later failure of that node then took out two
+    /// members. Callers pass the survivors' nodes here. With no spare,
+    /// co-location is still allowed rather than leaving the slot empty.
+    pub fn place_with_spread_preferring(
+        scheduler: &Scheduler,
+        requirements: &CapabilityFilter,
+        exclude: &HashSet<u64>,
+        prefer_avoid: &HashSet<u64>,
+    ) -> Result<PlacementDecision, GroupError> {
+        let both: HashSet<u64> = exclude.union(prefer_avoid).copied().collect();
+        Self::place_with_spread(scheduler, requirements, &both)
+            .or_else(|_| Self::place_with_spread(scheduler, requirements, exclude))
+    }
+
+    /// [`Self::place_member`] with the same spare-first preference as
+    /// [`Self::place_with_spread_preferring`] (CGRP-09).
+    pub fn place_member_preferring(
+        scheduler: &Scheduler,
+        artifact: &Artifact<'_>,
+        requirements: &CapabilityFilter,
+        exclude: &HashSet<u64>,
+        prefer_avoid: &HashSet<u64>,
+        placement: &dyn PlacementFilter,
+        tie_break: &TieBreakContext<'_>,
+    ) -> Result<PlacementDecision, GroupError> {
+        let both: HashSet<u64> = exclude.union(prefer_avoid).copied().collect();
+        Self::place_member(
+            scheduler,
+            artifact,
+            requirements,
+            &both,
+            placement,
+            tie_break,
+        )
+        .or_else(|_| {
+            Self::place_member(
+                scheduler,
+                artifact,
+                requirements,
+                exclude,
+                placement,
+                tie_break,
+            )
+        })
     }
 
     /// Phase G slice 4 — score-based v2 of [`Self::place_with_spread`].

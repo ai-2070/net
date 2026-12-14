@@ -552,3 +552,101 @@ async fn a_delivery_nested_in_a_standby_members_processing_is_refused() {
     drop((outer, target));
     rt.shutdown().await.expect("shutdown");
 }
+
+/// BUG_AUDIT_2026_11_14 CGRP-10: shrinking a group leaves the channels
+/// its removed members subscribed to, as `stop` does for a single
+/// daemon. Before, the trailing member was unregistered in core with its
+/// ledger discarded, and this node stayed on the publisher's roster.
+///
+/// Gated on `groups` like the rest of this file; CI's SDK test job does
+/// not enable it, so this runs locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scale_down_leaves_the_removed_members_channels() {
+    use net_sdk::mesh::Mesh;
+    use net_sdk::{ChannelConfig, ChannelId, ChannelName, Visibility};
+    use std::time::Duration;
+
+    async fn handshake(a: &Mesh, b: &Mesh) {
+        let addr_b = b.inner().local_addr();
+        let pub_b = *b.inner().public_key();
+        let nid_b = b.inner().node_id();
+        let nid_a = a.inner().node_id();
+        let (r1, r2) = tokio::join!(b.inner().accept(nid_a), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            a.inner().connect(addr_b, &pub_b, nid_b).await
+        });
+        r1.expect("accept");
+        r2.expect("connect");
+    }
+
+    let local = MeshBuilder::new("127.0.0.1:0", &PSK)
+        .unwrap()
+        .build()
+        .await
+        .expect("local mesh");
+    let publisher = MeshBuilder::new("127.0.0.1:0", &PSK)
+        .unwrap()
+        .build()
+        .await
+        .expect("publisher mesh");
+    handshake(&local, &publisher).await;
+    let filler_eid = EntityId::from_bytes([0u8; 32]);
+    for i in 0..3u64 {
+        local
+            .inner()
+            .test_inject_capability_announcement(CapabilityAnnouncement::new(
+                0x1000_0000_0000_0000u64 + i + 1,
+                filler_eid.clone(),
+                1,
+                CapabilitySet::new(),
+            ));
+    }
+    let rt = DaemonRuntime::new(Arc::new(local));
+    rt.register_factory("noop", || Box::new(NoopDaemon))
+        .expect("register factory");
+    rt.start().await.expect("start runtime");
+    rt.mesh().start().expect("local start");
+    publisher.start().expect("publisher start");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let channel = ChannelName::new("sensors/group-shrink").unwrap();
+    let channel_id = ChannelId::new(channel.clone());
+    publisher.register_channel(
+        ChannelConfig::new(channel_id.clone()).with_visibility(Visibility::Global),
+    );
+    let pub_id = publisher.inner().node_id();
+    let node = rt.mesh().inner().node_id();
+
+    let group = ReplicaGroup::spawn(&rt, "noop", replica_config(2, 0x5A)).expect("spawn");
+    let trailing = group
+        .replicas()
+        .into_iter()
+        .find(|m| m.index == 1)
+        .expect("member 1")
+        .origin_hash;
+    rt.subscribe_channel(trailing, pub_id, channel.clone(), None)
+        .await
+        .expect("subscribe");
+    let on_roster = || {
+        publisher
+            .inner()
+            .roster()
+            .members(&channel_id)
+            .contains(&node)
+    };
+    assert!(on_roster());
+
+    group.scale_to(1).expect("scale down");
+    let mut left = false;
+    for _ in 0..40 {
+        if !on_roster() {
+            left = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        left,
+        "the removed member was the last subscriber: the node must leave the roster"
+    );
+}

@@ -319,15 +319,26 @@ impl SignalBudget {
     /// `UnknownDialog` — leaving our own offer alive until its
     /// timeout. Tracking it here costs the same slot the answer or
     /// candidate would have taken a moment later.
-    pub fn note_outbound_dialog(&mut self, to_node: u64, dialog: u64) {
+    ///
+    /// Fallible (NRTC-05): returns `false`, reserving nothing, when the
+    /// peer already holds [`MAX_DIALOGS_PER_PEER`] dialogs. It used to
+    /// decline silently, so the offer went out anyway and every reply
+    /// to it was refused as `UnknownDialog`. `true` when the dialog is
+    /// reserved now or already was.
+    pub fn note_outbound_dialog(&mut self, to_node: u64, dialog: u64) -> bool {
         let state = self.senders.entry(to_node).or_insert_with(|| SenderState {
             dialogs: Vec::new(),
             window_started: Instant::now(),
             frames_in_window: 0,
         });
-        if !state.dialogs.contains(&dialog) && state.dialogs.len() < MAX_DIALOGS_PER_PEER {
-            state.dialogs.push(dialog);
+        if state.dialogs.contains(&dialog) {
+            return true;
         }
+        if state.dialogs.len() >= MAX_DIALOGS_PER_PEER {
+            return false;
+        }
+        state.dialogs.push(dialog);
+        true
     }
 
     /// End a dialog locally — an `ice_deadline` expiry, or our own
@@ -338,6 +349,29 @@ impl SignalBudget {
                 state.dialogs.swap_remove(i);
             }
         }
+    }
+
+    /// Drop sender rows that hold nothing: no open dialog, and a rate
+    /// window that has already expired (NRTC-02).
+    ///
+    /// `end_dialog` releases dialog ids but kept the row, and bootstrap
+    /// ingress charges every attempt to a fresh accounting identity, so
+    /// rows accumulated for the node's lifetime although sessions,
+    /// tokens and reservations all returned to zero. Removing a row
+    /// only once its window has expired changes nothing a sender can
+    /// observe: `admit` would reset that window on the next frame
+    /// anyway, and a fresh row starts from the same state. An active
+    /// peer (open dialogs, or frames inside the current window) keeps
+    /// its row and its limits.
+    pub fn prune_idle(&mut self, now: Instant) {
+        self.senders.retain(|_, state| {
+            !state.dialogs.is_empty() || now.duration_since(state.window_started) < BUDGET_WINDOW
+        });
+    }
+
+    /// How many sender rows the budget currently holds.
+    pub fn tracked_senders(&self) -> usize {
+        self.senders.len()
     }
 
     /// Forget a peer entirely (session closed).
@@ -352,6 +386,13 @@ impl SignalBudget {
             .map(|s| s.dialogs.len())
             .unwrap_or(0)
     }
+
+    /// Whether `dialog` is currently reserved for `peer`.
+    pub fn holds_dialog(&self, peer: u64, dialog: u64) -> bool {
+        self.senders
+            .get(&peer)
+            .is_some_and(|s| s.dialogs.contains(&dialog))
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +404,52 @@ mod tests {
             dialog,
             sdp: "v=0".to_string(),
         }
+    }
+
+    /// NRTC-02: rows of senders whose attempts all ended stayed in the
+    /// map for the node's lifetime (bootstrap ingress uses a fresh
+    /// accounting identity per attempt). An idle row goes once its
+    /// rate window has expired; a row with an open dialog, or with
+    /// frames inside the current window, stays.
+    #[test]
+    fn idle_sender_rows_are_pruned_after_their_window() {
+        let mut b = SignalBudget::new();
+        let t0 = Instant::now();
+        for attempt_key in 1..=50u64 {
+            assert_eq!(b.admit(attempt_key, &offer(7), t0), SignalAdmit::NewDialog);
+            b.end_dialog(attempt_key, 7);
+        }
+        // Still open: keeps its row.
+        assert_eq!(b.admit(999, &offer(8), t0), SignalAdmit::NewDialog);
+        assert_eq!(b.tracked_senders(), 51);
+
+        // Inside the window nothing is dropped: the frame limits hold.
+        b.prune_idle(t0 + BUDGET_WINDOW / 2);
+        assert_eq!(b.tracked_senders(), 51);
+
+        b.prune_idle(t0 + BUDGET_WINDOW);
+        assert_eq!(
+            b.tracked_senders(),
+            1,
+            "ended attempts' rows go; the open dialog's row stays"
+        );
+        assert_eq!(b.open_dialogs(999), 1);
+    }
+
+    /// NRTC-05: an outbound reservation over a full budget is refused,
+    /// not declined silently.
+    #[test]
+    fn an_outbound_reservation_over_a_full_budget_is_refused() {
+        let mut b = SignalBudget::new();
+        for dialog in 1..=MAX_DIALOGS_PER_PEER as u64 {
+            assert!(b.note_outbound_dialog(5, dialog));
+        }
+        assert!(
+            b.note_outbound_dialog(5, 1),
+            "an existing reservation stands"
+        );
+        assert!(!b.note_outbound_dialog(5, 100));
+        assert_eq!(b.open_dialogs(5), MAX_DIALOGS_PER_PEER);
     }
 
     /// The bound both ingresses apply is the same bound (R2, round

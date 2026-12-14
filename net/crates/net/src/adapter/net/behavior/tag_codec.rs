@@ -179,7 +179,7 @@ pub(crate) fn gpu_vendor_str(v: GpuVendor) -> &'static str {
 /// Inverse of [`gpu_vendor_str`]. Unknown spellings parse as
 /// `GpuVendor::Unknown` (forward-compat: a newer peer's vendor
 /// string shouldn't fault our parser).
-fn gpu_vendor_from_str(s: &str) -> GpuVendor {
+pub(crate) fn gpu_vendor_from_str(s: &str) -> GpuVendor {
     match s {
         "nvidia" => GpuVendor::Nvidia,
         "amd" => GpuVendor::Amd,
@@ -742,7 +742,7 @@ pub fn tools_to_tags(tools: &[ToolCapability]) -> Vec<Tag> {
         }
         // input_schema / output_schema deferred — see fn doc.
         if !tool.requires.is_empty() {
-            let csv = tool.requires.join(",");
+            let csv = encode_requires(&tool.requires);
             tags.push(software_value(&format!("{prefix}.requires"), &csv));
         }
         if tool.estimated_time_ms > 0 {
@@ -760,6 +760,89 @@ pub fn tools_to_tags(tools: &[ToolCapability]) -> Vec<Tag> {
         ));
     }
     tags
+}
+
+/// Marks a `requires` value written in the escaped form
+/// ([`encode_requires`]). An unmarked value is the legacy bare-comma list
+/// and decodes exactly as it always did.
+const REQUIRES_ESCAPED_MARKER: &str = "\\1";
+
+/// Encode a tool's dependencies for the comma-separated `requires` tag
+/// (SCODE-01). A list whose dependencies are all non-empty and free of
+/// `,` and `\` keeps the legacy bare-comma form. Any other list is
+/// written escaped, after [`REQUIRES_ESCAPED_MARKER`]: `\` and `,` are
+/// backslash-escaped and an empty dependency is written `\e`.
+///
+/// The list used to be joined on bare commas and split back on every
+/// comma, so `software.model.0.modalities=text,code` came back as two
+/// dependencies and an empty one was lost.
+fn encode_requires(requires: &[String]) -> String {
+    let plain = requires
+        .iter()
+        .all(|dep| !dep.is_empty() && !dep.contains([',', '\\']));
+    if plain {
+        return requires.join(",");
+    }
+    let mut out = String::from(REQUIRES_ESCAPED_MARKER);
+    for (i, dep) in requires.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if dep.is_empty() {
+            out.push_str("\\e");
+            continue;
+        }
+        for c in dep.chars() {
+            if c == '\\' || c == ',' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode_requires`]. An unmarked value is the legacy list,
+/// split on every comma, exactly as before (review: a legacy value such
+/// as `a\,b` or `\e` must not be reinterpreted). A marked value is split
+/// on unescaped commas and unescaped; an unknown escape keeps both
+/// characters.
+fn decode_requires(value: &str) -> Vec<String> {
+    let Some(value) = value.strip_prefix(REQUIRES_ESCAPED_MARKER) else {
+        return value.split(',').map(|s| s.to_string()).collect();
+    };
+    let mut deps = Vec::new();
+    let mut current = String::new();
+    // `\e` was read as a whole element so far; anything but a comma or
+    // the end after it makes it ordinary text.
+    let mut empty_marker = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == ',' {
+            deps.push(std::mem::take(&mut current));
+            empty_marker = false;
+            continue;
+        }
+        if empty_marker {
+            current.push_str("\\e");
+            empty_marker = false;
+        }
+        if c != '\\' {
+            current.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(escaped @ ('\\' | ',')) => current.push(escaped),
+            Some('e') if current.is_empty() => empty_marker = true,
+            Some(other) => {
+                current.push('\\');
+                current.push(other);
+            }
+            None => current.push('\\'),
+        }
+    }
+    deps.push(current);
+    deps
 }
 
 /// Decode a `Vec<ToolCapability>` from a tag list. Same indexed-
@@ -789,7 +872,7 @@ pub fn tools_from_tags(tags: &[Tag]) -> Vec<ToolCapability> {
             "name" => entry.name = Some(value.to_string()),
             "version" => entry.version = Some(value.to_string()),
             "requires" if !value.is_empty() => {
-                entry.requires = value.split(',').map(|s| s.to_string()).collect::<Vec<_>>();
+                entry.requires = decode_requires(value);
             }
             "estimated_time_ms" => {
                 entry.estimated_time_ms = value.parse().ok();
@@ -970,6 +1053,47 @@ pub fn is_tools_owned_tag(tag: &Tag) -> bool {
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod scode01_tests {
+    use super::*;
+
+    /// SCODE-01: tool dependencies round-trip through the `requires` tag
+    /// even when they contain commas or backslashes, or are empty.
+    #[test]
+    fn tool_dependencies_round_trip_commas_and_empties() {
+        let requires: Vec<String> = [
+            "software.model.0.modalities=text,code",
+            "",
+            "plain",
+            "back\\slash",
+            "trailing,",
+            "\\e",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut tool = ToolCapability::new("example", "Example");
+        for dep in &requires {
+            tool = tool.requires(dep.clone());
+        }
+        let decoded = tools_from_tags(&tools_to_tags(std::slice::from_ref(&tool)));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].requires, requires);
+
+        let only_empty = ToolCapability::new("e", "E").requires("");
+        let decoded = tools_from_tags(&tools_to_tags(std::slice::from_ref(&only_empty)));
+        assert_eq!(decoded[0].requires, vec![String::new()]);
+
+        // A list without commas or backslashes keeps the old wire form.
+        assert_eq!(encode_requires(&["a".to_string(), "b".to_string()]), "a,b");
+        assert_eq!(decode_requires("a,b"), vec!["a", "b"]);
+        // Legacy (unmarked) values decode exactly as the old split did,
+        // backslashes included (review).
+        assert_eq!(decode_requires("a\\,b"), vec!["a\\", "b"]);
+        assert_eq!(decode_requires("\\e"), vec!["\\e"]);
+    }
+}
 
 #[cfg(test)]
 mod tests {

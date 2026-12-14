@@ -1401,8 +1401,17 @@ impl SensingLeader {
         // BEFORE any teardown drops their rows. A consumer
         // holding rows on several branches (with divergent D/ttl
         // via partial refusals) keeps its strictest interval and
-        // longest ttl — the same direction the aggregate and the
-        // sweep already resolve toward.
+        // longest remaining lifetime — the same direction the
+        // aggregate and the sweep already resolve toward.
+        //
+        // SENSE-03: the REMAINING lifetime (`expires_at - now`), never
+        // the declared ttl. A moved row is registered at `now + ttl`,
+        // so carrying the declared ttl renewed a consumer that had
+        // stopped refreshing: one replacement just before its expiry
+        // bought it a whole new ttl, and repeated replacements kept
+        // abandoned demand (and the provider work behind it) alive
+        // indefinitely. A moved row now expires when the original
+        // would have.
         let mut consumer_rows: Vec<(DownstreamId, Duration, Duration)> = Vec::new();
         for provider in &old_active {
             let branch = ProviderInterestKey::new(key.clone(), *provider);
@@ -1410,19 +1419,18 @@ impl SensingLeader {
                 let Some(row) = self.relay.table.downstream_entry(&branch, downstream) else {
                     continue;
                 };
+                let remaining = row.expires_at.saturating_duration_since(now);
                 match consumer_rows
                     .iter_mut()
                     .find(|(existing, _, _)| *existing == downstream)
                 {
                     Some((_, interval, ttl)) => {
                         *interval = (*interval).min(row.requested_sample_interval);
-                        *ttl = (*ttl).max(row.soft_state_ttl);
+                        *ttl = (*ttl).max(remaining);
                     }
-                    None => consumer_rows.push((
-                        downstream,
-                        row.requested_sample_interval,
-                        row.soft_state_ttl,
-                    )),
+                    None => {
+                        consumer_rows.push((downstream, row.requested_sample_interval, remaining))
+                    }
                 }
             }
         }
@@ -2872,6 +2880,55 @@ mod tests {
         );
         assert_eq!(leader.branches(&shared.key()), vec![0xB1]);
         assert!(reconciliation.changed);
+    }
+
+    /// SENSE-03: a replacement carries the consumer's REMAINING
+    /// lifetime, so a consumer that stopped refreshing still expires
+    /// when its original row would have, however often its provider is
+    /// replaced.
+    #[test]
+    fn replacement_never_renews_a_consumer_that_stopped_refreshing() {
+        let t0 = Instant::now();
+        let mut leader = SensingLeader::new(CandidatePolicy::default(), K, 4, TTL);
+        let consumer = DownstreamId::Peer(194);
+        let shared = spec();
+        leader
+            .register_capability_interest(
+                &shared,
+                consumer,
+                ms(100),
+                TTL,
+                root(),
+                &[provider(0xA1, 5)],
+                t0,
+            )
+            .expect("registration admits");
+
+        // Just before expiry, the provider is replaced (twice).
+        let late = t0 + TTL - ms(10);
+        leader.reconcile_with_snapshot(&shared.capability_id, &[provider(0xB1, 5)], late);
+        let replacement = ProviderInterestKey::new(shared.key(), 0xB1);
+        let row = leader
+            .relay
+            .table
+            .downstream_entry(&replacement, consumer)
+            .expect("the consumer moved to the replacement");
+        assert_eq!(
+            row.expires_at,
+            t0 + TTL,
+            "the moved row keeps the original absolute expiry"
+        );
+        leader.reconcile_with_snapshot(&shared.capability_id, &[provider(0xC1, 5)], late + ms(5));
+
+        // With no refresh, nothing is left once the original expiry passes.
+        let after = t0 + TTL + ms(1);
+        for provider in [0xA1, 0xB1, 0xC1] {
+            let branch = ProviderInterestKey::new(shared.key(), provider);
+            assert!(
+                leader.relay.table.downstreams(&branch, after).is_empty(),
+                "provider {provider:#x} still holds the abandoned consumer"
+            );
+        }
     }
 
     /// SI-6.1 closure P1, second witness: branch populations are

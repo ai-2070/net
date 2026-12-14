@@ -262,6 +262,8 @@ impl ReplicaGroup {
         let requirements = daemon_factory().requirements();
         let mut exclude: HashSet<u64> = HashSet::new();
         exclude.insert(failed_node_id);
+        // CGRP-09: prefer a spare node over a surviving member's node.
+        let survivors = self.coord.surviving_member_nodes(failed_node_id);
 
         let affected = self.coord.members_on_node(failed_node_id);
 
@@ -296,19 +298,23 @@ impl ReplicaGroup {
             let keypair = derive_replica_keypair(&self.config.group_seed, index);
             let entity_id_bytes: NodeId = *keypair.entity_id().as_bytes();
 
-            let placement =
-                match GroupCoordinator::place_with_spread(scheduler, &requirements, &exclude) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(
-                            index,
-                            error = %e,
-                            "ReplicaGroup::on_node_failure: place_with_spread failed; \
-                             slot left registered for later recovery (#7)"
-                        );
-                        continue;
-                    }
-                };
+            let placement = match GroupCoordinator::place_with_spread_preferring(
+                scheduler,
+                &requirements,
+                &exclude,
+                &survivors,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(
+                        index,
+                        error = %e,
+                        "ReplicaGroup::on_node_failure: place_with_spread failed; \
+                         slot left registered for later recovery (#7)"
+                    );
+                    continue;
+                }
+            };
 
             let daemon = daemon_factory();
             let host = DaemonHost::new(daemon, keypair, self.config.host_config.clone());
@@ -532,6 +538,8 @@ impl ReplicaGroup {
 
         let mut exclude: HashSet<u64> = HashSet::new();
         exclude.insert(failed_node_id);
+        // CGRP-09: prefer a spare node over a surviving member's node.
+        let survivors = self.coord.surviving_member_nodes(failed_node_id);
 
         let affected = self.coord.members_on_node(failed_node_id);
 
@@ -547,11 +555,12 @@ impl ReplicaGroup {
                 optional: &optional,
             };
 
-            let decision = match GroupCoordinator::place_member(
+            let decision = match GroupCoordinator::place_member_preferring(
                 scheduler,
                 &artifact,
                 &requirements,
                 &exclude,
+                &survivors,
                 placement,
                 tie_break,
             ) {
@@ -983,6 +992,48 @@ mod tests {
             ReplicaGroup::spawn(test_config(1), || Box::new(NoopDaemon), &sched, &reg2).unwrap();
 
         assert_eq!(g1.group_id(), g2.group_id());
+    }
+
+    /// BUG_AUDIT_2026_11_14 CGRP-09: a replacement goes to the spare
+    /// node, not to a node a surviving member already uses. Members on
+    /// three of four nodes; one fails whose node is not the scheduler's
+    /// first choice, so that first choice is a survivor the old code
+    /// picked.
+    #[test]
+    fn a_replacement_prefers_a_spare_node_over_a_survivor() {
+        let reg = DaemonRegistry::new();
+        let sched = make_scheduler();
+        let mut group =
+            ReplicaGroup::spawn(test_config(3), || Box::new(NoopDaemon), &sched, &reg).unwrap();
+        let primary = sched
+            .place(&NoopDaemon.requirements())
+            .expect("a primary placement")
+            .node_id;
+        let used: HashSet<u64> = group.replicas().iter().map(|m| m.node_id).collect();
+        assert_eq!(used.len(), 3, "spread over three nodes: {used:?}");
+        let spare = [0x1111u64, 0x2222, 0x3333, 0x4444]
+            .into_iter()
+            .find(|n| !used.contains(n))
+            .expect("one spare node");
+        let failed = group
+            .replicas()
+            .iter()
+            .find(|m| m.node_id != primary)
+            .expect("a member off the primary node")
+            .clone();
+        assert!(used.contains(&primary), "the primary choice is a survivor");
+
+        let replaced = group
+            .on_node_failure(failed.node_id, || Box::new(NoopDaemon), &sched, &reg)
+            .unwrap();
+        assert_eq!(replaced, vec![failed.index]);
+        let now = group
+            .replicas()
+            .iter()
+            .find(|m| m.index == failed.index)
+            .expect("member")
+            .node_id;
+        assert_eq!(now, spare, "the replacement takes the spare node");
     }
 
     /// Regression: BUG_REPORT.md #7 — `on_node_failure` previously
