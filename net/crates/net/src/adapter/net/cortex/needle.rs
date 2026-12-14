@@ -38,10 +38,11 @@ impl AsciiInsensitiveNeedle {
     }
 
     /// True if `haystack` contains the needle case-insensitively.
-    /// Fast-paths pure-ASCII needles via `eq_ignore_ascii_case` over
-    /// haystack byte windows (zero allocation, no Unicode folding);
-    /// falls back to the legacy `to_lowercase().contains(...)` shape
-    /// for non-ASCII needles.
+    /// Fast-paths the case where both the needle and the haystack are
+    /// ASCII, via `eq_ignore_ascii_case` over haystack byte windows (zero
+    /// allocation, no Unicode folding); every other input, a non-ASCII
+    /// needle or haystack, takes the legacy `to_lowercase().contains(...)`
+    /// shape.
     pub(super) fn matches(&self, haystack: &str) -> bool {
         // Both sides must be ASCII for the byte scan (TVIEW-01): a
         // non-ASCII haystack character can lowercase to an ASCII one (the
