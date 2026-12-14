@@ -5659,6 +5659,7 @@ const MEMBERSHIP_FENCE_MAX: usize = 4096;
 ///
 /// Pulled into a free fn (not a method) so the sweep loop can
 /// call it without capturing `&self` through the async closure.
+#[allow(clippy::too_many_arguments)]
 fn sweep_expired_subscribers(
     roster: &SubscriberRoster,
     guard: &AuthGuard,
