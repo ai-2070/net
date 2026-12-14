@@ -56349,14 +56349,23 @@ impl MeshNode {
     ) -> Result<std::net::SocketAddr, super::traversal::TraversalError> {
         use super::traversal::{reflex, TraversalError};
 
-        // Traversal edge: `send_subprotocol` is the operator-facing
-        // seam and keeps its `SocketAddr`, so resolve the endpoint's
-        // UDP tuple here.
-        let peer_addr = self
-            .peer_addrs
+        // A reflex observation needs a DIRECT UDP adjacency: the peer
+        // must receive our datagram itself to report its source. A
+        // routed peer's send address belongs to its relay, and the old
+        // address-based send resolved that address to the relay's
+        // session, so the probe went to the relay, the relay's reply
+        // completed no waiter (ours is keyed by the peer), and a
+        // healthy route read as a timeout (NAT-11). Refuse a routed
+        // peer up front, and send by node id so the identity the
+        // waiter is keyed by is the identity the probe reaches.
+        let direct_udp = self
+            .peers
             .get(&peer_node_id)
-            .and_then(|e| e.value().udp())
-            .ok_or(TraversalError::PeerNotReachable)?;
+            .map(|p| p.is_direct() && p.addr().udp().is_some())
+            .unwrap_or(false);
+        if !direct_udp {
+            return Err(TraversalError::PeerNotReachable);
+        }
 
         // Install the pending-oneshot BEFORE sending so an
         // improbably-fast response can still complete it. A
@@ -56376,7 +56385,7 @@ impl MeshNode {
         // Empty-body event frame on the reflex subprotocol.
         let body = reflex::encode_request();
         if let Err(e) = self
-            .send_subprotocol(peer_addr, super::traversal::SUBPROTOCOL_REFLEX, &body)
+            .send_subprotocol_to_node(peer_node_id, super::traversal::SUBPROTOCOL_REFLEX, &body)
             .await
         {
             self.pending_reflex_probes
@@ -56951,7 +56960,17 @@ impl MeshNode {
         // mesh, and it only affects the Cone-vs-Symmetric distinction
         // — a misread still falls back to the routed path on punch
         // failure.
-        let peers: Vec<u64> = self.peers.iter().map(|e| *e.key()).take(2).collect();
+        //
+        // Only DIRECT peers can observe our reflex (NAT-11): a probe
+        // to a routed peer cannot be answered by that peer, and one in
+        // the sample cost the sweep an observation.
+        let peers: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|e| e.value().is_direct())
+            .map(|e| *e.key())
+            .take(2)
+            .collect();
         if peers.len() < 2 {
             return;
         }
