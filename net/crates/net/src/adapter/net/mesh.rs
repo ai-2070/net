@@ -309,12 +309,52 @@ async fn await_credit_or_stall(
 /// One batch producer's packets: `events` cut where the next one would
 /// overflow [`protocol::MAX_PAYLOAD_SIZE`], each with its wire bytes.
 pub(super) fn batch_packets(events: impl Iterator<Item = Bytes>) -> Vec<(Vec<Bytes>, u32)> {
+    batch_packets_within(events, protocol::MAX_PAYLOAD_SIZE)
+}
+
+/// The inner payload a packet may carry when an 18-byte routing header
+/// will be prepended to it (RENV-01): the routed datagram must still fit
+/// [`protocol::MAX_PACKET_SIZE`], which is what every receive buffer —
+/// the 8 192-byte batched-ingress iovec included — is sized for.
+const ROUTED_MAX_PAYLOAD_SIZE: usize = protocol::MAX_PAYLOAD_SIZE - ROUTING_HEADER_SIZE;
+
+/// [`batch_packets`] for a packet that will travel behind a routing
+/// header (RENV-01). Batching used to fill packets to the full inner
+/// [`protocol::MAX_PAYLOAD_SIZE`] and then prepend the header, so a
+/// valid full-size event became an 8 210-byte datagram: batched ingress
+/// truncated it to 8 192 bytes, relays forwarded the truncated body,
+/// and the destination rejected the inner frame as 18 bytes short,
+/// while the sender reported success. Packets are now budgeted for the
+/// header, and one event too large for a routed packet is refused
+/// rather than sent to be lost.
+fn routed_batch_packets(
+    events: impl Iterator<Item = Bytes>,
+) -> Result<Vec<(Vec<Bytes>, u32)>, AdapterError> {
+    let packets = batch_packets_within(events, ROUTED_MAX_PAYLOAD_SIZE);
+    for (events, _) in &packets {
+        if events.len() == 1 && EventFrame::LEN_SIZE + events[0].len() > ROUTED_MAX_PAYLOAD_SIZE {
+            return Err(AdapterError::Fatal(format!(
+                "a {}-byte event does not fit a routed packet (at most {} bytes of event \
+                 behind the routing header)",
+                events[0].len(),
+                ROUTED_MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE,
+            )));
+        }
+    }
+    Ok(packets)
+}
+
+/// [`batch_packets`] against an explicit payload `budget`.
+fn batch_packets_within(
+    events: impl Iterator<Item = Bytes>,
+    budget: usize,
+) -> Vec<(Vec<Bytes>, u32)> {
     let mut packets = Vec::new();
     let mut current: Vec<Bytes> = Vec::with_capacity(64);
     let mut size = 0usize;
     for event in events {
         let frame = EventFrame::LEN_SIZE + event.len();
-        if size + frame > protocol::MAX_PAYLOAD_SIZE && !current.is_empty() {
+        if size + frame > budget && !current.is_empty() {
             packets.push((std::mem::take(&mut current), wire_bytes_for_payload(size)));
             size = 0;
         }
@@ -37161,7 +37201,14 @@ impl MeshNode {
         if batch.events.is_empty() {
             return Ok(());
         }
-        let packets = batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        // A peer behind a relay hop gets a routing header on every
+        // packet: budget for it (RENV-01).
+        let events = batch.events.iter().map(|e| e.raw.clone());
+        let packets = if route.header.is_some() {
+            routed_batch_packets(events)?
+        } else {
+            batch_packets(events)
+        };
         let mut ticket = admit_batch(session, stream_id, &packets)?;
 
         let pool = session.thread_local_pool();
@@ -37221,7 +37268,8 @@ impl MeshNode {
         if batch.events.is_empty() {
             return Ok(());
         }
-        let packets = batch_packets(batch.events.iter().map(|e| e.raw.clone()));
+        // Every packet here carries the routing header (RENV-01).
+        let packets = routed_batch_packets(batch.events.iter().map(|e| e.raw.clone()))?;
         let mut ticket = admit_batch(&session, stream_id, &packets)?;
 
         let pool = session.thread_local_pool();
@@ -73433,5 +73481,42 @@ impl super::behavior::gang::QuorumTransport for MeshNode {
                     .await;
             }
         });
+    }
+}
+
+/// RENV-01: routed batching budgets for the routing header.
+#[cfg(test)]
+mod routed_batch_tests {
+    use super::*;
+
+    /// A packet bound for a relay carries an 18-byte routing header, and
+    /// every receive buffer is `MAX_PACKET_SIZE`. Filling the inner
+    /// packet to the full `MAX_PAYLOAD_SIZE` produced datagrams that
+    /// batched ingress truncated and the destination rejected.
+    #[test]
+    fn routed_packets_fit_a_receive_buffer_with_their_routing_header() {
+        let events: Vec<Bytes> = (0..40).map(|i| Bytes::from(vec![i as u8; 700])).collect();
+        let packets = routed_batch_packets(events.into_iter()).expect("all fit");
+        for (events, _) in &packets {
+            let inner =
+                protocol::HEADER_SIZE + EventFrame::calculate_size(events) + protocol::TAG_SIZE;
+            assert!(
+                ROUTING_HEADER_SIZE + inner <= protocol::MAX_PACKET_SIZE,
+                "a routed datagram of {} bytes overflows the {}-byte receive buffer",
+                ROUTING_HEADER_SIZE + inner,
+                protocol::MAX_PACKET_SIZE,
+            );
+        }
+
+        // The largest event a direct packet carries does not fit behind a
+        // routing header: refused, not sent to be truncated.
+        let largest_direct = protocol::MAX_PAYLOAD_SIZE - EventFrame::LEN_SIZE;
+        assert_eq!(
+            batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).len(),
+            1
+        );
+        assert!(
+            routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).is_err()
+        );
     }
 }
