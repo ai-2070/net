@@ -152,7 +152,7 @@ function isBody(value: unknown): value is LinkBody<unknown> {
         typeof body.entities === 'object' &&
         body.entities !== null &&
         !Array.isArray(body.entities) &&
-        (body.e === undefined || (typeof body.e === 'number' && Number.isFinite(body.e) && body.e > 0))
+        (body.e === undefined || (typeof body.e === 'number' && Number.isFinite(body.e) && body.e >= 0))
       );
     default:
       return false;
@@ -416,9 +416,10 @@ export interface RegionHandoffsOptions<E> {
    * entities within `margin` of their shared border, read-only, every
    * `everyMs` (default 100). Regions are `r:<rx>:<rz>` squares of `size`.
    * What neighbours send here is read with {@link RegionHandoffs.ghosts}.
-   * Each frame states its sender's `everyMs`, and a neighbour's ghosts
-   * expire after five of ITS rounds without a frame, whatever this
-   * region's own cadence (or none, with no `ghosting` here).
+   * Frames go out on the tick (`tickMs`), so the real cadence is `everyMs`
+   * rounded up to whole ticks (`0`: every tick). Each frame states it, and
+   * a neighbour's ghosts expire after five of ITS rounds without a frame,
+   * whatever this region's own cadence (or none, with no `ghosting` here).
    */
   readonly ghosting?: {
     readonly size: number;
@@ -554,6 +555,15 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
   let ghostSeq = 0;
   let ghostSentAt = -Infinity;
   const ghostEvery = options.ghosting?.everyMs ?? 100;
+  const tickMs = options.tickMs ?? 100;
+  // How often a frame actually goes out: `sendGhosts` runs only on the
+  // tick, so the cadence is `everyMs` rounded up to whole ticks, and one
+  // tick at least (`everyMs: 0` is every tick). This is what a frame states
+  // (`e`) and what judges an older sender's frames: a receiver holding a
+  // frame for five of the configured `everyMs` dropped it between frames
+  // whenever `everyMs` was under a fifth of the tick.
+  const ghostRounds = tickMs > 0 ? Math.ceil(ghostEvery / tickMs) : 1;
+  const ghostCadence = Math.max(1, (Number.isFinite(ghostRounds) && ghostRounds > 1 ? ghostRounds : 1) * tickMs);
   const sendGhosts = (at: number) => {
     const ghosting = options.ghosting;
     if (ghosting === undefined || at - ghostSentAt < ghostEvery) return;
@@ -581,7 +591,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
     }
     ghostSeq += 1;
     for (const [to, entities] of byNeighbour) {
-      const frame: GhostFrame<E> = { k: 'ghost', from: options.region, seq: ghostSeq, entities, e: ghostEvery };
+      const frame: GhostFrame<E> = { k: 'ghost', from: options.region, seq: ghostSeq, entities, e: ghostCadence };
       options.link.send({ to, body: frame });
     }
   };
@@ -628,8 +638,12 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
         const known = received.get(body.from);
         if (known !== undefined && known.seq >= body.seq) return; // reordered or repeated
         // Fresh for five of the sender's rounds (WORLD-08): a neighbour that
-        // ghosts once a second is not stale after five of ours.
-        const every = Math.min(body.e ?? ghostEvery, MAX_GHOST_EVERY_MS);
+        // ghosts once a second is not stale after five of ours. Never under
+        // one of our ticks, though: expiry is checked only on the tick, and
+        // a sender that states less (`e: 0`, or a cadence finer than its own
+        // tick, from a build before the stated cadence was rounded to ticks)
+        // would otherwise have its frame dropped before the next one comes.
+        const every = Math.min(Math.max(body.e ?? ghostCadence, tickMs), MAX_GHOST_EVERY_MS);
         received.set(body.from, { seq: body.seq, entities: body.entities as Readonly<Record<string, E>>, at: now(), every });
         for (const listener of [...ghostListeners]) listener();
         return;
@@ -674,7 +688,7 @@ export function regionHandoffs<E>(options: RegionHandoffsOptions<E>): RegionHand
       const pruned = pruneActs(pruneHandled(retried.state, now(), options.timing), now(), retentionMs);
       return { ...retried, state: pruned };
     }, () => undefined);
-  }, options.tickMs ?? 100);
+  }, tickMs);
   (timer as { unref?: () => void }).unref?.();
 
   return {

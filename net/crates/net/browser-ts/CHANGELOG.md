@@ -50,9 +50,14 @@ the README on why it is a sibling package rather than a sub-path.
 - **Ghosts last for their sender's cadence.** A region expired a
   neighbour's ghosts after five of its OWN ghosting rounds, so a neighbour
   that ghosted less often vanished for part of every round. Ghost frames
-  now state the sender's `everyMs` (`e`), and the receiver holds them for
+  now state the sender's cadence (`e`), and the receiver holds them for
   five of the sender's rounds (a stated cadence is capped at 10 s). A
-  frame from an older sender, which states none, is judged as before.
+  frame from an older sender, which states none, is judged as before. The
+  stated cadence is the one frames really go out at: `everyMs` rounded up
+  to whole `tickMs`, since ghosts are sent only on the tick, so an
+  `everyMs` under the tick (`0` is every tick) no longer has its ghosts
+  dropped between frames or its frames refused as malformed. A receiver
+  counts a stated cadence as at least one of its own ticks.
 - **A world region follows its host's restart.** A ready region whose
   replica turned terminal (its host's store closed, or restarted at the
   same node) stayed `ready` with an empty view, and `act` went to the dead
