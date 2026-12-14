@@ -739,3 +739,50 @@ assert isinstance(reply, TgTenResponse) and reply.ok and reply.n == 3, reply
 "#,
     );
 }
+
+/// TG-11: non-object roots — a string request and an array-of-models
+/// response. The helper sends the string, validates the response into
+/// models, and type-checks under `mypy --strict`. Before the fix the
+/// client protocol took and returned `dict[str, Any]`: mypy rejected the
+/// generated helper, and the array came back as raw dicts.
+#[test]
+fn non_object_roots_round_trip_and_typecheck() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r#"{"type":"string"}"#;
+    let output = r##"{"type":"array","items":{"$ref":"#/$defs/Item"},
+        "$defs":{"Item":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}}"##;
+    let work = generate_package(json!([descriptor("tg/eleven", input, Some(output))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from generated.tg_eleven import call_tg_eleven
+from generated.tg_eleven.models import TgElevenItem
+sent, reply = call(call_tg_eleven, "hello", [{"n": 1}, {"n": 2}])
+assert sent == "hello", sent
+assert [type(r) for r in reply] == [TgElevenItem, TgElevenItem], reply
+assert [r.n for r in reply] == [1, 2], reply
+"#,
+    );
+    mypy_strict(
+        &py,
+        work.path(),
+        r#"from typing import Any
+
+from generated.tg_eleven import TgElevenResponse, call_tg_eleven
+
+
+class Mesh:
+    async def call(self, tool_id: str, input: Any) -> Any:
+        return [{"n": 1}]
+
+
+async def run() -> int:
+    res: TgElevenResponse = await call_tg_eleven(Mesh(), "hello")
+    return res[0].n
+"#,
+    );
+}

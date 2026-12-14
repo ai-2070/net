@@ -434,6 +434,7 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
         &resp_name,
         has_request_model,
         has_response_model,
+        output.is_some(),
     );
     let init_py = render_tool_init(&req_name, &resp_name, &py_module_name(&d.tool_id));
 
@@ -722,38 +723,69 @@ fn render_call_py(
     resp_name: &str,
     has_request_model: bool,
     has_response_model: bool,
+    has_output_schema: bool,
 ) -> String {
     let fn_name = format!("call_{}", py_module_name(&d.tool_id));
+    // A non-model request or response (a root string, array, union, …)
+    // goes through a `TypeAdapter` of its declared type: that dumps any
+    // models inside it to JSON values and validates the response, so the
+    // helper's annotations hold for every supported root, not only
+    // objects.
+    let needs_request_adapter = !has_request_model;
+    let needs_response_adapter = !has_response_model && has_output_schema;
     // `exclude_unset`, not `exclude_none`: a field the caller never set is
     // omitted, but an explicitly supplied null (valid for a nullable field)
     // reaches the wire.
     let dump = if has_request_model {
         "input.model_dump(exclude_unset=True, by_alias=True)".to_string()
     } else {
-        "input".to_string()
+        "_REQUEST.dump_python(input, mode=\"json\", by_alias=True, exclude_unset=True)".to_string()
     };
     let body = if has_response_model {
         format!("    raw = await mesh.call(TOOL_ID, {dump})\n    return {resp_name}.model_validate(raw)\n")
+    } else if needs_response_adapter {
+        format!("    raw = await mesh.call(TOOL_ID, {dump})\n    return _RESPONSE.validate_python(raw)\n")
     } else {
-        // Response type is `Any`, so returning the raw dict needs no cast —
-        // and a `# type: ignore` here would be flagged unused under
-        // `mypy --strict`.
+        // No output schema: the response type is `Any`, so returning the
+        // raw value needs no cast — and a `# type: ignore` here would be
+        // flagged unused under `mypy --strict`.
         format!("    return await mesh.call(TOOL_ID, {dump})\n")
+    };
+    let mut adapters = String::new();
+    if needs_request_adapter {
+        adapters.push_str(&format!(
+            "_REQUEST: TypeAdapter[{req_name}] = TypeAdapter({req_name})\n"
+        ));
+    }
+    if needs_response_adapter {
+        adapters.push_str(&format!(
+            "_RESPONSE: TypeAdapter[{resp_name}] = TypeAdapter({resp_name})\n"
+        ));
+    }
+    if !adapters.is_empty() {
+        adapters.push_str("\n\n");
+    }
+    let pydantic_import = if adapters.is_empty() {
+        ""
+    } else {
+        "from pydantic import TypeAdapter\n"
     };
     format!(
         "from __future__ import annotations\n\
          from typing import Any, Protocol\n\
+         {pydantic_import}\
          from .models import {req_name}, {resp_name}\n\
          \n\
          \n\
          class _MeshLike(Protocol):\n\
-         \x20   async def call(self, tool_id: str, input: dict[str, Any]) -> dict[str, Any]: ...\n\
+         \x20   async def call(self, tool_id: str, input: Any) -> Any: ...\n\
          \n\
          \n\
          TOOL_ID = {tool_id}\n\
          VERSION = {version}\n\
          \n\
          \n\
+         {adapters}\
          async def {fn_name}(mesh: _MeshLike, input: {req_name}) -> {resp_name}:\n\
          {body}",
         tool_id = py_str(&d.tool_id),
@@ -1417,6 +1449,34 @@ mod tests {
             "{}",
             t.call_py
         );
+    }
+
+    #[test]
+    fn non_object_roots_use_type_adapters_and_a_json_protocol() {
+        // TG-11: the protocol took and returned `dict[str, Any]`, so a root
+        // string input or array output contradicted the helper's own
+        // annotations, and the array response was returned unvalidated.
+        let d = descriptor(
+            r#"{"type":"string"}"#,
+            Some(r#"{"type":"array","items":{"type":"integer"}}"#),
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        let call = &t.call_py;
+        assert!(
+            call.contains("async def call(self, tool_id: str, input: Any) -> Any: ..."),
+            "{call}"
+        );
+        assert!(
+            call.contains(
+                "_REQUEST: TypeAdapter[AcmeWebSearchRequest] = TypeAdapter(AcmeWebSearchRequest)"
+            ),
+            "{call}"
+        );
+        assert!(
+            call.contains("return _RESPONSE.validate_python(raw)"),
+            "{call}"
+        );
+        assert!(!call.contains("dict[str, Any]"), "{call}");
     }
 
     #[test]
