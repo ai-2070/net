@@ -572,6 +572,10 @@ type OrgClient struct {
 	mu     sync.RWMutex
 	handle *C.NetOrgClient
 	closed atomic.Bool
+	// leases defers the native free past Close while a stream this client
+	// opened can still fire its cancel token through the handle (see
+	// streamCancel).
+	leases *handleLeases
 }
 
 // NewOrgClient binds a credential set to a mesh node. It CONSUMES creds (on
@@ -605,7 +609,7 @@ func NewOrgClient(node *MeshNode, creds *OrgCredentials) (*OrgClient, error) {
 	if err := orgErrorFromCall(code, errPtr); err != nil {
 		return nil, err
 	}
-	client := &OrgClient{handle: out}
+	client := &OrgClient{handle: out, leases: &handleLeases{}}
 	runtime.SetFinalizer(client, (*OrgClient).finalize)
 	return client, nil
 }
@@ -634,7 +638,11 @@ func (c *OrgClient) Close() {
 	defer c.mu.Unlock()
 	runtime.SetFinalizer(c, nil)
 	if c.handle != nil {
-		C.net_org_client_free(&c.handle) // NULLs c.handle
+		// Freed now, or by the last stream still holding a cancel lease
+		// on it. No new lease can start: they are taken under c.mu.
+		h := c.handle
+		c.handle = nil
+		c.leases.closeWith(func() { C.net_org_client_free(&h) })
 	}
 }
 
@@ -816,34 +824,34 @@ func watchOrgCallCancel(ctx context.Context, token uint64) (*inflightCancel, fun
 
 // reserveStreamCancel is MeshRpc.reserveStreamCancel for an org streaming
 // call: it reserves a cancel token, whether or not the caller's ctx can
-// fire, and returns it with the wake hook the call's streamHandleGuard
+// fire, and returns it with the streamCancel the call's streamHandleGuard
 // fires on teardown. The token binds the call for its whole life, not just
-// its construction, so the hook is what lets Close or a ctx cancel reach a
+// its construction, so the wake is what lets Close or a ctx cancel reach a
 // Recv / Send / Finish parked in native code; without it the teardown
 // waited out the call's deadline (300 s by default for a protected call).
-// Token 0 (closed client / reservation failed) yields a nil hook and the
-// uncancellable call.
+// Token 0 (closed client / reservation failed) yields a nil streamCancel
+// and the uncancellable call. The caller owns the returned reference.
 //
-// The hook captures only `c`, never the call struct, so finalizers stay
-// live. It takes c.mu with TryRLock: a client whose Close is already
-// queued is being torn down anyway, and blocking behind it is the
-// deadlock the unary path had.
-func (c *OrgClient) reserveStreamCancel() (uint64, func()) {
+// The wake fires through the client's handle on a lease, so it works after
+// the client's Close and never takes c.mu (bug audit 2026-11-14 GRPC-02;
+// the TryRLock it replaced lost the wake behind a queued Close). It
+// captures only the leased handle and the token, never the call struct or
+// `c`, so finalizers stay live.
+func (c *OrgClient) reserveStreamCancel() (uint64, *streamCancel) {
 	var token uint64
+	var leased *C.NetOrgClient
 	if err := c.withHandle(func(h *C.NetOrgClient) {
 		token = uint64(C.net_org_reserve_cancel_token(h))
+		if token != 0 {
+			c.leases.acquire()
+			leased = h
+		}
 	}); err != nil || token == 0 {
 		return 0, nil
 	}
-	return token, func() {
-		if !c.mu.TryRLock() {
-			return
-		}
-		defer c.mu.RUnlock()
-		if c.handle != nil {
-			C.net_org_cancel_call(c.handle, C.uint64_t(token))
-		}
-	}
+	return token, newStreamCancel(func() {
+		C.net_org_cancel_call(leased, C.uint64_t(token))
+	}, c.leases)
 }
 
 // OrgCall calls a protected service with JSON marshaling. Free function because
@@ -898,7 +906,7 @@ func (c *OrgClient) CallStreaming(ctx context.Context, service string, req []byt
 	// that the handle's guard fires it on teardown (`wake`), so Close or a
 	// ctx cancel reaches an op parked in native code. Token 0 (closed
 	// client) keeps the uncancellable call.
-	cancelToken, wake := c.reserveStreamCancel()
+	cancelToken, sc := c.reserveStreamCancel()
 	constructing, stopConstructing := watchOrgCallCancel(ctx, cancelToken)
 	defer stopConstructing()
 	if err := c.withHandle(func(h *C.NetOrgClient) {
@@ -912,12 +920,14 @@ func (c *OrgClient) CallStreaming(ctx context.Context, service string, req []byt
 			&outStream, &outErr,
 		)
 	}); err != nil {
+		sc.release()
 		return nil, err
 	}
 	if err := orgErrorFromCall(code, outErr); err != nil {
+		sc.release()
 		return nil, orgStreamConstructError(ctx, err)
 	}
-	stream := newRpcStreamFromOrg(unsafe.Pointer(outStream), wake)
+	stream := newRpcStreamFromOrg(unsafe.Pointer(outStream), sc)
 	stream.ctx = ctx
 	stream.cancel, stream.watcherDone = spawnCtxCancelWatcher(ctx, stream.guard)
 	return stream, nil
@@ -942,7 +952,7 @@ func (c *OrgClient) CallClientStream(ctx context.Context, service string) (*Clie
 	// that the handle's guard fires it on teardown (`wake`), so Close or a
 	// ctx cancel reaches an op parked in native code. Token 0 (closed
 	// client) keeps the uncancellable call.
-	cancelToken, wake := c.reserveStreamCancel()
+	cancelToken, sc := c.reserveStreamCancel()
 	constructing, stopConstructing := watchOrgCallCancel(ctx, cancelToken)
 	defer stopConstructing()
 	if err := c.withHandle(func(h *C.NetOrgClient) {
@@ -955,12 +965,14 @@ func (c *OrgClient) CallClientStream(ctx context.Context, service string) (*Clie
 			&outHandle, &outErr,
 		)
 	}); err != nil {
+		sc.release()
 		return nil, err
 	}
 	if err := orgErrorFromCall(code, outErr); err != nil {
+		sc.release()
 		return nil, orgStreamConstructError(ctx, err)
 	}
-	call := newClientStreamCallFromOrg(unsafe.Pointer(outHandle), wake)
+	call := newClientStreamCallFromOrg(unsafe.Pointer(outHandle), sc)
 	call.cancel, call.watcherDone = spawnCtxCancelWatcher(ctx, call.guard)
 	return call, nil
 }
@@ -982,7 +994,7 @@ func (c *OrgClient) CallDuplex(ctx context.Context, service string) (*DuplexCall
 	// that the handle's guard fires it on teardown (`wake`), so Close or a
 	// ctx cancel reaches an op parked in native code. Token 0 (closed
 	// client) keeps the uncancellable call.
-	cancelToken, wake := c.reserveStreamCancel()
+	cancelToken, sc := c.reserveStreamCancel()
 	constructing, stopConstructing := watchOrgCallCancel(ctx, cancelToken)
 	defer stopConstructing()
 	if err := c.withHandle(func(h *C.NetOrgClient) {
@@ -995,12 +1007,14 @@ func (c *OrgClient) CallDuplex(ctx context.Context, service string) (*DuplexCall
 			&outHandle, &outErr,
 		)
 	}); err != nil {
+		sc.release()
 		return nil, err
 	}
 	if err := orgErrorFromCall(code, outErr); err != nil {
+		sc.release()
 		return nil, orgStreamConstructError(ctx, err)
 	}
-	call := newDuplexCallFromOrg(unsafe.Pointer(outHandle), wake)
+	call := newDuplexCallFromOrg(unsafe.Pointer(outHandle), sc)
 	call.cancel, call.watcherDone = spawnCtxCancelWatcher(ctx, call.guard)
 	return call, nil
 }

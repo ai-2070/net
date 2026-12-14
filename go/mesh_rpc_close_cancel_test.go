@@ -497,3 +497,68 @@ func TestDuplexSplitHalvesStillCarryTheCall(t *testing.T) {
 		t.Fatalf("Recv after Finish = %v, want ErrStreamDone", err)
 	}
 }
+
+// Bug audit 2026-11-14 GRPC-02: a stream's wake hook fired its cancel token
+// through the parent MeshRpc's current handle, taken with TryRLock. Once
+// the parent was closed the handle was nil and the wake did nothing, so a
+// Recv parked in native code stayed parked after Close or a ctx cancel.
+func TestMeshRpc_StreamTeardownWakesARecvAfterItsMeshRpcCloses(t *testing.T) {
+	for _, viaClose := range []bool{false, true} {
+		name := "ctx-cancel"
+		if viaClose {
+			name = "close"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, b, cleanup := meshHandshakePair(t)
+			defer cleanup()
+			rpcA, err := NewMeshRpc(a)
+			if err != nil {
+				t.Fatalf("NewMeshRpc(a): %v", err)
+			}
+			defer rpcA.Close()
+			rpcB, err := NewMeshRpc(b)
+			if err != nil {
+				t.Fatalf("NewMeshRpc(b): %v", err)
+			}
+			defer rpcB.Close()
+
+			release := make(chan struct{})
+			defer close(release)
+			serve, err := rpcB.ServeStreaming("audit.parent.stream", func(_ []byte, _ *ResponseSinkSend) error {
+				<-release
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("ServeStreaming: %v", err)
+			}
+			defer serve.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stream, err := rpcA.CallStreaming(ctx, b.NodeID(), "audit.parent.stream", []byte("x"), StreamOptions{})
+			if err != nil {
+				t.Fatalf("CallStreaming: %v", err)
+			}
+			recvDone := make(chan error, 1)
+			go func() {
+				_, err := stream.Recv()
+				recvDone <- err
+			}()
+			time.Sleep(300 * time.Millisecond) // let Recv park in native code
+			rpcA.Close()                        // the parent goes first
+			if viaClose {
+				stream.Close()
+			} else {
+				cancel()
+			}
+			select {
+			case err := <-recvDone:
+				if err == nil {
+					t.Fatal("Recv returned a chunk from a silent server")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("parked Recv was not woken after its MeshRpc closed")
+			}
+		})
+	}
+}
