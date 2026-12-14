@@ -1975,6 +1975,87 @@ async fn a_failed_acme_startup_releases_its_challenge_port() {
     anchor.shutdown().await.expect("shutdown");
 }
 
+/// TLS-05: a startup that is CANCELLED while it orders does not keep
+/// its challenge port either.
+///
+/// The explicit failure above joins its listeners; a caller's timeout
+/// drops the startup future instead, with the ingress bound and the
+/// order waiting on the network. The dropped `JoinHandle`s detached
+/// their tasks, and with no `BootstrapHandle` returned nothing could
+/// ever release the port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_acme_startup_releases_its_challenge_port() {
+    let anchor = kyra_long_lived_anchor().await;
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("probe bind");
+    let challenge_addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+
+    // A directory that accepts the connection and never answers, so the
+    // order is still waiting when the caller gives up.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("silent directory bind");
+    // `https`: the directory client refuses plain http outright. The TLS
+    // handshake it starts is never answered.
+    let directory = format!("https://{}/directory", silent.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            open.push(stream);
+        }
+    });
+
+    let cache = tempfile::tempdir().expect("cache dir");
+    let mut config = config(PSK);
+    config.tls = BootstrapTls::Acme(net_sdk::rtc_bootstrap::AcmeConfig::new(
+        directory,
+        "localhost",
+        "operator@example.invalid",
+        cache.path().into(),
+    ));
+    config.acme_challenge_addr = challenge_addr;
+
+    let startup = tokio::spawn(serve_bootstrap(Arc::clone(&anchor), config));
+    // The premise: the ingress is up (it binds before ordering) while the
+    // startup is still waiting on the directory.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tokio::net::TcpStream::connect(challenge_addr)
+        .await
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the challenge ingress never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!startup.is_finished(), "the order is still waiting");
+    // The caller gives up: the startup future is dropped mid-order.
+    startup.abort();
+    assert!(matches!(startup.await, Err(e) if e.is_cancelled()));
+
+    // Abort is a request the runtime carries out at the task's next
+    // turn, so allow it a moment.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let rebound = loop {
+        match tokio::net::TcpListener::bind(challenge_addr).await {
+            Ok(listener) => break Ok(listener),
+            Err(e) if std::time::Instant::now() >= deadline => break Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    };
+    assert!(
+        rebound.is_ok(),
+        "the cancelled startup left {challenge_addr} bound: {:?}",
+        rebound.err(),
+    );
+
+    held.abort();
+    anchor.shutdown().await.expect("shutdown");
+}
+
 /// Stage 5 (found by the browser harness's UDP-blocked control leg):
 /// a client whose attempt FAILED must be able to start another one.
 ///

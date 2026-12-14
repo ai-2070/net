@@ -1571,12 +1571,17 @@ pub async fn serve_bootstrap(
             ));
         }
     }
-    let (initial, challenge_tasks) = tls_acceptor(&config).await?;
+    // The challenge listeners, and below the renewal owner, are owned
+    // from the moment they exist (TLS-05): if this future is dropped
+    // before the accept loop takes them, they are aborted, not detached.
+    let (initial, mut owned) = tls_acceptor(&config).await?;
     // **R4c: the acceptor is swappable.** A static one meant the
     // certificate a process started with was the certificate it died
     // with; ACME certificates expire in weeks.
     let tls: Arc<RwLock<Arc<tokio_rustls::TlsAcceptor>>> = Arc::new(RwLock::new(initial));
-    let renewal = spawn_renewal(&config, Arc::clone(&tls));
+    if let Some(renewal) = spawn_renewal(&config, Arc::clone(&tls)) {
+        owned.push(renewal);
+    }
     let router = bootstrap_router(node, &config);
     // A TLS bind that fails AFTER the challenge ingress and the
     // renewal owner exist must not detach them either (R4, round
@@ -1587,12 +1592,7 @@ pub async fn serve_bootstrap(
     let (listeners, local_addrs) = match bind_tcp_all(&addrs) {
         Ok(bound) => bound,
         Err(e) => {
-            if let Some(renewal) = renewal {
-                abort_and_join(renewal).await;
-            }
-            for challenge in challenge_tasks {
-                abort_and_join(challenge).await;
-            }
+            owned.shutdown().await;
             return Err(BootstrapError::Bind(e.to_string()));
         }
     };
@@ -1644,12 +1644,7 @@ pub async fn serve_bootstrap(
         }
         // Settled, not merely signalled: `shutdown().await`
         // returning must mean the challenge port is free.
-        if let Some(renewal) = renewal {
-            abort_and_join(renewal).await;
-        }
-        for challenge in challenge_tasks {
-            abort_and_join(challenge).await;
-        }
+        owned.shutdown().await;
     });
     Ok(BootstrapHandle {
         local_addr,
@@ -1840,6 +1835,42 @@ async fn abort_and_join(task: tokio::task::JoinHandle<()>) {
     let _ = task.await;
 }
 
+/// Tasks a startup owns until it hands them on: the ACME challenge
+/// listeners and the renewal owner (TLS-05).
+///
+/// Dropping the set aborts every task in it. A startup future can be
+/// dropped at any of its awaits, by a caller's timeout or `select!`,
+/// most likely while ordering the certificate; a bare `JoinHandle`
+/// dropped there DETACHES its task, and the challenge port stayed
+/// bound with no handle to release it. `abort` from `Drop` requests the
+/// cancellation, so the port is freed once the runtime next schedules
+/// the task. [`Self::shutdown`] also waits for it, as every path that
+/// can await does.
+#[derive(Default)]
+struct OwnedTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl OwnedTasks {
+    fn push(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.0.push(task);
+    }
+
+    /// Cancel every task and wait until each is gone. If this wait is
+    /// itself cancelled, `Drop` aborts the tasks not yet reached.
+    async fn shutdown(mut self) {
+        while let Some(task) = self.0.pop() {
+            abort_and_join(task).await;
+        }
+    }
+}
+
+impl Drop for OwnedTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// The plaintext HTTP-01 challenge ingress (R4a).
 ///
 /// Bound BEFORE any order is placed, serving exactly one route from
@@ -1935,14 +1966,8 @@ fn server_config(
 
 async fn tls_acceptor(
     config: &BootstrapConfig,
-) -> Result<
-    (
-        Arc<tokio_rustls::TlsAcceptor>,
-        Vec<tokio::task::JoinHandle<()>>,
-    ),
-    BootstrapError,
-> {
-    let mut challenge_tasks = Vec::new();
+) -> Result<(Arc<tokio_rustls::TlsAcceptor>, OwnedTasks), BootstrapError> {
+    let mut challenge_tasks = OwnedTasks::default();
     let (chain, key) = match &config.tls {
         BootstrapTls::Operator { cert_pem, key_pem } => read_pem_pair(cert_pem, key_pem)?,
         BootstrapTls::Acme(acme) => {
@@ -1953,7 +1978,7 @@ async fn tls_acceptor(
                 .chain(config.additional_acme_challenge_addrs.iter().copied())
                 .collect();
             let v6_only = addrs.len() > 1;
-            let mut tasks = Vec::with_capacity(addrs.len());
+            let mut tasks = OwnedTasks::default();
             for addr in addrs {
                 let limits = ConnectionLimits {
                     tls_handshake: config.tls_handshake_timeout,
@@ -1969,9 +1994,7 @@ async fn tls_acceptor(
                         tasks.push(task);
                     }
                     Err(e) => {
-                        for task in tasks {
-                            abort_and_join(task).await;
-                        }
+                        tasks.shutdown().await;
                         return Err(e);
                     }
                 }
@@ -1989,9 +2012,7 @@ async fn tls_acceptor(
                     // rebind it after a failed order. `abort`
                     // requests cancellation; only the await makes
                     // the listener gone by the time this returns.
-                    for task in tasks {
-                        abort_and_join(task).await;
-                    }
+                    tasks.shutdown().await;
                     return Err(e);
                 }
             }
@@ -2000,9 +2021,7 @@ async fn tls_acceptor(
     match server_config(chain, key) {
         Ok(acceptor) => Ok((acceptor, challenge_tasks)),
         Err(e) => {
-            for task in challenge_tasks {
-                abort_and_join(task).await;
-            }
+            challenge_tasks.shutdown().await;
             Err(e)
         }
     }
