@@ -1014,7 +1014,8 @@ pub struct RecoveryManager {
     /// Failed nodes and their recovery state
     failed_nodes: DashMap<u64, FailedNodeState>,
     /// Nodes waiting for recovery with no alternate route, oldest
-    /// first: at most one entry per node, removed on recovery
+    /// first: at most one entry per node, removed on recovery or when an
+    /// alternate route appears
     recovery_queue: Mutex<RecoveryQueue>,
     /// Stats
     reroutes: AtomicU64,
@@ -1076,6 +1077,9 @@ impl RecoveryManager {
             });
 
         if !alternates.is_empty() {
+            // A node that now has an alternate route is no longer
+            // waiting without one (PART-07 review).
+            self.recovery_queue.lock().remove(node_id);
             self.reroutes.fetch_add(1, Ordering::Relaxed);
             RecoveryAction::Reroute { via: alternates }
         } else {
@@ -1713,6 +1717,28 @@ mod tests {
                 other
             ),
         }
+    }
+
+    /// PART-07 review: a queued node whose repeat failure brings an
+    /// alternate route returned `Reroute` but stayed in the queue, so
+    /// `queued_count()` reported it as waiting without one.
+    #[test]
+    fn a_node_that_gains_an_alternate_leaves_the_recovery_queue() {
+        let mgr = RecoveryManager::new();
+        assert!(matches!(
+            mgr.on_failure(0x12, vec![]),
+            RecoveryAction::Queue
+        ));
+        assert_eq!(mgr.queued_count(), 1);
+        assert!(matches!(
+            mgr.on_failure(0x12, vec![0xA2]),
+            RecoveryAction::Reroute { .. }
+        ));
+        assert_eq!(
+            mgr.queued_count(),
+            0,
+            "a rerouted node is not waiting without an alternate"
+        );
     }
 
     /// PART-07: the recovery queue had no drain. Every no-alternate
