@@ -745,7 +745,9 @@ pub struct ScalingPolicy {
     /// Default: 1 second
     pub cooldown: Duration,
 
-    /// How long a shard must be underutilized before scaling down.
+    /// How long most active shards must stay underutilized before
+    /// scaling down, measured from the first metrics evaluation that
+    /// finds them so; a sample that is not underutilized restarts it.
     /// Default: 10 seconds
     pub scale_down_delay: Duration,
 
