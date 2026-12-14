@@ -13662,6 +13662,11 @@ pub struct MeshNode {
     /// observable — see the witness for why a black-hole address cannot show it.
     #[cfg(test)]
     send_guard_released_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only: fires on the native responder immediately before its
+    /// `Answer` is published, with the RTC endpoint the dialog uses
+    /// (NRTC-03's witness reads the early inbox at that instant).
+    #[cfg(all(test, feature = "webrtc"))]
+    rtc_answer_hook: parking_lot::Mutex<Option<Arc<dyn Fn(super::rtc::RtcPeerId) + Send + Sync>>>,
     /// OLB-2B.3c step 2: the node's ONE session/direct-state projection and the
     /// generation ordering it. Every session transition republishes through
     /// this handle and then invalidates the pools the republication superseded;
@@ -16334,6 +16339,8 @@ impl MeshNode {
             routing_registry,
             #[cfg(test)]
             send_guard_released_hook: parking_lot::Mutex::new(None),
+            #[cfg(all(test, feature = "webrtc"))]
+            rtc_answer_hook: parking_lot::Mutex::new(None),
             session_routing,
             routing_work,
             routing_health: super::behavior::org_routing::new_routing_health(),
@@ -30451,21 +30458,31 @@ impl MeshNode {
                 let Some(node) = weak.upgrade() else { break };
                 match outcome {
                     super::rtc::SignalOutcome::Answer { dialog, sdp, peer } => {
+                        // R4/R4-A: the answerer owns this dialog's
+                        // completion, and its `accept_rtc` inbox must
+                        // exist before the first msg1 can arrive.
+                        // NRTC-03: that means before the ANSWER leaves,
+                        // not merely before our candidate: the SDP can
+                        // carry host candidates, so the initiator can
+                        // complete ICE and send msg1 as soon as it has
+                        // the answer. Spawning the owner after the
+                        // awaited send left a window where msg1 found
+                        // no inbox and was discarded (fatal with
+                        // `handshake_retries = 0`).
+                        node.spawn_dialog_completion(from_node, dialog, peer, false);
+                        #[cfg(all(test, feature = "webrtc"))]
+                        {
+                            let hook = node.rtc_answer_hook.lock().clone();
+                            if let Some(hook) = hook {
+                                hook(peer);
+                            }
+                        }
                         let _ = node
                             .send_rtc_signal(
                                 from_node,
                                 &super::rtc::RtcSignalMsg::Answer { dialog, sdp },
                             )
                             .await;
-                        // R4/R4-A: the answerer owns this dialog's
-                        // completion. The owner is spawned FIRST —
-                        // before the candidate that can make the
-                        // channel open — so its `accept_rtc` inbox
-                        // is registered before the first msg1 can
-                        // arrive. Spawning after the trickle left a
-                        // window where the initiator's msg1 reached
-                        // a node with no inbox and was lost.
-                        node.spawn_dialog_completion(from_node, dialog, peer, false);
                         node.trickle_local_candidate(from_node, dialog).await;
                     }
                     super::rtc::SignalOutcome::AnswerApplied { dialog, peer } => {
@@ -73670,6 +73687,52 @@ mod rtc_signal_budget_tests {
         assert!(
             MeshNode::session_is_busy(&info),
             "an application stream still defers the upgrade"
+        );
+    }
+
+    /// NRTC-03: the native responder published its Answer, awaited the
+    /// send, and only then spawned the completion owner that registers
+    /// the early handshake inbox. The answer's SDP carries host
+    /// candidates, so an initiator could finish ICE and send msg1 in
+    /// that window, and unregistered handshake traffic is discarded.
+    /// The inbox must already exist when the Answer leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_responder_registers_its_early_inbox_before_the_answer_leaves() {
+        let a = rtc_node().await;
+        let b = rtc_node().await;
+        let (a_id, b_id) = (a.node_id(), b.node_id());
+        let b_pub = *b.public_key();
+        let b_addr = b.local_addr();
+        let accept = tokio::spawn({
+            let b = b.clone();
+            async move { b.accept(a_id).await }
+        });
+        a.connect(b_addr, &b_pub, b_id).await.expect("connect");
+        accept.await.expect("accept task").expect("accept");
+        a.start();
+        b.start();
+
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<bool>();
+        let seen_tx = parking_lot::Mutex::new(Some(seen_tx));
+        let weak_b = Arc::downgrade(&b);
+        *b.rtc_answer_hook.lock() = Some(Arc::new(move |peer| {
+            let registered = weak_b.upgrade().is_some_and(|b| {
+                b.pending_direct_initiators
+                    .contains_key(&PeerAddr::Rtc(peer))
+            });
+            if let Some(tx) = seen_tx.lock().take() {
+                let _ = tx.send(registered);
+            }
+        }));
+
+        a.offer_direct_path(b_id).await.expect("offer sent");
+        let registered = tokio::time::timeout(Duration::from_secs(10), seen_rx)
+            .await
+            .expect("the responder answers")
+            .expect("hook fired");
+        assert!(
+            registered,
+            "the early handshake inbox must be registered before the Answer is published"
         );
     }
 
