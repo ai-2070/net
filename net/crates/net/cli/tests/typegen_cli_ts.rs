@@ -239,3 +239,48 @@ fn generate_fails_on_module_basename_collision() {
         "no module should be written when generation is refused"
     );
 }
+
+#[test]
+fn generate_fails_when_tool_ids_share_a_type_prefix() {
+    // TG-03: `acme/a_b` and `acme/a__b` have distinct module files but both
+    // name their types `AcmeAB…`; `index.ts` re-exports both modules, so
+    // the barrel would export `AcmeABRequest` twice (a tsc error).
+    let home = TempDir::new().expect("home");
+    let work = TempDir::new().expect("work");
+    let snap = work.path().join("tools.snapshot");
+    let out = work.path().join("generated");
+    let schema = r#"{"type":"object","properties":{"q":{"type":"string"}}}"#;
+    let tool = |id: &str| {
+        json!({
+            "tool_id": id, "name": id, "version": "1.0.0",
+            "description": null, "input_schema": schema, "output_schema": null,
+            "requires": [], "estimated_time_ms": 0, "stateless": true,
+            "streaming": false, "tags": [], "node_count": 1
+        })
+    };
+    let snapshot = json!({
+        "format_version": 1,
+        "captured_at": "2026-06-04T10:00:00Z",
+        "source_query": { "tags": [], "tools": [] },
+        "descriptors": [tool("acme/a_b"), tool("acme/a__b")]
+    });
+    std::fs::write(&snap, serde_json::to_vec(&snapshot).expect("ser")).expect("write");
+    let output = cli(&home)
+        .args([
+            "typegen",
+            "generate",
+            "--language",
+            "ts",
+            "--from-snapshot",
+            snap.to_str().expect("snap"),
+            "--out",
+            out.to_str().expect("out"),
+        ])
+        .output()
+        .expect("invoke net-mesh");
+    assert_eq!(output.status.code(), Some(2), "expected the run refused");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("collide"), "stderr={stderr}");
+    assert!(stderr.contains("AcmeAB"), "stderr={stderr}");
+    assert!(!out.join("index.ts").exists(), "no output when refused");
+}
