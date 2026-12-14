@@ -986,13 +986,36 @@ pub struct RecoveryStats {
     pub avg_recovery_ms: u64,
 }
 
+/// The recovery queue: arrival order plus a membership set, so the
+/// one-entry-per-node rule costs O(1) per failure instead of a scan of
+/// the whole queue (PART-07 review).
+#[derive(Debug, Default)]
+struct RecoveryQueue {
+    order: VecDeque<(u64, Instant)>,
+    members: std::collections::HashSet<u64>,
+}
+
+impl RecoveryQueue {
+    fn insert(&mut self, node_id: u64, at: Instant) {
+        if self.members.insert(node_id) {
+            self.order.push_back((node_id, at));
+        }
+    }
+
+    fn remove(&mut self, node_id: u64) {
+        if self.members.remove(&node_id) {
+            self.order.retain(|(queued, _)| *queued != node_id);
+        }
+    }
+}
+
 /// Recovery manager for handling node failures.
 pub struct RecoveryManager {
     /// Failed nodes and their recovery state
     failed_nodes: DashMap<u64, FailedNodeState>,
     /// Nodes waiting for recovery with no alternate route, oldest
     /// first: at most one entry per node, removed on recovery
-    recovery_queue: Mutex<VecDeque<(u64, Instant)>>,
+    recovery_queue: Mutex<RecoveryQueue>,
     /// Stats
     reroutes: AtomicU64,
     retries: AtomicU64,
@@ -1017,7 +1040,7 @@ impl RecoveryManager {
     pub fn new() -> Self {
         Self {
             failed_nodes: DashMap::new(),
-            recovery_queue: Mutex::new(VecDeque::new()),
+            recovery_queue: Mutex::new(RecoveryQueue::default()),
             reroutes: AtomicU64::new(0),
             retries: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -1061,19 +1084,14 @@ impl RecoveryManager {
             // node already waiting does not add another, and recovery
             // removes it. The queue had no drain, so every fail/recover
             // cycle left an entry behind for the manager's lifetime.
-            let mut queue = self.recovery_queue.lock();
-            if !queue.iter().any(|(queued, _)| *queued == node_id) {
-                queue.push_back((node_id, Instant::now()));
-            }
+            self.recovery_queue.lock().insert(node_id, Instant::now());
             RecoveryAction::Queue
         }
     }
 
     /// Handle node recovery
     pub fn on_recovery(&self, node_id: u64) {
-        self.recovery_queue
-            .lock()
-            .retain(|(queued, _)| *queued != node_id);
+        self.recovery_queue.lock().remove(node_id);
         if let Some((_, state)) = self.failed_nodes.remove(&node_id) {
             let recovery_time = state.failed_at.elapsed().as_millis() as u64;
             self.total_recovery_time_ms
@@ -1140,7 +1158,7 @@ impl RecoveryManager {
     /// Nodes currently waiting in the recovery queue (no alternate
     /// route), at most one entry each.
     pub fn queued_count(&self) -> usize {
-        self.recovery_queue.lock().len()
+        self.recovery_queue.lock().order.len()
     }
 
     /// Get failed node count
