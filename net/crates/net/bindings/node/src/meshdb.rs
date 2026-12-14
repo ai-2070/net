@@ -329,9 +329,14 @@ fn cache_policy_to_inner(p: Option<CachePolicy>) -> Result<InnerCachePolicy> {
                     "cachePolicy.ttlSeconds must be a non-negative finite number; got {secs}"
                 )));
             }
-            Ok(InnerCachePolicy::TimeBound {
-                ttl: std::time::Duration::from_secs_f64(secs),
-            })
+            // `try_`: a finite value past `Duration`'s range used to panic
+            // inside the conversion (bug audit 2026-11-14 BIND-04).
+            let ttl = std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
+                mesh_err(format!(
+                    "cachePolicy.ttlSeconds is too large for a TTL; got {secs}"
+                ))
+            })?;
+            Ok(InnerCachePolicy::TimeBound { ttl })
         }
         other => Err(mesh_err(format!(
             "cachePolicy.kind must be 'permanent' or 'time_bound'; got {other:?}"
@@ -1385,4 +1390,22 @@ fn mesh_err_kinded(err: &MeshError) -> Error {
         Status::GenericFailure,
         format!("<<meshdb-kind:{}>>{}", err.kind(), err),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug audit 2026-11-14 BIND-04: a finite TTL past `Duration`'s range
+    /// reached the panicking `Duration::from_secs_f64`.
+    #[test]
+    fn an_oversized_cache_ttl_is_refused_not_a_panic() {
+        let policy = |ttl: f64| CachePolicy {
+            kind: "time_bound".into(),
+            ttl_seconds: Some(ttl),
+        };
+        assert!(cache_policy_to_inner(Some(policy(1e30))).is_err());
+        assert!(cache_policy_to_inner(Some(policy(5.0))).is_ok());
+        assert!(cache_policy_to_inner(Some(policy(-1.0))).is_err());
+    }
 }

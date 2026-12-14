@@ -443,3 +443,78 @@ async fn hedge_empty_targets_returns_no_route() {
         other => panic!("expected NoRoute, got {other:?}"),
     }
 }
+
+/// Bug audit 2026-11-14 CANCEL-03: the hedge cloned the caller's cancel
+/// token into every candidate, but the registry wakes ONE waiter per
+/// token. A single cancel ended one candidate, the hedge counted its
+/// `Cancelled` as a failed candidate, and the others ran on with no
+/// deadline. The hedge now owns the token: a cancel ends the whole hedge
+/// and drops every candidate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_cancel_ends_every_hedged_candidate() {
+    use async_trait::async_trait;
+    use net_sdk::mesh_rpc::{RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload};
+
+    /// Never answers; parks until the caller's wire CANCEL arrives.
+    struct Silent;
+    #[async_trait]
+    impl RpcHandler for Silent {
+        async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+            ctx.cancellation.cancelled().await;
+            Err(RpcHandlerError::Internal("cancelled".into()))
+        }
+    }
+
+    let psk = [0x42u8; 32];
+    let caller = Arc::new(build_mesh(&psk).await);
+    let primary = build_mesh(&psk).await;
+    let backup = build_mesh(&psk).await;
+    handshake(&caller, &primary).await;
+    handshake(&caller, &backup).await;
+    let _p = primary
+        .serve_rpc("silent", Arc::new(Silent))
+        .expect("serve primary");
+    let _b = backup
+        .serve_rpc("silent", Arc::new(Silent))
+        .expect("serve backup");
+
+    let token = caller.inner().reserve_cancel_token();
+    let targets = [primary.inner().node_id(), backup.inner().node_id()];
+    let hedge = {
+        let caller = Arc::clone(&caller);
+        tokio::spawn(async move {
+            caller
+                .call_with_hedge_to(
+                    &targets,
+                    "silent",
+                    bytes::Bytes::from_static(b"x"),
+                    CallOptions {
+                        cancel_token: Some(token),
+                        ..CallOptions::default()
+                    },
+                    &HedgePolicy {
+                        delay: Duration::from_millis(50),
+                        hedges: 1,
+                    },
+                )
+                .await
+        })
+    };
+    // Both candidates are in flight well before this.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !hedge.is_finished(),
+        "silent providers keep the hedge parked"
+    );
+    caller.inner().cancel(token);
+    let result = tokio::time::timeout(Duration::from_secs(3), hedge)
+        .await
+        .expect("one cancel must end the whole hedge")
+        .expect("hedge task panicked");
+    assert!(matches!(result, Err(RpcError::Cancelled)), "{result:?}");
+    assert_eq!(
+        caller.inner().cancel_registry_len(),
+        0,
+        "the hedge releases the caller's token"
+    );
+}

@@ -352,3 +352,139 @@ def test_a_string_slots_declaration_is_one_slot() -> None:
             self.value = value
 
     assert _to_dict(One(5)) == {"value": 5}
+
+
+# --- 5. Custom parsers get the payload, not the envelope (SDK-03) -----
+
+
+@pytest.mark.parametrize("event", [42, "s", [1, 2], {"_value": 42}, {"a": 1}])
+def test_custom_parser_receives_the_published_payload(event: object) -> None:
+    """Bug audit 2026-11-14 SDK-03: a scalar or list travels as
+    `{"_value": x}` and an object whose only key is `_value` is wrapped
+    once more. The default path unwraps that envelope once; a custom
+    `parse=` callable used to receive it, so `parse=json.loads` saw
+    `{"_value": 42}` for a published `42`."""
+    bus = _RecordingBus()
+    ch = TypedChannel(bus, "metrics/x", parse=json.loads)
+    ch.publish(event)
+    assert _parse_fn(ch)(bus.ingested[0]) == event
+
+
+def test_model_path_also_unwraps_an_escaped_object() -> None:
+    """The model path builds `model(**payload)`; an object whose only key
+    is `_value` must reach it as `{"_value": ...}`, not double-wrapped."""
+
+    @dataclass
+    class Valued:
+        _value: int
+
+    bus = _RecordingBus()
+    ch = TypedChannel(bus, "metrics/x", model=Valued)
+    ch.publish({"_value": 42})
+    assert _parse_fn(ch)(bus.ingested[0]) == Valued(42)
+
+
+# --- 6. Slot serialization (SDK-04) ----------------------------------
+
+
+def test_synthetic_slots_are_not_fields() -> None:
+    """Bug audit 2026-11-14 SDK-04: `__weakref__` (and `__dict__`) are
+    slots Python synthesizes, not fields. With a live weak reference the
+    payload used to carry the weakref object and `json.dumps` failed."""
+    import weakref
+
+    class Weak:
+        __slots__ = ("value", "__weakref__")
+
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+    event = Weak(1)
+    ref = weakref.ref(event)
+    assert _to_dict(event) == {"value": 1}
+    bus = _RecordingBus()
+    TypedChannel(bus, "metrics/x").publish(event)
+    assert json.loads(bus.ingested[0]) == {"value": 1, CHANNEL_TAG_KEY: "metrics/x"}
+    del ref
+
+
+def test_a_private_slot_is_read_through_its_mangled_name() -> None:
+    """A declared `__secret` slot is stored as `_Private__secret`; it used
+    to be dropped silently."""
+
+    class Private:
+        __slots__ = ("__secret", "shown")
+
+        def __init__(self) -> None:
+            self.__secret = 7
+            self.shown = 1
+
+    assert _to_dict(Private()) == {"__secret": 7, "shown": 1}
+
+
+def test_a_private_slot_resolves_per_declaring_class() -> None:
+    class Base:
+        __slots__ = ("__k",)
+
+        def __init__(self) -> None:
+            self.__k = "base"
+
+    class Child(Base):
+        __slots__ = ("extra",)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.extra = 2
+
+    assert _to_dict(Child()) == {"extra": 2, "__k": "base"}
+
+
+def test_slots_and_instance_dict_are_merged() -> None:
+    """A slotted class that also declares `__dict__` used to serialize
+    only its instance dictionary and lose its slots."""
+
+    class Both:
+        __slots__ = ("slot", "__dict__")
+
+        def __init__(self) -> None:
+            self.slot = 1
+            self.extra = 2
+
+    assert _to_dict(Both()) == {"slot": 1, "extra": 2}
+
+
+def test_an_instance_dict_class_keeps_its_private_slots_out() -> None:
+    """Code review on PR #1599: an object that keeps its fields in
+    `__dict__` uses its private slots for bookkeeping. Pydantic v1 models
+    have no `model_dump` and declare `__slots__ = ("__dict__",
+    "__fields_set__")` plus a slot per private attribute; merging every slot
+    put `__fields_set__` (a set) into the payload, and `json.dumps` failed.
+    Its public slots are still fields."""
+    import threading
+
+    class V1Like:
+        __slots__ = ("__dict__", "__fields_set__", "_lock", "public")
+
+        def __init__(self) -> None:
+            self.__dict__["a"] = 1
+            object.__setattr__(self, "__fields_set__", {"a"})
+            self._lock = threading.Lock()
+            self.public = 2
+
+    assert _to_dict(V1Like()) == {"a": 1, "public": 2}
+    bus = _RecordingBus()
+    TypedChannel(bus, "metrics/x").publish(V1Like())
+    assert json.loads(bus.ingested[0]) == {"a": 1, "public": 2, CHANNEL_TAG_KEY: "metrics/x"}
+
+
+def test_a_pydantic_v1_model_publishes_its_fields() -> None:
+    """The same, against the real `pydantic.v1` shim."""
+    v1 = pytest.importorskip("pydantic.v1")
+
+    class Model(v1.BaseModel):
+        a: int
+        _hidden: int = v1.PrivateAttr(default=3)
+
+    bus = _RecordingBus()
+    TypedChannel(bus, "metrics/x").publish(Model(a=1))
+    assert json.loads(bus.ingested[0]) == {"a": 1, CHANNEL_TAG_KEY: "metrics/x"}

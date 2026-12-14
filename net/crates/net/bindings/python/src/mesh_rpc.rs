@@ -1244,6 +1244,11 @@ impl CloseSignal {
         self.wake.notify_waiters();
     }
 
+    /// Whether `close()` has run.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Resolves once closed — immediately if it already is.
     async fn closed(&self) {
         let mut woken = std::pin::pin!(self.wake.notified());
@@ -3156,9 +3161,14 @@ pub struct PyAsyncMeshRpc {
     /// The parent NetMesh's `Arc<GuardedRuntime>`. Streaming-serve handler
     /// shims (`PyAsyncRpcClientStreamingHandler` etc.) pass it down
     /// to `PyRequestStreamRecv` so the sync `__next__` block_ons on
-    /// the same runtime the substrate stream is bound to. Unary
-    /// paths drive futures via the bridge runtime and don't read
-    /// this field.
+    /// the same runtime the substrate stream is bound to.
+    ///
+    /// Every awaitable this class returns, and every handle one resolves
+    /// to, holds a clone too. The bridge drives futures on its own
+    /// process-global runtime, so the node alone kept nothing of the mesh's
+    /// reactor alive: release the `NetMesh` and this object and the last
+    /// runtime owner went with them, stopping the socket tasks a live call
+    /// still needed (bug audit 2026-11-14 BIND-01).
     runtime: Arc<GuardedRuntime>,
 }
 
@@ -3382,9 +3392,11 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
+                let _runtime = runtime; // BIND-01: the mesh reactor outlives the call
                 node.call(target_node_id, &service, req_bytes, inner_opts)
                     .await
                     .map(|reply| crate::async_bridge::BytesReply(reply.body))
@@ -3408,9 +3420,11 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
+                let _runtime = runtime; // BIND-01: the mesh reactor outlives the call
                 node.call_service(&service, req_bytes, inner_opts)
                     .await
                     .map(|reply| crate::async_bridge::BytesReply(reply.body))
@@ -3443,6 +3457,7 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let node = self.node.clone();
         let mesh_for_call = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3454,8 +3469,9 @@ impl PyAsyncMeshRpc {
                 let flow_controlled_cached = inner.flow_controlled();
                 Ok::<_, PyErr>(PyAsyncClientStreamCall {
                     inner: Arc::new(TokioMutex::new(Some(inner))),
-                    closed: Arc::new(AtomicBool::new(false)),
+                    closed: Arc::new(CloseSignal::default()),
                     mesh: mesh_for_call,
+                    runtime,
                     cancel_token: token,
                     call_id_cached,
                     flow_controlled_cached,
@@ -3482,6 +3498,7 @@ impl PyAsyncMeshRpc {
         let mut inner_opts = call_options_from_dict(opts)?;
         let node = self.node.clone();
         let mesh_for_call = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3493,8 +3510,9 @@ impl PyAsyncMeshRpc {
                 let flow_controlled_cached = inner.flow_controlled();
                 Ok::<_, PyErr>(PyAsyncDuplexCall {
                     inner: Arc::new(TokioMutex::new(Some(inner))),
-                    closed: Arc::new(AtomicBool::new(false)),
+                    closed: Arc::new(CloseSignal::default()),
                     mesh: mesh_for_call,
+                    runtime,
                     cancel_token: token,
                     call_id_cached,
                     flow_controlled_cached,
@@ -3529,6 +3547,7 @@ impl PyAsyncMeshRpc {
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
         let mesh_for_stream = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3536,13 +3555,13 @@ impl PyAsyncMeshRpc {
                     .call_streaming(target_node_id, &service, req_bytes, inner_opts)
                     .await
                     .map_err(rpc_error_to_pyerr)?;
-                Ok::<_, PyErr>(PyAsyncRpcStream {
-                    inner: Arc::new(TokioMutex::new(Some(stream))),
-                    closed: Arc::new(AtomicBool::new(false)),
-                    mesh: mesh_for_stream,
-                    cancel_token: token,
-                    org_errors: false,
-                })
+                Ok::<_, PyErr>(PyAsyncRpcStream::new(
+                    stream,
+                    mesh_for_stream,
+                    runtime,
+                    token,
+                    false,
+                ))
             }
         })
     }
@@ -3568,6 +3587,7 @@ impl PyAsyncMeshRpc {
         let req_bytes = Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
         let mesh_for_stream = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| {
             inner_opts.cancel_token = Some(token);
             async move {
@@ -3575,13 +3595,13 @@ impl PyAsyncMeshRpc {
                     .call_service_streaming(&service, req_bytes, inner_opts)
                     .await
                     .map_err(rpc_error_to_pyerr)?;
-                Ok::<_, PyErr>(PyAsyncRpcStream {
-                    inner: Arc::new(TokioMutex::new(Some(stream))),
-                    closed: Arc::new(AtomicBool::new(false)),
-                    mesh: mesh_for_stream,
-                    cancel_token: token,
-                    org_errors: false,
-                })
+                Ok::<_, PyErr>(PyAsyncRpcStream::new(
+                    stream,
+                    mesh_for_stream,
+                    runtime,
+                    token,
+                    false,
+                ))
             }
         })
     }
@@ -3606,31 +3626,57 @@ pub struct PyAsyncRpcStream {
     /// `close()` (a parking_lot put-back resurrects an inner the
     /// close had just cleared).
     inner: Arc<TokioMutex<Option<InnerRpcStream>>>,
-    /// Set by `close()`; the next pull checks before awaiting and
-    /// exits with `StopAsyncIteration`. Source of truth for
-    /// closure — `inner: None` is just storage cleanup.
-    closed: Arc<AtomicBool>,
+    /// Latched by `close()`, which also wakes a pull parked on the
+    /// stream: that pull drops the inner and ends with
+    /// `StopAsyncIteration`. Source of truth for closure — `inner: None`
+    /// is just storage cleanup.
+    closed: Arc<CloseSignal>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     /// Error vocabulary — see [`handle_error`].
     org_errors: bool,
+    /// Grants without borrowing the stream, so `grant` never waits on (or
+    /// is dropped behind) a pull holding `inner`; as on the sync
+    /// `RpcStream`.
+    grant: ::net::adapter::net::mesh_rpc::RpcStreamGrant,
+    flow_controlled: bool,
 }
 
 impl PyAsyncRpcStream {
+    fn new(
+        inner: InnerRpcStream,
+        mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
+        cancel_token: u64,
+        org_errors: bool,
+    ) -> Self {
+        let grant = inner.grant_handle();
+        let flow_controlled = inner.flow_controlled();
+        Self {
+            inner: Arc::new(TokioMutex::new(Some(inner))),
+            closed: Arc::new(CloseSignal::default()),
+            mesh,
+            runtime,
+            cancel_token,
+            org_errors,
+            grant,
+            flow_controlled,
+        }
+    }
+
     /// Wrap a raw stream an org facade seam returned (`org` feature only).
     #[cfg(feature = "org")]
     pub(crate) fn from_org_stream(
         inner: InnerRpcStream,
         mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
         cancel_token: u64,
     ) -> Self {
-        Self {
-            inner: Arc::new(TokioMutex::new(Some(inner))),
-            closed: Arc::new(AtomicBool::new(false)),
-            mesh,
-            cancel_token,
-            org_errors: true,
-        }
+        Self::new(inner, mesh, runtime, cancel_token, true)
     }
 }
 
@@ -3652,14 +3698,27 @@ impl PyAsyncRpcStream {
         let org_errors = self.org_errors;
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
             }
             let Some(stream) = guard.as_mut() else {
                 return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
             };
-            match stream.next().await {
+            // Raced against close(): a pull parked on a quiet server used to
+            // stay parked through close(), and could hand back a chunk that
+            // arrived after it (bug audit 2026-11-14 BIND-02). Dropping the
+            // inner on close fires the wire CANCEL.
+            let next = tokio::select! {
+                biased;
+                _ = closed.closed() => None,
+                r = stream.next() => Some(r),
+            };
+            let Some(next) = next.filter(|_| !closed.is_closed()) else {
+                *guard = None;
+                return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
+            };
+            match next {
                 Some(Ok(bytes)) => Ok::<crate::async_bridge::BytesReply, PyErr>(
                     crate::async_bridge::BytesReply(bytes),
                 ),
@@ -3676,35 +3735,35 @@ impl PyAsyncRpcStream {
     }
 
     /// Grant `n` additional flow-control credits to the server's
-    /// pump. No-op if the call didn't set `stream_window_initial`.
-    /// Sync — uses `try_lock` so it never blocks waiting on an
-    /// in-flight pull; if the lock is held it skips (the next pull
-    /// will observe whatever the substrate-side state already is).
+    /// pump. No-op if the call didn't set `stream_window_initial`, or
+    /// once the stream is closed. Sync, and never waits on a pull.
+    ///
+    /// The grant's publish is spawned, so it runs inside this mesh's
+    /// runtime: called from the asyncio thread with no runtime entered it
+    /// panicked instead of publishing credit (bug audit 2026-11-14
+    /// BIND-03). It goes through the stream's grant handle, so a pull
+    /// holding the stream no longer makes it a silent no-op.
     fn grant(&self, n: u32) {
-        if let Ok(guard) = self.inner.try_lock() {
-            if let Some(stream) = guard.as_ref() {
-                stream.grant(n);
-            }
+        if self.closed.is_closed() {
+            return;
         }
+        let _entered = self.runtime.enter();
+        self.grant.grant(n);
     }
 
-    /// `True` if the call set `stream_window_initial`. Sync via
-    /// `try_lock`; conservatively returns `false` if the lock is
-    /// held by an in-flight pull.
+    /// `True` if the call set `stream_window_initial`.
     fn flow_controlled(&self) -> bool {
-        self.inner
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.flow_controlled()))
-            .unwrap_or(false)
+        self.flow_controlled
     }
 
     /// Close the stream; emits CANCEL to the server (best-effort).
-    /// Idempotent. Sync — sets the `closed` flag and best-effort
-    /// drops the inner stream. An in-flight pull observes the
-    /// flag on its next check.
+    /// Idempotent. Sync — latches the close and wakes an in-flight
+    /// pull, which drops the inner stream and ends with
+    /// `StopAsyncIteration`; an idle stream is dropped here.
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        // Latch and wake: an op parked on this handle observes the close
+        // and drops the inner itself (BIND-02).
+        self.closed.close();
         if let Ok(mut guard) = self.inner.try_lock() {
             *guard = None;
         }
@@ -3731,8 +3790,12 @@ impl PyAsyncRpcStream {
 #[pyclass(name = "AsyncClientStreamCall", module = "_net")]
 pub struct PyAsyncClientStreamCall {
     inner: Arc<TokioMutex<Option<InnerClientStreamCallRaw>>>,
-    closed: Arc<AtomicBool>,
+    closed: Arc<CloseSignal>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     flow_controlled_cached: bool,
@@ -3746,14 +3809,16 @@ impl PyAsyncClientStreamCall {
     pub(crate) fn from_org_stream(
         inner: InnerClientStreamCallRaw,
         mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
         cancel_token: u64,
     ) -> Self {
         let call_id_cached = inner.call_id();
         let flow_controlled_cached = inner.flow_controlled();
         Self {
             inner: Arc::new(TokioMutex::new(Some(inner))),
-            closed: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(CloseSignal::default()),
             mesh,
+            runtime,
             cancel_token,
             call_id_cached,
             flow_controlled_cached,
@@ -3781,14 +3846,24 @@ impl PyAsyncClientStreamCall {
         let body_bytes = Bytes::copy_from_slice(body.as_bytes());
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(RpcError::new_err("client-stream call already closed"));
             }
             let Some(call) = guard.as_mut() else {
                 return Err(RpcError::new_err("client-stream call already closed"));
             };
-            match call.send(body_bytes).await {
+            // Raced against close(), so a send parked on flow-control
+            // credit is woken by it (BIND-02).
+            let sent = tokio::select! {
+                biased;
+                _ = closed.closed() => {
+                    *guard = None;
+                    return Err(RpcError::new_err("send aborted by close()"));
+                }
+                r = call.send(body_bytes) => r,
+            };
+            match sent {
                 Ok(()) => Ok::<(), PyErr>(()),
                 Err(e) => {
                     *guard = None;
@@ -3808,7 +3883,7 @@ impl PyAsyncClientStreamCall {
         let org_errors = self.org_errors;
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(RpcError::new_err("client-stream call already closed"));
             }
@@ -3816,11 +3891,15 @@ impl PyAsyncClientStreamCall {
                 Some(c) => c,
                 None => return Err(RpcError::new_err("client-stream call already closed")),
             };
-            closed.store(true, Ordering::Release);
-            let reply = call
-                .finish()
-                .await
-                .map_err(|e| handle_error(org_errors, e))?;
+            // A close() during the drain wakes it, as for every other op.
+            let reply = tokio::select! {
+                biased;
+                // Dropping the losing future drops the call (CANCEL).
+                _ = closed.closed() => {
+                    return Err(RpcError::new_err("finish aborted by close()"));
+                }
+                r = call.finish() => r.map_err(|e| handle_error(org_errors, e))?,
+            };
             Ok::<crate::async_bridge::BytesReply, PyErr>(crate::async_bridge::BytesReply(
                 reply.body,
             ))
@@ -3841,7 +3920,9 @@ impl PyAsyncClientStreamCall {
     /// Close without finishing. Fires CANCEL via the SDK's Drop
     /// if the initial REQUEST has already flown. Idempotent.
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        // Latch and wake: an op parked on this handle observes the close
+        // and drops the inner itself (BIND-02).
+        self.closed.close();
         if let Ok(mut guard) = self.inner.try_lock() {
             *guard = None;
         }
@@ -3869,8 +3950,12 @@ impl PyAsyncClientStreamCall {
 #[pyclass(name = "AsyncDuplexCall", module = "_net")]
 pub struct PyAsyncDuplexCall {
     inner: Arc<TokioMutex<Option<InnerDuplexCallRaw>>>,
-    closed: Arc<AtomicBool>,
+    closed: Arc<CloseSignal>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     flow_controlled_cached: bool,
@@ -3884,14 +3969,16 @@ impl PyAsyncDuplexCall {
     pub(crate) fn from_org_stream(
         inner: InnerDuplexCallRaw,
         mesh: Arc<MeshNode>,
+        runtime: Arc<GuardedRuntime>,
         cancel_token: u64,
     ) -> Self {
         let call_id_cached = inner.call_id();
         let flow_controlled_cached = inner.flow_controlled();
         Self {
             inner: Arc::new(TokioMutex::new(Some(inner))),
-            closed: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(CloseSignal::default()),
             mesh,
+            runtime,
             cancel_token,
             call_id_cached,
             flow_controlled_cached,
@@ -3916,14 +4003,24 @@ impl PyAsyncDuplexCall {
         let body_bytes = Bytes::copy_from_slice(body.as_bytes());
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(RpcError::new_err("duplex call already closed"));
             }
             let Some(call) = guard.as_mut() else {
                 return Err(RpcError::new_err("duplex call already closed"));
             };
-            match call.send(body_bytes).await {
+            // Raced against close(), so a send parked on flow-control
+            // credit is woken by it (BIND-02).
+            let sent = tokio::select! {
+                biased;
+                _ = closed.closed() => {
+                    *guard = None;
+                    return Err(RpcError::new_err("send aborted by close()"));
+                }
+                r = call.send(body_bytes) => r,
+            };
+            match sent {
                 Ok(()) => Ok::<(), PyErr>(()),
                 Err(e) => {
                     *guard = None;
@@ -3943,16 +4040,21 @@ impl PyAsyncDuplexCall {
         let org_errors = self.org_errors;
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(RpcError::new_err("duplex call already closed"));
             }
             let Some(call) = guard.as_mut() else {
                 return Err(RpcError::new_err("duplex call already closed"));
             };
-            call.finish_sending()
-                .await
-                .map_err(|e| handle_error(org_errors, e))
+            tokio::select! {
+                biased;
+                _ = closed.closed() => {
+                    *guard = None;
+                    Err(RpcError::new_err("finish_sending aborted by close()"))
+                }
+                r = call.finish_sending() => r.map_err(|e| handle_error(org_errors, e)),
+            }
         })
     }
 
@@ -3971,14 +4073,27 @@ impl PyAsyncDuplexCall {
         let org_errors = self.org_errors;
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
             }
             let Some(call) = guard.as_mut() else {
                 return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
             };
-            match call.next().await {
+            // Raced against close(): a pull parked on a quiet server used to
+            // stay parked through close(), and could hand back a chunk that
+            // arrived after it (bug audit 2026-11-14 BIND-02). Dropping the
+            // inner on close fires the wire CANCEL.
+            let next = tokio::select! {
+                biased;
+                _ = closed.closed() => None,
+                r = call.next() => Some(r),
+            };
+            let Some(next) = next.filter(|_| !closed.is_closed()) else {
+                *guard = None;
+                return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
+            };
+            match next {
                 Some(Ok(bytes)) => Ok::<crate::async_bridge::BytesReply, PyErr>(
                     crate::async_bridge::BytesReply(bytes),
                 ),
@@ -4010,15 +4125,18 @@ impl PyAsyncDuplexCall {
         let call = guard
             .take()
             .ok_or_else(|| RpcError::new_err("duplex call already closed"))?;
-        self.closed.store(true, Ordering::Release);
+        // Consumed: the halves own the call now. Nothing is parked on this
+        // handle (we hold its lock), so the close wakes no one.
+        self.closed.close();
         let call_id = call.call_id();
         let flow_controlled = call.flow_controlled();
         let (sink, stream) = call.into_split();
         Ok((
             PyAsyncDuplexSink {
                 inner: Arc::new(TokioMutex::new(Some(sink))),
-                closed: Arc::new(AtomicBool::new(false)),
+                closed: Arc::new(CloseSignal::default()),
                 mesh: self.mesh.clone(),
+                runtime: self.runtime.clone(),
                 cancel_token: self.cancel_token,
                 call_id_cached: call_id,
                 flow_controlled_cached: flow_controlled,
@@ -4026,8 +4144,9 @@ impl PyAsyncDuplexCall {
             },
             PyAsyncDuplexStream {
                 inner: Arc::new(TokioMutex::new(Some(stream))),
-                closed: Arc::new(AtomicBool::new(false)),
+                closed: Arc::new(CloseSignal::default()),
                 mesh: self.mesh.clone(),
+                runtime: self.runtime.clone(),
                 cancel_token: self.cancel_token,
                 call_id_cached: call_id,
                 org_errors: self.org_errors,
@@ -4048,7 +4167,9 @@ impl PyAsyncDuplexCall {
 
     /// Close the call. Fires CANCEL via the SDK's Drop. Idempotent.
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        // Latch and wake: an op parked on this handle observes the close
+        // and drops the inner itself (BIND-02).
+        self.closed.close();
         if let Ok(mut guard) = self.inner.try_lock() {
             *guard = None;
         }
@@ -4064,8 +4185,12 @@ impl PyAsyncDuplexCall {
 #[pyclass(name = "AsyncDuplexSink", module = "_net")]
 pub struct PyAsyncDuplexSink {
     inner: Arc<TokioMutex<Option<InnerDuplexSink>>>,
-    closed: Arc<AtomicBool>,
+    closed: Arc<CloseSignal>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     flow_controlled_cached: bool,
@@ -4088,14 +4213,24 @@ impl PyAsyncDuplexSink {
         let body_bytes = Bytes::copy_from_slice(body.as_bytes());
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(RpcError::new_err("duplex sink already closed"));
             }
             let Some(sink) = guard.as_mut() else {
                 return Err(RpcError::new_err("duplex sink already closed"));
             };
-            match sink.send(body_bytes).await {
+            // Raced against close(), so a send parked on flow-control
+            // credit is woken by it (BIND-02).
+            let sent = tokio::select! {
+                biased;
+                _ = closed.closed() => {
+                    *guard = None;
+                    return Err(RpcError::new_err("send aborted by close()"));
+                }
+                r = sink.send(body_bytes) => r,
+            };
+            match sent {
                 Ok(()) => Ok::<(), PyErr>(()),
                 Err(e) => {
                     *guard = None;
@@ -4115,7 +4250,7 @@ impl PyAsyncDuplexSink {
         let org_errors = self.org_errors;
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(RpcError::new_err("duplex sink already closed"));
             }
@@ -4123,10 +4258,14 @@ impl PyAsyncDuplexSink {
                 Some(s) => s,
                 None => return Err(RpcError::new_err("duplex sink already closed")),
             };
-            closed.store(true, Ordering::Release);
-            sink.finish_sending()
-                .await
-                .map_err(|e| handle_error(org_errors, e))
+            tokio::select! {
+                biased;
+                // Dropping the losing future drops the sink (CANCEL).
+                _ = closed.closed() => {
+                    Err(RpcError::new_err("finish aborted by close()"))
+                }
+                r = sink.finish_sending() => r.map_err(|e| handle_error(org_errors, e)),
+            }
         })
     }
 
@@ -4139,7 +4278,9 @@ impl PyAsyncDuplexSink {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        // Latch and wake: an op parked on this handle observes the close
+        // and drops the inner itself (BIND-02).
+        self.closed.close();
         if let Ok(mut guard) = self.inner.try_lock() {
             *guard = None;
         }
@@ -4154,8 +4295,12 @@ impl PyAsyncDuplexSink {
 #[pyclass(name = "AsyncDuplexStream", module = "_net")]
 pub struct PyAsyncDuplexStream {
     inner: Arc<TokioMutex<Option<InnerDuplexStream>>>,
-    closed: Arc<AtomicBool>,
+    closed: Arc<CloseSignal>,
     mesh: Arc<MeshNode>,
+    /// The source mesh's runtime (see `PyAsyncMeshRpc::runtime`, BIND-01).
+    /// Held for ownership; some shapes never read it.
+    #[allow(dead_code)]
+    runtime: Arc<GuardedRuntime>,
     cancel_token: u64,
     call_id_cached: u64,
     /// Error vocabulary — see [`handle_error`].
@@ -4176,14 +4321,27 @@ impl PyAsyncDuplexStream {
         let org_errors = self.org_errors;
         crate::async_bridge::await_with_existing_token(py, &mesh, token, async move {
             let mut guard = inner.lock().await;
-            if closed.load(Ordering::Acquire) {
+            if closed.is_closed() {
                 *guard = None;
                 return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
             }
             let Some(stream) = guard.as_mut() else {
                 return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
             };
-            match stream.next().await {
+            // Raced against close(): a pull parked on a quiet server used to
+            // stay parked through close(), and could hand back a chunk that
+            // arrived after it (bug audit 2026-11-14 BIND-02). Dropping the
+            // inner on close fires the wire CANCEL.
+            let next = tokio::select! {
+                biased;
+                _ = closed.closed() => None,
+                r = stream.next() => Some(r),
+            };
+            let Some(next) = next.filter(|_| !closed.is_closed()) else {
+                *guard = None;
+                return Err(pyo3::exceptions::PyStopAsyncIteration::new_err(()));
+            };
+            match next {
                 Some(Ok(bytes)) => Ok::<crate::async_bridge::BytesReply, PyErr>(
                     crate::async_bridge::BytesReply(bytes),
                 ),
@@ -4204,7 +4362,9 @@ impl PyAsyncDuplexStream {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        // Latch and wake: an op parked on this handle observes the close
+        // and drops the inner itself (BIND-02).
+        self.closed.close();
         if let Ok(mut guard) = self.inner.try_lock() {
             *guard = None;
         }

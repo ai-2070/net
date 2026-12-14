@@ -1366,7 +1366,8 @@ pub const NET_MESHDB_CACHE_TIME_BOUND: c_int = 1;
 /// `cache_policy_kind` is `0` for Permanent, `1` for TimeBound.
 /// `cache_ttl_secs` is consulted only when policy is TimeBound;
 /// pass `5.0` to match the default. Caller-side may pass any
-/// non-finite / negative value to fall back to 5.0.
+/// non-finite / negative value to fall back to 5.0. A finite value too
+/// large for a duration returns NULL with an `invalid_arg` last error.
 ///
 /// # Safety
 /// Both `runner` and `query` must be valid pointers, or null.
@@ -1400,9 +1401,15 @@ pub unsafe extern "C" fn net_meshdb_runner_execute_with(
             } else {
                 5.0
             };
-            net::adapter::net::behavior::meshdb::cache::CachePolicy::TimeBound {
-                ttl: std::time::Duration::from_secs_f64(ttl_secs),
-            }
+            // `try_`: a finite TTL past `Duration`'s range used to panic in
+            // the conversion, before the `catch_unwind` below, and a panic
+            // out of this non-unwinding C ABI aborts the process (bug audit
+            // 2026-11-14 BIND-04). It is an invalid argument instead.
+            let Ok(ttl) = std::time::Duration::try_from_secs_f64(ttl_secs) else {
+                set_last_error_static("cache_ttl_secs is too large for a TTL", "invalid_arg");
+                return ptr::null_mut();
+            };
+            net::adapter::net::behavior::meshdb::cache::CachePolicy::TimeBound { ttl }
         }
     };
     let options = ExecuteOptions {
@@ -1539,6 +1546,39 @@ fn plan_of(op: OperatorPlan) -> ExecutionPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug audit 2026-11-14 BIND-04: a finite but oversized TTL reached the
+    /// panicking `Duration::from_secs_f64` outside the panic containment.
+    /// It is refused as an invalid argument; the existing fallbacks stand.
+    #[test]
+    fn an_oversized_cache_ttl_is_an_invalid_argument() {
+        unsafe {
+            let reader = net_meshdb_reader_new();
+            let runner = net_meshdb_runner_new(reader);
+            let query = net_meshdb_query_latest(0xAB);
+            let iter =
+                net_meshdb_runner_execute_with(runner, query, 0, NET_MESHDB_CACHE_TIME_BOUND, 1e30);
+            assert!(iter.is_null(), "an oversized TTL must be refused");
+            let kind = std::ffi::CStr::from_ptr(net_meshdb_last_error_kind());
+            assert_eq!(kind.to_str().unwrap(), "invalid_arg");
+
+            for fallback in [f64::INFINITY, -1.0, 5.0] {
+                let iter = net_meshdb_runner_execute_with(
+                    runner,
+                    query,
+                    0,
+                    NET_MESHDB_CACHE_TIME_BOUND,
+                    fallback,
+                );
+                assert!(!iter.is_null(), "ttl {fallback} still executes");
+                net_meshdb_iter_free(iter);
+            }
+
+            net_meshdb_query_free(query);
+            net_meshdb_runner_free(runner);
+            net_meshdb_reader_free(reader);
+        }
+    }
 
     /// End-to-end: create a reader, append rows, build a Latest
     /// query, execute, drain via iter_next, verify the row.

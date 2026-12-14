@@ -286,9 +286,64 @@ impl CancelRegistry {
     }
 }
 
+/// Owns one token's registry entry for the span of a call or a
+/// streaming constructor, and releases it on drop.
+///
+/// A registered entry carries a `Notify`, and GC keeps every such
+/// entry, so whichever path registered a token must also release it.
+/// Explicit `release` calls on the resolved paths miss the ones that
+/// never resolve: a call future dropped by an outer timeout, a
+/// constructor whose setup step fails, a constructor future dropped
+/// mid-setup (CANCEL-02). The lease covers all of them. A streaming
+/// constructor hands the entry to its stream's cancel watcher with
+/// [`Self::transfer`]; from then on the watcher releases it.
+pub(crate) struct CancelLease {
+    registry: Arc<CancelRegistry>,
+    token: u64,
+}
+
+impl CancelLease {
+    /// A lease on `token`. `token == 0` is a no-op lease.
+    pub(crate) fn new(registry: &Arc<CancelRegistry>, token: u64) -> Self {
+        Self {
+            registry: Arc::clone(registry),
+            token,
+        }
+    }
+
+    /// Give up ownership without releasing: the caller has handed the
+    /// entry to an owner that releases it (the stream cancel watcher).
+    pub(crate) fn transfer(mut self) {
+        self.token = 0;
+    }
+}
+
+impl Drop for CancelLease {
+    fn drop(&mut self) {
+        self.registry.release(self.token);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_lease_releases_its_entry_and_a_transferred_one_does_not() {
+        let reg = Arc::new(CancelRegistry::new());
+        let token = reg.reserve_token();
+        let lease = CancelLease::new(&reg, token);
+        let _notify = reg.register_notify(token);
+        assert_eq!(reg.len(), 1);
+        drop(lease);
+        assert_eq!(reg.len(), 0, "a dropped lease releases the entry");
+
+        let token = reg.reserve_token();
+        let lease = CancelLease::new(&reg, token);
+        let _notify = reg.register_notify(token);
+        lease.transfer();
+        assert_eq!(reg.len(), 1, "a transferred lease leaves the entry");
+    }
 
     #[test]
     fn cancel_zero_token_is_noop() {

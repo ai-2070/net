@@ -271,6 +271,46 @@ pub fn spawn_handler_thread<T: Send + 'static>(
     }
 }
 
+/// A per-call handle owned by the closure a handler thread runs.
+///
+/// The bridges build the request-stream / response-sink handles, then hand
+/// the dispatcher their raw pointers on a fresh thread
+/// ([`spawn_handler_thread`]). They used to carry only the address (a
+/// `usize`) into the closure and free the box at the end of the closure's
+/// body, so when the OS refused the thread the never-run closure dropped an
+/// integer and leaked both handles, with their request/response channels
+/// (bug audit 2026-11-14 GOFFI-04). This owns the box instead: the worker
+/// frees it where it always did (by dropping it), and a closure that never
+/// runs frees it on drop.
+pub struct ThreadOwned<T>(*mut T);
+
+// SAFETY: a `ThreadOwned` is created by its bridge, moved once into the
+// handler thread's closure, and only touched there (or dropped unrun with
+// the closure). Nothing else holds the pointer while it is live, so moving
+// it to the handler thread is a plain ownership transfer; the address was
+// already crossing the same boundary as a `usize`.
+unsafe impl<T> Send for ThreadOwned<T> {}
+
+impl<T> ThreadOwned<T> {
+    /// Box `value` and own it.
+    pub fn new(value: T) -> Self {
+        Self(Box::into_raw(Box::new(value)))
+    }
+
+    /// The raw pointer the dispatcher borrows. Valid until `self` drops.
+    pub fn as_ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+impl<T> Drop for ThreadOwned<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `Box::into_raw` in `new` and is freed
+        // only here, once.
+        unsafe { drop(Box::from_raw(self.0)) };
+    }
+}
+
 /// Per-call opaque handle wrapping the SDK's `RequestStream`. The handler
 /// pulls request chunks via `net_rpc_request_stream_next` until it sees
 /// `STREAM_DONE`.
@@ -318,5 +358,44 @@ impl RpcResponseSinkHandleC {
         Self {
             inner: Mutex::new(Some(responses)),
         }
+    }
+}
+
+#[cfg(test)]
+mod thread_owned_tests {
+    use super::ThreadOwned;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Bug audit 2026-11-14 GOFFI-04: when the OS refused the handler
+    /// thread, the never-run closure dropped only an address and leaked the
+    /// per-call handles. A closure owning a `ThreadOwned` frees it whether
+    /// it runs or not, exactly once.
+    #[test]
+    fn a_handle_owned_by_a_handler_closure_is_freed_whether_or_not_it_runs() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let owned = ThreadOwned::new(Counted(drops.clone()));
+        let work = move || {
+            let _borrowed = owned.as_ptr();
+            drop(owned);
+        };
+        drop(work); // the thread was refused: the closure never ran
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "an unrun closure frees");
+
+        let owned = ThreadOwned::new(Counted(drops.clone()));
+        let work = move || {
+            let _borrowed = owned.as_ptr();
+            drop(owned);
+        };
+        std::thread::spawn(work).join().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 2, "a run closure frees once");
     }
 }

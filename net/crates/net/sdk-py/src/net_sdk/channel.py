@@ -110,30 +110,68 @@ def _to_dict(event: Any) -> dict:
         # dataclasses, which `dict(__dict__)` did not.
         return dataclasses.asdict(event)
     elif hasattr(event, "__dict__"):
-        return dict(event.__dict__)
+        # A class can declare slots AND `__dict__`; its fields are its
+        # instance dictionary and its PUBLIC slots. Its private slots are
+        # bookkeeping: Pydantic v1 declares `__fields_set__` (a set) and a
+        # slot per private attribute, and either would break `json.dumps`
+        # (code review on PR #1599).
+        fields = _slot_fields(event, public_only=True)
+        fields.update(event.__dict__)
+        return fields
     elif isinstance(event, _JSON_SCALARS) or isinstance(event, (list, tuple)):
         return {"_value": list(event) if isinstance(event, tuple) else event}
     elif hasattr(type(event), "__slots__"):
         # Plain (non-dataclass) slotted class. Same failure mode as
         # above; gather the declared slots instead of guessing.
-        slots: dict[str, Any] = {}
-        for cls in type(event).__mro__:
-            declared = getattr(cls, "__slots__", ())
-            # `__slots__ = "name"` declares ONE slot; iterating the string
-            # walked it character by character and the event serialized as
-            # `{}` (cubic review of PR #1228).
-            if isinstance(declared, str):
-                declared = (declared,)
-            for slot in declared:
-                if slot not in slots and hasattr(event, slot):
-                    slots[slot] = getattr(event, slot)
-        return slots
+        return _slot_fields(event)
     else:
         raise TypeError(
             f"cannot serialize {type(event).__name__} to a channel event: "
             "pass a dict, a dataclass, a Pydantic model, or an object with "
             "__dict__/__slots__"
         )
+
+
+# Slots Python synthesizes rather than fields the class declared.
+_SYNTHETIC_SLOTS = frozenset({"__dict__", "__weakref__"})
+
+
+def _slot_fields(event: Any, *, public_only: bool = False) -> dict:
+    """The values of the slots `event`'s classes declare.
+
+    Each class's own declaration is read (not an inherited `__slots__`
+    attribute), so a private `__name` slot is looked up under the name
+    Python mangled it to in THAT class (`_Class__name`) and reported under
+    its declared name. `__dict__` and `__weakref__` are skipped: they are
+    not fields, and a live weak reference is not JSON (bug audit
+    2026-11-14 SDK-04). An unset slot is left out.
+
+    `public_only` skips every slot whose declared name starts with `_`:
+    for an object whose fields live in `__dict__`, those are internal.
+    """
+    fields: dict[str, Any] = {}
+    for cls in type(event).__mro__:
+        declared = cls.__dict__.get("__slots__", ())
+        # `__slots__ = "name"` declares ONE slot; iterating the string
+        # walked it character by character and the event serialized as
+        # `{}` (cubic review of PR #1228).
+        if isinstance(declared, str):
+            declared = (declared,)
+        for slot in declared:
+            if slot in _SYNTHETIC_SLOTS or slot in fields:
+                continue
+            if public_only and slot.startswith("_"):
+                continue
+            attr = slot
+            if slot.startswith("__") and not slot.endswith("__"):
+                owner = cls.__name__.lstrip("_")
+                if owner:  # a name of only underscores is not mangled
+                    attr = f"_{owner}{slot}"
+            try:
+                fields[slot] = getattr(event, attr)
+            except AttributeError:
+                continue
+    return fields
 
 
 def _channel_payload(event: Any) -> dict:
@@ -154,27 +192,40 @@ def _channel_payload(event: Any) -> dict:
     return data
 
 
-def _strip_channel_tag(raw: str) -> str:
-    """Remove the `_channel` routing tag from a raw JSON event.
+def _decode_payload(raw: str) -> Any:
+    """The published payload of a raw channel event.
 
-    Custom `parse=` callables receive payload-only JSON, the same shape
-    the model and default paths hand back. Otherwise a strict Pydantic
-    model (`extra="forbid"`) passed through
-    `parse=lambda raw: Model.model_validate_json(raw)` would reject
-    every event on the channel purely because of routing metadata it
-    never declared.
+    Removes the `_channel` routing tag and then exactly one transport
+    envelope: a scalar or list travels as `{"_value": x}`, and an object
+    whose only key is `_value` is wrapped once more (`_channel_payload`).
+    Every subscribe path (custom `parse=`, `model=`, default) starts from
+    this, so each sees what the publisher passed in.
+    """
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        data.pop(CHANNEL_TAG_KEY, None)
+        if data.keys() == {"_value"}:
+            return data["_value"]
+    return data
+
+
+def _payload_json(raw: str) -> str:
+    """`_decode_payload` re-serialized, for a custom `parse=` callable.
+
+    Custom parsers receive payload-only JSON, the same value the model and
+    default paths hand back. A strict Pydantic model (`extra="forbid"`)
+    passed through `parse=lambda raw: Model.model_validate_json(raw)` would
+    otherwise reject every event on the channel for routing metadata it
+    never declared, and `parse=json.loads` would see the `{"_value": x}`
+    envelope instead of a published scalar (bug audit 2026-11-14 SDK-03).
 
     The substring guard keeps the common case to one scan instead of a
-    parse/re-serialize round trip. Any standard JSON serializer writes
-    the key literally, so a miss means the key is genuinely absent.
+    parse/re-serialize round trip. Any standard JSON serializer writes the
+    keys literally, so a miss means neither is present.
     """
-    if f'"{CHANNEL_TAG_KEY}"' not in raw:
+    if f'"{CHANNEL_TAG_KEY}"' not in raw and '"_value"' not in raw:
         return raw
-    data = json.loads(raw)
-    if not isinstance(data, dict) or CHANNEL_TAG_KEY not in data:
-        return raw
-    data.pop(CHANNEL_TAG_KEY)
-    return json.dumps(data)
+    return json.dumps(_decode_payload(raw))
 
 
 class TypedChannel(Generic[T]):
@@ -266,27 +317,19 @@ class TypedChannel(Generic[T]):
 
             def parse_fn(raw: str) -> T:
                 # Payload-only JSON, matching the model and default
-                # paths below. A custom parser used to be the one path
-                # that still saw `_channel`, so a strict Pydantic model
-                # rejected every event on the channel.
-                return user_parse(_strip_channel_tag(raw))
+                # paths below: no `_channel` tag, no transport envelope.
+                return user_parse(_payload_json(raw))
         elif self._model is not None:
             model = self._model
 
             def parse_fn(raw: str) -> T:
-                data = json.loads(raw)
-                data.pop(CHANNEL_TAG_KEY, None)
-                return model(**data)  # type: ignore[return-value]
+                return model(**_decode_payload(raw))  # type: ignore[return-value]
         else:
 
             def parse_fn(raw: str) -> T:
-                data = json.loads(raw)
-                data.pop(CHANNEL_TAG_KEY, None)
                 # A scalar / list event travels as {"_value": x}
                 # (`_to_dict`); hand back x, as the TS SDK does.
-                if isinstance(data, dict) and data.keys() == {"_value"}:
-                    return data["_value"]  # type: ignore[no-any-return]
-                return data  # type: ignore[return-value]
+                return _decode_payload(raw)  # type: ignore[no-any-return]
 
         return TypedEventStream(self._bus, parse_fn, merged)
 

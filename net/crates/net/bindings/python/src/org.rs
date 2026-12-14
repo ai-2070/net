@@ -556,6 +556,10 @@ pub struct PyAsyncOrgClient {
     /// The mesh's node — the task-cancel bridge reserves and fires cancel
     /// tokens on it (`await_with_cancel`).
     node: Arc<::net::adapter::net::MeshNode>,
+    /// The mesh's runtime, handed to every stream this client opens so the
+    /// mesh reactor outlives the client and the `NetMesh` (bug audit
+    /// 2026-11-14 BIND-01).
+    runtime: Arc<GuardedRuntime>,
 }
 
 #[pymethods]
@@ -579,6 +583,7 @@ impl PyAsyncOrgClient {
         Ok(Self {
             inner: ArcSwapOption::from_pointee(client),
             node,
+            runtime: mesh.runtime_arc(),
         })
     }
 
@@ -606,12 +611,15 @@ impl PyAsyncOrgClient {
         })?;
         let body = bytes::Bytes::copy_from_slice(request.as_bytes());
         let node = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| async move {
             let stream = client
                 .call_streaming_bytes_deadline(&service, body, deadline_ms, token)
                 .await
                 .map_err(org_err_to_py)?;
-            Ok::<_, PyErr>(PyAsyncRpcStream::from_org_stream(stream, node, token))
+            Ok::<_, PyErr>(PyAsyncRpcStream::from_org_stream(
+                stream, node, runtime, token,
+            ))
         })
     }
 
@@ -632,12 +640,15 @@ impl PyAsyncOrgClient {
             OrgCredentialsError::new_err("org:credentials:closed: this OrgClient has been closed")
         })?;
         let node = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| async move {
             let call = client
                 .call_client_stream_bytes_deadline(&service, deadline_ms, token)
                 .await
                 .map_err(org_err_to_py)?;
-            Ok::<_, PyErr>(PyAsyncClientStreamCall::from_org_stream(call, node, token))
+            Ok::<_, PyErr>(PyAsyncClientStreamCall::from_org_stream(
+                call, node, runtime, token,
+            ))
         })
     }
 
@@ -659,12 +670,15 @@ impl PyAsyncOrgClient {
             OrgCredentialsError::new_err("org:credentials:closed: this OrgClient has been closed")
         })?;
         let node = self.node.clone();
+        let runtime = self.runtime.clone();
         crate::async_bridge::await_with_cancel(py, &self.node, move |token| async move {
             let call = client
                 .call_duplex_bytes_deadline(&service, deadline_ms, token)
                 .await
                 .map_err(org_err_to_py)?;
-            Ok::<_, PyErr>(PyAsyncDuplexCall::from_org_stream(call, node, token))
+            Ok::<_, PyErr>(PyAsyncDuplexCall::from_org_stream(
+                call, node, runtime, token,
+            ))
         })
     }
 

@@ -15,6 +15,7 @@ package net
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -91,5 +92,65 @@ func TestLiveOrgStreamTeardownWakesAParkedRecv(t *testing.T) {
 				t.Fatalf("Recv after ctx cancel = %v, want context.Canceled", again)
 			}
 		})
+	}
+}
+
+// Code review on PR #1599: OrgClient.Close put off freeing the native
+// client until every stream it opened let go of its cancel lease. Freeing
+// the client is what releases its consumer-audience lease, so a stream left
+// open kept the node's ingest authority for the client's grants alive past
+// Close, until a finalizer happened to run. The streams now lease a
+// canceller of their own, and Close frees the client at once.
+func TestLiveOrgClientCloseFreesTheClientWhileAStreamIsOpen(t *testing.T) {
+	skipIfNotEnabled(t)
+	p := setupGrantedLive(t)
+
+	release := make(chan struct{})
+	defer close(release)
+	serve, err := ServeOrgStreamingBytes(p.provider, p.service, OrgAccessGranted,
+		func(c OrgCaller, _ []byte, _ *ResponseSinkSend) error {
+			p.facts.record(c)
+			<-release // never sends a chunk while the test runs
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("ServeOrgStreamingBytes: %v", err)
+	}
+	defer serve.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stream *RpcStream
+	convergeOrgCall(t, 60*time.Second, func() error {
+		var err error
+		stream, err = p.client.CallStreaming(ctx, p.service, []byte("x"))
+		return err
+	})
+	defer stream.Close()
+
+	recvDone := make(chan error, 1)
+	go func() {
+		_, err := stream.Recv()
+		recvDone <- err
+	}()
+	time.Sleep(300 * time.Millisecond) // let Recv park in native code
+
+	var freed atomic.Bool
+	orgClientFreedHook = func() { freed.Store(true) }
+	defer func() { orgClientFreedHook = nil }()
+	p.client.Close()
+	if !freed.Load() {
+		t.Fatal("OrgClient.Close left the native client (and its consumer-audience lease) alive while a stream it opened was open")
+	}
+
+	// The stream outlives its client and can still wake its parked Recv.
+	stream.Close()
+	select {
+	case err := <-recvDone:
+		if err == nil {
+			t.Fatal("Recv returned a chunk from a silent provider")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("parked org stream Recv was not woken by Close after its client closed")
 	}
 }

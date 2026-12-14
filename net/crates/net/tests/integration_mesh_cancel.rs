@@ -866,3 +866,193 @@ async fn shutdown_wakes_a_parked_accept() {
         .expect("an accept on a shut-down node returns at once");
     assert!(late.is_err());
 }
+
+// =====================================================================
+// Bug audit 2026-11-14 CANCEL-02: a registered token is released on
+// every exit, not only when the call resolves.
+// =====================================================================
+
+/// A unary call dropped by an outer timeout after it registered its token
+/// used to leave the entry behind for the mesh's lifetime: the release ran
+/// only after the internal `select!` finished, and GC keeps every entry with
+/// a registered `Notify`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unary_call_dropped_by_an_outer_timeout_releases_its_token() {
+    let (a, b, _serving) = build_pair().await;
+    let target = b.node_id();
+    let token = a.reserve_cancel_token();
+    let opts = CallOptions {
+        cancel_token: Some(token),
+        ..CallOptions::default()
+    };
+    // Boxed so `drop(call)` drops the future itself, not a pinned borrow.
+    let mut call = Box::pin(a.call(target, "silent.svc", Bytes::from_static(b"req"), opts));
+    // Drive the call until it is parked mid-flight with its token registered.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while a.cancel_registry_len() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the call never registered its token"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut call)
+                .await
+                .is_err(),
+            "a call to a silent handler must stay parked"
+        );
+    }
+    drop(call);
+    assert_eq!(
+        a.cancel_registry_len(),
+        0,
+        "dropping the call future must release its token"
+    );
+}
+
+/// A streaming constructor dropped while its setup waits on a silent peer
+/// used to strand the entry `until_cancelled` registered: only the cancel arm
+/// released it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streaming_constructor_dropped_mid_setup_releases_its_token() {
+    use net::adapter::Adapter;
+    let (a, b, _serving) = build_pair().await;
+    let target = b.node_id();
+    b.shutdown().await.expect("silence the peer");
+    for shape in 0..3 {
+        let token = a.reserve_cancel_token();
+        let opts = CallOptions {
+            cancel_token: Some(token),
+            ..CallOptions::default()
+        };
+        let setup = async {
+            match shape {
+                0 => a
+                    .call_streaming(target, "never.stream", Bytes::from_static(b"x"), opts)
+                    .await
+                    .map(|_| ()),
+                1 => a
+                    .call_client_stream(target, "never.cs", opts)
+                    .await
+                    .map(|_| ()),
+                _ => a.call_duplex(target, "never.dx", opts).await.map(|_| ()),
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_millis(300), setup).await;
+        assert!(
+            r.is_err(),
+            "shape {shape}: setup against a silent peer parks"
+        );
+        assert_eq!(
+            a.cancel_registry_len(),
+            0,
+            "shape {shape}: a dropped constructor must release its token"
+        );
+    }
+}
+
+// =====================================================================
+// Bug audit 2026-11-14 CANCEL-01: a unary call owns its cancellation from
+// before the REQUEST is published.
+// =====================================================================
+
+/// Counts the calls that reach it.
+struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl RpcHandler for Counting {
+    async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: Vec::new(),
+            body: Bytes::from_static(b"ok"),
+        })
+    }
+}
+
+/// The documented promise: a token cancelled before the call returns
+/// `Cancelled` without publishing the REQUEST. Unary setup used to check the
+/// token only after the publish, so the provider still ran the handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pre_cancelled_unary_call_never_reaches_the_provider() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (a, b, _serving) = build_pair().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let _count = b
+        .serve_rpc("count.svc", Arc::new(Counting(hits.clone())))
+        .expect("serve count.svc");
+    let target = b.node_id();
+
+    // A plain call first: the route and reply subscription exist, so the
+    // cancelled call below has nothing to wait for before its publish.
+    a.call(
+        target,
+        "count.svc",
+        Bytes::from_static(b"req"),
+        CallOptions::default(),
+    )
+    .await
+    .expect("control call");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let token = a.reserve_cancel_token();
+    a.cancel(token);
+    let opts = CallOptions {
+        cancel_token: Some(token),
+        ..CallOptions::default()
+    };
+    let result = a
+        .call(target, "count.svc", Bytes::from_static(b"req"), opts)
+        .await;
+    assert!(matches!(result, Err(RpcError::Cancelled)), "{result:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a pre-cancelled call must not publish its REQUEST"
+    );
+    assert_eq!(a.cancel_registry_len(), 0);
+}
+
+/// A cancel while the first reply subscription waits on a silent peer used
+/// to wait out the subscription; unary now races it, as streaming does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_ends_a_unary_call_waiting_on_its_reply_subscription() {
+    use net::adapter::Adapter;
+    let (a, b, _serving) = build_pair().await;
+    let target = b.node_id();
+    b.shutdown().await.expect("silence the peer");
+
+    let token = a.reserve_cancel_token();
+    let opts = CallOptions {
+        cancel_token: Some(token),
+        ..CallOptions::default()
+    };
+    let a2 = a.clone();
+    let call = tokio::spawn(async move {
+        a2.call(
+            target,
+            "never.subscribed.svc",
+            Bytes::from_static(b"x"),
+            opts,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !call.is_finished(),
+        "the subscription to a silent peer parks"
+    );
+    let started = std::time::Instant::now();
+    a.cancel(token);
+    let result = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("the call must return promptly after cancel")
+        .expect("spawn task panicked");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(result, Err(RpcError::Cancelled)), "{result:?}");
+}
