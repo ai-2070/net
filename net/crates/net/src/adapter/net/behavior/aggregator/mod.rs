@@ -41,6 +41,7 @@ pub use query_v2::{
 };
 pub use registry::{
     AggregatorGroupEntry, AggregatorRegistry, AggregatorRegistryError, EntrySnapshot,
+    MutationPermit,
 };
 pub use registry_client::{RegistryClient, RegistryClientError, DEFAULT_REGISTRY_DEADLINE};
 pub use registry_service::{

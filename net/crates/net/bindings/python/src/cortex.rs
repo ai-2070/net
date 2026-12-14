@@ -24,6 +24,10 @@ use ::net::adapter::net::cortex::tasks::{
     OrderBy as InnerTasksOrderBy, Task as InnerTask, TaskStatus as InnerTaskStatus,
     TasksAdapter as InnerTasksAdapter,
 };
+use ::net::adapter::net::cortex::view::{
+    ViewAdapter as InnerViewAdapter, ViewConfig as InnerViewConfig,
+    ViewListOptions as InnerViewListOptions,
+};
 use ::net::adapter::net::cortex::workflow::{
     fan_out, try_join, Action as InnerWfAction, Join as InnerJoin, ShardGroup as InnerShardGroup,
     StatusCounts as InnerStatusCounts, TaskState as InnerWfTaskState,
@@ -1143,7 +1147,7 @@ impl PyRedexTailIter {
                     return TailNext::End;
                 }
 
-                tokio::select! {
+                let out = tokio::select! {
                     biased;
                     _ = shutdown_fut => {
                         *guard = None;
@@ -1164,7 +1168,13 @@ impl PyRedexTailIter {
                             TailNext::End
                         }
                     }
+                };
+                // A `close()` that raced this read could not take the lock to
+                // drop the stream; do it here, or a retained iterator keeps it.
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    *guard = None;
                 }
+                out
             })
         });
         match outcome {
@@ -1179,6 +1189,13 @@ impl PyRedexTailIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core watch behind
+        // it) alive. Drop it now; a pending read holds the lock and clears it
+        // itself once it sees the shutdown.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 }
 
@@ -1389,6 +1406,11 @@ impl PyAsyncRedexTailIter {
                     }
                 }
             };
+            // A `close()` that raced this read could not take the lock to
+            // drop the stream; do it here, or a retained iterator keeps it.
+            if inner.is_shutdown.load(Ordering::Acquire) {
+                *guard = None;
+            }
             drop(guard);
             anext_guard.armed = false;
             match outcome {
@@ -1402,6 +1424,13 @@ impl PyAsyncRedexTailIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core watch behind
+        // it) alive. Drop it now; a pending read holds the lock and clears it
+        // itself once it sees the shutdown.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1913,7 +1942,7 @@ impl PyTaskWatchIter {
                     return None;
                 }
 
-                tokio::select! {
+                let out = tokio::select! {
                     biased;
                     _ = shutdown_fut => {
                         *guard = None;
@@ -1926,7 +1955,13 @@ impl PyTaskWatchIter {
                             None
                         }
                     }
+                };
+                // A `close()` that raced this read could not take the lock to
+                // drop the stream; do it here, or a retained iterator keeps it.
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    *guard = None;
                 }
+                out
             })
         });
         match result {
@@ -1940,6 +1975,13 @@ impl PyTaskWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core watch behind
+        // it) alive. Drop it now; a pending read holds the lock and clears it
+        // itself once it sees the shutdown.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 }
 
@@ -2501,7 +2543,7 @@ impl PyMemoryWatchIter {
                     return None;
                 }
 
-                tokio::select! {
+                let out = tokio::select! {
                     biased;
                     _ = shutdown_fut => {
                         *guard = None;
@@ -2514,7 +2556,13 @@ impl PyMemoryWatchIter {
                             None
                         }
                     }
+                };
+                // A `close()` that raced this read could not take the lock to
+                // drop the stream; do it here, or a retained iterator keeps it.
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    *guard = None;
                 }
+                out
             })
         });
         match result {
@@ -2526,6 +2574,13 @@ impl PyMemoryWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core watch behind
+        // it) alive. Drop it now; a pending read holds the lock and clears it
+        // itself once it sees the shutdown.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 }
 
@@ -3146,6 +3201,11 @@ impl PyAsyncMemoryWatchIter {
                     }
                 }
             };
+            // A `close()` that raced this read could not take the lock to
+            // drop the stream; do it here, or a retained iterator keeps it.
+            if inner.is_shutdown.load(Ordering::Acquire) {
+                *guard = None;
+            }
             drop(guard);
             anext_guard.armed = false;
             match next {
@@ -3163,6 +3223,13 @@ impl PyAsyncMemoryWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core watch behind
+        // it) alive. Drop it now; a pending read holds the lock and clears it
+        // itself once it sees the shutdown.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 
     /// Async alias for :meth:`close` so users can write
@@ -3526,6 +3593,11 @@ impl PyAsyncTaskWatchIter {
                     }
                 }
             };
+            // A `close()` that raced this read could not take the lock to
+            // drop the stream; do it here, or a retained iterator keeps it.
+            if inner.is_shutdown.load(Ordering::Acquire) {
+                *guard = None;
+            }
             drop(guard);
             anext_guard.armed = false;
             match next {
@@ -3541,6 +3613,13 @@ impl PyAsyncTaskWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core watch behind
+        // it) alive. Drop it now; a pending read holds the lock and clears it
+        // itself once it sees the shutdown.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -3663,6 +3742,11 @@ impl PyAsyncToolWatchIter {
                     }
                 }
             };
+            // A `close()` that raced this read could not take the lock to
+            // drop the stream; do it here, or a retained iterator keeps it.
+            if inner.is_shutdown.load(Ordering::Acquire) {
+                *guard = None;
+            }
             drop(guard);
             anext_guard.armed = false;
             match next {
@@ -3697,6 +3781,13 @@ impl PyAsyncToolWatchIter {
     fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core watch behind
+        // it) alive. Drop it now; a pending read holds the lock and clears it
+        // itself once it sees the shutdown.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 
     /// Async alias for :meth:`close` so users can write
@@ -4201,5 +4292,419 @@ impl PyTriggerEngine {
     /// Total armed (not-yet-fired) triggers.
     fn armed_count(&self) -> usize {
         self.engine.lock().armed_count()
+    }
+}
+
+// =========================================================================
+// Views — a keyed read model described as data
+// =========================================================================
+
+type ViewRowStream = BoxStream<'static, Option<serde_json::Value>>;
+
+struct ViewWatchIterInner {
+    stream: TokioMutex<Option<ViewRowStream>>,
+    shutdown: Notify,
+    is_shutdown: AtomicBool,
+}
+
+/// JSON text -> Python object, through the standard `json` module so
+/// integers keep their full precision.
+fn view_json_loads<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {
+    py.import("json")?.call_method1("loads", (text,))
+}
+
+/// A row key from Python: `None` (a view without a key), one string,
+/// or a sequence of strings.
+fn view_key(key: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
+    match key {
+        None => Ok(Vec::new()),
+        Some(k) if k.is_none() => Ok(Vec::new()),
+        Some(k) => match k.extract::<String>() {
+            Ok(one) => Ok(vec![one]),
+            Err(_) => k.extract::<Vec<String>>().map_err(|_| {
+                PyValueError::new_err("a view key is a string or a sequence of strings")
+            }),
+        },
+    }
+}
+
+/// A view config from Python: JSON text, or anything `json.dumps`
+/// accepts (normally a dict).
+fn view_config(config: &Bound<'_, PyAny>) -> PyResult<InnerViewConfig> {
+    let text = match config.extract::<String>() {
+        Ok(text) => text,
+        Err(_) => config
+            .py()
+            .import("json")?
+            .call_method1("dumps", (config,))?
+            .extract::<String>()?,
+    };
+    InnerViewConfig::from_json(&text)
+        .map_err(|e| CortexError::new_err(format!("ViewAdapter config: {e}")))
+}
+
+fn view_channel(channel: &str) -> PyResult<ChannelName> {
+    ChannelName::new(channel).map_err(|e| CortexError::new_err(format!("ViewAdapter channel: {e}")))
+}
+
+/// Sync Python iterator over one row of a view. Yields the row (a
+/// ``dict``) or ``None`` when the row is absent or was deleted.
+#[pyclass(name = "ViewWatchIter")]
+pub struct PyViewWatchIter {
+    inner: Arc<ViewWatchIterInner>,
+    runtime: Arc<GuardedRuntime>,
+}
+
+#[pymethods]
+impl PyViewWatchIter {
+    fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let inner = self.inner.clone();
+        let runtime = self.runtime.clone();
+        let result = py.detach(move || {
+            runtime.block_on(async move {
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    return None;
+                }
+                let mut guard = inner.stream.lock().await;
+                let stream = guard.as_mut()?;
+
+                let shutdown_fut = inner.shutdown.notified();
+                tokio::pin!(shutdown_fut);
+                shutdown_fut.as_mut().enable();
+
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    *guard = None;
+                    return None;
+                }
+
+                let out = tokio::select! {
+                    biased;
+                    _ = shutdown_fut => {
+                        *guard = None;
+                        None
+                    }
+                    msg = stream.next() => {
+                        if msg.is_none() {
+                            *guard = None;
+                        }
+                        msg
+                    }
+                };
+                // A `close()` that raced this read could not take the lock to
+                // drop the stream; do it here, or a retained iterator keeps it.
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    *guard = None;
+                }
+                out
+            })
+        });
+        match result {
+            // `Some(None)` from a `__next__` is the value `None`, not
+            // the end of iteration: pyo3 ends it only on the error.
+            Some(Some(row)) => Ok(Some(view_json_loads(py, &row.to_string())?)),
+            Some(None) => Ok(Some(py.None().into_bound(py))),
+            None => Err(PyStopIteration::new_err(())),
+        }
+    }
+
+    fn close(&self) {
+        self.inner.is_shutdown.store(true, Ordering::Release);
+        self.inner.shutdown.notify_waiters();
+        // With no `next` in flight nothing would observe the shutdown,
+        // and a retained iterator would keep the stream (and the core
+        // task behind it) alive. Drop it now; a pending `next` holds
+        // the lock and drops it itself when the shutdown wakes it.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
+    }
+}
+
+/// A keyed view over a channel of JSON events, described by a config
+/// and folded in Rust. No Python code runs inside the fold.
+///
+/// ```python
+/// orders = ViewAdapter.open(redex, "app/orders", origin_hash, {
+///     "key": "/order",
+///     "fields": {
+///         "status": {"op": "last", "path": "/status"},
+///         "total": {"op": "sum", "path": "/amount"},
+///     },
+/// })
+/// seq = orders.ingest({"order": "o1", "status": "placed", "amount": 40})
+/// orders.wait_for_token(orders.token(seq))
+/// orders.get("o1")  # {'status': 'placed', 'total': 40}
+/// ```
+#[pyclass(name = "ViewAdapter", from_py_object)]
+#[derive(Clone)]
+pub struct PyViewAdapter {
+    inner: Arc<InnerViewAdapter>,
+    runtime: Arc<GuardedRuntime>,
+}
+
+#[pymethods]
+impl PyViewAdapter {
+    /// Open a view on `channel`, replaying its history. Returns once
+    /// the view has caught up. `config` is a dict or JSON text;
+    /// raises `CortexError` if it is not a valid view config.
+    #[staticmethod]
+    #[pyo3(signature = (redex, channel, origin_hash, config, persistent = false))]
+    fn open(
+        py: Python<'_>,
+        redex: &PyRedex,
+        channel: &str,
+        origin_hash: u64,
+        config: &Bound<'_, PyAny>,
+        persistent: bool,
+    ) -> PyResult<Self> {
+        let config = view_config(config)?;
+        let channel = view_channel(channel)?;
+        let runtime = make_runtime()?;
+        let redex_inner = redex.inner.clone();
+        let cfg = cfg_from_persistent(persistent);
+        let runtime_for_block = runtime.clone();
+        let inner = py
+            .detach(move || {
+                runtime_for_block.block_on(async move {
+                    InnerViewAdapter::open_with_config(
+                        &redex_inner,
+                        &channel,
+                        origin_hash,
+                        config,
+                        cfg,
+                    )
+                    .await
+                })
+            })
+            .map_err(|e| CortexError::new_err(format!("ViewAdapter open failed: {e}")))?;
+        Ok(Self {
+            inner: Arc::new(inner),
+            runtime,
+        })
+    }
+
+    /// Open from a `snapshot()` of the same channel, taken under the
+    /// same config. A different config raises `CortexError`.
+    #[staticmethod]
+    #[pyo3(signature = (redex, channel, origin_hash, config, state_bytes, last_seq = None, persistent = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn open_from_snapshot(
+        py: Python<'_>,
+        redex: &PyRedex,
+        channel: &str,
+        origin_hash: u64,
+        config: &Bound<'_, PyAny>,
+        state_bytes: &[u8],
+        last_seq: Option<u64>,
+        persistent: bool,
+    ) -> PyResult<Self> {
+        let config = view_config(config)?;
+        let channel = view_channel(channel)?;
+        let runtime = make_runtime()?;
+        let redex_inner = redex.inner.clone();
+        let cfg = cfg_from_persistent(persistent);
+        let bytes = state_bytes.to_vec();
+        let runtime_for_block = runtime.clone();
+        let inner = py
+            .detach(move || {
+                runtime_for_block.block_on(async move {
+                    InnerViewAdapter::open_from_snapshot(
+                        &redex_inner,
+                        &channel,
+                        origin_hash,
+                        config,
+                        cfg,
+                        &bytes,
+                        last_seq,
+                    )
+                    .await
+                })
+            })
+            .map_err(|e| {
+                CortexError::new_err(format!("ViewAdapter open_from_snapshot failed: {e}"))
+            })?;
+        Ok(Self {
+            inner: Arc::new(inner),
+            runtime,
+        })
+    }
+
+    /// Append one event: anything `json.dumps` accepts. Returns its
+    /// sequence.
+    fn ingest(&self, event: &Bound<'_, PyAny>) -> PyResult<u64> {
+        let text: String = event
+            .py()
+            .import("json")?
+            .call_method1("dumps", (event,))?
+            .extract()?;
+        self.inner
+            .ingest_json(&text)
+            .map_err(|e| CortexError::new_err(format!("ingest failed: {e}")))
+    }
+
+    /// Append one event given as JSON text.
+    fn ingest_json(&self, payload: &str) -> PyResult<u64> {
+        self.inner
+            .ingest_json(payload)
+            .map_err(|e| CortexError::new_err(format!("ingest failed: {e}")))
+    }
+
+    /// The row at `key` as a dict, or `None`. `key` is a string, a
+    /// sequence of strings for a composite key, or omitted for a view
+    /// without a key.
+    #[pyo3(signature = (key = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self.inner.get(&view_key(key)?) {
+            Some(row) => Ok(Some(view_json_loads(py, &row.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Rows in key order as `(key, row)` pairs. `prefix` keeps rows
+    /// whose key starts with those components; `after` resumes
+    /// strictly after a key; `limit` caps the count.
+    #[pyo3(signature = (*, prefix = None, after = None, limit = None))]
+    fn list<'py>(
+        &self,
+        py: Python<'py>,
+        prefix: Option<&Bound<'py, PyAny>>,
+        after: Option<&Bound<'py, PyAny>>,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<(Vec<String>, Bound<'py, PyAny>)>> {
+        let options = InnerViewListOptions {
+            prefix: view_key(prefix)?,
+            after: match after {
+                Some(a) if !a.is_none() => Some(view_key(Some(a))?),
+                _ => None,
+            },
+            limit,
+        };
+        self.inner
+            .list(&options)
+            .into_iter()
+            .map(|r| Ok((r.key, view_json_loads(py, &r.row.to_string())?)))
+            .collect()
+    }
+
+    /// Number of rows.
+    fn count(&self) -> usize {
+        self.inner.count()
+    }
+
+    /// The view's error counters, as a dict: `applied` (events that
+    /// matched and resolved a key, whether or not they changed a field),
+    /// `payload_errors`, `key_errors`, `type_errors`,
+    /// `overflow_errors`, `cap_drops`, `last_error_seq`.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let s = self.inner.stats();
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("applied", s.applied)?;
+        d.set_item("payload_errors", s.payload_errors)?;
+        d.set_item("key_errors", s.key_errors)?;
+        d.set_item("type_errors", s.type_errors)?;
+        d.set_item("overflow_errors", s.overflow_errors)?;
+        d.set_item("cap_drops", s.cap_drops)?;
+        d.set_item("last_error_seq", s.last_error_seq)?;
+        Ok(d)
+    }
+
+    /// The config in canonical form: defaults filled in, keys sorted.
+    fn config_json(&self) -> String {
+        self.inner.config().canonical_json()
+    }
+
+    /// Follow one row. The first item is the row as it is now.
+    #[pyo3(signature = (key = None))]
+    fn watch(&self, py: Python<'_>, key: Option<&Bound<'_, PyAny>>) -> PyResult<PyViewWatchIter> {
+        let key = view_key(key)?;
+        let inner = self.inner.clone();
+        let runtime = self.runtime.clone();
+        // `watch` spawns a task, so it has to run inside the runtime.
+        let stream: ViewRowStream =
+            py.detach(move || runtime.block_on(async move { inner.watch(&key).boxed() }));
+        Ok(PyViewWatchIter {
+            inner: Arc::new(ViewWatchIterInner {
+                stream: TokioMutex::new(Some(stream)),
+                shutdown: Notify::new(),
+                is_shutdown: AtomicBool::new(false),
+            }),
+            runtime: self.runtime.clone(),
+        })
+    }
+
+    /// Capture state and log position for `open_from_snapshot`.
+    fn snapshot(&self) -> PyResult<(Vec<u8>, Option<u64>)> {
+        self.inner
+            .snapshot()
+            .map_err(|e| CortexError::new_err(format!("snapshot failed: {e}")))
+    }
+
+    fn wait_for_seq(&self, py: Python<'_>, seq: u64) -> PyResult<()> {
+        let inner = self.inner.clone();
+        let runtime = self.runtime.clone();
+        py.detach(|| {
+            runtime
+                .block_on(async move { inner.wait_for_seq(seq).await })
+                .map_err(|folded| {
+                    CortexError::new_err(format!(
+                        "wait_for_seq: fold task stopped; folded_through={folded:?}"
+                    ))
+                })
+        })
+    }
+
+    /// Hash of this view's channel: the ``channel_hash`` of its tokens.
+    fn channel_hash(&self) -> u64 {
+        self.inner.channel_hash()
+    }
+
+    /// The ``WriteToken`` naming the write that returned ``seq``.
+    fn token(&self, seq: u64) -> PyWriteToken {
+        PyWriteToken {
+            inner: self.inner.token(seq),
+        }
+    }
+
+    /// Read-your-writes wait: returns once the write `token` names is
+    /// visible to `get` / `list`. Raises `CortexError` on timeout or
+    /// for a token from another origin or channel.
+    #[pyo3(signature = (token, deadline_ms = 1000))]
+    fn wait_for_token(
+        &self,
+        py: Python<'_>,
+        token: &PyWriteToken,
+        deadline_ms: u64,
+    ) -> PyResult<()> {
+        let inner = self.inner.clone();
+        let inner_token = token.as_inner();
+        let runtime = self.runtime.clone();
+        py.detach(|| {
+            runtime.block_on(async move {
+                inner
+                    .wait_for_token(inner_token, std::time::Duration::from_millis(deadline_ms))
+                    .await
+            })
+        })
+        .map_err(map_wait_for_token_err)
+    }
+
+    fn close(&self) -> PyResult<()> {
+        self.inner
+            .close()
+            .map_err(|e| CortexError::new_err(format!("close failed: {e}")))
+    }
+
+    /// True while the fold is running: False after `close()`, or
+    /// after `"on_error": "stop"` halted it.
+    fn is_running(&self) -> bool {
+        self.inner.is_running()
     }
 }

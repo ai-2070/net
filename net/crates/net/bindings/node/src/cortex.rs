@@ -31,6 +31,10 @@ use ::net::adapter::net::cortex::tasks::{
     OrderBy as InnerTasksOrderBy, Task as InnerTask, TaskStatus as InnerTaskStatus,
     TasksAdapter as InnerTasksAdapter,
 };
+use ::net::adapter::net::cortex::view::{
+    ViewAdapter as InnerViewAdapter, ViewConfig as InnerViewConfig,
+    ViewListOptions as InnerViewListOptions,
+};
 use ::net::adapter::net::cortex::workflow::{
     fan_out, try_join, Action as InnerWfAction, Join as InnerJoin, ShardGroup as InnerShardGroup,
     StatusCounts as InnerStatusCounts, TaskState as InnerWfTaskState,
@@ -1152,7 +1156,7 @@ impl RedexTailIter {
             return Ok(None);
         }
 
-        tokio::select! {
+        let out = tokio::select! {
             biased;
             _ = shutdown_fut => {
                 *guard = None;
@@ -1176,7 +1180,13 @@ impl RedexTailIter {
                     Ok(None)
                 }
             }
+        };
+        // A `close()` that raced this read could not take the lock to
+        // drop the stream; do it here, or a retained iterator keeps it.
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            *guard = None;
         }
+        out
     }
 
     /// Terminate the iterator. Idempotent.
@@ -1184,6 +1194,13 @@ impl RedexTailIter {
     pub fn close(&self) {
         self.inner.is_shutdown.store(true, Ordering::Release);
         self.inner.shutdown.notify_waiters();
+        // With no read in flight nothing would observe the shutdown, and a
+        // retained iterator would keep the stream (and the core task behind
+        // it) alive. Drop it now; a read in flight holds the lock and drops
+        // it itself when it returns.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
     }
 }
 
@@ -1683,7 +1700,7 @@ async fn task_watch_next(inner: &Arc<TaskWatchIterInner>) -> Option<Vec<Task>> {
         return None;
     }
 
-    tokio::select! {
+    let out = tokio::select! {
         biased;
         _ = shutdown_fut => {
             *guard = None;
@@ -1696,12 +1713,25 @@ async fn task_watch_next(inner: &Arc<TaskWatchIterInner>) -> Option<Vec<Task>> {
                 None
             }
         }
+    };
+    // A `close()` that raced this read could not take the lock to
+    // drop the stream; do it here, or a retained iterator keeps it.
+    if inner.is_shutdown.load(Ordering::Acquire) {
+        *guard = None;
     }
+    out
 }
 
 fn task_watch_close(inner: &Arc<TaskWatchIterInner>) {
     inner.is_shutdown.store(true, Ordering::Release);
     inner.shutdown.notify_waiters();
+    // With no read in flight nothing would observe the shutdown, and a
+    // retained iterator would keep the stream (and the core task behind
+    // it) alive. Drop it now; a read in flight holds the lock and drops
+    // it itself when it returns.
+    if let Ok(mut stream) = inner.stream.try_lock() {
+        *stream = None;
+    }
 }
 
 // =========================================================================
@@ -1847,7 +1877,7 @@ async fn memory_watch_next(inner: &Arc<MemoryWatchIterInner>) -> Option<Vec<Memo
         return None;
     }
 
-    tokio::select! {
+    let out = tokio::select! {
         biased;
         _ = shutdown_fut => {
             *guard = None;
@@ -1860,12 +1890,25 @@ async fn memory_watch_next(inner: &Arc<MemoryWatchIterInner>) -> Option<Vec<Memo
                 None
             }
         }
+    };
+    // A `close()` that raced this read could not take the lock to
+    // drop the stream; do it here, or a retained iterator keeps it.
+    if inner.is_shutdown.load(Ordering::Acquire) {
+        *guard = None;
     }
+    out
 }
 
 fn memory_watch_close(inner: &Arc<MemoryWatchIterInner>) {
     inner.is_shutdown.store(true, Ordering::Release);
     inner.shutdown.notify_waiters();
+    // With no read in flight nothing would observe the shutdown, and a
+    // retained iterator would keep the stream (and the core task behind
+    // it) alive. Drop it now; a read in flight holds the lock and drops
+    // it itself when it returns.
+    if let Ok(mut stream) = inner.stream.try_lock() {
+        *stream = None;
+    }
 }
 
 /// Typed memories adapter handle.
@@ -2956,5 +2999,339 @@ impl TriggerEngine {
     #[napi]
     pub fn armed_count(&self) -> u32 {
         self.engine.lock().armed_count() as u32
+    }
+}
+
+// =========================================================================
+// Views — a keyed read model described as data
+// =========================================================================
+
+/// One row of a view, with its key.
+#[napi(object)]
+pub struct ViewRowJs {
+    /// One string per key component.
+    pub key: Vec<String>,
+    /// The row as JSON text: an object with one member per field
+    /// that has been written.
+    pub row: String,
+}
+
+/// What a view has counted about events it could not apply.
+#[napi(object)]
+pub struct ViewStatsJs {
+    /// Events that matched the view and resolved a key, whether or not
+    /// they changed a field. A delete counts.
+    pub applied: BigInt,
+    /// Events whose payload was not JSON, or failed its checksum.
+    pub payload_errors: BigInt,
+    /// Events whose key did not resolve to a string or an integer.
+    pub key_errors: BigInt,
+    /// Field updates skipped for a value of the wrong type.
+    pub type_errors: BigInt,
+    /// Field updates skipped because a count or sum would overflow.
+    pub overflow_errors: BigInt,
+    /// Values a full `set` field had no room for.
+    pub cap_drops: BigInt,
+    /// RedEX sequence of the most recent event counted above.
+    pub last_error_seq: Option<BigInt>,
+}
+
+/// One emission of a [`ViewWatchIter`]. Wrapped so that "the row is
+/// absent" (`row: null`) is distinct from "the iterator ended".
+#[napi(object)]
+pub struct ViewWatchEvent {
+    /// The row as JSON text, or `null` if it is absent or was deleted.
+    pub row: Option<String>,
+}
+
+type ViewRowStream = BoxStream<'static, Option<serde_json::Value>>;
+
+struct ViewWatchIterInner {
+    stream: TokioMutex<Option<ViewRowStream>>,
+    shutdown: Notify,
+    is_shutdown: AtomicBool,
+}
+
+/// Async iterator over one row of a view.
+#[napi]
+pub struct ViewWatchIter {
+    inner: Arc<ViewWatchIterInner>,
+}
+
+#[napi]
+impl ViewWatchIter {
+    /// Wait for the row to change. Returns `null` once the iterator
+    /// is closed or the view has closed.
+    #[napi]
+    pub async fn next(&self) -> Option<ViewWatchEvent> {
+        let inner = &self.inner;
+        if inner.is_shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = inner.stream.lock().await;
+        let stream = guard.as_mut()?;
+
+        let shutdown_fut = inner.shutdown.notified();
+        tokio::pin!(shutdown_fut);
+        shutdown_fut.as_mut().enable();
+
+        if inner.is_shutdown.load(Ordering::Acquire) {
+            *guard = None;
+            return None;
+        }
+
+        let out = tokio::select! {
+            biased;
+            _ = shutdown_fut => {
+                *guard = None;
+                None
+            }
+            msg = stream.next() => match msg {
+                Some(row) => Some(ViewWatchEvent { row: row.map(|v| v.to_string()) }),
+                None => {
+                    *guard = None;
+                    None
+                }
+            }
+        };
+        // A `close()` that raced this read could not take the lock to
+        // drop the stream; do it here, or a retained iterator keeps it.
+        if inner.is_shutdown.load(Ordering::Acquire) {
+            *guard = None;
+        }
+        out
+    }
+
+    /// Terminate the iterator early. Idempotent.
+    #[napi]
+    pub fn close(&self) {
+        self.inner.is_shutdown.store(true, Ordering::Release);
+        self.inner.shutdown.notify_waiters();
+        // With no `next` in flight nothing would observe the shutdown,
+        // and a retained iterator would keep the stream (and the core
+        // task behind it) alive. Drop it now; a pending `next` holds
+        // the lock and drops it itself when the shutdown wakes it.
+        if let Ok(mut stream) = self.inner.stream.try_lock() {
+            *stream = None;
+        }
+    }
+}
+
+fn view_channel(channel: &str) -> Result<ChannelName> {
+    ChannelName::new(channel).map_err(|e| cortex_err("ViewAdapter channel", e))
+}
+
+fn view_config(config_json: &str) -> Result<InnerViewConfig> {
+    InnerViewConfig::from_json(config_json).map_err(|e| cortex_err("ViewAdapter config", e))
+}
+
+/// A keyed view over a channel of JSON events. The view is described
+/// by a config (JSON text) and folded in Rust; rows cross this
+/// boundary as JSON text.
+#[napi]
+pub struct ViewAdapter {
+    inner: Arc<InnerViewAdapter>,
+}
+
+#[napi]
+impl ViewAdapter {
+    /// Open a view on `channel`, replaying its history. Resolves once
+    /// the view has caught up with the log. Rejects if `configJson`
+    /// is not a valid view config.
+    #[napi(factory)]
+    pub async fn open(
+        redex: &Redex,
+        channel: String,
+        origin_hash: BigInt,
+        config_json: String,
+        persistent: Option<bool>,
+    ) -> Result<Self> {
+        let inner = InnerViewAdapter::open_with_config(
+            &redex.inner,
+            &view_channel(&channel)?,
+            bigint_u64(origin_hash)?,
+            view_config(&config_json)?,
+            redex_config_from_persistent(persistent),
+        )
+        .await
+        .map_err(|e| cortex_err("ViewAdapter open failed", e))?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Open from a snapshot of the same log, taken under the same
+    /// config. A different config is refused.
+    #[napi(factory)]
+    pub async fn open_from_snapshot(
+        redex: &Redex,
+        channel: String,
+        origin_hash: BigInt,
+        config_json: String,
+        #[napi(ts_arg_type = "Buffer")] state_bytes: crate::common::JsBytes,
+        last_seq: Option<BigInt>,
+        persistent: Option<bool>,
+    ) -> Result<Self> {
+        let last = last_seq.map(bigint_u64).transpose()?;
+        let inner = InnerViewAdapter::open_from_snapshot(
+            &redex.inner,
+            &view_channel(&channel)?,
+            bigint_u64(origin_hash)?,
+            view_config(&config_json)?,
+            redex_config_from_persistent(persistent),
+            state_bytes.as_ref(),
+            last,
+        )
+        .await
+        .map_err(|e| cortex_err("ViewAdapter open_from_snapshot failed", e))?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Append one event, given as JSON text. Returns its sequence.
+    #[napi]
+    pub fn ingest(&self, payload_json: String) -> Result<BigInt> {
+        self.inner
+            .ingest_json(&payload_json)
+            .map(BigInt::from)
+            .map_err(|e| cortex_err("ingest failed", e))
+    }
+
+    /// The row at `key` as JSON text, or `null`.
+    #[napi]
+    pub fn get(&self, key: Vec<String>) -> Option<String> {
+        self.inner.get(&key).map(|v| v.to_string())
+    }
+
+    /// Rows in key order whose key starts with `prefix`, strictly
+    /// after `after`, at most `limit`.
+    #[napi]
+    pub fn list(
+        &self,
+        prefix: Option<Vec<String>>,
+        after: Option<Vec<String>>,
+        limit: Option<u32>,
+    ) -> Vec<ViewRowJs> {
+        self.inner
+            .list(&InnerViewListOptions {
+                prefix: prefix.unwrap_or_default(),
+                after,
+                limit: limit.map(|n| n as usize),
+            })
+            .into_iter()
+            .map(|r| ViewRowJs {
+                key: r.key,
+                row: r.row.to_string(),
+            })
+            .collect()
+    }
+
+    /// Number of rows.
+    #[napi]
+    pub fn count(&self) -> u32 {
+        self.inner.count().min(u32::MAX as usize) as u32
+    }
+
+    /// The view's error counters.
+    #[napi]
+    pub fn stats(&self) -> ViewStatsJs {
+        let s = self.inner.stats();
+        ViewStatsJs {
+            applied: BigInt::from(s.applied),
+            payload_errors: BigInt::from(s.payload_errors),
+            key_errors: BigInt::from(s.key_errors),
+            type_errors: BigInt::from(s.type_errors),
+            overflow_errors: BigInt::from(s.overflow_errors),
+            cap_drops: BigInt::from(s.cap_drops),
+            last_error_seq: s.last_error_seq.map(BigInt::from),
+        }
+    }
+
+    /// The config in canonical form: defaults filled in, keys sorted.
+    #[napi]
+    pub fn config_json(&self) -> String {
+        self.inner.config().canonical_json()
+    }
+
+    /// Follow one row. The first emission is the row as it is now.
+    #[napi]
+    pub async fn watch(&self, key: Vec<String>) -> Result<ViewWatchIter> {
+        let stream: ViewRowStream = self.inner.watch(&key).boxed();
+        Ok(ViewWatchIter {
+            inner: Arc::new(ViewWatchIterInner {
+                stream: TokioMutex::new(Some(stream)),
+                shutdown: Notify::new(),
+                is_shutdown: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Capture state and log position for `openFromSnapshot`.
+    #[napi]
+    pub fn snapshot(&self) -> Result<CortexSnapshot> {
+        let (bytes, last_seq) = self
+            .inner
+            .snapshot()
+            .map_err(|e| cortex_err("snapshot failed", e))?;
+        Ok(CortexSnapshot {
+            state_bytes: Buffer::from(bytes),
+            last_seq: last_seq.map(BigInt::from),
+        })
+    }
+
+    /// Wait until every event through `seq` has been folded. Throws
+    /// if the fold stopped first.
+    #[napi]
+    pub async fn wait_for_seq(&self, seq: BigInt) -> Result<()> {
+        self.inner
+            .wait_for_seq(bigint_u64(seq)?)
+            .await
+            .map_err(|folded| {
+                cortex_err(
+                    "wait_for_seq",
+                    format!("fold task stopped; folded_through={folded:?}"),
+                )
+            })
+    }
+
+    /// Hash of this view's channel: the `channelHash` of its tokens.
+    #[napi]
+    pub fn channel_hash(&self) -> BigInt {
+        BigInt::from(self.inner.channel_hash())
+    }
+
+    /// The token naming the write that returned `seq` on this view.
+    #[napi]
+    pub fn token(&self, seq: BigInt) -> Result<WriteToken> {
+        Ok(WriteToken {
+            inner: self.inner.token(bigint_u64(seq)?),
+        })
+    }
+
+    /// Read-your-writes wait. See `TasksAdapter.waitForToken`.
+    #[napi]
+    pub async fn wait_for_token(&self, token: &WriteToken, deadline_ms: u32) -> Result<()> {
+        self.inner
+            .wait_for_token(
+                token.as_inner(),
+                std::time::Duration::from_millis(deadline_ms as u64),
+            )
+            .await
+            .map_err(wait_for_token_err)
+    }
+
+    /// Close the view. Idempotent.
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        self.inner
+            .close()
+            .map_err(|e| cortex_err("close failed", e))
+    }
+
+    /// True while the fold task is running.
+    #[napi]
+    pub fn is_running(&self) -> bool {
+        self.inner.is_running()
     }
 }

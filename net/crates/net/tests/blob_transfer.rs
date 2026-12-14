@@ -222,3 +222,31 @@ async fn transfer_fetch_chunk_not_found() {
         .expect_err("unheld chunk must error");
     assert!(matches!(err, BlobError::NotFound(_)), "got {err:?}");
 }
+
+/// BLOB-02: a chunk fetch abandoned by its caller (here a timeout shorter
+/// than the transfer's own idle timeout, as discovery's probe is) leaves
+/// no pending transfer behind in the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_chunk_fetch_leaves_no_pending_transfer() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_b, &node_a).await;
+    let a_id = node_a.node_id();
+    // B fetches; A never installs an engine, so it never answers.
+    let redex_b = Arc::new(Redex::new());
+    let adapter_b = Arc::new(MeshBlobAdapter::new("b", redex_b));
+    let engine_b = node_b.serve_blob_transfer(adapter_b);
+
+    let (hash, _) = small_ref(b"nobody serves this");
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(300),
+        node_b.transfer_fetch_chunk(a_id, hash),
+    )
+    .await;
+    assert!(outcome.is_err(), "precondition: the caller gave up first");
+    assert!(
+        engine_b.list_pending().is_empty(),
+        "the abandoned fetch's pending transfer was released: {:?}",
+        engine_b.list_pending().len()
+    );
+}

@@ -86,6 +86,48 @@ __all__ = [
 ]
 
 
+# Declarative views. Imported separately so a wheel built before the
+# view landed still gives the rest of this module.
+try:
+    from net import ViewAdapter, ViewWatchIter  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover
+    pass
+else:
+    __all__ += ["ViewAdapter", "ViewWatchIter", "view_cm"]
+
+    @contextmanager
+    def view_cm(
+        redex: Redex,
+        channel: str,
+        *,
+        origin_hash: int,
+        config: Any,
+        **options: Any,
+    ) -> Iterator[ViewAdapter]:
+        """Open a :class:`ViewAdapter` and close it on scope exit.
+
+        ``config`` is the view description: a dict or JSON text.
+        ``options`` are forwarded to ``ViewAdapter.open`` (today only
+        ``persistent``)::
+
+            with view_cm(redex, "app/orders", origin_hash=me, config={
+                "key": "/order",
+                "fields": {"total": {"op": "sum", "path": "/amount"}},
+            }) as orders:
+                seq = orders.ingest({"order": "o1", "amount": 40})
+                orders.wait_for_token(orders.token(seq))
+                orders.get("o1")  # {'total': 40}
+        """
+        adapter = ViewAdapter.open(redex, channel, origin_hash, config, **options)
+        try:
+            yield adapter
+        finally:
+            try:
+                adapter.close()
+            except CortexError:
+                pass
+
+
 @contextmanager
 def tasks_cm(
     redex: Redex, *, origin_hash: int, **config: Any

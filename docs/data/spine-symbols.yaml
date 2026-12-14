@@ -325,13 +325,17 @@ inline:
       RedexFileConfig, ChannelName, open_from_snapshot, ingest_with_token, wait_for_seq,
       wait_for_token, NetDb, origin, with_tasks, with_memories, build_from_snapshot,
       watch, snapshot_and_watch, create, token, query, find_unique, where_status,
-      order_by, limit, collect, stream, TaskStatus, OrderBy]
+      order_by, limit, collect, stream, TaskStatus, OrderBy, ViewAdapter, ViewConfig,
+      from_json, ingest_json, ViewListOptions]
     typescript: [NetDb, openFromSnapshot, listTasks, watch, snapshotAndWatch, create,
-      waitForSeq, token, waitForToken, TaskStatus, TasksOrderBy]
+      waitForSeq, token, waitForToken, TaskStatus, TasksOrderBy, ViewAdapter,
+      typeErrors, keyErrors]
     python: [NetDb, open_from_snapshot, list_tasks, watch_tasks,
-      snapshot_and_watch_tasks, create, wait_for_seq, token, wait_for_token]
+      snapshot_and_watch_tasks, create, wait_for_seq, token, wait_for_token,
+      ViewAdapter]
     go: [OpenNetDbFromSnapshot, NetDbConfig, TasksFilter, List, SnapshotAndWatch,
-      Create, WaitForSeq, Token, WaitForToken]
+      Create, WaitForSeq, Token, WaitForToken, OpenView, ViewListOptions, TypeErrors,
+      KeyErrors]
   guides/netdb-queries:
     rust: [NetDb, with_tasks, with_memories, build_from_snapshot, NetDbSnapshot, encode,
       decode, watch, snapshot_and_watch, count_where, query, where_status, order_by,

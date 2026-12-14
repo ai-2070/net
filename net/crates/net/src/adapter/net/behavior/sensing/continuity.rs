@@ -304,7 +304,16 @@ impl ObservationCell {
     ///   restarted), so a warm-started NotReady under the new
     ///   generation still projects (pessimism is safe) while a
     ///   warm-started Ready must earn continuity anew.
+    /// - A deadline that has already passed expires the cell FIRST
+    ///   (SENSE-01), exactly as the maintenance tick would have. A
+    ///   cell is only ticked every few seconds while windows can be
+    ///   sub-second, and without this a provisional beat arriving
+    ///   between the deadline and the tick found the cell still
+    ///   Established, kept it so, and the ingress derived a
+    ///   continuity-bearing feed from that state: an upstream relay's
+    ///   flushed cached beat became live continuity downstream.
     pub fn on_admitted_beat(&mut self, now: Instant, beat: DeliveredBeat) {
+        self.expire_if_due(now);
         let crossed_incarnation = self
             .observation
             .is_some_and(|obs| obs.source_incarnation != beat.source_incarnation);
@@ -528,6 +537,47 @@ mod tests {
             Continuity::Expired,
             "the establishment deadline re-anchored to own D × factor",
         );
+    }
+
+    /// SENSE-01: a provisional (non-bearing) beat that arrives after
+    /// the deadline but before any maintenance tick cannot keep an
+    /// Established cell live — the cell expires first, and the beat only
+    /// updates the attested content.
+    #[test]
+    fn a_provisional_beat_past_the_deadline_cannot_keep_continuity() {
+        let t0 = Instant::now();
+        let mut cell = ObservationCell::register(t0, D, K);
+        cell.on_admitted_beat(t0, beat(1, AttestedStatus::Ready, true));
+        assert_eq!(cell.continuity(), Continuity::Established);
+        let deadline = cell.deadline_for_test();
+
+        // Same incarnation and generation, newer sequence, no tick yet.
+        cell.on_admitted_beat(
+            deadline + Duration::from_millis(1),
+            beat(2, AttestedStatus::Ready, false),
+        );
+        assert_eq!(
+            cell.continuity(),
+            Continuity::Expired,
+            "an elapsed deadline expires the cell before a cached beat is applied"
+        );
+        assert_eq!(cell.projected(), ProjectedReadiness::Unknown);
+
+        // Before the deadline the same beat is a content update only.
+        let mut live = ObservationCell::register(t0, D, K);
+        live.on_admitted_beat(t0, beat(1, AttestedStatus::Ready, true));
+        live.on_admitted_beat(
+            live.deadline_for_test() - Duration::from_millis(1),
+            beat(2, AttestedStatus::Ready, false),
+        );
+        assert_eq!(live.continuity(), Continuity::Established);
+
+        // And a live beat after the deadline still re-establishes.
+        cell.on_admitted_beat(
+            deadline + Duration::from_millis(2),
+            beat(3, AttestedStatus::Ready, true),
+        );
+        assert_eq!(cell.continuity(), Continuity::Established);
     }
 
     #[test]

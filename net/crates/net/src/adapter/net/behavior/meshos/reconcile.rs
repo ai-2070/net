@@ -108,6 +108,15 @@ fn diff_daemons(
     now: Instant,
     out: &mut Vec<MeshOsAction>,
 ) {
+    // BUG_AUDIT_2026_11_14 MOS-07: while this node is draining, in
+    // maintenance, or stuck in a failed drain, no daemon is started
+    // here. Maintenance does not change the desired intent, so a daemon
+    // with `Run` intent that exited after `DrainStart` was started again
+    // on the next pass, undoing the drain. Starts resume once the node
+    // leaves maintenance (`ExitingMaintenance`, whose move to
+    // `Recovery` waits for the daemons to be running again). Stops are
+    // unaffected.
+    let holding_starts = actual.local_maintenance.holds_daemon_starts();
     for (daemon, intent) in &desired.desired_daemons {
         // Node-pin gate (forced placement, MeshOS ↔ Scheduler
         // Projection 2). A daemon pinned to node `n` may only RUN on
@@ -121,10 +130,9 @@ fn diff_daemons(
         // elsewhere can only ever tear down a misplaced replica, never
         // the live one on `n`. Unpinned (run-anywhere) daemons keep their
         // desired intent unchanged.
-        let effective_intent = match desired.desired_daemon_nodes.get(daemon) {
-            Some(pinned) if *pinned != this_node => DaemonIntent::Stop,
-            _ => *intent,
-        };
+        let effective_intent = desired
+            .effective_daemon_intent(daemon, this_node)
+            .unwrap_or(*intent);
         let status = actual.daemons.get(daemon);
         match effective_intent {
             DaemonIntent::Run => match status.map(|s| s.lifecycle).unwrap_or_default() {
@@ -137,6 +145,7 @@ fn diff_daemons(
                     // future reconcile pass will start it back
                     // up if intent stays `Run`.
                 }
+                DaemonLifecycle::Stopped if holding_starts => {}
                 DaemonLifecycle::Stopped => {
                     let admissible = status
                         .map(|s| s.backoff.state().is_admissible(now))
@@ -772,6 +781,50 @@ mod tests {
             None,
         );
         assert_eq!(actions, vec![MeshOsAction::StartDaemon { daemon: d }],);
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-07: a `Run` daemon that exited during a
+    /// drain is not started again while this node drains, sits in
+    /// maintenance, or is stuck in a failed drain; starts resume once it
+    /// exits maintenance.
+    #[test]
+    fn maintenance_holds_daemon_starts_until_the_node_exits_it() {
+        let d = daemon("telemetry", 1);
+        let mut actual = MeshOsState::default();
+        actual.daemons.insert(d.clone(), DaemonStatus::default()); // Stopped
+        let mut desired = DesiredState::default();
+        desired.desired_daemons.insert(d.clone(), DaemonIntent::Run);
+        let since = Instant::now();
+        let starts = |actual: &MeshOsState| {
+            reconcile(
+                actual,
+                &desired,
+                THIS_NODE,
+                &LocalityConfig::default(),
+                &MaintenanceConfig::default(),
+                &SchedulerConfig::default(),
+                None,
+            )
+            .into_iter()
+            .filter(|a| matches!(a, MeshOsAction::StartDaemon { .. }))
+            .count()
+        };
+        for held in [
+            MaintenanceState::EnteringMaintenance {
+                since,
+                deadline: None,
+            },
+            MaintenanceState::Maintenance { since },
+            MaintenanceState::DrainFailed {
+                since,
+                reason: "deadline".into(),
+            },
+        ] {
+            actual.local_maintenance = held.clone();
+            assert_eq!(starts(&actual), 0, "no start while {held:?}");
+        }
+        actual.local_maintenance = MaintenanceState::ExitingMaintenance { since };
+        assert_eq!(starts(&actual), 1, "starts resume on exit");
     }
 
     #[test]

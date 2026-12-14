@@ -217,10 +217,6 @@ struct StreamQueue {
 }
 
 impl StreamQueue {
-    fn new(capacity: usize) -> Self {
-        Self::new_with_weight(capacity, 1)
-    }
-
     fn new_with_weight(capacity: usize, weight: u8) -> Self {
         Self {
             queue: ArrayQueue::new(capacity),
@@ -333,6 +329,16 @@ pub struct FairScheduler {
     /// decrements), this reflects live backlog — the send loop reads it
     /// to decide whether a batched drain is worthwhile.
     current_depth: AtomicU64,
+    /// Configured fairness weights, kept apart from the queues
+    /// (WIRE-13). A weight used to live only on its `StreamQueue`, and
+    /// `cleanup_empty` legitimately removes an idle queue, so a stream
+    /// opened with weight 4 that went idle (even before its first send)
+    /// lost the weight: its next enqueue recreated a weight-1 queue.
+    /// Only non-default weights are stored. An entry goes when the
+    /// stream's weight is set back to 1 or the stream is closed
+    /// ([`Self::clear_stream_weight`], called from the mesh's close
+    /// paths), so this holds the open streams that have a custom share.
+    weights: DashMap<u64, u8>,
 }
 
 impl FairScheduler {
@@ -351,6 +357,7 @@ impl FairScheduler {
             round_robin_idx: AtomicU64::new(0),
             dequeue_call_count: AtomicU64::new(0),
             current_depth: AtomicU64::new(0),
+            weights: DashMap::new(),
         }
     }
 
@@ -403,6 +410,11 @@ impl FairScheduler {
     /// before any traffic flows.
     pub fn set_stream_weight(&self, stream_id: u64, weight: u8) {
         let weight = weight.max(1);
+        if weight == 1 {
+            self.weights.remove(&stream_id);
+        } else {
+            self.weights.insert(stream_id, weight);
+        }
         // PERF_AUDIT §3.1 — detect new vs existing so the
         // active-stream snapshot only rebuilds when the set
         // actually changes.
@@ -424,6 +436,20 @@ impl FairScheduler {
         }
     }
 
+    /// Forget a stream's configured weight: the stream closed (WIRE-13
+    /// review). Without this every stream id ever opened with a custom
+    /// weight stayed in the map for the scheduler's lifetime. The queue
+    /// itself, if any, keeps its current weight until idle cleanup.
+    pub fn clear_stream_weight(&self, stream_id: u64) {
+        self.weights.remove(&stream_id);
+    }
+
+    /// The configured (non-default) weight retained for `stream_id`.
+    #[cfg(test)]
+    pub(crate) fn retained_stream_weight(&self, stream_id: u64) -> Option<u8> {
+        self.weights.get(&stream_id).map(|w| *w.value())
+    }
+
     /// Enqueue a packet
     pub fn enqueue(&self, packet: QueuedPacket) -> bool {
         if packet.priority {
@@ -441,7 +467,14 @@ impl FairScheduler {
             let (queue, is_new) = match self.streams.entry(packet.stream_id) {
                 dashmap::mapref::entry::Entry::Occupied(occ) => (occ.get().clone(), false),
                 dashmap::mapref::entry::Entry::Vacant(vac) => {
-                    let arc = Arc::new(StreamQueue::new(self.max_depth));
+                    // A queue recreated after idle cleanup keeps the
+                    // stream's configured weight (WIRE-13).
+                    let weight = self
+                        .weights
+                        .get(&packet.stream_id)
+                        .map(|w| *w.value())
+                        .unwrap_or(1);
+                    let arc = Arc::new(StreamQueue::new_with_weight(self.max_depth, weight));
                     vac.insert(arc.clone());
                     (arc, true)
                 }
@@ -2007,6 +2040,30 @@ mod tests {
             "empty stream queues must be cleaned up after enough dequeue \
              iterations to prevent unbounded DashMap growth"
         );
+    }
+
+    /// WIRE-13: a weight-4 stream that went idle (here before its first
+    /// send) had its queue removed by `cleanup_empty`, and with it the
+    /// only copy of its weight; the next enqueue recreated a weight-1
+    /// queue and the stream silently lost its configured share.
+    #[test]
+    fn an_idle_cleanup_keeps_the_configured_stream_weight() {
+        let scheduler = FairScheduler::new(1, 16);
+        scheduler.set_stream_weight(7, 4);
+        assert_eq!(scheduler.cleanup_empty(), 1, "the idle queue is removed");
+        scheduler.enqueue(QueuedPacket {
+            data: Bytes::from_static(b"w"),
+            dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
+            stream_id: 7,
+            priority: false,
+            queued_at: Instant::now(),
+        });
+        let weight = scheduler.streams.get(&7).expect("queue recreated").weight();
+        assert_eq!(weight, 4, "the recreated queue keeps the configured weight");
+
+        // Back to the default share: nothing is retained for it.
+        scheduler.set_stream_weight(7, 1);
+        assert!(scheduler.weights.is_empty());
     }
 
     #[test]

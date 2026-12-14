@@ -326,13 +326,46 @@ impl ChannelSubscribers {
 ///   `dispatch_recipients(channel)` lookups.
 /// * `by_peer[node_id] -> {channels}` for cheap `remove_peer` on failure.
 ///
-/// The two indices can briefly disagree during concurrent updates; readers
-/// that need a consistent snapshot should call `members()` which resolves
-/// the forward index only.
-#[derive(Default)]
+/// Every mutation of one peer's memberships (`add_with_mode`, `remove`,
+/// `remove_peer`) runs under that peer's lifecycle lock, so the two
+/// indices are updated together: a reader can catch them mid-update, but
+/// once concurrent mutations finish they agree (CHAN-01). Before, each
+/// index was updated under its own guard, and an add racing a remove of
+/// the same pair could leave `is_subscribed` true for an absent forward
+/// member, or a live forward member that `remove_peer` and
+/// `channels_for` could not find.
 pub struct SubscriberRoster {
     subs: DashMap<ChannelId, Arc<ChannelSubscribers>>,
     by_peer: DashMap<u64, Arc<DashSet<ChannelId>>>,
+    /// Striped per-peer lifecycle locks; see the type docs. Striped
+    /// rather than per-peer so they never need eviction.
+    peer_locks: Box<[parking_lot::Mutex<()>]>,
+    /// Test seam: called between the forward and the reverse index
+    /// update, with the name of the operation, so a test can run a
+    /// concurrent mutation in that window.
+    #[cfg(test)]
+    between_indexes: parking_lot::Mutex<Option<IndexHook>>,
+}
+
+/// The [`SubscriberRoster`] test seam's hook type.
+#[cfg(test)]
+type IndexHook = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// Number of [`SubscriberRoster`] lifecycle-lock stripes.
+const PEER_LOCK_STRIPES: usize = 64;
+
+impl Default for SubscriberRoster {
+    fn default() -> Self {
+        Self {
+            subs: DashMap::new(),
+            by_peer: DashMap::new(),
+            peer_locks: (0..PEER_LOCK_STRIPES)
+                .map(|_| parking_lot::Mutex::new(()))
+                .collect(),
+            #[cfg(test)]
+            between_indexes: parking_lot::Mutex::new(None),
+        }
+    }
 }
 
 impl SubscriberRoster {
@@ -340,6 +373,26 @@ impl SubscriberRoster {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// The lifecycle lock for `node_id`'s memberships.
+    fn peer_lock(&self, node_id: u64) -> parking_lot::MutexGuard<'_, ()> {
+        // Node ids are hashes already; fold the high bits in anyway so a
+        // run of small test ids still spreads.
+        let stripe = ((node_id ^ (node_id >> 32)) as usize) % self.peer_locks.len();
+        self.peer_locks[stripe].lock()
+    }
+
+    #[cfg(test)]
+    fn between_indexes(&self, op: &'static str) {
+        let hook = self.between_indexes.lock().clone();
+        if let Some(hook) = hook {
+            hook(op);
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn between_indexes(&self, _op: &'static str) {}
 
     /// Add `node_id` as a `Broadcast` subscriber of `channel`.
     /// Back-compat shim around [`Self::add_with_mode`]; existing
@@ -374,6 +427,7 @@ impl SubscriberRoster {
     /// `members(channel)`, silently breaking fan-out. Keeping the
     /// inner mutation under the entry guard closes that race.
     pub fn add_with_mode(&self, channel: ChannelId, node_id: u64, mode: SubscriptionMode) -> bool {
+        let _lifecycle = self.peer_lock(node_id);
         let inserted = {
             let entry = self
                 .subs
@@ -381,6 +435,7 @@ impl SubscriberRoster {
                 .or_insert_with(|| Arc::new(ChannelSubscribers::new()));
             entry.add(node_id, mode)
         };
+        self.between_indexes("add");
         {
             let entry = self
                 .by_peer
@@ -396,10 +451,12 @@ impl SubscriberRoster {
     /// whether the peer was a `Broadcast` subscriber or a member of
     /// some queue group — `remove` finds whichever it was.
     pub fn remove(&self, channel: &ChannelId, node_id: u64) -> bool {
+        let _lifecycle = self.peer_lock(node_id);
         let removed = match self.subs.get(channel) {
             Some(subs) => subs.remove(node_id),
             None => false,
         };
+        self.between_indexes("remove");
         if let Some(peer_set) = self.by_peer.get(&node_id) {
             peer_set.remove(channel);
         }
@@ -427,6 +484,7 @@ impl SubscriberRoster {
     /// the failure-detector hook when a peer transitions to `Failed`. Returns
     /// the list of channels the peer was removed from, for diagnostics.
     pub fn remove_peer(&self, node_id: u64) -> Vec<ChannelId> {
+        let _lifecycle = self.peer_lock(node_id);
         let arc_set = match self.by_peer.remove(&node_id) {
             Some((_, set)) => set,
             None => return Vec::new(),
@@ -630,6 +688,100 @@ mod tests {
         let mut seen: Vec<u64> = (0..3).map(|_| grp.select().unwrap()).collect();
         seen.sort_unstable();
         assert_eq!(seen, vec![10, 20, 30]);
+    }
+
+    /// CHAN-01: run `racer` on another thread inside `op`'s window
+    /// between the two index updates, then let `op` finish. With the
+    /// lifecycle lock the racer waits for `op`; the hook gives it up to
+    /// 200 ms to finish first, which it can only do without the lock.
+    fn race_between_indexes(
+        r: &Arc<SubscriberRoster>,
+        op: &'static str,
+        run_op: impl FnOnce(),
+        racer: impl FnOnce(Arc<SubscriberRoster>) + Send + 'static,
+    ) {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = parking_lot::Mutex::new(Some(done_rx));
+        let paused_tx = parking_lot::Mutex::new(paused_tx);
+        *r.between_indexes.lock() = Some(Arc::new(move |at| {
+            if at != op {
+                return;
+            }
+            let Some(done) = done_rx.lock().take() else {
+                return;
+            };
+            let _ = paused_tx.lock().send(());
+            let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+        }));
+        let racer_roster = r.clone();
+        let racer_thread = std::thread::spawn(move || {
+            paused_rx
+                .recv()
+                .expect("the operation paused between indexes");
+            racer(racer_roster);
+            let _ = done_tx.send(());
+        });
+        run_op();
+        racer_thread.join().expect("racer");
+        *r.between_indexes.lock() = None;
+    }
+
+    fn indexes_agree(r: &SubscriberRoster, c: &ChannelId, node: u64) -> bool {
+        r.members(c).contains(&node) == r.is_subscribed(node, c)
+            && r.channels_for(node).contains(c) == r.members(c).contains(&node)
+    }
+
+    #[test]
+    fn concurrent_add_and_remove_leave_both_indexes_consistent() {
+        let c = ch("sensors/lidar");
+
+        // A remove lands inside an add's window: the add must not
+        // re-insert a reverse entry for a forward member that is gone.
+        let r = Arc::new(SubscriberRoster::new());
+        let c2 = c.clone();
+        race_between_indexes(
+            &r,
+            "add",
+            || {
+                r.add(c.clone(), 1);
+            },
+            move |r| {
+                r.remove(&c2, 1);
+            },
+        );
+        assert!(
+            indexes_agree(&r, &c, 1),
+            "after add/remove: members {:?}, is_subscribed {}",
+            r.members(&c),
+            r.is_subscribed(1, &c)
+        );
+
+        // An add lands inside a remove's window: the remove must not clear
+        // the reverse entry of a forward member the add restored.
+        let r = Arc::new(SubscriberRoster::new());
+        r.add(c.clone(), 1);
+        let c2 = c.clone();
+        race_between_indexes(
+            &r,
+            "remove",
+            || {
+                r.remove(&c, 1);
+            },
+            move |r| {
+                r.add(c2, 1);
+            },
+        );
+        assert!(
+            indexes_agree(&r, &c, 1),
+            "after remove/add: members {:?}, is_subscribed {}",
+            r.members(&c),
+            r.is_subscribed(1, &c)
+        );
+        if r.members(&c).contains(&1) {
+            assert_eq!(r.remove_peer(1), vec![c.clone()], "peer cleanup finds it");
+            assert!(r.members(&c).is_empty());
+        }
     }
 
     #[test]

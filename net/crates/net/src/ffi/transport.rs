@@ -188,7 +188,12 @@ async fn fetch_blob_bytes(
         BlobRef::Manifest {
             chunks, total_size, ..
         } => {
-            let mut buf = Vec::with_capacity(*total_size as usize);
+            // Grown with verified bytes, never the advertised total up
+            // front (BLOB-11's sibling on the transport FFI).
+            let mut buf = Vec::with_capacity(
+                (*total_size).min(crate::adapter::net::dataforts::blob::BLOB_CHUNK_SIZE_BYTES)
+                    as usize,
+            );
             for chunk in chunks {
                 buf.extend_from_slice(&node.transfer_fetch_chunk(source, chunk.hash).await?);
             }
@@ -423,6 +428,11 @@ pub unsafe extern "C" fn net_dir_manifest_read(
         Ok(r) => r,
         Err(code) => return code,
     };
+    // The same bound `fetch_dir` applies before fetching a manifest
+    // (BLOB-11): inspection must not materialize what fetching refuses.
+    if crate::adapter::net::dataforts::check_dir_manifest_ref(&blob_ref).is_err() {
+        return NET_ERR_DIR_INVALID_MANIFEST;
+    }
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
         block_on(async move { fetch_blob_bytes(&node_arc, source_id, &blob_ref).await })
     }));
