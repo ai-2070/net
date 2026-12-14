@@ -990,7 +990,8 @@ pub struct RecoveryStats {
 pub struct RecoveryManager {
     /// Failed nodes and their recovery state
     failed_nodes: DashMap<u64, FailedNodeState>,
-    /// Pending recovery queue
+    /// Nodes waiting for recovery with no alternate route, oldest
+    /// first: at most one entry per node, removed on recovery
     recovery_queue: Mutex<VecDeque<(u64, Instant)>>,
     /// Stats
     reroutes: AtomicU64,
@@ -1053,15 +1054,23 @@ impl RecoveryManager {
             RecoveryAction::Reroute { via: alternates }
         } else {
             self.queued.fetch_add(1, Ordering::Relaxed);
-            self.recovery_queue
-                .lock()
-                .push_back((node_id, Instant::now()));
+            // One entry per queued node (PART-07): a repeat failure of a
+            // node already waiting does not add another, and recovery
+            // removes it. The queue had no drain, so every fail/recover
+            // cycle left an entry behind for the manager's lifetime.
+            let mut queue = self.recovery_queue.lock();
+            if !queue.iter().any(|(queued, _)| *queued == node_id) {
+                queue.push_back((node_id, Instant::now()));
+            }
             RecoveryAction::Queue
         }
     }
 
     /// Handle node recovery
     pub fn on_recovery(&self, node_id: u64) {
+        self.recovery_queue
+            .lock()
+            .retain(|(queued, _)| *queued != node_id);
         if let Some((_, state)) = self.failed_nodes.remove(&node_id) {
             let recovery_time = state.failed_at.elapsed().as_millis() as u64;
             self.total_recovery_time_ms
@@ -1123,6 +1132,12 @@ impl RecoveryManager {
             queued: self.queued.load(Ordering::Relaxed),
             avg_recovery_ms: avg,
         }
+    }
+
+    /// Nodes currently waiting in the recovery queue (no alternate
+    /// route), at most one entry each.
+    pub fn queued_count(&self) -> usize {
+        self.recovery_queue.lock().len()
     }
 
     /// Get failed node count
@@ -1677,6 +1692,32 @@ mod tests {
                 other
             ),
         }
+    }
+
+    /// PART-07: the recovery queue had no drain. Every no-alternate
+    /// failure appended an entry and recovery never removed it, so
+    /// fail/recover cycles grew it for the manager's lifetime.
+    #[test]
+    fn recovery_queue_entries_drain_on_recovery() {
+        let mgr = RecoveryManager::new();
+        for _ in 0..100 {
+            assert!(matches!(
+                mgr.on_failure(0x10, vec![]),
+                RecoveryAction::Queue
+            ));
+            mgr.on_recovery(0x10);
+        }
+        assert_eq!(mgr.queued_count(), 0, "recovered nodes leave the queue");
+
+        // A node that fails again while still waiting is queued once.
+        let _ = mgr.on_failure(0x11, vec![]);
+        let _ = mgr.on_failure(0x11, vec![]);
+        assert_eq!(mgr.queued_count(), 1);
+        assert_eq!(
+            mgr.stats().queued,
+            102,
+            "the Queue-action counter is unchanged"
+        );
     }
 
     /// Pin: a repeat `on_failure` carrying newly-discovered
