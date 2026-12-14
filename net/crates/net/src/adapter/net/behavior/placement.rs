@@ -1348,7 +1348,9 @@ impl IntentRegistry {
     ///
     /// - `ml-training` — `hardware.gpu` present + `hardware.gpu.vram_gb >= 24`.
     /// - `inference` — `hardware.gpu` present + any `software.model.*` tag
-    ///   (axis-key match — version / quantization independent).
+    ///   (a key-family match, so the indexed `software.model.<i>.*` tags
+    ///   `CapabilitySet::set_models` emits satisfy it — version /
+    ///   quantization independent).
     /// - `cpu-bound` — `hardware.cpu_cores >= 4`.
     /// - `sensor-telemetry` — any `devices.*` tag (axis-any match).
     pub fn defaults() -> Self {
@@ -1379,7 +1381,10 @@ impl IntentRegistry {
                     axis: TaxonomyAxis::Hardware,
                     key: "gpu".to_string(),
                 }),
-                RequiredCapability::AxisKey(TagKey::new(
+                // A key family, not an exact key: the canonical producer
+                // emits only indexed sub-keys (`software.model.0.id`, ...),
+                // never a bare `software.model` (POL-11).
+                RequiredCapability::AxisKeyFamily(TagKey::new(
                     TaxonomyAxis::Software,
                     "model".to_string(),
                 )),
@@ -2230,6 +2235,42 @@ mod tests {
             .add_tag("hardware.gpu.vram_gb=8");
         let score = placement.score_intent_axis(&target_caps, &artifact);
         assert_eq!(score, 0.0);
+    }
+
+    /// POL-11: the default `inference` intent required the exact key
+    /// `software.model`, which the canonical producer never emits: models
+    /// advertised through `set_models` are `software.model.<i>.*` tags, so
+    /// a GPU host with models loaded scored 0 under `Strict`.
+    #[test]
+    fn a_gpu_host_advertising_models_satisfies_the_inference_intent() {
+        let required = with_metadata_pair(empty_caps(), "intent", "inference");
+        let optional = empty_caps();
+        let artifact = daemon_with_intent(&required, &optional);
+
+        let fold = index_with(&[(0x1111, empty_caps())]);
+        let placement = StandardPlacement::new(&fold)
+            .with_intent_match(IntentMatchPolicy::Strict)
+            .with_intent_registry(IntentRegistry::defaults());
+
+        let mut target_caps = empty_caps().add_tag("hardware.gpu");
+        target_caps.set_models(vec![
+            crate::adapter::net::behavior::capability::ModelCapability::new(
+                "llama-3.1-70b",
+                "llama",
+            ),
+        ]);
+        assert!(
+            !target_caps
+                .tags
+                .iter()
+                .any(|t| t.to_string() == "software.model"),
+            "the producer emits only indexed sub-keys"
+        );
+        assert_eq!(placement.score_intent_axis(&target_caps, &artifact), 1.0);
+
+        // Without a model the intent still vetoes.
+        let gpu_only = empty_caps().add_tag("hardware.gpu");
+        assert_eq!(placement.score_intent_axis(&gpu_only, &artifact), 0.0);
     }
 
     /// CR-22: `AnyOfLocalCapabilities` + empty registry → 1.0

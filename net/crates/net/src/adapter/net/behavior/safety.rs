@@ -65,7 +65,9 @@ pub struct ResourceEnvelope {
     pub max_tokens_per_request: u32,
     /// Max memory per request (MB)
     pub max_memory_gb: u32,
-    /// Max execution time (ms)
+    /// Max declared execution time per request (ms). `acquire` refuses a
+    /// claim whose `time_ms` is larger (POL-06). Nothing here stops a request
+    /// that overruns what it declared: the caller owns that deadline.
     pub max_time_ms: u32,
     /// Max total cost per hour (in cents)
     pub max_cost_per_hour_cents: u32,
@@ -563,6 +565,11 @@ struct RateLimiter {
     /// access via packed `(window_floor, count)` — see
     /// [`RateBucket`] for the audit-#125 lost-write-race fix.
     per_source: DashMap<NodeId, RateBucket>,
+    /// Which global window the counters belong to: bumped on every reset of
+    /// `global_requests` and `global_tokens`, under `last_reset`'s write
+    /// lock. An acquisition records it, so its rollback can tell whether the
+    /// counter it would subtract from is still the one it added to (POL-07).
+    global_epoch: AtomicU64,
     /// Last time the global counters were reset (per-source
     /// buckets self-reset; this only governs the global
     /// counters and the periodic GC sweep).
@@ -580,6 +587,7 @@ impl RateLimiter {
         Self {
             global_requests: AtomicU64::new(0),
             global_tokens: AtomicU64::new(0),
+            global_epoch: AtomicU64::new(0),
             per_source: DashMap::new(),
             last_reset: RwLock::new(now),
             created_at: now,
@@ -611,6 +619,7 @@ impl RateLimiter {
             if last.elapsed() >= self.reset_interval {
                 self.global_requests.store(0, Ordering::Relaxed);
                 self.global_tokens.store(0, Ordering::Relaxed);
+                self.global_epoch.fetch_add(1, Ordering::AcqRel);
                 // per_source buckets self-reset on access — no
                 // `clear()` call here. Periodically sweep stale
                 // entries (more than 5 windows old) so the map
@@ -728,9 +737,20 @@ impl RateLimiter {
     /// `record_request` flow lets N concurrent acquirers all
     /// observe the pre-add value, all pass `check`, and all
     /// `record_request` past the cap.
-    fn try_acquire_global_rpm(&self, limit: u32, burst: f32) -> Result<(), SafetyViolation> {
+    ///
+    /// Returns the window the request was counted in, for
+    /// [`Self::rollback_global_rpm`].
+    fn try_acquire_global_rpm(
+        &self,
+        limit: u32,
+        burst: f32,
+    ) -> Result<GlobalWindow, SafetyViolation> {
         self.maybe_reset();
         let effective_limit = (limit as f32 * burst) as u64;
+        // Held across the epoch read and the add, so no reset falls
+        // between them: the add lands in the window the receipt names.
+        let _window = self.last_reset.read();
+        let epoch = self.global_epoch.load(Ordering::Acquire);
         match self
             .global_requests
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -740,7 +760,7 @@ impl RateLimiter {
                     Some(current + 1)
                 }
             }) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(GlobalWindow(epoch)),
             Err(current) => Err(SafetyViolation::RateLimitExceeded {
                 limit_type: RateLimitType::GlobalRpm,
                 current,
@@ -754,12 +774,15 @@ impl RateLimiter {
     /// Each per-source bucket carries its own
     /// `(window_floor, count)` packed atomic and self-resets when
     /// the floor advances — no global `clear()` race window.
+    ///
+    /// Returns the window floor the request was counted at, for
+    /// [`Self::rollback_source_rpm`].
     fn try_acquire_source_rpm(
         &self,
         source: &NodeId,
         limit: u32,
         burst: f32,
-    ) -> Result<(), SafetyViolation> {
+    ) -> Result<u32, SafetyViolation> {
         self.maybe_reset();
         let cur_floor = self.current_floor();
         let bucket = self
@@ -768,7 +791,7 @@ impl RateLimiter {
             .or_insert_with(|| RateBucket::new(cur_floor));
         let effective_limit = (limit as f32 * burst) as u64;
         match bucket.try_acquire(cur_floor, effective_limit) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(cur_floor),
             Err(current) => Err(SafetyViolation::RateLimitExceeded {
                 limit_type: RateLimitType::PerSourceRpm,
                 current: current as u64,
@@ -785,9 +808,11 @@ impl RateLimiter {
         tokens: u64,
         limit: u64,
         burst: f32,
-    ) -> Result<(), SafetyViolation> {
+    ) -> Result<GlobalWindow, SafetyViolation> {
         self.maybe_reset();
         let effective_limit = (limit as f64 * burst as f64) as u64;
+        let _window = self.last_reset.read();
+        let epoch = self.global_epoch.load(Ordering::Acquire);
         match self
             .global_tokens
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -798,7 +823,7 @@ impl RateLimiter {
                     Some(next)
                 }
             }) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(GlobalWindow(epoch)),
             Err(current) => Err(SafetyViolation::RateLimitExceeded {
                 limit_type: RateLimitType::TokensPerMinute,
                 current,
@@ -810,21 +835,46 @@ impl RateLimiter {
     /// Roll back a previous successful `try_acquire_*` commit.
     /// Called from `acquire()` when a later step fails so the
     /// counter doesn't overcount.
-    fn rollback_global_rpm(&self) {
-        self.global_requests.fetch_sub(1, Ordering::Relaxed);
+    ///
+    /// Only within the window the request was counted in (POL-07): once
+    /// the counters have reset, the request is no longer in them, and
+    /// subtracting it would take a slot from the new window (or wrap a
+    /// fresh zero to `u64::MAX`, refusing everything until the next reset).
+    fn rollback_global_rpm(&self, acquired: GlobalWindow) {
+        let _window = self.last_reset.read();
+        if self.global_epoch.load(Ordering::Acquire) == acquired.0 {
+            let _ = self
+                .global_requests
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+        }
     }
 
-    fn rollback_source_rpm(&self, source: &NodeId) {
+    /// Roll back one per-source slot counted at `acquired_floor`. A bucket
+    /// that has since moved to a later window keeps its count: that count
+    /// is other requests', not this one's (POL-07).
+    fn rollback_source_rpm(&self, source: &NodeId, acquired_floor: u32) {
         if let Some(bucket) = self.per_source.get(source) {
-            bucket.rollback(self.current_floor());
+            bucket.rollback(acquired_floor);
         }
     }
 
     #[allow(dead_code)] // symmetric with rollback_global_rpm / rollback_source_rpm
-    fn rollback_tokens(&self, tokens: u64) {
-        self.global_tokens.fetch_sub(tokens, Ordering::Relaxed);
+    fn rollback_tokens(&self, tokens: u64, acquired: GlobalWindow) {
+        let _window = self.last_reset.read();
+        if self.global_epoch.load(Ordering::Acquire) == acquired.0 {
+            let _ = self
+                .global_tokens
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(tokens))
+                });
+        }
     }
 }
+
+/// The global rate window an acquisition was counted in: the receipt its
+/// rollback checks (POL-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GlobalWindow(u64);
 
 // ============================================================================
 // Resource Usage Tracking
@@ -951,7 +1001,10 @@ pub trait AuditSink: Send + Sync {
 /// In-memory audit log
 struct AuditLog {
     entries: RwLock<VecDeque<AuditEntry>>,
-    config: AuditConfig,
+    /// The live settings: `update_envelope` replaces them (POL-05). A lock of
+    /// its own, not a read of the envelope, because `check` logs while it
+    /// holds an envelope read (see POL-03).
+    config: RwLock<AuditConfig>,
     sink: Option<Box<dyn AuditSink>>,
 }
 
@@ -959,21 +1012,32 @@ impl AuditLog {
     fn new(config: AuditConfig) -> Self {
         Self {
             entries: RwLock::new(VecDeque::with_capacity(config.max_entries)),
-            config,
+            config: RwLock::new(config),
             sink: None,
         }
     }
 
+    /// Replace the settings. A smaller `max_entries` drops the oldest
+    /// entries now, not on the next write.
+    fn set_config(&self, config: AuditConfig) {
+        let max_entries = config.max_entries;
+        *self.config.write() = config;
+        let mut entries = self.entries.write();
+        let excess = entries.len().saturating_sub(max_entries);
+        entries.drain(..excess);
+    }
+
     fn log(&self, entry: AuditEntry) {
-        if !self.config.enabled {
+        let config = self.config.read().clone();
+        if !config.enabled {
             return;
         }
 
         // Check if we should log this event
         let should_log = match entry.outcome {
-            AuditOutcome::Success => self.config.log_success,
-            AuditOutcome::Blocked => self.config.log_blocked,
-            AuditOutcome::Warning => self.config.log_warnings,
+            AuditOutcome::Success => config.log_success,
+            AuditOutcome::Blocked => config.log_blocked,
+            AuditOutcome::Warning => config.log_warnings,
             AuditOutcome::Error => true,
         };
 
@@ -986,12 +1050,20 @@ impl AuditLog {
             sink.write(&entry);
         }
 
-        // Store in memory (O(1) eviction via VecDeque)
+        // Store in memory (O(1) eviction via VecDeque). The bound is read
+        // again under the entries lock: `set_config` replaces the settings
+        // and then drains under this lock, so a bound read here is either
+        // the new one or one whose drain is still to come. The copy taken
+        // above could predate a drain that has already run, and a log
+        // appending with it left more than the new `max_entries`.
         let mut entries = self.entries.write();
-        if entries.len() >= self.config.max_entries {
+        let max_entries = self.config.read().max_entries;
+        while !entries.is_empty() && entries.len() >= max_entries {
             entries.pop_front();
         }
-        entries.push_back(entry);
+        if max_entries > 0 {
+            entries.push_back(entry);
+        }
     }
 
     fn get_entries(&self, limit: usize) -> Vec<AuditEntry> {
@@ -1101,7 +1173,15 @@ impl SafetyEnforcer {
     /// Create with a specific envelope
     pub fn with_envelope(envelope: SafetyEnvelope) -> Self {
         let audit_log = AuditLog::new(envelope.audit.clone());
+        // A switch configured on starts killed, with its configured reason and
+        // its auto-reset clock running from construction (POL-04).
         let kill_switch = envelope.kill_switch.enabled;
+        let killed_at = kill_switch.then(Instant::now);
+        let reason = if kill_switch {
+            envelope.kill_switch.reason.clone()
+        } else {
+            None
+        };
 
         Self {
             envelope: RwLock::new(envelope),
@@ -1109,16 +1189,29 @@ impl SafetyEnforcer {
             rate_limiter: RateLimiter::new(),
             audit_log,
             kill_switch: AtomicBool::new(kill_switch),
-            kill_switch_at: RwLock::new(None),
-            kill_switch_reason: RwLock::new(None),
+            kill_switch_at: RwLock::new(killed_at),
+            kill_switch_reason: RwLock::new(reason),
             #[cfg(feature = "regex")]
             compiled_patterns: RwLock::new(Vec::new()),
         }
     }
 
-    /// Update the envelope
+    /// Update the envelope.
+    ///
+    /// The new `kill_switch.enabled` sets the kill switch: `true` kills (with
+    /// the configured reason) unless already killed, `false` resets an active
+    /// kill, whether it came from configuration or from [`Self::kill`]. Read
+    /// the envelope with [`Self::envelope`], change it, and write it back, so
+    /// an update to other settings carries the switch's current state.
+    ///
+    /// The new `audit` settings apply to the active log at once, a smaller
+    /// `max_entries` included.
     pub fn update_envelope(&self, envelope: SafetyEnvelope) {
+        let kill_switch = envelope.kill_switch.clone();
+        let audit = envelope.audit.clone();
         *self.envelope.write() = envelope;
+        self.audit_log.set_config(audit);
+        self.apply_kill_switch_config(&kill_switch);
         self.log_event(AuditEventType::EnvelopeUpdated, None, AuditOutcome::Success);
     }
 
@@ -1132,7 +1225,7 @@ impl SafetyEnforcer {
         }
 
         // Check kill switch first
-        self.check_kill_switch()?;
+        self.check_kill_switch(&envelope)?;
 
         // Check rate limits
         self.check_rate_limits(req, &envelope)?;
@@ -1180,7 +1273,7 @@ impl SafetyEnforcer {
         }
 
         // Check kill switch
-        self.check_kill_switch()?;
+        self.check_kill_switch(&envelope)?;
 
         let limits = &envelope.resource_limits;
         let enforce = envelope.mode == EnforcementMode::Enforce;
@@ -1192,6 +1285,15 @@ impl SafetyEnforcer {
                 resource: ResourceType::Tokens,
                 requested: claim.tokens as u64,
                 available: limits.max_tokens_per_request as u64,
+            });
+        }
+
+        // Declared execution time is per-request too (POL-06).
+        if enforce && claim.time_ms > limits.max_time_ms {
+            return Err(SafetyViolation::ResourceLimitExceeded {
+                resource: ResourceType::Time,
+                requested: claim.time_ms as u64,
+                available: limits.max_time_ms as u64,
             });
         }
 
@@ -1298,37 +1400,18 @@ impl SafetyEnforcer {
         let rate = &envelope.rate_limits;
         let rate_burst = rate.burst_multiplier;
 
+        // The windows each rate counter was charged in, so a rollback
+        // subtracts from the same window and never a later one (POL-07).
+        let mut global_window = None;
+        let mut source_floor = None;
+
         if enforce {
-            if let Err(e) = self
+            match self
                 .rate_limiter
                 .try_acquire_global_rpm(rate.global_rpm, rate_burst)
             {
-                self.usage
-                    .concurrent
-                    .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
-                self.usage
-                    .memory_gb
-                    .fetch_sub(claim.memory_gb, Ordering::Relaxed);
-                self.usage
-                    .cost_cents_per_hour
-                    .fetch_sub(claim.cost_cents, Ordering::Relaxed);
-                self.log_event(
-                    AuditEventType::RateLimitHit,
-                    req.source_node,
-                    AuditOutcome::Blocked,
-                );
-                return Err(e);
-            }
-        }
-
-        if enforce {
-            if let Some(ref source) = req.source_node {
-                if let Err(e) = self.rate_limiter.try_acquire_source_rpm(
-                    source,
-                    rate.per_source_rpm,
-                    rate_burst,
-                ) {
-                    self.rate_limiter.rollback_global_rpm();
+                Ok(window) => global_window = Some(window),
+                Err(e) => {
                     self.usage
                         .concurrent
                         .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
@@ -1349,15 +1432,49 @@ impl SafetyEnforcer {
         }
 
         if enforce {
+            if let Some(ref source) = req.source_node {
+                match self.rate_limiter.try_acquire_source_rpm(
+                    source,
+                    rate.per_source_rpm,
+                    rate_burst,
+                ) {
+                    Ok(floor) => source_floor = Some(floor),
+                    Err(e) => {
+                        if let Some(window) = global_window {
+                            self.rate_limiter.rollback_global_rpm(window);
+                        }
+                        self.usage
+                            .concurrent
+                            .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
+                        self.usage
+                            .memory_gb
+                            .fetch_sub(claim.memory_gb, Ordering::Relaxed);
+                        self.usage
+                            .cost_cents_per_hour
+                            .fetch_sub(claim.cost_cents, Ordering::Relaxed);
+                        self.log_event(
+                            AuditEventType::RateLimitHit,
+                            req.source_node,
+                            AuditOutcome::Blocked,
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        if enforce {
             if let Err(e) = self.rate_limiter.try_acquire_tokens(
                 claim.tokens as u64,
                 rate.tokens_per_minute,
                 rate_burst,
             ) {
-                if let Some(ref source) = req.source_node {
-                    self.rate_limiter.rollback_source_rpm(source);
+                if let (Some(source), Some(floor)) = (req.source_node.as_ref(), source_floor) {
+                    self.rate_limiter.rollback_source_rpm(source, floor);
                 }
-                self.rate_limiter.rollback_global_rpm();
+                if let Some(window) = global_window {
+                    self.rate_limiter.rollback_global_rpm(window);
+                }
                 self.usage
                     .concurrent
                     .fetch_sub(claim.concurrent_slots, Ordering::Relaxed);
@@ -1485,9 +1602,14 @@ impl SafetyEnforcer {
     /// Trigger the kill switch
     pub fn kill(&self, reason: impl Into<String>) {
         let reason = reason.into();
+        // `kill_switch_at`'s write lock orders the whole transition, so an
+        // auto-reset racing this kill cannot clear it (see
+        // `reset_expired_kill`).
+        let mut killed_at = self.kill_switch_at.write();
         self.kill_switch.store(true, Ordering::SeqCst);
-        *self.kill_switch_at.write() = Some(Instant::now());
+        *killed_at = Some(Instant::now());
         *self.kill_switch_reason.write() = Some(reason.clone());
+        drop(killed_at);
 
         self.log_event_with_details(
             AuditEventType::KillSwitchTriggered,
@@ -1499,9 +1621,26 @@ impl SafetyEnforcer {
 
     /// Reset the kill switch
     pub fn reset(&self) {
+        let mut killed_at = self.kill_switch_at.write();
         self.kill_switch.store(false, Ordering::SeqCst);
-        *self.kill_switch_at.write() = None;
+        *killed_at = None;
         *self.kill_switch_reason.write() = None;
+        drop(killed_at);
+
+        self.log_event(AuditEventType::KillSwitchReset, None, AuditOutcome::Success);
+    }
+
+    /// Reset the kill that was triggered at `expired`, and only that one: a
+    /// kill triggered since then, or a reset by another caller, wins.
+    fn reset_expired_kill(&self, expired: Instant) {
+        let mut killed_at = self.kill_switch_at.write();
+        if *killed_at != Some(expired) {
+            return;
+        }
+        self.kill_switch.store(false, Ordering::SeqCst);
+        *killed_at = None;
+        *self.kill_switch_reason.write() = None;
+        drop(killed_at);
 
         self.log_event(AuditEventType::KillSwitchReset, None, AuditOutcome::Success);
     }
@@ -1533,26 +1672,90 @@ impl SafetyEnforcer {
         self.audit_log.clear();
     }
 
-    /// Get the current envelope
+    /// Get the current envelope. Its `kill_switch` reports the switch's
+    /// runtime state: a [`Self::kill`] or [`Self::reset`] shows here.
     pub fn envelope(&self) -> SafetyEnvelope {
-        self.envelope.read().clone()
+        let mut envelope = self.envelope.read().clone();
+        let killed_at = self.kill_switch_at.read();
+        envelope.kill_switch.enabled = self.kill_switch.load(Ordering::SeqCst);
+        envelope.kill_switch.reason = self.kill_switch_reason.read().clone();
+        drop(killed_at);
+        envelope
+    }
+
+    /// Bring the runtime switch to the configured state (POL-04).
+    ///
+    /// The state is read and changed under `kill_switch_at`'s write lock,
+    /// the lock that orders every transition. Reading it first and calling
+    /// [`Self::kill`] or [`Self::reset`] afterwards let a concurrent reset
+    /// land in between, leaving a configuration that says enabled with the
+    /// runtime switch off.
+    fn apply_kill_switch_config(&self, config: &KillSwitchConfig) {
+        let mut killed_at = self.kill_switch_at.write();
+        let killed = self.kill_switch.load(Ordering::SeqCst);
+        let event = match (config.enabled, killed) {
+            (true, false) => {
+                let reason = config
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "kill switch enabled by configuration".to_string());
+                self.kill_switch.store(true, Ordering::SeqCst);
+                *killed_at = Some(Instant::now());
+                *self.kill_switch_reason.write() = Some(reason.clone());
+                Some((AuditEventType::KillSwitchTriggered, Some(reason)))
+            }
+            (true, true) => {
+                if let Some(reason) = &config.reason {
+                    *self.kill_switch_reason.write() = Some(reason.clone());
+                }
+                None
+            }
+            (false, true) => {
+                self.kill_switch.store(false, Ordering::SeqCst);
+                *killed_at = None;
+                *self.kill_switch_reason.write() = None;
+                Some((AuditEventType::KillSwitchReset, None))
+            }
+            (false, false) => None,
+        };
+        drop(killed_at);
+        // Logged after the lock, as `kill` and `reset` do.
+        match event {
+            Some((event, Some(reason))) => self.log_event_with_details(
+                event,
+                None,
+                AuditOutcome::Success,
+                [("reason".to_string(), reason)].into_iter().collect(),
+            ),
+            Some((event, None)) => self.log_event(event, None, AuditOutcome::Success),
+            None => {}
+        }
     }
 
     // Internal methods
 
-    fn check_kill_switch(&self) -> Result<(), SafetyViolation> {
+    /// `envelope` is the caller's own read of the envelope. Taking a second
+    /// read here would queue behind a writer waiting on the caller's first
+    /// one, and parking_lot blocks new readers while a writer waits (POL-03).
+    fn check_kill_switch(&self, envelope: &SafetyEnvelope) -> Result<(), SafetyViolation> {
         if !self.kill_switch.load(Ordering::Relaxed) {
             return Ok(());
         }
 
         // Check auto-reset
-        let envelope = self.envelope.read();
         if let Some(auto_reset_secs) = envelope.kill_switch.auto_reset_secs {
-            if let Some(killed_at) = *self.kill_switch_at.read() {
+            // Copy the timestamp out in its own statement: an `if let` on
+            // `*self.kill_switch_at.read()` keeps the read guard alive through
+            // its body, and the reset below takes the same lock for writing
+            // (POL-02).
+            let killed_at = *self.kill_switch_at.read();
+            if let Some(killed_at) = killed_at {
                 if killed_at.elapsed() >= Duration::from_secs(auto_reset_secs as u64) {
-                    drop(envelope);
-                    self.reset();
-                    return Ok(());
+                    self.reset_expired_kill(killed_at);
+                    // A kill triggered since the expired one still stands.
+                    if !self.kill_switch.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -1870,6 +2073,262 @@ mod tests {
         enforcer.reset();
         assert!(!enforcer.is_killed());
         assert!(enforcer.check(&req).is_ok());
+    }
+
+    /// Run `f` on its own thread and fail the test if it has not returned
+    /// within five seconds: the schedules below deadlock rather than fail.
+    fn finishes<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{what} did not finish within 5 s: deadlocked"))
+    }
+
+    /// POL-02: the automatic reset copied the kill timestamp out of an `if
+    /// let` whose read guard lived through the reset, which takes the same
+    /// lock for writing. An expired kill must reset, on both entry points.
+    #[test]
+    fn an_expired_kill_resets_instead_of_deadlocking() {
+        let mut envelope = SafetyEnvelope::default();
+        envelope.kill_switch.auto_reset_secs = Some(0);
+        let enforcer = Arc::new(SafetyEnforcer::with_envelope(envelope));
+
+        enforcer.kill("expires at once");
+        let e = Arc::clone(&enforcer);
+        let checked = finishes("check after an expired kill", move || {
+            e.check(&SafetyRequest::new())
+        });
+        assert_eq!(checked, Ok(()));
+        assert!(!enforcer.is_killed());
+
+        enforcer.kill("expires at once");
+        let e = Arc::clone(&enforcer);
+        let acquired = finishes("acquire after an expired kill", move || {
+            e.acquire(&SafetyRequest::new(), ResourceClaim::default())
+                .map(drop)
+        });
+        assert_eq!(acquired, Ok(()));
+        assert!(!enforcer.is_killed());
+    }
+
+    /// POL-03: `check` and `acquire` hold an envelope read while they run the
+    /// kill check, and the kill check took a second read. With an
+    /// `update_envelope` queued in between, parking_lot parks that second
+    /// read behind the writer, which waits for the first: both stop. The
+    /// schedule is built exactly: this thread holds the read, and the writer
+    /// is known to be queued once a fresh `try_read` fails.
+    #[test]
+    fn an_active_kill_check_takes_no_second_envelope_read() {
+        let enforcer = Arc::new(SafetyEnforcer::new());
+        enforcer.kill("active");
+
+        let e = Arc::clone(&enforcer);
+        let checked = finishes("an active kill check with a writer queued", move || {
+            let held = e.envelope.read();
+            let writer = {
+                let e = Arc::clone(&e);
+                std::thread::spawn(move || e.update_envelope(SafetyEnvelope::default()))
+            };
+            while e.envelope.try_read().is_some() {
+                std::thread::yield_now();
+            }
+            let result = e.check_kill_switch(&held);
+            drop(held);
+            writer.join().expect("writer thread");
+            result
+        });
+        assert!(matches!(
+            checked,
+            Err(SafetyViolation::KillSwitchActive { .. })
+        ));
+    }
+
+    /// POL-04: `update_envelope` changed the reported kill switch and left
+    /// the runtime one as it was, and construction with the switch on
+    /// dropped its reason and never started its auto-reset clock.
+    #[test]
+    fn the_kill_switch_follows_its_configuration() {
+        let req = SafetyRequest::new();
+        let killed = |reason: &str| {
+            Err(SafetyViolation::KillSwitchActive {
+                reason: reason.to_string(),
+            })
+        };
+
+        // Off → on through an update stops admission, with the reason.
+        let enforcer = SafetyEnforcer::new();
+        let mut envelope = enforcer.envelope();
+        envelope.kill_switch.enabled = true;
+        envelope.kill_switch.reason = Some("maintenance".into());
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.check(&req), killed("maintenance"));
+
+        // On → off through an update admits again.
+        let mut envelope = enforcer.envelope();
+        envelope.kill_switch.enabled = false;
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.check(&req), Ok(()));
+
+        // A runtime kill shows in the reported envelope, so a
+        // read-modify-write of other settings keeps it.
+        enforcer.kill("operator");
+        let mut envelope = enforcer.envelope();
+        assert!(envelope.kill_switch.enabled);
+        assert_eq!(envelope.kill_switch.reason.as_deref(), Some("operator"));
+        envelope.rate_limits.global_rpm += 1;
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.check(&req), killed("operator"));
+
+        // Constructed on: the configured reason is reported...
+        let mut envelope = SafetyEnvelope::default();
+        envelope.kill_switch.enabled = true;
+        envelope.kill_switch.reason = Some("configured".into());
+        let enforcer = SafetyEnforcer::with_envelope(envelope.clone());
+        assert_eq!(enforcer.check(&req), killed("configured"));
+
+        // ...and the auto-reset clock runs from construction.
+        envelope.kill_switch.auto_reset_secs = Some(0);
+        let enforcer = SafetyEnforcer::with_envelope(envelope);
+        assert_eq!(enforcer.check(&req), Ok(()));
+        assert!(!enforcer.is_killed());
+    }
+
+    /// POL-05: the audit log kept the settings it was built with, so
+    /// enabling, disabling, filtering or shrinking it through
+    /// `update_envelope` changed only the reported envelope.
+    #[test]
+    fn updated_audit_settings_reach_the_active_log() {
+        let mut envelope = SafetyEnvelope::default();
+        envelope.audit.enabled = false;
+        let enforcer = SafetyEnforcer::with_envelope(envelope);
+        enforcer.kill("while disabled");
+        assert!(enforcer.audit_entries(10).is_empty());
+
+        // Enabled, with successes logged: kills and resets are recorded.
+        let mut envelope = enforcer.envelope();
+        envelope.audit.enabled = true;
+        envelope.audit.log_success = true;
+        enforcer.update_envelope(envelope);
+        enforcer.reset();
+        enforcer.kill("while enabled");
+        let events: Vec<_> = enforcer
+            .audit_entries(10)
+            .into_iter()
+            .map(|e| e.event_type)
+            .collect();
+        assert!(
+            events.contains(&AuditEventType::KillSwitchTriggered),
+            "{events:?}"
+        );
+
+        // A smaller retention applies now, not on the next write.
+        let mut envelope = enforcer.envelope();
+        envelope.audit.max_entries = 1;
+        enforcer.update_envelope(envelope);
+        assert_eq!(enforcer.audit_entries(10).len(), 1);
+
+        // Filtering successes out, then disabling, stops recording.
+        let mut envelope = enforcer.envelope();
+        envelope.audit.log_success = false;
+        envelope.audit.max_entries = 100;
+        enforcer.update_envelope(envelope);
+        let before = enforcer.audit_entries(100).len();
+        enforcer.reset();
+        enforcer.kill("filtered");
+        assert_eq!(enforcer.audit_entries(100).len(), before);
+
+        let mut envelope = enforcer.envelope();
+        envelope.audit.enabled = false;
+        envelope.audit.log_success = true;
+        enforcer.update_envelope(envelope);
+        enforcer.reset();
+        assert_eq!(enforcer.audit_entries(100).len(), before);
+    }
+
+    /// POL-06: `max_time_ms` was documented and never compared, so a claim
+    /// declaring more time than the envelope allows was admitted.
+    #[test]
+    fn a_claim_over_the_declared_time_limit_is_refused() {
+        let mut envelope = SafetyEnvelope::default();
+        envelope.resource_limits.max_time_ms = 100;
+        let enforcer = Arc::new(SafetyEnforcer::with_envelope(envelope));
+        let req = SafetyRequest::new();
+
+        let refused = enforcer
+            .acquire(
+                &req,
+                ResourceClaim::new().with_concurrent(1).with_time_ms(101),
+            )
+            .map(drop);
+        assert_eq!(
+            refused,
+            Err(SafetyViolation::ResourceLimitExceeded {
+                resource: ResourceType::Time,
+                requested: 101,
+                available: 100,
+            })
+        );
+        assert_eq!(enforcer.usage().concurrent, 0, "a refusal holds nothing");
+
+        let admitted = enforcer.acquire(&req, ResourceClaim::new().with_time_ms(100));
+        assert!(admitted.is_ok());
+    }
+
+    /// POL-07, global counters: an acquire charged the RPM counter, the
+    /// minute rolled over before its token step failed (that step's
+    /// `maybe_reset` zeroed the counters), and the rollback subtracted from
+    /// the fresh zero, wrapping it to `u64::MAX` and refusing every request
+    /// until the next reset.
+    #[test]
+    fn a_rollback_after_the_window_resets_leaves_the_new_window_alone() {
+        let limiter = RateLimiter::new();
+        let charged = limiter
+            .try_acquire_global_rpm(10, 1.0)
+            .expect("first request");
+
+        // The minute ends; the token step's reset zeroes the counters, and
+        // a zero token budget refuses the request.
+        *limiter.last_reset.write() = Instant::now() - Duration::from_secs(61);
+        assert!(limiter.try_acquire_tokens(1, 0, 1.0).is_err());
+        assert_eq!(limiter.global_requests.load(Ordering::SeqCst), 0);
+
+        limiter.rollback_global_rpm(charged);
+        assert_eq!(
+            limiter.global_requests.load(Ordering::SeqCst),
+            0,
+            "the rollback reached into the new window"
+        );
+        assert!(limiter.try_acquire_global_rpm(10, 1.0).is_ok());
+    }
+
+    /// POL-07, per-source buckets: the rollback used the floor current at
+    /// rollback time, so a request charged in one window, rolled back in
+    /// the next, erased the new window's count of another request.
+    #[test]
+    fn a_source_rollback_uses_the_window_it_was_charged_in() {
+        let mut limiter = RateLimiter::new();
+        let source = make_node_id(7);
+        let charged_at = limiter
+            .try_acquire_source_rpm(&source, 10, 1.0)
+            .expect("first request");
+
+        // The next window begins and another request from the same source
+        // is counted in it.
+        limiter.created_at -= Duration::from_secs(60);
+        let next = limiter
+            .try_acquire_source_rpm(&source, 10, 1.0)
+            .expect("second request");
+        assert_eq!(next, charged_at + 1);
+
+        limiter.rollback_source_rpm(&source, charged_at);
+        let count = limiter
+            .per_source
+            .get(&source)
+            .map(|b| b.current_count(next))
+            .unwrap_or(0);
+        assert_eq!(count, 1, "the rollback erased the new window's request");
     }
 
     #[test]

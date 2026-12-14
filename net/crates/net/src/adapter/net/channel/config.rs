@@ -256,7 +256,12 @@ pub struct ChannelConfig {
     pub priority: u8,
     /// Default reliability mode for streams on this channel.
     pub reliable: bool,
-    /// Optional rate limit in packets per second.
+    /// Optional rate limit in packets per second on this node's own
+    /// publications to the channel (CPOL-03). Each published event counts
+    /// one packet, whatever its fan-out; a publish over the limit is refused
+    /// `AdapterError::Backpressure`, and a batch larger than one second's
+    /// allowance is refused outright. `Some(0)` refuses every publish.
+    /// Subscribers' receive rate is not limited by this.
     pub max_rate_pps: Option<u32>,
 }
 

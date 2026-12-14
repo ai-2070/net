@@ -184,6 +184,10 @@ pub const ERR_A2A_REPLY_TOO_LARGE: u16 = 0x8008;
 /// is idempotent per `(owner, task id)`.
 pub const A2A_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The refusal reason a configured submission gets when its reservation is
+/// cancelled before the launch (A2A-02).
+const CANCELLED_BEFORE_LAUNCH: &str = "cancelled by the requester before the task launched";
+
 /// The largest reply body — or request body — that can actually cross
 /// the A2A wire, in bytes.
 ///
@@ -1455,6 +1459,95 @@ struct ConfiguredA2a {
     _owner: Option<Arc<JournalOwner>>,
 }
 
+/// The capacity hold a decision opened (`AdmissionStore::open_decision`),
+/// owned for the whole decision so it is released on every way out of it
+/// but a launch (A2A-03).
+///
+/// A refusal releases it inline ([`Self::release`]). A panic in the
+/// preflight or the gate, or the handler's future being dropped, releases it
+/// from `Drop`, on a spawned task: the RPC layer contains a handler panic
+/// without restarting the process, so nothing else would ever clear the
+/// hold. A failed release write is retried like a terminal write
+/// ([`retry_transient_journal_write`]); one still failing is logged. Either
+/// way the record used to stay `deciding`, holding a capacity slot past its
+/// expiry and exempt from pruning, so unrelated tasks were answered `Busy`
+/// until the same id was retried or the journal reopened.
+struct DecisionHold {
+    store: SharedAdmissionStore,
+    /// Keeps the journal owned while a release is still in flight.
+    owner: Option<Arc<JournalOwner>>,
+    record: Option<AdmissionRecord>,
+}
+
+impl DecisionHold {
+    fn new(store: SharedAdmissionStore, owner: Option<Arc<JournalOwner>>) -> Self {
+        Self {
+            store,
+            owner,
+            record: None,
+        }
+    }
+
+    /// The decision is now open on `record`.
+    fn set(&mut self, record: AdmissionRecord) {
+        self.record = Some(record);
+    }
+
+    /// A launch consumed the hold: claiming the launch clears it.
+    fn launched(&mut self) {
+        self.record = None;
+    }
+
+    /// Release the hold now. A failed first attempt is retried in the
+    /// background, so the refusal is not held up behind a slow disk.
+    async fn release(&mut self) {
+        let Some(record) = self.record.take() else {
+            return;
+        };
+        if self.store.close_decision(&record, now_secs()).await.is_ok() {
+            return;
+        }
+        Self::spawn_release(Arc::clone(&self.store), self.owner.clone(), record);
+    }
+
+    fn spawn_release(
+        store: SharedAdmissionStore,
+        owner: Option<Arc<JournalOwner>>,
+        record: AdmissionRecord,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // The SDK has no `tracing` dependency: stderr, as elsewhere.
+            eprintln!(
+                "a2a: no runtime to release the capacity hold of task {}",
+                record.brief.task_id
+            );
+            return;
+        };
+        handle.spawn(async move {
+            let _owner = owner;
+            if let Err(e) = retry_transient_journal_write(TERMINAL_WRITE_BACKOFF, || {
+                store.close_decision(&record, now_secs())
+            })
+            .await
+            {
+                eprintln!(
+                    "a2a: the capacity hold of task {} could not be released ({e}); it holds \
+                     a slot until the same task is submitted again or the journal reopens",
+                    record.brief.task_id
+                );
+            }
+        });
+    }
+}
+
+impl Drop for DecisionHold {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            Self::spawn_release(Arc::clone(&self.store), self.owner.take(), record);
+        }
+    }
+}
+
 /// `tool_id` for a service's quotes: `net.a2a.task/{service_id}`. The
 /// engine's tool-binding check reads exactly this from the quote's
 /// capability tail.
@@ -1791,12 +1884,15 @@ impl ConfiguredA2a {
         // released on every outcome but a launch, which is what makes
         // "held across the awaited preflight and redemption" bounded
         // rather than permanent.
-        let mut deciding: Option<AdmissionRecord> = None;
-        let outcome = self.decide(&sub, &offer, &brief, &mut deciding).await;
-        if !matches!(outcome, Ok(Admitted::Launch)) {
-            if let Some(record) = deciding.as_ref() {
-                let _ = self.store.close_decision(record, now_secs()).await;
-            }
+        let mut deciding = DecisionHold::new(Arc::clone(&self.store), self._owner.clone());
+        let cancel = ticket.cancel_token().clone();
+        let outcome = self
+            .decide(&sub, &offer, &brief, &cancel, &mut deciding)
+            .await;
+        if matches!(outcome, Ok(Admitted::Launch)) {
+            deciding.launched();
+        } else {
+            deciding.release().await;
         }
         match outcome {
             // S8 — launch, retained for exactly as long as the offer
@@ -1836,7 +1932,8 @@ impl ConfiguredA2a {
         sub: &Submission<'_>,
         offer: &A2aOffer,
         brief: &TaskBrief,
-        deciding: &mut Option<AdmissionRecord>,
+        cancel: &CancelToken,
+        deciding: &mut DecisionHold,
     ) -> Result<Admitted, ReservationRefusal> {
         let (owner, task_id, tool_id) = (sub.owner, sub.task_id, sub.tool_id);
         let paid = offer.pricing_terms.is_some();
@@ -1923,7 +2020,7 @@ impl ConfiguredA2a {
                 .await
             {
                 Ok(DecisionOutcome::Open(open)) => {
-                    *deciding = Some((*open).clone());
+                    deciding.set((*open).clone());
                     record = Some(*open);
                 }
                 Ok(DecisionOutcome::Busy) => return Err(refuse(SubmitRejection::Busy)),
@@ -1933,7 +2030,23 @@ impl ConfiguredA2a {
 
         // S5 — the application preflight runs again, on every path:
         // authority may have changed since prepare.
-        if let Err(reason) = self.run_preflight(owner, offer, brief).await {
+        //
+        // Raced against the reservation's cancel token (A2A-02): the
+        // registry acknowledges a cancel of a `Requested` entry, and a
+        // preflight that never returns would otherwise keep it `Requested`,
+        // or let it go on to launch. A cancel here is answered as a
+        // refusal by the same dispatch a failed preflight takes, which
+        // already knows what to do if money may have moved.
+        let preflight = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CANCELLED_BEFORE_LAUNCH.to_string()),
+            r = self.run_preflight(owner, offer, brief) => r,
+        };
+        if let Err(reason) = preflight {
+            return Err(self.revoked(sub, record.as_ref(), reason).await);
+        }
+        if cancel.is_cancelled() {
+            let reason = CANCELLED_BEFORE_LAUNCH.to_string();
             return Err(self.revoked(sub, record.as_ref(), reason).await);
         }
 
@@ -1990,7 +2103,7 @@ impl ConfiguredA2a {
                 .await
             {
                 Ok(DecisionOutcome::Open(open)) => {
-                    *deciding = Some((*open).clone());
+                    deciding.set((*open).clone());
                     record = Some(*open);
                 }
                 Ok(DecisionOutcome::Busy) => return Err(refuse(SubmitRejection::Busy)),
@@ -2037,6 +2150,29 @@ impl ConfiguredA2a {
                     )))
                 }
             }
+        }
+
+        // This check is the launch point. A cancel acknowledged before it
+        // is answered here, as a pre-launch refusal. One acknowledged after
+        // it, even before the claim below is written, is a cancel of
+        // launched work. The launched task sees the tripped token and never
+        // starts the executor, and the terminal hook records
+        // `Launched → Terminal(Cancelled)`, exactly as for a cancel a moment
+        // after the executor started. The journal has no `Launched →
+        // Reconcile` edge, by design: the launch ledger is never rewritten.
+        //
+        // A cancel acknowledged while the payment was redeemed (or with a
+        // payment already on record) is not launched. The record is `Paid`
+        // now, so it goes to `Reconcile` with that reason, re-read from the
+        // store for its payer: money moved for work that will not run, and
+        // an operator resolves it.
+        if cancel.is_cancelled() {
+            let reason = CANCELLED_BEFORE_LAUNCH.to_string();
+            let current = match self.store.lookup(owner, task_id).await {
+                Ok(found) => found,
+                Err(e) => return Err(unavailable(e.to_string())),
+            };
+            return Err(self.revoked(sub, current.as_ref(), reason).await);
         }
 
         // S7 — the launch claim is durable BEFORE the spawn. A write
@@ -2298,7 +2434,19 @@ impl RpcHandler for ConfiguredStatusHandler {
             // evicted, or whose process is gone, still answers what the
             // admission record knows — including the interrupted states a
             // successor owner inherits.
-            if let Ok(Some(found)) = self.cfg.store.lookup(owner, &task_id).await {
+            //
+            // A lookup that fails is an error, never `null` (A2A-05): `null`
+            // means "no such task", and an unreadable or corrupt journal may
+            // hold a paid, launched task. The caller sees the failure.
+            let found = self.cfg.store.lookup(owner, &task_id).await.map_err(|e| {
+                RpcHandlerError::Application {
+                    code: NRPC_TYPED_HANDLER_ERROR,
+                    message: bounded_reason(format!(
+                        "the admission journal could not be read for this task: {e}"
+                    )),
+                }
+            })?;
+            if let Some(found) = found {
                 record = found.state.status().map(|state| TaskRecord {
                     brief: found.brief,
                     state,

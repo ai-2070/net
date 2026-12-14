@@ -139,7 +139,7 @@ pub async fn spawn(nrpc_tail: NrpcTail) -> color_eyre::Result<Harness> {
     let operator_keypair = EntityKeypair::generate();
     let mut registry = OperatorRegistry::new();
     registry.register(&operator_keypair);
-    let verifier = Arc::new(AdminVerifier::new(Arc::new(registry), 1));
+    let verifier = Arc::new(AdminVerifier::new(Arc::new(registry.clone()), 1));
 
     let cluster = build_cluster(Arc::clone(&verifier))
         .await
@@ -231,7 +231,10 @@ pub async fn spawn(nrpc_tail: NrpcTail) -> color_eyre::Result<Harness> {
     // accessors returns its mesh-less default.
     let identity = OperatorIdentity::from_keypair(operator_keypair);
     let deck = Arc::new(
-        DeckClient::from_runtime(sdk0.runtime(), identity).with_mesh(node0.mesh().node_arc()),
+        // The verifier's registry, so commits are signed (DECK-01).
+        DeckClient::from_runtime(sdk0.runtime(), identity)
+            .with_operator_registry(registry)
+            .with_mesh(node0.mesh().node_arc()),
     );
     let this_node = node0.node_id();
 

@@ -2,9 +2,9 @@
 
 ## Status
 
-**In progress, 2026-12-14.** Phase F1 has landed (the guard plan). Phase A is on PR #1590 and Phase B on PR #1591, both awaiting review. Phases C, D, E and F2–F7 are under way, each on its own branch. This is the successor plan that [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) defers to under *Not in scope*. That plan took every High through Phases A–F. What remains is in [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md): the Mediums, the Lows, and the qualified entries whose severity or intent the audit left open. The decisions under *The design* need answers before Phase A.
+**In progress, 2026-12-14.** The maintainer took every recommendation under *Decisions for the maintainer* (2026-12-13). Phase F1 has landed (the guard plan, #1586), and M0, Phase A (#1590), Phase B (#1591) and Phase C (#1599) are done. Phases D, E and F2–F7 are on their own PRs. This is the successor plan that [`BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md`](BUG_AUDIT_2026_11_14_REMEDIATION_PLAN.md) defers to under *Not in scope*. That plan took every High through Phases A–F. What remains is in [`BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md): the Mediums, the Lows, and the qualified entries whose severity or intent the audit left open.
 
-Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 (`SUBP05_MIGRATION_HANDOFF_DESIGN.md`, in PR #1583 and not yet on `master`), NHS-02 and ANCHOR-01, which still need a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md). The SUBP-05 note is on branch `subp-05-design` until #1583 merges. Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
+Four items are tracked elsewhere, and only two of them are open Highs: SUBP-05 with the new SUBP-09 ([`SUBP05_MIGRATION_HANDOFF_DESIGN.md`](SUBP05_MIGRATION_HANDOFF_DESIGN.md), merged in #1583), and NHS-02 ([`NHS02_ROUTED_REPLACEMENT_DESIGN.md`](NHS02_ROUTED_REPLACEMENT_DESIGN.md), merged in #1588). The other two are ANCHOR-01, a qualified finding handled with the Highs, which still needs a design, and REPL-07 R7d, the open last slice of [`REPL07_DIVERGENCE_DESIGN.md`](REPL07_DIVERGENCE_DESIGN.md), which is not a finding of its own. Five gang Mediums (GANG-04/05/06/07/08) and the qualified GANG-10 are planned in [`GANG_CLAIM_GUARD_PLAN.md`](GANG_CLAIM_GUARD_PLAN.md) and only referenced here.
 
 ## The gap
 
@@ -12,16 +12,16 @@ Four open Highs are tracked elsewhere: SUBP-05 with the new SUBP-09 (`SUBP05_MIG
 |---|---|
 | Medium | 225 (230 when planned; F1 closed GANG-04/05/06/07/08) |
 | Low | 15 |
-| Qualified, potential, known limitation or unconfirmed | 92 (93 when planned; F1 closed GANG-10) |
-| High | 0 here (four open Highs are tracked elsewhere, above) |
+| Qualified, potential, known limitation or unconfirmed | 93 (94 when planned; F1 closed GANG-10). ANCHOR-01 is among them, and is tracked with the Highs |
+| High | 2: SUBP-05 and NHS-02, both tracked elsewhere (above) |
 
 How these were counted, so the count can be repeated:
 
 1. Every `### <ID> — <title>` entry before `## Security fix round` is a finding: 495 in all, which matches the document's header. Its severity is the first word of its `**Severity` line.
-2. A finding counts as fixed if its ID appears after that heading, or in the remediation plan, with grouped IDs expanded (`GANG-01/02/03`, `BLOB-01, -04`, `NRTC-01..05`).
+2. A finding counts as fixed if its ID appears after that heading (except in a round's *Left open* section), or in the remediation plan, with grouped IDs expanded (`GANG-01/02/03`, `BLOB-01, -04`, `NRTC-01..05`).
 3. Every Medium that step 2 marked fixed was then checked by hand. Of the 46, 34 have a fix commit. The other twelve are PFACE-01, GRPC-01..06 and NRTC-01..05: the remediation plan names them only to say they are open (its F5 correction).
 
-The result was 230 open Mediums when this plan was drafted, 225 once Phase F1 landed. The remediation plan estimated about 237 on a coarser basis. The difference does not matter for the work, because rule 1 below re-checks every finding at head before it is fixed. The script used for this count was a throwaway; slice M0 commits one (Phase 0).
+The result was 230 open Mediums when this plan was drafted, 225 once Phase F1 landed. The remediation plan estimated about 237 on a coarser basis. The difference does not matter for the work, because rule 1 below re-checks every finding at head before it is fixed. The script is [`.github/scripts/audit-inventory.mjs`](../../../.github/scripts/audit-inventory.mjs) (slice M0). The figures above are the baseline at the start of the plan. Run with `--counts`, the script prints the current figures instead: after Phase A, 203 open Mediums. `--area POL,PAY` prints one phase's open list. It reports ANCHOR-01 as qualified because that is its severity in the audit, though it is handled with the Highs.
 
 ## The design
 
@@ -65,20 +65,22 @@ Each phase lists its slices. A slice is a few findings in the same code, landed 
 
 ### Phase 0: baseline
 
-- **M0.** Commit the inventory script (`.github/scripts/audit-inventory.py` or similar) and re-run it at the start of each phase. It prints the open list per area. Then run one re-check pass over the whole list and record findings already fixed, so the phases start from a true list. No code changes.
+- **M0.** ✅ Commit the inventory script and re-run it at the start of each phase. It prints the open list per area. As landed: the script is Node, not Python, so it runs on a workstation with only the web toolchain (`node .github/scripts/audit-inventory.mjs --self-test` checks its parsing). The re-check pass is done per phase, at the phase's start, rather than once over the whole list here: a whole-list pass would go stale before Phase H, and rule 1 re-checks each finding at its slice's head anyway.
 
 ### Phase A: policy, payments and authority (22)
 
-These come first because each one bears on who may do what, or on money.
+These come first because each one bears on who may do what, or on money. ✅ All 22 landed on branch `mediums-a`; the audit's round *Follow-up round — 2026-12-13, Mediums Phase A* lists the commits, witnesses and behaviour changes. One proof is only half run: the Unix half of PAY-06's same-file reopen (`#[cfg(unix)]`) was never run locally, and CI's Linux jobs are its first run (the round's *Left open* list).
 
 | Slice | Findings | Proof |
 |---|---|---|
-| A1 | **POL-02/03/04/05** (kill switch and audit) | Automatic kill reset and concurrent kill checks finish under writer contention. Configuration and runtime state agree after an update, and an updated audit setting reaches the active log. |
-| A2 | **POL-06/07/11** | A declared execution-time limit stops the request. A quota rollback subtracts from the window it acquired in. The strict inference default reads the right tag key. |
-| A3 | **PAY-02, PAY-06** | A stale settlement owner cannot touch its successor's claim. A billing retry after a torn record repairs the tail before it appends. |
-| A4 | **DECK-01/02/03/04** | With an admin verifier installed, the client signs its commits. Confirmation applies the preview the operator approved. Local maintenance shows one local node and current state. |
-| A5 | **A2A-01/02/03/05** | An acknowledged cancel wins over a late result. Admission sees the cancel. Failed hold cleanup returns its capacity. A durable read error is reported as an error, not as absence. |
-| A6 | **CPOL-03, ENR-02, ANCHOR-05, OLB-01, SUBNET-06** | The channel packet-rate limit is enforced. Issuance timestamps survive a clock rollback through the writer's own decoder. A rate-limited request creates no game. A retained identity pin is not treated as live reachability. An invalidation snapshot spares a newer replacement context. |
+| A1 ✅ | **POL-02/03/04/05** (kill switch and audit) | Automatic kill reset and concurrent kill checks finish under writer contention. Configuration and runtime state agree after an update, and an updated audit setting reaches the active log. |
+| A2 ✅ | **POL-06/07/11** | A declared execution-time limit stops the request. A quota rollback subtracts from the window it acquired in. The strict inference default reads the right tag key. |
+| A3 ✅ | **PAY-02, PAY-06** | A stale settlement owner cannot touch its successor's claim. A billing retry after a torn record repairs the tail before it appends. |
+| A4 ✅ | **DECK-01/02/03/04** | With an admin verifier installed, the client signs its commits. Confirmation applies the preview the operator approved. Local maintenance shows one local node and current state. |
+| A5 ✅ | **A2A-01/02/03/05** | An acknowledged cancel wins over a late result. Admission sees the cancel. Failed hold cleanup returns its capacity. A durable read error is reported as an error, not as absence. |
+| A6 ✅ | **CPOL-03, ENR-02, ANCHOR-05, OLB-01, SUBNET-06** | The channel packet-rate limit is enforced. Issuance timestamps survive a clock rollback through the writer's own decoder. A rate-limited request creates no game. A retained identity pin is not treated as live reachability. An invalidation snapshot spares a newer replacement context. |
+
+As landed, where it departs from the proof column: POL-06 refuses a claim that declares more than the limit, and nothing stops a request that overruns what it declared (the field's doc now says so). DECK-02 covers all seven ICE confirmations, not only force-restart. OLB-01 requires a live session of any transport rather than a direct (unrelayed) one, so relayed providers behave as before. PAY-06 also fixed a Windows billing-log handle that wrote at its own offset.
 
 ### Phase B: durable state, logs and replication (25)
 

@@ -47,7 +47,11 @@ pub struct MeshOsSnapshot {
     /// Replicas observed, with their holder sets + the desired
     /// count + the elected leader.
     pub replicas: BTreeMap<ChainId, ReplicaSnapshot>,
-    /// Per-peer locality / health summary.
+    /// Per-peer locality / health summary: every node but this one.
+    /// This node's own state is [`Self::local_maintenance`] and its
+    /// siblings, so a consumer that lists the fleet (the Deck's NODES table,
+    /// its node count) adds one local row to these and counts it once
+    /// (DECK-03).
     pub peers: BTreeMap<NodeId, PeerSnapshot>,
     /// Peers on the local avoid list with their TTLs.
     pub avoid_list: BTreeMap<NodeId, AvoidEntrySnapshot>,
@@ -755,6 +759,12 @@ impl MeshOsSnapshot {
                 entry.software_version = inv.software_version.clone();
                 entry.forked_from = inv.forked_from;
             }
+            // Self-inclusion rule (DECK-03): `peers` is every node but
+            // this one. `actual.maintenance` keys every node an admin
+            // event targeted, this one included, and copying it through
+            // put the local node in `peers` too: listed twice, counted
+            // twice.
+            peers.remove(&this_node);
             peers
         };
 
@@ -1126,6 +1136,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// DECK-03: maintenance on the local node put it in `actual.maintenance`,
+    /// which the snapshot copied into `peers`, while the Deck adds its own
+    /// local row: one node listed twice, and a single-node fleet counted as
+    /// two. `peers` holds every node but this one.
+    #[test]
+    fn local_maintenance_does_not_list_this_node_as_a_peer() {
+        let this_node: NodeId = 7;
+        let remote: NodeId = 9;
+        let mut actual = MeshOsState::default();
+        actual.last_tick = Some(Instant::now());
+        for node in [this_node, remote] {
+            actual.apply(
+                &crate::adapter::net::behavior::meshos::event::MeshOsEvent::AdminEvent(
+                    crate::adapter::net::behavior::meshos::event::AdminEvent::EnterMaintenance {
+                        node,
+                        drain_for: None,
+                    },
+                ),
+                this_node,
+            );
+        }
+
+        let snap = MeshOsSnapshot::from_state(
+            &actual,
+            &DesiredState::default(),
+            &[],
+            &[],
+            Vec::new(),
+            &std::collections::VecDeque::new(),
+            &std::collections::VecDeque::new(),
+            this_node,
+        );
+        assert!(
+            !snap.peers.contains_key(&this_node),
+            "this node is not its own peer"
+        );
+        assert_eq!(
+            snap.peers.get(&remote).and_then(|p| p.maintenance),
+            Some(MaintenanceMirrorSnapshot::EnteringMaintenance)
+        );
+        assert!(matches!(
+            snap.local_maintenance,
+            MaintenanceStateSnapshot::EnteringMaintenance { .. }
+        ));
     }
 
     #[test]

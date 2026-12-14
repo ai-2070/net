@@ -52,6 +52,12 @@ pub enum RequiredCapability {
     /// Any tag with this `(axis, key)` is sufficient (presence or
     /// value). Built by `require_axis_value!("<axis>", "<key>")`.
     AxisKey(TagKey),
+    /// Any tag with this `(axis, key)` or with a dotted sub-key of it
+    /// (`<key>.*`), presence or value. For an indexed collection, whose
+    /// tags are all sub-keys: `software.model` is satisfied by the
+    /// `software.model.0.id` that `CapabilitySet::set_models` emits
+    /// (POL-11). `AxisKey` stays exact.
+    AxisKeyFamily(TagKey),
 }
 
 impl RequiredCapability {
@@ -72,6 +78,12 @@ impl RequiredCapability {
                 .tags
                 .iter()
                 .any(|t| matches!(t.axis_key_ref(), Some((a, k)) if a == key.axis && k == key.key)),
+            Self::AxisKeyFamily(family) => ctx.tags.iter().any(|t| {
+                matches!(t.axis_key_ref(), Some((a, k)) if a == family.axis
+                    && (k == family.key
+                        || k.strip_prefix(family.key.as_str())
+                            .is_some_and(|rest| rest.starts_with('.'))))
+            }),
         }
     }
 }
@@ -531,6 +543,29 @@ mod tests {
     }
 
     // ---- evaluation ---------------------------------------------------------
+
+    /// POL-11: a key family matches the key and its dotted sub-keys, and
+    /// nothing that merely shares the prefix; `AxisKey` stays exact.
+    #[test]
+    fn a_key_family_matches_its_sub_keys_and_nothing_else() {
+        let family =
+            RequiredCapability::AxisKeyFamily(TagKey::new(TaxonomyAxis::Software, "model"));
+        let exact = RequiredCapability::AxisKey(TagKey::new(TaxonomyAxis::Software, "model"));
+        let m = meta();
+        let holds = |r: &RequiredCapability, tags: &[Tag]| r.evaluate(&EvalContext::new(tags, &m));
+
+        let indexed = [axis_eq(TaxonomyAxis::Software, "model.0.id", "llama")];
+        assert!(holds(&family, &indexed));
+        assert!(!holds(&exact, &indexed), "AxisKey is not broadened");
+
+        let bare = [axis_present(TaxonomyAxis::Software, "model")];
+        assert!(holds(&family, &bare));
+
+        let lookalike = [axis_present(TaxonomyAxis::Software, "models")];
+        assert!(!holds(&family, &lookalike));
+        let other_axis = [axis_eq(TaxonomyAxis::Hardware, "model.0.id", "x")];
+        assert!(!holds(&family, &other_axis));
+    }
 
     #[test]
     fn tag_variant_matches_exact_tag() {

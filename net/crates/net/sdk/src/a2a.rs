@@ -1014,6 +1014,15 @@ impl AdmissionTicket {
         self.brief.as_ref()
     }
 
+    /// The reserved entry's cancel token: tripped by
+    /// [`TaskRegistry::cancel`] from the moment of the reservation, before
+    /// any launch. A caller that awaits anything between reserving and
+    /// launching (an admission decision) watches it, so an acknowledged
+    /// cancel stops the admission too (A2A-02).
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+
     /// Keep this task's terminal record for `secs` instead of the global
     /// [`TERMINAL_RECORD_TTL_SECS`] (builder-style) — a catalog-driven
     /// service sets it from the offer's published `retention_secs`, so what
@@ -1082,21 +1091,35 @@ impl AdmissionTicket {
             // wins over a simultaneous cancel. Whatever it returns, a requested
             // cancel makes the outcome `Cancelled` — the requester asked to
             // stop, so a partial result isn't promoted.
-            let r = tokio::select! {
-                biased;
-                r = executor.run(brief, cancel.clone()) => r,
-                _ = cancel.cancelled() => Err("cancelled".to_string()),
-            };
-            panic_guard.armed = false;
-            let final_state = if cancel.is_cancelled() {
-                TaskState::Cancelled
+            // A reservation cancelled before its launch never starts: the
+            // `biased` select below polls the executor first, so without this
+            // check a cancel that was already acknowledged still let the
+            // executor's first poll run (A2A-02).
+            let r = if cancel.is_cancelled() {
+                Err("cancelled".to_string())
             } else {
-                match r {
-                    Ok(result_ref) => TaskState::Completed { result_ref },
-                    Err(error) => TaskState::Failed { error },
+                tokio::select! {
+                    biased;
+                    r = executor.run(brief, cancel.clone()) => r,
+                    _ = cancel.cancelled() => Err("cancelled".to_string()),
                 }
             };
-            set_state(&inner, hook.as_ref(), &id_run, final_state);
+            panic_guard.armed = false;
+            // Cancellation precedence is decided inside `set_state_with`, under
+            // the map lock `cancel` holds while it trips the token (A2A-01). A
+            // sample taken here, before the lock, let a cancel acknowledged in
+            // between be followed by a `Completed` it had just been told would
+            // not happen.
+            set_state_with(&inner, hook.as_ref(), &id_run, |e| {
+                if e.cancel.is_cancelled() {
+                    TaskState::Cancelled
+                } else {
+                    match r {
+                        Ok(result_ref) => TaskState::Completed { result_ref },
+                        Err(error) => TaskState::Failed { error },
+                    }
+                }
+            });
         });
         id
     }
@@ -1485,10 +1508,22 @@ fn set_state(
     id: &(TaskOwner, String),
     state: TaskState,
 ) {
+    set_state_with(inner, hook, id, |_| state);
+}
+
+/// [`set_state`] with the new state chosen from the entry, under the map lock:
+/// whatever `choose` reads (the cancel token, above all) cannot change between
+/// the choice and the write. Called only for an entry still in flight.
+fn set_state_with(
+    inner: &Arc<Mutex<HashMap<(TaskOwner, String), Entry>>>,
+    hook: Option<&TerminalHook>,
+    id: &(TaskOwner, String),
+    choose: impl FnOnce(&Entry) -> TaskState,
+) {
     let mut map = inner.lock();
     let landed = match map.get_mut(id) {
         Some(e) if !e.state.is_terminal() => {
-            e.state = state;
+            e.state = choose(e);
             e.updated_at = now_secs();
             e.state.is_terminal().then(|| e.state.clone())
         }
@@ -1962,6 +1997,92 @@ mod tests {
             cancel.cancelled().await;
             Err("cancelled".to_string())
         }
+    }
+
+    /// An executor that reports its return on a channel and completes.
+    struct ReportingExecutor {
+        started: std::sync::mpsc::Sender<()>,
+        go: Arc<tokio::sync::Notify>,
+        returning: std::sync::mpsc::Sender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskExecutor for ReportingExecutor {
+        async fn run(&self, _brief: TaskBrief, _cancel: CancelToken) -> Result<String, String> {
+            let _ = self.started.send(());
+            self.go.notified().await;
+            let _ = self.returning.send(());
+            Ok("blob://late".to_string())
+        }
+    }
+
+    /// A2A-01: the completion chose between `Cancelled` and its result from
+    /// a token sample taken before the map lock, so a cancel landing between
+    /// the sample and the write was acknowledged (`cancel` returned true)
+    /// and then overwritten by `Completed`. Built exactly: the test holds
+    /// the map lock while the executor returns, trips the entry's token
+    /// under it as `cancel` does, then lets the completion in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_acknowledged_cancel_wins_over_a_result_committed_after_it() {
+        let reg = TaskRegistry::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let brief = TaskBrief::new("races its own cancel");
+        let key = (TaskOwner::Local, brief.task_id.clone());
+
+        let go = Arc::new(tokio::sync::Notify::new());
+        let id = reg
+            .submit(
+                TaskOwner::Local,
+                brief,
+                Arc::new(ReportingExecutor {
+                    started: started_tx,
+                    go: go.clone(),
+                    returning: tx,
+                }),
+            )
+            .expect("accepted");
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("executor started");
+        {
+            let held = reg.inner.lock();
+            go.notify_one();
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("executor ran");
+            // The completion is now past its own work and waiting on the lock.
+            std::thread::sleep(Duration::from_millis(100));
+            let entry = held.get(&key).expect("entry");
+            assert!(!entry.state.is_terminal(), "still in flight");
+            entry.cancel.cancel(); // what `cancel` does, and it would return true
+        }
+
+        assert_eq!(wait_terminal(&reg, &id).await, TaskState::Cancelled);
+    }
+
+    /// A2A-02, the launch half: `cancel` acknowledges a reservation still
+    /// `Requested`, and the launched task's `biased` select polled the
+    /// executor before the already-tripped token, so the work's first poll
+    /// ran anyway. A reservation cancelled before its launch never runs.
+    #[tokio::test]
+    async fn a_reservation_cancelled_before_launch_never_runs() {
+        let reg = TaskRegistry::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (started, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let brief = TaskBrief::new("cancelled while admitted");
+        let Admission::Reserved(ticket) = reg.reserve(TaskOwner::Local, brief).expect("reserves")
+        else {
+            panic!("a fresh id reserves");
+        };
+        let id = ticket.task_id().to_string();
+        assert!(reg.cancel(TaskOwner::Local, &id), "in flight");
+
+        ticket.launch(Arc::new(SignallingExecutor {
+            runs: Arc::clone(&runs),
+            started,
+        }));
+        assert_eq!(wait_terminal(&reg, &id).await, TaskState::Cancelled);
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the executor never ran");
     }
 
     fn completing_executor() -> Arc<dyn TaskExecutor> {

@@ -69,5 +69,5 @@ pub use net::adapter::net::behavior::meshos::{
     IceActionProposal, LogLevel, LogLine, LogRecord, MaintenanceMirrorSnapshot,
     MaintenanceStateSnapshot, MeshOsSnapshot, MigrationId, MigrationPhaseSnapshot,
     MigrationSnapshot, NodeId, PeerHealthSnapshot, PeerSnapshot, ReplicaSnapshot,
-    RestartStateSnapshot, VerificationOutcome, VerifyError,
+    RestartStateSnapshot, VerificationOutcome, VerifyError, DEFAULT_SIGNING_FRESHNESS_WINDOW,
 };

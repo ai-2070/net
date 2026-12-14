@@ -330,6 +330,12 @@ pub enum LedgerError {
     /// Empty or oversized receipt payload.
     #[error("receipt payload size is invalid")]
     InvalidResult,
+    /// The clock reads earlier than the claim being issued (it stepped
+    /// back). Nothing changed: an issuance stamped before its claim is a
+    /// record this ledger's own decoder refuses on reopen, and with it the
+    /// whole ledger (ENR-02). Retry once the clock has passed the claim.
+    #[error("the clock is behind this claim's timestamp; retry once it has caught up")]
+    ClockBehind,
     /// Revision counter or timestamp arithmetic would overflow.
     #[error("enrollment ledger counter overflow")]
     Overflow,
@@ -683,6 +689,10 @@ impl EnrollmentLedger {
             }
             other => return Err(terminal_error(other)),
         };
+        // The decoder's invariant, enforced before anything is written.
+        if now < claimed_at {
+            return Err(LedgerError::ClockBehind);
+        }
         rec.policy.check_redemption_at(now)?;
         if payload.is_empty() || payload.len() > self.limits.max_result_bytes {
             return Err(LedgerError::InvalidResult);

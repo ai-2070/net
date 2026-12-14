@@ -437,6 +437,19 @@ struct QuoteRecord {
     /// every legacy record.
     #[serde(default)]
     settle_ambiguous: bool,
+    /// Which claim holds this record: bumped by every `Claim::Fresh`, the
+    /// stale takeover included, and carried by that attempt to its release
+    /// and completion.
+    ///
+    /// BUG_AUDIT_2026_11_14 PAY-02: a takeover left nothing to tell the two
+    /// attempts apart, so the superseded one, back from a slow facilitator,
+    /// could release the record out from under its successor (which then
+    /// moved funds into "record vanished mid-settle"), or complete it. A
+    /// release now names its generation and is a no-op once another claim
+    /// holds the record. `0` on a legacy record, which no live attempt
+    /// holds.
+    #[serde(default)]
+    claim_generation: u64,
 }
 
 /// What survives retention of a **redeemed** record: the minimum needed
@@ -515,6 +528,19 @@ struct EngineState {
     /// only by the two redemption gates.
     #[serde(default)]
     redemptions: BTreeMap<String, RedemptionTombstone>,
+    /// The last claim generation handed out, across every record and every
+    /// record lifetime. A record released and created again would otherwise
+    /// restart at 1, and an attempt still holding the first lifetime's 1
+    /// could release the new claim (PAY-02 review). `0` on a legacy store.
+    #[serde(default)]
+    last_claim_generation: u64,
+}
+
+/// A claim generation no attempt has held for this record or any other:
+/// above `last`, the store's counter, and above `held`, the record's current
+/// one (a legacy record may predate the counter).
+fn next_claim_generation(last: u64, held: u64) -> u64 {
+    last.max(held).wrapping_add(1)
 }
 
 impl RedemptionTombstone {
@@ -718,7 +744,9 @@ fn prune_terminal(
 }
 
 enum Claim {
-    Fresh,
+    /// A claim was taken; the generation it holds (see
+    /// `QuoteRecord::claim_generation`).
+    Fresh(u64),
     AlreadySettled,
     AlreadyServed(Box<BillingEvent>, Option<VerificationTier>, bool),
     InProgress,
@@ -1316,6 +1344,7 @@ impl PaymentEngine {
                 // attempt's hash and has to move with the record. Applied
                 // once the borrow ends.
                 let mut rebind_consumed_from: Option<String> = None;
+                let last_generation = s.last_claim_generation;
                 let claim: Claim = 'claim: {
                     if let Some(rec) = s.quotes.get_mut(&quote_id) {
                         if let Some(reason) = &rec.frozen {
@@ -1449,7 +1478,9 @@ impl PaymentEngine {
                                 rec.payload_b64 = BASE64.encode(payload.bytes());
                             }
                             rec.in_flight_since_ns = Some(now_ns);
-                            break 'claim Claim::Fresh;
+                            rec.claim_generation =
+                                next_claim_generation(last_generation, rec.claim_generation);
+                            break 'claim Claim::Fresh(rec.claim_generation);
                         }
                         if expired {
                             break 'claim Claim::Expired;
@@ -1461,7 +1492,9 @@ impl PaymentEngine {
                         // it.
                         rec.in_flight = true;
                         rec.in_flight_since_ns = Some(now_ns);
-                        break 'claim Claim::Fresh;
+                        rec.claim_generation =
+                            next_claim_generation(last_generation, rec.claim_generation);
+                        break 'claim Claim::Fresh(rec.claim_generation);
                     }
                     // No record at all: nothing to reconcile, so an expired
                     // quote cannot mint one. This is also what keeps retention
@@ -1506,6 +1539,7 @@ impl PaymentEngine {
                         billing: None,
                         billing_published: false,
                         settle_ambiguous: false,
+                        claim_generation: next_claim_generation(last_generation, 0),
                     };
                     s.consumed.insert(payload_hash.clone(), quote_id.clone());
                     s.quotes.insert(quote_id.clone(), record);
@@ -1527,20 +1561,23 @@ impl PaymentEngine {
                              indefinitely by design and are the likely cause"
                         );
                     }
-                    Claim::Fresh
+                    Claim::Fresh(next_claim_generation(last_generation, 0))
                 };
+                if let Claim::Fresh(generation) = claim {
+                    s.last_claim_generation = generation;
+                }
                 // The stale-takeover rebind, now that `rec` is released.
                 if let Some(dead) = rebind_consumed_from {
                     s.consumed.remove(&dead);
                     s.consumed.insert(payload_hash.clone(), quote_id.clone());
                 }
-                let dirty = matches!(claim, Claim::Fresh) || retired > 0;
+                let dirty = matches!(claim, Claim::Fresh(_)) || retired > 0;
                 (claim, dirty)
             })
             .await?
         };
 
-        match claim {
+        let generation = match claim {
             Claim::Frozen(reason) => {
                 return Ok(PaymentDecision::Rejected {
                     reason: RejectReason::QuoteFrozen(reason),
@@ -1583,14 +1620,15 @@ impl PaymentEngine {
                 // this retry is a re-verify, never a second settle.
                 return self.re_verify(&quote.quote_id, required_tier, now_ns).await;
             }
-            Claim::Fresh => {}
-        }
+            Claim::Fresh(generation) => generation,
+        };
 
         // -- verify (facilitator I/O, no lock held).
         let verify = match self.facilitator.verify(payload, &quote.requirements).await {
             Ok(v) => v,
             Err(e) => {
-                self.release_claim(&quote.quote_id, &payload_hash).await?;
+                self.release_claim(&quote.quote_id, &payload_hash, generation)
+                    .await?;
                 return Ok(PaymentDecision::FacilitatorFailure {
                     kind: e.kind,
                     retryable: e.retryable,
@@ -1605,7 +1643,8 @@ impl PaymentEngine {
                 .invalid_reason
                 .clone()
                 .unwrap_or_else(|| "unspecified".to_string());
-            self.release_claim(&quote.quote_id, &payload_hash).await?;
+            self.release_claim(&quote.quote_id, &payload_hash, generation)
+                .await?;
             return Ok(PaymentDecision::Rejected {
                 reason: RejectReason::VerifyRejected(reason),
             });
@@ -1617,11 +1656,13 @@ impl PaymentEngine {
             Err(e) => {
                 if e.kind == FacilitatorErrorKind::Rejected {
                     // The facilitator answered, and said no: nothing moved.
-                    self.release_claim(&quote.quote_id, &payload_hash).await?;
+                    self.release_claim(&quote.quote_id, &payload_hash, generation)
+                        .await?;
                 } else {
                     // Timeout / unavailable / off-protocol: the transfer may
                     // have settled. Keep the evidence (PAY-03).
-                    self.mark_settle_ambiguous(&quote.quote_id, now_ns).await?;
+                    self.mark_settle_ambiguous(&quote.quote_id, &payload_hash, generation, now_ns)
+                        .await?;
                 }
                 return Ok(PaymentDecision::FacilitatorFailure {
                     kind: e.kind,
@@ -1637,7 +1678,8 @@ impl PaymentEngine {
                 .error_reason
                 .clone()
                 .unwrap_or_else(|| "unspecified".to_string());
-            self.release_claim(&quote.quote_id, &payload_hash).await?;
+            self.release_claim(&quote.quote_id, &payload_hash, generation)
+                .await?;
             return Ok(PaymentDecision::Rejected {
                 reason: RejectReason::SettleFailed(reason),
             });
@@ -1669,17 +1711,133 @@ impl PaymentEngine {
         let settle_payer = settle.response.view().payer.clone();
 
         let quote_id = quote.quote_id.clone();
-        type Completion = Result<(PaymentDecision, Option<BillingEvent>), EngineError>;
-        let (decision, fresh_billing) =
-            mutate_json::<EngineState, Completion, _>(&self.state_path, |s| {
-                // Facilitator-answer sanity, before any amount reasoning:
-                // [a] the settlement must be on the QUOTED network — a
-                //     receipt from some other chain is worth nothing here;
-                // [b] the transaction must not already satisfy another quote
-                //     (receipt replay: one on-chain settlement, one serve).
-                // Both are misbehavior-of-the-money-machinery: invalidate
-                // and freeze, never a retryable shrug.
-                if settle_network != quoted_network {
+        // Lives for one completion and is consumed at once: boxing the large
+        // arm would allocate on every payment to save stack nothing holds.
+        #[allow(clippy::large_enum_variant)]
+        enum Completed {
+            Decided(PaymentDecision, Option<BillingEvent>),
+            /// Another attempt on this same authorization recorded the
+            /// settlement first, and nothing was billed.
+            AlreadySettled,
+        }
+        type Completion = Result<Completed, EngineError>;
+        let completed = mutate_json::<EngineState, Completion, _>(&self.state_path, |s| {
+            // PAY-02: the claim may have been taken over while this
+            // attempt was at the facilitator (a stale takeover after
+            // `in_flight_ttl_ns`). Whose settlement this is decides what
+            // it may write.
+            let current = s
+                .quotes
+                .get_mut(&quote_id)
+                .ok_or_else(|| EngineError::State("record vanished mid-settle".into()))?;
+            // The evidence branches below record the transaction under the
+            // network it actually settled on: the facilitator's network is
+            // not validated against the quote's until further down, and a
+            // wrong-network receipt keyed under the quoted network would
+            // poison that network's real transaction of the same id.
+            let tx_key = format!("{settle_network}|{transaction}");
+            if current.payload_hash != payload_hash {
+                // Taken over by a different authorization: this is a
+                // second payment for one quote. It is not this record's
+                // outcome and must not complete it, but money moved, so
+                // it is kept: the quote freezes with the transaction
+                // named, is never released, and serves nobody until an
+                // operator reconciles both payments.
+                let reason = format!(
+                    "a superseded settlement attempt reported transaction `{transaction}` \
+                         on `{settle_network}` after another authorization took the claim over; \
+                         reconcile both before serving"
+                );
+                current.frozen = Some(reason.clone());
+                current.settle_ambiguous = true;
+                s.consumed_transactions
+                    .entry(tx_key)
+                    .or_insert_with(|| quote_id.clone());
+                return Ok(Completed::Decided(
+                    PaymentDecision::Rejected {
+                        reason: RejectReason::QuoteFrozen(reason),
+                    },
+                    None,
+                ));
+            }
+            if let Some(billing) = &current.billing {
+                // The same authorization, already completed and billed
+                // by the attempt that holds the claim now: one
+                // settlement, reported, not recorded twice.
+                return Ok(Completed::Decided(
+                    PaymentDecision::Served {
+                        billing: Box::new(billing.clone()),
+                        tier: best_verified_tier(&current.chain)
+                            .unwrap_or(VerificationTier::Observed),
+                    },
+                    None,
+                ));
+            }
+            if !current.chain.is_empty() {
+                return Ok(Completed::AlreadySettled);
+            }
+            if let Some(frozen) = current.frozen.clone() {
+                // A superseded attempt froze the quote (above) while
+                // this one was at the facilitator.
+                let reason =
+                    format!("{frozen}; the current attempt reported transaction `{transaction}`");
+                current.frozen = Some(reason.clone());
+                current.in_flight = false;
+                s.consumed_transactions
+                    .entry(tx_key)
+                    .or_insert_with(|| quote_id.clone());
+                return Ok(Completed::Decided(
+                    PaymentDecision::Rejected {
+                        reason: RejectReason::QuoteFrozen(reason),
+                    },
+                    None,
+                ));
+            }
+            // Otherwise this is the same authorization with no outcome
+            // recorded yet, so this settlement is its outcome, whichever
+            // attempt reports it: the rail settles one authorization once.
+
+            // Facilitator-answer sanity, before any amount reasoning:
+            // [a] the settlement must be on the QUOTED network — a
+            //     receipt from some other chain is worth nothing here;
+            // [b] the transaction must not already satisfy another quote
+            //     (receipt replay: one on-chain settlement, one serve).
+            // Both are misbehavior-of-the-money-machinery: invalidate
+            // and freeze, never a retryable shrug.
+            if settle_network != quoted_network {
+                let rec = s
+                    .quotes
+                    .get_mut(&quote_id)
+                    .ok_or_else(|| EngineError::State("record vanished mid-settle".into()))?;
+                rec.in_flight = false;
+                let ev = self.build_event(
+                    rec,
+                    &quote_id,
+                    Some(transaction.clone()),
+                    tier,
+                    VerificationStatus::Invalidated {
+                        reason: InvalidationReason::Rejected,
+                    },
+                    now_ns,
+                    &[(
+                        "network_mismatch".to_string(),
+                        serde_json::Value::String(settle_network.clone()),
+                    )],
+                )?;
+                rec.chain.push(ev);
+                rec.frozen = Some(format!(
+                    "settlement reported on `{settle_network}`, quote is on `{quoted_network}`"
+                ));
+                return Ok(Completed::Decided(
+                    PaymentDecision::Invalidated {
+                        reason: InvalidationReason::Rejected,
+                    },
+                    None,
+                ));
+            }
+            let tx_key = format!("{quoted_network}|{transaction}");
+            match s.consumed_transactions.get(&tx_key) {
+                Some(owner) if *owner != quote_id => {
                     let rec = s
                         .quotes
                         .get_mut(&quote_id)
@@ -1691,174 +1849,149 @@ impl PaymentEngine {
                         Some(transaction.clone()),
                         tier,
                         VerificationStatus::Invalidated {
-                            reason: InvalidationReason::Rejected,
+                            reason: InvalidationReason::Replay,
                         },
                         now_ns,
                         &[(
-                            "network_mismatch".to_string(),
-                            serde_json::Value::String(settle_network.clone()),
+                            "transaction_already_satisfies".to_string(),
+                            serde_json::Value::String(owner.clone()),
                         )],
                     )?;
                     rec.chain.push(ev);
-                    rec.frozen = Some(format!(
-                        "settlement reported on `{settle_network}`, quote is on `{quoted_network}`"
-                    ));
-                    return Ok((
+                    rec.frozen = Some("settlement transaction replayed across quotes".to_string());
+                    return Ok(Completed::Decided(
                         PaymentDecision::Invalidated {
-                            reason: InvalidationReason::Rejected,
+                            reason: InvalidationReason::Replay,
                         },
                         None,
                     ));
                 }
-                let tx_key = format!("{quoted_network}|{transaction}");
-                match s.consumed_transactions.get(&tx_key) {
-                    Some(owner) if *owner != quote_id => {
-                        let rec = s.quotes.get_mut(&quote_id).ok_or_else(|| {
-                            EngineError::State("record vanished mid-settle".into())
-                        })?;
-                        rec.in_flight = false;
-                        let ev = self.build_event(
+                _ => {
+                    s.consumed_transactions.insert(tx_key, quote_id.clone());
+                }
+            }
+
+            let rec = s
+                .quotes
+                .get_mut(&quote_id)
+                .ok_or_else(|| EngineError::State("record vanished mid-settle".into()))?;
+            rec.in_flight = false;
+
+            // Every completion event carries the settle-time payer claim
+            // (when the facilitator reported one) so re-checks can bind
+            // delivery to it — see `settle_payer` above.
+            let mut completion_extra: Vec<(String, serde_json::Value)> = Vec::new();
+            if let Some(p) = &settle_payer {
+                completion_extra.push(("payer".to_string(), serde_json::Value::String(p.clone())));
+            }
+
+            use std::cmp::Ordering;
+            match delivered.cmp(&required) {
+                Ordering::Less => {
+                    // Money moved but short: the payment is invalid and the
+                    // quote freezes — value was consumed, nothing serves.
+                    let mut extra = completion_extra.clone();
+                    extra.push((
+                        "delivered".to_string(),
+                        serde_json::Value::String(delivered.to_canonical_string()),
+                    ));
+                    let ev = self.build_event(
+                        rec,
+                        &quote_id,
+                        Some(transaction.clone()),
+                        tier,
+                        VerificationStatus::Invalidated {
+                            reason: InvalidationReason::AmountMismatch,
+                        },
+                        now_ns,
+                        &extra,
+                    )?;
+                    rec.chain.push(ev);
+                    rec.frozen = Some("amount_mismatch".to_string());
+                    Ok(Completed::Decided(
+                        PaymentDecision::Invalidated {
+                            reason: InvalidationReason::AmountMismatch,
+                        },
+                        None,
+                    ))
+                }
+                Ordering::Greater => {
+                    // Overpayment: verification exception for provider
+                    // policy, never auto-satisfied. Not frozen; no billing.
+                    let mut extra = completion_extra.clone();
+                    extra.push((
+                        "delivered".to_string(),
+                        serde_json::Value::String(delivered.to_canonical_string()),
+                    ));
+                    let ev = self.build_event(
+                        rec,
+                        &quote_id,
+                        Some(transaction.clone()),
+                        tier,
+                        VerificationStatus::Exception {
+                            kind: ExceptionKind::Overpayment,
+                        },
+                        now_ns,
+                        &extra,
+                    )?;
+                    rec.chain.push(ev);
+                    Ok(Completed::Decided(
+                        PaymentDecision::Exception {
+                            kind: ExceptionKind::Overpayment,
+                        },
+                        None,
+                    ))
+                }
+                Ordering::Equal => {
+                    let ev = self.build_event(
+                        rec,
+                        &quote_id,
+                        Some(transaction.clone()),
+                        tier,
+                        VerificationStatus::Verified,
+                        now_ns,
+                        &completion_extra,
+                    )?;
+                    rec.chain.push(ev);
+                    if tier.satisfies(&required_tier) {
+                        let billing = self.build_billing(
                             rec,
                             &quote_id,
-                            Some(transaction.clone()),
-                            tier,
-                            VerificationStatus::Invalidated {
-                                reason: InvalidationReason::Replay,
-                            },
+                            &transaction,
+                            delivered.clone(),
                             now_ns,
-                            &[(
-                                "transaction_already_satisfies".to_string(),
-                                serde_json::Value::String(owner.clone()),
-                            )],
                         )?;
-                        rec.chain.push(ev);
-                        rec.frozen =
-                            Some("settlement transaction replayed across quotes".to_string());
-                        return Ok((
-                            PaymentDecision::Invalidated {
-                                reason: InvalidationReason::Replay,
+                        rec.billing = Some(billing.clone());
+                        rec.served = true;
+                        Ok(Completed::Decided(
+                            PaymentDecision::Served {
+                                billing: Box::new(billing.clone()),
+                                tier,
                             },
-                            None,
-                        ));
-                    }
-                    _ => {
-                        s.consumed_transactions.insert(tx_key, quote_id.clone());
-                    }
-                }
-
-                let rec = s
-                    .quotes
-                    .get_mut(&quote_id)
-                    .ok_or_else(|| EngineError::State("record vanished mid-settle".into()))?;
-                rec.in_flight = false;
-
-                // Every completion event carries the settle-time payer claim
-                // (when the facilitator reported one) so re-checks can bind
-                // delivery to it — see `settle_payer` above.
-                let mut completion_extra: Vec<(String, serde_json::Value)> = Vec::new();
-                if let Some(p) = &settle_payer {
-                    completion_extra
-                        .push(("payer".to_string(), serde_json::Value::String(p.clone())));
-                }
-
-                use std::cmp::Ordering;
-                match delivered.cmp(&required) {
-                    Ordering::Less => {
-                        // Money moved but short: the payment is invalid and the
-                        // quote freezes — value was consumed, nothing serves.
-                        let mut extra = completion_extra.clone();
-                        extra.push((
-                            "delivered".to_string(),
-                            serde_json::Value::String(delivered.to_canonical_string()),
-                        ));
-                        let ev = self.build_event(
-                            rec,
-                            &quote_id,
-                            Some(transaction.clone()),
-                            tier,
-                            VerificationStatus::Invalidated {
-                                reason: InvalidationReason::AmountMismatch,
-                            },
-                            now_ns,
-                            &extra,
-                        )?;
-                        rec.chain.push(ev);
-                        rec.frozen = Some("amount_mismatch".to_string());
-                        Ok((
-                            PaymentDecision::Invalidated {
-                                reason: InvalidationReason::AmountMismatch,
+                            Some(billing),
+                        ))
+                    } else {
+                        Ok(Completed::Decided(
+                            PaymentDecision::PendingTier {
+                                reached: tier,
+                                required: required_tier,
                             },
                             None,
                         ))
                     }
-                    Ordering::Greater => {
-                        // Overpayment: verification exception for provider
-                        // policy, never auto-satisfied. Not frozen; no billing.
-                        let mut extra = completion_extra.clone();
-                        extra.push((
-                            "delivered".to_string(),
-                            serde_json::Value::String(delivered.to_canonical_string()),
-                        ));
-                        let ev = self.build_event(
-                            rec,
-                            &quote_id,
-                            Some(transaction.clone()),
-                            tier,
-                            VerificationStatus::Exception {
-                                kind: ExceptionKind::Overpayment,
-                            },
-                            now_ns,
-                            &extra,
-                        )?;
-                        rec.chain.push(ev);
-                        Ok((
-                            PaymentDecision::Exception {
-                                kind: ExceptionKind::Overpayment,
-                            },
-                            None,
-                        ))
-                    }
-                    Ordering::Equal => {
-                        let ev = self.build_event(
-                            rec,
-                            &quote_id,
-                            Some(transaction.clone()),
-                            tier,
-                            VerificationStatus::Verified,
-                            now_ns,
-                            &completion_extra,
-                        )?;
-                        rec.chain.push(ev);
-                        if tier.satisfies(&required_tier) {
-                            let billing = self.build_billing(
-                                rec,
-                                &quote_id,
-                                &transaction,
-                                delivered.clone(),
-                                now_ns,
-                            )?;
-                            rec.billing = Some(billing.clone());
-                            rec.served = true;
-                            Ok((
-                                PaymentDecision::Served {
-                                    billing: Box::new(billing.clone()),
-                                    tier,
-                                },
-                                Some(billing),
-                            ))
-                        } else {
-                            Ok((
-                                PaymentDecision::PendingTier {
-                                    reached: tier,
-                                    required: required_tier,
-                                },
-                                None,
-                            ))
-                        }
-                    }
                 }
-            })
-            .await??;
+            }
+        })
+        .await??;
+        let (decision, fresh_billing) = match completed {
+            Completed::Decided(decision, fresh_billing) => (decision, fresh_billing),
+            // Settled by the other attempt but not billed (its tier gate
+            // was not met, or it was an exception): this one re-verifies,
+            // as a retry of a settled quote does.
+            Completed::AlreadySettled => {
+                return self.re_verify(&quote_id, required_tier, now_ns).await;
+            }
+        };
         self.publish_billing(&quote_id, fresh_billing).await?;
         Ok(decision)
     }
@@ -2914,14 +3047,42 @@ impl PaymentEngine {
     /// the record and its replay entry, in flight from now, so a duplicate
     /// sees `InProgress` and only the same payload can re-run after the
     /// TTL.
-    async fn mark_settle_ambiguous(&self, quote_id: &str, now_ns: u64) -> Result<(), EngineError> {
+    ///
+    /// Only for this attempt's own claim (`generation`). A record taken
+    /// over since belongs to its successor (PAY-02 review):
+    /// - by the same authorization (`payload_hash`), the rail settles it at
+    ///   most once, so the successor's outcome stands; the record is only
+    ///   marked ambiguous, keeping it from release, and the successor's
+    ///   in-flight state is left alone;
+    /// - by a different authorization, this attempt may have paid and the
+    ///   successor may pay again: two payments for one quote, so the quote
+    ///   freezes and serves nobody until an operator reconciles them, as a
+    ///   superseded attempt's completed settlement does.
+    async fn mark_settle_ambiguous(
+        &self,
+        quote_id: &str,
+        payload_hash: &str,
+        generation: u64,
+        now_ns: u64,
+    ) -> Result<(), EngineError> {
         let quote_id = quote_id.to_string();
+        let payload_hash = payload_hash.to_string();
         mutate_json::<EngineState, _, _>(&self.state_path, move |s| {
             if let Some(rec) = s.quotes.get_mut(&quote_id) {
-                if rec.chain.is_empty() && rec.billing.is_none() {
-                    rec.settle_ambiguous = true;
+                if !rec.chain.is_empty() || rec.billing.is_some() {
+                    return;
+                }
+                rec.settle_ambiguous = true;
+                if rec.claim_generation == generation {
                     rec.in_flight = true;
                     rec.in_flight_since_ns = Some(now_ns);
+                } else if rec.payload_hash != payload_hash {
+                    rec.frozen.get_or_insert_with(|| {
+                        "a superseded settlement attempt ended ambiguously after another \
+                         authorization took the claim over; the quote may be paid twice, \
+                         reconcile both before serving"
+                            .to_string()
+                    });
                 }
             }
         })
@@ -2929,18 +3090,26 @@ impl PaymentEngine {
         Ok(())
     }
 
-    async fn release_claim(&self, quote_id: &str, payload_hash: &str) -> Result<(), EngineError> {
+    async fn release_claim(
+        &self,
+        quote_id: &str,
+        payload_hash: &str,
+        generation: u64,
+    ) -> Result<(), EngineError> {
         let quote_id = quote_id.to_string();
         let payload_hash = payload_hash.to_string();
         mutate_json::<EngineState, _, _>(&self.state_path, move |s| {
             // Only release an unsettled claim — once a chain exists, value
             // moved and the record is permanent. A record whose settlement
             // was ever ambiguous may have moved value too, so it is never
-            // released (PAY-03).
-            let unsettled = s
-                .quotes
-                .get(&quote_id)
-                .is_some_and(|r| r.chain.is_empty() && r.billing.is_none() && !r.settle_ambiguous);
+            // released (PAY-03). And only this attempt's own claim: a record
+            // taken over since belongs to its successor (PAY-02).
+            let unsettled = s.quotes.get(&quote_id).is_some_and(|r| {
+                r.claim_generation == generation
+                    && r.chain.is_empty()
+                    && r.billing.is_none()
+                    && !r.settle_ambiguous
+            });
             if unsettled {
                 s.quotes.remove(&quote_id);
                 s.consumed.remove(&payload_hash);

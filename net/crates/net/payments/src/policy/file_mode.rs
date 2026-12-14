@@ -88,7 +88,7 @@ pub(crate) fn create_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     {
         // Exclusive: the store's temp is written once and renamed away, so
         // nothing else has any business holding it open.
-        windows_impl::create_owner_only(path, windows_impl::SHARE_NONE)
+        windows_impl::create_owner_only(path, windows_impl::SHARE_NONE, windows_impl::READ_WRITE)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -223,15 +223,23 @@ fn create_append_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     }
     #[cfg(windows)]
     {
-        // No append flag needed: `CREATE_NEW` guarantees the file did not
-        // exist, so the handle starts at offset zero of an empty file and
-        // the first write *is* the append.
+        // Append-only access, as `open_append_no_follow` asks for an
+        // existing log. `CREATE_NEW` does put the first write at offset
+        // zero, but this handle is held for the life of the log, and a
+        // positional one writes every later record at its own offset: over
+        // a record another writer appended in between, or past the end
+        // after a torn tail is cut off (PAY-06). With `FILE_APPEND_DATA`
+        // and no `FILE_WRITE_DATA`, every write lands at the end.
         //
         // Shared, unlike the store's temp: the log is read back by
         // `read_all` while the appending handle is held for the life of
         // the process, and an exclusive handle would make the log
         // unreadable to its own owner.
-        windows_impl::create_owner_only(path, windows_impl::SHARE_ALL)
+        windows_impl::create_owner_only(
+            path,
+            windows_impl::SHARE_ALL,
+            windows_impl::APPEND_AND_WRITE_DAC,
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -240,6 +248,27 @@ fn create_append_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
             .read(true)
             .create_new(true)
             .open(path)
+    }
+}
+
+/// A second handle onto the **same open file**, readable and writable, for
+/// repairing a torn trailing record before an append (PAY-06).
+///
+/// The name is never re-resolved, for the reason [`open_append_owner_only`]
+/// opens without following links: whatever stands at the path now may not be
+/// the file this handle writes to. On Unix the descriptor is duplicated (it
+/// is already open for reading and appending, and `ftruncate` accepts an
+/// appending descriptor). On Windows the appending handle holds
+/// `FILE_APPEND_DATA` only, so `ReOpenFile` opens the same file object again
+/// with read and write access.
+pub(crate) fn reopen_for_repair(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        windows_impl::reopen_read_write(file)
+    }
+    #[cfg(not(windows))]
+    {
+        file.try_clone()
     }
 }
 
@@ -349,9 +378,17 @@ mod windows_impl {
     /// handle would make the log unreadable to its own owner.
     pub(super) const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 
+    /// `GENERIC_READ | GENERIC_WRITE`: the store's temp, written once
+    /// from the start and renamed away.
+    pub(super) const READ_WRITE: u32 = GENERIC_READ | GENERIC_WRITE;
+
     /// `CreateFileW` with an owner-only descriptor attached, so the
     /// permissions are in place before the name exists.
-    pub(super) fn create_owner_only(path: &Path, share: u32) -> std::io::Result<std::fs::File> {
+    pub(super) fn create_owner_only(
+        path: &Path,
+        share: u32,
+        access: u32,
+    ) -> std::io::Result<std::fs::File> {
         let descriptor = owner_only_descriptor()?;
         let wide = wide(path);
         // Shared, not `&mut`: `CreateFileW` reads the attributes and does
@@ -368,7 +405,7 @@ mod windows_impl {
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_WRITE | GENERIC_READ,
+                access,
                 share,
                 &attrs,
                 CREATE_NEW,
@@ -397,7 +434,7 @@ mod windows_impl {
     /// omitting `READ_CONTROL` fails with `ERROR_ACCESS_DENIED` rather
     /// than with anything that names the missing right. `SYNCHRONIZE`
     /// makes the handle usable as an ordinary blocking `File`.
-    const APPEND_AND_WRITE_DAC: u32 = 0x0004 | 0x0002_0000 | 0x0004_0000 | 0x0010_0000;
+    pub(super) const APPEND_AND_WRITE_DAC: u32 = 0x0004 | 0x0002_0000 | 0x0004_0000 | 0x0010_0000;
 
     /// `FILE_FLAG_OPEN_REPARSE_POINT` — open the reparse point itself
     /// rather than what it points at, so a symlink or junction planted at
@@ -419,6 +456,31 @@ mod windows_impl {
             .share_mode(SHARE_ALL)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
+    }
+
+    /// `ReOpenFile` the appending handle with read and write access: the
+    /// same file object, never the name. See [`super::reopen_for_repair`].
+    pub(super) fn reopen_read_write(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+        // `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+        // SYNCHRONIZE`: read the tail, truncate it, read its length, and
+        // use the handle as an ordinary blocking `File`.
+        const READ_WRITE_DATA: u32 = 0x0001 | 0x0002 | 0x0080 | 0x0010_0000;
+        // SAFETY: `file` owns a live handle for the duration of the call.
+        // `ReOpenFile` only reads it, and returns a new handle of its own.
+        let handle = unsafe {
+            windows_sys::Win32::Storage::FileSystem::ReOpenFile(
+                file.as_raw_handle() as HANDLE,
+                READ_WRITE_DATA,
+                SHARE_ALL,
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a valid file handle `ReOpenFile` just
+        // returned, owned by nothing else; `File` takes ownership of it.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
     }
 
     /// Replace the DACL **on an open handle**.

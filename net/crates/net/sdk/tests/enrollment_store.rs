@@ -510,3 +510,42 @@ fn debug_output_never_contains_invitation_ids_or_receipt_payloads() {
     assert!(text.contains("<redacted>"), "{text}");
     assert!(!text.contains("126, 126"), "{text}");
 }
+
+/// ENR-02: an approval-required claim at T, then the clock steps back to
+/// T-1 while the invitation is still valid. Approve and issue checked the
+/// invitation window but not the claim time, so the issuance was written
+/// stamped before its claim: a record the ledger's own decoder refuses,
+/// which made the whole ledger fail to reopen, every other invitation
+/// with it. The issuance must be refused before anything is written, and
+/// succeed once the clock has caught up.
+#[test]
+fn an_issuance_after_the_clock_steps_back_is_refused_before_it_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, mut ledger) = fresh(&tmp);
+    let s = spec(0x31, ApprovalMode::RequireApproval, None);
+    let id = s.invitation_id;
+    let offer = ledger.offer(s, T0).unwrap();
+    let b = claimant(0xB0, 1);
+
+    let claimed_at = T0 + 100;
+    assert_eq!(
+        ledger.claim(&id, &b, claimed_at).unwrap(),
+        ClaimOutcome::PendingApproval
+    );
+    // The clock steps back one second.
+    ledger.approve(&offer, &b, claimed_at - 1).unwrap();
+    let rev = ledger.revision();
+    assert!(matches!(
+        ledger.issue(&id, &b, b"bundle", claimed_at - 1),
+        Err(LedgerError::ClockBehind)
+    ));
+    assert_eq!(ledger.revision(), rev, "nothing was written");
+    drop(ledger);
+
+    // The ledger still opens, and the issuance goes through once the clock
+    // has passed the claim.
+    let mut ledger = reopen(&dir);
+    ledger.issue(&id, &b, b"bundle", claimed_at).unwrap();
+    drop(ledger);
+    reopen(&dir);
+}
