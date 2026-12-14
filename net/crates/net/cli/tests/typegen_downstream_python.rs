@@ -898,3 +898,42 @@ def build() -> TgInheritRequest:
 "#,
     );
 }
+
+/// TG-14 review: an object that declares no properties — a `oneOf` branch
+/// with only `required`, a bare `type: object` response — was a Pydantic
+/// model with no fields and the default `extra="ignore"`: validation
+/// discarded every key, so the helper sent `{}` and returned an empty
+/// response. Such a model is now open, and a `required` name is a required
+/// field.
+#[test]
+fn objects_declaring_no_properties_keep_their_keys() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r#"{"type":"object","properties":{
+        "src":{"oneOf":[{"required":["url"]},{"required":["path"]}]}
+    },"required":["src"]}"#;
+    let output = r#"{"type":"object"}"#;
+    let work = generate_package(json!([descriptor("tg/open", input, Some(output))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from pydantic import ValidationError
+from generated.tg_open import TgOpenRequest, TgOpenResponse, call_tg_open
+for src in [{"url": "u"}, {"path": "p", "mode": 1}]:
+    request = TgOpenRequest.model_validate({"src": src})
+    sent, reply = call(call_tg_open, request, {"id": 7, "tags": ["a"]})
+    assert sent == {"src": src}, sent
+    assert isinstance(reply, TgOpenResponse), reply
+    assert reply.model_dump() == {"id": 7, "tags": ["a"]}, reply
+try:
+    TgOpenRequest.model_validate({"src": {"other": 1}})
+except ValidationError:
+    pass
+else:
+    raise AssertionError("accepted a src with neither required key")
+"#,
+    );
+}

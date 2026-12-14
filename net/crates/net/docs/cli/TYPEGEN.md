@@ -270,7 +270,10 @@ each branch a class with both sides' fields. Any other intersection is
 properties in the generated type" (most tool schemas omit the keyword
 without intending an open object); only an explicit `true` / typed schema
 opens it (TS index signature, Python `ConfigDict(extra="allow")`), and
-`false` closes it.
+`false` closes it. The exception is an object that declares no
+properties (a bare `type: object`, a `oneOf` branch with only
+`required`): with `additionalProperties` absent it is open, since a type
+with no keys would make a Python model discard every key it is given.
 
 `enum` / `const` members that Python's `Literal` cannot hold become their
 base type in Python: a float → `float`, an array → `list[Any]`, an object

@@ -508,11 +508,26 @@ mod tests {
         // nothing.
         assert_eq!(
             ty(r##"{"allOf":[{"$ref":"#/$defs/B"}],"required":["b"]}"##),
-            "{ b: unknown } & XB"
+            "{ b: unknown; [key: string]: unknown } & XB"
         );
         assert_eq!(
             ty(r#"{"type":"object","required":["k"],"additionalProperties":{"type":"string"}}"#),
             "{ k: string; [key: string]: string }"
+        );
+    }
+
+    #[test]
+    fn objects_declaring_no_properties_are_open() {
+        // TG-14 review: a branch with only `required` became an object;
+        // one that declares no properties must not read as "no keys".
+        assert_eq!(
+            ty(r#"{"oneOf":[{"required":["url"]},{"required":["path"]}]}"#),
+            "{ url: unknown; [key: string]: unknown } | { path: unknown; [key: string]: unknown }"
+        );
+        assert_eq!(ty(r#"{"type":"object"}"#), "Record<string, unknown>");
+        assert_eq!(
+            ty(r#"{"type":"object","additionalProperties":false}"#),
+            "Record<string, never>"
         );
     }
 

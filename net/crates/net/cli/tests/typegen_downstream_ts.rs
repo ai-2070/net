@@ -463,3 +463,23 @@ export const wrongN: TgInheritRequest = { b: "x", n: 3 };
 "#,
     );
 }
+
+/// TG-14 review: `oneOf` branches with only `required` require their key,
+/// and keep other keys open.
+#[test]
+fn objects_declaring_no_properties_are_open() {
+    let input = r#"{"type":"object","properties":{
+        "src":{"oneOf":[{"required":["url"]},{"required":["path"]}]}
+    },"required":["src"]}"#;
+    typecheck(
+        json!([descriptor("tg/open", input, Some(r#"{"type":"object"}"#))]),
+        r#"import type { TgOpenRequest, TgOpenResponse } from "./generated/index";
+
+export const url: TgOpenRequest = { src: { url: "u" } };
+export const path: TgOpenRequest = { src: { path: "p", mode: 1 } };
+// @ts-expect-error one of the branches' required keys must be present
+export const neither: TgOpenRequest = { src: { other: 1 } };
+export const reply: TgOpenResponse = { id: 7, tags: ["a"] };
+"#,
+    );
+}

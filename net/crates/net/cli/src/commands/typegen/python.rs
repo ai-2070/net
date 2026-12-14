@@ -1657,6 +1657,31 @@ mod tests {
     }
 
     #[test]
+    fn objects_declaring_no_properties_keep_their_keys() {
+        // TG-14 review: `{"required":["url"]}` is inferred to be an object.
+        // With no properties and Pydantic's default `extra="ignore"`, the
+        // hoisted branch class was `pass`: validation discarded every key
+        // and the call helper sent `{}`.
+        let d = descriptor(
+            r#"{"type":"object","properties":{"src":{"oneOf":[{"required":["url"]},{"required":["path"]}]}},"required":["src"]}"#,
+            Some(r#"{"type":"object"}"#),
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        let py = &t.models_py;
+        assert!(
+            py.contains(
+                "class AcmeWebSearchRequestSrc0(BaseModel):\n    model_config = ConfigDict(extra=\"allow\")\n    url: Any\n"
+            ),
+            "{py}"
+        );
+        assert!(
+            py.contains("    model_config = ConfigDict(extra=\"allow\")\n\n"),
+            "the property-less response model is open: {py}"
+        );
+        assert!(!py.contains("    pass\n"), "{py}");
+    }
+
+    #[test]
     fn float_enum_and_const_degrade_from_literal() {
         // PEP 586 disallows float literals; these must not emit `Literal[...]`.
         let d = descriptor(

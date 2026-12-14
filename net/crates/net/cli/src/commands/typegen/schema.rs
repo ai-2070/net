@@ -68,8 +68,19 @@ impl ObjectSchema {
     /// allows), and inside an `allOf` another member may declare it. Such
     /// a name is appended here as a property of that type, so a generated
     /// type still requires the key instead of losing the constraint.
+    ///
+    /// An object that declares no properties and leaves
+    /// `additionalProperties` absent is open. The strict reading of an
+    /// absent `additionalProperties` ("no keys beyond the declared ones")
+    /// would leave it no keys at all: a Python model ignoring extras then
+    /// discards every key it is given (`{"oneOf":[{"required":["url"]},…]}`
+    /// branches, a bare `type: object`), and a schema that declares nothing
+    /// constrains nothing.
     pub fn for_codegen(&self) -> ObjectSchema {
         let mut out = self.clone();
+        if self.properties.is_empty() && self.additional == Additional::Unspecified {
+            out.additional = Additional::Allowed;
+        }
         for name in &self.required {
             if !self.properties.iter().any(|(p, _)| p == name) {
                 let ty = match &self.additional {
