@@ -718,3 +718,34 @@ async fn scale_down_from_a_thread_without_a_runtime_leaves_channels() {
         "a scale-down from a runtime-less thread must still leave the channel"
     );
 }
+
+/// Review of #1598: replica members derive their origin from their
+/// index, so `scale_to(1)` then `scale_to(2)` re-registers the trailing
+/// member's origin. When the new incarnation subscribed before the
+/// shrink's teardown took the membership lock, the teardown excluded
+/// that origin from the held-elsewhere check and unsubscribed the node
+/// from under it. The teardown now re-checks under the lock.
+///
+/// A current-thread runtime makes the interleaving deterministic: the
+/// teardown task spawned by `scale_to(1)` cannot run before the test's
+/// own subscribe takes the (FIFO) membership lock.
+#[tokio::test(flavor = "current_thread")]
+async fn regrow_before_teardown_keeps_the_new_members_channel() {
+    let fx = ShrinkFixture::new("sensors/group-regrow").await;
+    let (group, trailing) = fx.group_with_subscribed_trailer(0x5C).await;
+
+    group.scale_to(1).expect("scale down");
+    group.scale_to(2).expect("scale back up");
+    let reborn = member_origin(&group, 1);
+    assert_eq!(reborn, trailing, "the slot's origin is reused");
+    fx.rt
+        .subscribe_channel(reborn, fx.pub_id, fx.channel.clone(), None)
+        .await
+        .expect("the new incarnation subscribes");
+
+    // Let the shrink's teardown run, and any Unsubscribe it sent land.
+    assert!(
+        !fx.left_roster().await,
+        "the live member holds the channel: the node must stay on the roster"
+    );
+}

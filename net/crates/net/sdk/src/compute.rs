@@ -1089,7 +1089,7 @@ impl DaemonRuntime {
         match self.inner.registry.unregister(origin_hash) {
             Ok(_) => {
                 self.inner.factory_registry.remove(origin_hash);
-                leave_unheld_channels(&self.inner, origin_hash, bindings).await;
+                leave_unheld_channels(&self.inner, Some(origin_hash), bindings).await;
                 drop(membership);
                 Ok(())
             }
@@ -1291,7 +1291,7 @@ impl DaemonRuntime {
         // same (publisher, channel) — otherwise one daemon's unsubscribe
         // silently cut off its co-located siblings (SDK audit 2026-10-11).
         let _membership = self.inner.membership.lock().await;
-        if !subscription_held_elsewhere(&self.inner, origin_hash, publisher, &channel) {
+        if !subscription_held_elsewhere(&self.inner, Some(origin_hash), publisher, &channel) {
             self.inner
                 .mesh
                 .inner()
@@ -1867,7 +1867,7 @@ impl DaemonRuntime {
         let inner = self.inner.clone();
         handle.spawn(async move {
             for (origin, bindings) in removed {
-                teardown_subscriptions(inner.clone(), origin, bindings).await;
+                teardown_removed_member(&inner, origin, bindings).await;
             }
         });
     }
@@ -2015,16 +2015,37 @@ async fn teardown_subscriptions(
 ) {
     // Against a sibling's in-flight subscribe (see `Inner::membership`).
     let _membership = inner.membership.lock().await;
-    leave_unheld_channels(&inner, leaving, bindings).await;
+    leave_unheld_channels(&inner, Some(leaving), bindings).await;
+}
+
+/// Leave the channels a group member removed by a shrink held
+/// (CGRP-10), under `Inner::membership`.
+///
+/// Whether the member is gone is decided again here, under the lock:
+/// replica and fork members derive their origin from their index, so a
+/// shrink quickly followed by a grow re-registers the same origin, and
+/// its new incarnation may have subscribed before this task ran. Its
+/// ledger then counts as a holder like any other daemon's, so a channel
+/// it holds is kept.
+#[cfg(feature = "groups")]
+async fn teardown_removed_member(inner: &Inner, origin: u64, bindings: Vec<SubscriptionBinding>) {
+    let _membership = inner.membership.lock().await;
+    let except = (!inner.registry.contains(origin)).then_some(origin);
+    leave_unheld_channels(inner, except, bindings).await;
 }
 
 /// [`teardown_subscriptions`]'s body, for a caller already holding
-/// `Inner::membership`.
-async fn leave_unheld_channels(inner: &Inner, leaving: u64, bindings: Vec<SubscriptionBinding>) {
+/// `Inner::membership`. A binding is kept while any daemon other than
+/// `except` still holds it.
+async fn leave_unheld_channels(
+    inner: &Inner,
+    except: Option<u64>,
+    bindings: Vec<SubscriptionBinding>,
+) {
     for sub in bindings {
         // Node-level membership: keep it while a co-located daemon still
         // holds the same subscription.
-        if subscription_held_elsewhere(inner, leaving, sub.publisher, &sub.channel) {
+        if subscription_held_elsewhere(inner, except, sub.publisher, &sub.channel) {
             continue;
         }
         if let Err(e) = inner
@@ -2044,13 +2065,13 @@ async fn leave_unheld_channels(inner: &Inner, leaving: u64, bindings: Vec<Subscr
     }
 }
 
-/// Whether a daemon OTHER than `except` on this runtime still has
-/// `(publisher, channel)` in its subscription ledger. Channel membership is
-/// per node on the wire, so the node must stay on the publisher's roster
-/// while any local daemon still wants it.
+/// Whether a daemon OTHER than `except` (any daemon, for `None`) on this
+/// runtime still has `(publisher, channel)` in its subscription ledger.
+/// Channel membership is per node on the wire, so the node must stay on
+/// the publisher's roster while any local daemon still wants it.
 fn subscription_held_elsewhere(
     inner: &Inner,
-    except: u64,
+    except: Option<u64>,
     publisher: u64,
     channel: &ChannelName,
 ) -> bool {
@@ -2058,7 +2079,7 @@ fn subscription_held_elsewhere(
         .registry
         .list()
         .into_iter()
-        .filter(|(origin, _)| *origin != except)
+        .filter(|(origin, _)| Some(*origin) != except)
         .any(|(origin, _)| {
             inner
                 .registry
