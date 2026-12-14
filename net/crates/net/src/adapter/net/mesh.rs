@@ -31993,12 +31993,6 @@ impl MeshNode {
         }
     }
 
-    /// Dispatch a single received packet.
-    ///
-    /// This is the routing decision point:
-    /// - Handshake packets are ignored (handled during connect/accept)
-    /// - Heartbeat packets update the failure detector
-    /// - Data packets are decrypted if local, forwarded if not
     /// Record one authenticated heartbeat as liveness for the EXACT
     /// incarnation it authenticated under — and only while that
     /// incarnation is still the peer's installed session (PART-02).
@@ -32037,6 +32031,12 @@ impl MeshNode {
         });
     }
 
+    /// Dispatch a single received packet.
+    ///
+    /// This is the routing decision point:
+    /// - Handshake packets are ignored (handled during connect/accept)
+    /// - Heartbeat packets update the failure detector
+    /// - Data packets are decrypted if local, forwarded if not
     fn dispatch_packet(data: Bytes, source: PeerAddr, ctx: &DispatchCtx) {
         // Partition filter: silently drop packets from blocked peers
         if ctx.partition_filter.contains(&source) {
