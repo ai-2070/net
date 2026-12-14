@@ -420,7 +420,16 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       : new StoreError('indeterminate', `the transport could not carry a store frame: ${String(error)}`);
   }
 
-  function fail(error: unknown): void {
+  /**
+   * `epoch` is the {@link openEpoch} the failed frame was sent under. A
+   * failure from an older one belongs to the session `reconnect()`
+   * replaced: a keep-alive or a resync on the stream it just closed
+   * rejects LATER, and by then the resume may have installed. Reading it
+   * as news about the current session severed the healthy view it had
+   * just installed and rejected what was waiting on the new one.
+   */
+  function fail(error: unknown, epoch: number): void {
+    if (epoch !== openEpoch) return;
     const reason = transportError(error);
     for (const waiter of readyWaiters.splice(0, readyWaiters.length)) waiter.reject(reason);
     // The transition's callers too: a slot-less one (the construction
@@ -436,7 +445,10 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
 
   /** Send, and report a failure to whoever is waiting. */
   function dispatch(frames: readonly string[]): void {
-    void send(frames).catch(fail);
+    const epoch = openEpoch;
+    void send(frames).catch((error: unknown) => {
+      fail(error, epoch);
+    });
   }
 
   /**
@@ -445,6 +457,7 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
    * never one the handle has moved on from.
    */
   function sendInput(name: string, slot: InputSlot, frame: string): void {
+    const epoch = openEpoch;
     void send([frame]).then(
       () => {
         // Replaced by a later slot (a reconnect, a close): not ours to pump.
@@ -459,9 +472,12 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
         }
         sendInput(name, slot, next.frame);
       },
-      error => {
-        if (inputSlots.get(name) === slot) inputSlots.delete(name);
-        fail(error);
+      (error: unknown) => {
+        // Replaced by a later slot (a reconnect, a close): the frame was
+        // the lost session's, and so is its failure.
+        if (inputSlots.get(name) !== slot) return;
+        inputSlots.delete(name);
+        fail(error, epoch);
       },
     );
   }
@@ -781,12 +797,14 @@ export function joinStore<S extends object, A extends ActionSpec, I extends Inpu
       answered.catch(() => undefined);
       // The frame goes out AFTER the correlation is registered, or a
       // reply that arrives immediately has nothing to resolve.
+      const epoch = openEpoch;
       try {
         await send([frame]);
       } catch (error) {
         // The caller hears the transport's own error, and the view stops
-        // claiming to be current (STORE-14).
-        if (!closed) replica.sever(transportError(error));
+        // claiming to be current (STORE-14) — unless the failure is the
+        // session's `reconnect()` has since replaced (see `fail`).
+        if (!closed && epoch === openEpoch) replica.sever(transportError(error));
         throw error;
       }
       return (await answered) as never;

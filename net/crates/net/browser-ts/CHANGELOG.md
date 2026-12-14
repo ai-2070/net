@@ -53,6 +53,9 @@ the README on why it is a sibling package rather than a sub-path.
   `setAudience` on such a replica sends a fresh request even for the
   audience it already has (it used to wait for a request nobody had sent,
   and fail at its deadline), and a `setInterest` waits for the healed view.
+  A send that fails on the session `reconnect()` replaced (one still in
+  flight when it was called) is ignored: it used to mark the new view,
+  which the resume had already installed, stale.
   Before, a host that vanished without a goodbye left the replica
   `ready` and not stale for good.
 - **A failed `hostStore` no longer keeps its name.** When construction

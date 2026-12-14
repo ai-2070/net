@@ -133,7 +133,7 @@ function mesh() {
   /** Nodes whose next OPEN rejects, as a transient failure does. */
   const failingOpen = new Set<string>();
   const closes = new Map<string, number>();
-  const held: { node: string; settle: (fail: boolean) => void }[] = [];
+  const held: { node: string; settle: (fail: boolean | string) => void }[] = [];
   /** Drop the Nth frame a node sends, once. */
   const drops = new Map<string, number>();
   const seen = new Map<string, number>();
@@ -233,10 +233,12 @@ function mesh() {
                 held.push({
                   node: self,
                   settle: fail => {
-                    if (fail) {
+                    if (fail !== false) {
                       reject(
                         new Error(
-                          'session: stale stream handle: opened on incarnation 1; reopen the stream',
+                          typeof fail === 'string'
+                            ? fail
+                            : 'session: stale stream handle: opened on incarnation 1; reopen the stream',
                         ),
                       );
                       return;
@@ -402,8 +404,11 @@ function mesh() {
     holdNextSend: (node: string) => {
       holding.add(node);
     },
-    /** Settle every held send: `fail` rejects it as a stale handle. */
-    settleHeld: (fail: boolean) => {
+    /**
+     * Settle every held send: `true` rejects it as a stale handle, a
+     * string rejects it with that message.
+     */
+    settleHeld: (fail: boolean | string) => {
       const pending = held.splice(0, held.length);
       for (const entry of pending) entry.settle(fail);
       return pending.length;
@@ -1419,6 +1424,39 @@ describe('an action round trip', () => {
     const ready = joined.ready();
     time.advance(1_000);
     await expect(ready).rejects.toMatchObject({ code: 'timeout' });
+    await joined.close();
+  });
+
+  it('ignores a failure from the session reconnect() replaced (STORE-14 review)', async () => {
+    // A keep-alive, an input and an action are in flight on the old
+    // stream when the session is replaced. The resume installs on the
+    // new one, and THEN the old sends fail. Those failures are the lost
+    // session's: they must not sever the healthy view the resume just
+    // installed, nor reject anything waiting on the new session.
+    const { net, time, host, joined } = wired();
+    await joined.ready();
+    net.holdNextSend(CALLER_NODE);
+    time.advance(20_000);
+    await flush(20);
+    net.holdNextSend(CALLER_NODE);
+    joined.input('helm', { heading: 7 });
+    await flush(20);
+    net.holdNextSend(CALLER_NODE);
+    const action = joined.act('fire', { power: 1 }).catch((error: { message?: string }) => error.message);
+    await flush(20);
+
+    await joined.reconnect();
+    await joined.ready();
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false });
+
+    expect(net.settleHeld('session: stream closed')).toBe(3);
+    await flush(40);
+
+    expect(await action).toBe('session: stream closed');
+    expect(joined.getStatus()).toMatchObject({ phase: 'ready', stale: false, error: null });
+    expect(joined.input('helm', { heading: 9 }).type).toBe('queued');
+    await flush(20);
+    expect(host.getState().crew['heading']).toBe(9);
     await joined.close();
   });
 });
