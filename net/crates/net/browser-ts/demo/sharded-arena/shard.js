@@ -46,9 +46,12 @@
  * - **NPC paths** (N2, `options.paths`): `setNpcPath(npc, points)` puts an
  *   NPC on a route published once to the lobby store; the host drives it
  *   along the route, announces the switch in snapshots for `announceMs`,
- *   then stops sending it to players — except to a player in its own first
- *   `announceMs`, which needs one entry to draw the NPC from the record
- *   (it joined after the switch). Other HOSTS keep receiving it every
+ *   then sends it to players on one tick every `refreshMs` only: a client
+ *   needs one entry to draw the NPC from the record, and one that has none
+ *   (it joined, reloaded, took the NPC into its interest, or lost the
+ *   window's snapshots, after the switch) gets one at the next refresh.
+ *   Nothing a player sends says which entities reached it, so the host
+ *   re-sends rather than tracks. Other HOSTS keep receiving it every
  *   tick, and so does this host's own rewind history: a path NPC stays
  *   hittable, can shoot, and can be restored if its host is lost (it comes
  *   back live). `setNpcLive(npc)` switches back. Every switch bumps the
@@ -120,19 +123,24 @@ export function shardHost(lib, options) {
   // Restored from observation after a host was lost.
   const recovered = [];
   // NPCs on a path: their points, since when (for the announce window),
-  // and the mode version and interest key their record was written with.
+  // when a snapshot last carried them to players (`shownAt`), and the mode
+  // version and interest key their record was written with.
   const routes = new Map();
-  // Path NPCs past their announce window, as of this tick: not sent to
-  // players past their own (`servedSince`).
+  // Path NPCs not sent to players this tick: past their announce window
+  // and not due a refresh.
   let pathHidden = new Set();
   const announceMs = options.paths?.announceMs ?? 1000;
-  // When each connected player was first sent a snapshot, and this tick's
-  // time. A path NPC is announced to a player for its first `announceMs`
-  // as well: a player that joins after the switch has no entry to build
-  // the path pose on otherwise, and never draws the NPC (NC-06). A player
-  // the netcode timed out is forgotten here too, and announced to afresh.
-  const servedSince = new Map();
-  let snapshotAt = 0;
+  // After the announce window a path NPC still goes to players on one tick
+  // every `refreshMs` (NC-06). A client builds the path pose on a snapshot
+  // entry (hp and the rest) and draws nothing without one, and the host
+  // cannot tell which players hold one: no frame a player sends confirms
+  // which entities reached it. A player that joined after the window, a
+  // page reloaded under the same identity, a player whose interest took the
+  // NPC in later, or one whose stream opened late or lost the window's
+  // snapshots, each gets an entry within `refreshMs` — with no per-player
+  // state here to go stale — and every player's copy of hp and the rest
+  // stays that fresh.
+  const refreshMs = options.paths?.refreshMs ?? 1000;
 
   // The world: this shard's own entities, as a handoff region.
   let region = lib.regionState(regionOf(shard), options.initial ?? {});
@@ -334,19 +342,19 @@ export function shardHost(lib, options) {
     // see it vanish while the handoff and the new epoch are in flight.
     snapshot: () => {
       if (!serving()) return {};
-      // A path NPC is announced for `announceMs`, then left to the record —
-      // for PLAYERS (`visible`). It stays in what this returns, so the
-      // rewind history and the other hosts still have it every tick.
+      // A path NPC is announced for `announceMs`, then left to the record
+      // and refreshed every `refreshMs` — for PLAYERS (`visible`). It stays
+      // in what this returns, so the rewind history and the other hosts
+      // still have it every tick.
       const hidden = new Set();
-      snapshotAt = now();
       if (routes.size > 0) {
-        for (const [npc, { since }] of routes) if (snapshotAt - since >= announceMs) hidden.add(npc);
+        const at = now();
+        for (const [npc, route] of routes) {
+          if (at - route.since < announceMs || at - route.shownAt >= refreshMs) route.shownAt = at;
+          else hidden.add(npc);
+        }
       }
       pathHidden = hidden;
-      if (servedSince.size > 0) {
-        const connected = new Set(netcode.players());
-        for (const peer of servedSince.keys()) if (!connected.has(peer)) servedSince.delete(peer);
-      }
       if (departing.size === 0) return region.entities;
       const shown = { ...region.entities };
       for (const [id, state] of departing) {
@@ -357,12 +365,7 @@ export function shardHost(lib, options) {
     },
     visible: (peer, id, entity) => {
       if (hosts.has(peer)) return true;
-      let since = servedSince.get(peer);
-      if (since === undefined) {
-        since = snapshotAt;
-        servedSince.set(peer, since);
-      }
-      if (pathHidden.has(id) && snapshotAt - since >= announceMs) return false;
+      if (pathHidden.has(id)) return false;
       if (fog === Infinity) return true;
       const viewer = whereIs(peer);
       if (viewer === undefined) return false;
@@ -546,11 +549,12 @@ export function shardHost(lib, options) {
     /**
      * Put `npc` (one this shard owns) on a path (N2): `points` are by this
      * host's clock (`now()`). Bumps its `mv`, writes the record through
-     * `options.paths.write`, and from `announceMs` later stops sending it
-     * to players. Returns what `write` returned. If the write is refused
-     * (throws, or its promise rejects) the NPC switches back to live under
-     * a further `mv` — the record never landed, and clients that saw the
-     * switch announced follow the higher `mv` back to its snapshots.
+     * `options.paths.write`, and from `announceMs` later sends it to
+     * players only every `refreshMs`. Returns what `write` returned. If the
+     * write is refused (throws, or its promise rejects) the NPC switches
+     * back to live under a further `mv` — the record never landed, and
+     * clients that saw the switch announced follow the higher `mv` back to
+     * its snapshots.
      */
     setNpcPath(npc, points, key = null) {
       if (options.paths === undefined) throw new Error('no options.paths: nowhere to publish a path');
@@ -558,7 +562,8 @@ export function shardHost(lib, options) {
       const state = region.entities[npc];
       if (state === undefined) throw new Error(`${npc} is not live on shard ${shard}`);
       const mv = (state.mv ?? 0) + 1;
-      const route = { points, since: now(), mv, key };
+      const at = now();
+      const route = { points, since: at, shownAt: at, mv, key };
       region = { ...region, entities: { ...region.entities, [npc]: { ...state, mv, mode: 'path' } } };
       routes.set(npc, route);
       return writePath(npc, { mv, mode: 'path', key, points }, () => {

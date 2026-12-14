@@ -42,8 +42,17 @@ the README on why it is a sibling package rather than a sub-path.
   recipe). After a path NPC's announce window the recipe stopped sending
   it to players, so a player that joined later had no snapshot entry for
   `npcModes` to build the path pose on, and never drew it. The recipe now
-  also sends it to each player for that player's first `announceMs`. A
-  game that copied the recipe should copy this too.
+  sends a path NPC to players on one tick every `paths.refreshMs` (default
+  1000) after the announce window, so any player without an entry gets one
+  at the next refresh: one that joined late, a page reloaded under the same
+  identity, one whose interest took the NPC in later, or one whose stream
+  opened late or lost the window's snapshots. (A per-player window from
+  its first snapshot, as first done here, missed all but the first.) No
+  frame a player sends confirms which entities reached it, so the host
+  re-sends rather than tracks; the refresh also keeps hp and the rest
+  fresh. A game that copied the recipe should copy this too, and resolve
+  `npcModes` every frame, since a refresh entry is in the view for about
+  one tick.
 - **Every `lobby.close()` waits for the teardown.** A second call while
   the first was still closing resolved at once, before the store was
   closed and the lobby withdrawn. Every call now returns the same promise.
