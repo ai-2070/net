@@ -814,8 +814,10 @@ impl<T: MeshDbTransport + 'static> FederatedMeshQueryExecutor<T> {
 /// millions of rows OOM'd the aggregator before the grouped
 /// processing surfaced any output. The cap lands on the consumer
 /// side rather than the producer so a misestimating planner can
-/// be caught at runtime. The local executor caps an aggregate's
-/// input at the same figure ([`super::executor::AGGREGATE_MEMORY_BYTES`]).
+/// be caught at runtime. The local executor caps an exact
+/// aggregate's input at the same figure
+/// ([`super::executor::AGGREGATE_MEMORY_BYTES`]); a local count,
+/// sum or average folds its input instead.
 const AGGREGATE_MAX_BYTES: usize = super::executor::AGGREGATE_MEMORY_BYTES as usize;
 
 /// Approximate byte cost of a single `ResultRow`: the payload plus

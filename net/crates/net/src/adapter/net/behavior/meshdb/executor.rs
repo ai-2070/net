@@ -212,8 +212,9 @@ pub struct LocalMeshQueryExecutor<R: ChainReader> {
     /// Passed in at construction so the executor doesn't pull
     /// in `CapabilityIndex` as a hard dep (tests can mock).
     capability_version: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
-    /// Working-memory budget for each exact aggregate: its
-    /// materialized input, and separately its per-group state.
+    /// Working-memory budget for each exact aggregate (reduction,
+    /// distinct): its materialized input, and separately its
+    /// per-group state.
     /// [`AGGREGATE_MEMORY_BYTES`] outside tests.
     aggregate_memory_bytes: u64,
 }
@@ -358,9 +359,10 @@ fn walk_operator<R: ChainReader + 'static>(
 /// Phase D-1 is finite + synchronous, so a single pass is
 /// fine.
 ///
-/// `aggregate_budget` bounds each aggregate's materialized input
-/// and, separately, its per-group working state (see
-/// [`AGGREGATE_MEMORY_BYTES`]).
+/// `aggregate_budget` bounds each exact aggregate's materialized
+/// input and, separately, its per-group working state (see
+/// [`AGGREGATE_MEMORY_BYTES`]). Count, sum and average fold their
+/// input instead ([`for_each_input_row`]).
 fn collect_operator_rows<R: ChainReader + ?Sized>(
     node: &OperatorNode,
     reader: &R,
@@ -420,9 +422,17 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             reader,
             aggregate_budget,
         ),
+        // Count, sum and average keep one accumulator per group, not
+        // their input, so they fold rows as they are read and take no
+        // input cap: a cap checked after the input exists would only
+        // turn a cheap answer into an error (MDB-10 review).
         OperatorPlan::AggregateCount { input, group_by } => {
-            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
-            execute_aggregate_count(&rows, group_by.as_ref())
+            let mut acc = CountAccumulator::new(group_by.as_ref());
+            for_each_input_row(input, reader, aggregate_budget, &mut |row| {
+                acc.push(&row);
+                Ok(())
+            })?;
+            acc.finish()
         }
         OperatorPlan::AggregateNumeric {
             input,
@@ -430,8 +440,12 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
             field_path,
             kind,
         } => {
-            let rows = collect_aggregate_input(input, reader, aggregate_budget)?;
-            execute_aggregate_numeric(&rows, group_by.as_ref(), field_path, *kind)
+            let mut acc = NumericAccumulator::new(group_by.as_ref(), field_path);
+            for_each_input_row(input, reader, aggregate_budget, &mut |row| {
+                acc.push(&row);
+                Ok(())
+            })?;
+            acc.finish(*kind)
         }
         OperatorPlan::AggregateReduction {
             input,
@@ -470,14 +484,63 @@ fn collect_operator_rows<R: ChainReader + ?Sized>(
     }
 }
 
-/// Materialize an aggregate's input, refusing it once its
-/// approximate size passes `limit`: the local mirror of the
-/// federated executor's drain cap, which already bounds the input
-/// a federated aggregate pulls in (BUG_AUDIT_2026_11_14 MDB-10).
+/// Feed `node`'s rows to `f` one at a time, without collecting
+/// them into a `Vec<ResultRow>` where the operator allows it: a
+/// range read hands each row on as it leaves the reader's output
+/// (whose payloads are then freed one by one), and a filter passes
+/// on only the rows its predicate admits. Every other operator is
+/// collected first, as [`collect_operator_rows`] would.
+///
+/// The [`ChainReader`] returns a range as one `Vec`, so this does
+/// not bound the read itself; it keeps a consumer that only folds
+/// its input (count, sum, average) from holding a second copy.
+fn for_each_input_row<R: ChainReader + ?Sized>(
+    node: &OperatorNode,
+    reader: &R,
+    aggregate_budget: u64,
+    f: &mut dyn FnMut(ResultRow) -> Result<(), MeshError>,
+) -> Result<(), MeshError> {
+    match &node.operator {
+        OperatorPlan::BetweenRead { origin, start, end } => {
+            for (seq, payload) in reader.read_range(*origin, *start, *end) {
+                f(ResultRow {
+                    origin: *origin,
+                    seq,
+                    payload,
+                })?;
+            }
+            Ok(())
+        }
+        OperatorPlan::Filter { input, predicate } => {
+            let predicate = decode_filter_predicate(predicate)?;
+            for_each_input_row(input, reader, aggregate_budget, &mut |row| {
+                if filter_admits(&predicate, &row) {
+                    f(row)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        _ => {
+            for row in collect_operator_rows(node, reader, aggregate_budget)? {
+                f(row)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Materialize an exact aggregate's input (reduction, distinct),
+/// refusing it once its approximate size passes `limit`: the local
+/// mirror of the federated executor's drain cap, which already
+/// bounds the input a federated aggregate pulls in
+/// (BUG_AUDIT_2026_11_14 MDB-10).
 ///
 /// The reader returns a range as one `Vec`, so the range itself is
 /// allocated before this check runs; the check stops the aggregate
-/// from building on an input past the bound.
+/// from building on an input past the bound. Count, sum and average
+/// do not come through here: they fold their input row by row
+/// ([`for_each_input_row`]) and hold only per-group state.
 fn collect_aggregate_input<R: ChainReader + ?Sized>(
     input: &OperatorNode,
     reader: &R,
@@ -748,120 +811,162 @@ fn execute_filter(
     rows: Vec<ResultRow>,
     wire: &crate::adapter::net::behavior::predicate::PredicateWire,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    use crate::adapter::net::behavior::predicate::EvalContext;
-
-    let predicate = wire
-        .clone()
-        .into_predicate()
-        .map_err(|e| MeshError::PlannerError {
-            detail: format!("Filter predicate rebuild failed: {e:?}"),
-        })?;
+    let predicate = decode_filter_predicate(wire)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let (tags, metadata) = super::row::synthetic_row_view(&row);
-        let ctx = EvalContext::new(&tags, &metadata);
-        if predicate.evaluate(&ctx) {
+        if filter_admits(&predicate, &row) {
             out.push(row);
         }
     }
     Ok(out)
 }
 
-/// Phase E-1 count aggregate. Groups `rows` by the row-
-/// intrinsic key (or single bucket when `group_by` is `None`),
-/// then emits one sentinel row per group whose `payload` is a
-/// postcard-encoded [`AggregateRowPayload`].
+/// Rebuild a `Filter` operator's typed predicate from its wire form.
+fn decode_filter_predicate(
+    wire: &crate::adapter::net::behavior::predicate::PredicateWire,
+) -> Result<crate::adapter::net::behavior::predicate::Predicate, MeshError> {
+    wire.clone()
+        .into_predicate()
+        .map_err(|e| MeshError::PlannerError {
+            detail: format!("Filter predicate rebuild failed: {e:?}"),
+        })
+}
+
+/// Whether `predicate` admits `row`, evaluated against the row's
+/// synthetic view.
+fn filter_admits(
+    predicate: &crate::adapter::net::behavior::predicate::Predicate,
+    row: &ResultRow,
+) -> bool {
+    use crate::adapter::net::behavior::predicate::EvalContext;
+
+    let (tags, metadata) = super::row::synthetic_row_view(row);
+    predicate.evaluate(&EvalContext::new(&tags, &metadata))
+}
+
+/// Phase E-1 count aggregate, fed one row at a time. Groups rows
+/// by the row-intrinsic key (or a single bucket when `group_by` is
+/// `None`), then emits one sentinel row per group whose `payload`
+/// is a postcard-encoded [`AggregateRowPayload`]. It holds only a
+/// count per group, never the rows.
 ///
 /// Ordering: ungrouped emits exactly one row. Grouped emits
 /// rows in deterministic order (lex on the encoded group key)
 /// so the cache-key contract from locked decision #4 holds.
+struct CountAccumulator<'a> {
+    group_by: Option<&'a JoinKeyMode>,
+    /// Ungrouped total.
+    total: u64,
+    /// BTreeMap so iteration order is deterministic (lex on
+    /// encoded key bytes). Per-group count accumulates as u64,
+    /// saturating to guard against pathological row counts.
+    counts: std::collections::BTreeMap<Vec<u8>, (GroupKey, u64)>,
+}
+
+impl<'a> CountAccumulator<'a> {
+    fn new(group_by: Option<&'a JoinKeyMode>) -> Self {
+        Self {
+            group_by,
+            total: 0,
+            counts: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn push(&mut self, row: &ResultRow) {
+        match self.group_by {
+            None => self.total = self.total.saturating_add(1),
+            Some(mode) => {
+                let Some(key_bytes) = try_encode_join_key(row, mode) else {
+                    return;
+                };
+                let entry = self
+                    .counts
+                    .entry(key_bytes)
+                    .or_insert_with(|| (group_key_for(row, mode), 0));
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Vec<ResultRow>, MeshError> {
+        if self.group_by.is_none() {
+            let payload = encode_aggregate_payload(None, AggregateValue::Count(self.total))?;
+            return Ok(vec![ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            }]);
+        }
+        let mut out = Vec::with_capacity(self.counts.len());
+        for (_, (group, count)) in self.counts {
+            let payload = encode_aggregate_payload(Some(group), AggregateValue::Count(count))?;
+            out.push(ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// [`CountAccumulator`] over an in-memory row slice.
+#[cfg(test)]
 fn execute_aggregate_count(
     rows: &[ResultRow],
     group_by: Option<&JoinKeyMode>,
 ) -> Result<Vec<ResultRow>, MeshError> {
-    use std::collections::BTreeMap;
-
-    match group_by {
-        None => {
-            let payload = encode_aggregate_payload(None, AggregateValue::Count(rows.len() as u64))?;
-            Ok(vec![ResultRow {
-                origin: 0,
-                seq: SeqNum(0),
-                payload,
-            }])
-        }
-        Some(mode) => {
-            // BTreeMap so iteration order is deterministic
-            // (lex on encoded key bytes). Per-group count
-            // accumulates as u64 — saturating to guard
-            // against pathological row counts.
-            let mut counts: BTreeMap<Vec<u8>, (GroupKey, u64)> = BTreeMap::new();
-            for row in rows {
-                let Some(key_bytes) = try_encode_join_key(row, mode) else {
-                    continue;
-                };
-                let key = group_key_for(row, mode);
-                let entry = counts.entry(key_bytes).or_insert((key, 0));
-                entry.1 = entry.1.saturating_add(1);
-            }
-            let mut out = Vec::with_capacity(counts.len());
-            for (_, (group, count)) in counts {
-                let payload = encode_aggregate_payload(Some(group), AggregateValue::Count(count))?;
-                out.push(ResultRow {
-                    origin: 0,
-                    seq: SeqNum(0),
-                    payload,
-                });
-            }
-            Ok(out)
-        }
+    let mut acc = CountAccumulator::new(group_by);
+    for row in rows {
+        acc.push(row);
     }
+    acc.finish()
 }
 
-/// Phase E-3 numeric aggregate (Sum / Avg) over `rows`,
-/// extracting the field at `field_path` per row.
+/// Phase E-3 numeric aggregate (Sum / Avg), fed one row at a time,
+/// extracting the field at `field_path` per row. It holds only a
+/// sum and a count per group, never the rows.
 ///
 /// Rows whose field is missing / non-coercible are skipped
 /// silently — they neither contribute to the numerator nor the
 /// denominator. An ungrouped query over zero rows yields one
 /// row carrying `Sum(0.0)` or `Avg(None)` respectively.
-fn execute_aggregate_numeric(
-    rows: &[ResultRow],
-    group_by: Option<&JoinKeyMode>,
-    field_path: &str,
-    kind: NumericAggregateKind,
-) -> Result<Vec<ResultRow>, MeshError> {
-    use std::collections::BTreeMap;
+struct NumericAccumulator<'a> {
+    group_by: Option<&'a JoinKeyMode>,
+    field_path: &'a str,
+    /// Per-group accumulator: (sum, count_of_numeric_rows).
+    acc: std::collections::BTreeMap<Vec<u8>, (Option<GroupKey>, f64, u64)>,
+}
 
-    // Per-group accumulator: (sum, count_of_numeric_rows).
-    let mut acc: BTreeMap<Vec<u8>, (Option<GroupKey>, f64, u64)> = BTreeMap::new();
+impl<'a> NumericAccumulator<'a> {
+    fn new(group_by: Option<&'a JoinKeyMode>, field_path: &'a str) -> Self {
+        Self {
+            group_by,
+            field_path,
+            acc: std::collections::BTreeMap::new(),
+        }
+    }
 
-    for row in rows {
-        let Some(value) = super::row::extract_numeric(row, field_path) else {
-            continue;
+    fn push(&mut self, row: &ResultRow) {
+        let Some(value) = super::row::extract_numeric(row, self.field_path) else {
+            return;
         };
-        let (key_bytes, group) = match group_by {
+        let (key_bytes, group) = match self.group_by {
             None => (Vec::new(), None),
             Some(mode) => {
                 let Some(bytes) = try_encode_join_key(row, mode) else {
-                    continue;
+                    return;
                 };
                 (bytes, Some(group_key_for(row, mode)))
             }
         };
-        let entry = acc.entry(key_bytes).or_insert((group, 0.0, 0));
+        let entry = self.acc.entry(key_bytes).or_insert((group, 0.0, 0));
         entry.1 += value;
         entry.2 = entry.2.saturating_add(1);
     }
 
-    // Ungrouped queries always emit exactly one row, even on
-    // empty input. Grouped queries skip empty buckets.
-    if group_by.is_none() {
-        let (sum, count) = acc
-            .get(&Vec::<u8>::new())
-            .map(|(_, s, c)| (*s, *c))
-            .unwrap_or((0.0, 0));
-        let value = match kind {
+    fn finish(self, kind: NumericAggregateKind) -> Result<Vec<ResultRow>, MeshError> {
+        let value_of = |sum: f64, count: u64| match kind {
             NumericAggregateKind::Sum => AggregateValue::Sum(sum),
             NumericAggregateKind::Avg => {
                 if count == 0 {
@@ -871,34 +976,34 @@ fn execute_aggregate_numeric(
                 }
             }
         };
-        let payload = encode_aggregate_payload(None, value)?;
-        return Ok(vec![ResultRow {
-            origin: 0,
-            seq: SeqNum(0),
-            payload,
-        }]);
-    }
 
-    let mut out = Vec::with_capacity(acc.len());
-    for (_, (group, sum, count)) in acc {
-        let value = match kind {
-            NumericAggregateKind::Sum => AggregateValue::Sum(sum),
-            NumericAggregateKind::Avg => {
-                if count == 0 {
-                    AggregateValue::Avg(None)
-                } else {
-                    AggregateValue::Avg(Some(sum / count as f64))
-                }
-            }
-        };
-        let payload = encode_aggregate_payload(group, value)?;
-        out.push(ResultRow {
-            origin: 0,
-            seq: SeqNum(0),
-            payload,
-        });
+        // Ungrouped queries always emit exactly one row, even on
+        // empty input. Grouped queries skip empty buckets.
+        if self.group_by.is_none() {
+            let (sum, count) = self
+                .acc
+                .get(&Vec::<u8>::new())
+                .map(|(_, s, c)| (*s, *c))
+                .unwrap_or((0.0, 0));
+            let payload = encode_aggregate_payload(None, value_of(sum, count))?;
+            return Ok(vec![ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            }]);
+        }
+
+        let mut out = Vec::with_capacity(self.acc.len());
+        for (_, (group, sum, count)) in self.acc {
+            let payload = encode_aggregate_payload(group, value_of(sum, count))?;
+            out.push(ResultRow {
+                origin: 0,
+                seq: SeqNum(0),
+                payload,
+            });
+        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// Phase E-4 reduction aggregate (Min / Max / nearest-rank
@@ -1182,12 +1287,15 @@ fn encode_joined_row(
 pub const HASH_JOIN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Working-memory budget of one aggregate, per query. It bounds two
-/// things separately: the input the aggregate materializes (local
-/// and federated alike), and the per-group state an exact aggregate
-/// keeps across all its groups (percentile and min/max value bags,
+/// things separately: the input an exact aggregate (reduction,
+/// distinct) materializes locally, and the per-group state it keeps
+/// across all its groups (percentile and min/max value bags,
 /// exact-distinct sets). Past either, the query fails with
 /// [`MeshError::QueryBudgetExceeded`] (metric `MaxBytesScanned`).
-/// The same 256 MiB as [`HASH_JOIN_MEMORY_BYTES`].
+/// The federated drain caps every aggregate's drained input at the
+/// same figure. A local count, sum or average is not capped: it
+/// folds its input as it is read and keeps one accumulator per
+/// group. The same 256 MiB as [`HASH_JOIN_MEMORY_BYTES`].
 pub const AGGREGATE_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Hash-join probe table: key bytes → list of (row, matched-flag).
@@ -3364,21 +3472,24 @@ mod tests {
         )));
     }
 
-    // BUG_AUDIT_2026_11_14 MDB-10: the local executor caps an
+    // BUG_AUDIT_2026_11_14 MDB-10: the local executor caps an exact
     // aggregate's materialized input, as the federated drain already
     // did. Pre-fix the local path aggregated any input size.
     #[tokio::test]
     async fn local_aggregate_input_is_capped() {
         use crate::adapter::net::behavior::meshdb::planner::CostEstimate;
+        use crate::adapter::net::behavior::meshdb::query::NumericReductionKind;
 
         let chain = 0xAA;
         let reader = Arc::new(InMemoryChainReader::default());
         for seq in 0..100u64 {
             reader.append(chain, SeqNum(seq), vec![b'x'; 100]);
         }
+        // A reduction whose bags stay empty (the payloads carry no
+        // `v`), so only the input cap can bite.
         let plan = ExecutionPlan {
             root: OperatorNode {
-                operator: OperatorPlan::AggregateCount {
+                operator: OperatorPlan::AggregateReduction {
                     input: Box::new(OperatorNode {
                         operator: OperatorPlan::BetweenRead {
                             origin: chain,
@@ -3389,6 +3500,8 @@ mod tests {
                         cost: CostEstimate::default(),
                     }),
                     group_by: None,
+                    field_path: "v".to_string(),
+                    kind: NumericReductionKind::Max,
                 },
                 target_nodes: vec![],
                 cost: CostEstimate::default(),
@@ -3408,6 +3521,116 @@ mod tests {
         }
         let roomy = LocalMeshQueryExecutor::new(reader).with_aggregate_memory_bytes(17 * 1024);
         assert!(roomy.execute(plan).await.is_ok());
+    }
+
+    // MDB-10 review: count, sum and average hold one accumulator per
+    // group, not their input, so the exact aggregates' input cap does
+    // not apply to them. With it applied, a local count over an input
+    // past the budget read the whole range and then failed with
+    // `QueryBudgetExceeded` (the same peak memory as answering), where
+    // it had returned the count before MDB-10.
+    #[tokio::test]
+    async fn local_count_sum_avg_fold_their_input_past_the_aggregate_budget() {
+        use crate::adapter::net::behavior::meshdb::query::{
+            AggregateRowPayload, AggregateValue, NumericAggregateKind,
+        };
+        use crate::adapter::net::behavior::predicate::Predicate;
+        use crate::adapter::net::behavior::tag::{TagKey, TaxonomyAxis};
+
+        async fn values(
+            executor: &LocalMeshQueryExecutor<InMemoryChainReader>,
+            op: OperatorPlan,
+        ) -> Vec<AggregateValue> {
+            let running = executor
+                .execute(atomic_plan(op))
+                .await
+                .expect("count/sum/avg are not input-capped");
+            collect_rows(running.rows)
+                .await
+                .into_iter()
+                .map(|r| {
+                    postcard::from_bytes::<AggregateRowPayload>(&r.unwrap().payload)
+                        .unwrap()
+                        .value
+                })
+                .collect()
+        }
+
+        let chain = 0xAA;
+        let reader = Arc::new(InMemoryChainReader::default());
+        let pad = "x".repeat(100);
+        for seq in 0..100u64 {
+            let payload = format!(r#"{{"v":{seq},"pad":"{pad}"}}"#);
+            reader.append(chain, SeqNum(seq), payload.into_bytes());
+        }
+        // 100 rows of > 170 approximate bytes against a 1 KiB budget.
+        let executor = LocalMeshQueryExecutor::new(reader).with_aggregate_memory_bytes(1024);
+        let range = || {
+            Box::new(OperatorNode {
+                operator: OperatorPlan::BetweenRead {
+                    origin: chain,
+                    start: SeqNum(0),
+                    end: SeqNum(1000),
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            })
+        };
+        let numeric = |kind| OperatorPlan::AggregateNumeric {
+            input: range(),
+            group_by: None,
+            field_path: "v".to_string(),
+            kind,
+        };
+
+        let count = OperatorPlan::AggregateCount {
+            input: range(),
+            group_by: None,
+        };
+        assert_eq!(
+            values(&executor, count).await,
+            vec![AggregateValue::Count(100)]
+        );
+        let per_seq = OperatorPlan::AggregateCount {
+            input: range(),
+            group_by: Some(JoinKeyMode::Seq),
+        };
+        let per_seq = values(&executor, per_seq).await;
+        assert_eq!(per_seq.len(), 100);
+        assert!(per_seq.iter().all(|v| *v == AggregateValue::Count(1)));
+        assert_eq!(
+            values(&executor, numeric(NumericAggregateKind::Sum)).await,
+            vec![AggregateValue::Sum(4950.0)]
+        );
+        assert_eq!(
+            values(&executor, numeric(NumericAggregateKind::Avg)).await,
+            vec![AggregateValue::Avg(Some(49.5))]
+        );
+
+        // A filter between the range and the count is folded too.
+        let seq_7 = Predicate::Equals {
+            key: TagKey {
+                axis: TaxonomyAxis::Dataforts,
+                key: "seq".to_string(),
+            },
+            value: "7".to_string(),
+        }
+        .to_wire();
+        let filtered = OperatorPlan::AggregateCount {
+            input: Box::new(OperatorNode {
+                operator: OperatorPlan::Filter {
+                    input: range(),
+                    predicate: seq_7,
+                },
+                target_nodes: vec![],
+                cost: CostEstimate::default(),
+            }),
+            group_by: None,
+        };
+        assert_eq!(
+            values(&executor, filtered).await,
+            vec![AggregateValue::Count(1)]
+        );
     }
 
     #[tokio::test]
