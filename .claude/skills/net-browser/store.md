@@ -183,11 +183,14 @@ answer rather than a second guess.
   `action-rejected`. `context.peer` is the authenticated caller's 16-hex node id.
 - **`act(name, input)`** returns a promise of the handler's (validated) output,
   or rejects with a `StoreError`. **`input(name, value)`** returns an
-  `InputDisposition` synchronously: `{ type: 'queued' }` for the first input of
-  that name, `{ type: 'replaced' }` after, `{ type: 'dropped', reason:
-  'not-ready' }` when the replica is not ready (before `ready()`, or closed). It
-  describes what happened **locally**, never remote acceptance. Neither takes an
-  options / `AbortSignal` argument.
+  `InputDisposition` synchronously. Inputs coalesce per name: at most one in
+  flight and one waiting, the newest value replacing the waiting one. So
+  `{ type: 'queued' }` when nothing was waiting, `{ type: 'replaced' }` when an
+  unsent value of that name was dropped for this one, `{ type: 'dropped',
+  reason: 'not-ready' }` when the replica is not ready (before `ready()`, after
+  a failed send until `reconnect()`, or closed). It describes what happened
+  **locally**, never remote acceptance. Neither takes an options /
+  `AbortSignal` argument.
 - **`getStatus()` is the replica's health** — `phase` and `stale`, plus what the
   sync state machine knows. `subscribeStatus` is how a HUD shows "reconnecting"
   without polling.
