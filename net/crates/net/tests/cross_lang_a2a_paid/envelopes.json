@@ -320,6 +320,7 @@
       },
       "commitment": "<str>",
       "deciding": false,
+      "decision": "<int>",
       "generation": "<int>",
       "owner": {
         "kind": "peer",

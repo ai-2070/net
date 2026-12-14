@@ -635,6 +635,26 @@ async fn shutdown_clears_migration_handler() {
     );
 }
 
+/// Regression: a started-then-shut-down runtime frees its mesh once
+/// the last runtime handle drops. SUBP-02 cached the migration handler
+/// strongly in the runtime's `Inner`, and the handler's hooks hold
+/// `Arc<Inner>`, so the cycle outlived `shutdown`'s uninstall and
+/// leaked the runtime, its `Mesh` and the `MeshNode` under it (caught
+/// by LeakSanitizer in the C `compute` consumer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_then_drop_frees_the_mesh() {
+    let rt = runtime().await;
+    rt.start().await.expect("start");
+    rt.shutdown().await.expect("shutdown");
+    let mesh = Arc::downgrade(rt.mesh());
+    drop(rt);
+    assert!(
+        mesh.upgrade().is_none(),
+        "the runtime (and its mesh) outlived its last handle: a reference \
+         cycle through the migration handler survives shutdown"
+    );
+}
+
 /// Regression (Cubic-AI P1): `spawn` and `shutdown` had no
 /// coordination. `spawn` checked `require_ready()` once, then did
 /// unguarded registry inserts. If `shutdown` flipped state to

@@ -252,7 +252,16 @@ struct Inner {
     /// (the chunk reassembler), so two concurrent `start`s that each built
     /// and installed their own let the later install replace a handler a
     /// transfer had already begun on, losing its partial chunks.
-    migration_handler: std::sync::OnceLock<Arc<MigrationSubprotocolHandler>>,
+    ///
+    /// Held **weakly**. The handler's hooks carry `Arc<Inner>` clones, so
+    /// a strong reference here is a cycle (`Inner` → handler → `Inner`)
+    /// that `shutdown`'s `clear_migration_handler` cannot break: the
+    /// runtime, its mesh and the `MeshNode` under it then outlive every
+    /// handle (the C `compute` consumer's LeakSanitizer run caught it).
+    /// The mesh owns the installed handler; the starting caller owns it
+    /// from build to install. Either keeps this upgradeable for as long
+    /// as a concurrent `start` can be looking for it.
+    migration_handler: Mutex<std::sync::Weak<MigrationSubprotocolHandler>>,
     /// Per-origin delivery interceptors, consulted BEFORE the registry.
     /// An interceptor performs the delivery itself. BUG_AUDIT_2026_11_14
     /// CGRP-08: a standby group installs one per member so that
@@ -353,7 +362,7 @@ impl DaemonRuntime {
                 simulate_not_ready: AtomicBool::new(false),
                 spawn_stall_ms: std::sync::atomic::AtomicU32::new(0),
                 start_stall_ms: std::sync::atomic::AtomicU32::new(0),
-                migration_handler: std::sync::OnceLock::new(),
+                migration_handler: Mutex::new(std::sync::Weak::new()),
                 interceptors: Mutex::new(HashMap::new()),
                 observer_id_counter: std::sync::atomic::AtomicU64::new(1),
                 orchestrator_policy: Mutex::new(MigrationOrchestratorPolicy::default()),
@@ -518,11 +527,17 @@ impl DaemonRuntime {
                     // equivalent: each owns its own chunk reassembler,
                     // so a later install replaced the handler a transfer
                     // had begun on and its partial chunks were lost.
-                    let handler = self
-                        .inner
-                        .migration_handler
-                        .get_or_init(|| Arc::new(self.build_migration_handler()))
-                        .clone();
+                    let handler = {
+                        let mut slot = self.inner.migration_handler.lock();
+                        match slot.upgrade() {
+                            Some(handler) => handler,
+                            None => {
+                                let handler = Arc::new(self.build_migration_handler());
+                                *slot = Arc::downgrade(&handler);
+                                handler
+                            }
+                        }
+                    };
                     self.inner.mesh.inner().set_migration_handler(handler);
 
                     // Test-only stall between install and CAS so
