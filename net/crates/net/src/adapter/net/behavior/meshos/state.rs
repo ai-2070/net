@@ -339,7 +339,24 @@ impl MeshOsState {
     }
 
     fn apply_daemon(&mut self, daemon: &DaemonRef, signal: &DaemonLifecycleSignal) {
-        let status = self.daemons.entry(daemon.clone()).or_default();
+        // BUG_AUDIT_2026_11_14 MOS-09: the registry sends an empty name
+        // when it cannot read the host's (an unregister or crash report
+        // while the host's mutex is held) and tells observers to
+        // correlate by id. Such a signal folds into the entry already
+        // known under that id. Keyed by the full `{id, name}`, it made a
+        // second, empty-named entry and left the named one as it was —
+        // a daemon stuck `Running`, which suppressed its restart and
+        // blocked maintenance from completing.
+        let key = if daemon.name.is_empty() {
+            self.daemons
+                .keys()
+                .find(|known| known.id == daemon.id)
+                .cloned()
+                .unwrap_or_else(|| daemon.clone())
+        } else {
+            daemon.clone()
+        };
+        let status = self.daemons.entry(key).or_default();
         match signal {
             DaemonLifecycleSignal::Started { at } => {
                 status.last_started = Some(*at);
@@ -910,6 +927,54 @@ mod tests {
             state.maintenance.get(&7).copied(),
             Some(MaintenanceMirror::Maintenance)
         );
+    }
+
+    /// BUG_AUDIT_2026_11_14 MOS-09: a lifecycle signal with the
+    /// registry's empty fallback name folds into the daemon already
+    /// known under that id. Before, it made a second, empty-named entry
+    /// and left the named one `Running`.
+    #[test]
+    fn an_empty_fallback_name_folds_into_the_known_daemon() {
+        let named = DaemonRef {
+            id: 7,
+            name: "telemetry".into(),
+        };
+        let at = Instant::now();
+        let mut state = MeshOsState::default();
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: named.clone(),
+                signal: DaemonLifecycleSignal::Started { at },
+            },
+            0,
+        );
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: DaemonRef {
+                    id: 7,
+                    name: String::new(),
+                },
+                signal: DaemonLifecycleSignal::ExitedCleanly { at },
+            },
+            0,
+        );
+        assert_eq!(state.daemons.len(), 1, "one daemon, one entry");
+        assert!(matches!(
+            state.daemons[&named].lifecycle,
+            DaemonLifecycle::Stopped
+        ));
+        // An empty name with no known id still gets an entry.
+        state.apply(
+            &MeshOsEvent::DaemonLifecycle {
+                daemon: DaemonRef {
+                    id: 8,
+                    name: String::new(),
+                },
+                signal: DaemonLifecycleSignal::ExitedCleanly { at },
+            },
+            0,
+        );
+        assert_eq!(state.daemons.len(), 2);
     }
 
     #[test]
