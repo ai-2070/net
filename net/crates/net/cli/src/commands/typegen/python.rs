@@ -176,17 +176,21 @@ impl Builder {
                     .join(" | ")
             }
             // An `allOf` of model refs and inline objects is hoisted into a
-            // class (see `lower_named`); any other intersection has no
-            // Python type.
+            // class (see `lower_named`); another intersection is narrowed
+            // to a schema Python can spell (`narrow_intersection`), and
+            // only one that cannot be is `Any`.
             Schema::Intersection(_) if self.lowers_to_model(schema, 0) => {
                 let name = self.ns.alloc(suggested);
                 self.lower_named(&name, schema, None);
                 name
             }
-            Schema::Intersection(_) => {
-                self.needs_any = true;
-                "Any".into()
-            }
+            Schema::Intersection(parts) => match self.narrow_intersection(parts) {
+                Some(narrowed) => self.ty(&narrowed, suggested),
+                None => {
+                    self.needs_any = true;
+                    "Any".into()
+                }
+            },
             Schema::Ref(name) => self.defs.get(self.slot, name),
             Schema::Unknown => {
                 self.needs_any = true;
@@ -297,6 +301,60 @@ impl Builder {
             }
             _ => false,
         }
+    }
+
+    /// Python has no intersection type, so an intersection that is not a
+    /// model is rewritten into an equivalent schema it can spell, or `None`
+    /// (→ `Any`) when there is none. Two shapes are common:
+    ///
+    /// - A primitive `type` beside a `$ref` / `enum` / `const` / union
+    ///   (`{"type":"string","$ref":"#/$defs/Mode"}`): the other member
+    ///   carries the value set, and the `type` is implied by it (or
+    ///   contradicts it, and then no value is valid anyway). The primitive
+    ///   is dropped.
+    /// - An object beside a union (OpenAPI's `properties` + `oneOf`):
+    ///   intersection distributes over the union, `O & (A | B)` →
+    ///   `(O & A) | (O & B)`, and each branch whose members are all models
+    ///   becomes a class (`lower_named`) keeping both sides' fields.
+    fn narrow_intersection(&self, parts: &[Schema]) -> Option<Schema> {
+        let specific = parts
+            .iter()
+            .any(|p| !matches!(p, Schema::Primitive(_) | Schema::Object(_)));
+        let kept: Vec<&Schema> = parts
+            .iter()
+            .filter(|p| !(specific && matches!(p, Schema::Primitive(_))))
+            .collect();
+        if let [only] = kept.as_slice() {
+            return Some((*only).clone());
+        }
+        let mut unions = kept.iter().filter_map(|p| match p {
+            Schema::Union(branches) => Some(branches),
+            _ => None,
+        });
+        let (Some(branches), None) = (unions.next(), unions.next()) else {
+            return None;
+        };
+        let rest: Vec<Schema> = kept
+            .iter()
+            .filter(|p| !matches!(p, Schema::Union(_)))
+            .map(|p| (*p).clone())
+            .collect();
+        if !rest.iter().all(|p| self.lowers_to_model(p, 0)) {
+            return None;
+        }
+        Some(Schema::Union(
+            branches
+                .iter()
+                .map(|branch| {
+                    let mut members = rest.clone();
+                    match branch {
+                        Schema::Intersection(inner) => members.extend(inner.iter().cloned()),
+                        other => members.push(other.clone()),
+                    }
+                    Schema::Intersection(members)
+                })
+                .collect(),
+        ))
     }
 
     /// Lower a top-level named schema (a `$def`, Request, or Response).
@@ -1477,6 +1535,42 @@ mod tests {
             "{call}"
         );
         assert!(!call.contains("dict[str, Any]"), "{call}");
+    }
+
+    #[test]
+    fn primitive_and_union_siblings_narrow_instead_of_any() {
+        // TG-14 review: a `type` beside a `$ref`, and `properties` beside a
+        // `oneOf`, became intersections, and every intersection that was
+        // not all models lowered to `Any` — types that were `AcmeWebSearchMode`
+        // and `AcmeWebSearchCat | AcmeWebSearchDog` before TG-14.
+        let d = descriptor(
+            r##"{"type":"object","properties":{"mode":{"type":"string","$ref":"#/$defs/Mode"}},"required":["mode"],"$defs":{"Mode":{"enum":["a","b"]}}}"##,
+            Some(
+                r##"{"type":"object","properties":{"kind":{"enum":["cat","dog"]}},"required":["kind"],
+                "oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}],
+                "$defs":{"Cat":{"type":"object","properties":{"purrs":{"type":"boolean"}},"required":["purrs"]},
+                         "Dog":{"type":"object","properties":{"barks":{"type":"boolean"}},"required":["barks"]}}}"##,
+            ),
+        );
+        let t = render_tool(&d, &meta()).expect("render");
+        let py = &t.models_py;
+        assert!(py.contains("    mode: AcmeWebSearchMode\n"), "{py}");
+        assert!(
+            py.contains(
+                "AcmeWebSearchResponse = AcmeWebSearchResponseInner0 | AcmeWebSearchResponseInner1\n"
+            ),
+            "{py}"
+        );
+        assert!(
+            py.contains("class AcmeWebSearchResponseInner0(AcmeWebSearchCat):"),
+            "{py}"
+        );
+        assert!(
+            py.contains("class AcmeWebSearchResponseInner1(AcmeWebSearchDog):"),
+            "{py}"
+        );
+        assert!(!py.contains("= Any"), "{py}");
+        assert!(!py.contains(": Any"), "{py}");
     }
 
     #[test]

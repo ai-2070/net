@@ -409,3 +409,32 @@ export const noB: TgFourteenRequest = { a: "x" };
 "#,
     );
 }
+
+/// TG-14 review: the same two shapes in TypeScript — a `type` beside a
+/// `$ref` renders `string & Mode`, and `properties` beside a `oneOf`
+/// renders the object intersected with the union. Both keep every
+/// constraint under `tsc --strict`.
+#[test]
+fn primitive_and_union_siblings_keep_their_types() {
+    let input = r##"{"type":"object","properties":{"mode":{"type":"string","$ref":"#/$defs/Mode"}},
+        "required":["mode"],"$defs":{"Mode":{"enum":["a","b"]}}}"##;
+    let output = r##"{"type":"object","properties":{"kind":{"enum":["cat","dog"]}},"required":["kind"],
+        "oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}],
+        "$defs":{"Cat":{"type":"object","properties":{"purrs":{"type":"boolean"}},"required":["purrs"]},
+                 "Dog":{"type":"object","properties":{"barks":{"type":"boolean"}},"required":["barks"]}}}"##;
+    typecheck(
+        json!([descriptor("tg/narrow", input, Some(output))]),
+        r#"import type { TgNarrowRequest, TgNarrowResponse } from "./generated/index";
+
+export const ok: TgNarrowRequest = { mode: "a" };
+// @ts-expect-error `mode` is the referenced enum
+export const badMode: TgNarrowRequest = { mode: "c" };
+export const cat: TgNarrowResponse = { kind: "cat", purrs: true };
+export const dog: TgNarrowResponse = { kind: "dog", barks: false };
+// @ts-expect-error the sibling `required: ["kind"]` applies
+export const noKind: TgNarrowResponse = { purrs: true };
+// @ts-expect-error one of the `oneOf` members applies
+export const neither: TgNarrowResponse = { kind: "cat" };
+"#,
+    );
+}

@@ -786,3 +786,69 @@ async def run() -> int:
 "#,
     );
 }
+
+/// TG-14 review: a `type` beside a `$ref` and `properties` beside a
+/// `oneOf` are intersections that are not all models. Python lowered every
+/// such intersection to `Any`, so the request field accepted any value and
+/// the response came back as a raw dict. Now the primitive beside the ref is
+/// dropped (the ref carries the value set) and the object distributes over
+/// the union: each branch is a class with both sides' fields.
+#[test]
+fn primitive_and_union_siblings_keep_their_types() {
+    let Some(py) = python_with_pydantic() else {
+        eprintln!("skipping: no python with pydantic v2");
+        return;
+    };
+    let input = r##"{"type":"object","properties":{"mode":{"type":"string","$ref":"#/$defs/Mode"}},
+        "required":["mode"],"$defs":{"Mode":{"enum":["a","b"]}}}"##;
+    let output = r##"{"type":"object","properties":{"kind":{"enum":["cat","dog"]}},"required":["kind"],
+        "oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}],
+        "$defs":{"Cat":{"type":"object","properties":{"purrs":{"type":"boolean"}},"required":["purrs"]},
+                 "Dog":{"type":"object","properties":{"barks":{"type":"boolean"}},"required":["barks"]}}}"##;
+    let work = generate_package(json!([descriptor("tg/narrow", input, Some(output))]));
+    probe(
+        &py,
+        work.path(),
+        r#"
+from pydantic import ValidationError
+from generated.tg_narrow import TgNarrowRequest, call_tg_narrow
+from generated.tg_narrow.models import TgNarrowCat, TgNarrowDog
+try:
+    TgNarrowRequest.model_validate({"mode": "c"})
+except ValidationError:
+    pass
+else:
+    raise AssertionError("a mode outside the referenced enum was accepted")
+sent, reply = call(call_tg_narrow, TgNarrowRequest(mode="a"), {"kind": "cat", "purrs": True})
+assert sent == {"mode": "a"}, sent
+assert isinstance(reply, TgNarrowCat) and reply.kind == "cat" and reply.purrs, reply
+_, reply = call(call_tg_narrow, TgNarrowRequest(mode="b"), {"kind": "dog", "barks": False})
+assert isinstance(reply, TgNarrowDog) and reply.kind == "dog", reply
+for bad in [{"purrs": True}, {"kind": "cat"}]:
+    try:
+        call(call_tg_narrow, TgNarrowRequest(mode="a"), bad)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError(f"accepted a response missing a required key: {bad}")
+"#,
+    );
+    mypy_strict(
+        &py,
+        work.path(),
+        r#"from typing import Any
+
+from generated.tg_narrow import TgNarrowRequest, TgNarrowResponse, call_tg_narrow
+
+
+class Mesh:
+    async def call(self, tool_id: str, input: Any) -> Any:
+        return {"kind": "cat", "purrs": True}
+
+
+async def run() -> str:
+    res: TgNarrowResponse = await call_tg_narrow(Mesh(), TgNarrowRequest(mode="a"))
+    return res.kind
+"#,
+    );
+}

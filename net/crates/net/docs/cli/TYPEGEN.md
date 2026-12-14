@@ -241,7 +241,7 @@ Supported (common subset): primitives + null, arrays, tuples
 `enum`, `const`, `oneOf` / `anyOf` (unions), `allOf` (TS: `A & B`
 wherever it appears; Python: a class when every member is an inline
 object or a `$ref` to a model — the refs become its bases and the inline
-objects' properties its fields — and `Any` for any other `allOf`), local
+objects' properties its fields; see below for the rest), local
 `$ref` to `$defs`, `nullable: true` (OpenAPI dialect), and doc strings
 from `description` / `title`.
 
@@ -250,6 +250,14 @@ object's own `properties` / `required` next to an `allOf`, a `$ref` with
 sibling keywords (draft 2020-12), or `oneOf` together with `allOf` all
 render as the intersection of every constraint. A bare `type: object`
 beside a composition adds nothing and is omitted.
+
+Python has no intersection type, so an intersection that is not all
+models is narrowed. A primitive `type` beside a `$ref`, `enum`, `const`
+or union is implied by it and dropped (`{"type":"string","$ref":…}` →
+the referenced type). An object beside a union is distributed over it
+(OpenAPI's `properties` + `oneOf`: `O & (A | B)` → `(O & A) | (O & B)`),
+each branch a class with both sides' fields. Any other intersection is
+`Any`. TypeScript renders every intersection as `A & B`.
 
 `additionalProperties` is treated strictly: **absent** means "no extra
 properties in the generated type" (most tool schemas omit the keyword
