@@ -1050,12 +1050,18 @@ impl AuditLog {
             sink.write(&entry);
         }
 
-        // Store in memory (O(1) eviction via VecDeque)
+        // Store in memory (O(1) eviction via VecDeque). The bound is read
+        // again under the entries lock: `set_config` replaces the settings
+        // and then drains under this lock, so a bound read here is either
+        // the new one or one whose drain is still to come. The copy taken
+        // above could predate a drain that has already run, and a log
+        // appending with it left more than the new `max_entries`.
         let mut entries = self.entries.write();
-        while !entries.is_empty() && entries.len() >= config.max_entries {
+        let max_entries = self.config.read().max_entries;
+        while !entries.is_empty() && entries.len() >= max_entries {
             entries.pop_front();
         }
-        if config.max_entries > 0 {
+        if max_entries > 0 {
             entries.push_back(entry);
         }
     }
@@ -1678,21 +1684,51 @@ impl SafetyEnforcer {
     }
 
     /// Bring the runtime switch to the configured state (POL-04).
+    ///
+    /// The state is read and changed under `kill_switch_at`'s write lock,
+    /// the lock that orders every transition. Reading it first and calling
+    /// [`Self::kill`] or [`Self::reset`] afterwards let a concurrent reset
+    /// land in between, leaving a configuration that says enabled with the
+    /// runtime switch off.
     fn apply_kill_switch_config(&self, config: &KillSwitchConfig) {
-        match (config.enabled, self.is_killed()) {
-            (true, false) => self.kill(
-                config
+        let mut killed_at = self.kill_switch_at.write();
+        let killed = self.kill_switch.load(Ordering::SeqCst);
+        let event = match (config.enabled, killed) {
+            (true, false) => {
+                let reason = config
                     .reason
                     .clone()
-                    .unwrap_or_else(|| "kill switch enabled by configuration".to_string()),
-            ),
+                    .unwrap_or_else(|| "kill switch enabled by configuration".to_string());
+                self.kill_switch.store(true, Ordering::SeqCst);
+                *killed_at = Some(Instant::now());
+                *self.kill_switch_reason.write() = Some(reason.clone());
+                Some((AuditEventType::KillSwitchTriggered, Some(reason)))
+            }
             (true, true) => {
                 if let Some(reason) = &config.reason {
                     *self.kill_switch_reason.write() = Some(reason.clone());
                 }
+                None
             }
-            (false, true) => self.reset(),
-            (false, false) => {}
+            (false, true) => {
+                self.kill_switch.store(false, Ordering::SeqCst);
+                *killed_at = None;
+                *self.kill_switch_reason.write() = None;
+                Some((AuditEventType::KillSwitchReset, None))
+            }
+            (false, false) => None,
+        };
+        drop(killed_at);
+        // Logged after the lock, as `kill` and `reset` do.
+        match event {
+            Some((event, Some(reason))) => self.log_event_with_details(
+                event,
+                None,
+                AuditOutcome::Success,
+                [("reason".to_string(), reason)].into_iter().collect(),
+            ),
+            Some((event, None)) => self.log_event(event, None, AuditOutcome::Success),
+            None => {}
         }
     }
 
