@@ -8288,13 +8288,12 @@ impl MeshNode {
                 candidates[(h as usize) % candidates.len()]
             }
             RoutingPolicy::LowestLatency => {
-                // Walk candidates, look up each via the bridge
-                // → proximity graph, pick the smallest
-                // `latency_us`. Candidates without a proximity
-                // entry (no observed pingwave or no entity-id
-                // mapping yet) are treated as `u64::MAX` so they
-                // sort to the bottom — a known-fast node beats an
-                // unknown one.
+                // Walk candidates, look each up in the proximity
+                // graph by its graph id (`proximity_key`, SEL-01),
+                // pick the smallest `latency_us`. Candidates without
+                // a proximity entry (no observed pingwave yet) are
+                // treated as `u64::MAX` so they sort to the bottom —
+                // a known-fast node beats an unknown one.
                 //
                 // Determinism on tie / no-data: `best_node` starts
                 // at `candidates[0]` (the lexicographically first

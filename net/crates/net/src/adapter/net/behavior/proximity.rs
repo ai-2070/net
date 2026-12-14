@@ -1741,14 +1741,6 @@ mod tests {
         assert!(degraded_score > score);
     }
 
-    /// SEC-02 RED. A single registered sender floods novel
-    /// `(origin_id, seq)` tuples; every configured cap must hold.
-    ///
-    /// Pre-fix `max_nodes` was declared and never read, and neither
-    /// the dedup cache nor the edge map had a bound at all — so this
-    /// loop grew all three without limit, for the process lifetime,
-    /// on unauthenticated UDP admitted from a registered source
-    /// address.
     /// SEL-03: a dedup cache full of EXPIRED entries refused a known,
     /// live origin's next pingwave. Expired entries deduplicate
     /// nothing, but only the 60 s GC reclaimed them, so below the node
@@ -1780,6 +1772,14 @@ mod tests {
         );
     }
 
+    /// SEC-02 RED. A single registered sender floods novel
+    /// `(origin_id, seq)` tuples; every configured cap must hold.
+    ///
+    /// Pre-fix `max_nodes` was declared and never read, and neither
+    /// the dedup cache nor the edge map had a bound at all — so this
+    /// loop grew all three without limit, for the process lifetime,
+    /// on unauthenticated UDP admitted from a registered source
+    /// address.
     #[test]
     fn pingwave_flood_cannot_grow_the_graph_past_its_caps() {
         let my_id = make_node_id(1);
