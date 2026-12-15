@@ -117,7 +117,7 @@ const TITLES = {
   "RELEASE_v0.35_DOUBLEBACK.md": "v0.35.0 — Doubleback",
   "RELEASE_v0.36_PARANOID.md": "v0.36.0 — Paranoid",
   "RELEASE_v0.37.1_TURBO_LOVER.md": "v0.37.1 — Turbo Lover",
-  "RELEASE_v0.48_PIECE_OF_MY_HEART.md": "v0.48.0 — Piece of My Heart",
+  "RELEASE_v0.48_COMIN_UNDER_FIRE.md": "v0.48.0 — Comin' Under Fire",
   "RELEASE_v0.47_START_ME_UP.md": "v0.47.0 — Start Me Up",
   "RELEASE_v0.46_HERE_I_GO_AGAIN.md": "v0.46.0 — Here I Go Again",
   "RELEASE_v0.45.1_BREAKING_THE_LAW.md": "v0.45.1 — Breaking the Law",

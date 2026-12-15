@@ -1,10 +1,10 @@
 ---
-title: "v0.48.0 — Piece of My Heart"
-description: "Release notes for Net v0.48.0 — Piece of My Heart — what shipped, what changed, and what it means for compatibility."
+title: "v0.48.0 — Comin' Under Fire"
+description: "Release notes for Net v0.48.0 — Comin' Under Fire — what shipped, what changed, and what it means for compatibility."
 ---
-# Net v0.48 — "Piece of My Heart"
+# Net v0.48 — "Comin' Under Fire"
 
-*Big Brother and the Holding Company, 1968. A node used to publish its capabilities in one packet, and a node with more to say than one packet holds — an MCP bridge with forty tools, a tool host with inline schemas, a gateway with a few hundred services — could not publish at all. v0.48 announces capabilities as signed parts, one self-contained entry at a time, and turns that on by default. It is the transition release: it still speaks the old one-packet form beside the new one, and the next breaking release removes the old form.*
+*Def Leppard, 1983. A node used to publish its capabilities in one packet, and a node with more to say than one packet holds — an MCP bridge with forty tools, a tool host with inline schemas, a gateway with a few hundred services — could not publish at all. v0.48 announces capabilities as signed parts, one self-contained entry at a time, and turns that on by default. It is the transition release: it still speaks the old one-packet form beside the new one, and the next breaking release removes the old form.*
 
 ## What's in it
 
@@ -168,7 +168,7 @@ The wire stays compatible with 0.47 (see "The transition").
 
 ---
 
-Not released yet: the version, the codename and the date are set at release (`RELEASE_STEPS.md`, steps 1–2).
+Not released yet: the version and the date are set at release (`RELEASE_STEPS.md`, steps 1–2).
 
 ## License
 
