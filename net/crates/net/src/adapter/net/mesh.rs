@@ -60562,6 +60562,11 @@ mod fold_publisher_helpers_tests {
     /// fragmented_leaf_announcement`). This pins the forwarder's own
     /// guard, whatever ingress produces such an event later.
     ///
+    /// B is a real session peer of A, not just a keypair: under `webrtc`
+    /// the handler's §12 gate 4 resolves the sender's endpoint first and
+    /// fails closed for a node A has no session with, so an unconnected
+    /// "peer" never reaches the fold there.
+    ///
     /// Inverse: drop the size guard in `handle_capability_announcement`
     /// — the anchor sends the 20 KB bytes to C on `0x0C00`, holds them
     /// for replay, and the counter stays at 0.
@@ -60578,12 +60583,30 @@ mod fold_publisher_helpers_tests {
         let accept = tokio::spawn(async move { a_accept.accept(c_id).await });
         c.connect(a_addr, &a_pub, a_id).await.expect("connect");
         accept.await.expect("accept task").expect("accept");
+
+        // B: a session peer of A, signing its own 20 KB announcement with
+        // the keypair its node runs under (so `entity_id` derives `b_id`).
+        let b = EntityKeypair::generate();
+        let b_node = Arc::new(
+            MeshNode::new(
+                b.clone(),
+                MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42u8; 32]),
+            )
+            .await
+            .expect("MeshNode::new"),
+        );
+        let b_id = b.node_id();
+        assert_eq!(b_node.node_id(), b_id, "B's node runs under B's key");
+        let a_accept = a.clone();
+        let accept = tokio::spawn(async move { a_accept.accept(b_id).await });
+        b_node
+            .connect(a_addr, &a_pub, a_id)
+            .await
+            .expect("connect B");
+        accept.await.expect("accept task").expect("accept B");
         a.start();
         c.start();
-
-        // B: a direct peer of A, signing its own 20 KB announcement.
-        let b = EntityKeypair::generate();
-        let b_id = b.node_id();
+        b_node.start();
         let caps = CapabilitySet::new()
             .add_tag("slice0.large")
             .with_metadata("blob", "x".repeat(20_000));
