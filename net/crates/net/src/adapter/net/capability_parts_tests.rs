@@ -964,3 +964,67 @@ fn an_entry_refused_here_drops_the_old_version_and_keeps_the_origin_incomplete()
     assert_eq!(tick(&parts), (Some(true), false));
     assert_eq!(capability_set_completeness(&fold, origin), Some(true));
 }
+
+/// The soak's stuck node (master CI run 49644267562): a round split over
+/// the source's serve budget asked for parts `1..=256` of a revision and
+/// left the rest for when the budget refilled — but the rest arrived
+/// meanwhile (the flood was still landing), while one asked-for part's
+/// answer was lost. Nothing was left past the split point to ask for, so
+/// the continuation asked for nothing; the round never ended (no attempt,
+/// no back-off, no window, no give-up) and the lost part was never asked
+/// for again: the node stayed incomplete until the origin's next revision.
+///
+/// The round ends when nothing is left past its split point: the whole
+/// revision has been asked for, so it backs off and asks again for what is
+/// still missing.
+///
+/// Inverse: the continuation asks for nothing, forever — no `Want` names
+/// the lost part in the minute that follows.
+#[test]
+fn a_split_round_whose_rest_arrived_meanwhile_asks_again_for_what_is_missing() {
+    let kp = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let era = era();
+    let count = 300u16;
+    let part = |n: u16| {
+        let entry = if n == 0 {
+            node_entry()
+        } else {
+            tool_entry(&format!("t{n}"))
+        };
+        records_part(&kp, &header(&kp, era, 0, n, count), &[entry])
+    };
+    feed(&parts, 11, &part(0), at(1_000)).expect("admitted");
+    // The first round is split at the source's serve budget: parts 1..=256.
+    let first = parts
+        .housekeeping(at(1_500), &fold, &no_session, false)
+        .wants;
+    let asked: Vec<PartRange> = first.iter().flat_map(|(_, w)| w.ranges.clone()).collect();
+    assert_eq!(asked.first().map(|r| r.first), Some(1));
+    assert_eq!(asked.last().map(|r| r.last), Some(256), "{asked:?}");
+    // The answers land but for part 5's, and the rest of the revision
+    // (257..) arrives too, from the flood.
+    for n in (1..count).filter(|n| *n != 5) {
+        feed(&parts, 11, &part(n), at(1_600)).expect("admitted");
+    }
+    let lost = PartRange::single(5);
+    let mut asked_again = None;
+    let mut t = 1_650;
+    while t <= 60_000 && asked_again.is_none() {
+        let wants = parts.housekeeping(at(t), &fold, &no_session, false).wants;
+        if wants.iter().any(|(_, w)| w.ranges.contains(&lost)) {
+            asked_again = Some(t);
+        }
+        t += 50;
+    }
+    let asked_again = asked_again.expect("the lost part is asked for again");
+    // After the round's back-off, not a slow retry.
+    assert!(asked_again <= 5_000, "asked again at {asked_again} ms");
+    let ingest = feed(&parts, 11, &part(5), at(asked_again + 10)).expect("admitted");
+    assert_eq!(ingest.verdict, PartVerdict::Accepted);
+    assert!(parts.inner.lock().receiver.is_complete(StreamId {
+        origin: kp.node_id(),
+        scope: 0
+    }));
+}
