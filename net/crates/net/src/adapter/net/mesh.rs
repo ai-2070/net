@@ -36505,6 +36505,7 @@ impl MeshNode {
             if !Self::charge_provisional_stream(
                 &parsed.source,
                 stream_id,
+                parsed.header.subprotocol_id,
                 payload_bytes,
                 session,
                 ctx,
@@ -46486,14 +46487,30 @@ impl MeshNode {
     ///
     /// `false` refuses the frame before any receive state is
     /// created. Admitted and native senders are one map read.
+    ///
+    /// The announcement family's own streams (`0x0C00`, `0x0C05`,
+    /// `0x0C06`, each on the stream whose id is its subprotocol id) are
+    /// not charged: the two-stream / 64 KiB bounds are the enrollment
+    /// request and reply streams' (S0e §2), and §12 gate 4 refuses those
+    /// frames at dispatch anyway. Charging them let one ordinary announce
+    /// — two streams since capability parts (#1615): the parts, then the
+    /// whole-set copy — spend both slots, so the session's next stream
+    /// (its enrollment, or the channel Subscribe gate 3 must see) was
+    /// refused here instead. They stay bounded: three fixed ids, and
+    /// every frame is charged to the whole-session budget
+    /// (`charge_provisional_ingress`) before it gets here.
     #[cfg(feature = "webrtc")]
     fn charge_provisional_stream(
         source: &PeerAddr,
         stream_id: u64,
+        subprotocol_id: u16,
         bytes: u64,
         session: &NetSession,
         ctx: &DispatchCtx,
     ) -> bool {
+        if Self::is_announcement_stream(stream_id, subprotocol_id) {
+            return true;
+        }
         let Some(node_id) = ctx.addr_to_node.get(source).map(|e| *e.value()) else {
             return true;
         };
@@ -46516,6 +46533,22 @@ impl MeshNode {
             return false;
         }
         true
+    }
+
+    /// A frame of the capability-announcement family on that
+    /// subprotocol's own stream — the streams §12 gate 4 judges at
+    /// dispatch (see [`Self::charge_provisional_stream`]).
+    #[cfg(feature = "webrtc")]
+    fn is_announcement_stream(stream_id: u64, subprotocol_id: u16) -> bool {
+        use super::behavior::broadcast::{
+            SUBPROTOCOL_CAPABILITY_ANN, SUBPROTOCOL_CAPABILITY_PART, SUBPROTOCOL_CAPABILITY_REPAIR,
+        };
+        matches!(
+            subprotocol_id,
+            SUBPROTOCOL_CAPABILITY_ANN
+                | SUBPROTOCOL_CAPABILITY_PART
+                | SUBPROTOCOL_CAPABILITY_REPAIR
+        ) && stream_id == u64::from(subprotocol_id)
     }
 
     /// The origin a **provisional** peer may name in its enrollment
