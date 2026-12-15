@@ -1216,3 +1216,230 @@ fn holds_part_names_exactly_what_arrived() {
     assert!(!rx.holds_part(stream(), ERA, 1, 1), "another revision");
     assert!(!rx.holds_part(stream(), ERA, 0, 9), "past the part count");
 }
+
+// ─────────────── review of #1615: what junk parts may cost ───────────────
+
+/// A refresh of `origin`'s stream naming `part_count` parts.
+fn junk_refresh(part_count: u16, revision: u32, expiry: u32) -> Vec<u8> {
+    refresh(ERA, revision, part_count, expiry)
+}
+
+fn deliver_as(rx: &mut CapPartReceiver, origin: u64, part: &[u8], now: Now) -> PartVerdict {
+    let decoded = Part::decode(part).expect("a well-formed part");
+    rx.receive(PEER, origin, &decoded, now)
+}
+
+/// The review's flood: verified refreshes from ever new origins, each
+/// naming a large part count and an expiry that never comes. The
+/// receiver holds at most `max_streams` streams; a stream holding
+/// entries outlives every one that holds none (the least useful goes
+/// first), and its entries leave with an event only when it goes itself.
+#[test]
+fn a_flood_of_new_streams_is_held_to_the_stream_cap() {
+    let profile = ReceiverProfile {
+        max_streams: 4,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let tool = body("t", 40);
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::TOOL, "t", &tool)],
+        EXPIRY,
+    ) {
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    rx.take_events();
+    for junk in 0..100u64 {
+        let part = junk_refresh(30_000, 0, u32::MAX);
+        assert_eq!(
+            deliver_as(&mut rx, 0xBAD0_0000 + junk, &part, later(now(), junk)),
+            PartVerdict::Accepted
+        );
+        assert!(rx.streams().count() <= 4, "held to the cap at every step");
+    }
+    assert_eq!(rx.counters().streams_evicted, 97);
+    assert!(
+        rx.streams().any(|s| s == stream()),
+        "the stream holding an entry is not the least useful"
+    );
+    assert_eq!(held_ids(&rx), ["t"]);
+    assert!(
+        rx.take_events().is_empty(),
+        "entry-less streams leave silently"
+    );
+
+    // With nothing but populated streams left to choose from, the least
+    // recently touched goes, and its entries leave with it.
+    let profile = ReceiverProfile {
+        max_streams: 1,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::TOOL, "t", &tool)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert!(rx.is_complete(stream()));
+    rx.take_events();
+    deliver_as(&mut rx, 0xBAD0_0001, &junk_refresh(1, 0, EXPIRY), now());
+    let events = rx.take_events();
+    assert_eq!(
+        removed(&events),
+        [("t".to_string(), RemovalReason::Evicted)]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ReceiverEvent::CompletenessChanged {
+            complete: false,
+            ..
+        }
+    )));
+    assert!(rx.era(stream()).is_none());
+}
+
+/// A part naming more parts than a stream may track is refused before
+/// any state is made for it; a stream's revisions together stay within
+/// `max_parts_per_stream`.
+#[test]
+fn a_stream_tracks_at_most_its_part_budget() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    assert_eq!(
+        deliver(&mut rx, &junk_refresh(u16::MAX, 255, u32::MAX), now()),
+        PartVerdict::OverBudget
+    );
+    assert_eq!(rx.streams().count(), 0, "no stream for a refused part");
+
+    let half = (ReceiverProfile::NATIVE.max_parts_per_stream / 2) as u16;
+    assert_eq!(
+        deliver(&mut rx, &junk_refresh(half, 0, EXPIRY), now()),
+        PartVerdict::Accepted
+    );
+    assert_eq!(
+        deliver(&mut rx, &junk_refresh(half, 1, EXPIRY), now()),
+        PartVerdict::Accepted
+    );
+    assert_eq!(
+        deliver(&mut rx, &junk_refresh(1, 2, EXPIRY), now()),
+        PartVerdict::OverBudget,
+        "a third revision would take the stream past its budget"
+    );
+    // A revision already tracked still takes parts.
+    assert_eq!(
+        deliver(&mut rx, &junk_refresh(half, 1, EXPIRY + 1), now()),
+        PartVerdict::Accepted
+    );
+}
+
+/// A part's signed expiry is held to `max_ttl_secs` from its arrival:
+/// a stream claiming to live forever is reclaimed a day later like any
+/// other, and its entries carry the clamped expiry.
+#[test]
+fn an_expiry_past_the_maximum_ttl_is_clamped() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let tool = body("t", 40);
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::TOOL, "t", &tool)],
+        u32::MAX,
+    ) {
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    let max = ReceiverProfile::NATIVE.max_ttl_secs;
+    let clamped = (now().unix_ms / 1_000) as u32 + max;
+    let held: Vec<u32> = rx.entries(stream()).map(|(_, e)| e.expiry).collect();
+    assert_eq!(held, [clamped]);
+    assert_eq!(
+        ReceiverProfile::NATIVE.clamp_expiry(EXPIRY, now()),
+        EXPIRY,
+        "an ordinary expiry is untouched"
+    );
+
+    // A refresh-only stream from another origin, also "forever".
+    deliver_as(&mut rx, 0xBAD0_0002, &junk_refresh(4, 0, u32::MAX), now());
+    assert_eq!(rx.streams().count(), 2);
+    rx.tick(later(now(), u64::from(max) * 1_000 - 1_000));
+    assert_eq!(rx.streams().count(), 2, "held until the clamped expiry");
+    rx.tick(later(now(), u64::from(max) * 1_000 + 1_000));
+    assert_eq!(rx.streams().count(), 0, "both reclaimed at the clamp");
+}
+
+/// Entries and tombstones count together against the entry cap: a
+/// tombstone for an entry never held, at the cap, is not remembered.
+#[test]
+fn tombstones_count_against_the_entry_cap() {
+    let profile = ReceiverProfile {
+        max_entries_per_stream: 2,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let records = [
+        EntryRecord::tombstone(EntryKind::TOOL, "x"),
+        EntryRecord::tombstone(EntryKind::TOOL, "y"),
+        EntryRecord::tombstone(EntryKind::TOOL, "z"),
+    ];
+    for part in emit(ERA, 0, &records, EXPIRY) {
+        deliver(&mut rx, &part, now());
+    }
+    assert_eq!(rx.counters().records_over_stream_budget, 1);
+    let a = body("a", 30);
+    for part in emit(
+        ERA,
+        1,
+        &[EntryRecord::upsert(EntryKind::TOOL, "a", &a)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert!(held_ids(&rx).is_empty(), "the cap is full of tombstones");
+    // A tombstoned key may come back: its tombstone makes way.
+    let x = body("x", 30);
+    for part in emit(
+        ERA,
+        2,
+        &[EntryRecord::upsert(EntryKind::TOOL, "x", &x)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert_eq!(held_ids(&rx), ["x"]);
+}
+
+/// The missing runs of a bitmap spanning several words, with whole
+/// words held, whole words missing and runs crossing word edges.
+#[test]
+fn missing_runs_cross_word_edges() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let count = 200u16;
+    let held: Vec<u16> = (0..64).chain(70..140).chain([199]).collect();
+    let one = body("p", 20);
+    for &number in &held {
+        let header = PartHeader {
+            hop_count: 0,
+            entity_id: [0xE1; 32],
+            scope: 0,
+            era: ERA,
+            revision: 0,
+            part_number: number,
+            part_count: count,
+            expiry: EXPIRY,
+        };
+        let id = format!("p{number}");
+        let part = encode_records_part(&header, &[EntryRecord::upsert(EntryKind::TOOL, &id, &one)])
+            .expect("encode")
+            .with_signature([0x5A; PART_SIGNATURE_SIZE]);
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    let missing = rx.missing(stream());
+    assert_eq!(missing.len(), 1);
+    assert_eq!(
+        missing[0].ranges,
+        [PartRange::new(64, 69), PartRange::new(140, 198)]
+    );
+}

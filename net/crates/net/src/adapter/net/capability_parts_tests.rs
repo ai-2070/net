@@ -92,6 +92,9 @@ fn feed(parts: &CapabilityParts, from: u64, bytes: &[u8], now: Now) -> Option<In
     let part = Part::decode(bytes).expect("decode");
     let entity = EntityId::from_bytes(part.header.entity_id);
     let origin = entity.node_id();
+    if !parts.in_bounds(&part.header) {
+        return None;
+    }
     let key = PartKey::of(origin, &part.header, part.is_refresh());
     if parts.admit(from, &key, now) != Admit::Verify {
         return None;
@@ -683,4 +686,112 @@ fn a_round_asks_a_source_for_no_more_than_its_serve_budget() {
     }
     assert_eq!(total, 599, "every missing part asked for once");
     assert!(t <= 3_400, "at the serve budget's pace: done at {t} ms");
+}
+
+// ─────────────── review of #1615: what junk parts may cost ───────────────
+
+/// A part no native receiver would track — another scope (org-scoped
+/// entries are slice 11's, inside `0x0C04`), a revision past
+/// `max_revisions`, a part count past `max_parts_per_stream` — is
+/// refused before its signature is checked, so it costs no verification
+/// and is never forwarded.
+#[test]
+fn a_part_out_of_bounds_is_refused_before_verifying() {
+    let parts = CapabilityParts::new();
+    let kp = EntityKeypair::generate();
+    let ok = header(&kp, era(), 0, 0, 1);
+    assert!(parts.in_bounds(&ok));
+    let scoped = PartHeader { scope: 7, ..ok };
+    let late = PartHeader {
+        revision: ReceiverProfile::NATIVE.max_revisions,
+        ..ok
+    };
+    let wide = PartHeader {
+        part_count: u16::MAX,
+        ..ok
+    };
+    for header in [scoped, late, wide] {
+        assert!(!parts.in_bounds(&header));
+        let bytes = refresh_part(&kp, &header);
+        assert!(feed(&parts, 7, &bytes, at(0)).is_none());
+    }
+    let stats = parts.stats();
+    assert_eq!(stats.parts_out_of_bounds, 6);
+    assert_eq!(stats.verifications, 0, "refused before any verification");
+    assert_eq!(stats.parts_forwarded + stats.parts_accepted, 0);
+}
+
+/// A part claiming to live forever is held, in the relay cache and as a
+/// parts speaker, only to the receiver's maximum TTL.
+#[test]
+fn a_far_future_expiry_is_held_only_to_the_maximum_ttl() {
+    let parts = CapabilityParts::new();
+    let kp = EntityKeypair::generate();
+    let forever = PartHeader {
+        expiry: u32::MAX,
+        ..header(&kp, era(), 0, 0, 1)
+    };
+    let bytes = refresh_part(&kp, &forever);
+    let now = at(0);
+    feed(&parts, 7, &bytes, now).expect("admitted");
+    let clamped = (now.unix_ms / 1_000) as u32 + ReceiverProfile::NATIVE.max_ttl_secs;
+    let inner = parts.inner.lock();
+    let origin = kp.entity_id().node_id();
+    assert_eq!(inner.parts_origins.get(&origin), Some(&clamped));
+    let stream = StreamId { origin, scope: 0 };
+    assert_eq!(
+        inner.cache.streams.get(&stream).map(|s| s.expiry),
+        Some(clamped)
+    );
+}
+
+/// The review's tick: many incomplete junk streams. The repair client
+/// builds `Want`s for none of them while they are in their quiet period,
+/// nor once they have no source to ask, nor on the ticks after it gave
+/// up — only for a revision that is due, from a source with room.
+#[test]
+fn the_repair_client_builds_wants_only_for_revisions_that_are_due() {
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let mut origins = Vec::new();
+    for _ in 0..50 {
+        let kp = EntityKeypair::generate();
+        let junk = header(&kp, era(), 10, 0, 1_000);
+        feed(&parts, 7, &refresh_part(&kp, &junk), at(0)).expect("admitted");
+        origins.push(kp.entity_id().node_id());
+    }
+    let built = |parts: &CapabilityParts| parts.inner.lock().revisions_wanted;
+
+    // Quiet: nothing is due.
+    let pass = parts.housekeeping(at(100), &fold, &no_session, false);
+    assert!(pass.wants.is_empty());
+    assert_eq!(
+        built(&parts),
+        0,
+        "no Want built for a stream in its quiet period"
+    );
+
+    // Past the quiet period, with no source: every revision gives up
+    // before any `Want` is built, and stays given up.
+    for t in [600, 650, 700, 2_000] {
+        let pass = parts.housekeeping(at(t), &fold, &no_session, false);
+        assert!(pass.wants.is_empty());
+    }
+    assert_eq!(
+        built(&parts),
+        0,
+        "no Want built for a revision with no source"
+    );
+
+    // With the origins as sources, revisions are due and asked for —
+    // within each source's serve budget.
+    let has = |node: u64| origins.contains(&node);
+    let pass = parts.housekeeping(at(40_000), &fold, &has, false);
+    assert!(!pass.wants.is_empty());
+    let first = built(&parts);
+    assert!(first > 0);
+    // Each source's budget is spent: the next tick builds nothing more.
+    let pass = parts.housekeeping(at(40_001), &fold, &has, false);
+    assert!(pass.wants.is_empty());
+    assert_eq!(built(&parts), first, "no Want built without room to ask");
 }

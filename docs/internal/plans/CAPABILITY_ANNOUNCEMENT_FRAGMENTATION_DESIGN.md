@@ -985,6 +985,12 @@ These slices are the implementation plan, in landing order. Every slice leaves m
   - **Docs:** `TRANSPORT.md` (capability announcements on the wire: MTU-sized parts, budgets, pacing), `BEHAVIOR.md` (entries, parts, the union, completeness, the transition, refusals); the `@net-mesh/sdk` and `net-cli` CHANGELOGs.
   - **Not done here:** slice 10 (removing `0x0C00`) and slice 11 (org-scoped parts), as planned.
 
+### Review of PR #1615 (2026-12-15)
+
+Fixes to slices 0–9 from the code review, one commit each (`fix(discovery): capability parts review — …`). Each records a deviation from the slices above:
+
+- **What junk parts may cost a receiver.** Decision 9's budgets bounded partials, not streams: any verified part opened a stream, a refresh could name 65,535 parts at revision 255 with an expiry that never comes, and the repair client rebuilt every `Want` of every incomplete stream each tick. Added local budgets to `ReceiverProfile` (rule 7): `max_streams` (native 2^20, the fold's operating point of a million publishers; browser 1,024 and ESP32 4, the leaf's `MAX_ORIGINS`), past which the least useful stream goes (one holding no entry first, then the least recently touched; `RemovalReason::Evicted`); `max_parts_per_stream` (32,768: four full eras at the 8 MiB per-origin body budget, 4 KiB of bitmap); `max_ttl_secs` (a day; a later signed expiry is clamped on arrival). The native profile now also caps a stream at the store's budgets (16,384 entries and tombstones, 8 MiB), so the receiver itself is bounded per origin. The native handler refuses a part of another scope, or one past these bounds, BEFORE verifying it, and does not forward it (`parts_out_of_bounds`): slice 11's org-scoped parts ride inside `0x0C04`, never bare. The repair client skips a stream still in its quiet period and builds `Want`s only for a revision that is due and whose source has room.
+
 ### Later, not in this release
 
 - **Slice 10 (next breaking release):**

@@ -51,8 +51,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use net_wire::cap_part::{
-    set_part_hop_count, CapPartReceiver, EntryRecord, NotHeld, Part, PartHeader, PartVerdict,
-    ReceiverEvent, ReceiverProfile, RepairMessage, StreamId, Want,
+    revision_wants, set_part_hop_count, CapPartReceiver, EntryRecord, NotHeld, Part, PartHeader,
+    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, StreamId, Want,
 };
 
 use super::{
@@ -207,6 +207,12 @@ pub struct CapabilityPartStats {
     /// Parts dropped before verification over their session's
     /// verification budget (decision 12).
     pub parts_over_verify_budget: u64,
+    /// Parts refused before verification, and not forwarded, because no
+    /// native receiver would track them: a scope other than the public
+    /// one (org-scoped entries are slice 11's, inside `0x0C04`
+    /// envelopes), or a revision or part count past
+    /// [`ReceiverProfile::NATIVE`]'s budgets.
+    pub parts_out_of_bounds: u64,
     /// Signature verifications performed.
     pub verifications: u64,
     /// Parts whose signature did not verify.
@@ -369,6 +375,15 @@ impl TokenBucket {
         }
     }
 
+    /// Whether a token is there at `now_ms`, without taking it.
+    fn has_token(&mut self, rate: u32, now_ms: u64) -> bool {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.tokens =
+            (self.tokens + elapsed as f64 * f64::from(rate) / 1_000.0).min(f64::from(rate));
+        self.last_ms = now_ms;
+        self.tokens >= 1.0
+    }
+
     /// Take up to `n` tokens at `now_ms`; how many were taken.
     fn take_up_to(&mut self, rate: u32, now_ms: u64, n: usize) -> usize {
         let mut taken = 0;
@@ -433,13 +448,15 @@ impl PartCache {
         }
     }
 
-    /// Keep one verified part of `stream`'s current era. A part of
-    /// another era than the held one replaces the stream (the caller only
-    /// offers parts of the receiver's current era).
+    /// Keep one verified part of `stream`'s current era, held until
+    /// `expiry` (its signed expiry, clamped to the receiver's maximum
+    /// TTL). A part of another era than the held one replaces the stream
+    /// (the caller only offers parts of the receiver's current era).
     fn insert(
         &mut self,
         stream: StreamId,
         header: &PartHeader,
+        expiry: u32,
         refresh: bool,
         bytes: &[u8],
         tenant: Tenant,
@@ -487,7 +504,7 @@ impl PartCache {
                 self.bytes += cost;
             }
         }
-        held.expiry = held.expiry.max(header.expiry);
+        held.expiry = held.expiry.max(expiry);
         held.touched = self.clock;
         self.evict_over_budget(stream);
     }
@@ -727,6 +744,10 @@ struct Inner {
     /// post-flush floor recheck.
     owners: HashMap<u64, (EntityId, VerifiedOwner)>,
     stats: CapabilityPartStats,
+    /// Test witness: missing revisions the repair client built `Want`s
+    /// for (it builds them only for revisions that are due).
+    #[cfg(test)]
+    revisions_wanted: u64,
 }
 
 /// The capability-part plane of one node. See the module docs.
@@ -861,6 +882,8 @@ impl CapabilityParts {
                 direct_origins: HashSet::new(),
                 owners: HashMap::new(),
                 stats: CapabilityPartStats::default(),
+                #[cfg(test)]
+                revisions_wanted: 0,
             }),
             wake: tokio::sync::Notify::new(),
             own: parking_lot::Mutex::new(emit::PartEmitter::new()),
@@ -968,6 +991,24 @@ impl CapabilityParts {
         self.wake.notify_one();
     }
 
+    /// Whether a part is one a native receiver could track at all: the
+    /// public scope (org-scoped entries are slice 11's, and ride inside
+    /// `0x0C04` envelopes, never bare), and a revision and part count
+    /// within [`ReceiverProfile::NATIVE`]. A part out of those bounds is
+    /// refused BEFORE its signature is checked, and not forwarded: every
+    /// native hop would refuse it the same way, and flooding it would
+    /// only spend the next hops' verification budgets.
+    pub(super) fn in_bounds(&self, header: &PartHeader) -> bool {
+        let profile = ReceiverProfile::NATIVE;
+        let bounded = header.scope == 0
+            && header.revision < profile.max_revisions
+            && usize::from(header.part_count) <= profile.max_parts_per_stream;
+        if !bounded {
+            self.count(|s| s.parts_out_of_bounds += 1);
+        }
+        bounded
+    }
+
     /// The dedup check and the verification budget, both BEFORE the
     /// signature is checked (§3, decision 12).
     pub(super) fn admit(&self, from: u64, key: &PartKey, now: Now) -> Admit {
@@ -1013,6 +1054,9 @@ impl CapabilityParts {
         let inner = &mut *guard;
         inner.dedup.insert(PartKey::of(origin, &header, refresh));
         let verdict = inner.receiver.receive(from, origin, part, now);
+        // What the part may claim to live, held to the receiver's maximum
+        // TTL, as the receiver holds it.
+        let expiry = inner.receiver.profile().clamp_expiry(header.expiry, now);
         // Forward even if not kept (§8): a part skipped by a local budget
         // is the receiver's choice; the next hop decides for itself.
         let taken = matches!(verdict, PartVerdict::Accepted | PartVerdict::OverBudget);
@@ -1037,25 +1081,23 @@ impl CapabilityParts {
                 }
             }
             if header.scope == 0 {
-                let expiry = inner.parts_origins.entry(origin).or_insert(0);
-                *expiry = (*expiry).max(header.expiry);
+                let held = inner.parts_origins.entry(origin).or_insert(0);
+                *held = (*held).max(expiry);
             }
             if inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era) {
                 inner
                     .cache
-                    .insert(stream, &header, refresh, part.bytes(), tenant);
+                    .insert(stream, &header, expiry, refresh, part.bytes(), tenant);
             }
             // The receiver emits no event for a refresh: the store's
             // entries are extended here, or the union would expire at its
             // old TTL (slice 3's trap).
             if refresh
                 && header.scope == 0
-                && inner.store.refresh(
-                    origin,
-                    header.era,
-                    header.revision,
-                    u64::from(header.expiry),
-                ) > 0
+                && inner
+                    .store
+                    .refresh(origin, header.era, header.revision, u64::from(expiry))
+                    > 0
             {
                 store_changed = true;
             }
@@ -1377,15 +1419,22 @@ impl Inner {
         let window = self.receiver.profile().multipart_window_ms;
         let mut out = Vec::new();
         let mut still_missing: HashSet<RevisionKey> = HashSet::new();
+        // Streams that took a part within the quiet period: nothing of
+        // theirs is asked for yet, and their repair state is kept (it
+        // restarts on the activity anyway).
+        let mut quiet: HashSet<StreamId> = HashSet::new();
         let mut streams: Vec<StreamId> = self.receiver.streams().collect();
         streams.sort();
         for stream in streams {
             let activity = self.activity.get(&stream).copied().unwrap_or(0);
-            let missing = self.receiver.missing(stream);
-            if missing.is_empty() {
+            // A revision's last arrival is never later than its stream's
+            // activity, so no revision of a stream still in its quiet
+            // period is due: skip it before looking at what it misses.
+            if now.mono_ms < activity.saturating_add(REPAIR_QUIET_MS) {
+                quiet.insert(stream);
                 continue;
             }
-            let wants = self.receiver.wants(stream);
+            let missing = self.receiver.missing(stream);
             for revision in missing {
                 let key = (stream, revision.era, revision.revision);
                 still_missing.insert(key);
@@ -1463,21 +1512,25 @@ impl Inner {
                 // answer (slice 8): a source answers parts past it with
                 // nothing at all, and a revision whose answers never come
                 // gives up for a whole keep-alive. A revision with no room
-                // this pass keeps its round for a later one.
-                let wanted: Vec<Want> = wants
-                    .iter()
-                    .filter(|w| {
-                        w.target.era == revision.era && w.target.revision == revision.revision
-                    })
-                    .cloned()
-                    .collect();
-                let wanted = wants_after(wanted, state.asked_through);
-                let total: usize = wanted.iter().map(Want::part_total).sum();
-                let room = self
+                // this pass keeps its round for a later one. Its `Want`s
+                // are built only now that it is due (review of #1615: a
+                // stream of junk revisions rebuilt every `Want` of every
+                // incomplete stream each tick).
+                let bucket = self
                     .ask_buckets
                     .entry(peer)
-                    .or_insert_with(|| TokenBucket::full(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms))
-                    .take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms, total);
+                    .or_insert_with(|| TokenBucket::full(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms));
+                if !bucket.has_token(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms) {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    self.revisions_wanted += 1;
+                }
+                let wanted = revision_wants(stream, &revision);
+                let wanted = wants_after(wanted, state.asked_through);
+                let total: usize = wanted.iter().map(Want::part_total).sum();
+                let room = bucket.take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms, total);
                 if room == 0 {
                     continue;
                 }
@@ -1524,7 +1577,8 @@ impl Inner {
                 state.next_at_ms = now.mono_ms.saturating_add(backoff);
             }
         }
-        self.repairs.retain(|key, _| still_missing.contains(key));
+        self.repairs
+            .retain(|key, _| still_missing.contains(key) || quiet.contains(&key.0));
         out
     }
 }
@@ -1597,6 +1651,9 @@ impl MeshNode {
                 parts.count(|s| s.parts_binding_refused += 1);
                 return;
             }
+        }
+        if !parts.in_bounds(&header) {
+            return;
         }
         let now = parts.now();
         let key = PartKey::of(origin, &header, part.is_refresh());

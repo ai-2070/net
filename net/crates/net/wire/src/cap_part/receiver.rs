@@ -43,7 +43,7 @@
 //!   supersedes leaves ([`RemovalReason::OverBudget`]). The native profile
 //!   sets neither: the core's per-origin entry store holds its own budgets.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 
@@ -72,33 +72,68 @@ pub struct ReceiverProfile {
     /// How far ahead of the receiver's clock an era may be before
     /// refreshes stop extending its entries (§4).
     pub future_skew_ms: u64,
-    /// Entries one stream may hold. An upsert of a new entry past it is
-    /// skipped silently (rule 7). `usize::MAX` for no cap.
+    /// Entries and tombstones one stream may hold together. An upsert of
+    /// a new entry past it is skipped silently (rule 7); so is a
+    /// tombstone for an entry not held. `usize::MAX` for no cap.
     pub max_entries_per_stream: usize,
     /// Entry body bytes one stream may hold. An upsert that would push
     /// the stream past it is skipped silently, and the version it
     /// supersedes leaves. `usize::MAX` for no cap.
     pub max_stream_bytes: usize,
+    /// Streams this receiver holds at once. A part that would open one
+    /// more drops the least useful held stream first: one holding no
+    /// entry before one that does, then the one that took a part least
+    /// recently ([`RemovalReason::Evicted`]).
+    pub max_streams: usize,
+    /// Parts one stream's era may name, summed over the `part_count`s of
+    /// the revisions it tracks (the part bitmaps' size). A part that
+    /// would open a revision past it is refused
+    /// ([`PartVerdict::OverBudget`]).
+    pub max_parts_per_stream: usize,
+    /// The longest a part is held from the moment it arrives, in seconds.
+    /// A later signed expiry is clamped to it, so a part claiming to live
+    /// forever is reclaimed like any other; a live origin refreshes
+    /// before it passes.
+    pub max_ttl_secs: u32,
 }
+
+/// [`ReceiverProfile::max_parts_per_stream`] in every profile: four
+/// times a full era at the native per-origin body budget (8 MiB in
+/// [`MAX_SLICE_DATA`](super::MAX_SLICE_DATA)-byte slices is about 8,300
+/// parts), so an era and a full replacement diff fit with room; a stream
+/// at the cap holds 4 KiB of part bitmaps.
+const PARTS_PER_STREAM: usize = 32_768;
+
+/// [`ReceiverProfile::max_ttl_secs`] in every profile: a day. The
+/// default announcement TTL is 300 s (twice the 150 s re-announce), and a
+/// day covers any re-announce interval up to 12 hours.
+const MAX_TTL_SECS: u32 = 86_400;
 
 impl ReceiverProfile {
     /// A native node: 16 partials per peer, 1 MiB entries, a 5 s window.
-    /// No per-stream caps here: the core's per-origin entry store
-    /// (`EntryStoreLimits`) holds the native budgets.
+    /// Per stream, the core's per-origin entry store budgets
+    /// (`EntryStoreLimits::DEFAULT`): 8 MiB of bodies, and 16,384 entries
+    /// and tombstones (8,192 tags' worth of entries, every entry but a
+    /// `meta` costing a tag, with as many again for `meta` entries and
+    /// tombstones). At most 2^20 streams: the capability fold's operating
+    /// point is a million publishers (`CAPABILITY_FOLD_SCALE_PLAN.md`).
     pub const NATIVE: Self = Self {
         max_partials_per_peer: 16,
         max_entry_bytes: 1024 * 1024,
         multipart_window_ms: 5_000,
         max_revisions: 256,
         future_skew_ms: 30_000,
-        max_entries_per_stream: usize::MAX,
-        max_stream_bytes: usize::MAX,
+        max_entries_per_stream: 16_384,
+        max_stream_bytes: 8 * 1024 * 1024,
+        max_streams: 1 << 20,
+        max_parts_per_stream: PARTS_PER_STREAM,
+        max_ttl_secs: MAX_TTL_SECS,
     };
 
     /// A browser leaf: 8 partials per peer, 256 KiB entries, 5 s; per
     /// origin at most 8,192 entries (`MAX_CAPABILITY_TAGS`: every entry
     /// but a `meta` costs a tag) and 8 MiB of bodies (the native
-    /// per-origin body budget).
+    /// per-origin body budget); 1,024 streams (the leaf's `MAX_ORIGINS`).
     pub const BROWSER: Self = Self {
         max_partials_per_peer: 8,
         max_entry_bytes: 256 * 1024,
@@ -107,13 +142,16 @@ impl ReceiverProfile {
         future_skew_ms: 30_000,
         max_entries_per_stream: 8_192,
         max_stream_bytes: 8 * 1024 * 1024,
+        max_streams: 1_024,
+        max_parts_per_stream: PARTS_PER_STREAM,
+        max_ttl_secs: MAX_TTL_SECS,
     };
 
     /// An ESP32 leaf (`embedded`): 4 partials per peer, 16 KiB entries,
     /// 3 s — 64 KiB of partial-entry memory per peer at worst; per origin
     /// at most 32 entries and 16 KiB of bodies, so an anchor's `node`
     /// entry (always first in an era) lands and a large tool set does
-    /// not take the heap.
+    /// not take the heap; 4 streams (the leaf's `MAX_ORIGINS`).
     pub const EMBEDDED: Self = Self {
         max_partials_per_peer: 4,
         max_entry_bytes: 16 * 1024,
@@ -122,7 +160,20 @@ impl ReceiverProfile {
         future_skew_ms: 30_000,
         max_entries_per_stream: 32,
         max_stream_bytes: 16 * 1024,
+        max_streams: 4,
+        max_parts_per_stream: PARTS_PER_STREAM,
+        max_ttl_secs: MAX_TTL_SECS,
     };
+
+    /// `expiry` (unix seconds) held to at most
+    /// [`Self::max_ttl_secs`] from `now`.
+    pub fn clamp_expiry(&self, expiry: u32, now: Now) -> u32 {
+        let latest = now
+            .unix_secs()
+            .saturating_add(u64::from(self.max_ttl_secs))
+            .min(u64::from(u32::MAX)) as u32;
+        expiry.min(latest)
+    }
 }
 
 /// The time, passed in. `mono_ms` is a monotonic clock (windows);
@@ -214,6 +265,9 @@ pub enum RemovalReason {
     /// [`ReceiverProfile::max_stream_bytes`]) and was skipped; the
     /// version it superseded is not kept either.
     OverBudget,
+    /// Its stream was dropped to make room for another, over
+    /// [`ReceiverProfile::max_streams`].
+    Evicted,
 }
 
 /// What the receiver tells its caller, in order.
@@ -315,6 +369,9 @@ pub struct ReceiverCounters {
     pub entries_key_mismatch: u64,
     /// Upserts skipped because the stream was at its entry or byte cap.
     pub records_over_stream_budget: u64,
+    /// Streams dropped to make room for another, over
+    /// [`ReceiverProfile::max_streams`].
+    pub streams_evicted: u64,
 }
 
 /// One revision whose parts are not all present.
@@ -378,21 +435,33 @@ impl Bitmap {
         self.have == u32::from(self.part_count)
     }
 
+    /// The runs of missing parts, ascending. Whole words that are all
+    /// held or all missing are stepped over at once.
     fn missing_ranges(&self) -> Vec<PartRange> {
+        let count = u32::from(self.part_count);
         let mut ranges = Vec::new();
-        let mut start: Option<u16> = None;
-        for part in 0..self.part_count {
-            match (self.get(part), start) {
+        let mut start: Option<u32> = None;
+        let mut part = 0u32;
+        while part < count {
+            let word = self.bits[(part / 64) as usize];
+            let whole = part.is_multiple_of(64) && part + 64 <= count;
+            let (held, step) = if whole && (word == 0 || word == u64::MAX) {
+                (word == u64::MAX, 64)
+            } else {
+                (word & (1 << (part % 64)) != 0, 1)
+            };
+            match (held, start) {
                 (false, None) => start = Some(part),
                 (true, Some(first)) => {
-                    ranges.push(PartRange::new(first, part - 1));
+                    ranges.push(PartRange::new(first as u16, (part - 1) as u16));
                     start = None;
                 }
                 _ => {}
             }
+            part += step;
         }
         if let Some(first) = start {
-            ranges.push(PartRange::new(first, self.part_count - 1));
+            ranges.push(PartRange::new(first as u16, (count - 1) as u16));
         }
         ranges
     }
@@ -413,7 +482,13 @@ struct StreamState {
     /// passes, the era is held and a lower one is refused.
     era_seen_until: u32,
     revisions: BTreeMap<u32, Bitmap>,
+    /// The `part_count`s of `revisions`, summed
+    /// ([`ReceiverProfile::max_parts_per_stream`]).
+    tracked_parts: usize,
     highest_revision: u32,
+    /// Where the stream sits in the eviction order
+    /// ([`ReceiverProfile::max_streams`]).
+    rank: Rank,
     entries: HashMap<EntryKey, Entry>,
     /// The body bytes of `entries`.
     held_bytes: usize,
@@ -425,6 +500,10 @@ struct StreamState {
     swept: bool,
 }
 
+/// A stream's place in the eviction order: one holding no entry before
+/// one that does, then the least recently touched first.
+type Rank = (bool, u64);
+
 impl StreamState {
     fn new(era: u64, now: Now, profile: &ReceiverProfile) -> Self {
         Self {
@@ -432,7 +511,9 @@ impl StreamState {
             era_from_future: era > now.unix_ms.saturating_add(profile.future_skew_ms),
             era_seen_until: 0,
             revisions: BTreeMap::new(),
+            tracked_parts: 0,
             highest_revision: 0,
+            rank: (false, 0),
             entries: HashMap::new(),
             held_bytes: 0,
             tombstones: HashMap::new(),
@@ -503,6 +584,10 @@ pub struct CapPartReceiver {
     profile: ReceiverProfile,
     interest: KindInterest,
     streams: HashMap<StreamId, StreamState>,
+    /// Every held stream by [`Rank`]: the first is the next to evict.
+    order: BTreeSet<(Rank, StreamId)>,
+    /// The touch clock behind [`Rank`].
+    touches: u64,
     partials: HashMap<PartialId, Partial>,
     by_peer: HashMap<u64, VecDeque<PartialId>>,
     next_seq: u64,
@@ -517,6 +602,8 @@ impl CapPartReceiver {
             profile,
             interest: KindInterest::ALL,
             streams: HashMap::new(),
+            order: BTreeSet::new(),
+            touches: 0,
             partials: HashMap::new(),
             by_peer: HashMap::new(),
             next_seq: 0,
@@ -634,15 +721,28 @@ impl CapPartReceiver {
         if u64::from(header.expiry) <= now.unix_secs() {
             return PartVerdict::Expired;
         }
-        if header.revision >= self.profile.max_revisions {
+        if header.revision >= self.profile.max_revisions
+            || usize::from(header.part_count) > self.profile.max_parts_per_stream
+        {
             return PartVerdict::OverBudget;
         }
+        // Held no longer than the profile allows, whatever it claims.
+        let expiry = self.profile.clamp_expiry(header.expiry, now);
 
         // Eras (§4, rule 5).
         match self.streams.get(&stream).map(|s| (s.era, s.lapsed(now))) {
             None => {
-                self.streams
-                    .insert(stream, StreamState::new(header.era, now, &self.profile));
+                while self.streams.len() >= self.profile.max_streams.max(1) {
+                    let Some(&(_, victim)) = self.order.first() else {
+                        break;
+                    };
+                    self.evict_stream(victim);
+                }
+                let mut state = StreamState::new(header.era, now, &self.profile);
+                self.touches += 1;
+                state.rank = (false, self.touches);
+                self.order.insert((state.rank, stream));
+                self.streams.insert(stream, state);
             }
             Some((era, _)) if header.era > era => self.start_era(stream, header.era, now),
             Some((era, lapsed)) if header.era < era => {
@@ -664,6 +764,13 @@ impl CapPartReceiver {
                     return PartVerdict::Inconsistent;
                 }
                 Some(bitmap) => part.is_refresh() || !bitmap.get(header.part_number),
+                // A revision not tracked yet: its bitmap must fit the
+                // stream's part budget.
+                None if state.tracked_parts + usize::from(header.part_count)
+                    > self.profile.max_parts_per_stream =>
+                {
+                    return PartVerdict::OverBudget;
+                }
                 None => true,
             }
         };
@@ -688,12 +795,13 @@ impl CapPartReceiver {
         let Some(state) = self.streams.get_mut(&stream) else {
             return PartVerdict::Inconsistent;
         };
-        state.era_seen_until = state.era_seen_until.max(header.expiry);
+        state.era_seen_until = state.era_seen_until.max(expiry);
         state.highest_revision = state.highest_revision.max(header.revision);
-        let bitmap = state
-            .revisions
-            .entry(header.revision)
-            .or_insert_with(|| Bitmap::new(header.part_count));
+        let tracked = &mut state.tracked_parts;
+        let bitmap = state.revisions.entry(header.revision).or_insert_with(|| {
+            *tracked += usize::from(header.part_count);
+            Bitmap::new(header.part_count)
+        });
         if !part.is_refresh() {
             bitmap.set(header.part_number);
             bitmap.last_arrival_ms = Some(now.mono_ms);
@@ -704,19 +812,19 @@ impl CapPartReceiver {
                 if !state.era_from_future {
                     for entry in state.entries.values_mut() {
                         if entry.era == header.era && entry.revision <= header.revision {
-                            entry.expiry = entry.expiry.max(header.expiry);
+                            entry.expiry = entry.expiry.max(expiry);
                         }
                     }
                     for tombstone in state.tombstones.values_mut() {
                         if tombstone.era == header.era && tombstone.revision <= header.revision {
-                            tombstone.expiry = tombstone.expiry.max(header.expiry);
+                            tombstone.expiry = tombstone.expiry.max(expiry);
                         }
                     }
                 }
             }
             PartPayload::Records(records) => {
                 for record in records {
-                    self.apply_record(stream, record, header.era, header.revision, header.expiry);
+                    self.apply_record(stream, record, header.era, header.revision, expiry);
                 }
             }
             PartPayload::Slice { framing, data } => {
@@ -726,13 +834,73 @@ impl CapPartReceiver {
                     framing,
                     data,
                     header.part_number,
-                    (header.era, header.revision, header.expiry),
+                    (header.era, header.revision, expiry),
                     now,
                 );
             }
         }
         self.update_completeness(stream);
+        self.touch(stream, true);
         PartVerdict::Accepted
+    }
+
+    /// Re-rank `stream` in the eviction order: whether it holds an entry
+    /// now, and (with `bump`) that it took a part just now.
+    fn touch(&mut self, stream: StreamId, bump: bool) {
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return;
+        };
+        let seq = if bump {
+            self.touches += 1;
+            self.touches
+        } else {
+            state.rank.1
+        };
+        let rank = (!state.entries.is_empty(), seq);
+        if rank != state.rank {
+            self.order.remove(&(state.rank, stream));
+            state.rank = rank;
+            self.order.insert((rank, stream));
+        }
+    }
+
+    /// Drop `stream` whole, to make room for another
+    /// ([`ReceiverProfile::max_streams`]): its partials go without a
+    /// trace, its entries leave ([`RemovalReason::Evicted`]), and a
+    /// complete stream reports that it no longer is.
+    fn evict_stream(&mut self, stream: StreamId) {
+        let ids: Vec<PartialId> = self
+            .partials
+            .keys()
+            .filter(|id| id.stream == stream)
+            .copied()
+            .collect();
+        for id in ids {
+            self.remove_partial(id);
+        }
+        let Some(state) = self.streams.remove(&stream) else {
+            return;
+        };
+        self.order.remove(&(state.rank, stream));
+        self.counters.streams_evicted += 1;
+        let mut gone: Vec<(EntryKey, Entry)> = state.entries.into_iter().collect();
+        gone.sort_by_key(|(key, _)| *key);
+        for (key, entry) in gone {
+            self.events.push(ReceiverEvent::EntryRemoved {
+                stream,
+                key,
+                entry,
+                reason: RemovalReason::Evicted,
+            });
+        }
+        if state.complete {
+            self.events.push(ReceiverEvent::CompletenessChanged {
+                stream,
+                complete: false,
+                era: state.era,
+                revision: state.highest_revision,
+            });
+        }
     }
 
     /// Start era `era` on `stream`: fence the older era's partials (rule
@@ -763,6 +931,7 @@ impl CapPartReceiver {
         *state = StreamState {
             entries,
             held_bytes,
+            rank: state.rank,
             ..fresh
         };
         if lower {
@@ -819,7 +988,17 @@ impl CapPartReceiver {
             self.counters.records_stale += 1;
             return;
         }
+        // Entries and tombstones count together against the stream's
+        // entry cap; a key already held (or tombstoned) changes nothing.
+        let at_cap = !state.entries.contains_key(&key)
+            && !state.tombstones.contains_key(&key)
+            && state.entries.len() + state.tombstones.len() >= self.profile.max_entries_per_stream;
         match record.body {
+            // A tombstone for an entry never held, past the cap: there is
+            // nothing to remove, and it is not remembered.
+            None if at_cap => {
+                self.counters.records_over_stream_budget += 1;
+            }
             None => {
                 state.tombstones.insert(
                     key,
@@ -845,8 +1024,7 @@ impl CapPartReceiver {
                 // silently — and the version it supersedes leaves, since
                 // the origin no longer asserts it.
                 let held = state.entries.get(&key).map(|e| e.body.len());
-                let over_count =
-                    held.is_none() && state.entries.len() >= self.profile.max_entries_per_stream;
+                let over_count = at_cap;
                 let over_bytes = (state.held_bytes - held.unwrap_or(0)).saturating_add(body.len())
                     > self.profile.max_stream_bytes;
                 if over_count || over_bytes {
@@ -1139,7 +1317,11 @@ impl CapPartReceiver {
                 && u64::from(state.era_seen_until) <= secs
                 && !self.partials.keys().any(|id| id.stream == stream);
             if idle {
-                self.streams.remove(&stream);
+                if let Some(state) = self.streams.remove(&stream) {
+                    self.order.remove(&(state.rank, stream));
+                }
+            } else {
+                self.touch(stream, false);
             }
         }
     }
@@ -1177,43 +1359,10 @@ impl CapPartReceiver {
     /// names at most [`MAX_WANT_RANGES`] ranges and [`MAX_WANT_PARTS`]
     /// parts, a long run split across several.
     pub fn wants(&self, stream: StreamId) -> Vec<Want> {
-        let mut wants = Vec::new();
-        for missing in self.missing(stream) {
-            let target = RevisionId {
-                origin: stream.origin,
-                scope: stream.scope,
-                era: missing.era,
-                revision: missing.revision,
-            };
-            let mut ranges: Vec<PartRange> = Vec::new();
-            let mut parts = 0usize;
-            for range in missing.ranges {
-                let mut first = range.first;
-                loop {
-                    if ranges.len() == MAX_WANT_RANGES || parts == MAX_WANT_PARTS {
-                        wants.push(Want {
-                            target,
-                            ranges: core::mem::take(&mut ranges),
-                        });
-                        parts = 0;
-                    }
-                    let room = (MAX_WANT_PARTS - parts) as u32;
-                    let span = u32::from(range.last - first) + 1;
-                    let take = span.min(room);
-                    let last = first + (take - 1) as u16;
-                    ranges.push(PartRange::new(first, last));
-                    parts += take as usize;
-                    if last == range.last {
-                        break;
-                    }
-                    first = last + 1;
-                }
-            }
-            if !ranges.is_empty() {
-                wants.push(Want { target, ranges });
-            }
-        }
-        wants
+        self.missing(stream)
+            .iter()
+            .flat_map(|missing| revision_wants(stream, missing))
+            .collect()
     }
 
     /// Drop every partial `peer` opened (its session ended). Their parts
@@ -1240,6 +1389,56 @@ impl CapPartReceiver {
         for id in ids {
             self.remove_partial(id);
         }
-        self.streams.retain(|stream, _| stream.origin != origin);
+        let order = &mut self.order;
+        self.streams.retain(|stream, state| {
+            let keep = stream.origin != origin;
+            if !keep {
+                order.remove(&(state.rank, *stream));
+            }
+            keep
+        });
     }
+}
+
+/// One missing revision of `stream` as `Want` messages within the bounds
+/// of §7: each names at most [`MAX_WANT_RANGES`] ranges and
+/// [`MAX_WANT_PARTS`] parts, a long run split across several. What
+/// [`CapPartReceiver::wants`] does for every missing revision, for a
+/// caller that asks only for the revisions due.
+pub fn revision_wants(stream: StreamId, missing: &MissingRevision) -> Vec<Want> {
+    let target = RevisionId {
+        origin: stream.origin,
+        scope: stream.scope,
+        era: missing.era,
+        revision: missing.revision,
+    };
+    let mut wants = Vec::new();
+    let mut ranges: Vec<PartRange> = Vec::new();
+    let mut parts = 0usize;
+    for range in &missing.ranges {
+        let mut first = range.first;
+        loop {
+            if ranges.len() == MAX_WANT_RANGES || parts == MAX_WANT_PARTS {
+                wants.push(Want {
+                    target,
+                    ranges: core::mem::take(&mut ranges),
+                });
+                parts = 0;
+            }
+            let room = (MAX_WANT_PARTS - parts) as u32;
+            let span = u32::from(range.last - first) + 1;
+            let take = span.min(room);
+            let last = first + (take - 1) as u16;
+            ranges.push(PartRange::new(first, last));
+            parts += take as usize;
+            if last == range.last {
+                break;
+            }
+            first = last + 1;
+        }
+    }
+    if !ranges.is_empty() {
+        wants.push(Want { target, ranges });
+    }
+    wants
 }

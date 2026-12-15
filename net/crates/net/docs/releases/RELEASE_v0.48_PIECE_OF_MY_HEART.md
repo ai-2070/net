@@ -42,9 +42,12 @@ What a receiver holds is bounded locally:
 | Multi-part entries in flight per peer | 16 | 8 | 4 |
 | Largest entry buffered | 1 MiB | 256 KiB | 16 KiB |
 | Multi-part window | 5 s | 5 s | 3 s |
-| Per origin | 8,192 tags, 8 MiB of entries | 8,192 entries, 8 MiB | 32 entries, 16 KiB |
+| Per origin | 8,192 tags, 16,384 entries, 8 MiB of entries | 8,192 entries, 8 MiB | 32 entries, 16 KiB |
+| Origins held | 2^20 | 1,024 | 4 |
+| Parts tracked per origin's era | 32,768 | 32,768 | 32,768 |
+| Longest a part is held without a refresh | 1 day | 1 day | 1 day |
 
-Parts over the verification budget are dropped before their signature is checked, and repaired later. Repairs are answered at 256 parts a second per peer. An entry over a receiver's local maximum is skipped silently.
+Parts over the verification budget are dropped before their signature is checked, and repaired later. Repairs are answered at 256 parts a second per peer. An entry over a receiver's local maximum is skipped silently. Past the origin cap, a receiver drops the origin it holds least use for: one whose entries have not arrived before one whose have, then the one heard from least recently. A part of another scope than the public one (org-scoped parts are a later release), or naming more parts or revisions than a receiver tracks, is refused before its signature is checked, and not forwarded.
 
 ---
 

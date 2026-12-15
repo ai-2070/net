@@ -43,8 +43,8 @@ pub use header::{
     part_hop_count, set_part_hop_count, Part, PartHeader, PartPayload, SliceFraming, UnsignedPart,
 };
 pub use receiver::{
-    CapPartReceiver, Entry, KindInterest, MissingRevision, Now, PartVerdict, ReceiverCounters,
-    ReceiverEvent, ReceiverProfile, RemovalReason, StreamId,
+    revision_wants, CapPartReceiver, Entry, KindInterest, MissingRevision, Now, PartVerdict,
+    ReceiverCounters, ReceiverEvent, ReceiverProfile, RemovalReason, StreamId,
 };
 pub use record::{
     decode_records, pack_records, EntryKey, EntryKind, EntryRecord, PackedPart, ENTRY_KEY_DOMAIN,
