@@ -1288,6 +1288,9 @@ struct OriginEntries {
     visible: HashMap<(EntryKind, String), u64>,
     /// Whether this store's union is in the fold.
     installed: bool,
+    /// The fold generation the union was last installed at: the store
+    /// evicts only that entry, never one another path wrote since.
+    installed_generation: u64,
 }
 
 impl OriginEntries {
@@ -1734,6 +1737,7 @@ impl EntryStore {
             match fold.apply(ann) {
                 Ok(ApplyOutcome::Inserted | ApplyOutcome::Replaced) => {
                     state.installed = true;
+                    state.installed_generation = generation;
                     state
                         .entries
                         .iter()
@@ -1749,7 +1753,18 @@ impl EntryStore {
             }
         } else {
             if state.installed {
-                fold.evict_node(origin, "capability entries: no node entry held");
+                // Only the union's own key, `(class 0, origin)`, and only
+                // the generation this store installed: the origin's other
+                // fold entries (class memberships published through the
+                // fold subprotocol) are not this store's to remove, and
+                // neither is a whole-set entry written over the union
+                // since (review of #1615: `evict_node` dropped them all).
+                let installed = state.installed_generation;
+                fold.evict_key_if(
+                    &(0, origin),
+                    "capability entries: no node entry held",
+                    |entry| entry.node_id == origin && entry.generation == installed,
+                );
                 state.installed = false;
                 self.counters.evictions += 1;
             }

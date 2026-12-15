@@ -866,3 +866,99 @@ fn chain_heat_needs_a_causal_claim_anywhere_in_the_union() {
     assert!(rendered.iter().any(|t| t == "heat:abc=0.9"));
     assert!(!rendered.iter().any(|t| t.starts_with("heat:def")));
 }
+
+/// The review's wipe: origin X announces as parts AND publishes a
+/// class-0xC1 membership through the fold subprotocol. When X's `node`
+/// entry leaves, the store withdraws its union — the `(class 0, X)` key —
+/// and nothing else: the 0xC1 membership stays in the fold.
+#[test]
+fn losing_the_node_entry_evicts_only_the_union_not_the_origins_other_classes() {
+    use crate::adapter::net::behavior::fold::capability_bridge::project_membership;
+    let fold = new_fold();
+    let class = 0xC1;
+    let caps = CapabilitySet::new().add_tag("class-member");
+    let mut membership = project_membership(
+        &caps.tags,
+        BTreeMap::new(),
+        NodeBody::default().node_fields(),
+        None,
+        false,
+    );
+    membership.class_hash = class;
+    let published = SignedAnnouncement::placeholder(
+        CapabilityFold::KIND_ID,
+        class,
+        ORIGIN,
+        1,
+        EnvelopeMeta {
+            announced_at: unix_ms().saturating_mul(1_000),
+            ttl_secs: Some(300),
+            flags: 0,
+        },
+        membership,
+    );
+    assert!(matches!(fold.apply(published), Ok(ApplyOutcome::Inserted)));
+
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[]), tool_entry("a")]);
+    store.flush(&fold, at(0));
+    let holds = |key: (u64, NodeId)| fold.with_state(|s| s.get(&key).is_some());
+    assert!(holds((0, ORIGIN)), "the union is installed");
+    assert!(holds((class, ORIGIN)));
+
+    assert!(store.remove(ORIGIN, EntryKind::NODE, ""));
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert!(!holds((0, ORIGIN)), "the union is withdrawn");
+    assert!(
+        holds((class, ORIGIN)),
+        "the origin's class-0xC1 membership is not the store's to remove"
+    );
+    assert_eq!(
+        fold.with_state(|s| s.keys_for(ORIGIN).map(<[_]>::len)),
+        Some(1)
+    );
+}
+
+/// The union is withdrawn only at the generation the store installed it
+/// at: a whole-set entry written over `(class 0, origin)` since (its
+/// parts lapsed and its `0x0C00` applied again) is not the store's.
+#[test]
+fn the_union_is_withdrawn_only_at_the_generation_the_store_installed() {
+    use crate::adapter::net::behavior::fold::capability_bridge::project_membership;
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[]), tool_entry("a")]);
+    store.flush(&fold, at(0));
+    let generation = fold
+        .with_state(|s| s.get(&(0, ORIGIN)).map(|e| e.generation))
+        .expect("installed");
+    let caps = CapabilitySet::new().add_tag("whole-set");
+    let membership = project_membership(
+        &caps.tags,
+        BTreeMap::new(),
+        NodeBody::default().node_fields(),
+        None,
+        false,
+    );
+    let whole_set = SignedAnnouncement::placeholder(
+        CapabilityFold::KIND_ID,
+        0,
+        ORIGIN,
+        generation + 1,
+        EnvelopeMeta {
+            announced_at: unix_ms().saturating_mul(1_000),
+            ttl_secs: Some(300),
+            flags: 0,
+        },
+        membership,
+    );
+    assert!(matches!(fold.apply(whole_set), Ok(ApplyOutcome::Replaced)));
+
+    assert!(store.remove(ORIGIN, EntryKind::NODE, ""));
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert_eq!(
+        fold.with_state(|s| s.get(&(0, ORIGIN)).map(|e| e.generation)),
+        Some(generation + 1),
+        "the whole-set entry written since stays"
+    );
+}

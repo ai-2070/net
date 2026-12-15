@@ -603,6 +603,44 @@ impl<K: FoldKind> Fold<K> {
         }
     }
 
+    /// Force-remove the ONE entry at `key`, if `keep` says so of it,
+    /// leaving every other key of its publisher alone — unlike
+    /// [`Self::evict_node`], which drops them all. Returns whether an
+    /// entry was removed.
+    ///
+    /// `reason` is passed to [`FoldKind::audit_event`] as for
+    /// [`Self::evict_node`].
+    pub fn evict_key_if(
+        &self,
+        key: &K::Key,
+        reason: &str,
+        evict: impl FnOnce(&FoldEntry<K>) -> bool,
+    ) -> bool {
+        let mut state = self.state.write();
+        let mut index = self.index.write();
+        if !state.entries.get(key).is_some_and(evict) {
+            return false;
+        }
+        let Some(old_entry) = state.entries.remove(key) else {
+            return false;
+        };
+        state.unschedule(old_entry.expiry_node);
+        state.detach_key(old_entry.node_id, key);
+        index.on_remove(key, &old_entry.payload);
+        index.release(&old_entry.payload);
+        let audit = K::audit_event(EntryTransition::Evicted {
+            key,
+            old: &old_entry,
+            reason,
+        });
+        self.emit_audit(audit);
+        self.metrics.on_evict();
+        debug_assert_eq!(state.scheduled_len(), state.entries.len());
+        self.metrics.set_admission(index.admission_stats());
+        self.signal_changed();
+        true
+    }
+
     /// Take an immutable point-in-time snapshot of the current
     /// state. Cheap on the live runtime: a read-lock walk +
     /// per-entry copy into the snapshot vec. Expired entries are
