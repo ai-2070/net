@@ -867,6 +867,7 @@ fn feed_revision(
 /// - its `tags`/`heat` entry is over the blob-heat cap and refused: the
 ///   origin stays incomplete, so `Not(..heat..)`-style negations do not
 ///   match on it (decision 2).
+///
 /// Once neither refusal stands (both tombstoned) it is complete again.
 #[test]
 fn an_entry_refused_here_drops_the_old_version_and_keeps_the_origin_incomplete() {

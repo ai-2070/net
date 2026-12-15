@@ -1029,10 +1029,9 @@ fn a_refused_entry_drops_its_old_version_and_keeps_the_origin_incomplete() {
     ));
     assert_eq!(store.is_complete(ORIGIN), Some(false));
     // The origin's version 3 validates: accepted.
-    assert!(matches!(
-        store.upsert(ORIGIN, user(vec!["green".into()]), asserted(2), None),
-        Ok(_)
-    ));
+    assert!(store
+        .upsert(ORIGIN, user(vec!["green".into()]), asserted(2), None)
+        .is_ok());
     assert_eq!(
         store.is_complete(ORIGIN),
         Some(true),
