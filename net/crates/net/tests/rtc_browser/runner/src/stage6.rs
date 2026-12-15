@@ -1507,6 +1507,27 @@ fn stat_list(result: &StepResult, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The capabilities `tab` holds for `peer_hex`, as the descriptor
+/// spells them.
+fn capabilities_for(result: &StepResult, peer_hex: &str) -> Option<Vec<String>> {
+    let peers = result.peers.as_ref()?;
+    let wanted = u64::from_str_radix(peer_hex.trim_start_matches("0x"), 16).ok()?;
+    for entry in peers.as_array()? {
+        let node = entry.get("nodeId").and_then(|v| v.as_str())?;
+        if node.parse::<u64>().is_ok_and(|id| id == wanted) {
+            return entry
+                .get("capabilities")
+                .and_then(|v| v.as_array())
+                .map(|caps| {
+                    caps.iter()
+                        .filter_map(|c| c.as_str().map(str::to_string))
+                        .collect()
+                });
+        }
+    }
+    None
+}
+
 /// The announcement version `tab` holds for `peer_hex`, as the
 /// descriptor spells it.
 fn version_for(result: &StepResult, peer_hex: &str) -> Option<u64> {
@@ -1989,7 +2010,16 @@ async fn direct_path_witness(cx: &Cx6<'_>, ledger: &mut Ledger) {
     // moving INSIDE the window the flat assertion covers, so the
     // baseline is taken first.
     let flat_before = Forwarded::read(cx.anchor, &a, &b, &c);
-    let a_version_before = version_for(&p2_query(&mut script, P2_TAB_C).await, &a.node_hex);
+    let c_view_before = p2_query(&mut script, P2_TAB_C).await;
+    let a_version_before = version_for(&c_view_before, &a.node_hex);
+    // The re-announcement CHANGES A's set: a tag nobody has announced.
+    // An unchanged set no longer moves anything a page can see — with
+    // capability parts (#1615) the descriptor's `version` is A's era,
+    // and re-announcing the same set is at most a refresh of it — so
+    // "A's new set reached C" is read from the set itself.
+    let reannounce_tag = format!("stage6.reannounce-{run:012x}");
+    let tag_before = capabilities_for(&c_view_before, &a.node_hex)
+        .is_some_and(|caps| caps.contains(&reannounce_tag));
 
     let c_offer = p2_offer(&mut script, P2_TAB_C, &b.node_hex).await;
     let c_dialog = stat_str(&c_offer, "dialog").unwrap_or_default();
@@ -2019,25 +2049,31 @@ async fn direct_path_witness(cx: &Cx6<'_>, ledger: &mut Ledger) {
     let reannounced = script
         .run(
             P2_TAB_A,
-            json!({ "kind": "announce", "session": "p2", "capabilities": [P2_TAG] }),
+            json!({
+                "kind": "announce",
+                "session": "p2",
+                "capabilities": [P2_TAG, reannounce_tag.as_str()],
+            }),
         )
         .await;
     let direct_at_b = p2_inbox(&mut script, P2_TAB_B, "b2a", 3, 0, P2_INBOX_MS).await;
     let direct_echo = p2_inbox(&mut script, P2_TAB_A, "a2b", 0, 3, P2_INBOX_MS).await;
     let unrelated_at_b = p2_inbox(&mut script, P2_TAB_B, "b2c", 2, 0, P2_INBOX_MS).await;
     let unrelated_echo = p2_inbox(&mut script, P2_TAB_C, "c2b", 0, 2, P2_INBOX_MS).await;
-    // The announcement leg: A's new version has to reach C THROUGH
-    // the anchor's flood, which is a path that cannot ride the
-    // direct pair at all.
+    // The announcement leg: A's new set has to reach C THROUGH the
+    // anchor's flood, which is a path that cannot ride the direct
+    // pair at all.
     let mut a_version_after = None;
+    let mut tag_after = false;
     let version_deadline = tokio::time::Instant::now() + DISCOVERY_DEADLINE;
     while tokio::time::Instant::now() < version_deadline {
-        let seen = version_for(&p2_query(&mut script, P2_TAB_C).await, &a.node_hex);
-        if seen > a_version_before {
-            a_version_after = seen;
+        let seen = p2_query(&mut script, P2_TAB_C).await;
+        a_version_after = version_for(&seen, &a.node_hex);
+        tag_after =
+            capabilities_for(&seen, &a.node_hex).is_some_and(|caps| caps.contains(&reannounce_tag));
+        if tag_after {
             break;
         }
-        a_version_after = seen;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let flat_after = Forwarded::read(cx.anchor, &a, &b, &c);
@@ -2049,7 +2085,7 @@ async fn direct_path_witness(cx: &Cx6<'_>, ledger: &mut Ledger) {
     let flat = flat_after.ab == flat_before.ab && flat_after.ba == flat_before.ba;
     let unrelated_moved = flat_after.cb > flat_before.cb;
     let signalling_moved = flat_after.signal > flat_before.signal;
-    let announcements_moved = a_version_after > a_version_before && a_version_before.is_some();
+    let announcements_moved = a_version_before.is_some() && !tag_before && tag_after;
     let direct_ok = direct.is_ok()
         && a_direct_stream.ok
         && b_direct_stream.ok
@@ -2087,9 +2123,10 @@ async fn direct_path_witness(cx: &Cx6<'_>, ledger: &mut Ledger) {
              UNRELATED pair (c→b) moved {} → {} carrying {unrelated_arrived:?} (echoes \
              {unrelated_echoed:?}, dialog {c_dialog}/{c_answered:?}, {} sent); the \
              0x0D02 frames it forwarded moved {} → {}; and A's re-announcement \
-             (ok={}) reached C through the anchor's flood as version {a_version_before:?} → \
-             {a_version_after:?}. Flat-because-nothing-happened is not the claim and is not \
-             what this row asserts.",
+             (ok={}) of a NEW tag {reannounce_tag:?} reached C through the anchor's flood \
+             (C held it before: {tag_before}, after: {tag_after}; A's version as C holds \
+             it {a_version_before:?} → {a_version_after:?}). Flat-because-nothing-happened \
+             is not the claim and is not what this row asserts.",
             fenced.message.clone().or(fenced.error.clone()),
             stat_str(&a_direct_stream, "stream_id"),
             stat_str(&b_direct_stream, "stream_id"),
