@@ -168,7 +168,7 @@ CI's unit-test job pins `UNIT_FEATURES` in `.github/workflows/ci.yml`:
 `net redex redex-disk cortex netdb meshdb meshos dataforts nat-traversal port-mapping tool batched-ingress cli regex` (see the job for the current exact list).
 
 - In-source `#[cfg(test)]` units behind features (`meshos`, `port-mapping`, `nat-traversal`, `meshdb`, `dataforts`, `cli`, …) **do not exist** unless those features are on. A bare `cargo test --lib` silently skips them.
-- Deliberately excluded from that set: `redis`, `jetstream` (need running service containers) and `fixtures` (test/bench only; a `fixtures` gate would compile some witnesses to a silent 0-test no-op).
+- Deliberately excluded from that set: `redis`, `jetstream` (their integration suites need running services; the `integration-adapters` job starts Redis + NATS and runs both the in-source units and those suites) and `fixtures` (test/bench only; a `fixtures` gate would compile some witnesses to a silent 0-test no-op).
 - When running a focused test, always pass the same broad feature set or you're testing nothing.
 
 ### nextest for focused runs

@@ -59,7 +59,9 @@ jobs:
     timeout-minutes: 40
     env:
       # The widest SERVICE-FREE feature set — every feature except
-      # `redis` / `jetstream`, which need running service containers.
+      # `redis` / `jetstream`, whose integration suites need running service
+      # containers. Their in-source units run in `integration-adapters`,
+      # which starts those services and builds that feature set once.
       #
       # The gating `--lib` / `--doc` run MUST stay this broad. In-source
       # `#[cfg(test)]` units behind `meshos` / `port-mapping` /
@@ -1138,8 +1140,6 @@ jobs:
         run: |
           # Tests that intentionally run nowhere in THIS workflow.
           UNPINNED_OK="
-          integration_redis      # required-features=[redis]; needs a service container
-          integration_jetstream  # required-features=[jetstream]; needs a service container
           natsim                 # runs in natsim.yml (privileged netns harness, --ignored)
           "
           # Scrape the real pins and ATTRIBUTE each one to the crate its
@@ -2428,6 +2428,79 @@ jobs:
       - name: Dataforts net-blob CLI
         if: ${{ !cancelled() }}
         run: cargo nextest run --no-fail-fast --no-tests=fail --features "netdb cli" --test net_blob_cli
+
+  # --- Family F: the Redis and JetStream adapters ------------------------
+  # Both adapters were gated by no job. `unit-tests` leaves `redis` and
+  # `jetstream` out of UNIT_FEATURES because the INTEGRATION suites need
+  # live services, but that also compiled out the adapters' in-source units
+  # (`adapter::{redis,redis_dedup,jetstream}`, `ffi::redis_dedup`, the
+  # `redact_url` and adapter-config validation rows: 83 tests), which need
+  # no service at all. And `integration_redis` / `integration_jetstream`
+  # are `#[ignore]` + `required-features`, so nothing ever built them.
+  #
+  # The services are plain `docker run`s, not `services:` containers: NATS
+  # needs `-js` to enable JetStream and a service container cannot take
+  # command arguments.
+  integration-adapters:
+    name: Integration — Redis + JetStream adapters (live services)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: "sccache"
+      CARGO_INCREMENTAL: "0"
+      # Read by the two integration suites; both default to these anyway.
+      REDIS_URL: redis://127.0.0.1:6379
+      JETSTREAM_URL: nats://127.0.0.1:4222
+    defaults:
+      run:
+        working-directory: net/crates/net
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: integration-adapters
+          workspaces: net/crates/net -> target
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Start Redis and NATS (JetStream)
+        run: |
+          docker run -d --name redis -p 6379:6379 redis:7
+          docker run -d --name nats -p 4222:4222 -p 8222:8222 nats:2 -js -m 8222
+          for i in $(seq 1 30); do
+            docker exec redis redis-cli ping 2>/dev/null | grep -q PONG \
+              && curl -fsS 'http://127.0.0.1:8222/healthz?js-enabled-only=true' >/dev/null 2>&1 \
+              && { echo "redis + nats (jetstream) ready"; exit 0; }
+            sleep 1
+          done
+          docker logs redis; docker logs nats
+          echo "::error::redis / nats did not become ready in 30s"
+          exit 1
+
+      # The in-source units first, from the same feature set the integration
+      # binaries below are built with, so the crate compiles once.
+      - name: Adapter unit tests (in-source)
+        run: |
+          cargo nextest run --no-fail-fast --no-tests=fail --features "redis jetstream" --lib \
+            -E 'test(/^adapter::(redis|redis_dedup|jetstream)::/) | test(/^ffi::redis_dedup::/)
+                | test(/^adapter::tests::redact_url/) | test(/^config::tests::/)'
+
+      - name: Redis + JetStream integration tests
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run --no-fail-fast --no-tests=fail --features "redis jetstream" \
+            --run-ignored all --test integration_redis --test integration_jetstream
 
   # === The narrow-configuration COMPILE proofs ==========================
   # These used to be claimed by the integration families ("the bare bus
@@ -4070,6 +4143,25 @@ jobs:
           RUN_INTEGRATION_TESTS: "1"
         run: npm test -- --run test/tool_lifecycle_live.test.ts
 
+      # `tool.test.ts`'s live single-node `watchTools` row (a self-served
+      # tool fires an `Added` through the napi `ToolWatchIter`) is gated on
+      # RUN_INTEGRATION_TESTS too, and no step set it, so it SKIPPED on every
+      # run. Its own step, for the reason the one above gives; the file's
+      # unit rows re-run with it and take milliseconds. A skip fails the step.
+      - name: Run live watchTools witness
+        env:
+          RUN_INTEGRATION_TESTS: "1"
+        run: |
+          set -o pipefail
+          out=$(npx vitest run test/tool.test.ts 2>&1 | tee /dev/stderr)
+          out=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g')
+          if grep -qE '[0-9]+ skipped' <<<"$out"; then
+            echo "::error::a tool.test.ts row skipped — the live watchTools witness did not run"
+            exit 1
+          fi
+          grep -qE 'Tests +[0-9]+ passed' <<<"$out" || {
+            echo "::error::tool.test.ts did not report a passing run"; exit 1; }
+
   sdk-ts-tests:
     name: TypeScript SDK tests (vitest + tsc)
     runs-on: ubuntu-latest
@@ -4336,7 +4428,14 @@ jobs:
         # `go-tests` calls the same script for --lang go / --lang c and
         # passes because it never shadows that interpreter. Same fix, and
         # same reasoning, as the `examples` job in skills.yml.
-        run: pip install --upgrade pip maturin pytest pytest-timeout pyyaml
+        #
+        # `blake3` and `cryptography` are test-only: without them 19 rows
+        # SKIPPED on every run. `test_blob.py` / `test_async_per_module.py`
+        # recompute the content address with `blake3` (the stdlib has no
+        # BLAKE3 before 3.14) and skipped every `MeshBlobAdapter` round trip,
+        # and `test_payments_golden_vectors.py` verifies the fixtures'
+        # Ed25519 signatures with `cryptography` and skipped all eight.
+        run: pip install --upgrade pip maturin pytest pytest-timeout pyyaml blake3 cryptography
 
       # `net,cortex,compute,groups,meshdb,meshos,deck` mirrors the
       # Node binding's feature set for tests. `groups` is needed so
@@ -4659,6 +4758,31 @@ jobs:
       - name: Install the sdk-py wrapper
         run: pip install --no-deps -e ../../sdk-py
 
+      # `test_meshos.py`'s three `net_sdk` wrapper rows (the async control
+      # iterator's graceful stop, the `anext` timeout, and the wrapper loops
+      # ending on SDK shutdown) need the wrapper the step above installs. The
+      # main run precedes that install, so they SKIPPED on every run. Run here
+      # by name; each must PASS, and a skip fails the step.
+      - name: sdk-py MeshOS wrapper rows (3, no skips)
+        env:
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          set -o pipefail
+          pins="test_async_control_iterator_stops_cleanly_on_graceful_shutdown
+            test_anext_control_returns_none_on_timeout
+            test_wrapper_loops_end_on_sdk_shutdown"
+          # shellcheck disable=SC2086 # word-splitting $pins is the point
+          out=$(python -m pytest -v --timeout=60 --timeout-method=thread tests/test_meshos.py \
+                  -k "$(printf '%s or ' $pins | sed 's/ or $//')" 2>&1 | tee /dev/stderr)
+          if grep -qE ' SKIPPED|[0-9]+ skipped' <<<"$out"; then
+            echo "::error::a MeshOS wrapper row skipped — is net_sdk importable?"
+            exit 1
+          fi
+          for pin in $pins; do
+            grep -qE "::${pin} PASSED" <<<"$out" || {
+              echo "::error::${pin} did not run and pass"; exit 1; }
+          done
+
       # === the sdk-py org facade witnesses (Q6) =====
       # PINS the 9 base names of the 6 matrix functions, the parametrize
       # pair that yields their 12 cells, PY-1's stale-wheel gate witness
@@ -4805,7 +4929,9 @@ jobs:
       - name: Install the built wheel into a clean virtualenv
         run: |
           python3 -m venv /tmp/wheelenv
-          /tmp/wheelenv/bin/pip install --upgrade pip pytest pytest-timeout pyyaml
+          # `blake3` / `cryptography`: test-only, see `python-tests`. Without
+          # them the blob round trips and fixture signature checks skip.
+          /tmp/wheelenv/bin/pip install --upgrade pip pytest pytest-timeout pyyaml blake3 cryptography
           wheel=$(ls dist/*.whl | head -1)
           echo "installing $wheel"
           /tmp/wheelenv/bin/pip install "$wheel"
