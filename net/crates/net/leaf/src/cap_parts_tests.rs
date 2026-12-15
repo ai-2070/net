@@ -679,7 +679,10 @@ fn a_refresh_extends_a_parts_origins_freshness() {
 /// What one run of [`simulate_embedded_receiver`] measured.
 #[derive(Debug, Clone, Copy)]
 struct ModelRun {
-    /// Virtual ms from the first push until the stream was complete.
+    /// Virtual ms from the first push until the stream held every part.
+    /// (Not until it was `complete`: past the embedded per-origin entry
+    /// cap most tools are refused here, so the anchor never reads complete
+    /// on an ESP32 — decision 2, review of #1615.)
     complete_ms: Option<u64>,
     /// Parts the anchor put on the link: the push plus every answer.
     anchor_sent: u64,
@@ -748,7 +751,8 @@ fn simulate_embedded_receiver(
                 store.ingest(ANCHOR, origin, &part, now, true, &mut changes);
             }
         }
-        if store.is_complete(origin) {
+        let stream = StreamId { origin, scope: 0 };
+        if store.receiver().era(stream).is_some() && store.receiver().missing(stream).is_empty() {
             run.complete_ms = Some(t);
             break;
         }

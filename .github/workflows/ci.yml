@@ -1006,7 +1006,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          MIN=20
+          MIN=21
           out=$(cargo test --lib --features "$UNIT_FEATURES" \
                   behavior::capability_entry:: 2>&1 | tee /dev/stderr)
           n=$(printf '%s\n' "$out" \

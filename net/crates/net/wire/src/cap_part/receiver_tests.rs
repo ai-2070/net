@@ -395,8 +395,10 @@ fn out_of_order_parts_converge() {
 // ─────────────────────────── rule 7 ───────────────────────────
 
 /// An entry over the local maximum is never buffered and emits no
-/// event, and the rest of the origin materializes — and is complete,
-/// because every part did arrive.
+/// event, and the rest of the origin materializes. Every part arrived,
+/// but the stream is NOT complete: what the origin asserts for the
+/// skipped entry is not held here, so a miss on it is no evidence
+/// (decision 2; review of #1615).
 #[test]
 fn skip_by_declared_size_is_silent() {
     let mut rx = CapPartReceiver::new(ReceiverProfile::EMBEDDED);
@@ -430,8 +432,12 @@ fn skip_by_declared_size_is_silent() {
     assert_eq!(rx.counters().slices_skipped_oversize as usize, slices);
     assert_eq!(rx.partial_bytes(), 0);
     assert!(
-        rx.is_complete(stream()),
-        "skipping is local; the parts all arrived"
+        !rx.is_complete(stream()),
+        "the parts all arrived, but one entry is not held here"
+    );
+    assert!(
+        rx.missing(stream()).is_empty(),
+        "nothing to repair: it was refused"
     );
 }
 
@@ -1144,8 +1150,8 @@ fn a_stream_holds_at_most_its_entry_and_byte_caps() {
     assert_eq!(rx.counters().records_over_stream_budget, 1);
     assert_eq!(rx.stream_bytes(stream()), 60);
     assert!(
-        rx.is_complete(stream()),
-        "a skip is silent: the emission itself arrived whole"
+        !rx.is_complete(stream()),
+        "a skipped entry is not held: the stream is not complete"
     );
 
     // An entry already held may change at the cap.
@@ -1442,4 +1448,135 @@ fn missing_runs_cross_word_edges() {
         missing[0].ranges,
         [PartRange::new(64, 69), PartRange::new(140, 198)]
     );
+}
+
+// ─────────────── review of #1615: records refused here ───────────────
+
+/// A record this receiver skips over its stream budget keeps the stream
+/// incomplete while the refusal stands — every part arrived, but what the
+/// origin asserts for that entry is not held, so a miss on it is no
+/// evidence (decision 2). It is complete again once a newer record of
+/// the key is held, or a new era that does not re-assert it is complete.
+#[test]
+fn a_record_refused_here_keeps_the_stream_incomplete_until_it_no_longer_stands() {
+    let profile = ReceiverProfile {
+        max_stream_bytes: 100,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let send = |rx: &mut CapPartReceiver, era: u64, revision: u32, records: &[EntryRecord<'_>]| {
+        for part in emit(era, revision, records, EXPIRY) {
+            assert_eq!(deliver(rx, &part, now()), PartVerdict::Accepted);
+        }
+    };
+    let (a, b, small_b, wide_a) = (body("a", 60), body("b", 60), body("b", 30), body("a", 80));
+    send(
+        &mut rx,
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::TOOL, "a", &a)],
+    );
+    assert!(rx.is_complete(stream()));
+
+    send(
+        &mut rx,
+        ERA,
+        1,
+        &[EntryRecord::upsert(EntryKind::TOOL, "b", &b)],
+    );
+    assert!(!rx.is_complete(stream()), "b is refused here");
+    assert!(
+        rx.missing(stream()).is_empty(),
+        "and there is nothing to repair"
+    );
+
+    send(
+        &mut rx,
+        ERA,
+        2,
+        &[EntryRecord::upsert(EntryKind::TOOL, "b", &small_b)],
+    );
+    assert!(rx.is_complete(stream()), "the newer b is held");
+
+    // A newer `a` over the budget: refused, and the `a` it supersedes
+    // leaves (the origin no longer asserts it).
+    rx.take_events();
+    send(
+        &mut rx,
+        ERA,
+        3,
+        &[EntryRecord::upsert(EntryKind::TOOL, "a", &wide_a)],
+    );
+    assert_eq!(
+        removed(&rx.take_events()),
+        [("a".to_string(), RemovalReason::OverBudget)]
+    );
+    assert!(!rx.is_complete(stream()));
+
+    // A new era asserting only `b`: once its revision 0 is complete the
+    // old era's refusal is swept with it.
+    send(
+        &mut rx,
+        ERA + 1,
+        0,
+        &[EntryRecord::upsert(EntryKind::TOOL, "b", &small_b)],
+    );
+    assert!(rx.is_complete(stream()));
+    assert_eq!(held_ids(&rx), ["b"]);
+}
+
+/// An entry over `max_entry_bytes` that supersedes a held version: the
+/// held version leaves and the stream is incomplete until the origin
+/// removes the entry. One outside the receiver's interest is skipped for
+/// that, and leaves the stream complete.
+#[test]
+fn an_oversize_newer_version_drops_the_old_and_keeps_the_stream_incomplete() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::EMBEDDED);
+    let (small, huge) = (body("t", 40), body("t", 20 * 1024));
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::TOOL, "t", &small)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert!(rx.is_complete(stream()));
+    rx.take_events();
+    for part in emit(
+        ERA,
+        1,
+        &[EntryRecord::upsert(EntryKind::TOOL, "t", &huge)],
+        EXPIRY,
+    ) {
+        assert_eq!(deliver(&mut rx, &part, now()), PartVerdict::Accepted);
+    }
+    assert_eq!(
+        removed(&rx.take_events()),
+        [("t".to_string(), RemovalReason::OverBudget)],
+        "the superseded small `t` is not held on"
+    );
+    assert!(!rx.is_complete(stream()));
+    for part in emit(
+        ERA,
+        2,
+        &[EntryRecord::tombstone(EntryKind::TOOL, "t")],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert!(rx.is_complete(stream()), "the origin removed it");
+
+    // Outside the interest: skipped for that, not refused.
+    let mut rx = CapPartReceiver::new(ReceiverProfile::EMBEDDED)
+        .with_interest(KindInterest::only(&[EntryKind::NODE]));
+    for part in emit(
+        ERA,
+        0,
+        &[EntryRecord::upsert(EntryKind::TOOL, "t", &huge)],
+        EXPIRY,
+    ) {
+        deliver(&mut rx, &part, now());
+    }
+    assert!(rx.is_complete(stream()));
 }

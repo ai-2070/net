@@ -40,8 +40,12 @@
 //!   [`ReceiverProfile::max_entries_per_stream`] entries and
 //!   [`ReceiverProfile::max_stream_bytes`] of entry bodies per stream. An
 //!   upsert past either is skipped silently (rule 7) and the version it
-//!   supersedes leaves ([`RemovalReason::OverBudget`]). The native profile
-//!   sets neither: the core's per-origin entry store holds its own budgets.
+//!   supersedes leaves ([`RemovalReason::OverBudget`]); so does an entry
+//!   over [`ReceiverProfile::max_entry_bytes`]. Such a refusal keeps the
+//!   stream incomplete while it stands (decision 2: what the origin
+//!   asserts for that entry is not held, so its absence is no evidence),
+//!   until a newer record of the key is held, or its era is swept or it
+//!   expires. The native profile sets the core store's per-origin budgets.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -493,6 +497,17 @@ struct StreamState {
     /// The body bytes of `entries`.
     held_bytes: usize,
     tombstones: HashMap<EntryKey, Tombstone>,
+    /// Records this receiver skipped over a local budget (the stream's
+    /// entry or byte cap, an entry over `max_entry_bytes`), with the
+    /// version and expiry they were asserted at: while any stands the
+    /// stream is not complete, since what the origin asserts for them is
+    /// not held (decision 2). Kept like an entry: superseded by a newer
+    /// record of its key, swept with its era, expired with its part.
+    refused: HashMap<EntryKey, Tombstone>,
+    /// Set to its era when a refusal could not be remembered past
+    /// `max_entries_per_stream`: the stream stays incomplete until the
+    /// era ends.
+    refused_overflow: Option<u64>,
     /// Multi-part entries of this era skipped for interest, so their
     /// later slices are not buffered either.
     skipped: HashSet<(EntryKey, u32)>,
@@ -517,6 +532,8 @@ impl StreamState {
             entries: HashMap::new(),
             held_bytes: 0,
             tombstones: HashMap::new(),
+            refused: HashMap::new(),
+            refused_overflow: None,
             skipped: HashSet::new(),
             complete: false,
             swept: false,
@@ -552,8 +569,23 @@ impl StreamState {
         Some(old)
     }
 
+    /// Whether a record of `key` at `version` is no news: a tombstone,
+    /// entry or refusal at that version or later is held.
+    fn is_stale(&self, key: &EntryKey, version: (u64, u32)) -> bool {
+        let at_or_after = |t: &Tombstone| (t.era, t.revision) >= version;
+        self.tombstones.get(key).is_some_and(at_or_after)
+            || self.refused.get(key).is_some_and(at_or_after)
+            || self
+                .entries
+                .get(key)
+                .is_some_and(|e| (e.era, e.revision) >= version)
+    }
+
     fn compute_complete(&self) -> bool {
-        (0..=self.highest_revision).all(|r| self.revisions.get(&r).is_some_and(Bitmap::is_full))
+        self.refused.is_empty()
+            && self.refused_overflow.is_none()
+            && (0..=self.highest_revision)
+                .all(|r| self.revisions.get(&r).is_some_and(Bitmap::is_full))
     }
 }
 
@@ -927,15 +959,20 @@ impl CapPartReceiver {
         let (old_era, old_revision) = (state.era, state.highest_revision);
         let fresh = StreamState::new(era, now, &self.profile);
         let entries = core::mem::take(&mut state.entries);
+        let refused = core::mem::take(&mut state.refused);
         let held_bytes = state.held_bytes;
         *state = StreamState {
             entries,
+            refused,
+            refused_overflow: state.refused_overflow,
             held_bytes,
             rank: state.rank,
             ..fresh
         };
         if lower {
             state.held_bytes = 0;
+            state.refused.clear();
+            state.refused_overflow = None;
             let mut gone: Vec<(EntryKey, Entry)> = state.entries.drain().collect();
             gone.sort_by_key(|(key, _)| *key);
             for (key, entry) in gone {
@@ -976,18 +1013,13 @@ impl CapPartReceiver {
             return;
         };
         let version = (era, revision);
-        let stale = state
-            .tombstones
-            .get(&key)
-            .is_some_and(|t| (t.era, t.revision) >= version)
-            || state
-                .entries
-                .get(&key)
-                .is_some_and(|e| (e.era, e.revision) >= version);
-        if stale {
+        if state.is_stale(&key, version) {
             self.counters.records_stale += 1;
             return;
         }
+        // A newer record of a key this receiver refused supersedes the
+        // refusal (it is refused again below if it does not fit either).
+        state.refused.remove(&key);
         // Entries and tombstones count together against the stream's
         // entry cap; a key already held (or tombstoned) changes nothing.
         let at_cap = !state.entries.contains_key(&key)
@@ -1029,14 +1061,7 @@ impl CapPartReceiver {
                     > self.profile.max_stream_bytes;
                 if over_count || over_bytes {
                     self.counters.records_over_stream_budget += 1;
-                    if let Some(entry) = state.remove_entry(&key) {
-                        self.events.push(ReceiverEvent::EntryRemoved {
-                            stream,
-                            key,
-                            entry,
-                            reason: RemovalReason::OverBudget,
-                        });
-                    }
+                    self.refuse_record(stream, key, (era, revision, expiry));
                     return;
                 }
                 let entry = Entry {
@@ -1071,13 +1096,27 @@ impl CapPartReceiver {
         (era, revision, expiry): (u64, u32, u32),
         now: Now,
     ) {
-        // Rule 7: an entry over the local maximum is never buffered.
-        if framing.entry_len as usize > self.profile.max_entry_bytes {
-            self.counters.slices_skipped_oversize += 1;
-            return;
-        }
         let key = framing.entry_key;
         let version = (era, revision);
+        // Rule 7: an entry over the local maximum is never buffered. It
+        // is refused, not merely absent: its first slice names its kind,
+        // and one inside the interest keeps the stream incomplete while
+        // it stands (one outside it is skipped for that, as always).
+        if framing.entry_len as usize > self.profile.max_entry_bytes {
+            self.counters.slices_skipped_oversize += 1;
+            let wanted = framing.slice_index == 0
+                && data
+                    .first()
+                    .is_some_and(|kind| self.interest.contains(EntryKind(*kind)));
+            let fresh = self
+                .streams
+                .get(&stream)
+                .is_some_and(|state| !state.is_stale(&key, version));
+            if wanted && fresh {
+                self.refuse_record(stream, key, (era, revision, expiry));
+            }
+            return;
+        }
         {
             let Some(state) = self.streams.get(&stream) else {
                 return;
@@ -1086,15 +1125,7 @@ impl CapPartReceiver {
                 self.counters.records_skipped_interest += 1;
                 return;
             }
-            let stale = state
-                .tombstones
-                .get(&key)
-                .is_some_and(|t| (t.era, t.revision) >= version)
-                || state
-                    .entries
-                    .get(&key)
-                    .is_some_and(|e| (e.era, e.revision) >= version);
-            if stale {
+            if state.is_stale(&key, version) {
                 self.counters.records_stale += 1;
                 return;
             }
@@ -1176,6 +1207,44 @@ impl CapPartReceiver {
                 self.apply_record(stream, &record, era, revision, min_expiry);
             }
             _ => self.counters.entries_key_mismatch += 1,
+        }
+    }
+
+    /// This receiver will not hold `key` as asserted at `(era, revision)`
+    /// (a local budget, rule 7). The version it supersedes leaves — the
+    /// origin no longer asserts it — and the refusal is remembered, so
+    /// the stream is not complete while it stands and an older record of
+    /// the key cannot come back in its place.
+    fn refuse_record(
+        &mut self,
+        stream: StreamId,
+        key: EntryKey,
+        (era, revision, expiry): (u64, u32, u32),
+    ) {
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return;
+        };
+        if let Some(entry) = state.remove_entry(&key) {
+            self.events.push(ReceiverEvent::EntryRemoved {
+                stream,
+                key,
+                entry,
+                reason: RemovalReason::OverBudget,
+            });
+        }
+        let refusal = Tombstone {
+            era,
+            revision,
+            expiry,
+        };
+        if state.refused.contains_key(&key)
+            || state.refused.len() < self.profile.max_entries_per_stream
+        {
+            state.refused.insert(key, refusal);
+        } else {
+            // Past what is remembered: the stream stays incomplete until
+            // the era ends.
+            state.refused_overflow = Some(era);
         }
     }
 
@@ -1269,6 +1338,12 @@ impl CapPartReceiver {
                     });
                 }
             }
+            // Refusals of older eras the current one did not re-assert
+            // leave with them.
+            state.refused.retain(|_, t| t.era >= era);
+            if state.refused_overflow.is_some_and(|at| at < era) {
+                state.refused_overflow = None;
+            }
         }
         let complete = state.compute_complete();
         if complete != state.complete {
@@ -1312,8 +1387,12 @@ impl CapPartReceiver {
                 }
             }
             state.tombstones.retain(|_, t| u64::from(t.expiry) > secs);
+            let refusals = state.refused.len();
+            state.refused.retain(|_, t| u64::from(t.expiry) > secs);
+            let refusals_lapsed = state.refused.len() != refusals;
             let idle = state.entries.is_empty()
                 && state.tombstones.is_empty()
+                && state.refused.is_empty()
                 && u64::from(state.era_seen_until) <= secs
                 && !self.partials.keys().any(|id| id.stream == stream);
             if idle {
@@ -1322,6 +1401,9 @@ impl CapPartReceiver {
                 }
             } else {
                 self.touch(stream, false);
+                if refusals_lapsed {
+                    self.update_completeness(stream);
+                }
             }
         }
     }

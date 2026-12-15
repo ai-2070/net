@@ -66,7 +66,8 @@ use crate::adapter::net::behavior::capability::{
 };
 use crate::adapter::net::behavior::capability_entry::{
     blob_heat_tag_count, entries_from_announcement, verify_node_entry_owner, Assertion,
-    CapabilityEntry, EntryBody, EntryError, EntryKind, EntryStore, EntryStoreLimits, Now,
+    CapabilityEntry, EntryBody, EntryError, EntryKind, EntryRefusal, EntryStore, EntryStoreLimits,
+    Now,
 };
 use crate::adapter::net::behavior::fold::capability::VerifiedOwner;
 use crate::adapter::net::behavior::fold::{CapabilityFold, Fold};
@@ -1369,21 +1370,40 @@ impl Inner {
                         // A kind this node does not know: skipping it is
                         // legal (rule 7).
                         Err(EntryError::UnknownKind(_)) => continue,
+                        // A body this node cannot read as its kind (a
+                        // version skew): the version it supersedes is
+                        // not served on, and the origin reads incomplete
+                        // while it stands (review of #1615).
                         Err(_) => {
                             self.stats.entries_undecodable += 1;
+                            changed |= self.store.refuse(
+                                origin,
+                                entry.kind,
+                                &entry.id,
+                                (entry.era, entry.revision),
+                            );
+                            if entry.kind == EntryKind::NODE {
+                                self.owners.remove(&origin);
+                            }
                             continue;
                         }
                     };
                     // The blob-heat cap, per `tags`/`heat` entry: over it
                     // the entry is refused whole, never thinned (the
-                    // whole-set path refuses the announcement), and the
-                    // version it supersedes goes too.
+                    // whole-set path refuses the announcement), the
+                    // version it supersedes goes too, and the origin
+                    // reads incomplete while it stands.
                     if let EntryBody::Tags(body) = &decoded.body {
                         if blob_heat_tag_count(body.tags.iter().map(String::as_str))
                             > MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE
                         {
                             self.stats.entries_refused += 1;
-                            changed |= self.store.remove(origin, decoded.kind, &decoded.id);
+                            changed |= self.store.refuse(
+                                origin,
+                                decoded.kind,
+                                &decoded.id,
+                                (entry.era, entry.revision),
+                            );
                             continue;
                         }
                     }
@@ -1413,7 +1433,15 @@ impl Inner {
                                 }
                             }
                         }
-                        Err(_) => self.stats.entries_refused += 1,
+                        // The store refused it (`EntryStore::refuse`): the
+                        // superseded version is gone and the origin reads
+                        // incomplete — or it was stale, changing nothing.
+                        Err(refusal) => {
+                            self.stats.entries_refused += 1;
+                            if is_node && refusal != EntryRefusal::Stale {
+                                self.owners.remove(&origin);
+                            }
+                        }
                     }
                     changed = true;
                 }

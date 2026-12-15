@@ -450,10 +450,18 @@ fn a_tool_entry_over_the_local_maximum_is_skipped_and_the_node_entry_lands() {
         .expect("the node entry landed");
     assert_eq!(held.noise_pubkey, Some(noise));
     assert_eq!(held.tools, ["fits"]);
-    assert!(
-        held.complete,
-        "a silent skip is legal (rule 7): every part arrived"
-    );
+    // A silent skip is legal (rule 7), and every part arrived, but the
+    // entry is not held here: a miss on it is no evidence, so the anchor
+    // is not complete (decision 2; review of #1615).
+    assert!(!held.complete, "an entry skipped here is not known absent");
+    assert!(leaf
+        .capability_parts()
+        .receiver()
+        .missing(net_wire::cap_part::StreamId {
+            origin: anchor_id,
+            scope: 0
+        })
+        .is_empty());
     assert!(
         leaf.capability_parts()
             .receiver()

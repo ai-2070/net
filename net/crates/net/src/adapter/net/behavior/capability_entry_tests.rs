@@ -962,3 +962,115 @@ fn the_union_is_withdrawn_only_at_the_generation_the_store_installed() {
         "the whole-set entry written since stays"
     );
 }
+
+/// Review of #1615 (two findings, one mechanism). When this node refuses
+/// the origin's NEWER version of an entry — invalid here, over a budget,
+/// a reserved key — the version it supersedes is not served on (the store
+/// never shows an assertion the origin replaced), and the origin reads
+/// incomplete while the refusal stands, so a negated predicate cannot
+/// match on the missing entry (decision 2). It is complete again once the
+/// refusal no longer applies: the entry is accepted, removed (a
+/// tombstone, the era sweep, its expiry) or the origin forgotten.
+#[test]
+fn a_refused_entry_drops_its_old_version_and_keeps_the_origin_incomplete() {
+    let fold = new_fold();
+    let mut store = EntryStore::with_limits(EntryStoreLimits {
+        max_bytes_per_origin: 4_096,
+        ..EntryStoreLimits::DEFAULT
+    });
+    let user = |tags: Vec<String>| CapabilityEntry::tags(USER_NAMESPACE, tags);
+    put(
+        &mut store,
+        ORIGIN,
+        vec![node_with(&[]), user(vec!["blue".into()])],
+    );
+    store.set_complete(ORIGIN, true);
+    let mut window = 0;
+    let mut flush = |store: &mut EntryStore| {
+        window += REBUILD_WINDOW_MS;
+        store.flush(&fold, at(window));
+    };
+    flush(&mut store);
+    let negated = Predicate::not(Predicate::MetadataEquals {
+        key: "decommissioning".into(),
+        value: "true".into(),
+    });
+    let matches_negated = |fold: &Fold<CapabilityFold>| {
+        filter_by_predicate(fold, &negated)
+            .into_iter()
+            .any(|(n, _)| n == ORIGIN)
+    };
+    assert_eq!(capability_set_completeness(&fold, ORIGIN), Some(true));
+    assert!(matches_negated(&fold));
+
+    // Version 2 does not validate here (a node tag in the user entry).
+    let bad = user(vec!["hardware.cpu_cores=8".into()]);
+    assert!(matches!(
+        store.upsert(ORIGIN, bad, asserted(1), None),
+        Err(EntryRefusal::Invalid(_))
+    ));
+    assert!(
+        store
+            .entry(ORIGIN, EntryKind::TAGS, USER_NAMESPACE)
+            .is_none(),
+        "the superseded version 1 is not served"
+    );
+    assert_eq!(store.is_complete(ORIGIN), Some(false));
+    flush(&mut store);
+    assert_eq!(capability_set_completeness(&fold, ORIGIN), Some(false));
+    assert!(
+        !matches_negated(&fold),
+        "a negated predicate does not match on an entry refused here"
+    );
+    // The version it superseded cannot come back in its place.
+    assert!(matches!(
+        store.upsert(ORIGIN, user(vec!["blue".into()]), asserted(0), None),
+        Err(EntryRefusal::Stale)
+    ));
+    assert_eq!(store.is_complete(ORIGIN), Some(false));
+    // The origin's version 3 validates: accepted.
+    assert!(matches!(
+        store.upsert(ORIGIN, user(vec!["green".into()]), asserted(2), None),
+        Ok(_)
+    ));
+    assert_eq!(
+        store.is_complete(ORIGIN),
+        Some(true),
+        "accepted: the refusal no longer stands"
+    );
+
+    // Version 4 over the byte budget: refused, the held version leaves.
+    let wide: Vec<String> = (0..30)
+        .map(|i| format!("{i:02}{}", "x".repeat(200)))
+        .collect();
+    assert!(matches!(
+        store.upsert(ORIGIN, user(wide), asserted(3), None),
+        Err(EntryRefusal::OverByteBudget { .. })
+    ));
+    assert!(store
+        .entry(ORIGIN, EntryKind::TAGS, USER_NAMESPACE)
+        .is_none());
+    assert_eq!(store.is_complete(ORIGIN), Some(false));
+    // The origin removes it (a tombstone): complete again.
+    assert!(store.remove(ORIGIN, EntryKind::TAGS, USER_NAMESPACE));
+    assert_eq!(store.is_complete(ORIGIN), Some(true));
+    flush(&mut store);
+    assert_eq!(capability_set_completeness(&fold, ORIGIN), Some(true));
+    assert!(matches_negated(&fold));
+
+    // A reserved metadata key, refused; forgetting the origin clears it.
+    assert!(matches!(
+        store.upsert(
+            ORIGIN,
+            CapabilityEntry::meta("intent", "x"),
+            asserted(4),
+            None
+        ),
+        Err(EntryRefusal::ReservedMetadata(_))
+    ));
+    assert_eq!(store.is_complete(ORIGIN), Some(false));
+    store.forget_origin(ORIGIN);
+    assert!(!store.is_complete(ORIGIN).unwrap_or(false));
+    store.set_complete(ORIGIN, true);
+    assert_eq!(store.is_complete(ORIGIN), Some(true));
+}

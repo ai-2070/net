@@ -29,7 +29,8 @@ the README on why it is a sibling package rather than a sub-path.
   (`nodeId`, `complete`, `era`, `revision`).
 - **`query` descriptors gain `complete`, `tools` and `metadata`.**
   `complete` is `false` while a node that announces as parts still has
-  parts missing: a positive match is real, a negative one is not yet
+  parts missing, or has entries this leaf skipped over its local budgets
+  (an entry over its size limit, past its per-node caps): a positive match is real, a negative one is not yet
   proof of absence. `tools` lists such a node's tool ids. A large
   anchor (hundreds of tools) is now discoverable from a browser.
 - **`announce` sends parts.** The announcement goes out as signed

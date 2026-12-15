@@ -1279,6 +1279,9 @@ struct HeldEntry {
 #[derive(Debug, Default)]
 struct OriginEntries {
     entries: BTreeMap<(EntryKind, String), HeldEntry>,
+    /// Entries of the origin this node refused (see [`EntryStore::refuse`]):
+    /// while any is, the origin reads incomplete.
+    refused: HashMap<(EntryKind, String), (u64, u32)>,
     tags: usize,
     bytes: usize,
     complete: bool,
@@ -1294,6 +1297,12 @@ struct OriginEntries {
 }
 
 impl OriginEntries {
+    /// Every part of the current era held, and no entry of it refused
+    /// here: only then is a miss evidence of absence (decision 2).
+    fn is_complete(&self) -> bool {
+        self.complete && self.refused.is_empty()
+    }
+
     fn has_node(&self) -> bool {
         self.entries.contains_key(&(EntryKind::NODE, String::new()))
     }
@@ -1380,9 +1389,11 @@ impl EntryStore {
     /// Refusals are per entry (rule 8): an invalid entry, one older than
     /// the held assertion, or one that would take the origin past a
     /// budget is refused alone and counted, and the origin's other
-    /// entries stay. A budget refusal also drops the entry's previous
-    /// assertion, which its origin has superseded: the store never shows
-    /// an assertion the origin has replaced.
+    /// entries stay. Every refusal but [`EntryRefusal::Stale`] is
+    /// [`Self::refuse`]: the entry's previous assertion, which its origin
+    /// has superseded, leaves — the store never shows an assertion the
+    /// origin has replaced — and the origin reads incomplete while the
+    /// refusal stands.
     ///
     /// The store holds OTHER origins' entries (the local node indexes its
     /// own set directly), so the receive-side metadata filter runs here,
@@ -1396,13 +1407,29 @@ impl EntryStore {
         assertion: Assertion,
         owner: Option<VerifiedOwner>,
     ) -> Result<UpsertOutcome, EntryRefusal> {
+        let key = (entry.kind, entry.id.clone());
+        // Last writer wins first: an older assertion refuses nothing.
+        let at = (assertion.era, assertion.revision);
+        let held_at = self.origins.get(&origin).and_then(|state| {
+            let held = state
+                .entries
+                .get(&key)
+                .map(|held| (held.assertion.era, held.assertion.revision));
+            held.max(state.refused.get(&key).copied())
+        });
+        if held_at.is_some_and(|held| at < held) {
+            self.counters.stale += 1;
+            return Err(EntryRefusal::Stale);
+        }
         if let Err(e) = entry.validate() {
             self.counters.refused_invalid += 1;
+            self.refuse(origin, key.0, &key.1, at);
             return Err(EntryRefusal::Invalid(e));
         }
         match &mut entry.body {
             EntryBody::Meta(_) if is_reserved_metadata_key(&entry.id) => {
                 self.counters.refused_reserved += 1;
+                self.refuse(origin, key.0, &key.1, at);
                 return Err(EntryRefusal::ReservedMetadata(entry.id));
             }
             EntryBody::Tool(tool) => {
@@ -1416,21 +1443,12 @@ impl EntryStore {
         let body = entry.encode_body();
         let tags = entry.tag_count();
         let bytes = body.len();
-        let key = (entry.kind, entry.id.clone());
         let limits = self.limits;
         let state = self.origins.entry(origin).or_default();
-        let (old_tags, old_bytes) = match state.entries.get(&key) {
-            Some(held) => {
-                if (assertion.era, assertion.revision)
-                    < (held.assertion.era, held.assertion.revision)
-                {
-                    self.counters.stale += 1;
-                    return Err(EntryRefusal::Stale);
-                }
-                (held.tags, held.bytes)
-            }
-            None => (0, 0),
-        };
+        let (old_tags, old_bytes) = state
+            .entries
+            .get(&key)
+            .map_or((0, 0), |held| (held.tags, held.bytes));
         let would_tags = state.tags - old_tags + tags;
         let would_bytes = state.bytes - old_bytes + bytes;
         let refusal = if would_tags > limits.max_tags_per_origin {
@@ -1447,12 +1465,8 @@ impl EntryStore {
             None
         };
         if let Some(refusal) = refusal {
-            if let Some(old) = state.entries.remove(&key) {
-                state.tags -= old.tags;
-                state.bytes -= old.bytes;
-                state.dirty = true;
-            }
             self.counters.refused_over_budget += 1;
+            self.refuse(origin, key.0, &key.1, at);
             return Err(refusal);
         }
         let owner = if entry.kind == EntryKind::NODE {
@@ -1468,6 +1482,7 @@ impl EntryStore {
             bytes,
             owner,
         };
+        state.refused.remove(&key);
         let outcome = match state.entries.insert(key, held) {
             Some(_) => UpsertOutcome::Replaced,
             None => UpsertOutcome::Added,
@@ -1479,14 +1494,48 @@ impl EntryStore {
         Ok(outcome)
     }
 
+    /// This node refused the origin's assertion of `(kind, id)` at `at`
+    /// (`(era, revision)`)
+    /// — the store's own refusals above, or the caller's (a body that
+    /// does not decode as its kind, a `tags`/`heat` entry over the
+    /// blob-heat cap). The superseded version held, if any, leaves (the
+    /// store never shows an assertion the origin replaced), and the
+    /// origin reads incomplete (decision 2: what the origin asserts here
+    /// is unknown, so a miss is no evidence) until the entry is accepted,
+    /// removed ([`Self::remove`]: a tombstone, the era sweep, its
+    /// expiry), or the origin forgotten. Returns whether anything
+    /// changed.
+    pub fn refuse(&mut self, origin: NodeId, kind: EntryKind, id: &str, at: (u64, u32)) -> bool {
+        let state = self.origins.entry(origin).or_default();
+        let key = (kind, id.to_owned());
+        let mut changed = false;
+        if let Some(old) = state.entries.remove(&key) {
+            state.tags -= old.tags;
+            state.bytes -= old.bytes;
+            self.counters.removals += 1;
+            changed = true;
+        }
+        changed |= state.refused.insert(key, at) != Some(at);
+        if changed {
+            state.dirty = true;
+        }
+        changed
+    }
+
     /// Remove entry `(kind, id)` of `origin` (a tombstone, an era sweep or
-    /// an expiry in the part receiver). `true` if it was held.
+    /// an expiry in the part receiver), and any refusal of it: the origin
+    /// no longer asserts it. `true` if it was held or refused.
     pub fn remove(&mut self, origin: NodeId, kind: EntryKind, id: &str) -> bool {
         let Some(state) = self.origins.get_mut(&origin) else {
             return false;
         };
-        let Some(old) = state.entries.remove(&(kind, id.to_owned())) else {
-            return false;
+        let key = (kind, id.to_owned());
+        let refused = state.refused.remove(&key).is_some();
+        if refused {
+            state.dirty = true;
+        }
+        let Some(old) = state.entries.remove(&key) else {
+            return refused;
         };
         state.tags -= old.tags;
         state.bytes -= old.bytes;
@@ -1561,6 +1610,7 @@ impl EntryStore {
         if let Some(state) = self.origins.get_mut(&origin) {
             let dropped = state.entries.len() as u64;
             state.entries.clear();
+            state.refused.clear();
             state.tags = 0;
             state.bytes = 0;
             state.complete = false;
@@ -1621,7 +1671,7 @@ impl EntryStore {
 
     /// Whether `origin` is complete, if anything is known of it.
     pub fn is_complete(&self, origin: NodeId) -> Option<bool> {
-        self.origins.get(&origin).map(|s| s.complete)
+        self.origins.get(&origin).map(OriginEntries::is_complete)
     }
 
     /// The union of `origin`'s held entries, whether or not it is
@@ -1677,7 +1727,11 @@ impl EntryStore {
         // An origin with nothing held, nothing installed and nothing
         // visible is forgotten.
         self.origins.retain(|_, s| {
-            !(s.entries.is_empty() && !s.installed && s.visible.is_empty() && !s.dirty)
+            !(s.entries.is_empty()
+                && s.refused.is_empty()
+                && !s.installed
+                && s.visible.is_empty()
+                && !s.dirty)
         });
         report
     }
@@ -1707,7 +1761,7 @@ impl EntryStore {
                 union.caps.metadata,
                 node.node_fields(),
                 owner,
-                !state.complete,
+                !state.is_complete(),
             );
             let now_secs = now.unix_ms / 1_000;
             let latest_expiry = state

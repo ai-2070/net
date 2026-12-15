@@ -836,3 +836,130 @@ fn a_new_era_keeps_the_tenant_its_stream_was_confined_to() {
     cache.insert(stream, &third, third.expiry, false, &bytes, Some(U));
     assert_eq!(cache.streams.get(&stream).map(|s| s.tenant), Some(Some(U)));
 }
+
+/// Feed one revision of `records` (packed and sliced as needed).
+fn feed_revision(
+    parts: &CapabilityParts,
+    kp: &EntityKeypair,
+    era: u64,
+    revision: u32,
+    records: &[EntryRecord<'_>],
+    now: Now,
+) {
+    let packed = net_wire::cap_part::pack_records(0, records).expect("pack");
+    let count = packed.len() as u16;
+    for (i, payload) in packed.iter().enumerate() {
+        let bytes = sign(
+            kp,
+            payload
+                .encode(&header(kp, era, revision, i as u16, count))
+                .expect("encode"),
+        );
+        feed(parts, kp.node_id(), &bytes, now).expect("admitted");
+    }
+}
+
+/// The review's two findings on refused entries, end to end through the
+/// receiver and the store. Every part of the origin arrives, so the
+/// receiver alone would call it complete; but:
+/// - its newer version of tool `t` does not decode here (version skew):
+///   the old `t` is not served on, and the origin reads incomplete;
+/// - its `tags`/`heat` entry is over the blob-heat cap and refused: the
+///   origin stays incomplete, so `Not(..heat..)`-style negations do not
+///   match on it (decision 2).
+/// Once neither refusal stands (both tombstoned) it is complete again.
+#[test]
+fn an_entry_refused_here_drops_the_old_version_and_keeps_the_origin_incomplete() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let era = era();
+    let clock = std::cell::Cell::new(0u64);
+    let tick = |parts: &CapabilityParts| {
+        clock.set(clock.get() + 100);
+        parts.housekeeping(at(clock.get()), &fold, &no_session, false);
+        let inner = parts.inner.lock();
+        (
+            inner.store.is_complete(origin),
+            inner.store.entry(origin, EntryKind::TOOL, "t").is_some(),
+        )
+    };
+    let node = node_entry();
+    let tool = tool_entry("t");
+    let (node_body, tool_body) = (node.encode_body(), tool.encode_body());
+    feed_revision(
+        &parts,
+        &kp,
+        era,
+        0,
+        &[
+            EntryRecord::upsert(node.kind, &node.id, &node_body),
+            EntryRecord::upsert(tool.kind, &tool.id, &tool_body),
+        ],
+        at(clock.get()),
+    );
+    assert_eq!(tick(&parts), (Some(true), true));
+
+    // Revision 1: `t` again, in a body this node cannot read as a tool.
+    feed_revision(
+        &parts,
+        &kp,
+        era,
+        1,
+        &[EntryRecord::upsert(EntryKind::TOOL, "t", b"[]")],
+        at(clock.get()),
+    );
+    assert_eq!(
+        tick(&parts),
+        (Some(false), false),
+        "the superseded `t` is gone, and the origin is not complete"
+    );
+
+    // Revision 2: a heat entry over the blob-heat cap.
+    let heat: Vec<String> = (0..=MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE)
+        .map(|i| format!("heat:blob:{i:064x}=0.5"))
+        .collect();
+    let heat = CapabilityEntry::tags("heat", heat);
+    let heat_body = heat.encode_body();
+    feed_revision(
+        &parts,
+        &kp,
+        era,
+        2,
+        &[EntryRecord::upsert(heat.kind, &heat.id, &heat_body)],
+        at(clock.get()),
+    );
+    assert_eq!(tick(&parts).0, Some(false));
+    assert!(
+        parts
+            .inner
+            .lock()
+            .receiver
+            .is_complete(StreamId { origin, scope: 0 }),
+        "every part arrived: only this node's refusals make it incomplete"
+    );
+    assert_eq!(capability_set_completeness(&fold, origin), Some(false));
+
+    // The origin tombstones `t`: one refusal left.
+    feed_revision(
+        &parts,
+        &kp,
+        era,
+        3,
+        &[EntryRecord::tombstone(EntryKind::TOOL, "t")],
+        at(clock.get()),
+    );
+    assert_eq!(tick(&parts).0, Some(false));
+    // And the heat entry: none left.
+    feed_revision(
+        &parts,
+        &kp,
+        era,
+        4,
+        &[EntryRecord::tombstone(heat.kind, &heat.id)],
+        at(clock.get()),
+    );
+    assert_eq!(tick(&parts), (Some(true), false));
+    assert_eq!(capability_set_completeness(&fold, origin), Some(true));
+}
