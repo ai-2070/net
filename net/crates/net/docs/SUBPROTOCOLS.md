@@ -27,8 +27,8 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0A03` | Session incumbency probe (`SUBPROTOCOL_SESSION_PROBE`, NHS-02): Probe / Ack, 9 bytes (kind, nonce), on the session being asked about |
 | `0x0B00` | Stream-window flow control |
 | `0x0C00` | Capability announcement |
-| `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — handled since slice 4, not yet sent (see the note below; codec in `net_wire::cap_part`) |
-| `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — handled since slice 4 (see the note below) |
+| `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — sent and handled by default since v0.48 (see the note below; codec in `net_wire::cap_part`) |
+| `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — sent and handled since v0.48 (see the note below) |
 | `0x0D00` | NAT-traversal reflex |
 | `0x0D01` | NAT-traversal rendezvous |
 | `0x0D02` | RTC signalling (`RtcSignalMsg`: Offer / Answer / Candidate / Reject) — `webrtc` feature |
