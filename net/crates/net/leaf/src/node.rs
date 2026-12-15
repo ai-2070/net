@@ -49,7 +49,9 @@ use crate::rpc_wire::{self, EventMeta, RpcFrame, RpcRequestPayload, RpcStatus};
 use crate::session::{event_frame_bytes, rtc_addr, PendingHandshake, SessionTable};
 use crate::signal::{self, SeenSignals};
 use crate::stream::{stream_id_from_label, Reliability, RxStream, StreamRecord};
-use net_wire::cap_part::{Emitted, NotHeld, Now as PartsNow, Part, PartEmitter, RepairMessage};
+use net_wire::cap_part::{
+    Emitted, NotHeld, Now as PartsNow, Part, PartEmitter, RepairMessage, SentMark,
+};
 use net_wire::channel::membership::{self, AckReason, MembershipMsg};
 use net_wire::route_codec::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use net_wire::stream_window::{
@@ -686,6 +688,12 @@ pub struct LeafNode {
     /// [`Self::tick`]; dropped when a new era supersedes them or the
     /// peer's session goes.
     pending_parts: VecDeque<(NodeId, Bytes)>,
+    /// What each session peer was sent of this leaf's era of own parts
+    /// ([`PartEmitter::catch_up`]): an announce sends a peer what IT
+    /// lacks — the whole era to a peer sent nothing yet (a second
+    /// anchor, a new session after a reconnect), else the diffs and
+    /// refresh since. Cleared with the peer's session.
+    part_marks: Map<NodeId, SentMark>,
     /// The peer's published RTC socket, per peer, for the
     /// `UdpBlocked` evidence and the `connected` event.
     peer_rtc_addr: Map<NodeId, String>,
@@ -856,6 +864,7 @@ impl LeafNode {
             part_serve_budget: Map::new(),
             mono_epoch: clock::now(),
             pending_parts: VecDeque::new(),
+            part_marks: Map::new(),
             peer_rtc_addr: Map::new(),
             peer_rtc_addrs: Map::new(),
             relays: Map::new(),
@@ -1651,6 +1660,7 @@ impl LeafNode {
         self.part_verify_budget.remove(&peer);
         self.part_serve_budget.remove(&peer);
         self.pending_parts.retain(|(p, _)| *p != peer);
+        self.part_marks.remove(&peer);
         self.org_calls.fail_peer(peer, RetireReason::SessionLost);
         self.org_serves.fail_peer(peer, RetireReason::SessionLost);
         self.stream_kinds.retain(|(p, _), _| *p != peer);
@@ -3402,8 +3412,9 @@ impl LeafNode {
     /// a receiver that speaks parts ignores the copy instead of folding
     /// it first).
     ///
-    /// The first call sends the whole era; each later one sends only
-    /// what changed since — a diff of the changed entries and
+    /// The first call for a peer (per session: a reconnect, or another
+    /// anchor, starts over) sends it the whole era; each later one sends
+    /// it only what changed since — a diff of the changed entries and
     /// tombstones (a follower joining a leader tab changes one `tags`
     /// entry: one part), or one 121-byte refresh part when nothing
     /// changed. The emitter keeps the era to answer `Want`s with, so a
@@ -3461,7 +3472,20 @@ impl LeafNode {
             // A new era supersedes whatever of the last one is unsent.
             self.pending_parts.clear();
         }
-        let parts = self.part_emitter.take_broadcast();
+        // What THIS peer lacks of the era (review of #1615): the emitter's
+        // broadcast cursor is shared by every peer, so a second anchor, or
+        // a new session after a reconnect, got only a diff or nothing.
+        let (parts, mark) = self
+            .part_emitter
+            .catch_up(self.part_marks.get(&peer).copied());
+        match mark {
+            Some(mark) => {
+                self.part_marks.insert(peer, mark);
+            }
+            None => {
+                self.part_marks.remove(&peer);
+            }
+        }
         self.pending_parts
             .extend(parts.iter().map(|part| (peer, part.clone())));
         let parts_sent = self.flush_pending_parts();
@@ -3502,9 +3526,11 @@ impl LeafNode {
                 Err(LeafError::Backpressure { .. }) => break,
                 // No session (it went between the announce and now):
                 // nothing to send it on, so it is dropped — the next
-                // session's announce resends what is current.
+                // session's announce resends the whole era (its going
+                // cleared the peer's mark, and so does this).
                 Err(_) => {
                     self.pending_parts.pop_front();
+                    self.part_marks.remove(&peer);
                 }
             }
         }

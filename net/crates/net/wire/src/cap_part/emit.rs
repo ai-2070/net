@@ -125,6 +125,17 @@ impl EraState {
     }
 }
 
+/// What one peer was sent of an emitter's era ([`PartEmitter::catch_up`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SentMark {
+    /// The era.
+    pub era: u64,
+    /// The highest revision of it sent.
+    pub revision: u32,
+    /// The expiry of the refresh sent with it, if any.
+    pub refresh: Option<u32>,
+}
+
 /// The origin's emitter for its public stream (scope 0). See the module
 /// docs.
 #[derive(Debug, Default)]
@@ -410,6 +421,45 @@ impl PartEmitter {
         self.broadcast = Some((state.era, state.revision));
         self.refresh_broadcast = true;
         out
+    }
+
+    /// The parts ONE peer lacks, given what it was sent (`mark`, from the
+    /// last call for that peer; `None` for a peer sent nothing yet): the
+    /// whole current era when `mark` is of another era, else the
+    /// revisions after the one it was sent, then the current refresh if
+    /// it is not the one it was sent. Returns the peer's new mark (`None`
+    /// while no era is held). Unlike [`Self::take_broadcast`], whose
+    /// cursor is shared, a node announcing to its peers one at a time
+    /// keeps one mark per peer, so every peer — a new session, a second
+    /// anchor — gets the era.
+    pub fn catch_up(&self, mark: Option<SentMark>) -> (Vec<Bytes>, Option<SentMark>) {
+        let Some(state) = self.state.as_ref() else {
+            return (Vec::new(), None);
+        };
+        let refresh = state.refresh.as_ref().map(|(expiry, _)| *expiry);
+        let from = match mark {
+            Some(mark) if mark.era == state.era => mark.revision as usize + 1,
+            _ => 0,
+        };
+        let mut out: Vec<Bytes> = state
+            .revisions
+            .iter()
+            .skip(from)
+            .flatten()
+            .cloned()
+            .collect();
+        let sent_refresh = mark.filter(|m| m.era == state.era).and_then(|m| m.refresh);
+        if refresh != sent_refresh || from == 0 {
+            if let Some((_, bytes)) = &state.refresh {
+                out.push(bytes.clone());
+            }
+        }
+        let mark = SentMark {
+            era: state.era,
+            revision: state.revision,
+            refresh,
+        };
+        (out, Some(mark))
     }
 
     /// Everything of the current era, for a newly attached direct peer:

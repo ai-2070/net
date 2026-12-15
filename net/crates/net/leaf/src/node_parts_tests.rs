@@ -667,3 +667,88 @@ fn an_announce_over_the_send_window_drains_as_credit_returns() {
     assert_eq!(delivered, total, "every part went out, in order");
     assert!(b.capability_parts().is_complete(aid));
 }
+
+/// Establish an application-capable session between `a` and `b` (what
+/// `pair` does, for leaves already built).
+fn link(a: &mut LeafNode, b: &mut LeafNode) {
+    let (aid, bid) = (a.node_id(), b.node_id());
+    let from_a = a.build_announcement(&["pair".to_string()]).expect("a");
+    let from_b = b.build_announcement(&["pair".to_string()]).expect("b");
+    b.ingest_announcement(&from_a);
+    a.ingest_announcement(&from_b);
+    let msg1 = a
+        .begin_handshake(bid, &PSK, b.identity().noise().public_key(), 10)
+        .expect("msg1");
+    let msg2 = b.accept_handshake(aid, &PSK, &msg1, 10).expect("msg2");
+    a.complete_handshake(bid, &msg2).expect("install");
+    pump(a, b);
+    assert_eq!(b.take_verified_admissions(), vec![aid]);
+    a.drain_events();
+    b.drain_events();
+}
+
+/// A union no single packet carries: parts are its only form.
+fn union_over_one_packet() -> Vec<String> {
+    let union: Vec<String> = (0..40)
+        .map(|i| format!("group-{}.capability-{i:02}.{}", i % 8, "x".repeat(200)))
+        .collect();
+    assert!(
+        union.iter().map(String::len).sum::<usize>() > announce::MAX_ANNOUNCEMENT_WIRE_BYTES,
+        "the premise: no whole-set copy goes out"
+    );
+    union
+}
+
+/// Review of #1615: a leaf announcing to a SECOND peer — another anchor,
+/// or the same one over a new session after a reconnect — in the same
+/// second with the same set sends it the whole era. The emitter's shared
+/// broadcast cursor gave it nothing (the set unchanged, no new refresh,
+/// and no whole-set copy for a set over one packet), so the new peer had
+/// no era to repair from until the next keep-alive.
+///
+/// Inverse: send `take_broadcast()` instead of the peer's `catch_up` —
+/// the second peer gets no part.
+#[test]
+fn every_peer_and_every_new_session_gets_the_whole_era() {
+    let mut a = LeafNode::new(identity(0x81), 1);
+    let mut b = LeafNode::new(identity(0x82), 2);
+    let mut c = LeafNode::new(identity(0x83), 3);
+    link(&mut a, &mut b);
+    link(&mut a, &mut c);
+    let (aid, bid, cid) = (a.node_id(), b.node_id(), c.node_id());
+    let union = union_over_one_packet();
+
+    let first = a.announce_capabilities(bid, &union).expect("to b");
+    assert!(!first.legacy_sent);
+    let era_parts = first.parts_sent;
+    assert!(era_parts > 1, "{first:?}");
+    let ids = pump(&mut a, &mut b);
+    assert_eq!(count(&ids, SUBPROTOCOL_CAPABILITY_PART), era_parts);
+    assert!(b.announcement_for(aid).expect("b discovers a").complete);
+
+    // A second anchor, the same second, the same set.
+    let second = a.announce_capabilities(cid, &union).expect("to c");
+    assert!(matches!(second.emitted, Emitted::Nothing), "{second:?}");
+    let ids = pump(&mut a, &mut c);
+    assert_eq!(
+        count(&ids, SUBPROTOCOL_CAPABILITY_PART),
+        era_parts,
+        "the second peer gets the whole era"
+    );
+    assert!(c.announcement_for(aid).expect("c discovers a").complete);
+
+    // Announcing again to a peer that has it all sends nothing new.
+    a.announce_capabilities(bid, &union).expect("to b again");
+    assert_eq!(count(&pump(&mut a, &mut b), SUBPROTOCOL_CAPABILITY_PART), 0);
+
+    // C's session drops and comes back: the new session gets the era.
+    a.drop_session(cid, "test: reconnect");
+    c.drop_session(aid, "test: reconnect");
+    link(&mut a, &mut c);
+    a.announce_capabilities(cid, &union).expect("to c again");
+    assert_eq!(
+        count(&pump(&mut a, &mut c), SUBPROTOCOL_CAPABILITY_PART),
+        era_parts,
+        "a new session starts from nothing"
+    );
+}

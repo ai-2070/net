@@ -35,7 +35,7 @@ mod record;
 mod repair;
 
 pub use emit::{
-    EmitCounters, EmitEntry, Emitted, PartEmitter, Signer, COMPACT_AFTER_REVISIONS,
+    EmitCounters, EmitEntry, Emitted, PartEmitter, SentMark, Signer, COMPACT_AFTER_REVISIONS,
     COMPACT_TOMBSTONE_DIVISOR,
 };
 pub use header::{

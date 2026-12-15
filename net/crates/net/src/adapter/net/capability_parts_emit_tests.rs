@@ -389,3 +389,45 @@ fn the_emitted_stream_converges_at_a_receiver_through_diffs_and_eras() {
     }
     assert!(o.emitter.counters().eras_started > 1, "compaction happened");
 }
+
+/// Review of #1615: `catch_up` keeps one mark per peer. A peer sent
+/// nothing gets the whole era whatever any other peer was sent; a peer
+/// with the era gets only the revisions after its mark, then a refresh it
+/// has not had; a peer of an older era gets the whole new one.
+#[test]
+fn catch_up_sends_each_peer_what_it_lacks() {
+    let mut o = Origin::new();
+    o.sync(&set(0..10));
+    let (all, b) = o.emitter.catch_up(None);
+    assert_eq!(all, o.emitter.full_era());
+    let (again, b_again) = o.emitter.catch_up(b);
+    assert!(again.is_empty(), "a peer with everything gets nothing");
+    assert_eq!(b_again, b);
+
+    // Two revisions later, peer B gets those two; a new peer C, the era.
+    o.sync(&set(0..11));
+    o.sync(&set(0..12));
+    let (diffs, b) = o.emitter.catch_up(b);
+    assert_eq!(diffs.len(), 2, "revisions 1 and 2");
+    let (era, _) = o.emitter.catch_up(None);
+    assert_eq!(era, o.emitter.full_era());
+
+    // A refresh B has not had: that one part.
+    assert_eq!(
+        o.sync_at(&set(0..12), b"", NOW_MS + 1_000),
+        Emitted::Refresh
+    );
+    let (refresh, b) = o.emitter.catch_up(b);
+    assert_eq!(refresh.len(), 1);
+    assert!(decode(&refresh[0]).is_refresh());
+    assert!(o.emitter.catch_up(b).0.is_empty());
+
+    // A new era: B's mark is of the old one, so it gets all of it.
+    o.sync_at(&set(0..12), b"another fence", NOW_MS + 2_000);
+    let (new_era, _) = o.emitter.catch_up(b);
+    assert_eq!(new_era, o.emitter.full_era());
+
+    // Withdrawn: nothing to send, no mark.
+    o.emitter.withdraw();
+    assert_eq!(o.emitter.catch_up(b), (Vec::new(), None));
+}

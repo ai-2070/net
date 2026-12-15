@@ -34,8 +34,10 @@ the README on why it is a sibling package rather than a sub-path.
   anchor (hundreds of tools) is now discoverable from a browser.
 - **`announce` sends parts.** The announcement goes out as signed
   capability parts, plus the whole-set copy while it fits one packet; a
-  later `announce` sends only what changed. A set over one packet is no
-  longer refused with `AnnouncementTooLarge`.
+  later `announce` to the same peer sends only what changed; the first
+  to each peer — another anchor, or the same one over a new session
+  after a reconnect — sends it the whole announcement. A set over one
+  packet is no longer refused with `AnnouncementTooLarge`.
 
 ## Unreleased — store fixes from the 2026-11-14 audit (Mediums H1, H2)
 
