@@ -795,3 +795,44 @@ fn the_repair_client_builds_wants_only_for_revisions_that_are_due() {
     assert!(pass.wants.is_empty());
     assert_eq!(built(&parts), first, "no Want built without room to ask");
 }
+
+/// The review's leak: anchor A caches leaf L's era confined to tenant T
+/// (L was A's session peer). L moves on, restarts, and its new era
+/// reaches A through a relay, where no tenant resolves. The new era keeps
+/// T's confinement: it is replayed and served to T's sessions only, never
+/// to tenant U's. A new era from a resolved tenant takes that one.
+#[test]
+fn a_new_era_keeps_the_tenant_its_stream_was_confined_to() {
+    const T: u32 = 7;
+    const U: u32 = 9;
+    let mut cache: PartCache<Option<u32>> = PartCache::new(RELAY_PART_CACHE_BYTES);
+    let kp = EntityKeypair::generate();
+    let stream = StreamId {
+        origin: kp.entity_id().node_id(),
+        scope: 0,
+    };
+    let first = header(&kp, era(), 0, 0, 1);
+    let bytes = records_part(&kp, &first, &[node_entry()]);
+    cache.insert(stream, &first, first.expiry, false, &bytes, Some(T));
+
+    let next = header(&kp, era() + 1, 0, 0, 1);
+    let bytes = records_part(&kp, &next, &[node_entry()]);
+    cache.insert(stream, &next, next.expiry, false, &bytes, None);
+    let held = cache.streams.get(&stream).expect("held");
+    assert_eq!(held.era, next.era, "the new era replaced the old");
+    assert_eq!(held.tenant, Some(T), "and kept its confinement");
+
+    let reaches =
+        |tenant: u32| move |held: &Option<u32>| held.is_none_or(|confined| confined == tenant);
+    assert!(
+        cache.replay(0, false, &reaches(U)).is_empty(),
+        "never replayed to another tenant's session"
+    );
+    assert_eq!(cache.replay(0, false, &reaches(T)).len(), 1);
+
+    // A new era delivered where a tenant does resolve takes it.
+    let third = header(&kp, era() + 2, 0, 0, 1);
+    let bytes = records_part(&kp, &third, &[node_entry()]);
+    cache.insert(stream, &third, third.expiry, false, &bytes, Some(U));
+    assert_eq!(cache.streams.get(&stream).map(|s| s.tenant), Some(Some(U)));
+}

@@ -186,6 +186,26 @@ pub(super) type Tenant = Option<crate::adapter::net::rtc::TenantId>;
 #[cfg(not(feature = "webrtc"))]
 pub(super) type Tenant = ();
 
+/// What the relay cache needs of a tenant: whether one resolved. The
+/// cache is generic over it so its confinement rule is witnessed without
+/// `webrtc`.
+pub(super) trait CacheTenant: Copy + std::fmt::Debug {
+    /// Whether a tenant is known (a session peer's), as opposed to none.
+    fn resolved(&self) -> bool;
+}
+
+impl CacheTenant for () {
+    fn resolved(&self) -> bool {
+        false
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> CacheTenant for Option<T> {
+    fn resolved(&self) -> bool {
+        self.is_some()
+    }
+}
+
 /// Counters of the capability-part plane, all monotonic except the
 /// cache gauges. Read with [`MeshNode::capability_part_stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -395,7 +415,7 @@ impl TokenBucket {
 }
 
 #[derive(Debug)]
-struct CachedStream {
+struct CachedStream<T = Tenant> {
     era: u64,
     revisions: BTreeMap<u32, BTreeMap<u16, Bytes>>,
     /// The latest refresh: `(revision, expiry, bytes)`.
@@ -403,12 +423,11 @@ struct CachedStream {
     bytes: usize,
     expiry: u32,
     touched: u64,
-    #[cfg_attr(not(feature = "webrtc"), allow(dead_code))]
-    tenant: Tenant,
+    tenant: T,
 }
 
-impl CachedStream {
-    fn new(era: u64, tenant: Tenant) -> Self {
+impl<T: CacheTenant> CachedStream<T> {
+    fn new(era: u64, tenant: T) -> Self {
         Self {
             era,
             revisions: BTreeMap::new(),
@@ -429,15 +448,15 @@ impl CachedStream {
 
 /// The relay part cache (§7): each stream's current era, verbatim.
 #[derive(Debug)]
-struct PartCache {
-    streams: HashMap<StreamId, CachedStream>,
+struct PartCache<T = Tenant> {
+    streams: HashMap<StreamId, CachedStream<T>>,
     bytes: usize,
     budget: usize,
     clock: u64,
     evictions: u64,
 }
 
-impl PartCache {
+impl<T: CacheTenant> PartCache<T> {
     fn new(budget: usize) -> Self {
         Self {
             streams: HashMap::new(),
@@ -459,7 +478,7 @@ impl PartCache {
         expiry: u32,
         refresh: bool,
         bytes: &[u8],
-        tenant: Tenant,
+        tenant: T,
     ) {
         self.clock += 1;
         let held = self
@@ -468,12 +487,16 @@ impl PartCache {
             .or_insert_with(|| CachedStream::new(header.era, tenant));
         if held.era != header.era {
             self.bytes -= held.bytes;
-            *held = CachedStream::new(header.era, tenant);
+            // A new era replaces the stream's parts, not its confinement:
+            // the tenant recorded while the origin was a session peer
+            // stays (review of #1615 — reset to none, the stream reached
+            // every tenant once its origin had moved on).
+            let confined = held.tenant;
+            *held = CachedStream::new(header.era, confined);
         }
         // The tenant recorded when the origin was a session peer is kept
         // when none resolves now (fail closed, like `HeldAnnouncement`).
-        #[cfg(feature = "webrtc")]
-        if tenant.is_some() {
+        if tenant.resolved() {
             held.tenant = tenant;
         }
         let cost = bytes.len() + CACHED_PART_OVERHEAD;
@@ -573,9 +596,9 @@ impl PartCache {
         &self,
         exclude_origin: u64,
         beacons_only: bool,
-        may_reach: &dyn Fn(&Tenant) -> bool,
+        may_reach: &dyn Fn(&T) -> bool,
     ) -> Vec<Bytes> {
-        let mut streams: Vec<(&StreamId, &CachedStream)> = self
+        let mut streams: Vec<(&StreamId, &CachedStream<T>)> = self
             .streams
             .iter()
             .filter(|(stream, held)| stream.origin != exclude_origin && may_reach(&held.tenant))
