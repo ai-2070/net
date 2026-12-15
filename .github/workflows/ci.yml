@@ -1560,7 +1560,7 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_entry_parts \
-            --min 18 \
+            --min 19 \
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 

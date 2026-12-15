@@ -708,16 +708,34 @@ fn union_over_one_packet() -> Vec<String> {
 }
 
 /// Review of #1615: a leaf announcing to a SECOND peer — another anchor,
-/// or the same one over a new session after a reconnect — in the same
-/// second with the same set sends it the whole era. The emitter's shared
-/// broadcast cursor gave it nothing (the set unchanged, no new refresh,
-/// and no whole-set copy for a set over one packet), so the new peer had
-/// no era to repair from until the next keep-alive.
+/// or the same one over a new session after a reconnect — with the same
+/// set sends it the whole era. The emitter's shared broadcast cursor gave
+/// it nothing (the set unchanged, and no whole-set copy for a set over
+/// one packet), so the new peer had no era to repair from until the next
+/// keep-alive.
+///
+/// The expiry is wall-clock SECONDS, so a re-announcement of the same set
+/// emits one refresh part whenever the second has moved since the last
+/// (the keep-alive of §5, by design). Which call that lands on depends on
+/// how fast the test runs: a fast host crosses no boundary, a slow debug
+/// CI run can cross one between any two calls. Each call's `emitted` says
+/// which happened, and the counts below expect exactly that refresh and
+/// nothing else — never a resent era, never a revision.
 ///
 /// Inverse: send `take_broadcast()` instead of the peer's `catch_up` —
-/// the second peer gets no part.
+/// the second peer gets no era part.
 #[test]
 fn every_peer_and_every_new_session_gets_the_whole_era() {
+    /// Parts a re-announcement of an unchanged set adds: its refresh, if
+    /// the wall-clock second moved. Anything else is a bug.
+    fn keep_alive(emitted: &Emitted) -> usize {
+        match emitted {
+            Emitted::Nothing => 0,
+            Emitted::Refresh => 1,
+            other => panic!("an unchanged set emitted {other:?}"),
+        }
+    }
+
     let mut a = LeafNode::new(identity(0x81), 1);
     let mut b = LeafNode::new(identity(0x82), 2);
     let mut c = LeafNode::new(identity(0x83), 3);
@@ -727,6 +745,7 @@ fn every_peer_and_every_new_session_gets_the_whole_era() {
     let union = union_over_one_packet();
 
     let first = a.announce_capabilities(bid, &union).expect("to b");
+    assert!(matches!(first.emitted, Emitted::Era { .. }), "{first:?}");
     assert!(!first.legacy_sent);
     let era_parts = first.parts_sent;
     assert!(era_parts > 1, "{first:?}");
@@ -734,29 +753,37 @@ fn every_peer_and_every_new_session_gets_the_whole_era() {
     assert_eq!(count(&ids, SUBPROTOCOL_CAPABILITY_PART), era_parts);
     assert!(b.announcement_for(aid).expect("b discovers a").complete);
 
-    // A second anchor, the same second, the same set.
+    // A second anchor, the same set: the whole era (plus the current
+    // refresh, if one was made).
     let second = a.announce_capabilities(cid, &union).expect("to c");
-    assert!(matches!(second.emitted, Emitted::Nothing), "{second:?}");
+    let mut refreshed = keep_alive(&second.emitted) > 0;
     let ids = pump(&mut a, &mut c);
     assert_eq!(
         count(&ids, SUBPROTOCOL_CAPABILITY_PART),
-        era_parts,
-        "the second peer gets the whole era"
+        era_parts + usize::from(refreshed),
+        "the second peer gets the whole era ({second:?})"
     );
     assert!(c.announcement_for(aid).expect("c discovers a").complete);
 
-    // Announcing again to a peer that has it all sends nothing new.
-    a.announce_capabilities(bid, &union).expect("to b again");
-    assert_eq!(count(&pump(&mut a, &mut b), SUBPROTOCOL_CAPABILITY_PART), 0);
+    // Announcing again to a peer that has it all sends nothing new: at
+    // most the refresh it has not seen yet, never the era again.
+    let again = a.announce_capabilities(bid, &union).expect("to b again");
+    refreshed |= keep_alive(&again.emitted) > 0;
+    assert_eq!(
+        count(&pump(&mut a, &mut b), SUBPROTOCOL_CAPABILITY_PART),
+        usize::from(refreshed),
+        "{second:?} then {again:?}"
+    );
 
     // C's session drops and comes back: the new session gets the era.
     a.drop_session(cid, "test: reconnect");
     c.drop_session(aid, "test: reconnect");
     link(&mut a, &mut c);
-    a.announce_capabilities(cid, &union).expect("to c again");
+    let reconnected = a.announce_capabilities(cid, &union).expect("to c again");
+    refreshed |= keep_alive(&reconnected.emitted) > 0;
     assert_eq!(
         count(&pump(&mut a, &mut c), SUBPROTOCOL_CAPABILITY_PART),
-        era_parts,
+        era_parts + usize::from(refreshed),
         "a new session starts from nothing"
     );
 }

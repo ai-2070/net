@@ -806,6 +806,62 @@ async fn a_direct_late_attacher_gets_the_origins_whole_era() {
     );
 }
 
+/// A peer that dials the origin — the session the origin's responder
+/// path installs, which pushes nothing — after the origin's era went out,
+/// gets the WHOLE era with the origin's next change, not just the diff.
+///
+/// The broadcast used to send what no broadcast had carried yet, one
+/// cursor for every peer: the attacher got revision 1 alone, could not
+/// complete the era from it, ignored the origin's whole-set copies from
+/// then on (decision 11), and saw an incomplete set until a `Want` round
+/// repaired revision 0 — 500 ms of quiet first. That is what took
+/// `net-mesh typegen`'s discovery past its budget in CI (#1615): the CLI
+/// dials a node whose node entry changed once after its first announce.
+///
+/// Inverse: broadcast `own().take_broadcast()` to every peer instead of
+/// each peer's `own_parts_for` — B sends a `Want` and A serves it.
+#[tokio::test]
+async fn a_peer_that_dials_the_origin_gets_the_whole_era_with_the_next_change() {
+    let a = build_parts_node().await;
+    a.start();
+    let a_id = a.node_id();
+    a.announce_capabilities(tool_set(0..300))
+        .await
+        .expect("announce");
+    assert_eq!(a.capability_part_stats().eras_started, 1);
+
+    // B dials A the way `net-mesh` attaches to a running node
+    // (`connect_via`, A not `accept`ing): A's responder path installs the
+    // session and pushes nothing to B when it opens.
+    let (b, _) = build_node().await;
+    b.start();
+    b.connect_via(a.local_addr(), a.public_key(), a_id)
+        .await
+        .expect("connect_via");
+
+    // A's next change, before the replay's settle: revision 1.
+    a.announce_capabilities(tool_set(0..301))
+        .await
+        .expect("announce");
+    assert_eq!(a.capability_part_stats().revisions_emitted, 1);
+    assert!(
+        wait_for(Duration::from_secs(10), || complete(&b, a_id)
+            && tool_ids(&b, a_id) == expected_ids(0..301))
+        .await,
+        "B never completed A's era: {:?}",
+        b.capability_part_stats()
+    );
+    // Past the repair client's quiet period and both replay passes: a
+    // repair, had one been needed, has been asked for by now.
+    settle_replays().await;
+    let (a_stats, b_stats) = (a.capability_part_stats(), b.capability_part_stats());
+    assert_eq!(
+        b_stats.wants_sent, 0,
+        "the broadcast carried the whole era to B: nothing to repair ({b_stats:?})"
+    );
+    assert_eq!(a_stats.own_parts_served, 0, "{a_stats:?}");
+}
+
 /// The DISC-01 witness split (slice 5), over the wire: with parts on, a
 /// set no packet carries — a 9 KB metadata value and a tool with a ~9 KB
 /// input schema — is announced, and reaches a peer two hops away whole,

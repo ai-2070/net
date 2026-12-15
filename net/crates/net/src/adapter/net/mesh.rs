@@ -36505,6 +36505,7 @@ impl MeshNode {
             if !Self::charge_provisional_stream(
                 &parsed.source,
                 stream_id,
+                parsed.header.subprotocol_id,
                 payload_bytes,
                 session,
                 ctx,
@@ -46486,14 +46487,30 @@ impl MeshNode {
     ///
     /// `false` refuses the frame before any receive state is
     /// created. Admitted and native senders are one map read.
+    ///
+    /// The announcement family's own streams (`0x0C00`, `0x0C05`,
+    /// `0x0C06`, each on the stream whose id is its subprotocol id) are
+    /// not charged: the two-stream / 64 KiB bounds are the enrollment
+    /// request and reply streams' (S0e §2), and §12 gate 4 refuses those
+    /// frames at dispatch anyway. Charging them let one ordinary announce
+    /// — two streams since capability parts (#1615): the parts, then the
+    /// whole-set copy — spend both slots, so the session's next stream
+    /// (its enrollment, or the channel Subscribe gate 3 must see) was
+    /// refused here instead. They stay bounded: three fixed ids, and
+    /// every frame is charged to the whole-session budget
+    /// (`charge_provisional_ingress`) before it gets here.
     #[cfg(feature = "webrtc")]
     fn charge_provisional_stream(
         source: &PeerAddr,
         stream_id: u64,
+        subprotocol_id: u16,
         bytes: u64,
         session: &NetSession,
         ctx: &DispatchCtx,
     ) -> bool {
+        if Self::is_announcement_stream(stream_id, subprotocol_id) {
+            return true;
+        }
         let Some(node_id) = ctx.addr_to_node.get(source).map(|e| *e.value()) else {
             return true;
         };
@@ -46516,6 +46533,22 @@ impl MeshNode {
             return false;
         }
         true
+    }
+
+    /// A frame of the capability-announcement family on that
+    /// subprotocol's own stream — the streams §12 gate 4 judges at
+    /// dispatch (see [`Self::charge_provisional_stream`]).
+    #[cfg(feature = "webrtc")]
+    fn is_announcement_stream(stream_id: u64, subprotocol_id: u16) -> bool {
+        use super::behavior::broadcast::{
+            SUBPROTOCOL_CAPABILITY_ANN, SUBPROTOCOL_CAPABILITY_PART, SUBPROTOCOL_CAPABILITY_REPAIR,
+        };
+        matches!(
+            subprotocol_id,
+            SUBPROTOCOL_CAPABILITY_ANN
+                | SUBPROTOCOL_CAPABILITY_PART
+                | SUBPROTOCOL_CAPABILITY_REPAIR
+        ) && stream_id == u64::from(subprotocol_id)
     }
 
     /// The origin a **provisional** peer may name in its enrollment
@@ -52060,17 +52093,41 @@ impl MeshNode {
     /// fan-out. Shared by the immediate announce path and the RT-1 trailing-edge
     /// flush so the two can't drift (RT-1 review Finding 14).
     async fn broadcast_emission(&self, emission: &SendEmission) {
-        // Capability parts (slice 5): what no broadcast has carried yet —
-        // the new era, or the revisions and refresh since the last one.
-        let parts = if self.config.capability_parts {
-            self.capability_parts.own().take_broadcast()
+        let peers: Vec<(u64, u64)> = self
+            .peers
+            .iter()
+            .map(|e| (*e.key(), e.value().session.session_id()))
+            .collect();
+        // Capability parts (slice 5): what each peer lacks of this node's
+        // era — the whole era to a peer that has had none of it on its
+        // current session, else the revisions and refresh since what it
+        // was last given ([`capability_parts::CapabilityParts::own_parts_for`]).
+        let sends: Vec<(u64, Vec<Bytes>)> = if self.config.capability_parts {
+            let live: std::collections::HashSet<u64> =
+                peers.iter().map(|(node_id, _)| *node_id).collect();
+            self.capability_parts
+                .retain_own_marks(|node_id| live.contains(&node_id));
+            peers
+                .iter()
+                .map(|&(node_id, session)| {
+                    (
+                        node_id,
+                        self.capability_parts.own_parts_for(node_id, session),
+                    )
+                })
+                .collect()
         } else {
-            Vec::new()
+            peers
+                .iter()
+                .map(|&(node_id, _)| (node_id, Vec::new()))
+                .collect()
         };
-        let peer_ids: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
-        if parts.len() <= capability_parts::EMIT_CHUNK {
-            for node_id in peer_ids {
-                self.send_emission_to(node_id, emission, &parts).await;
+        if sends
+            .iter()
+            .all(|(_, parts)| parts.len() <= capability_parts::EMIT_CHUNK)
+        {
+            for (node_id, parts) in &sends {
+                self.send_emission_to(*node_id, emission, parts).await;
             }
             return;
         }
@@ -52078,10 +52135,9 @@ impl MeshNode {
         // its own pace, so the peers go concurrently. One after another, a
         // 1,600-part era to 30 peers held this call for the sum.
         use futures::stream::StreamExt;
-        futures::stream::iter(peer_ids)
-            .for_each_concurrent(capability_parts::BROADCAST_FAN_OUT, |node_id| {
-                let parts = &parts;
-                async move { self.send_emission_to(node_id, emission, parts).await }
+        futures::stream::iter(sends.iter())
+            .for_each_concurrent(capability_parts::BROADCAST_FAN_OUT, |(node_id, parts)| {
+                async move { self.send_emission_to(*node_id, emission, parts).await }
             })
             .await;
     }
@@ -55190,11 +55246,17 @@ impl MeshNode {
             return;
         };
         // Capability parts (slice 5): a new session gets this node's whole
-        // current era (the replay passes follow with a beacon of it).
-        let parts = if self.config.capability_parts {
-            self.capability_parts.own().full_era()
-        } else {
-            Vec::new()
+        // current era (the replay passes follow with a beacon of it), and is
+        // marked as having it, so the next broadcast sends only what changes.
+        let session = self
+            .peers
+            .get(&peer_node_id)
+            .map(|p| p.value().session.session_id());
+        let parts = match session {
+            Some(session) if self.config.capability_parts => {
+                self.capability_parts.own_parts_for(peer_node_id, session)
+            }
+            _ => Vec::new(),
         };
         self.send_emission_to(peer_node_id, &emission, &parts).await;
     }
@@ -60562,6 +60624,11 @@ mod fold_publisher_helpers_tests {
     /// fragmented_leaf_announcement`). This pins the forwarder's own
     /// guard, whatever ingress produces such an event later.
     ///
+    /// B is a real session peer of A, not just a keypair: under `webrtc`
+    /// the handler's §12 gate 4 resolves the sender's endpoint first and
+    /// fails closed for a node A has no session with, so an unconnected
+    /// "peer" never reaches the fold there.
+    ///
     /// Inverse: drop the size guard in `handle_capability_announcement`
     /// — the anchor sends the 20 KB bytes to C on `0x0C00`, holds them
     /// for replay, and the counter stays at 0.
@@ -60578,12 +60645,30 @@ mod fold_publisher_helpers_tests {
         let accept = tokio::spawn(async move { a_accept.accept(c_id).await });
         c.connect(a_addr, &a_pub, a_id).await.expect("connect");
         accept.await.expect("accept task").expect("accept");
+
+        // B: a session peer of A, signing its own 20 KB announcement with
+        // the keypair its node runs under (so `entity_id` derives `b_id`).
+        let b = EntityKeypair::generate();
+        let b_node = Arc::new(
+            MeshNode::new(
+                b.clone(),
+                MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42u8; 32]),
+            )
+            .await
+            .expect("MeshNode::new"),
+        );
+        let b_id = b.node_id();
+        assert_eq!(b_node.node_id(), b_id, "B's node runs under B's key");
+        let a_accept = a.clone();
+        let accept = tokio::spawn(async move { a_accept.accept(b_id).await });
+        b_node
+            .connect(a_addr, &a_pub, a_id)
+            .await
+            .expect("connect B");
+        accept.await.expect("accept task").expect("accept B");
         a.start();
         c.start();
-
-        // B: a direct peer of A, signing its own 20 KB announcement.
-        let b = EntityKeypair::generate();
-        let b_id = b.node_id();
+        b_node.start();
         let caps = CapabilitySet::new()
             .add_tag("slice0.large")
             .with_metadata("blob", "x".repeat(20_000));

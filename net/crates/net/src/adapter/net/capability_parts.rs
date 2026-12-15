@@ -785,6 +785,10 @@ pub(crate) struct CapabilityParts {
     /// This node's own emitter (slice 5). Locked on its own, never while
     /// `inner` is held.
     own: parking_lot::Mutex<emit::PartEmitter>,
+    /// What each session peer was last given of the own era, keyed by
+    /// peer node id with the session it was given on
+    /// ([`Self::own_parts_for`]). Locked only after `own`.
+    own_marks: parking_lot::Mutex<HashMap<u64, (u64, net_wire::cap_part::SentMark)>>,
     /// Test seam: parts `(origin, revision, part_number)` not forwarded
     /// once each, to lose one on a link deterministically.
     #[cfg(any(test, feature = "fixtures"))]
@@ -911,6 +915,7 @@ impl CapabilityParts {
             }),
             wake: tokio::sync::Notify::new(),
             own: parking_lot::Mutex::new(emit::PartEmitter::new()),
+            own_marks: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "fixtures"))]
             forward_drops: parking_lot::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "fixtures"))]
@@ -952,6 +957,43 @@ impl CapabilityParts {
     /// This node's own emitter (slice 5).
     pub(super) fn own(&self) -> parking_lot::MutexGuard<'_, emit::PartEmitter> {
         self.own.lock()
+    }
+
+    /// This node's own parts that session peer `peer` lacks on session
+    /// `session`, recorded as given: the whole current era (and its
+    /// refresh) to a peer that has had none of it on this session, else
+    /// only the revisions and refresh since what it was last given.
+    ///
+    /// Per peer, not the emitter's one broadcast cursor: a peer that
+    /// attached after the era was broadcast — a session another node
+    /// opened to this one gets no session push, only the replay beacon —
+    /// was otherwise handed just the next diff. It could not complete the
+    /// era from that, ignored this node's whole-set copies the moment it
+    /// verified one part (decision 11), and saw an incomplete set until a
+    /// `Want` round repaired it (the leaf's twin of this fix landed in
+    /// #1615's review).
+    pub(super) fn own_parts_for(&self, peer: u64, session: u64) -> Vec<Bytes> {
+        let own = self.own.lock();
+        let mut marks = self.own_marks.lock();
+        let given = marks
+            .get(&peer)
+            .filter(|(given_on, _)| *given_on == session)
+            .map(|(_, mark)| *mark);
+        let (parts, mark) = own.catch_up(given);
+        match mark {
+            Some(mark) => {
+                marks.insert(peer, (session, mark));
+            }
+            None => {
+                marks.remove(&peer);
+            }
+        }
+        parts
+    }
+
+    /// Forget the own-era marks of every peer `is_peer` no longer names.
+    pub(super) fn retain_own_marks(&self, is_peer: impl Fn(u64) -> bool) {
+        self.own_marks.lock().retain(|peer, _| is_peer(*peer));
     }
 
     /// Count own parts sent on a link.
