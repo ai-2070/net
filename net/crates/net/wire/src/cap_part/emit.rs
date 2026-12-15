@@ -374,6 +374,16 @@ impl PartEmitter {
         Ok(out)
     }
 
+    /// Drop the current era: the node announces a set that cannot be
+    /// entries, so it has no parts to offer. Nothing is held to send or
+    /// to answer `Want`s with; the next [`Self::sync`] starts a new era,
+    /// above every era this emitter used.
+    pub fn withdraw(&mut self) {
+        self.state = None;
+        self.broadcast = None;
+        self.refresh_broadcast = false;
+    }
+
     /// The parts a broadcast sends now: every revision of the current era
     /// not yet handed to a broadcast (the whole era after an era change),
     /// then the current refresh if it was not. Empty when nothing is new.

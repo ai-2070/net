@@ -55,7 +55,7 @@ A receiver keeps the entries per origin (`behavior::capability_entry::EntryStore
 
 **The transition.** A node still accepts the whole-set `0x0C00` announcement, and still sends it beside the parts while the set fits one packet, so nodes that predate parts keep discovering — and pinning — it. Once a node has verified a part from an origin it ignores that origin's `0x0C00`. With `capability_parts` off, a node announces only `0x0C00`, refused when it does not fit one packet (`AnnounceRefusal::OverOnePacket`). The next breaking release removes `0x0C00`.
 
-**Refusals.** An announce is refused, with nothing changed, as `AdapterError::AnnounceRefused(AnnounceRefusal)`: over the tag caps (`too_many_tags`, `tag_too_long`), the blob-heat cap, and with parts on, a set that cannot be split into entries (`not_entries`, a metadata key over 255 bytes), one entry larger than a native receiver buffers (`entry_too_large`, 1 MiB), or entries over a receiver's per-origin budget (`over_origin_budget`, 8 MiB).
+**Refusals.** An announce is refused, with nothing changed, as `AdapterError::AnnounceRefused(AnnounceRefusal)`: over the tag caps (`too_many_tags`, `tag_too_long`), the blob-heat cap, and with parts on, a set that cannot be split into entries and does not fit one packet either (`not_entries`, a metadata key over 255 bytes; a set that fits one packet goes out as the whole-set copy alone, during the transition), one entry larger than a native receiver buffers (`entry_too_large`, 1 MiB), or entries over a receiver's per-origin budget (`over_origin_budget`, 8 MiB).
 
 ### Predicate AST + evaluator
 

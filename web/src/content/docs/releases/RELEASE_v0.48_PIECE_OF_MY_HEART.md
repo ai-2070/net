@@ -79,7 +79,7 @@ Every announce-time refusal is now one typed error, with a stable kind the bindi
 | `tag_too_long` | a tag over 256 bytes |
 | `too_many_blob_heat_tags` | more blob-heat tags than a peer accepts |
 | `over_one_packet` | parts off, and the signed announcement does not fit one packet |
-| `not_entries` | parts on, and the set cannot be split into entries (a metadata key over 255 bytes) |
+| `not_entries` | parts on, and the set cannot be split into entries (a metadata key over 255 bytes) and does not fit one packet; a set that fits goes out as the whole-set copy alone, as on 0.47 |
 | `entry_too_large` | parts on, and one entry is larger than a native receiver buffers (1 MiB) |
 | `over_origin_budget` | parts on, and the entries carry more than a receiver holds per origin (8 MiB) |
 

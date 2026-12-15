@@ -2014,10 +2014,17 @@ impl MeshNode {
         let entries = match entries_from_announcement(ann) {
             Ok(entries) => entries,
             Err(e) => {
-                // The announce-time check refuses such a set; reaching
-                // here means it was built some other way. Nothing is
-                // emitted as parts for it.
-                tracing::warn!(error = %e, "capability parts: announcement not expressible as entries");
+                // A set that cannot be entries but fits one packet goes
+                // out as the whole-set copy alone (`check_emission_fits`).
+                // The era of an earlier set is withdrawn: new sessions
+                // and `Want`s get nothing of it, so peers that have not
+                // heard it apply the copy at once; peers that have
+                // ignore the copy until its parts expire (decision 11).
+                tracing::debug!(
+                    error = %e,
+                    "capability parts: set not expressible as entries; whole-set copy only"
+                );
+                self.capability_parts.own().withdraw();
                 return;
             }
         };

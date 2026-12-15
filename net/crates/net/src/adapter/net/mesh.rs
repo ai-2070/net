@@ -51445,9 +51445,20 @@ impl MeshNode {
     /// [`Self::check_announcement_fits`]); on, what a receiver of parts
     /// holds ([`Self::check_parts_announceable`]) — a set over one packet
     /// goes out as parts, and its whole-set copy only while it fits.
+    ///
+    /// During the transition a set that cannot be split into entries (a
+    /// metadata key over 255 bytes, a tag too long to carry a position)
+    /// but fits one packet is announced as it was before parts: the
+    /// whole-set copy alone, no parts (review of #1615 — refusing it
+    /// broke sets that announced fine on 0.47).
     fn check_emission_fits(&self, ann: &CapabilityAnnouncement) -> Result<(), AdapterError> {
         if self.config.capability_parts {
-            Self::check_parts_announceable(ann)
+            match Self::check_parts_announceable(ann) {
+                Err(AdapterError::AnnounceRefused(crate::error::AnnounceRefusal::NotEntries {
+                    ..
+                })) if Self::check_announcement_fits(ann).is_ok() => Ok(()),
+                checked => checked,
+            }
         } else {
             Self::check_announcement_fits(ann)
         }
@@ -60400,8 +60411,12 @@ mod fold_publisher_helpers_tests {
             "a 9 KB entry spans its own run of slices: {stats:?}"
         );
 
-        // A metadata key no entry id can carry is still refused.
-        let unaddressable = CapabilitySet::new().with_metadata("k".repeat(300), "v".to_string());
+        // A metadata key no entry id can carry, in a set over one packet,
+        // has no form to go out in: refused. (One that fits one packet
+        // goes out whole: the next witness.)
+        let unaddressable = CapabilitySet::new()
+            .with_metadata("k".repeat(300), "v".to_string())
+            .with_metadata("blob", "x".repeat(9_000));
         let err = node
             .announce_capabilities(unaddressable)
             .await
@@ -60413,6 +60428,63 @@ mod fold_publisher_helpers_tests {
             Some("not_entries"),
             "{err:?}"
         );
+    }
+
+    /// Review of #1615: with parts on (the default), a set that cannot be
+    /// split into entries — here a 300-byte metadata key, which no entry
+    /// id can carry — but fits one packet is announced as it was on 0.47:
+    /// the whole-set copy alone. It is not refused. An era of parts from
+    /// an earlier set is withdrawn, so nothing stale is pushed or served;
+    /// a later set that can be entries starts a new, higher era.
+    ///
+    /// Inverse: with `check_emission_fits` refusing every `NotEntries`,
+    /// the announce fails with `not_entries`.
+    #[tokio::test]
+    async fn a_set_that_cannot_be_entries_but_fits_one_packet_goes_out_whole() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x43u8; 32]).with_capability_parts(true);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
+        node.announce_capabilities(CapabilitySet::new().add_tag("first"))
+            .await
+            .expect("an ordinary set");
+        node.announcement_bytes_for_send().expect("published");
+        let (first_era, _) = node.capability_parts.own().current().expect("an era");
+
+        let long_key = "k".repeat(300);
+        let unaddressable = CapabilitySet::new()
+            .add_tag("second")
+            .with_metadata(long_key.clone(), "v".to_string());
+        node.announce_capabilities(unaddressable)
+            .await
+            .expect("a set that fits one packet is announced, as on 0.47");
+        let emission = node.announcement_bytes_for_send().expect("published");
+        assert!(emission.public.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
+        assert!(emission.send_public, "the whole-set copy goes out");
+        assert!(
+            node.capability_parts.own().current().is_none(),
+            "the earlier era is withdrawn: no parts for this set"
+        );
+        assert!(node.capability_parts.own().full_era().is_empty());
+        let folded = crate::adapter::net::behavior::fold::capability_bridge::synthesize_capability_set_if_known(
+            &node.capability_fold,
+            node.node_id(),
+        )
+        .expect("self-folded");
+        assert_eq!(
+            folded.metadata.get(&long_key).map(String::as_str),
+            Some("v")
+        );
+
+        node.announce_capabilities(CapabilitySet::new().add_tag("third"))
+            .await
+            .expect("an ordinary set again");
+        node.announcement_bytes_for_send().expect("published");
+        let (third_era, _) = node.capability_parts.own().current().expect("a new era");
+        assert!(third_era > first_era);
     }
 
     /// Capability parts slice 6: every announce-time refusal is the typed
