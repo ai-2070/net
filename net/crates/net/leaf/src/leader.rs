@@ -3201,6 +3201,11 @@ fn encode_error(error: &LeafError) -> Value {
             map.insert("entry".into(), Value::from(entry.clone()));
             map.insert("peer_rtc_addr".into(), Value::from(peer_rtc_addr.clone()));
         }
+        LeafError::AnnouncementTooLarge { bytes, limit } => {
+            map.insert("kind".into(), Value::from("announcement_too_large"));
+            map.insert("bytes".into(), Value::from(*bytes as u64));
+            map.insert("limit".into(), Value::from(*limit as u64));
+        }
         LeafError::NotLeader { presented, current } => {
             map.insert("kind".into(), Value::from("not_leader"));
             map.insert("presented".into(), Value::from(presented.to_string()));
@@ -3370,6 +3375,10 @@ fn decode_error(value: &Value) -> Result<LeafError> {
         "ice_server_conflicts_with_peer" => LeafError::IceServerConflictsWithPeer {
             entry: detail("entry")?,
             peer_rtc_addr: detail("peer_rtc_addr")?,
+        },
+        "announcement_too_large" => LeafError::AnnouncementTooLarge {
+            bytes: u64_field(value, "bytes")? as usize,
+            limit: u64_field(value, "limit")? as usize,
         },
         other => {
             return Err(LeafError::ControlPlane(format!(
@@ -3576,6 +3585,10 @@ mod tests {
             LeafError::Rpc(RpcError::SessionLost),
             LeafError::Rpc(RpcError::LeaderLost { generation: 42 }),
             LeafError::Rpc(RpcError::Malformed("bad frame".into())),
+            LeafError::AnnouncementTooLarge {
+                bytes: 20_000,
+                limit: 8_088,
+            },
         ] {
             let body = ProxyBody::Failed {
                 correlation: 1,

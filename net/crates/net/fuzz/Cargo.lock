@@ -1137,6 +1137,7 @@ dependencies = [
  "bytes",
  "libfuzzer-sys",
  "net-mesh",
+ "net-mesh-wire",
  "postcard",
 ]
 

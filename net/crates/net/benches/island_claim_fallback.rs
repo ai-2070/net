@@ -168,6 +168,7 @@ fn seed_host(node: &Arc<MeshNode>, signer: &EntityKeypair) {
             allowed_groups: Vec::new(),
             metadata: BTreeMap::new(),
             owner: None,
+            incomplete: false,
         },
     )
     .expect("sign host capability");

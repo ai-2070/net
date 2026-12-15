@@ -111,6 +111,27 @@ pub enum LeafError {
         /// This connection's peer RTC endpoint, as announced.
         peer_rtc_addr: String,
     },
+    /// The capability announcement is over a bound no receiver would
+    /// carry it past. Nothing was sent.
+    ///
+    /// Two places raise it (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`):
+    ///
+    /// - **the whole-set document** ([`crate::announce::build_announcement`],
+    ///   [`crate::node::LeafNode::announce_to_peer`]) over one packet,
+    ///   [`MAX_ANNOUNCEMENT_WIRE_BYTES`](crate::announce::MAX_ANNOUNCEMENT_WIRE_BYTES)
+    ///   — a `0x0C00` announcement is never fragmented (gap 1, slice 0).
+    ///   [`crate::node::LeafNode::announce_capabilities`] does not
+    ///   raise this one: it sends such a set as capability parts and
+    ///   leaves the whole-set copy out;
+    /// - **the parts form** ([`crate::cap_parts::check_announceable`]):
+    ///   one entry over what a native receiver buffers, an id over 255
+    ///   bytes, or bodies over a native receiver's per-origin budget.
+    AnnouncementTooLarge {
+        /// The offending size in bytes.
+        bytes: usize,
+        /// The bound it is over.
+        limit: usize,
+    },
 }
 
 /// Why an RTC attempt did not produce a DataChannel.
@@ -293,6 +314,13 @@ impl fmt::Display for LeafError {
                  Omit iceServers to use the STUN endpoint the anchor announces (the \
                  stun_addr field of GET /rtc/anchor), or name a STUN server that is not \
                  this peer"
+            ),
+            Self::AnnouncementTooLarge { bytes, limit } => write!(
+                f,
+                "announcement too large: {bytes} bytes against a bound of {limit} (a \
+                 whole-set announcement must fit one packet; as capability parts, one entry \
+                 must fit what a native receiver buffers; announce fewer or shorter \
+                 capabilities). Nothing was sent"
             ),
         }
     }

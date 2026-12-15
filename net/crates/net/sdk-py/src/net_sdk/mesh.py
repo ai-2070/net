@@ -33,6 +33,8 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable, List, Literal, Optional, TypedDict
 
+from net_sdk.capability import CapabilitySnapshot
+
 # The PyO3 module is `_net`; binding classes and exceptions come from it.
 # `BackpressureError`, `NotConnectedError` and `SessionSupersededError`
 # are `PyException` subclasses defined via `pyo3::create_exception!` —
@@ -171,6 +173,7 @@ class MeshNode:
         noise_static_key: Optional[bytes] = None,
         enable_sensing: Optional[bool] = None,
         sensing_incarnation_path: Optional[str] = None,
+        capability_parts: Optional[bool] = None,
     ) -> None:
         """Construct a mesh node. Every keyword is forwarded unchanged to
         the native ``NetMesh`` constructor, which validates it.
@@ -199,6 +202,10 @@ class MeshNode:
         - ``sensing_incarnation_path``: the file holding this node's sensing
           boot counter, persisted before the node exists. Required, with
           ``identity_seed``, for ``net.sensing_provide``.
+        - ``capability_parts``: announce this node's capabilities as signed
+          entry parts, so a set larger than one packet can be published.
+          ``None`` = the native default (on since the transition release;
+          ``False`` restores the one-packet announcement).
 
         ``tests/test_sdk_mesh_ctor_parity.py`` (in the binding's test
         suite) fails if this signature drifts from the native one.
@@ -231,6 +238,7 @@ class MeshNode:
             noise_static_key=noise_static_key,
             enable_sensing=enable_sensing,
             sensing_incarnation_path=sensing_incarnation_path,
+            capability_parts=capability_parts,
         )
 
     def serve_subnet_exported(
@@ -803,8 +811,26 @@ class MeshNode:
         """Announce this node's capabilities to connected peers.
 
         Also self-indexes, so :meth:`find_nodes` can match this node.
+        A set over a budget raises ``net.CapabilityAnnounceRefused`` (a
+        ``RuntimeError``); ``net.announce_refusal_kind(str(e))`` names
+        the budget. Nothing was changed.
         """
         self._native.announce_capabilities(caps)
+
+    def capabilities_of(self, node_id: int) -> Optional[CapabilitySnapshot]:
+        """``node_id``'s capability set as this node has discovered it,
+        with its ``complete`` flag, or ``None`` when nothing is known of
+        it. ``complete`` is False only for a peer announcing as
+        capability parts whose current era has not fully arrived: pass it
+        to :func:`net_sdk.capability.evaluate_predicate_partial` so a
+        negated predicate waits for completeness."""
+        raw = self._native.capabilities_of(node_id)
+        return None if raw is None else CapabilitySnapshot.from_dict(raw)
+
+    def find_capabilities(self, filter: dict) -> List[CapabilitySnapshot]:
+        """:meth:`find_nodes`, each match with its
+        :meth:`capabilities_of` snapshot."""
+        return [CapabilitySnapshot.from_dict(raw) for raw in self._native.find_capabilities(filter)]
 
     def find_nodes(self, filter: dict) -> List[int]:
         """Node ids whose latest announcement matches ``filter``.
@@ -1181,6 +1207,15 @@ class AsyncMeshNode:
 
     async def announce_capabilities(self, caps: dict) -> None:
         await self._native.announce_capabilities(caps)
+
+    def capabilities_of(self, node_id: int) -> Optional[CapabilitySnapshot]:
+        """:meth:`MeshNode.capabilities_of`."""
+        raw = self._native.capabilities_of(node_id)
+        return None if raw is None else CapabilitySnapshot.from_dict(raw)
+
+    def find_capabilities(self, filter: dict) -> List[CapabilitySnapshot]:
+        """:meth:`MeshNode.find_capabilities`."""
+        return [CapabilitySnapshot.from_dict(raw) for raw in self._native.find_capabilities(filter)]
 
     def find_nodes(self, filter: dict) -> List[int]:
         return self._native.find_nodes(filter)

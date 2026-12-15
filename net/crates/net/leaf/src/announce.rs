@@ -47,13 +47,25 @@
 //! announcement to each anchor it holds a session with, anchors
 //! flood it, and receivers install `route(leaf) = via sender`. A
 //! leaf never re-floods what it receives.
+//!
+//! # Capability parts (slice 7 of the parts design)
+//!
+//! The whole-set document above is now the transition release's
+//! *legacy copy*. The leaf announces as signed capability parts
+//! ([`crate::cap_parts`], `LeafNode::announce_capabilities`), built,
+//! signed per part and verified with `net-mesh-wire`'s shared codec,
+//! receiver and emitter — not by a second writer here — and sends this
+//! document beside them only while it fits one packet. The
+//! [`AnnouncementStore`] answers for both forms, one view per origin.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
+use crate::cap_parts::{PartsChange, PartsStore, MAX_ORIGINS};
 use crate::error::{LeafError, Result};
 use crate::identity::{hex_lower, unhex, verify_entity_signature, LeafIdentity};
+use net_wire::cap_part::{Now, Part, PartVerdict};
 
 /// Subprotocol id for capability announcements.
 ///
@@ -87,6 +99,36 @@ pub const TAG_FRAGMENT_REASSEMBLY: &str = "net.stream.fragment_reassembly@1";
 /// Default announcement TTL, in seconds. The same 300 the core's
 /// fixtures pin.
 pub const DEFAULT_TTL_SECS: u32 = 300;
+
+/// Room a native forwarder needs beyond the origin's signed bytes: the
+/// `"hop_count":N,` field it adds. The core's
+/// `behavior::capability::ANNOUNCEMENT_FORWARD_HEADROOM`.
+pub const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
+
+/// The largest signed announcement this leaf builds or sends: one
+/// unfragmented event, less [`ANNOUNCEMENT_FORWARD_HEADROOM`]. The
+/// core's `behavior::capability::MAX_ANNOUNCEMENT_WIRE_BYTES`, the
+/// bound every native producer announces under.
+///
+/// The leaf's own `0x0C00` send is reliable and would fragment past
+/// this transparently, and the anchor would reassemble and fold it,
+/// but no native peer beyond the anchor could ever receive it
+/// (gap 1 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). So
+/// it is refused here, typed, before anything is sent.
+pub const MAX_ANNOUNCEMENT_WIRE_BYTES: usize =
+    net_wire::protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
+
+/// `Ok` when a signed announcement of `len` bytes fits one packet,
+/// [`LeafError::AnnouncementTooLarge`] otherwise.
+pub fn check_announcement_size(len: usize) -> Result<()> {
+    if len > MAX_ANNOUNCEMENT_WIRE_BYTES {
+        return Err(LeafError::AnnouncementTooLarge {
+            bytes: len,
+            limit: MAX_ANNOUNCEMENT_WIRE_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Nanoseconds in a second.
 ///
@@ -126,6 +168,21 @@ pub struct VerifiedAnnouncement {
     pub timestamp_ns: u64,
     /// Announcement TTL in seconds.
     pub ttl_secs: u32,
+    /// Whether everything the origin announced is held (§5 of the parts
+    /// design). Always `true` for a whole-set `0x0C00` announcement; for
+    /// an origin that announces as parts, whether every part of its era
+    /// up to its latest revision has arrived. A `false` origin is a
+    /// node with fewer known capabilities so far, not a broken one.
+    pub complete: bool,
+    /// The ids of the origin's `tool` entries, sorted — the tools of an
+    /// origin that announces as parts, whose positional
+    /// `software.tool.<i>.*` tags the leaf does not derive. Empty for a
+    /// whole-set announcement, whose tools ride those tags in
+    /// [`Self::capabilities`].
+    pub tools: Vec<String>,
+    /// The origin's metadata (`capabilities.metadata` of a whole-set
+    /// announcement; the `meta` entries of a parts origin).
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl VerifiedAnnouncement {
@@ -219,6 +276,20 @@ impl VerifiedAnnouncement {
                 .map_or(Value::Null, |k| Value::String(hex_lower(&k))),
         );
         obj.insert("version".into(), Value::String(self.version.to_string()));
+        obj.insert("complete".into(), Value::Bool(self.complete));
+        obj.insert(
+            "tools".into(),
+            Value::Array(self.tools.iter().cloned().map(Value::String).collect()),
+        );
+        obj.insert(
+            "metadata".into(),
+            Value::Object(
+                self.metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect(),
+            ),
+        );
         Value::Object(obj).to_string()
     }
 }
@@ -231,6 +302,9 @@ impl VerifiedAnnouncement {
 /// what makes the signature reproducible across processes (the
 /// core's `CapabilitySet` holds them in a `HashSet` and sorts on the
 /// way out for exactly this reason).
+///
+/// Refused with [`LeafError::AnnouncementTooLarge`] when the signed
+/// document is over [`MAX_ANNOUNCEMENT_WIRE_BYTES`].
 pub fn build_announcement(
     identity: &LeafIdentity,
     capabilities: &[String],
@@ -238,12 +312,7 @@ pub fn build_announcement(
     timestamp_ns: u64,
     ttl_secs: u32,
 ) -> Result<Vec<u8>> {
-    let mut tags: Vec<String> = capabilities.to_vec();
-    tags.push(TAG_LEAF.to_string());
-    tags.push(TAG_TRANSPORT_RTC.to_string());
-    tags.push(TAG_FRAGMENT_REASSEMBLY.to_string());
-    tags.sort_unstable();
-    tags.dedup();
+    let tags = announced_tags(capabilities);
 
     let body = announcement_body(
         identity.node_id(),
@@ -270,8 +339,25 @@ pub fn build_announcement(
             signed.insert("signature".into(), Value::String(hex_lower(&signature)));
         }
     }
-    serde_json::to_vec(&Value::Object(signed))
-        .map_err(|e| LeafError::Identity(format!("announcement encode: {e}")))
+    let bytes = serde_json::to_vec(&Value::Object(signed))
+        .map_err(|e| LeafError::Identity(format!("announcement encode: {e}")))?;
+    check_announcement_size(bytes.len())?;
+    Ok(bytes)
+}
+
+/// The tags a leaf announces for `capabilities`: the application's
+/// tags plus [`TAG_LEAF`], [`TAG_TRANSPORT_RTC`] and
+/// [`TAG_FRAGMENT_REASSEMBLY`], sorted and de-duplicated. One list for
+/// both forms — the whole-set document and the parts' entries — so the
+/// transition's two copies never disagree.
+pub fn announced_tags(capabilities: &[String]) -> Vec<String> {
+    let mut tags: Vec<String> = capabilities.to_vec();
+    tags.push(TAG_LEAF.to_string());
+    tags.push(TAG_TRANSPORT_RTC.to_string());
+    tags.push(TAG_FRAGMENT_REASSEMBLY.to_string());
+    tags.sort_unstable();
+    tags.dedup();
+    tags
 }
 
 /// The signed fields of a leaf's announcement, in the core's
@@ -447,6 +533,17 @@ pub fn verify_announcement(bytes: &[u8]) -> Result<VerifiedAnnouncement> {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0),
+        complete: true,
+        tools: Vec::new(),
+        metadata: document
+            .pointer("/capabilities/metadata")
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -455,9 +552,18 @@ pub fn verify_announcement(bytes: &[u8]) -> Result<VerifiedAnnouncement> {
 /// This is the leaf's half of `query`: the control plane answers
 /// from the mesh, and this answers from what the dispatcher actually
 /// ingested and verified. A leaf never re-floods these.
+///
+/// **Two sources, one view per origin** (slice 7 of the parts design):
+/// whole-set `0x0C00` announcements, newest-wins per node, and the
+/// per-entry [`PartsStore`] for origins that announce as signed parts.
+/// An origin whose parts are held is answered from its entries; its
+/// `0x0C00` copies are then not applied (decision 11), and the last
+/// whole-set record it had still answers until its `node` entry lands.
+/// At most [`MAX_ORIGINS`] origins are held, both sources together.
 #[derive(Debug, Default)]
 pub struct AnnouncementStore {
     by_node: BTreeMap<u64, VerifiedAnnouncement>,
+    parts: PartsStore,
 }
 
 impl AnnouncementStore {
@@ -467,17 +573,97 @@ impl AnnouncementStore {
     }
 
     /// Ingest a verified announcement. Older versions for a node are
-    /// refused, matching the fold's generation rule.
+    /// refused, matching the fold's generation rule; so is any whole-set
+    /// announcement of an origin that speaks parts (decision 11), and a
+    /// new origin past [`MAX_ORIGINS`].
     ///
     /// Returns whether the store changed.
     pub fn ingest(&mut self, announcement: VerifiedAnnouncement) -> bool {
+        if self.parts.speaks_parts(announcement.node_id) {
+            return false;
+        }
         match self.by_node.get(&announcement.node_id) {
             Some(existing) if existing.version >= announcement.version => false,
-            _ => {
+            Some(_) => {
+                self.by_node.insert(announcement.node_id, announcement);
+                true
+            }
+            None => {
+                if !self.admits_new_origin() {
+                    return false;
+                }
                 self.by_node.insert(announcement.node_id, announcement);
                 true
             }
         }
+    }
+
+    /// How many distinct origins are held, both sources together.
+    fn origin_count(&self) -> usize {
+        self.by_node.len()
+            + self
+                .parts
+                .origins()
+                .filter(|o| !self.by_node.contains_key(o))
+                .count()
+    }
+
+    /// Whether a new origin fits under [`MAX_ORIGINS`], after expired
+    /// whole-set records make room.
+    fn admits_new_origin(&mut self) -> bool {
+        if self.origin_count() < MAX_ORIGINS {
+            return true;
+        }
+        let now = crate::clock::now_unix_nanos();
+        self.by_node.retain(|_, a| a.is_fresh_at_nanos(now));
+        self.origin_count() < MAX_ORIGINS
+    }
+
+    /// Take in one VERIFIED capability part of `origin`, delivered by
+    /// session peer `peer` ([`crate::cap_parts::verify_part`] checked
+    /// it). Entry changes and completeness changes are appended to
+    /// `changes`. `None` when the part was not taken to the receiver at
+    /// all (another scope, or a new origin past [`MAX_ORIGINS`]).
+    pub fn ingest_part(
+        &mut self,
+        peer: u64,
+        origin: u64,
+        part: &Part<'_>,
+        now: Now,
+        changes: &mut Vec<PartsChange>,
+    ) -> Option<PartVerdict> {
+        let known = self.parts.speaks_parts(origin) || self.by_node.contains_key(&origin);
+        let admit = known || self.admits_new_origin();
+        self.parts.ingest(peer, origin, part, now, admit, changes)
+    }
+
+    /// The per-entry half.
+    pub fn parts(&self) -> &PartsStore {
+        &self.parts
+    }
+
+    /// The per-entry half, mutably (housekeeping and repair).
+    pub fn parts_mut(&mut self) -> &mut PartsStore {
+        &mut self.parts
+    }
+
+    /// The record that answers for `node`, fresh or not: its parts view
+    /// once its `node` entry landed, else its whole-set announcement.
+    fn effective(&self, node: u64) -> Option<&VerifiedAnnouncement> {
+        self.parts
+            .announcement(node)
+            .or_else(|| self.by_node.get(&node))
+    }
+
+    /// Every origin's answering record, fresh or not, by node id.
+    fn records(&self) -> impl Iterator<Item = &VerifiedAnnouncement> + '_ {
+        let origins: std::collections::BTreeSet<u64> = self
+            .by_node
+            .keys()
+            .copied()
+            .chain(self.parts.origins())
+            .collect();
+        origins.into_iter().filter_map(|node| self.effective(node))
     }
 
     /// Every node whose announcement carries `capability` as a tag
@@ -509,8 +695,7 @@ impl AnnouncementStore {
         capability: &str,
         now_unix_nanos: u64,
     ) -> Vec<&VerifiedAnnouncement> {
-        self.by_node
-            .values()
+        self.records()
             .filter(|a| {
                 a.is_fresh_at_nanos(now_unix_nanos)
                     && a.capabilities.iter().any(|c| c == capability)
@@ -531,8 +716,7 @@ impl AnnouncementStore {
     /// nanosecond reading — the authority lookup with its expiry
     /// boundary made addressable.
     pub fn get_at_nanos(&self, node: u64, now_unix_nanos: u64) -> Option<&VerifiedAnnouncement> {
-        self.by_node
-            .get(&node)
+        self.effective(node)
             .filter(|a| a.is_fresh_at_nanos(now_unix_nanos))
     }
 
@@ -540,7 +724,7 @@ impl AnnouncementStore {
     /// version comparison `ingest` makes, which must not let an
     /// expired record be replaced by an OLDER one.
     pub fn get_including_expired(&self, node: u64) -> Option<&VerifiedAnnouncement> {
-        self.by_node.get(&node)
+        self.effective(node)
     }
 
     /// The full node id whose low 32 bits are `routing_id`, from a
@@ -576,7 +760,7 @@ impl AnnouncementStore {
     /// natively.
     pub fn resolve_routing_id_at_nanos(&self, routing_id: u32, now_unix_nanos: u64) -> Option<u64> {
         let mut found = None;
-        for node in self.by_node.values().filter_map(|a| {
+        for node in self.records().filter_map(|a| {
             a.is_fresh_at_nanos(now_unix_nanos)
                 .then_some(a.node_id)
                 .filter(|id| *id as u32 == routing_id)
@@ -588,14 +772,15 @@ impl AnnouncementStore {
         found
     }
 
-    /// How many announcements are held.
+    /// How many origins have an answering record (a whole-set
+    /// announcement, or a parts origin whose `node` entry landed).
     pub fn len(&self) -> usize {
-        self.by_node.len()
+        self.records().count()
     }
 
-    /// Whether the store is empty.
+    /// Whether no origin has an answering record.
     pub fn is_empty(&self) -> bool {
-        self.by_node.is_empty()
+        self.len() == 0
     }
 
     /// A JSON array of the matches, the shape `query` resolves to.
@@ -684,6 +869,9 @@ mod tests {
             version: 1,
             timestamp_ns: issued_unix_secs * NANOS_PER_SEC,
             ttl_secs: DEFAULT_TTL_SECS,
+            complete: true,
+            tools: Vec::new(),
+            metadata: BTreeMap::new(),
         }
     }
 

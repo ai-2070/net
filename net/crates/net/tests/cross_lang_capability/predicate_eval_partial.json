@@ -1,0 +1,379 @@
+{
+  "description": "Cross-binding pin for `Predicate::evaluate_partial(ctx, complete)` — three-valued (Kleene) evaluation over a capability set that may be only partly known (capability parts, decision 2 of docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md). Each case carries a `wire` predicate, a `tags` + `metadata` context, the snapshot's `complete` flag and the expected verdict: \"true\", \"false\" or \"unknown\". Rules: a leaf that holds is true; a leaf that does not hold is false on a complete set and unknown on an incomplete one (whatever the reason it fails, including a present tag whose value fails the test); not swaps true and false and keeps unknown; and is false if any child is false, else unknown if any is unknown, else true (so an empty and is true); or is true if any child is true, else unknown if any is unknown, else false (so an empty or is false). A query admits only \"true\". On a complete set the verdict is exactly the two-valued `evaluate`'s. Bindings parse the predicate, evaluate against the context with the flag, and assert the verdict. See README.md.",
+  "abi_version_expected": 1,
+  "cases": [
+    {
+      "name": "leaf_hit_on_incomplete_is_true",
+      "summary": "A positive leaf matches the moment its entry has landed, complete or not.",
+      "wire": {
+        "nodes": [{ "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } }],
+        "root_idx": 0
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": {},
+      "complete": false,
+      "expected": "true"
+    },
+    {
+      "name": "leaf_miss_on_incomplete_is_unknown",
+      "summary": "A miss on an incomplete set is not evidence of absence.",
+      "wire": {
+        "nodes": [{ "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } }],
+        "root_idx": 0
+      },
+      "tags": ["hardware.cpu_cores=8"],
+      "metadata": {},
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "leaf_miss_on_complete_is_false",
+      "summary": "The same miss on a complete set is false.",
+      "wire": {
+        "nodes": [{ "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } }],
+        "root_idx": 0
+      },
+      "tags": ["hardware.cpu_cores=8"],
+      "metadata": {},
+      "complete": true,
+      "expected": "false"
+    },
+    {
+      "name": "present_tag_failing_a_value_test_on_incomplete_is_unknown",
+      "summary": "The rule is per leaf result, not per presence: a present tag whose value fails the test is still a leaf that does not hold, so on an incomplete set it is unknown.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 64.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=32"],
+      "metadata": {},
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "present_tag_failing_a_value_test_on_complete_is_false",
+      "summary": "The same value test on a complete set is false.",
+      "wire": {
+        "nodes": [
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 64.0
+          }
+        ],
+        "root_idx": 0
+      },
+      "tags": ["hardware.memory_gb=32"],
+      "metadata": {},
+      "complete": true,
+      "expected": "false"
+    },
+    {
+      "name": "metadata_mismatch_on_incomplete_is_unknown",
+      "summary": "A metadata value that differs is a leaf that does not hold: unknown on an incomplete set.",
+      "wire": {
+        "nodes": [{ "kind": "metadata_equals", "key": "role", "value": "worker" }],
+        "root_idx": 0
+      },
+      "tags": [],
+      "metadata": { "role": "gateway" },
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "negated_absent_entry_on_incomplete_is_unknown",
+      "summary": "The slice-3 witness: with `decommissioning` not arrived and the origin incomplete, not(metadata_equals(decommissioning, true)) does not match.",
+      "wire": {
+        "nodes": [
+          { "kind": "metadata_equals", "key": "decommissioning", "value": "true" },
+          { "kind": "not", "child": 0 }
+        ],
+        "root_idx": 1
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": { "role": "worker" },
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "negated_absent_entry_on_complete_is_true",
+      "summary": "Once the origin is complete with the key absent, the negation matches.",
+      "wire": {
+        "nodes": [
+          { "kind": "metadata_equals", "key": "decommissioning", "value": "true" },
+          { "kind": "not", "child": 0 }
+        ],
+        "root_idx": 1
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": { "role": "worker" },
+      "complete": true,
+      "expected": "true"
+    },
+    {
+      "name": "negated_present_entry_on_incomplete_is_false",
+      "summary": "A present entry is evidence either way: not(exists gpu) with the gpu tag landed is false even on an incomplete set.",
+      "wire": {
+        "nodes": [
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          { "kind": "not", "child": 0 }
+        ],
+        "root_idx": 1
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": {},
+      "complete": false,
+      "expected": "false"
+    },
+    {
+      "name": "double_negation_on_incomplete_stays_unknown",
+      "summary": "not(not(unknown)) is unknown.",
+      "wire": {
+        "nodes": [
+          { "kind": "metadata_exists", "key": "decommissioning" },
+          { "kind": "not", "child": 0 },
+          { "kind": "not", "child": 1 }
+        ],
+        "root_idx": 2
+      },
+      "tags": [],
+      "metadata": {},
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "and_with_an_unknown_child_is_unknown",
+      "summary": "and(true, unknown) is unknown: the query waits for completeness.",
+      "wire": {
+        "nodes": [
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          { "kind": "metadata_exists", "key": "decommissioning" },
+          { "kind": "not", "child": 1 },
+          { "kind": "and", "children": [0, 2] }
+        ],
+        "root_idx": 3
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": { "role": "worker" },
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "and_with_a_false_child_is_false_even_past_an_unknown",
+      "summary": "False dominates and: and(unknown, false) is false whatever the order.",
+      "wire": {
+        "nodes": [
+          { "kind": "metadata_exists", "key": "decommissioning" },
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          { "kind": "not", "child": 1 },
+          { "kind": "and", "children": [0, 2] }
+        ],
+        "root_idx": 3
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": {},
+      "complete": false,
+      "expected": "false"
+    },
+    {
+      "name": "and_of_hits_on_incomplete_is_true",
+      "summary": "A conjunction of landed entries matches before the set is complete (rule 4).",
+      "wire": {
+        "nodes": [
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          { "kind": "metadata_equals", "key": "role", "value": "worker" },
+          { "kind": "and", "children": [0, 1] }
+        ],
+        "root_idx": 2
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": { "role": "worker" },
+      "complete": false,
+      "expected": "true"
+    },
+    {
+      "name": "or_with_a_true_child_is_true_even_past_an_unknown",
+      "summary": "True dominates or: or(unknown, true) is true.",
+      "wire": {
+        "nodes": [
+          { "kind": "metadata_exists", "key": "decommissioning" },
+          { "kind": "metadata_equals", "key": "role", "value": "worker" },
+          { "kind": "or", "children": [0, 1] }
+        ],
+        "root_idx": 2
+      },
+      "tags": [],
+      "metadata": { "role": "worker" },
+      "complete": false,
+      "expected": "true"
+    },
+    {
+      "name": "or_of_unknown_and_false_is_unknown",
+      "summary": "or(unknown, false) is unknown.",
+      "wire": {
+        "nodes": [
+          { "kind": "metadata_exists", "key": "decommissioning" },
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          { "kind": "not", "child": 1 },
+          { "kind": "or", "children": [0, 2] }
+        ],
+        "root_idx": 3
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": {},
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "or_of_unknown_and_false_on_complete_is_false",
+      "summary": "The same disjunction on a complete set is two-valued: false.",
+      "wire": {
+        "nodes": [
+          { "kind": "metadata_exists", "key": "decommissioning" },
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          { "kind": "not", "child": 1 },
+          { "kind": "or", "children": [0, 2] }
+        ],
+        "root_idx": 3
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": {},
+      "complete": true,
+      "expected": "false"
+    },
+    {
+      "name": "negated_conjunction_with_an_unknown_child_is_unknown",
+      "summary": "not(and(true, unknown)) is unknown.",
+      "wire": {
+        "nodes": [
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          { "kind": "metadata_exists", "key": "decommissioning" },
+          { "kind": "and", "children": [0, 1] },
+          { "kind": "not", "child": 2 }
+        ],
+        "root_idx": 3
+      },
+      "tags": ["hardware.gpu"],
+      "metadata": {},
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "empty_and_on_incomplete_is_true",
+      "summary": "An empty and has no child to refute it: true, complete or not.",
+      "wire": {
+        "nodes": [{ "kind": "and", "children": [] }],
+        "root_idx": 0
+      },
+      "tags": [],
+      "metadata": {},
+      "complete": false,
+      "expected": "true"
+    },
+    {
+      "name": "empty_or_on_incomplete_is_false",
+      "summary": "An empty or has no child to prove it: false, not unknown, complete or not.",
+      "wire": {
+        "nodes": [{ "kind": "or", "children": [] }],
+        "root_idx": 0
+      },
+      "tags": [],
+      "metadata": {},
+      "complete": false,
+      "expected": "false"
+    },
+    {
+      "name": "real_world_placement_on_incomplete_waits",
+      "summary": "(gpu OR >=64GB) AND intent AND NOT decommissioning AND python>=3.10, every positive clause landed, decommissioning not arrived, incomplete: unknown, so the node is not placed yet.",
+      "wire": {
+        "nodes": [
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 64.0
+          },
+          { "kind": "or", "children": [0, 1] },
+          { "kind": "metadata_equals", "key": "intent", "value": "ml-training" },
+          { "kind": "metadata_equals", "key": "decommissioning", "value": "true" },
+          { "kind": "not", "child": 4 },
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "python" },
+            "version": "3.10.0"
+          },
+          { "kind": "and", "children": [2, 3, 5, 6] }
+        ],
+        "root_idx": 7
+      },
+      "tags": ["hardware.gpu", "hardware.memory_gb=128", "software.python=3.11.4"],
+      "metadata": { "intent": "ml-training" },
+      "complete": false,
+      "expected": "unknown"
+    },
+    {
+      "name": "real_world_placement_on_complete_matches",
+      "summary": "The same node once complete: true.",
+      "wire": {
+        "nodes": [
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 64.0
+          },
+          { "kind": "or", "children": [0, 1] },
+          { "kind": "metadata_equals", "key": "intent", "value": "ml-training" },
+          { "kind": "metadata_equals", "key": "decommissioning", "value": "true" },
+          { "kind": "not", "child": 4 },
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "python" },
+            "version": "3.10.0"
+          },
+          { "kind": "and", "children": [2, 3, 5, 6] }
+        ],
+        "root_idx": 7
+      },
+      "tags": ["hardware.gpu", "hardware.memory_gb=128", "software.python=3.11.4"],
+      "metadata": { "intent": "ml-training" },
+      "complete": true,
+      "expected": "true"
+    },
+    {
+      "name": "real_world_placement_on_incomplete_refuted_by_a_landed_entry",
+      "summary": "An incomplete node whose landed decommissioning entry refutes the conjunction is false, not unknown.",
+      "wire": {
+        "nodes": [
+          { "kind": "exists", "key": { "axis": "hardware", "key": "gpu" } },
+          {
+            "kind": "numeric_at_least",
+            "key": { "axis": "hardware", "key": "memory_gb" },
+            "threshold": 64.0
+          },
+          { "kind": "or", "children": [0, 1] },
+          { "kind": "metadata_equals", "key": "intent", "value": "ml-training" },
+          { "kind": "metadata_equals", "key": "decommissioning", "value": "true" },
+          { "kind": "not", "child": 4 },
+          {
+            "kind": "semver_at_least",
+            "key": { "axis": "software", "key": "python" },
+            "version": "3.10.0"
+          },
+          { "kind": "and", "children": [2, 3, 5, 6] }
+        ],
+        "root_idx": 7
+      },
+      "tags": ["hardware.memory_gb=128"],
+      "metadata": { "intent": "ml-training", "decommissioning": "true" },
+      "complete": false,
+      "expected": "false"
+    }
+  ]
+}

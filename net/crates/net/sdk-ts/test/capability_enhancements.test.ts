@@ -18,8 +18,11 @@ import {
   diffCapabilities,
   emptyCapabilities,
   evaluatePredicate,
+  evaluatePredicatePartial,
+  filterSnapshots,
   p,
   placementFilterFromFn,
+  snapshotMatches,
   predicateFromRpcHeader,
   predicateFromWire,
   predicateToRpcHeader,
@@ -51,6 +54,10 @@ const DIFF_FIXTURE = resolve(
 const EVAL_FIXTURE = resolve(
   __dirname,
   '../../tests/cross_lang_capability/predicate_eval.json',
+);
+const EVAL_PARTIAL_FIXTURE = resolve(
+  __dirname,
+  '../../tests/cross_lang_capability/predicate_eval_partial.json',
 );
 
 function loadJson<T>(path: string, label: string): T {
@@ -153,6 +160,55 @@ describe('predicate evaluation (cross-binding fixture)', () => {
       expect(got).toBe(c.expected);
     });
   }
+});
+
+interface EvalPartialCase {
+  name: string;
+  summary: string;
+  wire: PredicateWire;
+  tags: string[];
+  metadata: Record<string, string>;
+  complete: boolean;
+  expected: 'true' | 'false' | 'unknown';
+}
+
+// Capability parts, slice 6: three-valued evaluation agrees with the
+// substrate's `Predicate::evaluate_partial` on every shared case, and on a
+// complete set equals two-valued evaluation.
+describe('three-valued predicate evaluation (cross-binding fixture)', () => {
+  const fx = loadJson<{ cases: EvalPartialCase[] }>(
+    EVAL_PARTIAL_FIXTURE,
+    'predicate eval partial',
+  );
+
+  it('covers all three verdicts', () => {
+    const verdicts = new Set(fx.cases.map((c) => c.expected));
+    expect([...verdicts].sort()).toEqual(['false', 'true', 'unknown']);
+  });
+
+  for (const c of fx.cases) {
+    it(`evaluates ${c.name}`, () => {
+      const pred = predicateFromWire(c.wire);
+      const got = evaluatePredicatePartial(pred, c.tags, c.metadata, c.complete);
+      expect(got).toBe(c.expected);
+      if (c.complete) {
+        expect(got === 'true').toBe(evaluatePredicate(pred, c.tags, c.metadata));
+      }
+      const snapshot = { nodeId: 7n, tags: c.tags, metadata: c.metadata, complete: c.complete };
+      expect(snapshotMatches(pred, snapshot)).toBe(c.expected === 'true');
+    });
+  }
+
+  it('a peer with no snapshot is never a candidate (the eligibility floor)', () => {
+    const notDecommissioning = p.not(p.metadataEquals('decommissioning', 'true'));
+    // Two-valued evaluation of an empty set would accept it.
+    expect(evaluatePredicate(notDecommissioning, [], {})).toBe(true);
+    expect(snapshotMatches(notDecommissioning, null)).toBe(false);
+    expect(snapshotMatches(notDecommissioning, undefined)).toBe(false);
+    const whole = { nodeId: 1n, tags: [], metadata: {}, complete: true };
+    const partial = { nodeId: 2n, tags: [], metadata: {}, complete: false };
+    expect(filterSnapshots(notDecommissioning, [whole, partial, null])).toEqual([whole]);
+  });
 });
 
 describe('CapabilitySet.diff (cross-binding fixture)', () => {

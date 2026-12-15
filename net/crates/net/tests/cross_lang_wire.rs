@@ -552,3 +552,497 @@ fn the_leaf_generated_nrpc_frame_round_trips_through_the_production_codec() {
     );
     assert_eq!(RPC_FRAME_BODY_OFFSET, EVENT_META_SIZE + 8);
 }
+
+// ===================================================================
+// Capability announcement parts — slice 1 of
+// `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`.
+//
+// The `capability_part_*.json` vectors are GENERATED here, from the
+// production part codec (`net_wire::cap_part`) and a real Ed25519 key
+// (`EntityKeypair::from_bytes(PART_SEED)`, signatures are deterministic),
+// and pinned three ways:
+//
+// - this file regenerates every vector and asserts it is byte-identical
+//   to the committed repository copy, and verifies every signature with
+//   the production `EntityId::verify_bytes`;
+// - `net_wire::cap_part`'s own unit test decodes and re-encodes each
+//   one from its fields (package copy under `wire/src/test_vectors/`);
+// - the leaf decodes and verifies each one natively and inside wasm
+//   (`leaf/tests/fixture_parity.rs`, `leaf/tests/wasm_leaf.rs`).
+//
+// Regenerating is deliberate, never automatic: run
+// `NET_WRITE_CAPABILITY_PART_VECTORS=1 cargo test --test cross_lang_wire
+// write_capability_part_vectors -- --ignored`, which writes all three
+// copies, and say in the commit why the bytes moved.
+// ===================================================================
+
+use net::adapter::net::behavior::capability::{ModelCapability, ToolCapability};
+use net::adapter::net::{EntityId, EntityKeypair};
+use net_wire::cap_part::{
+    encode_refresh_part, pack_records, EntryKind, EntryRecord, NotHeld, Part, PartHeader,
+    PartPayload, PartRange, RepairMessage, RevisionId, UnsignedPart, Want,
+};
+
+/// The fixed test key every part vector is signed with.
+const PART_SEED: [u8; 32] = [0x5C; 32];
+/// The vectors' era: a wall-clock millisecond (§4, decision 13).
+const PART_ERA: u64 = 1_765_700_000_123;
+/// The vectors' expiry, unix seconds.
+const PART_EXPIRY: u32 = 1_765_700_300;
+
+/// The vector files, in the order they are generated.
+const PART_VECTOR_FILES: [&str; 6] = [
+    "capability_part_single.json",
+    "capability_part_packed.json",
+    "capability_part_slices.json",
+    "capability_part_tombstone.json",
+    "capability_part_refresh.json",
+    "capability_part_repair.json",
+];
+
+fn part_key() -> EntityKeypair {
+    EntityKeypair::from_bytes(PART_SEED)
+}
+
+/// The canonical form of an entry body: compact JSON with every
+/// object's keys sorted. Bodies are opaque to the wire codec; this is
+/// the form the vectors pin.
+fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).expect("key"),
+                        canonical_json(&map[k.as_str()])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => serde_json::to_string(other).expect("scalar"),
+    }
+}
+
+/// A fixture document as text: two-space indented, keys sorted, one
+/// trailing newline. Spelled out rather than `to_string_pretty`, whose
+/// key order depends on whether some crate in the graph turned on
+/// `serde_json/preserve_order`.
+fn fixture_text(v: &Value) -> String {
+    fn write(v: &Value, indent: usize, out: &mut String) {
+        let pad = "  ".repeat(indent + 1);
+        let close = "  ".repeat(indent);
+        match v {
+            Value::Object(map) if !map.is_empty() => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push_str("{\n");
+                for (i, k) in keys.iter().enumerate() {
+                    out.push_str(&pad);
+                    out.push_str(&serde_json::to_string(k).expect("key"));
+                    out.push_str(": ");
+                    write(&map[k.as_str()], indent + 1, out);
+                    if i + 1 < keys.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&close);
+                out.push('}');
+            }
+            Value::Array(items) if !items.is_empty() => {
+                out.push_str("[\n");
+                for (i, item) in items.iter().enumerate() {
+                    out.push_str(&pad);
+                    write(item, indent + 1, out);
+                    if i + 1 < items.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&close);
+                out.push(']');
+            }
+            other => out.push_str(&serde_json::to_string(other).expect("scalar")),
+        }
+    }
+    let mut out = String::new();
+    write(v, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+/// One body per entry kind (§1), in canonical form.
+fn kind_bodies() -> Vec<(EntryKind, &'static str, String)> {
+    let node = serde_json::json!({
+        "tags": [
+            "hardware.cpu_cores=16",
+            "nat:full-cone",
+            "transport:ack-ranges",
+            "transport:reassembly"
+        ],
+        "noise_pubkey": (0u8..32).collect::<Vec<u8>>(),
+        "reflex_addr": "203.0.113.7:9000",
+        "allowed_nodes": [42]
+    });
+    let mut tool = serde_json::to_value(
+        ToolCapability::new("search_docs", "Search docs").with_input_schema(
+            r#"{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}"#,
+        ),
+    )
+    .expect("tool");
+    tool["metadata"] = serde_json::json!({ "description": "Search the documentation." });
+    let model = serde_json::to_value(ModelCapability::new("llama-3.1-8b", "llama")).expect("model");
+    vec![
+        (EntryKind::NODE, "", canonical_json(&node)),
+        (
+            EntryKind::SERVICE,
+            "acme.search.v1.SearchService",
+            canonical_json(&serde_json::json!({})),
+        ),
+        (EntryKind::TOOL, "search_docs", canonical_json(&tool)),
+        (EntryKind::MODEL, "llama-3.1-8b", canonical_json(&model)),
+        (
+            EntryKind::TAGS,
+            "user",
+            canonical_json(&serde_json::json!({ "tags": ["edge", "gpu-pool-a"] })),
+        ),
+        (
+            EntryKind::META,
+            "region",
+            canonical_json(&serde_json::json!({ "value": "eu-west" })),
+        ),
+    ]
+}
+
+/// A tool whose body needs three slices: a ~2.4 KB input schema.
+fn three_slice_tool_body() -> String {
+    let properties: serde_json::Map<String, Value> = (0..30)
+        .map(|i| {
+            (
+                format!("field_{i:02}"),
+                serde_json::json!({
+                    "type": "string",
+                    "description": format!("Parameter {i} of the call.")
+                }),
+            )
+        })
+        .collect();
+    let schema = canonical_json(&serde_json::json!({ "type": "object", "properties": properties }));
+    let tool = serde_json::to_value(
+        ToolCapability::new("huge_tool", "Huge tool").with_input_schema(schema),
+    )
+    .expect("tool");
+    canonical_json(&tool)
+}
+
+fn part_header(part_number: u16, part_count: u16, revision: u32, hop_count: u8) -> PartHeader {
+    PartHeader {
+        hop_count,
+        entity_id: *part_key().entity_id().as_bytes(),
+        scope: 0,
+        era: PART_ERA,
+        revision,
+        part_number,
+        part_count,
+        expiry: PART_EXPIRY,
+    }
+}
+
+fn sign_part(unsigned: UnsignedPart) -> Vec<u8> {
+    let key = part_key();
+    unsigned.sign_with(|message| key.sign(message).to_bytes())
+}
+
+fn kind_name(kind: EntryKind) -> &'static str {
+    kind.name().expect("a known kind")
+}
+
+/// A part, described by its fields beside its bytes.
+fn describe_part(bytes: &[u8]) -> Value {
+    let part = Part::decode(bytes).expect("the codec decodes what it encoded");
+    let h = part.header;
+    let mut out = serde_json::json!({
+        "header": {
+            "hop_count": h.hop_count,
+            "flags": part.flags(),
+            "scope": h.scope,
+            "era": h.era,
+            "revision": h.revision,
+            "part_number": h.part_number,
+            "part_count": h.part_count,
+            "expiry": h.expiry,
+        },
+        "signing_message_hex": hex(&part.signing_message()),
+        "signature_hex": hex(&part.signature()),
+        "hex": hex(bytes),
+    });
+    match &part.payload {
+        PartPayload::Records(records) => {
+            out["records"] = Value::Array(
+                records
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "kind": kind_name(r.kind),
+                            "kind_code": r.kind.0,
+                            "id": r.id,
+                            "tombstone": r.is_tombstone(),
+                            "body": r.body.map(|b| String::from_utf8(b.to_vec()).expect("utf-8")),
+                            "entry_key_hex": hex(&r.entry_key(h.scope).0),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        PartPayload::Slice { framing, data } => {
+            out["slice"] = serde_json::json!({
+                "entry_key_hex": hex(&framing.entry_key.0),
+                "slice_index": framing.slice_index,
+                "slice_count": framing.slice_count,
+                "entry_len": framing.entry_len,
+                "data_hex": hex(data),
+            });
+        }
+        PartPayload::Refresh => {}
+    }
+    out
+}
+
+fn vector(description: &str, parts: &[Vec<u8>], extra: Value) -> String {
+    let key = part_key();
+    let mut doc = serde_json::json!({
+        "description": description,
+        "signing_key": {
+            "seed_hex": hex(&PART_SEED),
+            "entity_id_hex": hex(key.entity_id().as_bytes()),
+            "node_id": key.node_id().to_string(),
+        },
+        "parts": parts.iter().map(|p| describe_part(p)).collect::<Vec<_>>(),
+    });
+    if let Value::Object(extra) = extra {
+        for (k, v) in extra {
+            doc[k] = v;
+        }
+    }
+    fixture_text(&doc)
+}
+
+/// Every part vector, generated from the codec and the fixed key.
+fn capability_part_vectors() -> Vec<(&'static str, String)> {
+    let bodies = kind_bodies();
+    let record = |i: usize| EntryRecord::upsert(bodies[i].0, bodies[i].1, bodies[i].2.as_bytes());
+
+    // A single-entry part: the node entry, alone, revision 0.
+    let single = pack_records(0, &[record(0)]).expect("pack");
+    let single: Vec<Vec<u8>> = vec![sign_part(
+        single[0].encode(&part_header(0, 1, 0, 0)).expect("encode"),
+    )];
+
+    // A packed part: one record of every kind — and so one body per kind.
+    let all: Vec<EntryRecord<'_>> = (0..bodies.len()).map(record).collect();
+    let packed = pack_records(0, &all).expect("pack");
+    assert_eq!(packed.len(), 1, "the six bodies fit one part");
+    let packed: Vec<Vec<u8>> = vec![sign_part(
+        packed[0].encode(&part_header(0, 1, 0, 0)).expect("encode"),
+    )];
+
+    // A three-slice entry.
+    let huge = three_slice_tool_body();
+    let huge_record = EntryRecord::upsert(EntryKind::TOOL, "huge_tool", huge.as_bytes());
+    let sliced = pack_records(0, &[huge_record]).expect("pack");
+    assert_eq!(sliced.len(), 3, "a three-slice entry");
+    let slices: Vec<Vec<u8>> = sliced
+        .iter()
+        .enumerate()
+        .map(|(i, p)| sign_part(p.encode(&part_header(i as u16, 3, 0, 0)).expect("encode")))
+        .collect();
+
+    // A diff with a tombstone, forwarded twice (hop_count 2 is outside
+    // the signature).
+    let region = canonical_json(&serde_json::json!({ "value": "eu-central" }));
+    let diff = pack_records(
+        0,
+        &[
+            EntryRecord::tombstone(EntryKind::TOOL, "huge_tool"),
+            EntryRecord::upsert(EntryKind::META, "region", region.as_bytes()),
+        ],
+    )
+    .expect("pack");
+    let tombstone: Vec<Vec<u8>> = vec![sign_part(
+        diff[0].encode(&part_header(0, 1, 1, 2)).expect("encode"),
+    )];
+
+    // A refresh of (era, revision 1).
+    let refresh: Vec<Vec<u8>> = vec![sign_part(
+        encode_refresh_part(&PartHeader {
+            expiry: PART_EXPIRY + 300,
+            ..part_header(0, 1, 1, 0)
+        })
+        .expect("encode"),
+    )];
+
+    // Want and NotHeld.
+    let target = RevisionId {
+        origin: part_key().node_id(),
+        scope: 0,
+        era: PART_ERA,
+        revision: 0,
+    };
+    let want = Want::new(target, vec![PartRange::single(0), PartRange::new(2, 5)]).expect("want");
+    let want_bytes = RepairMessage::Want(want.clone()).encode().expect("encode");
+    let not_held = NotHeld {
+        target,
+        held_era: PART_ERA + 60_000,
+        held_revision: 3,
+    };
+    let not_held_bytes = RepairMessage::NotHeld(not_held).encode().expect("encode");
+    let target_json = |t: &RevisionId| {
+        serde_json::json!({
+            "origin": t.origin.to_string(),
+            "scope": t.scope,
+            "era": t.era,
+            "revision": t.revision,
+        })
+    };
+    let repair = fixture_text(&serde_json::json!({
+        "description": "Capability-part repair messages on 0x0C06 (§7): a Want naming part 0 and parts 2..=5 of one (origin, scope, era, revision), and a NotHeld naming what the holder does hold. Little-endian; not signed (they ride an authenticated session). `origin` is the node id, as a decimal string.",
+        "want": {
+            "target": target_json(&want.target),
+            "ranges": want.ranges.iter().map(|r| serde_json::json!([r.first, r.last])).collect::<Vec<_>>(),
+            "hex": hex(&want_bytes),
+        },
+        "not_held": {
+            "target": target_json(&not_held.target),
+            "held_era": not_held.held_era,
+            "held_revision": not_held.held_revision,
+            "hex": hex(&not_held_bytes),
+        },
+    }));
+
+    let huge_key = huge_record.entry_key(0);
+    vec![
+        (
+            PART_VECTOR_FILES[0],
+            vector(
+                "One capability part (0x0C05) carrying one whole entry record: the origin's node entry, era/revision 0, part 0 of 1. Little-endian header; the signature is Ed25519 over \"net.cap.part.v1\" ‖ part[1 .. end−64] by the fixed key in signing_key.",
+                &single,
+                serde_json::json!({}),
+            ),
+        ),
+        (
+            PART_VECTOR_FILES[1],
+            vector(
+                "One part packed with one whole record of every entry kind (node, service, tool, model, tags, meta): the JSON body of each kind, in canonical form (compact, keys sorted). The wire codec does not parse bodies; these pin their bytes.",
+                &packed,
+                serde_json::json!({}),
+            ),
+        ),
+        (
+            PART_VECTOR_FILES[2],
+            vector(
+                "A tool entry too large for one part, carried as three SLICE parts. Every slice but the last carries 1007 bytes; the concatenated slice data is record_hex, one whole entry record, whose entry key (first 8 bytes of BLAKE2s-256(\"net.cap.entry.v1\" ‖ scope u16 LE ‖ kind ‖ id)) is entry_key_hex.",
+                &slices,
+                serde_json::json!({
+                    "record_hex": hex(&huge_record.to_bytes().expect("record")),
+                    "entry_key_hex": hex(&huge_key.0),
+                    "entry_len": huge_record.encoded_len(),
+                }),
+            ),
+        ),
+        (
+            PART_VECTOR_FILES[3],
+            vector(
+                "A diff (revision 1) carrying a tombstone for huge_tool and an upsert of the region meta entry, forwarded twice: hop_count 2 is outside the signed bytes.",
+                &tombstone,
+                serde_json::json!({}),
+            ),
+        ),
+        (
+            PART_VECTOR_FILES[4],
+            vector(
+                "A REFRESH part (§5): no entries, the origin's current (era, revision 1) and that revision's part_count, a new expiry. 121 bytes.",
+                &refresh,
+                serde_json::json!({}),
+            ),
+        ),
+        (PART_VECTOR_FILES[5], repair),
+    ]
+}
+
+/// The committed vectors are exactly what the codec and the fixed key
+/// produce, and every signature verifies with the production verifier.
+#[test]
+fn capability_part_vectors_reproduce_from_the_codec_and_the_fixed_key() {
+    let package = net_wire::test_vectors::CAPABILITY_PART_ALL;
+    for (name, generated) in capability_part_vectors() {
+        let path = format!("tests/cross_lang_wire/{name}");
+        let committed =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        assert_eq!(
+            committed, generated,
+            "{name} no longer matches what the part codec produces; if the format \
+             change is intended, regenerate (see the comment above) and say why"
+        );
+        let (_, packaged) = package
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("{name} is not in net_wire::test_vectors"));
+        assert_eq!(
+            *packaged, committed,
+            "{name}: wire's package copy has drifted"
+        );
+
+        let doc: Value = serde_json::from_str(&committed).expect("json");
+        let Some(parts) = doc["parts"].as_array() else {
+            continue;
+        };
+        let entity = EntityId::from_bytes(
+            unhex(
+                doc["signing_key"]["entity_id_hex"]
+                    .as_str()
+                    .expect("entity"),
+            )
+            .try_into()
+            .expect("32 bytes"),
+        );
+        assert_eq!(
+            entity.node_id().to_string(),
+            doc["signing_key"]["node_id"].as_str().expect("node id")
+        );
+        for described in parts {
+            let bytes = unhex(described["hex"].as_str().expect("hex"));
+            let part = Part::decode(&bytes).expect("decode");
+            assert_eq!(&part.header.entity_id, entity.as_bytes());
+            entity
+                .verify_bytes(&part.signing_message(), &part.signature())
+                .unwrap_or_else(|_| panic!("{name}: a part's signature does not verify"));
+        }
+    }
+}
+
+/// Hand-run only: writes the three copies of every part vector.
+#[test]
+#[ignore = "regenerates committed fixtures; run deliberately"]
+fn write_capability_part_vectors() {
+    if std::env::var_os("NET_WRITE_CAPABILITY_PART_VECTORS").is_none() {
+        return;
+    }
+    for (name, text) in capability_part_vectors() {
+        for dir in [
+            "tests/cross_lang_wire",
+            "wire/src/test_vectors",
+            "leaf/src/test_vectors",
+        ] {
+            std::fs::write(format!("{dir}/{name}"), &text).expect("write");
+        }
+    }
+}

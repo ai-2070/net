@@ -182,6 +182,10 @@ export function createLocalMesh(options: LocalMeshOptions = {}): LocalMesh {
             rtcAddr: null,
             noisePubkey: null,
             version: entry.version.toString(),
+            // An in-process announcement is one whole set.
+            complete: true,
+            tools: [],
+            metadata: {},
           });
         }
         return Promise.resolve(found);

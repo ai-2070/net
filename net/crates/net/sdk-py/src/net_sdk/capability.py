@@ -1285,6 +1285,122 @@ def evaluate_predicate(
 
 
 # ============================================================================
+# Three-valued evaluation — capability parts, slice 6. Mirrors the
+# substrate's ``Predicate::evaluate_partial`` / ``Truth``. A peer announcing
+# as capability parts can be partly known (``complete=False``); on such a
+# set a miss is not evidence of absence, so negation cannot turn a missing
+# entry into a match. Pinned across bindings by
+# ``predicate_eval_partial.json``.
+# ============================================================================
+
+#: A Kleene truth value, the verdict of :func:`evaluate_predicate_partial`.
+#: Mirrors the substrate's ``Truth``. ``"unknown"`` means the predicate does
+#: not hold on what has arrived, but the set is incomplete. A query admits
+#: only ``"true"``.
+Truth = Literal["true", "false", "unknown"]
+
+
+@dataclass(frozen=True)
+class CapabilitySnapshot:
+    """One peer's capability set as the local node has discovered it, with
+    its ``complete`` flag — what ``capabilities_of`` / ``find_capabilities``
+    return. ``tags`` are wire-format strings, sorted. ``complete`` is
+    ``False`` only for a peer announcing as capability parts whose current
+    era has not fully arrived; a whole-set announcement (and the local
+    node's own set) is always complete."""
+
+    node_id: int
+    tags: List[str]
+    metadata: Dict[str, str]
+    complete: bool
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "CapabilitySnapshot":
+        """Build from the binding's ``{"node_id", "tags", "metadata",
+        "complete"}`` dict."""
+        return cls(
+            node_id=int(raw["node_id"]),
+            tags=list(raw["tags"]),
+            metadata=dict(raw["metadata"]),
+            complete=bool(raw["complete"]),
+        )
+
+
+def evaluate_predicate_partial(
+    pred: Predicate,
+    tags: Sequence[str],
+    metadata: Mapping[str, str],
+    complete: bool,
+) -> Truth:
+    """Evaluate a predicate three-valued against a ``(tags, metadata)``
+    context whose set may be only partly known. Mirrors the substrate's
+    ``Predicate::evaluate_partial(ctx, complete)`` exactly:
+
+    - a leaf that holds is ``"true"``; one that does not is ``"false"`` on
+      a complete set and ``"unknown"`` on an incomplete one (whatever the
+      reason it fails, a present tag whose value fails the test included);
+    - ``not`` swaps ``"true"`` and ``"false"`` and keeps ``"unknown"``;
+    - ``and`` is ``"false"`` if any child is, else ``"unknown"`` if any
+      child is, else ``"true"`` (an empty ``and`` is ``"true"``);
+    - ``or`` is ``"true"`` if any child is, else ``"unknown"`` if any child
+      is, else ``"false"`` (an empty ``or`` is ``"false"``).
+
+    On a complete set the verdict is exactly :func:`evaluate_predicate`'s.
+    Pinned across bindings by ``predicate_eval_partial.json``."""
+    if isinstance(pred, _PredAnd):
+        unknown = False
+        for child in pred.children:
+            t = evaluate_predicate_partial(child, tags, metadata, complete)
+            if t == "false":
+                return "false"
+            if t == "unknown":
+                unknown = True
+        return "unknown" if unknown else "true"
+    if isinstance(pred, _PredOr):
+        unknown = False
+        for child in pred.children:
+            t = evaluate_predicate_partial(child, tags, metadata, complete)
+            if t == "true":
+                return "true"
+            if t == "unknown":
+                unknown = True
+        return "unknown" if unknown else "false"
+    if isinstance(pred, _PredNot):
+        t = evaluate_predicate_partial(pred.child, tags, metadata, complete)
+        if t == "true":
+            return "false"
+        if t == "false":
+            return "true"
+        return "unknown"
+    if _eval_leaf(pred, tags, metadata):
+        return "true"
+    return "false" if complete else "unknown"
+
+
+def snapshot_matches(pred: Predicate, snapshot: Optional[CapabilitySnapshot]) -> bool:
+    """Whether a discovered peer matches ``pred`` as a query would admit it:
+    its snapshot evaluates ``"true"`` three-valued. The eligibility floor: a
+    peer with no snapshot (``None`` — nothing known of it, or a
+    capability-parts peer whose ``node`` entry has not landed) is never a
+    candidate, not even for a purely negated predicate that two-valued
+    evaluation of an empty set would accept."""
+    if snapshot is None:
+        return False
+    return (
+        evaluate_predicate_partial(pred, snapshot.tags, snapshot.metadata, snapshot.complete)
+        == "true"
+    )
+
+
+def filter_snapshots(
+    pred: Predicate, snapshots: Sequence[Optional[CapabilitySnapshot]]
+) -> List[CapabilitySnapshot]:
+    """The snapshots among ``snapshots`` that :func:`snapshot_matches`
+    ``pred``."""
+    return [s for s in snapshots if s is not None and snapshot_matches(pred, s)]
+
+
+# ============================================================================
 # Predicate trace evaluator — Phase 9d slice. Mirrors the substrate's
 # ``Predicate::evaluate_with_trace``: children of ``and`` / ``or``
 # evaluate in cost-ascending order; short-circuited siblings dropped

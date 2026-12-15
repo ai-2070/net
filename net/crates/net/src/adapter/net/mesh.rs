@@ -64,7 +64,8 @@ use super::behavior::broadcast::{
     SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
 };
 use super::behavior::capability::{
-    CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ScopeFilter, MAX_CAPABILITY_HOPS,
+    CapabilityAnnouncement, CapabilityFilter, CapabilitySet, ScopeFilter,
+    MAX_ANNOUNCEMENT_WIRE_BYTES, MAX_CAPABILITY_HOPS,
 };
 use super::behavior::loadbalance::HealthStatus;
 use super::behavior::proximity::{
@@ -1033,6 +1034,8 @@ fn stream_stats_of(state: &StreamState) -> StreamStats {
     stats.max_consumed_seen = state.max_consumed_seen();
     stats
 }
+#[path = "capability_parts.rs"]
+mod capability_parts;
 use super::reroute::ReroutePolicy;
 use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
@@ -1060,6 +1063,7 @@ use super::transport::{
     SocketBufferConfig,
 };
 use super::Visibility;
+pub use capability_parts::CapabilityPartStats;
 use tokio::sync::oneshot;
 
 use crate::adapter::{Adapter, ShardPollResult};
@@ -2169,8 +2173,8 @@ enum RoutedRotationOutcome {
 /// reliable data on any stream, these included, still counts as busy.
 const CONTROL_SUBPROTOCOL_STREAM_IDS: &[u16] = &[
     0x0400, 0x0401, 0x0500, 0x0600, 0x0700, 0x0701, 0x0702, 0x0800, 0x0801, 0x0900, 0x0A00, 0x0A01,
-    0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0D00, 0x0D01, 0x0D02, 0x0E00, 0x0F00,
-    0x1000, 0x1100, 0x1200,
+    0x0A02, 0x0B00, 0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0C05, 0x0C06, 0x0D00, 0x0D01, 0x0D02,
+    0x0E00, 0x0F00, 0x1000, 0x1100, 0x1200,
     // NHS-02 incumbency probe (`handshake_payload::SUBPROTOCOL_SESSION_PROBE`).
     0x0A03,
 ];
@@ -2898,6 +2902,10 @@ struct DispatchCtx {
     /// SI-2a: over-cap refusal tally. See the matching field on
     /// `MeshNode`.
     sensing_over_cap: Arc<AtomicU64>,
+    /// Announcement-parts slice 0: announcements held but never
+    /// forwarded or replayed because they exceed one packet. See the
+    /// matching field on `MeshNode`.
+    oversized_announcement_drops: Arc<AtomicU64>,
     /// SI-2a: the owner root this node's sensing plane serves. See
     /// the matching field on `MeshNode`.
     sensing_local_root: sensing::AudienceScopeCommitment,
@@ -3212,6 +3220,10 @@ struct DispatchCtx {
     /// that attaches later is not blind to what was flooded before it
     /// arrived. See [`MeshNode::relay_announcements`].
     relay_announcements: Arc<DashMap<u64, HeldAnnouncement>>,
+    /// Capability parts (slice 4): the part receiver, the per-entry store,
+    /// the relay part cache and the repair client. See the matching field
+    /// on `MeshNode`.
+    capability_parts: Arc<capability_parts::CapabilityParts>,
     /// Whether inbound `CapabilityAnnouncement` packets without a
     /// signature are dropped. Validity is not enforced yet.
     require_signed_capabilities: bool,
@@ -3723,6 +3735,24 @@ pub struct MeshNodeConfig {
     /// the announcement, so the default stays wire-invisible (Stage 4a);
     /// managed nodes opt in. An `rtc` node announces it regardless.
     pub announce_noise_key: bool,
+    /// Announce this node's capabilities as signed entry parts on
+    /// `0x0C05` (capability announcement parts, slice 5 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). **On by
+    /// default** since the transition release (slice 9).
+    ///
+    /// On, a set that does not fit one packet is not refused: it goes out
+    /// as parts (an era per start or compaction, a revision per change, a
+    /// refresh part per keep-alive), and the whole-set `0x0C00` copy still
+    /// goes out beside them while it fits one packet, for nodes that
+    /// predate parts. Off, emission is the pre-parts one: one `0x0C00`
+    /// packet, refused when it does not fit. Receiving parts does not
+    /// depend on it. The next breaking release removes `0x0C00`, and this
+    /// setting with it.
+    ///
+    /// Under the `fixtures` feature the environment variable
+    /// `NET_TEST_CAPABILITY_PARTS=0` turns the default off, so a test
+    /// binary can run as a second CI arm with parts off.
+    pub capability_parts: bool,
     /// Emit positive SACK-range ACKs (`StreamAckRanges`) to peers that
     /// advertise [`ACK_RANGES_CAPABILITY_TAG`], and merge that tag
     /// into this node's own capability announcements
@@ -4151,6 +4181,7 @@ impl MeshNodeConfig {
             ),
             capability_reannounce_interval: Duration::from_secs(150),
             announce_noise_key: false,
+            capability_parts: capability_parts_default(),
             enable_stream_ack_ranges: true,
             subnet: SubnetId::GLOBAL,
             subnet_policy: None,
@@ -4320,6 +4351,13 @@ impl MeshNodeConfig {
     /// [`Self::announce_noise_key`]).
     pub fn with_announce_noise_key(mut self, announce: bool) -> Self {
         self.announce_noise_key = announce;
+        self
+    }
+
+    /// Announce capabilities as signed entry parts (see
+    /// [`Self::capability_parts`]).
+    pub fn with_capability_parts(mut self, enable: bool) -> Self {
+        self.capability_parts = enable;
         self
     }
 
@@ -5108,6 +5146,40 @@ fn nonzero_interval(d: Duration) -> Duration {
         Duration::from_secs(1)
     } else {
         d
+    }
+}
+
+/// `caps` with its tools and models renumbered in id order (positional
+/// `software.tool.<i>.*` / `software.model.<i>.*` tags), unchanged when
+/// they already are.
+fn number_tools_and_models_by_id(mut caps: CapabilitySet) -> CapabilitySet {
+    let tools = caps.views().tools().clone();
+    if !tools.windows(2).all(|w| w[0].tool_id <= w[1].tool_id) {
+        let mut tools = tools;
+        tools.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
+        caps.set_tools(tools);
+    }
+    let models = caps.views().models().clone();
+    if !models.windows(2).all(|w| w[0].model_id <= w[1].model_id) {
+        let mut models = models;
+        models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+        caps.set_models(models);
+    }
+    caps
+}
+
+/// The default of [`MeshNodeConfig::capability_parts`]: on (the transition
+/// release, slice 9), except that under `fixtures`
+/// `NET_TEST_CAPABILITY_PARTS=0` turns it off (a CI arm runs existing
+/// suites with parts off).
+fn capability_parts_default() -> bool {
+    #[cfg(feature = "fixtures")]
+    {
+        !std::env::var("NET_TEST_CAPABILITY_PARTS").is_ok_and(|v| v == "0")
+    }
+    #[cfg(not(feature = "fixtures"))]
+    {
+        true
     }
 }
 
@@ -5996,13 +6068,9 @@ const MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE: usize = 256;
 #[cfg(feature = "dataforts")]
 const MAX_BLOB_HEAT_TAG_BYTES: usize = 4 * 1024;
 
-/// Room a forwarder needs beyond the origin's signed bytes: the
-/// serialized `"hop_count":N,` field it adds (at most 16 bytes of JSON).
-const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
-
-/// The largest signed capability announcement this node publishes: one
-/// unfragmented event, less the forwarding headroom (DISC-01).
-const MAX_ANNOUNCEMENT_WIRE_BYTES: usize = protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
+// `ANNOUNCEMENT_FORWARD_HEADROOM` and `MAX_ANNOUNCEMENT_WIRE_BYTES` moved to
+// `behavior::capability` (announcement-parts slice 0), so `net-mesh cap
+// announce` refuses at the same bound this node announces under.
 
 // `AddrInstallMode` used to live here, naming how `install_peer`
 // should touch `addr_to_node`. It is gone: the distinction it drew
@@ -6536,6 +6604,10 @@ struct LocalCapabilityEmission {
 /// An empty `scoped` ships nothing on `SUBPROTOCOL_SCOPED_CAPABILITY_ANN`.
 struct SendEmission {
     public: Vec<u8>,
+    /// Whether `public` goes on the wire. Always with `capability_parts`
+    /// off; on, only while it fits one packet (the transition's dual
+    /// emission: a larger set reaches peers as parts only).
+    send_public: bool,
     scoped: Vec<Vec<u8>>,
     /// The exposure-revocation epoch of the emission these bytes came from.
     /// Recorded on the gate once they actually ship, so the "a revocation is
@@ -12230,6 +12302,38 @@ fn snapshot_peers(peers: &DashMap<u64, PeerInfo>, exclude: Option<u64>) -> Vec<P
         .collect()
 }
 
+/// Send one event on subprotocol `subprotocol_id` — on the stream of the
+/// same id — through `peer`'s session, one packet: the send path of
+/// every announcement fan-out (forward, replay, capability-part repair).
+/// `true` when the datagram went out.
+async fn send_subprotocol_event(
+    sink: &PeerSink,
+    peer: &PeerRecipient,
+    subprotocol_id: u16,
+    event: Bytes,
+) -> bool {
+    let session = &peer.session;
+    let stream_id = u64::from(subprotocol_id);
+    let pool = session.thread_local_pool();
+    let mut builder = pool.get();
+    let events = vec![event];
+    let debit = outbound_subprotocol_tx_seq(session, stream_id, subprotocol_id, &events);
+    let packet = builder.build_subprotocol(
+        stream_id,
+        debit.seq(),
+        &events,
+        PacketFlags::NONE,
+        subprotocol_id,
+    );
+    let sent = send_datagram(sink, &packet, peer.addr).await.is_ok();
+    if sent {
+        debit.commit();
+    }
+    drop(builder);
+    session.touch();
+    sent
+}
+
 /// A peer's enrollment tenant (P0 slice 2); `None` for native sessions.
 #[cfg(feature = "webrtc")]
 fn tenant_of(peers: &DashMap<u64, PeerInfo>, node_id: u64) -> Option<super::rtc::TenantId> {
@@ -14795,6 +14899,12 @@ pub struct MeshNode {
     /// lifetime by that timestamp too). Origin authentication is the
     /// origin's signature, untouched by replay.
     relay_announcements: Arc<DashMap<u64, HeldAnnouncement>>,
+    /// Capability announcement parts (`0x0C05`/`0x0C06`, slice 4 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): the sans-IO
+    /// part receiver, the per-entry store whose per-origin unions it
+    /// installs into `capability_fold`, the relay part cache that answers
+    /// `Want`s and replays to late attachers, and the repair client.
+    capability_parts: Arc<capability_parts::CapabilityParts>,
     /// Origin-side announce rate-limit state. Compared against
     /// `config.min_announce_interval` on every `announce_capabilities_with`
     /// call; within-window calls coalesce to a local self-index
@@ -14885,6 +14995,14 @@ pub struct MeshNode {
     /// dispatch-plane surface (the table itself reports per-call);
     /// SI-7 folds it into the full stats story.
     sensing_over_cap: Arc<AtomicU64>,
+    /// Announcement-parts slice 0 (gap 1 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): capability
+    /// announcements this node verified and folded but did not forward
+    /// (or replay) because their wire form is over one packet's event
+    /// limit. Only an RTC-reassembled announcement from a leaf can be
+    /// that large; forwarding it to a UDP peer would be a datagram every
+    /// receiver refuses, lost without trace.
+    oversized_announcement_drops: Arc<AtomicU64>,
     /// SI-2a: the owner-root commitment this node's sensing plane
     /// serves (plan §4.10): `config.sensing_owner_root`, defaulting
     /// to this node's own entity commitment. Precomputed once so the
@@ -16786,6 +16904,7 @@ impl MeshNode {
             sensing_interest_table,
             sensing_counters: Arc::new(sensing::SensingCounters::default()),
             sensing_over_cap: Arc::new(AtomicU64::new(0)),
+            oversized_announcement_drops: Arc::new(AtomicU64::new(0)),
             sensing_local_root,
             sensing_upstream_damper: Arc::new(DashMap::new()),
             #[cfg(feature = "redex")]
@@ -16896,6 +17015,7 @@ impl MeshNode {
             )),
             seen_announcements: Arc::new(DashMap::new()),
             relay_announcements: Arc::new(DashMap::new()),
+            capability_parts: Arc::new(capability_parts::CapabilityParts::new()),
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
             chain_holders: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -22331,6 +22451,18 @@ impl MeshNode {
         self.sensing_over_cap.load(Ordering::Relaxed)
     }
 
+    /// How many capability announcements this node folded but did not
+    /// forward or replay because their wire form exceeds one packet's
+    /// event limit ([`protocol::MAX_EVENT_SIZE`](net_wire::protocol::MAX_EVENT_SIZE)).
+    ///
+    /// Capability announcements are not fragmented on the native mesh,
+    /// so only one a leaf sent over RTC (where the transport reassembles
+    /// fragment groups) can be this large. Forwarding it would emit a
+    /// datagram no UDP receiver accepts.
+    pub fn oversized_announcement_drops(&self) -> u64 {
+        self.oversized_announcement_drops.load(Ordering::Relaxed)
+    }
+
     /// Number of `(interest, provider)` branch keys currently in
     /// this hop's sensing interest table.
     pub fn sensing_interest_count(&self) -> usize {
@@ -24492,6 +24624,7 @@ impl MeshNode {
         // same store `Arc`, a same-path sibling handle — keep
         // their own registrations.
         let fold = self.capability_fold.clone();
+        let parts = self.capability_parts.clone();
         let slot = self.org_revocation.clone();
         let me = Arc::downgrade(&store);
         // OLB-2A.3.3: the same raise also retracts scoped-discovery records at
@@ -24528,6 +24661,10 @@ impl MeshNode {
             // epoch bump is needed here. This callback only retracts
             // stale fold projections.
             for (org, member, floor) in raised {
+                // Capability parts: the per-entry store's half FIRST, or its
+                // next union rebuild reinstalls the projection the fold's
+                // half just retracted (slice 3's trap).
+                parts.retract_floored_ownership(*org, member, *floor);
                 let retracted = super::behavior::fold::capability_bridge::retract_floored_ownership(
                     &fold, *org, member, *floor,
                 );
@@ -24657,6 +24794,9 @@ impl MeshNode {
         // this sweep.
         let snapshot = store.snapshot();
         for ((org, member), floor) in snapshot.iter() {
+            // The per-entry store's half too (capability parts slice 4).
+            self.capability_parts
+                .retract_floored_ownership(*org, member, *floor);
             let retracted = super::behavior::fold::capability_bridge::retract_floored_ownership(
                 &self.capability_fold,
                 *org,
@@ -26369,8 +26509,21 @@ impl MeshNode {
                     // generation, never a torn public/scoped snapshot (Kyra OA3). A
                     // cert-invalidating rebuild has already cleared `scoped`, so an
                     // envelope embedding a stale cert cannot ship.
+                    // Capability parts (slice 5): the emitter follows the
+                    // announcement this seqlock just validated — a new set
+                    // starts an era, a change is a revision, an unchanged
+                    // set a refresh — so the parts carry exactly what the
+                    // whole-set form does, under the same security
+                    // re-validation.
+                    let send_public = if self.config.capability_parts {
+                        self.sync_own_parts(&cached.public);
+                        bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES
+                    } else {
+                        true
+                    };
                     return Some(SendEmission {
                         public: bytes,
+                        send_public,
                         scoped,
                         exposure_generation: cached.exposure_revocation_generation,
                     });
@@ -28956,6 +29109,9 @@ impl MeshNode {
             }
         };
         let capability_gc_handle = self.spawn_capability_gc_loop();
+        // Capability parts (slice 4): receiver windows, the per-entry
+        // store's coalesced union rebuilds, and the repair client.
+        let capability_parts_handle = self.spawn_capability_parts_loop();
         let exact_expiry_handle = self.spawn_exact_expiry_timer();
         // OLB-2B-E3c. Its handle goes to `routing_task`, NOT the shared `tasks`
         // vector: that vector is filled from a spawned task, so a fast shutdown
@@ -29078,6 +29234,7 @@ impl MeshNode {
             tasks.push(retransmit_handle);
             tasks.push(router_handle);
             tasks.push(capability_gc_handle);
+            tasks.push(capability_parts_handle);
             tasks.push(exact_expiry_handle);
             tasks.push(capability_reannounce_handle);
             tasks.push(capability_announce_on_change_handle);
@@ -30721,6 +30878,7 @@ impl MeshNode {
             sensing_interest_table: self.sensing_interest_table.clone(),
             sensing_counters: self.sensing_counters.clone(),
             sensing_over_cap: self.sensing_over_cap.clone(),
+            oversized_announcement_drops: self.oversized_announcement_drops.clone(),
             sensing_local_root: self.sensing_local_root,
             sensing_fleet_scope: self.config.sensing_owner_root.is_some(),
             sensing_upstream_damper: self.sensing_upstream_damper.clone(),
@@ -30798,6 +30956,7 @@ impl MeshNode {
             capability_set_cache: self.capability_set_cache.clone(),
             seen_announcements: self.seen_announcements.clone(),
             relay_announcements: self.relay_announcements.clone(),
+            capability_parts: self.capability_parts.clone(),
             require_signed_capabilities: self.config.require_signed_capabilities,
             local_subnet: self.local_subnet,
             local_subnet_policy: self.local_subnet_policy.clone(),
@@ -34024,8 +34183,9 @@ impl MeshNode {
             routing_registry: ctx.routing_registry.clone(),
             peer_entity_ids: ctx.peer_entity_ids.clone(),
         };
-        let (relay, replay_peers, replay_sink) = (
+        let (relay, replay_parts, replay_peers, replay_sink) = (
             ctx.relay_announcements.clone(),
+            ctx.capability_parts.clone(),
             ctx.peers.clone(),
             ctx.sink.clone(),
         );
@@ -34067,6 +34227,7 @@ impl MeshNode {
                         Self::replay_relay_announcements(
                             peer_node_id,
                             relay,
+                            replay_parts,
                             replay_peers,
                             replay_sink,
                         )
@@ -35094,6 +35255,25 @@ impl MeshNode {
             // the membership branch above.
             for payload in events {
                 Self::handle_capability_announcement(&payload, from_node, ctx);
+            }
+            return;
+        }
+
+        // Capability announcement PARTS (`0x0C05`) and their repair
+        // messages (`0x0C06`), slice 4 of
+        // CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md: each event is one
+        // independently signed part, verified on its own against the
+        // origin's key (`capability_parts.rs`), or one `Want`/`NotHeld`.
+        if parsed.header.subprotocol_id == super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_PART {
+            for payload in EventFrame::read_events(decrypted, parsed.header.event_count) {
+                Self::handle_capability_part(&payload, from_node, ctx);
+            }
+            return;
+        }
+        if parsed.header.subprotocol_id == super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_REPAIR
+        {
+            for payload in EventFrame::read_events(decrypted, parsed.header.event_count) {
+                Self::handle_capability_repair(&payload, from_node, ctx);
             }
             return;
         }
@@ -36513,6 +36693,8 @@ impl MeshNode {
             net_wire::stream_window::SUBPROTOCOL_STREAM_RESET,
             net_wire::stream_window::SUBPROTOCOL_STREAM_ACK,
             super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_ANN,
+            super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_PART,
+            super::behavior::broadcast::SUBPROTOCOL_CAPABILITY_REPAIR,
             super::behavior::broadcast::SUBPROTOCOL_ROUTE_WITHDRAW,
             super::behavior::broadcast::SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
         ];
@@ -46730,7 +46912,7 @@ impl MeshNode {
                 return;
             }
         }
-        let Some(mut ann) = CapabilityAnnouncement::from_bytes(payload) else {
+        let Some(ann) = CapabilityAnnouncement::from_bytes(payload) else {
             tracing::trace!(
                 from_node = format!("{:#x}", from_node),
                 len = payload.len(),
@@ -46888,80 +47070,11 @@ impl MeshNode {
         //    caps still update the capability index + routing, but
         //    the entity binding is deferred to the eventual direct
         //    announcement.
-        if signature_verified && ann.hop_count == 0 {
-            // HOLD-2 item 1: the pin and the republication it causes are ONE
-            // serialized transition. `Err(())` is the rejected rebind, which
-            // returns without pinning; `Ok(false)` is a matching
-            // re-announcement. Both publish nothing.
-            let pinned = commit_peer_transition(
-                &ctx.session_routing,
-                &ctx.routing_registry,
-                &ctx.peers,
-                &ctx.peer_entity_ids,
-                || {
-                    let outcome: Result<bool, ()> =
-                        if let Some(existing) = ctx.peer_entity_ids.get(&from_node) {
-                            if *existing.value() != ann.entity_id {
-                                tracing::trace!(
-                                    from_node = format!("{:#x}", from_node),
-                                    "capability: entity_id rebind rejected (TOFU)"
-                                );
-                                Err(())
-                            } else {
-                                Ok(false)
-                            }
-                        } else {
-                            ctx.peer_entity_ids.insert(from_node, ann.entity_id.clone());
-                            // Mirror the entity-id pin into the origin_hash
-                            // reverse index. First-write-wins: an existing
-                            // claimant keeps the slot; a different node_id
-                            // grinding the same u64 (2^32 adversarial work,
-                            // accidental 2^-32) is rejected. Post-
-                            // `WIRE_ORIGIN_HASH_64BIT` the wire header carries
-                            // the full `EntityId::origin_hash()` u64 so the
-                            // reverse-index key matches the application-layer
-                            // value verbatim — accidental collisions are
-                            // effectively impossible.
-                            let origin_hash = ann.entity_id.origin_hash();
-                            let _ = ctx
-                                .origin_hash_to_node
-                                .entry(origin_hash)
-                                .or_insert(from_node);
-                            Ok(true)
-                        };
-                    // NOTE: this path pins, and deliberately does NOT
-                    // establish identity READINESS for token admission.
-                    //
-                    // The announcement's signature covers
-                    // `(node_id, entity_id, version, caps)` — no nonce,
-                    // no session id — and announcements are broadcast
-                    // and forwarded, so the bytes are public to the
-                    // mesh. Meanwhile NKpsk0 leaves the INITIATOR
-                    // anonymous (see `subnet::auth`: the pin "can
-                    // corroborate identity but cannot substitute for
-                    // proof-of-possession") and `peer_node_id` is
-                    // caller-supplied on the direct path / self-declared
-                    // in msg1 on the routed one. So a PSK holder can
-                    // take a routing-id slot and replay a victim's
-                    // announcement to install the victim's entity.
-                    // Recording "this announcement arrived on session X"
-                    // would not make its signature a proof bound to
-                    // session X — it would only relabel the same
-                    // assumption.
-                    //
-                    // Readiness is therefore written only by paths that
-                    // prove possession against a fresh verifier
-                    // challenge on this incarnation: the identity-proof
-                    // exchange and verified subnet admission. Every
-                    // other consumer of the pin (RPC caller identity,
-                    // sensing roots, routing eligibility) is unchanged.
-                    let published = matches!(outcome, Ok(true));
-                    (outcome, published)
-                },
-            );
-            if pinned.is_err() {
-                return;
-            }
+        if signature_verified
+            && ann.hop_count == 0
+            && Self::pin_announced_entity(from_node, &ann.entity_id, ctx).is_err()
+        {
+            return;
         }
 
         // Derive the peer's subnet *before* moving `ann` into the
@@ -47002,22 +47115,124 @@ impl MeshNode {
         ctx.seen_announcements
             .insert(dedup_key, std::time::Instant::now());
 
-        // Topology learning from multi-hop receipt. An announcement
-        // arriving with `hop_count > 0` traveled through `from_node`
-        // to reach us, so install a route to the origin with metric
-        // `hop_count + 2`. The `+2` offset matches the pingwave
-        // convention so direct routes (metric 1) always strictly
-        // beat any announcement-installed route. Routes from
-        // capability announcements compete with pingwave-installed
-        // routes via the routing table's "better metric wins" rule.
-        // Direct announcements (hop_count == 0) skip this — the
-        // session itself is already the authority for that peer.
+        // Topology learning from multi-hop receipt (see
+        // [`Self::install_announced_route`]). Direct announcements
+        // (hop_count == 0) skip this — the session itself is already the
+        // authority for that peer.
         if ann.hop_count > 0 {
+            Self::install_announced_route(ann.node_id, from_node, ann.hop_count, ctx);
+        }
+
+        Self::finish_capability_announcement(ann, from_node, signature_verified, ctx);
+    }
+
+    /// The TOFU entity pin a verified, DIRECT capability statement (a
+    /// whole announcement with `hop_count == 0`, or any capability part
+    /// with `hop_count == 0` whose derived origin is the session peer)
+    /// takes: `from_node → entity`, first-seen wins, plus the
+    /// `origin_hash` reverse index. `Err(())` is a rejected rebind — the
+    /// session peer already pinned another entity — and the caller drops
+    /// the statement.
+    ///
+    /// The caller has checked both preconditions: the signature verified,
+    /// and the statement arrived directly from its origin (on a forwarded
+    /// one `from_node` is the relay, and pinning the origin's key to it
+    /// would let the relay pose as the origin for channel auth).
+    fn pin_announced_entity(
+        from_node: u64,
+        entity_id: &EntityId,
+        ctx: &DispatchCtx,
+    ) -> Result<(), ()> {
+        {
+            // HOLD-2 item 1: the pin and the republication it causes are ONE
+            // serialized transition. `Err(())` is the rejected rebind, which
+            // returns without pinning; `Ok(false)` is a matching
+            // re-announcement. Both publish nothing.
+            let pinned = commit_peer_transition(
+                &ctx.session_routing,
+                &ctx.routing_registry,
+                &ctx.peers,
+                &ctx.peer_entity_ids,
+                || {
+                    let outcome: Result<bool, ()> =
+                        if let Some(existing) = ctx.peer_entity_ids.get(&from_node) {
+                            if existing.value() != entity_id {
+                                tracing::trace!(
+                                    from_node = format!("{:#x}", from_node),
+                                    "capability: entity_id rebind rejected (TOFU)"
+                                );
+                                Err(())
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            ctx.peer_entity_ids.insert(from_node, entity_id.clone());
+                            // Mirror the entity-id pin into the origin_hash
+                            // reverse index. First-write-wins: an existing
+                            // claimant keeps the slot; a different node_id
+                            // grinding the same u64 (2^32 adversarial work,
+                            // accidental 2^-32) is rejected. Post-
+                            // `WIRE_ORIGIN_HASH_64BIT` the wire header carries
+                            // the full `EntityId::origin_hash()` u64 so the
+                            // reverse-index key matches the application-layer
+                            // value verbatim — accidental collisions are
+                            // effectively impossible.
+                            let origin_hash = entity_id.origin_hash();
+                            let _ = ctx
+                                .origin_hash_to_node
+                                .entry(origin_hash)
+                                .or_insert(from_node);
+                            Ok(true)
+                        };
+                    // NOTE: this path pins, and deliberately does NOT
+                    // establish identity READINESS for token admission.
+                    //
+                    // The announcement's signature covers
+                    // `(node_id, entity_id, version, caps)` — no nonce,
+                    // no session id — and announcements are broadcast
+                    // and forwarded, so the bytes are public to the
+                    // mesh. Meanwhile NKpsk0 leaves the INITIATOR
+                    // anonymous (see `subnet::auth`: the pin "can
+                    // corroborate identity but cannot substitute for
+                    // proof-of-possession") and `peer_node_id` is
+                    // caller-supplied on the direct path / self-declared
+                    // in msg1 on the routed one. So a PSK holder can
+                    // take a routing-id slot and replay a victim's
+                    // announcement to install the victim's entity.
+                    // Recording "this announcement arrived on session X"
+                    // would not make its signature a proof bound to
+                    // session X — it would only relabel the same
+                    // assumption.
+                    //
+                    // Readiness is therefore written only by paths that
+                    // prove possession against a fresh verifier
+                    // challenge on this incarnation: the identity-proof
+                    // exchange and verified subnet admission. Every
+                    // other consumer of the pin (RPC caller identity,
+                    // sensing roots, routing eligibility) is unchanged.
+                    let published = matches!(outcome, Ok(true));
+                    (outcome, published)
+                },
+            );
+            pinned.map(|_| ())
+        }
+    }
+
+    /// Topology learning from a multi-hop capability statement: one that
+    /// arrived with `hop_count > 0` traveled through `from_node` to reach
+    /// us, so install a route to `origin` with metric `hop_count + 2`.
+    /// The `+2` offset matches the pingwave convention so direct routes
+    /// (metric 1) always strictly beat any announcement-installed route.
+    /// Routes from capability announcements (and parts) compete with
+    /// pingwave-installed routes via the routing table's "better metric
+    /// wins" rule.
+    fn install_announced_route(origin: u64, from_node: u64, hop_count: u8, ctx: &DispatchCtx) {
+        {
             if let Some(entry) = ctx.peer_addrs.get(&from_node) {
                 let sender_addr = *entry.value();
-                let metric = u16::from(ann.hop_count) + 2;
+                let metric = u16::from(hop_count) + 2;
                 // D6 identity: `from_node` IS the AEAD-resolved session
-                // peer — never the advertised origin (`ann.node_id`) or
+                // peer — never the advertised origin (`origin`) or
                 // anything the wire claims. Bind it as the route's
                 // next-hop identity only when its recorded address maps
                 // back to it in the reverse index: a relayed
@@ -47031,17 +47246,28 @@ impl MeshNode {
                 let table = ctx.router.routing_table();
                 if direct_confirmed {
                     table.add_authenticated_route_with_metric(
-                        ann.node_id,
+                        origin,
                         sender_addr,
                         from_node,
                         metric,
                     );
                 } else {
-                    table.add_route_with_metric(ann.node_id, sender_addr, metric);
+                    table.add_route_with_metric(origin, sender_addr, metric);
                 }
             }
         }
+    }
 
+    /// The tail of [`Self::handle_capability_announcement`] once the
+    /// announcement has verified, pinned and installed its route: the
+    /// forward and replay hold, the receive-side filters and the fold
+    /// apply.
+    fn finish_capability_announcement(
+        mut ann: CapabilityAnnouncement,
+        from_node: u64,
+        signature_verified: bool,
+        ctx: &DispatchCtx,
+    ) {
         // Multi-hop forwarding: if we haven't exhausted the hop
         // budget, increment `hop_count` and re-broadcast to every
         // directly-connected peer except the sender and the peer we
@@ -47062,51 +47288,69 @@ impl MeshNode {
             // signature remains valid because `signed_payload()`
             // zeros `hop_count` on verify.
             let fwd_bytes = forwarded.to_bytes();
-            // Only a signature-verified announcement is kept for replay:
-            // replay must carry origin authentication, not a forwarder's
-            // say-so. A newer version supersedes (withdrawal is a newer
-            // announcement without the capability).
-            if signature_verified {
-                // The origin's tenant as of NOW, while its session is
-                // still in the table (see `HeldAnnouncement`). One already
-                // recorded for this origin is kept when none resolves now
-                // (a newer version forwarded after its direct session
-                // closed): fail closed, never back to "meets everyone".
-                let held_ann = HeldAnnouncement {
-                    ann: forwarded,
-                    #[cfg(feature = "webrtc")]
-                    tenant: tenant_of(&ctx.peers, ann.node_id).or_else(|| {
-                        ctx.relay_announcements
-                            .get(&ann.node_id)
-                            .and_then(|held| held.value().tenant)
-                    }),
-                };
-                match ctx.relay_announcements.entry(ann.node_id) {
-                    dashmap::mapref::entry::Entry::Occupied(mut held) => {
-                        // DISC-03: an expired record never blocks its
-                        // replacement. An origin that restarted counts
-                        // versions from the start again; requiring an
-                        // increase over a record that had already expired
-                        // kept replaying nothing (the record is filtered
-                        // as expired) while refusing every fresh,
-                        // lower-numbered announcement. Only a NEWER one
-                        // by its signed timestamp, though: a delayed,
-                        // superseded announcement with a long ttl is not
-                        // a restart and must not take the slot.
-                        let held_ann_ref = &held.get().ann;
-                        if held_ann_ref.version < held_ann.ann.version
-                            || (held_ann_ref.is_expired()
-                                && held_ann.ann.timestamp_ns > held_ann_ref.timestamp_ns)
-                        {
-                            held.insert(held_ann);
+            // Announcement-parts slice 0 (gap 1): a leaf's announcement
+            // reassembled from RTC fragments can be larger than one
+            // packet's event. It is folded below, as any verified
+            // announcement is, but it is neither forwarded nor held for
+            // replay: every native receiver refuses a datagram whose
+            // payload is over the limit, so the flood would be lost
+            // silently on each link. Counted instead.
+            if fwd_bytes.len() > protocol::MAX_EVENT_SIZE {
+                ctx.oversized_announcement_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    origin = format!("{:#x}", ann.node_id),
+                    len = fwd_bytes.len(),
+                    limit = protocol::MAX_EVENT_SIZE,
+                    "capability: announcement over one packet; folded, not forwarded"
+                );
+            } else {
+                // Only a signature-verified announcement is kept for replay:
+                // replay must carry origin authentication, not a forwarder's
+                // say-so. A newer version supersedes (withdrawal is a newer
+                // announcement without the capability).
+                if signature_verified {
+                    // The origin's tenant as of NOW, while its session is
+                    // still in the table (see `HeldAnnouncement`). One already
+                    // recorded for this origin is kept when none resolves now
+                    // (a newer version forwarded after its direct session
+                    // closed): fail closed, never back to "meets everyone".
+                    let held_ann = HeldAnnouncement {
+                        ann: forwarded,
+                        #[cfg(feature = "webrtc")]
+                        tenant: tenant_of(&ctx.peers, ann.node_id).or_else(|| {
+                            ctx.relay_announcements
+                                .get(&ann.node_id)
+                                .and_then(|held| held.value().tenant)
+                        }),
+                    };
+                    match ctx.relay_announcements.entry(ann.node_id) {
+                        dashmap::mapref::entry::Entry::Occupied(mut held) => {
+                            // DISC-03: an expired record never blocks its
+                            // replacement. An origin that restarted counts
+                            // versions from the start again; requiring an
+                            // increase over a record that had already expired
+                            // kept replaying nothing (the record is filtered
+                            // as expired) while refusing every fresh,
+                            // lower-numbered announcement. Only a NEWER one
+                            // by its signed timestamp, though: a delayed,
+                            // superseded announcement with a long ttl is not
+                            // a restart and must not take the slot.
+                            let held_ann_ref = &held.get().ann;
+                            if held_ann_ref.version < held_ann.ann.version
+                                || (held_ann_ref.is_expired()
+                                    && held_ann.ann.timestamp_ns > held_ann_ref.timestamp_ns)
+                            {
+                                held.insert(held_ann);
+                            }
+                        }
+                        dashmap::mapref::entry::Entry::Vacant(slot) => {
+                            slot.insert(held_ann);
                         }
                     }
-                    dashmap::mapref::entry::Entry::Vacant(slot) => {
-                        slot.insert(held_ann);
-                    }
                 }
+                Self::forward_capability_announcement(fwd_bytes, ann.node_id, from_node, ctx);
             }
-            Self::forward_capability_announcement(fwd_bytes, ann.node_id, from_node, ctx);
         }
 
         // Strip substrate-reserved metadata keys from the local copy
@@ -47123,6 +47367,18 @@ impl MeshNode {
         // attacker-controlled. The only consumer between the forward
         // block and here is `policy.assign(&ann.capabilities)` above,
         // which reads `caps.tags` only, not `caps.metadata`.
+        //
+        // Capability parts (slice 4, decision 11): once any part from this
+        // origin has verified, the parts are its capability set here and
+        // its whole-set announcements are not applied — both write the
+        // fold's `(class 0, origin)` membership, and applying the legacy
+        // one would swap the per-entry union for an older whole set. It is
+        // still forwarded above, so a downstream node that reads only
+        // `0x0C00` keeps discovering the origin.
+        if ctx.capability_parts.speaks_parts(ann.node_id) {
+            ctx.capability_parts.note_legacy_ignored();
+            return;
+        }
         ann.strip_reserved_metadata();
 
         // Strip unauthorized `heat:<hex>=...` tags before indexing.
@@ -47212,24 +47468,7 @@ impl MeshNode {
     fn filter_unauthorized_heat_tags(
         caps: &mut crate::adapter::net::behavior::capability::CapabilitySet,
     ) -> bool {
-        if Self::blob_heat_over_cap(caps) {
-            return false;
-        }
-        // Collect every hex this peer claims via causal: tags.
-        let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for tag in &caps.tags {
-            if let Tag::Reserved { prefix, body } = tag {
-                if prefix == "causal:" {
-                    // Hex is the prefix of body up to the first ':' / '['.
-                    let hex_end = body
-                        .bytes()
-                        .position(|b| b == b':' || b == b'[')
-                        .unwrap_or(body.len());
-                    claimed.insert(body[..hex_end].to_string());
-                }
-            }
-        }
-        // Per-announce cap on `heat:blob:*` tags, enforced above by
+        // Per-announce cap on `heat:blob:*` tags, enforced here by
         // refusing the whole announcement. Blob-heat is intentionally not
         // gated by a `causal:` claim (the blob is content-addressed, so a
         // forged hash just produces a useless prefetch attempt). But the
@@ -47238,22 +47477,12 @@ impl MeshNode {
         // `heat:blob:<random>=1.0` tags would force every healthy node to
         // attempt that many prefetches. The cap bounds the amplification;
         // over it, nothing of the announcement is taken.
-        caps.tags.retain(|tag| match tag {
-            Tag::Reserved { prefix, body } if prefix == "heat:" => {
-                // Blob-heat tags (body shape `blob:<hex64>=<rate>`) ride a
-                // separate trust model and are kept: their count is within
-                // the cap (checked above).
-                if body.starts_with("blob:") {
-                    return true;
-                }
-                // Chain-heat shape: `<hex>=<rate>`. Hex is everything
-                // before the first `=`; strip when the peer didn't
-                // also claim the chain via `causal:<hex>`.
-                let hex_end = body.bytes().position(|b| b == b'=').unwrap_or(body.len());
-                claimed.contains(&body[..hex_end])
-            }
-            _ => true,
-        });
+        if Self::blob_heat_over_cap(caps) {
+            return false;
+        }
+        // Chain heat needs a `causal:` claim for the same chain — the one
+        // rule, shared with the per-entry union (capability parts slice 4).
+        super::behavior::capability_entry::strip_unclaimed_chain_heat(caps);
         true
     }
 
@@ -47339,6 +47568,27 @@ impl MeshNode {
         sender_node_id: u64,
         ctx: &DispatchCtx,
     ) {
+        Self::forward_announcement_frame(
+            SUBPROTOCOL_CAPABILITY_ANN,
+            payload,
+            origin_node_id,
+            sender_node_id,
+            ctx,
+        );
+    }
+
+    /// Flood one capability statement — a whole announcement on
+    /// `0x0C00`, or one capability part on `0x0C05` — to every direct
+    /// peer but the sender, under the same rules: split horizon (the next
+    /// hop toward the origin), the partition filter, and on RTC the
+    /// admission gate and tenant confinement. One event per packet.
+    fn forward_announcement_frame(
+        subprotocol_id: u16,
+        payload: Vec<u8>,
+        origin_node_id: u64,
+        sender_node_id: u64,
+        ctx: &DispatchCtx,
+    ) {
         // §12 F5: do not flood on behalf of a provisional sender.
         // Gate 4 already refuses to ingest it; this refuses to be
         // its megaphone.
@@ -47418,29 +47668,13 @@ impl MeshNode {
                 // Build + send a subprotocol packet through this
                 // peer's session. Same path as `send_subprotocol`;
                 // inlined because the dispatch handler has no `self`.
-                let session = &peer.session;
-                let stream_id = SUBPROTOCOL_CAPABILITY_ANN as u64;
-                let pool = session.thread_local_pool();
-                let mut builder = pool.get();
-                let events = vec![Bytes::copy_from_slice(&payload)];
-                let debit = outbound_subprotocol_tx_seq(
-                    session,
-                    stream_id,
-                    SUBPROTOCOL_CAPABILITY_ANN,
-                    &events,
-                );
-                let packet = builder.build_subprotocol(
-                    stream_id,
-                    debit.seq(),
-                    &events,
-                    PacketFlags::NONE,
-                    SUBPROTOCOL_CAPABILITY_ANN,
-                );
-                if send_datagram(&sink, &packet, peer.addr).await.is_ok() {
-                    debit.commit();
-                }
-                drop(builder);
-                session.touch();
+                send_subprotocol_event(
+                    &sink,
+                    &peer,
+                    subprotocol_id,
+                    Bytes::copy_from_slice(&payload),
+                )
+                .await;
             }
         });
     }
@@ -47450,9 +47684,17 @@ impl MeshNode {
     /// own signed timestamp, sent exactly as this node forwards it, so
     /// the origin's signature is what authenticates it. The peer's own
     /// announcement is never echoed back to it.
+    ///
+    /// The cached capability parts of every other origin's current era go
+    /// too (capability parts slice 4, §8 "Late attachers"): all of them on
+    /// the first pass, and on the second only one beacon part per stream
+    /// (its latest refresh, else one of its parts) — enough for the peer
+    /// to learn what it is missing and repair it with `Want`s, without
+    /// sending the whole cache twice.
     async fn replay_relay_announcements(
         peer: u64,
         relay: Arc<DashMap<u64, HeldAnnouncement>>,
+        parts: Arc<capability_parts::CapabilityParts>,
         peers: Arc<DashMap<u64, PeerInfo>>,
         sink: PeerSink,
     ) {
@@ -47460,9 +47702,10 @@ impl MeshNode {
         // handshake reply; frames that overtake that are dropped. Replay
         // after a short settle, and once more later — the receiver dedups
         // on (origin, version), so the second pass costs it nothing.
-        for settle in REPLAY_SETTLE {
+        for (pass, settle) in REPLAY_SETTLE.into_iter().enumerate() {
             tokio::time::sleep(settle).await;
             Self::replay_relay_announcements_once(peer, &relay, &peers, &sink).await;
+            Self::replay_capability_parts(peer, &parts, &peers, &sink, pass == 0).await;
         }
     }
 
@@ -47504,6 +47747,10 @@ impl MeshNode {
                 }
             })
             .map(|e| e.value().ann.to_bytes())
+            // Announcement-parts slice 0: the handler never holds one
+            // over a packet (it counts and drops it instead), and this
+            // keeps replay from ever emitting one whatever was held.
+            .filter(|bytes| bytes.len() <= protocol::MAX_EVENT_SIZE)
             .collect();
         if held.is_empty() {
             return;
@@ -51121,6 +51368,16 @@ impl MeshNode {
         };
         #[cfg(not(feature = "nat-traversal"))]
         let reflex_snapshot: Option<SocketAddr> = None;
+        // Capability parts (slice 5): a receiver of parts numbers tools and
+        // models by id (decision 6), so the set this node publishes — its
+        // whole-set copy and its own fold included — is numbered the same
+        // way, and every reader sees one numbering. Off, the registry's
+        // order stands, as before.
+        let caps = if self.config.capability_parts {
+            number_tools_and_models_by_id(caps)
+        } else {
+            caps
+        };
         (caps, reflex_snapshot)
     }
 
@@ -51180,7 +51437,31 @@ impl MeshNode {
             probe = self.with_rtc_announcement_fields(probe);
         }
         probe.sign(&self.identity);
-        Self::check_announcement_fits(&probe)
+        self.check_emission_fits(&probe)
+    }
+
+    /// The announce-time size check for the emission `ann` would become:
+    /// with `capability_parts` off, one packet (DISC-01,
+    /// [`Self::check_announcement_fits`]); on, what a receiver of parts
+    /// holds ([`Self::check_parts_announceable`]) — a set over one packet
+    /// goes out as parts, and its whole-set copy only while it fits.
+    ///
+    /// During the transition a set that cannot be split into entries (a
+    /// metadata key over 255 bytes, a tag too long to carry a position)
+    /// but fits one packet is announced as it was before parts: the
+    /// whole-set copy alone, no parts (review of #1615 — refusing it
+    /// broke sets that announced fine on 0.47).
+    fn check_emission_fits(&self, ann: &CapabilityAnnouncement) -> Result<(), AdapterError> {
+        if self.config.capability_parts {
+            match Self::check_parts_announceable(ann) {
+                Err(AdapterError::AnnounceRefused(crate::error::AnnounceRefusal::NotEntries {
+                    ..
+                })) if Self::check_announcement_fits(ann).is_ok() => Ok(()),
+                checked => checked,
+            }
+        } else {
+            Self::check_announcement_fits(ann)
+        }
     }
 
     /// Refuse an announcement whose signed wire form a peer could not
@@ -51190,38 +51471,53 @@ impl MeshNode {
         let wire = ann.to_bytes().len();
         let limit = MAX_ANNOUNCEMENT_WIRE_BYTES;
         if wire > limit {
-            return Err(AdapterError::Connection(format!(
-                "announce: published capability set refused, nothing was changed: the signed \
-                 announcement is {wire} bytes and one packet carries at most {limit} \
-                 (capability announcements are not fragmented; shrink its tags or metadata)"
-            )));
+            return Err(AdapterError::AnnounceRefused(
+                crate::error::AnnounceRefusal::OverOnePacket { bytes: wire, limit },
+            ));
         }
         Ok(())
     }
 
     /// [`Self::check_announceable`] for an already augmented public set.
     fn check_augmented_announceable(&self, public: &CapabilitySet) -> Result<(), AdapterError> {
-        let fits = |caps: &CapabilitySet, what: &str| {
+        use super::behavior::fold::PayloadRejection;
+        use crate::error::AnnounceRefusal;
+        let fits = |caps: &CapabilitySet, self_indexed: bool| {
             super::behavior::fold::capability_bridge::validate_capability_set_tags(caps).map_err(
                 |reason| {
-                    AdapterError::Connection(format!(
-                        "announce: {what} capability set refused, nothing was changed: {reason}"
-                    ))
+                    AdapterError::AnnounceRefused(match reason {
+                        PayloadRejection::TagTooLong { index, len, max } => {
+                            AnnounceRefusal::TagTooLong {
+                                self_indexed,
+                                index,
+                                len,
+                                max,
+                            }
+                        }
+                        // The tag-count cap; `validate_capability_set_tags`
+                        // returns no other rejection.
+                        _ => AnnounceRefusal::TooManyTags {
+                            self_indexed,
+                            count: caps.tags.len(),
+                            max: super::behavior::fold::MAX_CAPABILITY_TAGS,
+                        },
+                    })
                 },
             )
         };
-        fits(public, "published")?;
+        fits(public, false)?;
         // Peers refuse an announcement over the blob-heat cap whole, so
         // publishing one would silently drop this node from every peer's
         // fold. The blob-heat paths trim to the cap; anything else that
         // gets here learns now.
         if Self::blob_heat_over_cap(public) {
-            return Err(AdapterError::Connection(format!(
-                "announce: published capability set refused, nothing was changed: more \
-                 than {MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE} blob-heat tags"
-            )));
+            return Err(AdapterError::AnnounceRefused(
+                AnnounceRefusal::TooManyBlobHeatTags {
+                    max: MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE,
+                },
+            ));
         }
-        fits(&self.self_fold_caps(public), "self-indexed")
+        fits(&self.self_fold_caps(public), true)
     }
 
     /// The corrective loop shared by every announce entry point. `start_mode`
@@ -51397,8 +51693,10 @@ impl MeshNode {
             // tags made a signed announcement this node accepted, folded
             // and reported `Ok` for, that no peer could ever receive.
             // Measure the signed wire form (with room for the `hop_count`
-            // a forwarder adds) before anything is committed.
-            Self::check_announcement_fits(&broadcast_ann)?;
+            // a forwarder adds) before anything is committed. With
+            // capability parts on, the bound is what a receiver of parts
+            // holds instead: a set over one packet goes out as parts.
+            self.check_emission_fits(&broadcast_ann)?;
 
             // The SELF-FOLD announcement — the PUBLIC set plus owner-scoped AND
             // granted `nrpc:` tags. LOCAL ONLY: it feeds the self-fold so
@@ -51712,7 +52010,7 @@ impl MeshNode {
     /// unicast both route through it so the public and scoped forms can never
     /// drift (Kyra OA3 — one combined send helper, no second forgettable path).
     /// Best-effort per packet: a failure is logged and skipped.
-    async fn send_emission_to(&self, node_id: u64, emission: &SendEmission) {
+    async fn send_emission_to(&self, node_id: u64, emission: &SendEmission, parts: &[Bytes]) {
         // The peer's send address, for the log lines below only. The
         // sends themselves are node-keyed: an announcement is how a
         // peer learns to trust THIS node's identity, so it has to reach
@@ -51723,11 +52021,19 @@ impl MeshNode {
             .get(&node_id)
             .map(|p| p.value().addr())
             .unwrap_or_else(|| PeerAddr::Udp(SocketAddr::from(([0, 0, 0, 0], 0))));
-        if let Err(e) = self
-            .send_subprotocol_to_node(node_id, SUBPROTOCOL_CAPABILITY_ANN, &emission.public)
-            .await
-        {
-            tracing::trace!(peer = %addr, error = %e, "capability: announce send failed");
+        // Capability parts first (slice 5): a receiver that speaks parts
+        // then ignores the whole-set copy behind them (decision 11)
+        // instead of folding it and replacing it a moment later.
+        self.send_own_parts(node_id, parts).await;
+        if emission.send_public {
+            if let Err(e) = self
+                .send_subprotocol_to_node(node_id, SUBPROTOCOL_CAPABILITY_ANN, &emission.public)
+                .await
+            {
+                tracing::trace!(peer = %addr, error = %e, "capability: announce send failed");
+            }
+        } else {
+            self.capability_parts.note_legacy_suppressed();
         }
         for envelope in &emission.scoped {
             // OA3-5 §3.2: wrap the canonical envelope in the outer relay frame at
@@ -51754,10 +52060,30 @@ impl MeshNode {
     /// fan-out. Shared by the immediate announce path and the RT-1 trailing-edge
     /// flush so the two can't drift (RT-1 review Finding 14).
     async fn broadcast_emission(&self, emission: &SendEmission) {
+        // Capability parts (slice 5): what no broadcast has carried yet —
+        // the new era, or the revisions and refresh since the last one.
+        let parts = if self.config.capability_parts {
+            self.capability_parts.own().take_broadcast()
+        } else {
+            Vec::new()
+        };
         let peer_ids: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
-        for node_id in peer_ids {
-            self.send_emission_to(node_id, emission).await;
+        if parts.len() <= capability_parts::EMIT_CHUNK {
+            for node_id in peer_ids {
+                self.send_emission_to(node_id, emission, &parts).await;
+            }
+            return;
         }
+        // A run long enough to be paced (slice 8): each peer's send waits on
+        // its own pace, so the peers go concurrently. One after another, a
+        // 1,600-part era to 30 peers held this call for the sum.
+        use futures::stream::StreamExt;
+        futures::stream::iter(peer_ids)
+            .for_each_concurrent(capability_parts::BROADCAST_FAN_OUT, |node_id| {
+                let parts = &parts;
+                async move { self.send_emission_to(node_id, emission, parts).await }
+            })
+            .await;
     }
 
     /// Schedule the trailing-edge announce flush for the current
@@ -53270,6 +53596,36 @@ impl MeshNode {
     /// alongside the fold's tag-based intersection.
     pub fn find_nodes_by_filter(&self, filter: &CapabilityFilter) -> Vec<u64> {
         super::behavior::fold::capability_bridge::find_nodes_matching(&self.capability_fold, filter)
+    }
+
+    /// `node_id`'s capability set as this node's fold holds it, with its
+    /// `complete` flag, or `None` when the fold holds nothing for it
+    /// (capability parts, slice 6). `complete` is `false` only while a
+    /// publisher announcing as capability parts has not been received
+    /// whole; see
+    /// [`CapabilitySnapshot`](super::behavior::fold::capability_bridge::CapabilitySnapshot).
+    pub fn capability_snapshot(
+        &self,
+        node_id: u64,
+    ) -> Option<super::behavior::fold::capability_bridge::CapabilitySnapshot> {
+        super::behavior::fold::capability_bridge::capability_snapshot(
+            &self.capability_fold,
+            node_id,
+        )
+    }
+
+    /// [`Self::find_nodes_by_filter`] with each match's
+    /// [`Self::capability_snapshot`]: the query's results carrying the
+    /// `complete` flag. A match evicted between the query and its
+    /// snapshot is left out.
+    pub fn find_capability_snapshots(
+        &self,
+        filter: &CapabilityFilter,
+    ) -> Vec<super::behavior::fold::capability_bridge::CapabilitySnapshot> {
+        self.find_nodes_by_filter(filter)
+            .into_iter()
+            .filter_map(|node_id| self.capability_snapshot(node_id))
+            .collect()
     }
 
     /// Scoped variant of [`Self::find_nodes_by_filter`]. Filters
@@ -54791,14 +55147,16 @@ impl MeshNode {
     /// Replay held announcements of other origins to a newly attached
     /// peer, off the caller's path (see [`Self::replay_relay_announcements`]).
     fn spawn_relay_replay(&self, peer_node_id: u64) {
-        let (relay, peers, sink) = (
+        let (relay, parts, peers, sink) = (
             self.relay_announcements.clone(),
+            self.capability_parts.clone(),
             self.peers.clone(),
             self.sink.clone(),
         );
         tokio::spawn(Self::replay_relay_announcements(
             peer_node_id,
             relay,
+            parts,
             peers,
             sink,
         ));
@@ -54831,7 +55189,14 @@ impl MeshNode {
         let Some(emission) = self.announcement_bytes_for_send() else {
             return;
         };
-        self.send_emission_to(peer_node_id, &emission).await;
+        // Capability parts (slice 5): a new session gets this node's whole
+        // current era (the replay passes follow with a beacon of it).
+        let parts = if self.config.capability_parts {
+            self.capability_parts.own().full_era()
+        } else {
+            Vec::new()
+        };
+        self.send_emission_to(peer_node_id, &emission, &parts).await;
     }
 
     // ── Stream API ─────────────────────────────────────────────────────
@@ -59713,7 +60078,17 @@ mod fold_publisher_helpers_tests {
     #[tokio::test]
     async fn serve_rpc_rolls_back_a_service_whose_tag_cannot_be_announced() {
         use super::super::mesh_rpc::ServeError;
-        let node = build_node_for_test().await;
+        // Capability parts pinned OFF: the boundary this witness walks is
+        // the one-packet bound, which only a node with parts off has (they
+        // are on by default since the transition release, and with them on
+        // an `nrpc:` tag is one more small entry, never over a budget).
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]).with_capability_parts(false);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
         // A baseline padded to within a byte of the single-packet limit
         // (DISC-01): it announces, and any `nrpc:` tag on top does not. The
         // tag caps are no longer the binding bound — a full 8,192-tag set is
@@ -59936,12 +60311,23 @@ mod fold_publisher_helpers_tests {
         assert_eq!(report.delivered, 0);
     }
 
-    /// DISC-01: an announcement whose signed wire form exceeds the
-    /// single-packet event limit is refused before anything is committed;
-    /// one that fits is published.
+    /// DISC-01, with capability parts OFF (on by default since the
+    /// transition release, so this node turns them off): an announcement
+    /// whose signed wire form exceeds the single-packet event limit is
+    /// refused before anything is committed; one that fits is published.
+    /// (Split at capability parts slice 5: with parts on the same set is
+    /// announced — the next witness, and over the wire
+    /// `capability_entry_parts::an_over_one_packet_set_reaches_a_peer_two_hops_away`.)
     #[tokio::test]
-    async fn an_announcement_over_the_packet_limit_is_refused() {
-        let node = build_node_for_test().await;
+    async fn an_announcement_over_the_packet_limit_is_refused_with_parts_off() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x17u8; 32]).with_capability_parts(false);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
+        assert!(!node.config.capability_parts);
         let big = CapabilitySet::new()
             .add_tag("fits")
             .with_metadata("blob", "x".repeat(9_000));
@@ -59950,6 +60336,14 @@ mod fold_publisher_helpers_tests {
             .await
             .expect_err("a 9 KB metadata value cannot ride one packet");
         assert!(err.to_string().contains("one packet carries"), "{err}");
+        assert!(
+            matches!(
+                err.announce_refusal(),
+                Some(crate::error::AnnounceRefusal::OverOnePacket { limit, .. })
+                    if *limit == MAX_ANNOUNCEMENT_WIRE_BYTES
+            ),
+            "the refusal is typed: {err:?}"
+        );
         assert!(
             node.user_caps_snapshot().tags.is_empty(),
             "the refused set did not become the baseline"
@@ -59970,6 +60364,264 @@ mod fold_publisher_helpers_tests {
             .announcement_bytes_for_send_for_test()
             .expect("published");
         assert!(bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
+        let stats = node.capability_part_stats();
+        assert_eq!(
+            (stats.parts_signed, stats.eras_started),
+            (0, 0),
+            "parts off: nothing is emitted as parts"
+        );
+    }
+
+    /// DISC-01, with capability parts ON (slice 5): the set the witness
+    /// above refuses is announced — the announce-time bound is what a
+    /// receiver of parts holds, not one packet. The send boundary starts
+    /// an era of parts for it and does NOT send the whole-set copy, which
+    /// no peer could receive.
+    ///
+    /// Inverse: with `check_emission_fits` back to the packet check, the
+    /// announce is refused; with `send_public` always true, the copy over
+    /// one packet would be sent.
+    #[tokio::test]
+    async fn an_announcement_over_the_packet_limit_is_announced_as_parts_with_parts_on() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x42u8; 32]).with_capability_parts(true);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
+        let big = CapabilitySet::new()
+            .add_tag("fits")
+            .with_metadata("blob", "x".repeat(9_000));
+        node.announce_capabilities(big)
+            .await
+            .expect("with parts on a 9 KB metadata value is announced");
+        assert!(
+            node.capability_fold
+                .with_state(|s| s.keys_for(node.node_id()).is_some()),
+            "self-folded"
+        );
+        let emission = node.announcement_bytes_for_send().expect("published");
+        assert!(emission.public.len() > MAX_ANNOUNCEMENT_WIRE_BYTES);
+        assert!(!emission.send_public, "the whole-set copy does not go out");
+        let stats = node.capability_part_stats();
+        assert_eq!(stats.eras_started, 1, "{stats:?}");
+        assert!(
+            stats.parts_signed >= 10,
+            "a 9 KB entry spans its own run of slices: {stats:?}"
+        );
+
+        // A metadata key no entry id can carry, in a set over one packet,
+        // has no form to go out in: refused. (One that fits one packet
+        // goes out whole: the next witness.)
+        let unaddressable = CapabilitySet::new()
+            .with_metadata("k".repeat(300), "v".to_string())
+            .with_metadata("blob", "x".repeat(9_000));
+        let err = node
+            .announce_capabilities(unaddressable)
+            .await
+            .expect_err("a 300-byte metadata key cannot be an entry id");
+        assert!(err.to_string().contains("as entries"), "{err}");
+        assert_eq!(
+            err.announce_refusal()
+                .map(crate::error::AnnounceRefusal::kind),
+            Some("not_entries"),
+            "{err:?}"
+        );
+    }
+
+    /// Review of #1615: with parts on (the default), a set that cannot be
+    /// split into entries — here a 300-byte metadata key, which no entry
+    /// id can carry — but fits one packet is announced as it was on 0.47:
+    /// the whole-set copy alone. It is not refused. An era of parts from
+    /// an earlier set is withdrawn, so nothing stale is pushed or served;
+    /// a later set that can be entries starts a new, higher era.
+    ///
+    /// Inverse: with `check_emission_fits` refusing every `NotEntries`,
+    /// the announce fails with `not_entries`.
+    #[tokio::test]
+    async fn a_set_that_cannot_be_entries_but_fits_one_packet_goes_out_whole() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x43u8; 32]).with_capability_parts(true);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
+        node.announce_capabilities(CapabilitySet::new().add_tag("first"))
+            .await
+            .expect("an ordinary set");
+        node.announcement_bytes_for_send().expect("published");
+        let (first_era, _) = node.capability_parts.own().current().expect("an era");
+
+        let long_key = "k".repeat(300);
+        let unaddressable = CapabilitySet::new()
+            .add_tag("second")
+            .with_metadata(long_key.clone(), "v".to_string());
+        node.announce_capabilities(unaddressable)
+            .await
+            .expect("a set that fits one packet is announced, as on 0.47");
+        let emission = node.announcement_bytes_for_send().expect("published");
+        assert!(emission.public.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES);
+        assert!(emission.send_public, "the whole-set copy goes out");
+        assert!(
+            node.capability_parts.own().current().is_none(),
+            "the earlier era is withdrawn: no parts for this set"
+        );
+        assert!(node.capability_parts.own().full_era().is_empty());
+        let folded = crate::adapter::net::behavior::fold::capability_bridge::synthesize_capability_set_if_known(
+            &node.capability_fold,
+            node.node_id(),
+        )
+        .expect("self-folded");
+        assert_eq!(
+            folded.metadata.get(&long_key).map(String::as_str),
+            Some("v")
+        );
+
+        node.announce_capabilities(CapabilitySet::new().add_tag("third"))
+            .await
+            .expect("an ordinary set again");
+        node.announcement_bytes_for_send().expect("published");
+        let (third_era, _) = node.capability_parts.own().current().expect("a new era");
+        assert!(third_era > first_era);
+    }
+
+    /// Capability parts slice 6: every announce-time refusal is the typed
+    /// `AdapterError::AnnounceRefused`, not a `Connection` string, so the
+    /// SDK and each binding classify it by kind. With parts on, an entry
+    /// larger than a receiver buffers and a set over the per-origin budget
+    /// are refused; with either flag, a set over the tag cap is. Nothing
+    /// becomes the baseline.
+    #[tokio::test]
+    async fn announce_refusals_are_typed() {
+        use crate::error::AnnounceRefusal;
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x42u8; 32]).with_capability_parts(true);
+        let node = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        );
+        let kind_of = |err: &AdapterError| err.announce_refusal().map(AnnounceRefusal::kind);
+
+        let one_big_entry = CapabilitySet::new().with_metadata("big", "x".repeat(1_100_000));
+        let err = node
+            .announce_capabilities(one_big_entry)
+            .await
+            .expect_err("an entry over 1 MiB is skipped by every native receiver");
+        assert_eq!(kind_of(&err), Some("entry_too_large"), "{err:?}");
+        assert!(matches!(
+            err.announce_refusal(),
+            Some(AnnounceRefusal::EntryTooLarge { entry_kind, id, .. })
+                if entry_kind == "meta" && id == "big"
+        ));
+
+        let mut over_budget = CapabilitySet::new();
+        for i in 0..9 {
+            over_budget = over_budget.with_metadata(format!("k{i}"), "x".repeat(1_000_000));
+        }
+        let err = node
+            .announce_capabilities(over_budget)
+            .await
+            .expect_err("9 MB of entries is over a receiver's per-origin budget");
+        assert_eq!(kind_of(&err), Some("over_origin_budget"), "{err:?}");
+
+        let mut too_many = CapabilitySet::new();
+        for i in 0..=crate::adapter::net::behavior::fold::MAX_CAPABILITY_TAGS {
+            too_many = too_many.add_tag(format!("t{i}"));
+        }
+        let err = node
+            .announce_capabilities(too_many)
+            .await
+            .expect_err("over the tag cap");
+        assert_eq!(kind_of(&err), Some("too_many_tags"), "{err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("announce: capability set refused, nothing was changed: "),
+            "{err}"
+        );
+        assert!(
+            node.user_caps_snapshot().tags.is_empty(),
+            "no refused set became the baseline"
+        );
+    }
+
+    /// Announcement-parts slice 0, gap 1
+    /// (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): an
+    /// announcement event larger than one packet that reaches the handler
+    /// is verified and folded, but it is neither forwarded nor held for
+    /// replay — every native receiver refuses such a datagram, so the
+    /// flood would be lost silently on each link — and the drop is
+    /// counted.
+    ///
+    /// The event is handed to the handler directly: no native ingress
+    /// delivers one today (a leaf's fragmented `0x0C00` frame is
+    /// dispatched piece by piece, before RTC reassembly, and never
+    /// decodes — `rtc_repairs::an_anchor_neither_folds_nor_forwards_a_
+    /// fragmented_leaf_announcement`). This pins the forwarder's own
+    /// guard, whatever ingress produces such an event later.
+    ///
+    /// Inverse: drop the size guard in `handle_capability_announcement`
+    /// — the anchor sends the 20 KB bytes to C on `0x0C00`, holds them
+    /// for replay, and the counter stays at 0.
+    #[tokio::test]
+    async fn an_announcement_over_one_packet_is_folded_but_never_forwarded() {
+        use crate::adapter::net::behavior::fold::capability::capability_tags_for;
+
+        let a = build_node_for_test().await;
+        let c = build_node_for_test().await;
+        let (a_id, c_id) = (a.node_id(), c.node_id());
+        let a_pub = *a.public_key();
+        let a_addr = a.local_addr();
+        let a_accept = a.clone();
+        let accept = tokio::spawn(async move { a_accept.accept(c_id).await });
+        c.connect(a_addr, &a_pub, a_id).await.expect("connect");
+        accept.await.expect("accept task").expect("accept");
+        a.start();
+        c.start();
+
+        // B: a direct peer of A, signing its own 20 KB announcement.
+        let b = EntityKeypair::generate();
+        let b_id = b.node_id();
+        let caps = CapabilitySet::new()
+            .add_tag("slice0.large")
+            .with_metadata("blob", "x".repeat(20_000));
+        let mut ann =
+            CapabilityAnnouncement::new(b_id, b.entity_id().clone(), 7, caps).with_ttl(300);
+        ann.sign(&b);
+        let bytes = ann.to_bytes();
+        assert!(bytes.len() > protocol::MAX_EVENT_SIZE, "the premise");
+
+        MeshNode::handle_capability_announcement(&bytes, b_id, &a.dispatch_ctx());
+
+        assert!(
+            capability_tags_for(&a.capability_fold, b_id)
+                .iter()
+                .any(|t| t == "slice0.large"),
+            "a verified announcement is folded whatever its size"
+        );
+        assert_eq!(a.oversized_announcement_drops(), 1, "the drop is counted");
+        assert_eq!(
+            a.relay_announcements_len(),
+            0,
+            "and it is not held for replay"
+        );
+
+        // Nothing went to C on the announcement stream (the forward is a
+        // spawned task, so give it the time it would have taken).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent_to_c = a
+            .peers
+            .get(&c_id)
+            .expect("C is A's peer")
+            .session
+            .try_stream(u64::from(SUBPROTOCOL_CAPABILITY_ANN))
+            .map_or(0, |stream| stream.current_tx_seq());
+        assert_eq!(
+            sent_to_c, 0,
+            "the anchor forwarded an over-packet announcement"
+        );
     }
 
     /// Slice 6: a local producer gets a meaningful refusal for an
@@ -59988,14 +60640,29 @@ mod fold_publisher_helpers_tests {
             .announce_capabilities(caps)
             .await
             .expect_err("257 tags are refused");
-        assert!(err.to_string().contains("over the cap"), "{err}");
+        // Capability parts slice 6: the typed refusal, by kind.
+        assert_eq!(
+            err.announce_refusal()
+                .map(crate::error::AnnounceRefusal::kind),
+            Some("too_many_tags"),
+            "{err}"
+        );
         assert!(
             node.user_caps_snapshot().tags.is_empty(),
             "the refused set did not become the baseline"
         );
 
         let long = CapabilitySet::new().add_tag("x".repeat(257));
-        assert!(node.announce_capabilities(long).await.is_err());
+        let err = node
+            .announce_capabilities(long)
+            .await
+            .expect_err("an over-long tag is refused");
+        assert_eq!(
+            err.announce_refusal()
+                .map(crate::error::AnnounceRefusal::kind),
+            Some("tag_too_long"),
+            "{err}"
+        );
 
         let membership = CapabilityMembership {
             class_hash: 0xC1,
@@ -60016,6 +60683,7 @@ mod fold_publisher_helpers_tests {
             allowed_groups: Vec::new(),
             metadata: std::collections::BTreeMap::new(),
             owner: None,
+            incomplete: false,
         };
         assert!(node
             .publish_capability_membership(membership)
@@ -60108,6 +60776,7 @@ mod fold_publisher_helpers_tests {
                 allowed_groups: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             })
             .await;
         assert!(result.is_ok());

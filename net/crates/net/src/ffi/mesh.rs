@@ -500,6 +500,10 @@ struct MeshNewConfig {
     /// Reject unsigned capability announcements when `true`.
     /// Defaults to the core's default (`true`).
     require_signed_capabilities: Option<bool>,
+    /// Announce capabilities as signed entry parts
+    /// (`MeshNodeConfig::capability_parts`). Unset = the core's default
+    /// (on since the transition release).
+    capability_parts: Option<bool>,
     /// 1–4 bytes, each 0–255. Leave unset for `SubnetId::GLOBAL`.
     subnet: Option<Vec<u32>>,
     /// Optional `{"rules": [{"tag_prefix", "level", "values"}]}` policy.
@@ -685,6 +689,9 @@ pub unsafe extern "C" fn net_mesh_new(
     }
     if let Some(b) = cfg.require_signed_capabilities {
         node_cfg = node_cfg.with_require_signed_capabilities(b);
+    }
+    if let Some(b) = cfg.capability_parts {
+        node_cfg = node_cfg.with_capability_parts(b);
     }
     if let Some(levels) = cfg.subnet {
         let Some(id) = subnet_id_from_json(levels) else {
@@ -4184,6 +4191,13 @@ fn capability_filter_from_json(f: CapabilityFilterJson) -> Result<CapabilityFilt
 
 pub(crate) const NET_ERR_CAPABILITY: c_int = -128;
 
+/// `net_mesh_announce_capabilities` refused the capability set it was
+/// given (`AdapterError::AnnounceRefused`): it is over a budget — the tag
+/// caps, one packet with capability parts off, an entry or the per-origin
+/// budget with them on. Nothing was changed; not retryable as is. Distinct
+/// from the catch-all [`NET_ERR_CAPABILITY`] (capability parts, slice 6).
+pub(crate) const NET_ERR_CAPABILITY_REFUSED: c_int = -138;
+
 /// Announce this node's capabilities to every directly-connected
 /// peer. Also self-indexes, so `find_nodes` on the same node matches
 /// on the announcement. Multi-hop propagation is deferred.
@@ -4220,8 +4234,91 @@ pub unsafe extern "C" fn net_mesh_announce_capabilities(
     let node = Arc::clone(&h.inner);
     match block_on(async move { node.announce_capabilities(caps).await }) {
         Ok(()) => 0,
+        Err(AdapterError::AnnounceRefused(_)) => NET_ERR_CAPABILITY_REFUSED,
         Err(_) => NET_ERR_CAPABILITY,
     }
+}
+
+/// The JSON a capability snapshot crosses the C ABI as:
+/// `{"node_id": u64, "tags": [..sorted wire strings..], "metadata": {..},
+/// "complete": bool}`.
+fn capability_snapshot_json(
+    snapshot: &crate::adapter::net::behavior::fold::capability_bridge::CapabilitySnapshot,
+) -> serde_json::Value {
+    serde_json::json!({
+        "node_id": snapshot.node_id,
+        "tags": snapshot.tag_strings(),
+        "metadata": snapshot.capabilities.metadata,
+        "complete": snapshot.complete,
+    })
+}
+
+/// `node_id`'s capability set as this node has discovered it, with its
+/// `complete` flag (capability parts, slice 6). Writes a JSON object
+/// `{"node_id", "tags", "metadata", "complete"}` — or `null` when nothing
+/// is known of the node — to `*out_json`; caller frees via
+/// `net_free_string`. `complete` is false only for a peer announcing as
+/// capability parts whose current era has not fully arrived.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_capabilities_of(
+    handle: *mut MeshNodeHandle,
+    node_id: u64,
+    out_json: *mut *mut c_char,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || out_json.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let snapshot = h
+        .inner
+        .capability_snapshot(node_id)
+        .map(|s| capability_snapshot_json(&s));
+    write_json_out(&snapshot, out_json, out_len)
+}
+
+/// `net_mesh_find_nodes`, each match with its capability snapshot and
+/// `complete` flag (capability parts, slice 6). Writes a JSON array of
+/// `{"node_id", "tags", "metadata", "complete"}` objects to `*out_json`;
+/// caller frees via `net_free_string`. `filter_json` is
+/// `net_mesh_find_nodes`'s filter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn net_mesh_find_capabilities(
+    handle: *mut MeshNodeHandle,
+    filter_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_len: *mut usize,
+) -> c_int {
+    if handle.is_null() || filter_json.is_null() || out_json.is_null() || out_len.is_null() {
+        return NetError::NullPointer.into();
+    }
+    let h = unsafe { &*handle };
+    let _op = match h.guard.try_enter() {
+        Some(op) => op,
+        None => return NetError::ShuttingDown.into(),
+    };
+    let Some(s) = (unsafe { c_str_to_string(filter_json) }) else {
+        return NetError::InvalidUtf8.into();
+    };
+    let parsed: CapabilityFilterJson = match serde_json::from_str(&s) {
+        Ok(v) => v,
+        Err(_) => return NetError::InvalidJson.into(),
+    };
+    let filter = match capability_filter_from_json(parsed) {
+        Ok(f) => f,
+        Err(_) => return NetError::InvalidJson.into(),
+    };
+    let snapshots: Vec<serde_json::Value> = h
+        .inner
+        .find_capability_snapshots(&filter)
+        .iter()
+        .map(capability_snapshot_json)
+        .collect();
+    write_json_out(&snapshots, out_json, out_len)
 }
 
 /// Query the local capability index. Writes a JSON array of node
@@ -4949,6 +5046,148 @@ mod tests {
                 .and_then(|v| v.trim().trim_end_matches(',').parse().ok())
                 .unwrap_or_else(|| panic!("{name}: unparseable `{line}`"));
             assert_eq!(declared, NET_ERR_MESH_START_REFUSED, "{name}");
+        }
+    }
+
+    /// Capability parts, slice 6: the typed announce refusal and the
+    /// capability snapshot with its `complete` flag, through the C ABI.
+    mod capability_parts_c_abi {
+        use super::super::*;
+        use std::ffi::{CStr, CString};
+        use std::ptr::null_mut;
+
+        /// Both header copies declare the refusal code this module returns.
+        #[test]
+        fn headers_declare_the_capability_refused_code() {
+            for (name, header) in [
+                ("include/net.go.h", include_str!("../../include/net.go.h")),
+                ("go/net.h", include_str!("../../../../../go/net.h")),
+            ] {
+                let line = header
+                    .lines()
+                    .find(|l| l.trim_start().starts_with("NET_ERR_CAPABILITY_REFUSED ="))
+                    .unwrap_or_else(|| panic!("{name} must declare NET_ERR_CAPABILITY_REFUSED"));
+                let declared: c_int = line
+                    .split('=')
+                    .nth(1)
+                    .and_then(|v| v.trim().trim_end_matches(',').parse().ok())
+                    .unwrap_or_else(|| panic!("{name}: unparseable `{line}`"));
+                assert_eq!(declared, NET_ERR_CAPABILITY_REFUSED, "{name}");
+                assert_ne!(declared, NET_ERR_CAPABILITY);
+            }
+        }
+
+        fn new_node(parts: bool) -> *mut MeshNodeHandle {
+            let cfg = CString::new(format!(
+                r#"{{"bind_addr":"127.0.0.1:0","psk_hex":"{}","capability_parts":{parts}}}"#,
+                "42".repeat(32),
+            ))
+            .unwrap();
+            let mut handle = null_mut();
+            assert_eq!(unsafe { net_mesh_new(cfg.as_ptr(), &mut handle) }, 0);
+            handle
+        }
+
+        fn free_node(handle: *mut MeshNodeHandle) {
+            unsafe {
+                net_mesh_shutdown(handle);
+                net_mesh_free(handle);
+            }
+        }
+
+        fn announce(handle: *mut MeshNodeHandle, tags: &[String]) -> c_int {
+            let caps = CString::new(serde_json::json!({ "tags": tags }).to_string()).unwrap();
+            unsafe { net_mesh_announce_capabilities(handle, caps.as_ptr()) }
+        }
+
+        fn take_json(out: *mut c_char) -> serde_json::Value {
+            let text = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+            unsafe { crate::ffi::net_free_string(out) };
+            serde_json::from_str(&text).unwrap()
+        }
+
+        /// A refused announce returns `NET_ERR_CAPABILITY_REFUSED`, not the
+        /// catch-all; the `capability_parts` config key reaches the core
+        /// (the same 12 KB set is refused with parts off and announced
+        /// with parts on).
+        #[test]
+        fn a_refused_announce_has_its_own_code_and_the_parts_key_is_forwarded() {
+            let wide: Vec<String> = (0..300)
+                .map(|i| format!("user-tag-{i:04}-{}", "x".repeat(24)))
+                .collect();
+            let off = new_node(false);
+            assert_eq!(
+                announce(off, &wide),
+                NET_ERR_CAPABILITY_REFUSED,
+                "over one packet, parts off"
+            );
+            let too_many: Vec<String> = (0..=8_192).map(|i| format!("t{i}")).collect();
+            assert_eq!(
+                announce(off, &too_many),
+                NET_ERR_CAPABILITY_REFUSED,
+                "over the tag cap"
+            );
+            assert_eq!(announce(off, &["small".to_owned()]), 0);
+            free_node(off);
+
+            let on = new_node(true);
+            assert_eq!(
+                announce(on, &wide),
+                0,
+                "parts on: the same set goes out as parts"
+            );
+            free_node(on);
+        }
+
+        /// `net_mesh_capabilities_of` and `net_mesh_find_capabilities`
+        /// write the snapshot JSON with its `complete` flag; an unknown
+        /// node is `null`.
+        #[test]
+        fn snapshots_carry_the_complete_flag() {
+            let node = new_node(false);
+            assert_eq!(announce(node, &["role-a".to_owned()]), 0);
+            let id = unsafe { net_mesh_node_id(node) };
+
+            let (mut out, mut len) = (null_mut(), 0usize);
+            assert_eq!(
+                unsafe { net_mesh_capabilities_of(node, id, &mut out, &mut len) },
+                0
+            );
+            let snap = take_json(out);
+            assert_eq!(snap["node_id"], serde_json::json!(id));
+            assert_eq!(snap["complete"], serde_json::json!(true));
+            assert!(
+                snap["tags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t == "role-a"),
+                "{snap}"
+            );
+            assert!(snap["metadata"].is_object());
+
+            let (mut out, mut len) = (null_mut(), 0usize);
+            assert_eq!(
+                unsafe { net_mesh_capabilities_of(node, id ^ 0xDEAD, &mut out, &mut len) },
+                0
+            );
+            assert_eq!(take_json(out), serde_json::Value::Null);
+
+            let filter = CString::new("{}").unwrap();
+            let (mut out, mut len) = (null_mut(), 0usize);
+            assert_eq!(
+                unsafe { net_mesh_find_capabilities(node, filter.as_ptr(), &mut out, &mut len) },
+                0
+            );
+            let found = take_json(out);
+            let mine = found
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["node_id"] == serde_json::json!(id))
+                .expect("its own snapshot");
+            assert_eq!(mine["complete"], serde_json::json!(true));
+            free_node(node);
         }
     }
 

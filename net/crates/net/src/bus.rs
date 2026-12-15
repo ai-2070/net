@@ -48,6 +48,7 @@ fn replay_outcome(outcome: ShutdownOutcome) -> Result<(), AdapterError> {
         AdapterError::Backpressure => AdapterError::Backpressure,
         AdapterError::Connection(m) => AdapterError::Connection(m.clone()),
         AdapterError::Shutdown => AdapterError::Shutdown,
+        AdapterError::AnnounceRefused(r) => AdapterError::AnnounceRefused(r.clone()),
         // `serde_json::Error` is not `Clone`; keep its message.
         AdapterError::Serialization(e) => AdapterError::Fatal(format!("serialization error: {e}")),
     })

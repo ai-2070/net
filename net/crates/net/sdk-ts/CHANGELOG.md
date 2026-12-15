@@ -16,6 +16,14 @@ install time.
 
 ### Changed
 
+- **Capability parts are on by default** (the transition release). A
+  node announces its capabilities as signed entry parts, so a set larger
+  than one packet is announced instead of refused, and still sends the
+  whole-set announcement beside them while it fits one packet. Pass
+  `capabilityParts: false` for the one-packet announcement of earlier
+  releases (refused when it does not fit). The next breaking release
+  removes the whole-set form.
+
 - **`EventStream.stop()` takes effect at once.** It used to be checked only
   before each poll, so the rest of a fetched batch, and the whole response of
   a poll in flight, were still yielded after `stop()`. Now nothing is yielded
@@ -69,6 +77,37 @@ install time.
   parser; they used to be `legacy` tags. So `validateCapabilities` reports an
   empty typed value as a `type_mismatch` error, not a `legacy_tag` warning,
   and `isReportValid` refuses it. An empty key is an `unknown_key` warning.
+
+### Added
+
+- **Capability snapshots with a `complete` flag** (capability parts):
+  `MeshNode.capabilitiesOf(nodeId)` returns a peer's discovered set as
+  `{ nodeId, tags, metadata, complete }` (or `null`), and
+  `findCapabilities(filter)` returns one per `findNodes` match. `complete`
+  is `false` only for a peer announcing as capability parts whose current
+  era has not fully arrived.
+- **Three-valued predicate evaluation:** `evaluatePredicatePartial(pred,
+  tags, metadata, complete)` returns a `Truth` (`'true' | 'false' |
+  'unknown'`) matching the substrate's `Predicate::evaluate_partial`; on an
+  incomplete set a miss is `'unknown'`, so a negated predicate cannot match
+  a peer whose entry has not arrived. `snapshotMatches` / `filterSnapshots`
+  admit only `'true'` and never a peer with no snapshot (the eligibility
+  floor). Pinned by `tests/cross_lang_capability/predicate_eval_partial.json`.
+- **`capabilityParts`** on `MeshNodeConfig`: announce as signed entry parts,
+  so a set larger than one packet can be published (on by default; see
+  above).
+
+### Changed
+
+- **A refused announce throws the typed refusal.** `announceCapabilities`
+  on a set over a budget (the tag caps, one packet with capability parts
+  off, or an entry / the per-origin budget with them on) now throws an
+  `Error` whose message is `announce_refused:<kind>: <message>` instead of
+  `capability: connection error: …`; `announceRefusalKind(err)` returns the
+  kind (`too_many_tags`, `tag_too_long`, `too_many_blob_heat_tags`,
+  `over_one_packet`, `not_entries`, `entry_too_large`,
+  `over_origin_budget`). Code matching the old message text must match the
+  kind instead. Nothing was changed by the refused announce.
 
 ### Added
 

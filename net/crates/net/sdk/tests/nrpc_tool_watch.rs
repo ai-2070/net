@@ -326,6 +326,87 @@ async fn tool_watch_overflow_drops_deltas_and_emits_resync() {
     );
 }
 
+/// The over-the-wire twin of the overflow witness above (capability
+/// announcement parts, slice 5): the flood is no longer injected into the
+/// server's fold — a real third node ANNOUNCES it, as signed entry parts
+/// (a 1,600-tool set no single packet carries), and the server's watch
+/// overflows on what arrived over the wire. Before parts no peer could
+/// have sent that announcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tool_watch_overflow_over_the_wire_drops_deltas_and_emits_resync() {
+    let (client, server, server_addr) = build_pair().await;
+    handshake(&client, &server, server_addr).await;
+
+    // The origin: parts on. The started server dials it (a started node
+    // cannot accept a new direct handshake).
+    let origin = MeshBuilder::new("127.0.0.1:0", &PSK)
+        .unwrap()
+        .capability_parts(true)
+        .build()
+        .await
+        .unwrap();
+    let (origin_id, server_id) = (origin.inner().node_id(), server.inner().node_id());
+    let origin_addr = origin.inner().local_addr();
+    let origin_pub = *origin.inner().public_key();
+    let (r1, r2) = tokio::join!(
+        origin.inner().accept(server_id),
+        server.inner().connect(origin_addr, &origin_pub, origin_id),
+    );
+    r1.expect("accept");
+    r2.expect("connect");
+    origin.start().expect("origin start");
+
+    server.serve_tool_watch();
+    let mut stream = open_watch(&client, &server, Some(1)).await;
+    assert!(wait_subscribed(&server, 1).await, "handler must start");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let flood = STREAMING_PUMP_CAPACITY + TOOL_WATCH_SUBSCRIBER_BUFFER + 512;
+    let tools: Vec<ToolCapability> = (0..flood)
+        .map(|i| ToolCapability::new(format!("flood_{i:05}"), format!("flood_{i:05}")))
+        .collect();
+    origin
+        .inner()
+        .announce_capabilities(CapabilitySet::new().add_tools(tools))
+        .await
+        .expect("with parts on, the flood is announceable");
+    assert!(
+        wait_until(
+            || server
+                .list_tools(None)
+                .iter()
+                .filter(|d| d.tool_id.starts_with("flood_"))
+                .count()
+                == flood,
+            Duration::from_secs(20),
+        )
+        .await,
+        "the server never materialized the flood from the wire: {:?}",
+        server.inner().capability_part_stats(),
+    );
+    assert!(server.inner().capability_part_stats().parts_accepted > 0);
+
+    // Resume polling: a prefix of buffered Change frames, then Resync.
+    let mut changes_before_resync = 0usize;
+    let saw_resync = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match stream.next().await {
+                Some(Ok(ToolWatchFrame::Resync)) => break true,
+                Some(Ok(ToolWatchFrame::Change(_))) => changes_before_resync += 1,
+                Some(Err(e)) => panic!("stream error before Resync: {e:?}"),
+                None => break false,
+            }
+        }
+    })
+    .await
+    .expect("Resync frame within 60s");
+    assert!(saw_resync, "stream must deliver Resync, not close");
+    assert!(
+        changes_before_resync < flood,
+        "overflow must have dropped deltas ({changes_before_resync} of {flood} delivered)",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // (c) callee-side capability gate on the streaming bridge
 // ---------------------------------------------------------------------------

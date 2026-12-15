@@ -144,6 +144,22 @@ pub enum SdkError {
     /// (`reflex-timeout` / `peer-not-reachable` / `transport` /
     /// `rendezvous-no-relay` / `rendezvous-rejected` /
     /// `punch-failed` / `port-map-unavailable` / `unsupported`).
+    /// An announce — or a service registration that would change what
+    /// the next announce publishes — refused the capability set it was
+    /// given, and nothing was changed. Not retryable as is: the set must
+    /// shrink (or, for an over-one-packet set, go out as capability
+    /// parts, [`crate::MeshBuilder::capability_parts`]).
+    ///
+    /// [`net::error::AnnounceRefusal::kind`] is the stable
+    /// classification, and [`net::error::AnnounceRefusal::to_wire`] the
+    /// `announce_refused:<kind>: <message>` string the Node, Python and
+    /// Go bindings surface; the shared fixture is
+    /// `tests/cross_lang_capability/announce_refusal_vectors.json`.
+    /// (Before capability parts slice 6 this was an
+    /// [`Self::Adapter`] string.)
+    #[error("{}", .0.to_wire())]
+    AnnounceRefused(net::error::AnnounceRefusal),
+
     #[cfg(feature = "nat-traversal")]
     #[error("traversal {kind}: {message}")]
     Traversal {
@@ -215,7 +231,22 @@ impl From<net::error::ConsumerError> for SdkError {
 
 impl From<net::error::AdapterError> for SdkError {
     fn from(e: net::error::AdapterError) -> Self {
-        SdkError::Adapter(e.to_string())
+        match e {
+            net::error::AdapterError::AnnounceRefused(refusal) => {
+                SdkError::AnnounceRefused(refusal)
+            }
+            other => SdkError::Adapter(other.to_string()),
+        }
+    }
+}
+
+impl SdkError {
+    /// The typed announce refusal this error carries, if it is one.
+    pub fn announce_refusal(&self) -> Option<&net::error::AnnounceRefusal> {
+        match self {
+            SdkError::AnnounceRefused(refusal) => Some(refusal),
+            _ => None,
+        }
     }
 }
 

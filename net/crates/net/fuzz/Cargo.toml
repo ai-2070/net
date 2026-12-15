@@ -39,6 +39,9 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 # surfaces the nRPC request decoder; `dataforts` surfaces the
 # blob TransferHeader.
 net = { package = "net-mesh", version = "0.47.0", path = "..", features = ["net", "nat-traversal", "port-mapping", "cortex", "dataforts"] }
+# The capability-part codec lives in the wire crate (`net_wire::cap_part`),
+# which the core depends on but does not re-export as a module.
+net-mesh-wire = { version = "0.47.0", path = "../wire" }
 
 # Prevent this from being pulled into the parent workspace —
 # cargo-fuzz is designed to be invoked from inside this dir.
@@ -48,6 +51,20 @@ members = ["."]
 [[bin]]
 name = "capability_announcement_from_bytes"
 path = "fuzz_targets/capability_announcement_from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capability_part_decode"
+path = "fuzz_targets/capability_part_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capability_repair_decode"
+path = "fuzz_targets/capability_repair_decode.rs"
 test = false
 doc = false
 bench = false

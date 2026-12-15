@@ -255,6 +255,113 @@ fn the_leaf_announcement_vector_replays_inside_wasm() {
     }
 }
 
+/// The capability-part vectors inside wasm: the shared wire codec
+/// decodes every part, and the browser-side Ed25519 verifies each
+/// signature (slice 1 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+#[wasm_bindgen_test]
+fn the_capability_part_vectors_replay_inside_wasm() {
+    use net_leaf::identity::verify_entity_signature;
+    use net_wire::cap_part::{EntryRecord, Part, PartPayload};
+
+    let mut verified = 0;
+    for (name, source) in test_vectors::CAPABILITY_PARTS {
+        let doc = json(source);
+        let Some(parts) = doc["parts"].as_array() else {
+            continue;
+        };
+        let entity: [u8; 32] = unhex(field(&doc, "/signing_key/entity_id_hex"))
+            .try_into()
+            .expect("32 bytes");
+        let mut reassembled = Vec::new();
+        for described in parts {
+            let bytes = unhex(described["hex"].as_str().expect("hex"));
+            let part = Part::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            verify_entity_signature(&entity, &part.signing_message(), &part.signature())
+                .unwrap_or_else(|e| panic!("{name}: {e} on wasm32"));
+            assert_eq!(
+                hex(&part.signing_message()),
+                described["signing_message_hex"].as_str().expect("message"),
+                "{name}: the signing message differs on wasm32"
+            );
+            if let PartPayload::Slice { data, .. } = part.payload {
+                reassembled.extend_from_slice(data);
+            }
+            verified += 1;
+        }
+        if let Some(key) = doc["entry_key_hex"].as_str() {
+            let record = EntryRecord::decode_exact(&reassembled).expect("one record");
+            assert_eq!(
+                hex(&record.entry_key(0).0),
+                key,
+                "{name}: BLAKE2s on wasm32"
+            );
+        }
+    }
+    assert_eq!(verified, 7);
+}
+
+/// The leaf's own announcement as capability parts, inside wasm (slice
+/// 7 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): the leaf's
+/// entries, the shared wire emitter signing with the browser-side
+/// Ed25519, per-part verification, and the browser-profile store
+/// materializing the origin from wasm's wall clock.
+#[wasm_bindgen_test]
+fn the_leafs_capability_parts_round_trip_inside_wasm() {
+    use net_leaf::announce::announced_tags;
+    use net_leaf::cap_parts::{entries_for_tags, verify_part, PartsStore};
+    use net_leaf::identity::{EntityKeypair, LeafIdentity};
+    use net_wire::cap_part::{Now, PartEmitter};
+
+    let identity = LeafIdentity::from_secrets(EntityKeypair::from_secret([0x37; 32]), [0x73; 32]);
+    let tags = announced_tags(&["chat".to_string(), "region:eu".to_string()]);
+    let entries = entries_for_tags(&tags, Some(*identity.noise().public_key()));
+    let now_ms = net_leaf::clock::now_unix_nanos() / 1_000_000;
+    let mut emitter = PartEmitter::new();
+    let sign = |m: &[u8]| identity.entity().sign(m);
+    emitter
+        .sync(
+            *identity.entity().entity_id(),
+            identity.node_id(),
+            1,
+            &entries,
+            b"",
+            (now_ms / 1000) as u32 + 300,
+            300,
+            now_ms,
+            &sign,
+        )
+        .expect("sync on wasm32");
+    let mut store = PartsStore::new();
+    let mut changes = Vec::new();
+    for bytes in emitter.take_broadcast() {
+        let (origin, part) = verify_part(&bytes).expect("verifies on wasm32");
+        assert_eq!(origin, identity.node_id());
+        store.ingest(
+            7,
+            origin,
+            &part,
+            Now {
+                mono_ms: 1,
+                unix_ms: now_ms,
+            },
+            true,
+            &mut changes,
+        );
+    }
+    let view = store
+        .announcement(identity.node_id())
+        .expect("the node entry landed");
+    assert!(view.complete);
+    assert_eq!(
+        view.noise_pubkey.as_ref(),
+        Some(identity.noise().public_key())
+    );
+    assert_eq!(
+        view.capabilities, tags,
+        "the parts carry the whole-set tags"
+    );
+}
+
 /// The leaf's nRPC client codec, inside wasm.
 #[wasm_bindgen_test]
 fn the_nrpc_frame_vector_replays_inside_wasm() {

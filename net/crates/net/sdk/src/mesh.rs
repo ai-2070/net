@@ -261,6 +261,8 @@ pub struct MeshBuilder {
     #[cfg(feature = "port-mapping")]
     try_port_mapping: bool,
     announce_noise_key: bool,
+    /// `None` keeps the core's default.
+    capability_parts: Option<bool>,
     #[cfg(feature = "nat-traversal")]
     auto_direct_upgrade: bool,
 }
@@ -295,6 +297,7 @@ impl MeshBuilder {
             #[cfg(feature = "port-mapping")]
             try_port_mapping: false,
             announce_noise_key: false,
+            capability_parts: None,
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
         })
@@ -541,6 +544,18 @@ impl MeshBuilder {
         self
     }
 
+    /// Announce this node's capabilities as signed entry parts, so a set
+    /// larger than one packet (many tools, inline schemas, hundreds of
+    /// services) reaches peers instead of being refused. On by default
+    /// (the transition release); the whole-set announcement still goes out
+    /// beside the parts while it fits one packet, for peers that predate
+    /// parts. `false` restores the one-packet announcement, refused when it
+    /// does not fit. See `MeshNodeConfig::capability_parts`.
+    pub fn capability_parts(mut self, enable: bool) -> Self {
+        self.capability_parts = Some(enable);
+        self
+    }
+
     /// Enable the background direct-path upgrade: once a session
     /// to a peer is established via a relay, the mesh
     /// opportunistically re-handshakes over a direct path and
@@ -642,6 +657,9 @@ impl MeshBuilder {
         }
         if self.announce_noise_key {
             config = config.with_announce_noise_key(true);
+        }
+        if let Some(enable) = self.capability_parts {
+            config = config.with_capability_parts(enable);
         }
         #[cfg(feature = "port-mapping")]
         if self.try_port_mapping {
@@ -1662,6 +1680,30 @@ impl Mesh {
     /// our own announcement matches.
     pub fn find_nodes(&self, filter: &crate::capabilities::CapabilityFilter) -> Vec<u64> {
         self.node.find_nodes_by_filter(filter)
+    }
+
+    /// `node_id`'s capability set as this node has discovered it, with
+    /// its `complete` flag, or `None` when nothing is known of it.
+    ///
+    /// `complete` is `false` only for a peer announcing as capability
+    /// parts ([`crate::MeshBuilder::capability_parts`]) whose current
+    /// era has not fully arrived: the set holds what has landed, and an
+    /// absence in it is not yet evidence. A whole-set announcement, and
+    /// this node's own set, is always complete. Evaluate predicates over
+    /// it with
+    /// [`Predicate::evaluate_partial`](crate::capabilities::predicate::Predicate::evaluate_partial),
+    /// passing the flag, so a negated predicate waits for completeness.
+    pub fn capabilities_of(&self, node_id: u64) -> Option<crate::capabilities::CapabilitySnapshot> {
+        self.node.capability_snapshot(node_id)
+    }
+
+    /// [`Self::find_nodes`], each match with its
+    /// [`Self::capabilities_of`] snapshot and `complete` flag.
+    pub fn find_capabilities(
+        &self,
+        filter: &crate::capabilities::CapabilityFilter,
+    ) -> Vec<crate::capabilities::CapabilitySnapshot> {
+        self.node.find_capability_snapshots(filter)
     }
 
     // ---- Gang-claim resource-island scheduler ------------------------

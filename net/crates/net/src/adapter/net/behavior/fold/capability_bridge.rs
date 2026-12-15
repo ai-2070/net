@@ -388,19 +388,43 @@ pub(crate) fn verify_announced_owner_cert(
     floors: Option<&OrgRevocationState>,
     skew_secs: u64,
 ) -> Option<VerifiedOwner> {
-    let cert = ann.owner_cert.as_ref()?;
+    verify_owner_cert(
+        ann.node_id,
+        &ann.entity_id,
+        ann.owner_cert.as_ref(),
+        outer_signature_verified,
+        floors,
+        skew_secs,
+    )
+}
+
+/// [`verify_announced_owner_cert`] on its parts: the announcing node id
+/// and entity, the cert it carried, and whether the signed statement
+/// that carried it verified. The entry path calls it with the `node`
+/// entry's cert and the verification of the part that carried that
+/// entry (`capability_entry`); the checks are the same five, in the
+/// same order.
+pub(crate) fn verify_owner_cert(
+    node_id: NodeId,
+    entity_id: &crate::adapter::net::identity::EntityId,
+    owner_cert: Option<&super::super::org::OrgMembershipCert>,
+    outer_signature_verified: bool,
+    floors: Option<&OrgRevocationState>,
+    skew_secs: u64,
+) -> Option<VerifiedOwner> {
+    let cert = owner_cert?;
     if !outer_signature_verified {
         tracing::debug!(
-            node_id = format!("{:#x}", ann.node_id),
+            node_id = format!("{:#x}", node_id),
             org = %cert.org_id,
             "dropping owner cert: enclosing announcement is not signature-verified \
              (announcement handling unchanged)"
         );
         return None;
     }
-    if cert.member != ann.entity_id {
+    if cert.member != *entity_id {
         tracing::debug!(
-            node_id = format!("{:#x}", ann.node_id),
+            node_id = format!("{:#x}", node_id),
             org = %cert.org_id,
             "dropping owner cert: member does not match announcing entity (announcement kept)"
         );
@@ -411,9 +435,9 @@ pub(crate) fn verify_announced_owner_cert(
     // `retract_floored_ownership` locates entries to retract via
     // `member.node_id()`, and the install sweep and post-apply recheck both
     // search `by_node[entity.node_id()]`. That only works because production
-    // ingest guarantees `ann.entity_id.node_id() == ann.node_id` (enforced at
+    // ingest guarantees `entity_id.node_id() == node_id` (enforced at
     // the dispatch site). An announcement violating it lands the projection in
-    // `by_node[ann.node_id]` while every retraction path looks under
+    // `by_node[node_id]` while every retraction path looks under
     // `by_node[entity.node_id()]` — so NO floor raise, no store install, and no
     // recheck can ever clear it, and `owner_org_for` keeps reporting the
     // revoked org indefinitely.
@@ -429,10 +453,10 @@ pub(crate) fn verify_announced_owner_cert(
     //
     // Synthetic-peer injection is unaffected: those announcements carry no
     // `owner_cert`, so they return at the `?` above and never reach this check.
-    if ann.entity_id.node_id() != ann.node_id {
+    if entity_id.node_id() != node_id {
         tracing::debug!(
-            node_id = format!("{:#x}", ann.node_id),
-            entity_node_id = format!("{:#x}", ann.entity_id.node_id()),
+            node_id = format!("{:#x}", node_id),
+            entity_node_id = format!("{:#x}", entity_id.node_id()),
             org = %cert.org_id,
             "dropping owner cert: announcing entity does not derive the announced node id \
              — an ownership projection under a mismatched node id could never be \
@@ -442,7 +466,7 @@ pub(crate) fn verify_announced_owner_cert(
     }
     if let Err(e) = cert.is_valid_with_skew(skew_secs) {
         tracing::debug!(
-            node_id = format!("{:#x}", ann.node_id),
+            node_id = format!("{:#x}", node_id),
             org = %cert.org_id,
             error = %e,
             "dropping unverifiable owner cert (announcement kept)"
@@ -453,7 +477,7 @@ pub(crate) fn verify_announced_owner_cert(
         let floor = floors.floor_for(&cert.org_id, &cert.member);
         if cert.generation < floor {
             tracing::debug!(
-                node_id = format!("{:#x}", ann.node_id),
+                node_id = format!("{:#x}", node_id),
                 org = %cert.org_id,
                 generation = cert.generation,
                 floor,
@@ -462,7 +486,7 @@ pub(crate) fn verify_announced_owner_cert(
             return None;
         }
     }
-    // `cert.member == ann.entity_id` was checked above, so this records
+    // `cert.member == *entity_id` was checked above, so this records
     // the announcing entity itself — the identity a discovery consumer
     // must pin against, not the node id that merely derives from it.
     //
@@ -863,12 +887,109 @@ pub(crate) fn synthesize_capability_set_in_state(
     state: &FoldState<CapabilityFold>,
     node_id: NodeId,
 ) -> Option<super::super::capability::CapabilitySet> {
+    synthesize_with_completeness_in_state(state, node_id).map(|(caps, _)| caps)
+}
+
+/// [`synthesize_capability_set_if_known`] together with whether the
+/// publisher's set is complete ([`CapabilityMembership::is_complete`]
+/// of every entry it holds). One fold read covers both, so the flag
+/// describes exactly the set returned.
+///
+/// Three-valued consumers pass the flag to
+/// [`Predicate::evaluate_partial`](super::super::predicate::Predicate::evaluate_partial):
+/// on an incomplete publisher a negated predicate is `Unknown`, never
+/// a match.
+pub fn synthesize_capability_set_with_completeness(
+    fold: &Fold<CapabilityFold>,
+    node_id: NodeId,
+) -> Option<(super::super::capability::CapabilitySet, bool)> {
+    fold.with_state(|state| synthesize_with_completeness_in_state(state, node_id))
+}
+
+/// Whether `node_id`'s capability set is complete: `Some(true)` for
+/// every whole-set announcement and for an entry-assembled set whose
+/// every part the receiver holds, `Some(false)` while parts are
+/// missing, `None` when the fold holds nothing for the node. The
+/// `complete` flag of a core capability snapshot.
+pub fn capability_set_completeness(fold: &Fold<CapabilityFold>, node_id: NodeId) -> Option<bool> {
+    fold.with_state(|state| {
+        let keys = state.keys_for(node_id)?;
+        Some(keys.iter().all(|k| {
+            state
+                .entries
+                .get(k)
+                .is_none_or(|entry| entry.payload.is_complete())
+        }))
+    })
+}
+
+/// One publisher's capability set as this node's fold holds it, with
+/// its `complete` flag: what an SDK hands a caller as a capability
+/// snapshot or a query result (capability parts, slice 6).
+///
+/// `complete` is `false` only for a publisher announcing as capability
+/// parts whose current era this node does not yet hold whole; a
+/// whole-set announcement (and this node's own set) is always complete.
+/// A three-valued evaluator takes it as its `complete` argument
+/// ([`Predicate::evaluate_partial`](super::super::predicate::Predicate::evaluate_partial)):
+/// on an incomplete snapshot a miss is `Unknown`, never evidence of
+/// absence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilitySnapshot {
+    /// The publisher.
+    pub node_id: NodeId,
+    /// Its capability set: the tags and metadata of what has arrived.
+    pub capabilities: super::super::capability::CapabilitySet,
+    /// Whether every part of the publisher's current era has arrived.
+    pub complete: bool,
+}
+
+impl CapabilitySnapshot {
+    /// The set's tags in their wire form, sorted: the `tags` half of the
+    /// `(tags, metadata)` context the SDK predicate evaluators take.
+    pub fn tag_strings(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .capabilities
+            .tags
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        tags.sort_unstable();
+        tags
+    }
+}
+
+/// `node_id`'s [`CapabilitySnapshot`], from one fold read, or `None`
+/// when the fold holds nothing for the node — including a parts
+/// publisher whose `node` entry has not landed (the eligibility floor:
+/// such an origin is in no fold path).
+pub fn capability_snapshot(
+    fold: &Fold<CapabilityFold>,
+    node_id: NodeId,
+) -> Option<CapabilitySnapshot> {
+    synthesize_capability_set_with_completeness(fold, node_id).map(|(capabilities, complete)| {
+        CapabilitySnapshot {
+            node_id,
+            capabilities,
+            complete,
+        }
+    })
+}
+
+/// [`synthesize_capability_set_with_completeness`] against a state that
+/// is already borrowed.
+pub(crate) fn synthesize_with_completeness_in_state(
+    state: &FoldState<CapabilityFold>,
+    node_id: NodeId,
+) -> Option<(super::super::capability::CapabilitySet, bool)> {
     let keys = state.keys_for(node_id)?;
     let mut caps = super::super::capability::CapabilitySet::new();
+    let mut complete = true;
     for k in keys {
         let Some(entry) = state.entries.get(k) else {
             continue;
         };
+        complete &= entry.payload.is_complete();
         for s in &entry.payload.tags {
             if let Ok(tag) = super::super::tag::Tag::parse(s) {
                 caps.tags.insert(tag);
@@ -878,7 +999,7 @@ pub(crate) fn synthesize_capability_set_in_state(
             caps.metadata.insert(mk.clone(), mv.clone());
         }
     }
-    Some(caps)
+    Some((caps, complete))
 }
 
 /// Default capacity for the per-fold capability-set cache. Covers
@@ -1550,7 +1671,69 @@ pub fn translate_announcement(
     ann: &CapabilityAnnouncement,
     verified_owner: Option<VerifiedOwner>,
 ) -> SignedAnnouncement<CapabilityMembership> {
-    let (tags, region, hw_view) = project_tags(&ann.capabilities.tags);
+    SignedAnnouncement::placeholder(
+        CapabilityFold::KIND_ID,
+        0,
+        ann.node_id,
+        ann.version.max(1),
+        EnvelopeMeta {
+            announced_at: ann.timestamp_ns / 1_000,
+            ttl_secs: Some(effective_ttl_secs(ann)),
+            flags: 0,
+        },
+        project_membership(
+            &ann.capabilities.tags,
+            ann.capabilities.metadata.clone(),
+            AnnouncedNodeFields {
+                reflex_addr: ann.reflex_addr,
+                noise_pubkey: ann.noise_pubkey,
+                rtc_bootstrap: ann.rtc_bootstrap.clone(),
+                rtc_addr: ann.rtc_addr,
+                rtc_stun_addr: ann.rtc_stun_addr.clone(),
+                allowed_nodes: ann.allowed_nodes.clone(),
+                allowed_subnets: ann.allowed_subnets.clone(),
+                allowed_groups: ann.allowed_groups.clone(),
+            },
+            verified_owner,
+            false,
+        ),
+    )
+}
+
+/// The announcement-level fields a fold membership projects besides
+/// the capability set: the session-setup addresses and keys and the
+/// three allow-lists. A whole-set announcement carries them beside its
+/// `capabilities`; an entry-assembled set carries them in its `node`
+/// entry ([`crate::adapter::net::behavior::capability_entry`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AnnouncedNodeFields {
+    pub(crate) reflex_addr: Option<std::net::SocketAddr>,
+    pub(crate) noise_pubkey: Option<[u8; 32]>,
+    pub(crate) rtc_bootstrap: Option<String>,
+    pub(crate) rtc_addr: Option<std::net::SocketAddr>,
+    pub(crate) rtc_stun_addr: Option<String>,
+    pub(crate) allowed_nodes: Vec<u64>,
+    pub(crate) allowed_subnets: Vec<super::super::subnet::SubnetId>,
+    pub(crate) allowed_groups: Vec<super::super::group::GroupId>,
+}
+
+/// The fold membership of one publisher's capability set: the tag
+/// strings, the region and hardware projections, the node fields and
+/// the ownership projection. Shared by the whole-set path
+/// ([`translate_announcement`]) and the entry path (the per-origin union
+/// of `capability_entry`), so the two project a set identically.
+///
+/// `incomplete` marks a set assembled from entries the receiver does
+/// not yet hold all of ([`CapabilityMembership::incomplete`]); a
+/// whole-set announcement is never incomplete.
+pub(crate) fn project_membership(
+    tags: &std::collections::HashSet<super::super::tag::Tag>,
+    metadata: std::collections::BTreeMap<String, String>,
+    node: AnnouncedNodeFields,
+    verified_owner: Option<VerifiedOwner>,
+    incomplete: bool,
+) -> CapabilityMembership {
+    let (tags, region, hw_view) = project_tags(tags);
     let primary_gpu = hw_view.gpu.as_ref();
     let gpu_count =
         (primary_gpu.is_some() as u8).saturating_add(hw_view.additional_gpus.len() as u8);
@@ -1576,36 +1759,25 @@ pub fn translate_announcement(
     } else {
         None
     };
-
-    SignedAnnouncement::placeholder(
-        CapabilityFold::KIND_ID,
-        0,
-        ann.node_id,
-        ann.version.max(1),
-        EnvelopeMeta {
-            announced_at: ann.timestamp_ns / 1_000,
-            ttl_secs: Some(effective_ttl_secs(ann)),
-            flags: 0,
-        },
-        CapabilityMembership {
-            class_hash: 0,
-            tags,
-            hardware,
-            state: NodeState::Idle,
-            region,
-            price_quote: None,
-            reflex_addr: ann.reflex_addr,
-            noise_pubkey: ann.noise_pubkey,
-            rtc_bootstrap: ann.rtc_bootstrap.clone(),
-            rtc_addr: ann.rtc_addr,
-            rtc_stun_addr: ann.rtc_stun_addr.clone(),
-            allowed_nodes: ann.allowed_nodes.clone(),
-            allowed_subnets: ann.allowed_subnets.clone(),
-            allowed_groups: ann.allowed_groups.clone(),
-            metadata: ann.capabilities.metadata.clone(),
-            owner: verified_owner,
-        },
-    )
+    CapabilityMembership {
+        class_hash: 0,
+        tags,
+        hardware,
+        state: NodeState::Idle,
+        region,
+        price_quote: None,
+        reflex_addr: node.reflex_addr,
+        noise_pubkey: node.noise_pubkey,
+        rtc_bootstrap: node.rtc_bootstrap,
+        rtc_addr: node.rtc_addr,
+        rtc_stun_addr: node.rtc_stun_addr,
+        allowed_nodes: node.allowed_nodes,
+        allowed_subnets: node.allowed_subnets,
+        allowed_groups: node.allowed_groups,
+        metadata,
+        owner: verified_owner,
+        incomplete,
+    }
 }
 
 /// Run a legacy-filter query against the fold and return the
@@ -1780,6 +1952,18 @@ pub(crate) fn scope_from_membership_tags(tags: &[String]) -> CapabilityScope {
 /// see the merged BTreeMap from every entry the publisher owns,
 /// per [`synthesize_capability_set`]'s last-write-wins merge
 /// on key collision.
+///
+/// **Three-valued** (decision 2 of the capability-parts plan): a
+/// publisher whose set is only partly known
+/// ([`CapabilityMembership::is_complete`] is false) is evaluated with
+/// [`Predicate::evaluate_partial`](super::super::predicate::Predicate::evaluate_partial),
+/// and only a `True` verdict is returned. A positive predicate matches
+/// such a publisher as soon as the entries it needs have landed; a
+/// negated one waits for completeness, so an origin whose
+/// `decommissioning` entry has not arrived yet never matches
+/// `Not(decommissioning = true)`. On a complete publisher — every
+/// whole-set announcement — the verdict is exactly two-valued
+/// evaluation's.
 pub fn filter_by_predicate(
     fold: &Fold<CapabilityFold>,
     predicate: &super::super::predicate::Predicate,
@@ -1787,10 +1971,14 @@ pub fn filter_by_predicate(
     let publishers: Vec<NodeId> = fold.with_state(|state| state.by_node.keys().copied().collect());
     let mut out = Vec::new();
     for node_id in publishers {
-        let caps = synthesize_capability_set(fold, node_id);
+        // A publisher evicted between the two reads synthesizes the empty
+        // set, as before; it is a whole (if vanished) set, so it keeps the
+        // two-valued verdict it always had.
+        let (caps, complete) = synthesize_capability_set_with_completeness(fold, node_id)
+            .unwrap_or_else(|| (super::super::capability::CapabilitySet::new(), true));
         let owned_tags: Vec<super::super::tag::Tag> = caps.tags.iter().cloned().collect();
         let ctx = super::super::predicate::EvalContext::new(&owned_tags, &caps.metadata);
-        if predicate.evaluate_unplanned(&ctx) {
+        if predicate.evaluate_partial(&ctx, complete).is_true() {
             out.push((node_id, caps));
         }
     }
@@ -2151,6 +2339,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             },
         )
         .expect("sign")
@@ -2195,6 +2384,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 owner,
+                incomplete: false,
             },
         )
         .expect("sign")
@@ -2613,6 +2803,7 @@ mod tests {
             allowed_groups: Vec::new(),
             metadata: std::collections::BTreeMap::new(),
             owner: None,
+            incomplete: false,
         };
         assert!(membership_passes_post_filter(&pass, &legacy));
 
@@ -2660,6 +2851,7 @@ mod tests {
             allowed_groups: Vec::new(),
             metadata: std::collections::BTreeMap::new(),
             owner: None,
+            incomplete: false,
         };
         assert!(membership_passes_post_filter(&ok, &legacy));
 
@@ -3653,6 +3845,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             },
         )
         .expect("sign v2");
@@ -4198,6 +4391,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             },
         )
         .expect("sign restricted");
@@ -4273,6 +4467,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 owner: None,
+                incomplete: false,
             },
         )
         .expect("sign restricted");
@@ -4373,6 +4568,7 @@ mod tests {
                         allowed_groups: groups,
                         metadata: std::collections::BTreeMap::new(),
                         owner: None,
+                        incomplete: false,
                     },
                 )
                 .expect("sign restricted")
@@ -4465,6 +4661,7 @@ mod tests {
                         allowed_groups: groups,
                         metadata: std::collections::BTreeMap::new(),
                         owner: None,
+                        incomplete: false,
                     },
                 )
                 .expect("sign restricted")
@@ -4565,6 +4762,7 @@ mod tests {
                     allowed_groups: Vec::new(),
                     metadata: std::collections::BTreeMap::new(),
                     owner: None,
+                    incomplete: false,
                 },
             )
             .expect("sign target"),

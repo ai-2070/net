@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 use net_sdk::capabilities::{
     CapabilityAnnouncement, CapabilityGroupId as GroupId, CapabilitySet,
-    CapabilitySubnetId as SubnetId, CapabilityTagError, Tag, MAX_ALLOW_LIST_LEN, RESERVED_PREFIXES,
+    CapabilitySubnetId as SubnetId, CapabilityTagError, Tag, MAX_ALLOW_LIST_LEN,
+    MAX_ANNOUNCEMENT_WIRE_BYTES, RESERVED_PREFIXES,
 };
 use serde::Serialize;
 
@@ -166,8 +167,17 @@ pub struct AnnounceArgs {
 
     /// Write the JSON announcement bytes here. Defaults to
     /// stdout.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "parts_dir")]
     pub out: Option<PathBuf>,
+
+    /// Write the announcement as signed capability PARTS instead of the
+    /// JSON form: one file per part (`part-00000.bin`, …) in DIR, created
+    /// if missing. The parts are one full era (revision 0) whose era is
+    /// the current wall-clock millisecond, each valid for `--ttl-secs`,
+    /// in the `0x0C05` wire form a node sends. A set over one packet is
+    /// not refused in this mode: parts carry any set a receiver holds.
+    #[arg(long = "parts-dir", value_name = "DIR")]
+    pub parts_dir: Option<PathBuf>,
 }
 
 pub async fn run(
@@ -444,11 +454,28 @@ async fn run_announce(
     ann.allowed_groups = allowed_groups;
     ann.sign(&keypair);
 
+    // 6a. Parts mode: one file per signed part.
+    if let Some(dir) = args.parts_dir.as_deref() {
+        return write_announcement_parts(dir, &args.key, &ann, &keypair).await;
+    }
+
     // 6. Emit JSON bytes. Operators pipe stdout or save via
     //    `--out`; downstream tooling parses with
     //    `CapabilityAnnouncement::from_bytes` and folds via
     //    `CapabilityIndex::index`.
     let bytes = ann.to_bytes();
+    // Announcement-parts slice 0 (gap 2): no peer could receive an
+    // announcement over one packet — native nodes refuse to announce
+    // one, and a forwarder never floods one — so writing it would hand
+    // the operator a file that silently goes nowhere.
+    if bytes.len() > MAX_ANNOUNCEMENT_WIRE_BYTES {
+        return Err(invalid_args(format!(
+            "the signed announcement is {} bytes and one packet carries at most \
+             {MAX_ANNOUNCEMENT_WIRE_BYTES} (capability announcements are not \
+             fragmented; announce fewer or shorter tags). Nothing was written",
+            bytes.len()
+        )));
+    }
     write_announcement_output(args.out.as_deref(), &args.key, &bytes).await?;
     Ok(())
 }
@@ -533,6 +560,43 @@ fn parse_groups(values: &[String]) -> Result<Vec<GroupId>, CliError> {
             })
         })
         .collect()
+}
+
+/// `cap announce --parts-dir`: the announcement as one full era of signed
+/// capability parts, one file per part, each staged and renamed into
+/// place like `--out` (and, like it, never onto `--key`).
+async fn write_announcement_parts(
+    dir: &Path,
+    key: &Path,
+    ann: &CapabilityAnnouncement,
+    keypair: &net::adapter::net::EntityKeypair,
+) -> Result<(), CliError> {
+    use net::adapter::net::behavior::capability_entry::era_parts;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| generic(format!("system clock: {e}")))?;
+    let era = now.as_millis() as u64;
+    let expiry = now
+        .as_secs()
+        .saturating_add(u64::from(ann.ttl_secs))
+        .min(u64::from(u32::MAX)) as u32;
+    let sign = |message: &[u8]| keypair.sign(message).to_bytes();
+    let parts = era_parts(ann, era, expiry, &sign)
+        .map_err(|e| invalid_args(format!("the announcement cannot be written as parts: {e}")))?;
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| generic(format!("create {}: {e}", dir.display())))?;
+    for (number, part) in parts.iter().enumerate() {
+        let path = dir.join(format!("part-{number:05}.bin"));
+        refuse_aliased_paths(&[("--key", key), ("--parts-dir", &path)])?;
+        publish_beside(&path, part, false, true, SeedArtifact::None).await?;
+    }
+    eprintln!(
+        "wrote {} capability part(s) of era {era} to {}",
+        parts.len(),
+        dir.display()
+    );
+    Ok(())
 }
 
 /// Write the announcement to `--out` (or stdout).

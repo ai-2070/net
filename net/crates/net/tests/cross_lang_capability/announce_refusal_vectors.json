@@ -1,0 +1,49 @@
+{
+  "description": "The canonical announce-refusal vocabulary (capability parts slice 6). Rust owns the classification (net::error::AnnounceRefusal::kind / to_wire; net_sdk::SdkError::AnnounceRefused); every language binding surfaces it verbatim and asserts against these vectors. A binding MUST recover `kind` from `wire` (prefix `announce_refused:`, the kind runs to the first `: `) and MUST NOT derive it from the message. `error` is the core AdapterError's Display. GENERATED - do not hand-edit; regenerate with: NET_REGENERATE_ANNOUNCE_REFUSAL_FIXTURE=1 cargo test --lib error::tests::the_announce_refusal_fixture_matches_the_classifier",
+  "prefix": "announce_refused:",
+  "vectors": [
+    {
+      "error": "announce: capability set refused, nothing was changed: the published set carries 8193 tags and a capability set holds at most 8192",
+      "kind": "too_many_tags",
+      "message": "the published set carries 8193 tags and a capability set holds at most 8192",
+      "wire": "announce_refused:too_many_tags: the published set carries 8193 tags and a capability set holds at most 8192"
+    },
+    {
+      "error": "announce: capability set refused, nothing was changed: tag 3 of the self-indexed set is 300 bytes and a tag holds at most 256",
+      "kind": "tag_too_long",
+      "message": "tag 3 of the self-indexed set is 300 bytes and a tag holds at most 256",
+      "wire": "announce_refused:tag_too_long: tag 3 of the self-indexed set is 300 bytes and a tag holds at most 256"
+    },
+    {
+      "error": "announce: capability set refused, nothing was changed: it carries more than 51 blob-heat tags",
+      "kind": "too_many_blob_heat_tags",
+      "message": "it carries more than 51 blob-heat tags",
+      "wire": "announce_refused:too_many_blob_heat_tags: it carries more than 51 blob-heat tags"
+    },
+    {
+      "error": "announce: capability set refused, nothing was changed: the signed announcement is 9216 bytes and one packet carries at most 8088 (with capability parts off, capability announcements are not fragmented; shrink its tags or metadata, or turn capability parts on)",
+      "kind": "over_one_packet",
+      "message": "the signed announcement is 9216 bytes and one packet carries at most 8088 (with capability parts off, capability announcements are not fragmented; shrink its tags or metadata, or turn capability parts on)",
+      "wire": "announce_refused:over_one_packet: the signed announcement is 9216 bytes and one packet carries at most 8088 (with capability parts off, capability announcements are not fragmented; shrink its tags or metadata, or turn capability parts on)"
+    },
+    {
+      "error": "announce: capability set refused, nothing was changed: it cannot be announced as entries: fixture reason",
+      "kind": "not_entries",
+      "message": "it cannot be announced as entries: fixture reason",
+      "wire": "announce_refused:not_entries: it cannot be announced as entries: fixture reason"
+    },
+    {
+      "error": "announce: capability set refused, nothing was changed: its tool entry \"fixture.tool\" is 1048600 bytes and a receiver buffers at most 1048576",
+      "kind": "entry_too_large",
+      "message": "its tool entry \"fixture.tool\" is 1048600 bytes and a receiver buffers at most 1048576",
+      "wire": "announce_refused:entry_too_large: its tool entry \"fixture.tool\" is 1048600 bytes and a receiver buffers at most 1048576"
+    },
+    {
+      "error": "announce: capability set refused, nothing was changed: its entries carry 8388700 bytes and a receiver holds at most 8388608 per origin",
+      "kind": "over_origin_budget",
+      "message": "its entries carry 8388700 bytes and a receiver holds at most 8388608 per origin",
+      "wire": "announce_refused:over_origin_budget: its entries carry 8388700 bytes and a receiver holds at most 8388608 per origin"
+    }
+  ],
+  "version": 1
+}

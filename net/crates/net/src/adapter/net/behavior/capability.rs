@@ -2612,6 +2612,22 @@ pub struct CapabilityAnnouncement {
 /// "lists > 64 use a group, not inline node enumeration."
 pub const MAX_ALLOW_LIST_LEN: usize = 64;
 
+/// Room a forwarder needs beyond the origin's signed bytes: the
+/// serialized `"hop_count":N,` field it adds (at most 16 bytes of JSON).
+pub const ANNOUNCEMENT_FORWARD_HEADROOM: usize = 16;
+
+/// The largest signed [`CapabilityAnnouncement`] (its
+/// [`to_bytes`](CapabilityAnnouncement::to_bytes) form) that any producer
+/// may publish: one unfragmented event, less the
+/// [`ANNOUNCEMENT_FORWARD_HEADROOM`] a forwarder needs (DISC-01).
+///
+/// Capability announcements are not fragmented. The native node refuses
+/// to announce past it, `net-mesh cap announce` refuses to write past it,
+/// and the leaf refuses to build past it; a forwarder that holds a larger
+/// one (reassembled from RTC fragments) folds it but never forwards it.
+pub const MAX_ANNOUNCEMENT_WIRE_BYTES: usize =
+    net_wire::protocol::MAX_EVENT_SIZE - ANNOUNCEMENT_FORWARD_HEADROOM;
+
 /// Borrowed canonical view of a [`CapabilityAnnouncement`] used by
 /// [`CapabilityAnnouncement::signed_payload`]. Per PERF_AUDIT §4.4 —
 /// emits the same byte sequence as the derived `Serialize` on a

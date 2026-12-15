@@ -50,6 +50,8 @@ jobs:
       matrix:
         target:
           - capability_announcement_from_bytes
+          - capability_part_decode
+          - capability_repair_decode
           - snapshot_reassembler_feed
           - nat_pmp_decode_response
           - migration_wire_decode

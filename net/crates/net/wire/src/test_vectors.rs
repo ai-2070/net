@@ -21,3 +21,36 @@
 /// ciphertext, or the AEAD seam has split the wire format between
 /// native and browser nodes.
 pub const AEAD_VECTOR: &str = include_str!("test_vectors/aead_vector.json");
+
+/// `capability_part_single.json` — one capability part (`0x0C05`)
+/// carrying one whole entry record.
+pub const CAPABILITY_PART_SINGLE: &str = include_str!("test_vectors/capability_part_single.json");
+
+/// `capability_part_packed.json` — one part packed with one record of
+/// every entry kind: the canonical JSON body of each kind.
+pub const CAPABILITY_PART_PACKED: &str = include_str!("test_vectors/capability_part_packed.json");
+
+/// `capability_part_slices.json` — one entry carried as three slices.
+pub const CAPABILITY_PART_SLICES: &str = include_str!("test_vectors/capability_part_slices.json");
+
+/// `capability_part_tombstone.json` — a diff with a tombstone, forwarded.
+pub const CAPABILITY_PART_TOMBSTONE: &str =
+    include_str!("test_vectors/capability_part_tombstone.json");
+
+/// `capability_part_refresh.json` — a refresh part.
+pub const CAPABILITY_PART_REFRESH: &str = include_str!("test_vectors/capability_part_refresh.json");
+
+/// `capability_part_repair.json` — `Want` and `NotHeld` (`0x0C06`).
+pub const CAPABILITY_PART_REPAIR: &str = include_str!("test_vectors/capability_part_repair.json");
+
+/// Every capability-part vector with its repository filename. The core's
+/// `cross_lang_wire` test generates them (it has the Ed25519 key) and
+/// asserts each is byte-identical to this package copy.
+pub const CAPABILITY_PART_ALL: [(&str, &str); 6] = [
+    ("capability_part_single.json", CAPABILITY_PART_SINGLE),
+    ("capability_part_packed.json", CAPABILITY_PART_PACKED),
+    ("capability_part_slices.json", CAPABILITY_PART_SLICES),
+    ("capability_part_tombstone.json", CAPABILITY_PART_TOMBSTONE),
+    ("capability_part_refresh.json", CAPABILITY_PART_REFRESH),
+    ("capability_part_repair.json", CAPABILITY_PART_REPAIR),
+];

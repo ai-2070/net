@@ -14,6 +14,32 @@ missing method at the call site rather than at install time. Unlike
 `@net-mesh/sdk`, this package never depends on `@net-mesh/core` — see
 the README on why it is a sibling package rather than a sub-path.
 
+## Unreleased — capability announcements as signed parts (slice 7)
+
+- **The `announcement` event decodes.** The leaf emits it nested,
+  `{"type":"announcement","announcement":{…}}`, and the decoder read
+  `nodeId`, `capabilities` and `rtcAddr` from the top level, where none
+  of them are: every field came back empty. It now reads the nested
+  object, and carries `entityId`, `noisePubkey`, `version`, `complete`,
+  `tools` and `metadata` too. `verified` is always `true` (the leaf
+  emits no event for an announcement it cannot verify).
+- **Two new events**, for nodes that announce as signed capability
+  parts: `capability_entry` (one entry of a node landed, changed or
+  left: `nodeId`, `kind`, `id`, `change`) and `capability_complete`
+  (`nodeId`, `complete`, `era`, `revision`).
+- **`query` descriptors gain `complete`, `tools` and `metadata`.**
+  `complete` is `false` while a node that announces as parts still has
+  parts missing, or has entries this leaf skipped over its local budgets
+  (an entry over its size limit, past its per-node caps): a positive match is real, a negative one is not yet
+  proof of absence. `tools` lists such a node's tool ids. A large
+  anchor (hundreds of tools) is now discoverable from a browser.
+- **`announce` sends parts.** The announcement goes out as signed
+  capability parts, plus the whole-set copy while it fits one packet; a
+  later `announce` to the same peer sends only what changed; the first
+  to each peer — another anchor, or the same one over a new session
+  after a reconnect — sends it the whole announcement. A set over one
+  packet is no longer refused with `AnnouncementTooLarge`.
+
 ## Unreleased — store fixes from the 2026-11-14 audit (Mediums H1, H2)
 
 - **One dead replica no longer silences the others.** A host sends each

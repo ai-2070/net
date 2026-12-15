@@ -1330,6 +1330,7 @@ mod tests {
             allowed_groups: Vec::new(),
             metadata: BTreeMap::new(),
             owner: None,
+            incomplete: false,
         };
         fold.apply(
             SignedAnnouncement::sign(

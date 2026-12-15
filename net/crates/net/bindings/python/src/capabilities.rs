@@ -19,6 +19,57 @@ use net::adapter::net::behavior::capability::{
 use net::adapter::net::behavior::Tag;
 
 // =========================================================================
+// Capability parts, slice 6: snapshots with `complete`, typed refusal
+// =========================================================================
+
+pyo3::create_exception!(
+    _net,
+    CapabilityAnnounceRefused,
+    pyo3::exceptions::PyRuntimeError,
+    "An announce refused the capability set it was given; nothing was \
+     changed. The message is the Rust-owned `announce_refused:<kind>: \
+     <message>` wire string; `announce_refusal_kind(str(e))` returns its \
+     kind. A RuntimeError subclass, so code catching RuntimeError still \
+     catches it."
+);
+
+/// The Python error an announce failure raises: a refused set is
+/// [`CapabilityAnnounceRefused`] carrying the core's wire string (never
+/// matched here by variant); anything else stays a `RuntimeError` with
+/// the `capability: ` prefix.
+pub(crate) fn announce_error(e: net::error::AdapterError) -> PyErr {
+    match e.announce_refusal() {
+        Some(refusal) => CapabilityAnnounceRefused::new_err(refusal.to_wire()),
+        None => pyo3::exceptions::PyRuntimeError::new_err(format!("capability: {e}")),
+    }
+}
+
+/// Rust's classification of an announce-refusal message: its kind, or
+/// `None` when `wire` is not an announce-refusal string this build knows.
+#[pyfunction]
+pub fn announce_refusal_kind(wire: &str) -> Option<&'static str> {
+    net::error::classify_announce_refused_wire(wire)
+}
+
+/// A capability snapshot as the dict `{"node_id", "tags", "metadata",
+/// "complete"}` (tags wire-format and sorted).
+pub(crate) fn capability_snapshot_to_py<'py>(
+    py: Python<'py>,
+    snapshot: &net::adapter::net::behavior::fold::capability_bridge::CapabilitySnapshot,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("node_id", snapshot.node_id)?;
+    dict.set_item("tags", snapshot.tag_strings())?;
+    let metadata = PyDict::new(py);
+    for (k, v) in &snapshot.capabilities.metadata {
+        metadata.set_item(k, v)?;
+    }
+    dict.set_item("metadata", metadata)?;
+    dict.set_item("complete", snapshot.complete)?;
+    Ok(dict)
+}
+
+// =========================================================================
 // Dict helpers
 // =========================================================================
 

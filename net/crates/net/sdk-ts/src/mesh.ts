@@ -36,7 +36,7 @@
  * ```
  */
 
-import { NetMesh as NapiNetMesh } from '@net-mesh/core';
+import { NetMesh as NapiNetMesh, announceRefusalKind as nativeAnnounceRefusalKind } from '@net-mesh/core';
 import type {
   IslandCriteria,
   IslandTopologyInput,
@@ -121,6 +121,7 @@ import {
   type GroupBy,
   type TagMatcher,
 } from './capability-aggregation';
+import type { CapabilitySnapshot } from './capability-enhancements';
 import type { SubnetId, SubnetPolicy } from './subnets';
 import type { Token } from './identity';
 
@@ -291,6 +292,13 @@ export interface MeshNodeConfig {
    * enforced end-to-end — this is presence-only policy today.
    */
   requireSignedCapabilities?: boolean;
+  /**
+   * Announce this node's capabilities as signed entry parts (capability
+   * parts), so a set larger than one packet can be published. Omitted =
+   * the core default (on since the transition release; `false` restores
+   * the one-packet announcement).
+   */
+  capabilityParts?: boolean;
   /**
    * Pin this node to a specific subnet. Omitted = no restriction
    * (`SubnetId::GLOBAL`). Visibility checks on the publish +
@@ -579,6 +587,7 @@ export class MeshNode {
       numShards: config.numShards,
       capabilityGcIntervalMs: config.capabilityGcIntervalMs,
       requireSignedCapabilities: config.requireSignedCapabilities,
+      capabilityParts: config.capabilityParts,
       subnet: config.subnet,
       subnetPolicy: config.subnetPolicy,
       identitySeed: config.identitySeed,
@@ -1002,6 +1011,25 @@ export class MeshNode {
    */
   async announceCapabilities(caps: CapabilitySet): Promise<void> {
     await this.native.announceCapabilities(capabilitySetToNapi(caps));
+  }
+
+  /**
+   * `nodeId`'s capability set as this node has discovered it, with its
+   * `complete` flag, or `null` when nothing is known of the node.
+   *
+   * `complete` is `false` only for a peer announcing as capability parts
+   * whose current era has not fully arrived: the set holds what has
+   * landed, and an absence in it is not yet evidence. Evaluate predicates
+   * over it with `evaluatePredicatePartial` / `snapshotMatches`, so a
+   * negated predicate waits for completeness.
+   */
+  capabilitiesOf(nodeId: bigint): CapabilitySnapshot | null {
+    return this.native.capabilitiesOf(nodeId) ?? null;
+  }
+
+  /** {@link findNodes}, each match with its {@link capabilitiesOf} snapshot. */
+  findCapabilities(filter: CapabilityFilter): CapabilitySnapshot[] {
+    return this.native.findCapabilities(capabilityFilterToNapi(filter));
   }
 
   /**
@@ -1695,3 +1723,17 @@ const everyNativeMeshMethodIsWrapped: [UnwrappedNativeMethod] extends [never]
   ? true
   : UnwrappedNativeMethod = true;
 void everyNativeMeshMethodIsWrapped;
+
+/**
+ * Rust's classification of an announce refusal: the kind
+ * (`"too_many_tags"`, `"over_one_packet"`, `"entry_too_large"`, …) of an
+ * error `announceCapabilities` threw because the set is over a budget, or
+ * `null` when it is not an announce refusal this build knows. The error's
+ * message is the Rust-owned `announce_refused:<kind>: <message>` wire
+ * string; nothing was changed by the refused announce. The shared fixture
+ * is `tests/cross_lang_capability/announce_refusal_vectors.json`.
+ */
+export function announceRefusalKind(error: unknown): string | null {
+  const message = error instanceof Error ? error.message : String(error);
+  return nativeAnnounceRefusalKind(message) ?? null;
+}

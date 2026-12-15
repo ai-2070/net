@@ -56,8 +56,44 @@ pub const NRPC_FRAME: &str = include_str!("test_vectors/nrpc_frame.json");
 /// this crate's encoder.
 pub const ENROLL_EXCHANGE: &str = include_str!("test_vectors/enroll_exchange.json");
 
+/// `capability_part_single.json` — a capability-part vector (`0x0C05` /
+/// `0x0C06`), generated and signed by the core's `cross_lang_wire` test.
+pub const CAPABILITY_PART_SINGLE: &str = include_str!("test_vectors/capability_part_single.json");
+
+/// `capability_part_packed.json` — a capability-part vector (`0x0C05` /
+/// `0x0C06`), generated and signed by the core's `cross_lang_wire` test.
+pub const CAPABILITY_PART_PACKED: &str = include_str!("test_vectors/capability_part_packed.json");
+
+/// `capability_part_slices.json` — a capability-part vector (`0x0C05` /
+/// `0x0C06`), generated and signed by the core's `cross_lang_wire` test.
+pub const CAPABILITY_PART_SLICES: &str = include_str!("test_vectors/capability_part_slices.json");
+
+/// `capability_part_tombstone.json` — a capability-part vector (`0x0C05` /
+/// `0x0C06`), generated and signed by the core's `cross_lang_wire` test.
+pub const CAPABILITY_PART_TOMBSTONE: &str =
+    include_str!("test_vectors/capability_part_tombstone.json");
+
+/// `capability_part_refresh.json` — a capability-part vector (`0x0C05` /
+/// `0x0C06`), generated and signed by the core's `cross_lang_wire` test.
+pub const CAPABILITY_PART_REFRESH: &str = include_str!("test_vectors/capability_part_refresh.json");
+
+/// `capability_part_repair.json` — a capability-part vector (`0x0C05` /
+/// `0x0C06`), generated and signed by the core's `cross_lang_wire` test.
+pub const CAPABILITY_PART_REPAIR: &str = include_str!("test_vectors/capability_part_repair.json");
+
+/// The capability-part vectors, which the leaf decodes with the shared
+/// `net_wire::cap_part` codec and verifies with its own Ed25519.
+pub const CAPABILITY_PARTS: [(&str, &str); 6] = [
+    ("capability_part_single.json", CAPABILITY_PART_SINGLE),
+    ("capability_part_packed.json", CAPABILITY_PART_PACKED),
+    ("capability_part_slices.json", CAPABILITY_PART_SLICES),
+    ("capability_part_tombstone.json", CAPABILITY_PART_TOMBSTONE),
+    ("capability_part_refresh.json", CAPABILITY_PART_REFRESH),
+    ("capability_part_repair.json", CAPABILITY_PART_REPAIR),
+];
+
 /// Every vector with its repository filename, for the parity test.
-pub const ALL: [(&str, &str); 10] = [
+pub const ALL: [(&str, &str); 16] = [
     ("net_header.json", NET_HEADER),
     ("routing_header.json", ROUTING_HEADER),
     ("event_frame.json", EVENT_FRAME),
@@ -74,4 +110,10 @@ pub const ALL: [(&str, &str); 10] = [
     ),
     ("nrpc_frame.json", NRPC_FRAME),
     ("enroll_exchange.json", ENROLL_EXCHANGE),
+    ("capability_part_single.json", CAPABILITY_PART_SINGLE),
+    ("capability_part_packed.json", CAPABILITY_PART_PACKED),
+    ("capability_part_slices.json", CAPABILITY_PART_SLICES),
+    ("capability_part_tombstone.json", CAPABILITY_PART_TOMBSTONE),
+    ("capability_part_refresh.json", CAPABILITY_PART_REFRESH),
+    ("capability_part_repair.json", CAPABILITY_PART_REPAIR),
 ];

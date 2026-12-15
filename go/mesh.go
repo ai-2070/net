@@ -265,6 +265,12 @@ type MeshConfig struct {
 	// could not accept legacy unsigned peers the way Node and Python can
 	// (SDK audit 2026-10-11).
 	RequireSignedCapabilities *bool `json:"require_signed_capabilities,omitempty"`
+	// CapabilityParts announces this node's capabilities as signed entry
+	// parts (capability parts, slice 6), so a set larger than one packet
+	// can be published. Leave nil for the core default (on since the
+	// transition release; false restores the one-packet announcement). A
+	// pointer so false can be sent explicitly.
+	CapabilityParts *bool `json:"capability_parts,omitempty"`
 
 	// SubnetExports is this provider's named-export map (SSDK §3.3): the
 	// provider-local labels ServeSubnetExported resolves against. A name is

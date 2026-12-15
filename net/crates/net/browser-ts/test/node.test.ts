@@ -322,6 +322,9 @@ describe('BrowserNode', () => {
         rtcAddr: '203.0.113.9:4433',
         noisePubkey: 'cd34',
         version: '9007199254740993',
+        complete: true,
+        tools: [],
+        metadata: {},
       },
       {
         nodeId: '7',
@@ -331,8 +334,30 @@ describe('BrowserNode', () => {
         rtcAddr: null,
         noisePubkey: null,
         version: null,
+        complete: true,
+        tools: [],
+        metadata: {},
       },
     ]);
+  });
+
+  // An anchor that announces as signed capability parts (slice 7 of the
+  // parts design): its tools arrive as entries, listed by id, and a
+  // descriptor says whether every part has reached this leaf yet.
+  it('carries complete, tools and metadata for a node that announces as parts', async () => {
+    const inner = new FakeNode({
+      queryJson:
+        '[{"node_id":"18446744073709551613","entity_id":"ab","capabilities":["ai-tool:search","rtc-anchor"],"rtc_addr":"198.51.100.7:4433","noise_pubkey":null,"version":"1765700000123","complete":false,"tools":["search","translate"],"metadata":{"region":"eu-west"}}]',
+    });
+    const node = await connected(inner);
+    const [anchor] = await node.query('ai-tool:search');
+    expect(anchor).toMatchObject({
+      nodeId: '18446744073709551613',
+      version: '1765700000123',
+      complete: false,
+      tools: ['search', 'translate'],
+      metadata: { region: 'eu-west' },
+    });
   });
 
   // A descriptor carries the DECIMAL id and the peer methods take

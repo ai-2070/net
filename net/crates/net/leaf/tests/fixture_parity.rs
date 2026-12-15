@@ -331,3 +331,57 @@ fn the_leaf_enrollment_encoder_reproduces_the_pinned_objects() {
         "the operator's message must survive: {text}"
     );
 }
+
+/// The capability-part vectors (slice 1 of
+/// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): every part
+/// decodes through the wire codec the leaf shares with the core, its
+/// signature verifies with the leaf's own Ed25519 verifier, a tampered
+/// part does not, and the three slices reassemble to the record whose
+/// key they carry.
+#[test]
+fn the_capability_part_vectors_verify_on_the_leaf() {
+    use net_leaf::identity::verify_entity_signature;
+    use net_wire::cap_part::{EntryRecord, Part, PartPayload};
+
+    let mut verified = 0;
+    for (name, source) in test_vectors::CAPABILITY_PARTS {
+        let doc: serde_json::Value = serde_json::from_str(source).expect(name);
+        let Some(parts) = doc["parts"].as_array() else {
+            continue;
+        };
+        let entity: [u8; 32] = unhex(field(&doc, "/signing_key/entity_id_hex"))
+            .try_into()
+            .expect("32 bytes");
+        let mut reassembled = Vec::new();
+        for described in parts {
+            let bytes = unhex(described["hex"].as_str().expect("hex"));
+            let part = Part::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(part.header.entity_id, entity, "{name}");
+            verify_entity_signature(&entity, &part.signing_message(), &part.signature())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut tampered = bytes.clone();
+            let at = tampered.len() - 65;
+            tampered[at] ^= 1;
+            if let Ok(tampered) = Part::decode(&tampered) {
+                assert!(
+                    verify_entity_signature(
+                        &entity,
+                        &tampered.signing_message(),
+                        &tampered.signature()
+                    )
+                    .is_err(),
+                    "{name}: a tampered part verified"
+                );
+            }
+            if let PartPayload::Slice { data, .. } = part.payload {
+                reassembled.extend_from_slice(data);
+            }
+            verified += 1;
+        }
+        if let Some(key) = doc["entry_key_hex"].as_str() {
+            let record = EntryRecord::decode_exact(&reassembled).expect("one record");
+            assert_eq!(hex_lower(&record.entry_key(0).0), key, "{name}");
+        }
+    }
+    assert_eq!(verified, 7, "every part of every vector was verified");
+}

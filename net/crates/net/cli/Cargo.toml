@@ -152,6 +152,8 @@ pkg-fmt = "zip"
 
 [dev-dependencies]
 portable-pty = "0.9"
+# `cap announce --parts-dir` witness: decode the written capability parts.
+net-mesh-wire = { version = "0.47.0", path = "../wire" }
 async-trait = "0.1"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 # Drive the binary in integration tests.

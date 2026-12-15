@@ -1,0 +1,25 @@
+{
+  "description": "A REFRESH part (§5): no entries, the origin's current (era, revision 1) and that revision's part_count, a new expiry. 121 bytes.",
+  "parts": [
+    {
+      "header": {
+        "era": 1765700000123,
+        "expiry": 1765700600,
+        "flags": 2,
+        "hop_count": 0,
+        "part_count": 1,
+        "part_number": 0,
+        "revision": 1,
+        "scope": 0
+      },
+      "hex": "000102ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd300007bd9eb1b9b0100000100000000000100f8733e69467d1ca590043248465f964efa6e0c974695842f459023f11b03d076436075b869b0815419a387c87e5ad12303b880ba8cb4cfd3b01db6b9af1a9a491ab4450c",
+      "signature_hex": "467d1ca590043248465f964efa6e0c974695842f459023f11b03d076436075b869b0815419a387c87e5ad12303b880ba8cb4cfd3b01db6b9af1a9a491ab4450c",
+      "signing_message_hex": "6e65742e6361702e706172742e76310102ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd300007bd9eb1b9b0100000100000000000100f8733e69"
+    }
+  ],
+  "signing_key": {
+    "entity_id_hex": "ed6a47a39da869b5446155e40b2d93f1e3f0167be26732bae7a3ef9d8e3a3fd3",
+    "node_id": "4942191705720757670",
+    "seed_hex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+  }
+}

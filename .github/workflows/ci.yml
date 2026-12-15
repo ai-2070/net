@@ -176,7 +176,13 @@ jobs:
           reliability::tests::adaptive_rto_rfc6298_and_clamps
           session::tests::a_refused_seal_does_not_consume_a_hop_sequence
           route_codec::tests::test_regression_routing_discriminator_survives_magic_collision_node_id
-          route_hop::tests::a_duplicate_exactly_one_window_behind_is_refused"
+          route_hop::tests::a_duplicate_exactly_one_window_behind_is_refused
+          cap_part::tests::the_capability_part_vectors_decode_and_re_encode_byte_for_byte
+          cap_part::tests::want_bounds_are_enforced
+          cap_part::receiver_tests::a_multi_part_entry_never_folds_half
+          cap_part::receiver_tests::the_next_era_fences_partials
+          cap_part::receiver_tests::last_writer_wins_is_order_independent
+          cap_part::receiver_tests::any_order_loss_and_duplication_converges_to_the_origins_set"
           missing=0
           for name in $REQUIRED; do
             # A here-string, not `printf | grep -q`: under pipefail, grep -q
@@ -984,6 +990,48 @@ jobs:
           fi
           echo "organization sensing demand + refresh: $n witness(es) listed, $required_n pinned by name, all green"
 
+      # Capability announcement parts, slice 3
+      # (docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md):
+      # the entry model, the per-entry store and the per-origin union it
+      # installs into the capability fold. The floor counts every
+      # `capability_entry::` witness (the #[cfg(test)] module
+      # src/adapter/net/behavior/capability_entry_tests.rs); the two named
+      # witnesses carry the security properties of decision 2 — a half-arrived
+      # node never satisfies a negated predicate, and an origin whose `node`
+      # entry (allow-lists, scope, subnet) has not landed is a candidate for no
+      # fold query path at all. `cargo test` runs them once (no retries), and
+      # `.config/nextest.toml` pins the module to `retries = 0` for local runs.
+      # The floor rises with each later slice that adds witnesses here.
+      - name: Capability entry witnesses
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          MIN=21
+          out=$(cargo test --lib --features "$UNIT_FEATURES" \
+                  behavior::capability_entry:: 2>&1 | tee /dev/stderr)
+          n=$(printf '%s\n' "$out" \
+                | grep -oE 'test result: ok\. [0-9]+ passed' \
+                | grep -oE '[0-9]+' | head -1)
+          if [ -z "$n" ] || [ "$n" -lt "$MIN" ]; then
+            echo "::error::expected >= $MIN capability entry witnesses, ran ${n:-0}."
+            echo "The module is src/adapter/net/behavior/capability_entry_tests.rs."
+            echo "If witnesses were intentionally removed, lower MIN in this step in"
+            echo "the same commit — do not let the gate pass vacuously."
+            exit 1
+          fi
+          REQUIRED="a_half_arrived_node_never_satisfies_a_negated_predicate
+          an_origin_without_its_node_entry_is_not_a_candidate_for_any_query"
+          # Same run-record anchor and must-fail matrix as the routing
+          # steps above: printed names and `test <name>::helper ... ok`
+          # must fail it.
+          for required in $REQUIRED; do
+            if ! grep -qE "^test ([A-Za-z0-9_]+::)*${required} \.\.\. ok$" <<<"$out"; then
+              echo "::error::required capability entry witness missing: $required"
+              exit 1
+            fi
+          done
+          echo "capability entry witnesses: $n passed (min $MIN); all named security witnesses present"
+
       # Doctests live in `///` comment blocks across `src/` and `sdk/src/`.
       # `cargo test --lib` does not execute them — they need a separate
       # `cargo test --doc` invocation. Same broad feature set so doc
@@ -1475,6 +1523,61 @@ jobs:
           }
           echo "org_scoped_cross_process: 1 passing + 1 ignored (floor held)"
 
+      # === Capability announcement parts (slice 4) ========================
+      # `tests/capability_entry_parts.rs`: the `0x0C05` part handler, cut-
+      # through forwarding, the relay part cache answering `0x0C06` `Want`s
+      # and replaying to late attachers, the repair client and the
+      # transition rule for `0x0C00`, over real loopback UDP
+      # (CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md). Same feature graph
+      # as the capability step above (`default + fixtures`, the forward-drop
+      # seam is fixtures-gated), so it reuses that compile. `--retries 0`, and
+      # `.config/nextest.toml` pins the binary to `retries = 0` as well: the
+      # repair witness asserts EXACT counts (one `Want`, one resent part),
+      # which a retry could only turn from a defect into green. The two named
+      # witnesses carry the security properties: a spliced, forged,
+      # relabelled or older-era part is refused at the first hop and never
+      # forwarded, and a session's parts past the verification budget are
+      # dropped before any signature is checked. `--min` counts every case:
+      # the 8 slice-4 receive witnesses plus the 10 slice-5 emission ones
+      # (an over-one-packet set and large sets two hops away, a one-tool
+      # change as one diff, compaction without flicker, the keep-alive as
+      # one refresh part, a restart's higher era, the origin answering
+      # `Want`s for its own parts, a direct late attacher's whole era, the
+      # dual emission to a node that predates parts, and parts off).
+      # The `--test` target is spelled literally for the pin guard.
+      - name: Capability announcement parts
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          CHECK="$GITHUB_WORKSPACE/.github/scripts/check-witness-results.py"
+          python3 "$CHECK" --self-test || exit 1
+
+          rm -f target/nextest/default/junit.xml
+          cargo nextest run --color never --no-fail-fast --no-tests=fail --retries 0 \
+            --features fixtures --test capability_entry_parts \
+            || { echo "::error::capability_entry_parts did not pass as a whole"; exit 1; }
+
+          python3 "$CHECK" \
+            --junit target/nextest/default/junit.xml \
+            --suite capability_entry_parts \
+            --min 18 \
+            a_spliced_or_replayed_part_is_refused \
+            the_verification_budget_drops_before_verifying
+
+      # Capability parts soak, CI size (slice 8): `tests/capability_parts_soak.rs`
+      # runs only its non-ignored smoke here — a 10-node mesh with 5 % loss on
+      # every link, one origin's ~200-part era, every node completing it by
+      # repair with the resent parts a small fraction of the link traffic.
+      # The scenarios themselves (50/200 nodes, 16 hops, churn, late
+      # attachers, fan-out) are `#[ignore]`d and run nightly in natsim.yml's
+      # `capability-parts-soak` job. Same `default + fixtures` graph as the
+      # step above (the loss seam is fixtures-gated): no extra compile.
+      - name: Capability parts soak (smoke)
+        if: ${{ !cancelled() }}
+        run: >
+          cargo nextest run --no-fail-fast --no-tests=fail --retries 0
+          --features fixtures --test capability_parts_soak
+
   # --- Family B: NAT traversal + port mapping + RedEX ------------------
   integration-nat-redex:
     name: Integration — NAT traversal, port mapping, RedEX
@@ -1639,6 +1742,26 @@ jobs:
           --test queue_group_dispatch
           --test aggregator_fold_query
           --test aggregator_registry_rpc
+
+      # Capability announcement parts: the second matrix arm of the two
+      # announce-contract binaries. Slice 5 added it with parts ON, when they
+      # were off by default; slice 9 (the transition release) turned them on
+      # by default, so the step above now runs the parts path and this arm
+      # runs the other one — every node announcing the whole-set `0x0C00`
+      # form only (`NET_TEST_CAPABILITY_PARTS=0` turns
+      # `MeshNodeConfig::capability_parts` off by default, read only under
+      # `fixtures`). Parts off stays a supported configuration until the
+      # next breaking release removes `0x0C00`, so the serve_tool /
+      # re-announce contracts are held on both paths. Same feature graph as
+      # the step above: no extra compile.
+      - name: CortEX tool announce + re-announce baseline (capability parts off)
+        if: ${{ !cancelled() }}
+        env:
+          NET_TEST_CAPABILITY_PARTS: "0"
+        run: >
+          cargo nextest run --no-fail-fast --no-tests=fail --features "cortex tool fixtures"
+          --test integration_tool_announce
+          --test serve_rpc_reannounce_baseline
 
       # === Sensing (SENSING_INTEREST_COALESCING_PLAN) =====================
       # The SI-* sensing-interest suite. Reuses the CortEX crate build:
@@ -7549,8 +7672,11 @@ jobs:
           # doctests are 0). No test in the leaf is `#[cfg(unix)]`/
           # `#[cfg(windows)]`, so the count is platform-independent.
           # Raise it in the SAME commit as the witnesses it counts.
-          if [ "$total" -lt 498 ]; then
-            echo "::error::the leaf's native surface ran $total tests, floor is 498 — \
+          # 527 since capability-parts slice 7: the measured inventory of
+          # this command (+11 `cap_parts::tests`, +11 `node::parts_tests`,
+          # and the leaf suites added since 498 was set).
+          if [ "$total" -lt 527 ]; then
+            echo "::error::the leaf's native surface ran $total tests, floor is 527 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi
@@ -7626,6 +7752,7 @@ jobs:
           the_leaf_announcement_vector_replays_inside_wasm
           the_nrpc_frame_vector_replays_inside_wasm
           the_enrollment_request_replays_inside_wasm
+          the_capability_part_vectors_replay_inside_wasm
           "
           LEADER_WITNESSES="
           a_cancelled_bootstraps_real_rtc_connection_is_closed_before_the_lock_moves

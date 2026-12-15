@@ -159,6 +159,25 @@ An ESP32-C6 typically has 200–300 KiB of heap free with Wi-Fi on. A device ser
 
 **Proof:** leaf suite 491/491 under default features and under `embedded`; wire 316/316 with and without `compact-buffers`; clippy `-D warnings` on both crates in every feature combination, including the wasm32 leaf. Flash is unchanged at 351.3 KiB.
 
+### Capability parts (slice 7 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`) — heap re-measured 2026-12-14
+
+The capability-parts slice made the leaf a receiver and emitter of signed capability parts, under the `embedded` profile's compile-time budgets: 4 partial multi-part entries per peer, a 16 KiB largest entry, a 3 s multi-part window, and per origin at most 32 entries and 16 KiB of entry bodies; at most 4 origins; 64 part verifications per second per peer. Re-measured with the E5 method — the same tagging `GlobalAlloc` harness on `i686-pc-windows-msvc` (32-bit pointers), release build of the leaf with `--no-default-features --features embedded`, driving a device `LeafNode` against a peer `LeafNode` over the real protocol, plus the leaf's per-entry store fed signed parts built by the shared wire emitter. The harness is still in a scratch directory (E10).
+
+| Device heap (32-bit) | Measured |
+|---|---|
+| Per peer session (E5: 11.3 KiB) | **11.5 KiB** (11,823 B); handshake peak 14.9 KiB (E5: 14.6 KiB) |
+| Own announcement: parts (1 part, 389 B) + the whole-set copy | +6.5 KiB, of which the whole-set reliable send alone is +3.5 KiB and the parts on top +0.6 KiB (the emitter's era and the `0x0C05` stream); the rest is per-stream state and retained queue capacity |
+| A later one-tag change (a revision kept to answer `Want`s) | −0.3 KiB (the whole-set copy's buffers shrink; +3 blocks for the revision) |
+| One anchor at the per-origin caps (node entry + 31 tools, 8.1 KiB of bodies; a 20 KiB tool skipped by its declared size, no bytes buffered) | +24.4 KiB; peak while ingesting +27.0 KiB |
+| Worst-case partials from one peer (4 multi-part entries just under 16 KiB, each missing its last slice: 59 KiB buffered) | **+63.3 KiB** (64,847 B) — the plan's 4 × 16 KiB |
+| After the 3 s window | the partials are gone without a trace (+2.9 KiB left: that origin's `node` entry and view) |
+
+**Within the bound.** The session cost is E5's (+0.2 KiB). The worst case the plan names — the E5 numbers plus 4 × 16 KiB per peer — holds: one peer's partials peaked at 63.3 KiB. The device's high-water mark over the run (one session, its own announcement, one anchor at the per-origin caps, the worst-case partials) was **105.8 KiB** (108,319 B), inside the 200–300 KiB an ESP32-C6 has free. The origin cap is what bounds the rest: one origin at both per-origin caps costs about 32 KiB (16 KiB of bodies plus ~0.8 KiB of overhead per entry), so `MAX_ORIGINS` is **4** on `embedded` — about 130 KiB of materialized entries in the very worst case, plus 64 KiB of partials per delivering peer. (8 origins would have allowed ~260 KiB, the whole heap.) A device that needs more origins should narrow its interest (`KindInterest`, e.g. no `tool` entries) — noted for E8's board run.
+
+**Flash/build:** the leaf with the parts path builds for `riscv32imac-esp-espidf` (`RUSTC_BOOTSTRAP=1 cargo +1.100.1 build --release --target riscv32imac-esp-espidf -Zbuild-std=std,panic_abort --no-default-features --features embedded`). Flash was not re-measured.
+
+**Commands.** `cargo +1.100.1 run --release --target i686-pc-windows-msvc` in the harness crate (a `[workspace]`-less binary depending on `net-mesh-leaf` with `default-features = false, features = ["embedded"]` and on `net-mesh-wire` with `webrtc, compact-buffers`).
+
 ### E6: CI compile guard — open
 
 Nothing stops the ESP-IDF build from breaking again. Add a job that runs `cargo build -Zbuild-std` (with `RUSTC_BOOTSTRAP=1`) for `riscv32imac-esp-espidf` on the leaf with `--no-default-features --features embedded`.

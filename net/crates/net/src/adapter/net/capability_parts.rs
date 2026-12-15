@@ -1,0 +1,2272 @@
+//! Capability announcement parts: the native receive path (slice 4 of
+//! `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+//!
+//! A child module of `mesh` (included with `#[path]`), so the glue below
+//! can use the dispatch context and the forwarding primitives the
+//! whole-set announcement path uses.
+//!
+//! What lands here, by the plan's sections:
+//!
+//! - **Receive** (`0x0C05`, §3): each part is decoded, deduplicated on
+//!   `(origin, scope, era, revision, part_number)` — a refresh, whose
+//!   `part_number` is always 0, also on its signed expiry — and charged
+//!   to its session's verification budget ([`PART_VERIFY_BUDGET_PER_SEC`],
+//!   decision 12) BEFORE its signature is checked against the origin's
+//!   key. Only then is it trusted: the TOFU pin and the route to the
+//!   origin come from any verified part (§1), and the sans-IO
+//!   [`CapPartReceiver`] takes it in.
+//! - **Entries** (§9): the receiver's events feed the per-entry
+//!   [`EntryStore`] for the public stream (scope 0), whose per-origin
+//!   union is installed into the capability fold by a coalesced flush.
+//!   The ownership projection is verified from the `node` entry's cert;
+//!   the blob-heat cap applies per `tags`/`heat` entry and the chain-heat
+//!   claim rule on the union.
+//! - **Forwarding** (§8): cut-through and verbatim — a part is forwarded
+//!   the moment it verifies, with only `hop_count` bumped, under the same
+//!   split horizon, hop limit, partition and tenant rules as a whole-set
+//!   announcement.
+//! - **The relay part cache** (§7): the verified parts of each origin's
+//!   current era, verbatim, at most [`RELAY_PART_CACHE_BYTES`], least
+//!   recently used origin first out. It answers `Want`s (any holder can:
+//!   parts are signed) under a per-peer token bucket
+//!   ([`REPAIR_SERVE_BUDGET_PER_SEC`]) and replays to late attachers.
+//! - **The repair client** (§7): a revision with parts missing is asked
+//!   for [`REPAIR_QUIET_MS`] after its last part arrived, from the peers
+//!   that delivered parts of it, then the peers that delivered parts of
+//!   its era, then the origin if it is a session peer; backing off to the
+//!   multi-part window, then waiting for the stream's next part or
+//!   refresh. `NotHeld` moves to the next source.
+//! - **Legacy** (decision 11): a whole-set `0x0C00` announcement keeps its
+//!   own path and stays one complete era there; once any part of an
+//!   origin has verified, its `0x0C00` is no longer applied
+//!   ([`CapabilityParts::speaks_parts`]).
+//! - **Emission** (slice 5, behind `MeshNodeConfig::capability_parts`):
+//!   this node's own parts come from the [`emit::PartEmitter`] it holds
+//!   here, which keeps the current era's parts so the node answers `Want`s
+//!   for them and replays a beacon of them to late attachers (the relay
+//!   cache never holds a node's own parts).
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use net_wire::cap_part::{
+    revision_wants, set_part_hop_count, CapPartReceiver, EntryRecord, NotHeld, Part, PartHeader,
+    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, StreamId, Want,
+};
+
+use super::{
+    send_subprotocol_event, DispatchCtx, MeshNode, PeerRecipient, MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE,
+};
+use crate::adapter::net::behavior::broadcast::{
+    SUBPROTOCOL_CAPABILITY_PART, SUBPROTOCOL_CAPABILITY_REPAIR,
+};
+use crate::adapter::net::behavior::capability::{
+    CapabilityAnnouncement, CapabilitySet, MAX_CAPABILITY_HOPS,
+};
+use crate::adapter::net::behavior::capability_entry::{
+    blob_heat_tag_count, entries_from_announcement, verify_node_entry_owner, Assertion,
+    CapabilityEntry, EntryBody, EntryError, EntryKind, EntryRefusal, EntryStore, EntryStoreLimits,
+    Now,
+};
+use crate::adapter::net::behavior::fold::capability::VerifiedOwner;
+use crate::adapter::net::behavior::fold::{CapabilityFold, Fold};
+use crate::adapter::net::behavior::org_revocation::OrgRevocationState;
+use crate::adapter::net::identity::EntityId;
+use emit::EmitEntry;
+
+/// Part verifications one session may cost this node per second
+/// (decision 12). Parts over it are dropped before verification and
+/// counted.
+pub const PART_VERIFY_BUDGET_PER_SEC: u32 = 2_000;
+
+/// Parts this node serves one peer per second in answer to `Want`s (§7).
+pub const REPAIR_SERVE_BUDGET_PER_SEC: u32 = 256;
+
+/// The relay part cache's budget (decision 9).
+pub const RELAY_PART_CACHE_BYTES: usize = 64 << 20;
+
+/// How long after the last part of a revision arrived the repair client
+/// waits before asking for what is missing (§7).
+pub const REPAIR_QUIET_MS: u64 = 500;
+
+/// After a revision's repair rounds give up (every source said `NotHeld`,
+/// or the multi-part window passed), the first slow retry waits this
+/// long, doubling up to [`REPAIR_RETRY_MAX_MS`] while the stream stays
+/// quiet; any part or refresh of the stream starts a full round at once.
+/// Slice 8: waiting for the next part or refresh alone left a 200-node
+/// mesh at 1 % loss with stragglers until the 150 s keep-alive, and a
+/// 16-hop chain at 5 % loss incomplete after 120 s — a source that said
+/// `NotHeld` has usually repaired itself a second later.
+pub const REPAIR_RETRY_MS: u64 = 5_000;
+
+/// The longest wait between slow retries.
+pub const REPAIR_RETRY_MAX_MS: u64 = 30_000;
+
+/// Own parts sent back to back before a short pause (slice 5 pacing).
+pub(super) const EMIT_CHUNK: usize = 16;
+
+/// The pause between chunks of own parts.
+const EMIT_PAUSE: Duration = Duration::from_millis(2);
+
+/// Own parts sent to one peer at full chunk speed before the rate below
+/// applies: half the receiver's one-second verification burst.
+const EMIT_BURST: usize = (PART_VERIFY_BUDGET_PER_SEC / 2) as usize;
+
+/// Own parts per second to one peer past [`EMIT_BURST`]: under the
+/// receiver's per-session verification budget, with room for forwarded
+/// parts on the same session.
+const EMIT_RATE_PER_SEC: u64 = 1_500;
+
+/// Peers one broadcast of own parts sends to at once (slice 8). Each
+/// peer's send is paced on its own ([`Pacer`]); walked one after another,
+/// a large era to many peers held `announce_capabilities` for the sum of
+/// their pacing.
+pub(super) const BROADCAST_FAN_OUT: usize = 16;
+
+/// Paces a run of parts to ONE peer: a short pause every [`EMIT_CHUNK`]
+/// parts so the run does not overrun a socket buffer on the way, and past
+/// the first [`EMIT_BURST`] parts at most [`EMIT_RATE_PER_SEC`], under the
+/// receiver's per-session verification budget (decision 12). Used for
+/// this node's own parts (slice 5) and for late-attacher replay (slice
+/// 8: a replay of a large relay cache went out unpaced, and the attacher
+/// dropped everything past one second's verifications).
+pub(super) struct Pacer {
+    started: Instant,
+    sent: usize,
+}
+
+impl Pacer {
+    pub(super) fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            sent: 0,
+        }
+    }
+
+    /// Wait, if this run is ahead of its pace, before sending one more.
+    pub(super) async fn before_send(&mut self) {
+        let i = self.sent;
+        self.sent += 1;
+        if i > 0 && i.is_multiple_of(EMIT_CHUNK) {
+            let budgeted =
+                (i.saturating_sub(EMIT_BURST) as u64).saturating_mul(1_000) / EMIT_RATE_PER_SEC;
+            let due = self.started + Duration::from_millis(budgeted);
+            let wait = due
+                .saturating_duration_since(Instant::now())
+                .max(EMIT_PAUSE);
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// Verified parts remembered for the pre-verification dedup.
+const PART_DEDUP_CAPACITY: usize = 1 << 17;
+
+/// Distinct delivering peers remembered per revision (repair sources).
+const MAX_DELIVERERS: usize = 8;
+
+/// Bookkeeping charged per cached part on top of its bytes.
+const CACHED_PART_OVERHEAD: usize = 64;
+
+/// The housekeeping cadence: receiver windows, expiry, deferred union
+/// rebuilds and repair timing. A store change also wakes it at once.
+const PARTS_TICK: Duration = Duration::from_millis(50);
+
+/// A token bucket idle this long is full again, so it is dropped.
+const BUCKET_IDLE_MS: u64 = 10_000;
+
+#[path = "capability_parts_emit.rs"]
+pub(super) mod emit;
+
+/// The tenant an origin's parts may reach (RTC tenant confinement, P0
+/// slice 2); nothing without `webrtc`.
+#[cfg(feature = "webrtc")]
+pub(super) type Tenant = Option<crate::adapter::net::rtc::TenantId>;
+/// The tenant an origin's parts may reach; nothing without `webrtc`.
+#[cfg(not(feature = "webrtc"))]
+pub(super) type Tenant = ();
+
+/// What the relay cache needs of a tenant: whether one resolved. The
+/// cache is generic over it so its confinement rule is witnessed without
+/// `webrtc`.
+pub(super) trait CacheTenant: Copy + std::fmt::Debug {
+    /// Whether a tenant is known (a session peer's), as opposed to none.
+    fn resolved(&self) -> bool;
+}
+
+impl CacheTenant for () {
+    fn resolved(&self) -> bool {
+        false
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> CacheTenant for Option<T> {
+    fn resolved(&self) -> bool {
+        self.is_some()
+    }
+}
+
+/// Counters of the capability-part plane, all monotonic except the
+/// cache gauges. Read with [`MeshNode::capability_part_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapabilityPartStats {
+    /// `0x0C05` events received.
+    pub parts_received: u64,
+    /// The bytes of those events (one count per part per link: what the
+    /// parts plane costs this node's inbound links).
+    pub part_bytes_received: u64,
+    /// Parts that did not decode.
+    pub parts_undecodable: u64,
+    /// Parts refused before verification because they did not arrive on
+    /// a session, or because a direct (`hop_count == 0`) part's origin is
+    /// not the session peer (or not the device its RTC session was
+    /// enrolled as).
+    pub parts_binding_refused: u64,
+    /// Parts dropped before verification as already verified.
+    pub parts_duplicate: u64,
+    /// Parts dropped before verification over their session's
+    /// verification budget (decision 12).
+    pub parts_over_verify_budget: u64,
+    /// Parts refused before verification, and not forwarded, because no
+    /// native receiver would track them: a scope other than the public
+    /// one (org-scoped entries are slice 11's, inside `0x0C04`
+    /// envelopes), or a revision or part count past
+    /// [`ReceiverProfile::NATIVE`]'s budgets.
+    pub parts_out_of_bounds: u64,
+    /// Signature verifications performed.
+    pub verifications: u64,
+    /// Parts whose signature did not verify.
+    pub verify_failures: u64,
+    /// Verified parts the receiver took in.
+    pub parts_accepted: u64,
+    /// Verified parts the receiver refused (stale era, expired,
+    /// inconsistent, already held).
+    pub parts_refused: u64,
+    /// Parts forwarded (one count per part, not per link).
+    pub parts_forwarded: u64,
+    /// Entries upserted into the per-entry store.
+    pub entries_upserted: u64,
+    /// Entries the store or the heat cap refused.
+    pub entries_refused: u64,
+    /// Entries whose body did not decode as their kind.
+    pub entries_undecodable: u64,
+    /// Per-entry watcher events produced by union rebuilds.
+    pub entry_changes: u64,
+    /// `Want` messages sent.
+    pub wants_sent: u64,
+    /// Part numbers those `Want`s named.
+    pub want_parts_requested: u64,
+    /// `Want` messages received.
+    pub wants_received: u64,
+    /// Parts resent in answer to `Want`s.
+    pub parts_served: u64,
+    /// Parts (or `NotHeld` answers) not sent over a peer's serve budget.
+    pub serve_over_budget: u64,
+    /// `NotHeld` answers sent.
+    pub not_held_sent: u64,
+    /// `NotHeld` answers received.
+    pub not_held_received: u64,
+    /// Repair messages that did not decode.
+    pub repair_undecodable: u64,
+    /// Parts replayed to late attachers.
+    pub parts_replayed: u64,
+    /// Whole-set `0x0C00` announcements not applied because their origin
+    /// speaks parts (decision 11).
+    pub legacy_ignored: u64,
+    /// Origins evicted from the relay part cache over its budget.
+    pub cache_evictions: u64,
+    /// Bytes the relay part cache holds now.
+    pub cache_bytes: u64,
+    /// Streams the relay part cache holds now.
+    pub cache_streams: u64,
+    /// Entry body bytes the per-entry store holds now, over every origin
+    /// (each origin at most `EntryStoreLimits::max_bytes_per_origin`).
+    pub store_bytes: u64,
+    /// Per-origin union rebuilds the store has run (decision 7's cost).
+    pub union_rebuilds: u64,
+    /// This node's own parts signed: eras, revisions and refreshes
+    /// (slice 5; zero with `capability_parts` off).
+    pub parts_signed: u64,
+    /// Eras this node started for its own stream.
+    pub eras_started: u64,
+    /// Revisions (diffs) this node emitted within its eras.
+    pub revisions_emitted: u64,
+    /// Refresh (keep-alive) parts this node emitted.
+    pub refreshes_emitted: u64,
+    /// This node's own parts sent, one count per part per link
+    /// (broadcast, session push, replay beacon).
+    pub parts_sent: u64,
+    /// The bytes of those parts.
+    pub part_bytes_sent: u64,
+    /// This node's own parts resent in answer to `Want`s (also counted
+    /// in `parts_served`).
+    pub own_parts_served: u64,
+    /// Whole-set `0x0C00` copies not sent because they do not fit one
+    /// packet (the transition's dual emission sends only those that do).
+    pub legacy_suppressed: u64,
+}
+
+/// The per-part dedup key (§3). A refresh carries `part_number` 0, which
+/// would collide with the revision's real part 0, so it is keyed apart,
+/// by its signed expiry: a new keep-alive is a new key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PartKey {
+    origin: u64,
+    scope: u16,
+    era: u64,
+    revision: u32,
+    part_number: u16,
+    refresh_expiry: Option<u32>,
+}
+
+impl PartKey {
+    pub(super) fn of(origin: u64, header: &PartHeader, refresh: bool) -> Self {
+        Self {
+            origin,
+            scope: header.scope,
+            era: header.era,
+            revision: header.revision,
+            part_number: header.part_number,
+            refresh_expiry: refresh.then_some(header.expiry),
+        }
+    }
+}
+
+/// Verified parts, bounded, oldest out.
+#[derive(Debug, Default)]
+struct Dedup {
+    seen: HashMap<PartKey, u64>,
+    order: VecDeque<(PartKey, u64)>,
+    next: u64,
+}
+
+impl Dedup {
+    fn contains(&self, key: &PartKey) -> bool {
+        self.seen.contains_key(key)
+    }
+
+    fn insert(&mut self, key: PartKey) {
+        self.next += 1;
+        self.seen.insert(key, self.next);
+        self.order.push_back((key, self.next));
+        while self.order.len() > PART_DEDUP_CAPACITY {
+            if let Some((old, seq)) = self.order.pop_front() {
+                if self.seen.get(&old) == Some(&seq) {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Forget a part this node is asking for again, so the answer is not
+    /// dropped as a duplicate (the receiver marks a part missing again
+    /// when the partial entry it fed expires).
+    fn forget(&mut self, key: &PartKey) {
+        self.seen.remove(key);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenBucket {
+    tokens: f64,
+    last_ms: u64,
+}
+
+impl TokenBucket {
+    fn full(rate: u32, now_ms: u64) -> Self {
+        Self {
+            tokens: f64::from(rate),
+            last_ms: now_ms,
+        }
+    }
+
+    /// Take one token at `now_ms`, refilling at `rate` per second up to a
+    /// burst of one second's worth.
+    fn take(&mut self, rate: u32, now_ms: u64) -> bool {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.tokens =
+            (self.tokens + elapsed as f64 * f64::from(rate) / 1_000.0).min(f64::from(rate));
+        self.last_ms = now_ms;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a token is there at `now_ms`, without taking it.
+    fn has_token(&mut self, rate: u32, now_ms: u64) -> bool {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.tokens =
+            (self.tokens + elapsed as f64 * f64::from(rate) / 1_000.0).min(f64::from(rate));
+        self.last_ms = now_ms;
+        self.tokens >= 1.0
+    }
+
+    /// Take up to `n` tokens at `now_ms`; how many were taken.
+    fn take_up_to(&mut self, rate: u32, now_ms: u64, n: usize) -> usize {
+        let mut taken = 0;
+        while taken < n && self.take(rate, now_ms) {
+            taken += 1;
+        }
+        taken
+    }
+}
+
+#[derive(Debug)]
+struct CachedStream<T = Tenant> {
+    era: u64,
+    revisions: BTreeMap<u32, BTreeMap<u16, Bytes>>,
+    /// The latest refresh: `(revision, expiry, bytes)`.
+    refresh: Option<(u32, u32, Bytes)>,
+    bytes: usize,
+    expiry: u32,
+    touched: u64,
+    tenant: T,
+}
+
+impl<T: CacheTenant> CachedStream<T> {
+    fn new(era: u64, tenant: T) -> Self {
+        Self {
+            era,
+            revisions: BTreeMap::new(),
+            refresh: None,
+            bytes: 0,
+            expiry: 0,
+            touched: 0,
+            tenant,
+        }
+    }
+
+    fn highest_revision(&self) -> u32 {
+        let parts = self.revisions.keys().next_back().copied().unwrap_or(0);
+        let refresh = self.refresh.as_ref().map_or(0, |(r, _, _)| *r);
+        parts.max(refresh)
+    }
+}
+
+/// The relay part cache (§7): each stream's current era, verbatim.
+#[derive(Debug)]
+struct PartCache<T = Tenant> {
+    streams: HashMap<StreamId, CachedStream<T>>,
+    bytes: usize,
+    budget: usize,
+    clock: u64,
+    evictions: u64,
+}
+
+impl<T: CacheTenant> PartCache<T> {
+    fn new(budget: usize) -> Self {
+        Self {
+            streams: HashMap::new(),
+            bytes: 0,
+            budget,
+            clock: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Keep one verified part of `stream`'s current era, held until
+    /// `expiry` (its signed expiry, clamped to the receiver's maximum
+    /// TTL). A part of another era than the held one replaces the stream
+    /// (the caller only offers parts of the receiver's current era).
+    fn insert(
+        &mut self,
+        stream: StreamId,
+        header: &PartHeader,
+        expiry: u32,
+        refresh: bool,
+        bytes: &[u8],
+        tenant: T,
+    ) {
+        self.clock += 1;
+        let held = self
+            .streams
+            .entry(stream)
+            .or_insert_with(|| CachedStream::new(header.era, tenant));
+        if held.era != header.era {
+            self.bytes -= held.bytes;
+            // A new era replaces the stream's parts, not its confinement:
+            // the tenant recorded while the origin was a session peer
+            // stays (review of #1615 — reset to none, the stream reached
+            // every tenant once its origin had moved on).
+            let confined = held.tenant;
+            *held = CachedStream::new(header.era, confined);
+        }
+        // The tenant recorded when the origin was a session peer is kept
+        // when none resolves now (fail closed, like `HeldAnnouncement`).
+        if tenant.resolved() {
+            held.tenant = tenant;
+        }
+        let cost = bytes.len() + CACHED_PART_OVERHEAD;
+        if refresh {
+            let newer = held.refresh.as_ref().is_none_or(|(revision, expiry, _)| {
+                (header.revision, header.expiry) > (*revision, *expiry)
+            });
+            if newer {
+                if let Some((_, _, old)) = held.refresh.take() {
+                    held.bytes -= old.len() + CACHED_PART_OVERHEAD;
+                    self.bytes -= old.len() + CACHED_PART_OVERHEAD;
+                }
+                held.refresh = Some((
+                    header.revision,
+                    header.expiry,
+                    Bytes::copy_from_slice(bytes),
+                ));
+                held.bytes += cost;
+                self.bytes += cost;
+            }
+        } else {
+            let revision = held.revisions.entry(header.revision).or_default();
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                revision.entry(header.part_number)
+            {
+                slot.insert(Bytes::copy_from_slice(bytes));
+                held.bytes += cost;
+                self.bytes += cost;
+            }
+        }
+        held.expiry = held.expiry.max(expiry);
+        held.touched = self.clock;
+        self.evict_over_budget(stream);
+    }
+
+    /// Evict least recently used streams until the cache is within its
+    /// budget; `keep` (the stream just written) goes last, and only if it
+    /// alone is over the budget.
+    fn evict_over_budget(&mut self, keep: StreamId) {
+        while self.bytes > self.budget {
+            let victim = self
+                .streams
+                .iter()
+                .filter(|(stream, _)| **stream != keep)
+                .min_by_key(|(_, held)| held.touched)
+                .map(|(stream, _)| *stream)
+                .or_else(|| self.streams.contains_key(&keep).then_some(keep));
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(held) = self.streams.remove(&victim) {
+                self.bytes -= held.bytes;
+                self.evictions += 1;
+            }
+        }
+    }
+
+    /// The parts of `want` this cache holds, in order, or what it holds
+    /// instead: `Err((held_era, held_revision))`, `(0, 0)` for nothing.
+    fn lookup(&mut self, want: &Want) -> Result<Vec<Bytes>, (u64, u32)> {
+        let stream = StreamId {
+            origin: want.target.origin,
+            scope: want.target.scope,
+        };
+        self.clock += 1;
+        let clock = self.clock;
+        let Some(held) = self.streams.get_mut(&stream) else {
+            return Err((0, 0));
+        };
+        let held_at = (held.era, held.highest_revision());
+        if held.era != want.target.era {
+            return Err(held_at);
+        }
+        let parts: Vec<Bytes> = held
+            .revisions
+            .get(&want.target.revision)
+            .map(|revision| {
+                want.ranges
+                    .iter()
+                    .flat_map(|range| revision.range(range.first..=range.last))
+                    .map(|(_, bytes)| bytes.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if parts.is_empty() {
+            return Err(held_at);
+        }
+        held.touched = clock;
+        Ok(parts)
+    }
+
+    /// Everything held of every stream but `exclude_origin`'s that
+    /// `may_reach` allows: each revision's parts in order, then the
+    /// latest refresh. With `beacons_only`, one part per stream: its
+    /// latest refresh, else the first part of its highest revision.
+    fn replay(
+        &self,
+        exclude_origin: u64,
+        beacons_only: bool,
+        may_reach: &dyn Fn(&T) -> bool,
+    ) -> Vec<Bytes> {
+        let mut streams: Vec<(&StreamId, &CachedStream<T>)> = self
+            .streams
+            .iter()
+            .filter(|(stream, held)| stream.origin != exclude_origin && may_reach(&held.tenant))
+            .collect();
+        streams.sort_by_key(|(stream, _)| **stream);
+        let mut out = Vec::new();
+        for (_, held) in streams {
+            if beacons_only {
+                let beacon = held
+                    .refresh
+                    .as_ref()
+                    .map(|(_, _, bytes)| bytes.clone())
+                    .or_else(|| {
+                        held.revisions
+                            .values()
+                            .next_back()
+                            .and_then(|parts| parts.values().next().cloned())
+                    });
+                out.extend(beacon);
+                continue;
+            }
+            for parts in held.revisions.values() {
+                out.extend(parts.values().cloned());
+            }
+            if let Some((_, _, bytes)) = &held.refresh {
+                out.push(bytes.clone());
+            }
+        }
+        out
+    }
+
+    /// Drop every stream all of whose parts have expired.
+    fn prune(&mut self, now_secs: u64) {
+        let mut freed = 0;
+        self.streams.retain(|_, held| {
+            let live = u64::from(held.expiry) > now_secs;
+            if !live {
+                freed += held.bytes;
+            }
+            live
+        });
+        self.bytes -= freed;
+    }
+}
+
+/// The repair client's state for one `(stream, era, revision)` with parts
+/// missing.
+#[derive(Debug, Default)]
+struct RepairState {
+    /// `Want` rounds sent.
+    attempts: u32,
+    /// Not before this monotonic millisecond.
+    next_at_ms: u64,
+    /// When the first round went out.
+    started_ms: Option<u64>,
+    /// Given up at this stream activity mark: wait for a newer one (the
+    /// next part or refresh of the stream) before asking again.
+    gave_up_at: Option<u64>,
+    /// After giving up with no stream activity since: not before this
+    /// monotonic millisecond (the slow retry).
+    resume_at_ms: u64,
+    /// Slow retries in a row with no stream activity between them.
+    idle_cycles: u32,
+    /// The stream's activity mark when the current rounds began: a part
+    /// or refresh since (an answer among them) starts them afresh.
+    round_activity: u64,
+    /// A round split over the source's serve budget: the highest part
+    /// number asked so far; the next ask continues past it.
+    asked_through: Option<u16>,
+    /// Peers that answered `NotHeld` this round.
+    excluded: Vec<u64>,
+    /// How many rounds went to each source: the next round goes to the
+    /// least-asked one, in source order.
+    asked: HashMap<u64, u32>,
+}
+
+impl RepairState {
+    /// Stop asking until the stream moves or the slow retry is due.
+    fn give_up(&mut self, activity: u64, now_ms: u64) {
+        self.gave_up_at = Some(activity);
+        let wait = REPAIR_RETRY_MS
+            .saturating_mul(1 << self.idle_cycles.min(8))
+            .min(REPAIR_RETRY_MAX_MS);
+        self.resume_at_ms = now_ms.saturating_add(wait);
+    }
+}
+
+type RevisionKey = (StreamId, u64, u32);
+
+/// What one verified part did.
+#[derive(Debug)]
+pub(super) struct Ingest {
+    /// The receiver's verdict.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) verdict: PartVerdict,
+    /// Whether to forward it (taken in, kept or skipped locally).
+    pub(super) forward: bool,
+    /// Whether the store changed (a flush is due).
+    pub(super) store_changed: bool,
+}
+
+/// What one housekeeping pass asks the glue to do.
+#[derive(Debug, Default)]
+pub(super) struct Housekeeping {
+    /// `Want`s to send, by peer.
+    pub(super) wants: Vec<(u64, Want)>,
+    /// Ownership projections installed by this pass's flush, to recheck
+    /// against the current revocation floors (review-9).
+    pub(super) owners: Vec<(EntityId, VerifiedOwner)>,
+    /// Origins whose visible entries changed.
+    pub(super) changed_origins: Vec<u64>,
+    /// Unions of changed origins that are direct session speakers, for
+    /// the `peer_subnets` binding.
+    pub(super) direct_unions: Vec<(u64, CapabilitySet)>,
+    /// Whether any union was rebuilt.
+    pub(super) rebuilt: bool,
+}
+
+/// What to answer a `Want` with.
+#[derive(Debug)]
+pub(super) enum Served {
+    /// These parts (hop count already bumped).
+    Parts(Vec<Bytes>),
+    /// "I do not hold that."
+    NotHeld(NotHeld),
+    /// Nothing: the peer is over its serve budget.
+    Nothing,
+}
+
+/// Whether a part may be verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admit {
+    /// Verify it.
+    Verify,
+    /// Already verified: drop.
+    Duplicate,
+    /// Over its session's verification budget: drop unverified.
+    OverBudget,
+}
+
+#[derive(Debug)]
+struct Inner {
+    receiver: CapPartReceiver,
+    store: EntryStore,
+    dedup: Dedup,
+    verify_buckets: HashMap<u64, TokenBucket>,
+    serve_buckets: HashMap<u64, TokenBucket>,
+    cache: PartCache,
+    /// Delivering peers per revision, first delivery first.
+    deliverers: HashMap<RevisionKey, Vec<u64>>,
+    repairs: HashMap<RevisionKey, RepairState>,
+    /// Per repair source, a mirror of the serve budget it answers this
+    /// node under ([`REPAIR_SERVE_BUDGET_PER_SEC`]): the repair client
+    /// asks a source for no more parts than it will answer (slice 8).
+    ask_buckets: HashMap<u64, TokenBucket>,
+    /// The last monotonic millisecond any part or refresh of the stream
+    /// was taken in.
+    activity: HashMap<StreamId, u64>,
+    /// Origins whose parts verified, until the latest expiry they carried
+    /// (unix seconds): their `0x0C00` is not applied meanwhile.
+    parts_origins: HashMap<u64, u32>,
+    /// Origins that delivered a verified part directly (`hop_count == 0`
+    /// on the origin's own session).
+    direct_origins: HashSet<u64>,
+    /// The verified owner of each origin's `node` entry, for the
+    /// post-flush floor recheck.
+    owners: HashMap<u64, (EntityId, VerifiedOwner)>,
+    stats: CapabilityPartStats,
+    /// Test witness: missing revisions the repair client built `Want`s
+    /// for (it builds them only for revisions that are due).
+    #[cfg(test)]
+    revisions_wanted: u64,
+}
+
+/// The capability-part plane of one node. See the module docs.
+pub(crate) struct CapabilityParts {
+    epoch: Instant,
+    verify_budget: u32,
+    serve_budget: u32,
+    inner: parking_lot::Mutex<Inner>,
+    /// Wakes the housekeeping loop when the store has work.
+    wake: tokio::sync::Notify,
+    /// This node's own emitter (slice 5). Locked on its own, never while
+    /// `inner` is held.
+    own: parking_lot::Mutex<emit::PartEmitter>,
+    /// Test seam: parts `(origin, revision, part_number)` not forwarded
+    /// once each, to lose one on a link deterministically.
+    #[cfg(any(test, feature = "fixtures"))]
+    forward_drops: parking_lot::Mutex<Vec<(u64, u32, u16)>>,
+    /// Test seam: drop every inbound part and repair message, as a node
+    /// that predates parts would (it reads `0x0C00` only).
+    #[cfg(any(test, feature = "fixtures"))]
+    ignore_inbound: std::sync::atomic::AtomicBool,
+    /// Test seam: the probability, in parts per million, that an inbound
+    /// part or repair message is lost before this node sees it (link loss
+    /// on every link into the node, for the soak).
+    #[cfg(any(test, feature = "fixtures"))]
+    loss_per_million: std::sync::atomic::AtomicU32,
+    /// The seam's random state (splitmix64) and what it dropped.
+    #[cfg(any(test, feature = "fixtures"))]
+    loss_state: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "fixtures"))]
+    loss_dropped: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for CapabilityParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapabilityParts")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `wants` without the part numbers at or below `after`.
+fn wants_after(wants: Vec<Want>, after: Option<u16>) -> Vec<Want> {
+    let Some(after) = after else {
+        return wants;
+    };
+    wants
+        .into_iter()
+        .filter_map(|want| {
+            let ranges: Vec<net_wire::cap_part::PartRange> = want
+                .ranges
+                .iter()
+                .filter(|r| r.last > after)
+                .map(|r| net_wire::cap_part::PartRange::new(r.first.max(after + 1), r.last))
+                .collect();
+            Want::new(want.target, ranges).ok()
+        })
+        .collect()
+}
+
+/// `wants`, naming at most `max_parts` parts in all (the last range cut
+/// short).
+fn trim_wants(wants: Vec<Want>, max_parts: usize) -> Vec<Want> {
+    let mut left = max_parts;
+    let mut out = Vec::new();
+    for want in wants {
+        if left == 0 {
+            break;
+        }
+        let mut ranges = Vec::new();
+        for range in &want.ranges {
+            if left == 0 {
+                break;
+            }
+            let take = range.len().min(left);
+            left -= take;
+            ranges.push(net_wire::cap_part::PartRange::new(
+                range.first,
+                range.first.saturating_add((take - 1) as u16),
+            ));
+        }
+        if let Ok(want) = Want::new(want.target, ranges) {
+            out.push(want);
+        }
+    }
+    out
+}
+
+/// A copy of a cached part as this node sends it on: `hop_count` one
+/// higher, held below the forwarding limit.
+fn relayed_copy(bytes: &Bytes) -> Bytes {
+    let mut out = bytes.to_vec();
+    let hop = out.first().copied().unwrap_or(0);
+    set_part_hop_count(&mut out, hop.saturating_add(1).min(MAX_CAPABILITY_HOPS - 1));
+    Bytes::from(out)
+}
+
+impl CapabilityParts {
+    /// The plane with the decided budgets.
+    pub(crate) fn new() -> Self {
+        Self::with_budgets(
+            PART_VERIFY_BUDGET_PER_SEC,
+            REPAIR_SERVE_BUDGET_PER_SEC,
+            RELAY_PART_CACHE_BYTES,
+        )
+    }
+
+    /// The plane with explicit budgets.
+    pub(crate) fn with_budgets(verify_budget: u32, serve_budget: u32, cache_bytes: usize) -> Self {
+        Self {
+            epoch: Instant::now(),
+            verify_budget,
+            serve_budget,
+            inner: parking_lot::Mutex::new(Inner {
+                receiver: CapPartReceiver::new(ReceiverProfile::NATIVE),
+                store: EntryStore::new(),
+                dedup: Dedup::default(),
+                verify_buckets: HashMap::new(),
+                serve_buckets: HashMap::new(),
+                cache: PartCache::new(cache_bytes),
+                deliverers: HashMap::new(),
+                repairs: HashMap::new(),
+                ask_buckets: HashMap::new(),
+                activity: HashMap::new(),
+                parts_origins: HashMap::new(),
+                direct_origins: HashSet::new(),
+                owners: HashMap::new(),
+                stats: CapabilityPartStats::default(),
+                #[cfg(test)]
+                revisions_wanted: 0,
+            }),
+            wake: tokio::sync::Notify::new(),
+            own: parking_lot::Mutex::new(emit::PartEmitter::new()),
+            #[cfg(any(test, feature = "fixtures"))]
+            forward_drops: parking_lot::Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "fixtures"))]
+            ignore_inbound: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "fixtures"))]
+            loss_per_million: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(any(test, feature = "fixtures"))]
+            loss_state: std::sync::atomic::AtomicU64::new(unix_ms()),
+            #[cfg(any(test, feature = "fixtures"))]
+            loss_dropped: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The clock the plane runs on.
+    pub(super) fn now(&self) -> Now {
+        Now {
+            mono_ms: self.epoch.elapsed().as_millis() as u64,
+            unix_ms: unix_ms(),
+        }
+    }
+
+    /// The counters, with the cache gauges as of now.
+    pub(crate) fn stats(&self) -> CapabilityPartStats {
+        let emitted = self.own.lock().counters();
+        let inner = self.inner.lock();
+        let mut stats = inner.stats;
+        stats.cache_evictions = inner.cache.evictions;
+        stats.cache_bytes = inner.cache.bytes as u64;
+        stats.cache_streams = inner.cache.streams.len() as u64;
+        stats.store_bytes = inner.store.total_bytes() as u64;
+        stats.union_rebuilds = inner.store.counters().rebuilds;
+        stats.parts_signed = emitted.parts_signed;
+        stats.eras_started = emitted.eras_started;
+        stats.revisions_emitted = emitted.revisions_emitted;
+        stats.refreshes_emitted = emitted.refreshes_emitted;
+        stats
+    }
+
+    /// This node's own emitter (slice 5).
+    pub(super) fn own(&self) -> parking_lot::MutexGuard<'_, emit::PartEmitter> {
+        self.own.lock()
+    }
+
+    /// Count own parts sent on a link.
+    pub(super) fn note_parts_sent(&self, parts: u64, bytes: u64) {
+        self.count(|s| {
+            s.parts_sent += parts;
+            s.part_bytes_sent += bytes;
+        });
+    }
+
+    /// Count a whole-set copy not sent because it is over one packet.
+    pub(super) fn note_legacy_suppressed(&self) {
+        self.count(|s| s.legacy_suppressed += 1);
+    }
+
+    fn count(&self, bump: impl FnOnce(&mut CapabilityPartStats)) {
+        bump(&mut self.inner.lock().stats);
+    }
+
+    /// How many entries the store holds for `origin`.
+    pub(crate) fn entry_count(&self, origin: u64) -> usize {
+        self.inner.lock().store.entry_count(origin)
+    }
+
+    /// Whether a part of `origin` has verified and has not yet expired:
+    /// its whole-set announcements are then not applied (decision 11).
+    pub(crate) fn speaks_parts(&self, origin: u64) -> bool {
+        let now_secs = unix_ms() / 1_000;
+        self.inner
+            .lock()
+            .parts_origins
+            .get(&origin)
+            .is_some_and(|expiry| u64::from(*expiry) > now_secs)
+    }
+
+    /// Count a whole-set announcement not applied.
+    pub(crate) fn note_legacy_ignored(&self) {
+        self.count(|s| s.legacy_ignored += 1);
+    }
+
+    /// The store's half of a revocation floor raise (slice 3's trap: the
+    /// fold's half alone is reinstalled by the next rebuild).
+    pub(crate) fn retract_floored_ownership(
+        &self,
+        org: crate::adapter::net::behavior::org::OrgId,
+        member: &EntityId,
+        floor: u32,
+    ) -> usize {
+        let mut inner = self.inner.lock();
+        let retracted = inner.store.retract_floored_ownership(org, member, floor);
+        if retracted > 0 {
+            inner.owners.remove(&member.node_id());
+            drop(inner);
+            self.wake.notify_one();
+        }
+        retracted
+    }
+
+    /// Ask the housekeeping loop to run now.
+    pub(super) fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Whether a part is one a native receiver could track at all: the
+    /// public scope (org-scoped entries are slice 11's, and ride inside
+    /// `0x0C04` envelopes, never bare), and a revision and part count
+    /// within [`ReceiverProfile::NATIVE`]. A part out of those bounds is
+    /// refused BEFORE its signature is checked, and not forwarded: every
+    /// native hop would refuse it the same way, and flooding it would
+    /// only spend the next hops' verification budgets.
+    pub(super) fn in_bounds(&self, header: &PartHeader) -> bool {
+        let profile = ReceiverProfile::NATIVE;
+        let bounded = header.scope == 0
+            && header.revision < profile.max_revisions
+            && usize::from(header.part_count) <= profile.max_parts_per_stream;
+        if !bounded {
+            self.count(|s| s.parts_out_of_bounds += 1);
+        }
+        bounded
+    }
+
+    /// The dedup check and the verification budget, both BEFORE the
+    /// signature is checked (§3, decision 12).
+    pub(super) fn admit(&self, from: u64, key: &PartKey, now: Now) -> Admit {
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        if inner.dedup.contains(key) {
+            inner.stats.parts_duplicate += 1;
+            return Admit::Duplicate;
+        }
+        let rate = self.verify_budget;
+        let bucket = inner
+            .verify_buckets
+            .entry(from)
+            .or_insert_with(|| TokenBucket::full(rate, now.mono_ms));
+        if !bucket.take(rate, now.mono_ms) {
+            inner.stats.parts_over_verify_budget += 1;
+            return Admit::OverBudget;
+        }
+        inner.stats.verifications += 1;
+        Admit::Verify
+    }
+
+    /// Take in one VERIFIED part of `origin` (whose key is `entity`),
+    /// delivered by session peer `from`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ingest(
+        &self,
+        from: u64,
+        origin: u64,
+        entity: &EntityId,
+        part: &Part<'_>,
+        now: Now,
+        floors: Option<&OrgRevocationState>,
+        tenant: Tenant,
+    ) -> Ingest {
+        let header = part.header;
+        let refresh = part.is_refresh();
+        let stream = StreamId {
+            origin,
+            scope: header.scope,
+        };
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        inner.dedup.insert(PartKey::of(origin, &header, refresh));
+        let verdict = inner.receiver.receive(from, origin, part, now);
+        // What the part may claim to live, held to the receiver's maximum
+        // TTL, as the receiver holds it.
+        let expiry = inner.receiver.profile().clamp_expiry(header.expiry, now);
+        // Forward even if not kept (§8): a part skipped by a local budget
+        // is the receiver's choice; the next hop decides for itself.
+        let taken = matches!(verdict, PartVerdict::Accepted | PartVerdict::OverBudget);
+        if verdict == PartVerdict::Accepted {
+            inner.stats.parts_accepted += 1;
+        } else {
+            inner.stats.parts_refused += 1;
+        }
+        let mut store_changed = false;
+        if taken {
+            inner.activity.insert(stream, now.mono_ms);
+            if header.hop_count == 0 && from == origin {
+                inner.direct_origins.insert(origin);
+            }
+            if !refresh {
+                let peers = inner
+                    .deliverers
+                    .entry((stream, header.era, header.revision))
+                    .or_default();
+                if !peers.contains(&from) && peers.len() < MAX_DELIVERERS {
+                    peers.push(from);
+                }
+            }
+            if header.scope == 0 {
+                let held = inner.parts_origins.entry(origin).or_insert(0);
+                *held = (*held).max(expiry);
+            }
+            if inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era) {
+                inner
+                    .cache
+                    .insert(stream, &header, expiry, refresh, part.bytes(), tenant);
+            }
+            // The receiver emits no event for a refresh: the store's
+            // entries are extended here, or the union would expire at its
+            // old TTL (slice 3's trap).
+            if refresh
+                && header.scope == 0
+                && inner
+                    .store
+                    .refresh(origin, header.era, header.revision, u64::from(expiry))
+                    > 0
+            {
+                store_changed = true;
+            }
+        }
+        let events = inner.receiver.take_events();
+        store_changed |= inner.apply_events(events, Some(entity), floors);
+        Ingest {
+            verdict,
+            forward: taken,
+            store_changed,
+        }
+    }
+
+    /// Answer `want` from peer `from` out of the relay part cache, under
+    /// the peer's serve budget (§7).
+    pub(super) fn serve(
+        &self,
+        from: u64,
+        want: &Want,
+        now: Now,
+        may_reach: &dyn Fn(&Tenant) -> bool,
+    ) -> Served {
+        // This node's own parts come from its emitter, verbatim (hop 0:
+        // the asker is a session peer of the origin); the relay cache
+        // never holds them.
+        let own = {
+            let own = self.own.lock();
+            (own.origin() == Some(want.target.origin)).then(|| own.lookup(want))
+        };
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        inner.stats.wants_received += 1;
+        let rate = self.serve_budget;
+        let stream = StreamId {
+            origin: want.target.origin,
+            scope: want.target.scope,
+        };
+        let is_own = own.is_some();
+        let found = match own {
+            Some(found) => found,
+            None => {
+                let reachable = inner
+                    .cache
+                    .streams
+                    .get(&stream)
+                    .is_none_or(|held| may_reach(&held.tenant));
+                if reachable {
+                    inner.cache.lookup(want)
+                } else {
+                    Err((0, 0))
+                }
+            }
+        };
+        let bucket = inner
+            .serve_buckets
+            .entry(from)
+            .or_insert_with(|| TokenBucket::full(rate, now.mono_ms));
+        match found {
+            Ok(parts) => {
+                let mut out = Vec::with_capacity(parts.len());
+                for part in &parts {
+                    if bucket.take(rate, now.mono_ms) {
+                        out.push(if is_own {
+                            part.clone()
+                        } else {
+                            relayed_copy(part)
+                        });
+                    } else {
+                        inner.stats.serve_over_budget += 1;
+                    }
+                }
+                inner.stats.parts_served += out.len() as u64;
+                if is_own {
+                    inner.stats.own_parts_served += out.len() as u64;
+                }
+                if out.is_empty() {
+                    Served::Nothing
+                } else {
+                    Served::Parts(out)
+                }
+            }
+            Err((held_era, held_revision)) => {
+                if !bucket.take(rate, now.mono_ms) {
+                    inner.stats.serve_over_budget += 1;
+                    return Served::Nothing;
+                }
+                inner.stats.not_held_sent += 1;
+                Served::NotHeld(NotHeld {
+                    target: want.target,
+                    held_era,
+                    held_revision,
+                })
+            }
+        }
+    }
+
+    /// Peer `from` does not hold what this node asked it for: ask the
+    /// next source at once.
+    pub(super) fn note_not_held(&self, from: u64, not_held: &NotHeld, now: Now) {
+        let mut inner = self.inner.lock();
+        inner.stats.not_held_received += 1;
+        let key = (
+            StreamId {
+                origin: not_held.target.origin,
+                scope: not_held.target.scope,
+            },
+            not_held.target.era,
+            not_held.target.revision,
+        );
+        if let Some(state) = inner.repairs.get_mut(&key) {
+            if !state.excluded.contains(&from) {
+                state.excluded.push(from);
+            }
+            state.next_at_ms = now.mono_ms;
+        }
+    }
+
+    /// Count an undecodable repair message.
+    pub(super) fn note_repair_undecodable(&self) {
+        self.count(|s| s.repair_undecodable += 1);
+    }
+
+    /// The cached parts to replay to newly attached `peer` (see
+    /// [`PartCache::replay`]), hop count bumped.
+    pub(super) fn replay_for(
+        &self,
+        peer: u64,
+        beacons_only: bool,
+        may_reach: &dyn Fn(&Tenant) -> bool,
+    ) -> Vec<Bytes> {
+        let mut inner = self.inner.lock();
+        let parts: Vec<Bytes> = inner
+            .cache
+            .replay(peer, beacons_only, may_reach)
+            .iter()
+            .map(relayed_copy)
+            .collect();
+        inner.stats.parts_replayed += parts.len() as u64;
+        parts
+    }
+
+    /// One housekeeping pass at `now`: the receiver's windows and
+    /// expiries, the store's expiry and its due union rebuilds into
+    /// `fold`, the repair client, and the bounded state's pruning.
+    /// `has_session` says whether a node is a session peer (the origin is
+    /// the last repair source); `want_unions` asks for the unions of
+    /// changed direct speakers (the `peer_subnets` binding).
+    pub(super) fn housekeeping(
+        &self,
+        now: Now,
+        fold: &Fold<CapabilityFold>,
+        has_session: &dyn Fn(u64) -> bool,
+        want_unions: bool,
+    ) -> Housekeeping {
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        let now_secs = now.unix_ms / 1_000;
+        inner.receiver.tick(now);
+        let events = inner.receiver.take_events();
+        inner.apply_events(events, None, None);
+        inner.store.expire(now_secs);
+
+        let mut out = Housekeeping::default();
+        if inner
+            .store
+            .next_flush_at()
+            .is_some_and(|at| at <= now.mono_ms)
+        {
+            out.rebuilt = inner.store.flush(fold, now).rebuilt > 0;
+        }
+        let changes = inner.store.take_changes();
+        inner.stats.entry_changes += changes.len() as u64;
+        let mut changed: Vec<u64> = changes.iter().map(|c| c.origin).collect();
+        changed.sort_unstable();
+        changed.dedup();
+        if want_unions {
+            for origin in &changed {
+                if inner.direct_origins.contains(origin) {
+                    if let Some(union) = inner.store.union(*origin) {
+                        out.direct_unions.push((*origin, union.caps));
+                    }
+                }
+            }
+        }
+        out.changed_origins = changed;
+        if out.rebuilt {
+            out.owners = inner.owners.values().cloned().collect();
+        }
+        out.wants = inner.plan_repairs(now, has_session);
+        inner.stats.wants_sent += out.wants.len() as u64;
+        inner.stats.want_parts_requested += out
+            .wants
+            .iter()
+            .map(|(_, want)| want.part_total() as u64)
+            .sum::<u64>();
+
+        // Bounded state.
+        inner.cache.prune(now_secs);
+        inner
+            .parts_origins
+            .retain(|_, expiry| u64::from(*expiry) > now_secs);
+        let mono = now.mono_ms;
+        inner
+            .verify_buckets
+            .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
+        inner
+            .serve_buckets
+            .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
+        inner
+            .ask_buckets
+            .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
+        let live: HashMap<StreamId, u64> = inner
+            .receiver
+            .streams()
+            .filter_map(|stream| inner.receiver.era(stream).map(|(era, _)| (stream, era)))
+            .collect();
+        let current = |key: &RevisionKey| live.get(&key.0) == Some(&key.1);
+        inner.deliverers.retain(|key, _| current(key));
+        inner.activity.retain(|stream, _| live.contains_key(stream));
+        out
+    }
+}
+
+impl Inner {
+    /// Feed the receiver's events to the store (public stream only;
+    /// org-scoped streams are slice 11's). `entity` is the key of the
+    /// part that produced them — only a received part produces upserts.
+    /// Returns whether the store changed.
+    fn apply_events(
+        &mut self,
+        events: Vec<ReceiverEvent>,
+        entity: Option<&EntityId>,
+        floors: Option<&OrgRevocationState>,
+    ) -> bool {
+        let mut changed = false;
+        for event in events {
+            match event {
+                ReceiverEvent::EntryUpserted { stream, entry, .. } if stream.scope == 0 => {
+                    let Some(entity) = entity else {
+                        continue;
+                    };
+                    let origin = stream.origin;
+                    let decoded = match CapabilityEntry::decode(entry.kind, &entry.id, &entry.body)
+                    {
+                        Ok(decoded) => decoded,
+                        // A kind this node does not know: skipping it is
+                        // legal (rule 7).
+                        Err(EntryError::UnknownKind(_)) => continue,
+                        // A body this node cannot read as its kind (a
+                        // version skew): the version it supersedes is
+                        // not served on, and the origin reads incomplete
+                        // while it stands (review of #1615).
+                        Err(_) => {
+                            self.stats.entries_undecodable += 1;
+                            changed |= self.store.refuse(
+                                origin,
+                                entry.kind,
+                                &entry.id,
+                                (entry.era, entry.revision),
+                            );
+                            if entry.kind == EntryKind::NODE {
+                                self.owners.remove(&origin);
+                            }
+                            continue;
+                        }
+                    };
+                    // The blob-heat cap, per `tags`/`heat` entry: over it
+                    // the entry is refused whole, never thinned (the
+                    // whole-set path refuses the announcement), the
+                    // version it supersedes goes too, and the origin
+                    // reads incomplete while it stands.
+                    if let EntryBody::Tags(body) = &decoded.body {
+                        if blob_heat_tag_count(body.tags.iter().map(String::as_str))
+                            > MAX_BLOB_HEAT_TAGS_PER_ANNOUNCE
+                        {
+                            self.stats.entries_refused += 1;
+                            changed |= self.store.refuse(
+                                origin,
+                                decoded.kind,
+                                &decoded.id,
+                                (entry.era, entry.revision),
+                            );
+                            continue;
+                        }
+                    }
+                    let is_node = decoded.kind == EntryKind::NODE;
+                    let owner = match &decoded.body {
+                        EntryBody::Node(body) => {
+                            verify_node_entry_owner(origin, entity, body, true, floors, 0)
+                        }
+                        _ => None,
+                    };
+                    let assertion = Assertion {
+                        era: entry.era,
+                        revision: entry.revision,
+                        expiry: u64::from(entry.expiry),
+                    };
+                    match self.store.upsert(origin, decoded, assertion, owner) {
+                        Ok(_) => {
+                            self.stats.entries_upserted += 1;
+                            if is_node {
+                                match owner {
+                                    Some(owner) => {
+                                        self.owners.insert(origin, (entity.clone(), owner));
+                                    }
+                                    None => {
+                                        self.owners.remove(&origin);
+                                    }
+                                }
+                            }
+                        }
+                        // The store refused it (`EntryStore::refuse`): the
+                        // superseded version is gone and the origin reads
+                        // incomplete — or it was stale, changing nothing.
+                        Err(refusal) => {
+                            self.stats.entries_refused += 1;
+                            if is_node && refusal != EntryRefusal::Stale {
+                                self.owners.remove(&origin);
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+                ReceiverEvent::EntryRemoved { stream, entry, .. } if stream.scope == 0 => {
+                    if self.store.remove(stream.origin, entry.kind, &entry.id) {
+                        changed = true;
+                        if entry.kind == EntryKind::NODE {
+                            self.owners.remove(&stream.origin);
+                        }
+                    }
+                }
+                ReceiverEvent::CompletenessChanged {
+                    stream, complete, ..
+                } if stream.scope == 0 => {
+                    self.store.set_complete(stream.origin, complete);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    /// The repair client (§7): which `Want`s to send now, to whom.
+    fn plan_repairs(&mut self, now: Now, has_session: &dyn Fn(u64) -> bool) -> Vec<(u64, Want)> {
+        let window = self.receiver.profile().multipart_window_ms;
+        let mut out = Vec::new();
+        let mut still_missing: HashSet<RevisionKey> = HashSet::new();
+        // Streams that took a part within the quiet period: nothing of
+        // theirs is asked for yet, and their repair state is kept (it
+        // restarts on the activity anyway).
+        let mut quiet: HashSet<StreamId> = HashSet::new();
+        let mut streams: Vec<StreamId> = self.receiver.streams().collect();
+        streams.sort();
+        for stream in streams {
+            let activity = self.activity.get(&stream).copied().unwrap_or(0);
+            // A revision's last arrival is never later than its stream's
+            // activity, so no revision of a stream still in its quiet
+            // period is due: skip it before looking at what it misses.
+            if now.mono_ms < activity.saturating_add(REPAIR_QUIET_MS) {
+                quiet.insert(stream);
+                continue;
+            }
+            let missing = self.receiver.missing(stream);
+            for revision in missing {
+                let key = (stream, revision.era, revision.revision);
+                still_missing.insert(key);
+                let quiet_from = revision.last_arrival_ms.unwrap_or(0).max(activity);
+                if now.mono_ms < quiet_from.saturating_add(REPAIR_QUIET_MS) {
+                    continue;
+                }
+                let state = self.repairs.entry(key).or_default();
+                if let Some(mark) = state.gave_up_at {
+                    if mark == activity && now.mono_ms < state.resume_at_ms {
+                        continue;
+                    }
+                    // The stream moved since (a part or a refresh): a new
+                    // round at once. Still quiet: the slow retry is due — a
+                    // new round, from every source again.
+                    let idle_cycles = if mark == activity {
+                        state.idle_cycles.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    *state = RepairState {
+                        idle_cycles,
+                        ..RepairState::default()
+                    };
+                }
+                if state.attempts > 0 && state.round_activity != activity {
+                    // The stream moved while rounds were under way (an
+                    // answer, a new part, a refresh): what is still missing
+                    // gets a fresh round, at once.
+                    *state = RepairState::default();
+                }
+                if now.mono_ms < state.next_at_ms {
+                    continue;
+                }
+                let started = state.started_ms.unwrap_or(now.mono_ms);
+                if state.attempts > 0 && now.mono_ms.saturating_sub(started) >= window {
+                    state.give_up(activity, now.mono_ms);
+                    continue;
+                }
+                // Sources (§7): the peers that delivered parts of this
+                // revision, then those that delivered parts of its era,
+                // then the origin itself if it is a session peer.
+                let mut sources: Vec<u64> = Vec::new();
+                let mut push = |peer: u64| {
+                    if !sources.contains(&peer) && !state.excluded.contains(&peer) {
+                        sources.push(peer);
+                    }
+                };
+                if let Some(peers) = self.deliverers.get(&key) {
+                    peers.iter().copied().for_each(&mut push);
+                }
+                let mut era_peers: Vec<(&RevisionKey, &Vec<u64>)> = self
+                    .deliverers
+                    .iter()
+                    .filter(|((s, era, _), _)| *s == stream && *era == revision.era)
+                    .collect();
+                era_peers.sort_by_key(|(key, _)| key.2);
+                for (_, peers) in era_peers {
+                    peers.iter().copied().for_each(&mut push);
+                }
+                if has_session(stream.origin) {
+                    push(stream.origin);
+                }
+                let Some(peer) = sources
+                    .iter()
+                    .copied()
+                    .min_by_key(|peer| state.asked.get(peer).copied().unwrap_or(0))
+                else {
+                    // Every source said `NotHeld` (or there is none): wait
+                    // for the stream's next part or refresh.
+                    state.give_up(activity, now.mono_ms);
+                    continue;
+                };
+                // Ask the source for no more than its serve budget will
+                // answer (slice 8): a source answers parts past it with
+                // nothing at all, and a revision whose answers never come
+                // gives up for a whole keep-alive. A revision with no room
+                // this pass keeps its round for a later one. Its `Want`s
+                // are built only now that it is due (review of #1615: a
+                // stream of junk revisions rebuilt every `Want` of every
+                // incomplete stream each tick).
+                let bucket = self
+                    .ask_buckets
+                    .entry(peer)
+                    .or_insert_with(|| TokenBucket::full(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms));
+                if !bucket.has_token(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms) {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    self.revisions_wanted += 1;
+                }
+                let wanted = revision_wants(stream, &revision);
+                let wanted = wants_after(wanted, state.asked_through);
+                let total: usize = wanted.iter().map(Want::part_total).sum();
+                let room = bucket.take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms, total);
+                if room == 0 {
+                    continue;
+                }
+                if state.started_ms.is_none() {
+                    state.started_ms = Some(now.mono_ms);
+                    state.round_activity = activity;
+                }
+                let asking = trim_wants(wanted, room);
+                state.asked_through = asking
+                    .iter()
+                    .filter_map(|w| w.ranges.last().map(|r| r.last))
+                    .max()
+                    .or(state.asked_through);
+                for want in &asking {
+                    // The answers must not be dropped as duplicates of
+                    // parts this node once held (a partial entry that
+                    // expired marks its parts missing again).
+                    for range in &want.ranges {
+                        for part_number in range.first..=range.last {
+                            self.dedup.forget(&PartKey {
+                                origin: stream.origin,
+                                scope: stream.scope,
+                                era: revision.era,
+                                revision: revision.revision,
+                                part_number,
+                                refresh_expiry: None,
+                            });
+                        }
+                    }
+                    out.push((peer, want.clone()));
+                }
+                // An attempt or a back-off only once the whole revision has
+                // been asked for: a trimmed ask continues with the rest as
+                // soon as there is room.
+                if room < total {
+                    continue;
+                }
+                state.asked_through = None;
+                state.attempts += 1;
+                *state.asked.entry(peer).or_insert(0) += 1;
+                let backoff = REPAIR_QUIET_MS
+                    .saturating_mul(1 << state.attempts.min(4))
+                    .min(window);
+                state.next_at_ms = now.mono_ms.saturating_add(backoff);
+            }
+        }
+        self.repairs
+            .retain(|key, _| still_missing.contains(key) || quiet.contains(&key.0));
+        out
+    }
+}
+
+// =============================================================================
+// The mesh glue
+// =============================================================================
+
+impl MeshNode {
+    /// One `0x0C05` event: a capability part from session peer
+    /// `from_node`. See the module docs for the order of checks.
+    pub(super) fn handle_capability_part(payload: &[u8], from_node: u64, ctx: &DispatchCtx) {
+        let parts = &ctx.capability_parts;
+        if parts.ignores_inbound() || parts.lost_on_the_link() {
+            return;
+        }
+        parts.count(|s| {
+            s.parts_received += 1;
+            s.part_bytes_received += payload.len() as u64;
+        });
+        // A part rides an authenticated session: the verification budget
+        // is per session, and a direct part binds to its session peer.
+        if from_node == 0 {
+            parts.count(|s| s.parts_binding_refused += 1);
+            return;
+        }
+        // §12 gate 4, as for a whole-set announcement: a provisional peer's
+        // parts are neither ingested nor flooded. Fails closed when the
+        // peer entry is gone.
+        #[cfg(feature = "webrtc")]
+        {
+            let Some(endpoint) = Self::endpoint_of(from_node, ctx) else {
+                ctx.endpoint_unresolvable_refusals
+                    .note_admission_refused_unresolvable_announce();
+                return;
+            };
+            if !Self::admission_gate_announce(&endpoint, ctx) {
+                return;
+            }
+        }
+        let Ok(part) = Part::decode(payload) else {
+            parts.count(|s| s.parts_undecodable += 1);
+            return;
+        };
+        let header = part.header;
+        let entity = EntityId::from_bytes(header.entity_id);
+        // The origin is derived from the key every part is signed with
+        // (§1): there is no node id on the wire to disagree with it.
+        let origin = entity.node_id();
+        // Our own parts bounced back by a loop: nothing to learn.
+        if origin == ctx.local_node_id {
+            return;
+        }
+        let direct = header.hop_count == 0;
+        // A direct part speaks only for its session peer (the
+        // whole-set path's direct-sender binding).
+        if direct && origin != from_node {
+            parts.count(|s| s.parts_binding_refused += 1);
+            return;
+        }
+        // ANCHOR-03: a session admitted on an enrollment grant speaks as
+        // the device that grant named, and as nobody else.
+        #[cfg(feature = "webrtc")]
+        if direct {
+            let granted = ctx
+                .peers
+                .get(&from_node)
+                .and_then(|peer| peer.value().admission.granted_device());
+            if granted.is_some_and(|device| device != header.entity_id) {
+                parts.count(|s| s.parts_binding_refused += 1);
+                return;
+            }
+        }
+        if !parts.in_bounds(&header) {
+            return;
+        }
+        let now = parts.now();
+        let key = PartKey::of(origin, &header, part.is_refresh());
+        if parts.admit(from_node, &key, now) != Admit::Verify {
+            return;
+        }
+        if entity
+            .verify_bytes(&part.signing_message(), &part.signature())
+            .is_err()
+        {
+            parts.count(|s| s.verify_failures += 1);
+            tracing::trace!(
+                from_node = format!("{from_node:#x}"),
+                "capability part: signature verification failed"
+            );
+            return;
+        }
+        // Session effects of any verified part (§1): the TOFU pin from a
+        // direct one, the route to the origin from a forwarded one.
+        if direct && Self::pin_announced_entity(from_node, &entity, ctx).is_err() {
+            return;
+        }
+        if !direct {
+            Self::install_announced_route(origin, from_node, header.hop_count, ctx);
+        }
+        let revocation = ctx.org_revocation.load();
+        let floors = revocation.as_ref().map(|store| store.snapshot());
+        #[cfg(feature = "webrtc")]
+        let tenant: Tenant = super::tenant_of(&ctx.peers, origin);
+        #[cfg(not(feature = "webrtc"))]
+        let tenant: Tenant = ();
+        let ingest = parts.ingest(
+            from_node,
+            origin,
+            &entity,
+            &part,
+            now,
+            floors.as_deref(),
+            tenant,
+        );
+        if ingest.store_changed {
+            parts.wake();
+        }
+        // Cut-through (§8): forward the moment it verifies, verbatim but
+        // for the hop count, which is outside the signature.
+        if ingest.forward && header.hop_count < MAX_CAPABILITY_HOPS - 1 {
+            if parts.take_forward_drop(origin, header.revision, header.part_number) {
+                return;
+            }
+            let mut forwarded = payload.to_vec();
+            set_part_hop_count(&mut forwarded, header.hop_count.saturating_add(1));
+            parts.count(|s| s.parts_forwarded += 1);
+            Self::forward_announcement_frame(
+                SUBPROTOCOL_CAPABILITY_PART,
+                forwarded,
+                origin,
+                from_node,
+                ctx,
+            );
+        }
+    }
+
+    /// One `0x0C06` event: a `Want` this node answers from its relay part
+    /// cache, or a `NotHeld` answer to one of its own.
+    pub(super) fn handle_capability_repair(payload: &[u8], from_node: u64, ctx: &DispatchCtx) {
+        let parts = &ctx.capability_parts;
+        if from_node == 0 || parts.ignores_inbound() || parts.lost_on_the_link() {
+            return;
+        }
+        #[cfg(feature = "webrtc")]
+        {
+            let Some(endpoint) = Self::endpoint_of(from_node, ctx) else {
+                ctx.endpoint_unresolvable_refusals
+                    .note_admission_refused_unresolvable_announce();
+                return;
+            };
+            if !Self::admission_gate_announce(&endpoint, ctx) {
+                return;
+            }
+        }
+        let Ok(message) = RepairMessage::decode(payload) else {
+            parts.note_repair_undecodable();
+            return;
+        };
+        let now = parts.now();
+        match message {
+            RepairMessage::Want(want) => {
+                #[cfg(feature = "webrtc")]
+                let Some(admission) = ctx.peers.get(&from_node).map(|p| p.admission) else {
+                    return;
+                };
+                #[cfg(feature = "webrtc")]
+                let may_reach = move |tenant: &Tenant| {
+                    crate::adapter::net::rtc::announcement_may_reach(*tenant, &admission)
+                };
+                #[cfg(not(feature = "webrtc"))]
+                let may_reach = |_: &Tenant| true;
+                let answer = match parts.serve(from_node, &want, now, &may_reach) {
+                    Served::Parts(answer) => (SUBPROTOCOL_CAPABILITY_PART, answer),
+                    Served::NotHeld(not_held) => match RepairMessage::NotHeld(not_held).encode() {
+                        Ok(bytes) => (SUBPROTOCOL_CAPABILITY_REPAIR, vec![Bytes::from(bytes)]),
+                        Err(_) => return,
+                    },
+                    Served::Nothing => return,
+                };
+                Self::send_capability_events(ctx, from_node, answer.0, answer.1);
+            }
+            RepairMessage::NotHeld(not_held) => {
+                parts.note_not_held(from_node, &not_held, now);
+                parts.wake();
+            }
+        }
+    }
+
+    /// Send `events` on `subprotocol_id` to session peer `peer`, one per
+    /// packet, off the caller's path.
+    fn send_capability_events(
+        ctx: &DispatchCtx,
+        peer: u64,
+        subprotocol_id: u16,
+        events: Vec<Bytes>,
+    ) {
+        let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
+            addr: p.addr(),
+            session: p.session.clone(),
+        }) else {
+            return;
+        };
+        let sink = ctx.sink.clone();
+        tokio::spawn(async move {
+            for event in events {
+                send_subprotocol_event(&sink, &recipient, subprotocol_id, event).await;
+            }
+        });
+    }
+
+    /// Replay the relay part cache to newly attached `peer` (§8 "Late
+    /// attachers"): every cached part of other origins' current eras, or
+    /// only one beacon per stream.
+    pub(super) async fn replay_capability_parts(
+        peer: u64,
+        parts: &CapabilityParts,
+        peers: &dashmap::DashMap<u64, super::PeerInfo>,
+        sink: &super::PeerSink,
+        full: bool,
+    ) {
+        // Tenant confinement (P0 slice 2), as for the whole-set replay.
+        #[cfg(feature = "webrtc")]
+        let Some(admission) = peers.get(&peer).map(|p| p.admission) else {
+            return;
+        };
+        #[cfg(feature = "webrtc")]
+        let may_reach = move |tenant: &Tenant| {
+            crate::adapter::net::rtc::announcement_may_reach(*tenant, &admission)
+        };
+        #[cfg(not(feature = "webrtc"))]
+        let may_reach = |_: &Tenant| true;
+        let events = parts.replay_for(peer, !full, &may_reach);
+        // This node's own era (slice 5): the session push sent all of it
+        // when the session opened, possibly before the peer could take
+        // it; one beacon per pass tells the peer the current era and
+        // revision, from which it repairs whatever it lacks with `Want`s
+        // answered from the emitter.
+        let beacon = parts.own().beacon();
+        if events.is_empty() && beacon.is_none() {
+            return;
+        }
+        let Some(recipient) = peers.get(&peer).map(|p| PeerRecipient {
+            addr: p.addr(),
+            session: p.session.clone(),
+        }) else {
+            return;
+        };
+        // Paced like this node's own parts: a relay holding many origins'
+        // eras otherwise sends the whole cache at once, past the
+        // attacher's verification budget (slice 8).
+        let mut pacer = Pacer::new();
+        for event in events {
+            pacer.before_send().await;
+            send_subprotocol_event(sink, &recipient, SUBPROTOCOL_CAPABILITY_PART, event).await;
+        }
+        if let Some(beacon) = beacon {
+            pacer.before_send().await;
+            let len = beacon.len() as u64;
+            if send_subprotocol_event(sink, &recipient, SUBPROTOCOL_CAPABILITY_PART, beacon).await {
+                parts.note_parts_sent(1, len);
+            }
+        }
+    }
+
+    /// One housekeeping pass of the capability-part plane, and its side
+    /// effects: the post-flush ownership floor recheck, the stale
+    /// ack-range verdicts, the scheduler wake, the `peer_subnets`
+    /// binding of direct speakers, and the repair client's `Want`s.
+    async fn capability_parts_tick(ctx: &DispatchCtx) {
+        let parts = &ctx.capability_parts;
+        let now = parts.now();
+        let has_session = |node: u64| ctx.peers.contains_key(&node);
+        let pass = parts.housekeeping(
+            now,
+            &ctx.capability_fold,
+            &has_session,
+            ctx.local_subnet_policy.is_some(),
+        );
+        // Review-9: a floor raised between an owner's verification and the
+        // flush that installed it finished its retraction before the
+        // projection existed; reread the current floors.
+        if !pass.owners.is_empty() {
+            let revocation = ctx.org_revocation.load();
+            let floors = revocation.as_ref().map(|store| store.snapshot());
+            for (entity, owner) in &pass.owners {
+                let retracted =
+                    crate::adapter::net::behavior::fold::capability_bridge::recheck_projected_owner_floor(
+                        &ctx.capability_fold,
+                        floors.as_deref(),
+                        entity,
+                        owner,
+                    );
+                if retracted > 0 {
+                    parts.retract_floored_ownership(
+                        owner.org(),
+                        entity,
+                        floors
+                            .as_deref()
+                            .map_or(0, |f| f.floor_for(&owner.org(), entity)),
+                    );
+                }
+            }
+        }
+        if let Some(policy) = ctx.local_subnet_policy.as_ref() {
+            for (origin, caps) in &pass.direct_unions {
+                ctx.peer_subnets.insert(*origin, policy.assign(caps));
+            }
+        }
+        for origin in &pass.changed_origins {
+            ctx.ack_ranges_peer_cache.remove(origin);
+        }
+        if pass.rebuilt && ctx.enable_sensing_coalescing {
+            ctx.sensing_overlay_changed.send_modify(|generation| {
+                *generation = generation.wrapping_add(1);
+            });
+            #[cfg(feature = "redex")]
+            Self::reconcile_sensing_leader_fold(ctx, Instant::now());
+        }
+        for (peer, want) in pass.wants {
+            let Ok(bytes) = RepairMessage::Want(want).encode() else {
+                continue;
+            };
+            let Some(recipient) = ctx.peers.get(&peer).map(|p| PeerRecipient {
+                addr: p.addr(),
+                session: p.session.clone(),
+            }) else {
+                continue;
+            };
+            send_subprotocol_event(
+                &ctx.sink,
+                &recipient,
+                SUBPROTOCOL_CAPABILITY_REPAIR,
+                Bytes::from(bytes),
+            )
+            .await;
+        }
+    }
+
+    /// Spawn the capability-part housekeeping loop: every
+    /// [`PARTS_TICK`], or at once when the store has work.
+    pub(super) fn spawn_capability_parts_loop(&self) -> tokio::task::JoinHandle<()> {
+        let ctx = self.dispatch_ctx();
+        let shutdown = self.shutdown.clone();
+        let shutdown_notify = self.shutdown_notify.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PARTS_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while !shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = ctx.capability_parts.wake.notified() => {}
+                    _ = shutdown_notify.notified() => break,
+                }
+                Self::capability_parts_tick(&ctx).await;
+            }
+        })
+    }
+
+    /// The announce-time check with `capability_parts` on (slice 5): the
+    /// set must be expressible as entries, no entry may be larger than a
+    /// native receiver buffers ([`ReceiverProfile::NATIVE`]), and the
+    /// bodies together must fit a receiver's per-origin store budget
+    /// ([`EntryStoreLimits::DEFAULT`]). Packet size no longer matters:
+    /// what does not fit one packet goes out as parts.
+    pub(super) fn check_parts_announceable(
+        ann: &CapabilityAnnouncement,
+    ) -> Result<(), crate::error::AdapterError> {
+        use crate::error::{AdapterError, AnnounceRefusal};
+        let entries = entries_from_announcement(ann).map_err(|e| {
+            AdapterError::AnnounceRefused(AnnounceRefusal::NotEntries {
+                reason: e.to_string(),
+            })
+        })?;
+        let max_entry = ReceiverProfile::NATIVE.max_entry_bytes;
+        let budget = EntryStoreLimits::DEFAULT.max_bytes_per_origin;
+        let mut total = 0usize;
+        for entry in &entries {
+            let body = entry.encode_body();
+            let record = EntryRecord::upsert(entry.kind, &entry.id, &body).encoded_len();
+            if record > max_entry {
+                return Err(AdapterError::AnnounceRefused(
+                    AnnounceRefusal::EntryTooLarge {
+                        entry_kind: entry.kind.name().unwrap_or("unknown").to_owned(),
+                        id: entry.id.clone(),
+                        bytes: record,
+                        limit: max_entry,
+                    },
+                ));
+            }
+            total += body.len();
+        }
+        if total > budget {
+            return Err(AdapterError::AnnounceRefused(
+                AnnounceRefusal::OverOriginBudget {
+                    bytes: total,
+                    limit: budget,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bring this node's own emitter up to `ann`, the announcement a send
+    /// path just validated (slice 5). A new set starts an era, a change
+    /// is a revision, an unchanged set a refresh; an older announcement
+    /// than the last synced changes nothing. Called only with
+    /// `capability_parts` on.
+    pub(super) fn sync_own_parts(&self, ann: &CapabilityAnnouncement) {
+        let entries = match entries_from_announcement(ann) {
+            Ok(entries) => entries,
+            Err(e) => {
+                // A set that cannot be entries but fits one packet goes
+                // out as the whole-set copy alone (`check_emission_fits`).
+                // The era of an earlier set is withdrawn: new sessions
+                // and `Want`s get nothing of it, so peers that have not
+                // heard it apply the copy at once; peers that have
+                // ignore the copy until its parts expire (decision 11).
+                tracing::debug!(
+                    error = %e,
+                    "capability parts: set not expressible as entries; whole-set copy only"
+                );
+                self.capability_parts.own().withdraw();
+                return;
+            }
+        };
+        let entries: Vec<EmitEntry> = entries
+            .iter()
+            .map(|entry| EmitEntry {
+                kind: entry.kind,
+                id: entry.id.clone(),
+                body: entry.encode_body(),
+            })
+            .collect();
+        // The era fence: the owner certificate the `node` entry carries.
+        // A changed or withdrawn certificate starts a new era, so no
+        // holder keeps serving parts with the superseded one.
+        let fence = ann
+            .owner_cert
+            .as_ref()
+            .and_then(|cert| serde_json::to_vec(cert).ok())
+            .unwrap_or_default();
+        let issued = ann.timestamp_ns / 1_000_000_000;
+        let expiry = issued
+            .saturating_add(u64::from(ann.ttl_secs))
+            .min(u64::from(u32::MAX)) as u32;
+        let identity = &self.identity;
+        let sign = |message: &[u8]| identity.sign(message).to_bytes();
+        let synced = self.capability_parts.own().sync(
+            ann.entity_id.0,
+            self.node_id,
+            ann.version,
+            &entries,
+            &fence,
+            expiry,
+            ann.ttl_secs,
+            unix_ms(),
+            &sign,
+        );
+        if let Err(e) = synced {
+            tracing::warn!(error = %e, "capability parts: own emission failed");
+        }
+    }
+
+    /// Send this node's own `parts` to session peer `node_id`, paced: a
+    /// short pause every [`EMIT_CHUNK`] parts so a full era does not
+    /// overrun a socket buffer on the way, and past the first
+    /// [`EMIT_BURST`] parts at most [`EMIT_RATE_PER_SEC`], under the
+    /// receiver's per-session verification budget (decision 12).
+    pub(super) async fn send_own_parts(&self, node_id: u64, parts: &[Bytes]) {
+        if parts.is_empty() {
+            return;
+        }
+        let mut pacer = Pacer::new();
+        let (mut sent, mut bytes) = (0u64, 0u64);
+        for part in parts {
+            pacer.before_send().await;
+            // The forward-drop seam covers this node's own sends too, so a
+            // witness can lose one of its parts on the first link.
+            #[cfg(any(test, feature = "fixtures"))]
+            if let Ok(decoded) = Part::decode(part) {
+                if self.capability_parts.take_forward_drop(
+                    self.node_id,
+                    decoded.header.revision,
+                    decoded.header.part_number,
+                ) {
+                    continue;
+                }
+            }
+            match self
+                .send_subprotocol_to_node(node_id, SUBPROTOCOL_CAPABILITY_PART, part)
+                .await
+            {
+                Ok(()) => {
+                    sent += 1;
+                    bytes += part.len() as u64;
+                }
+                Err(e) => {
+                    tracing::trace!(
+                        peer = format!("{node_id:#x}"),
+                        error = %e,
+                        "capability part send failed"
+                    );
+                }
+            }
+        }
+        self.capability_parts.note_parts_sent(sent, bytes);
+    }
+
+    /// The capability-part plane's counters (slice 4 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+    pub fn capability_part_stats(&self) -> CapabilityPartStats {
+        self.capability_parts.stats()
+    }
+
+    /// How many capability entries this node holds for `origin`'s public
+    /// stream, learned from its parts.
+    pub fn capability_entry_count(&self, origin: u64) -> usize {
+        self.capability_parts.entry_count(origin)
+    }
+
+    /// Test seam: make this node drop every inbound capability part and
+    /// repair message, as a node that predates parts does (it reads only
+    /// the whole-set `0x0C00` form).
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn ignore_capability_parts_for_test(&self) {
+        self.capability_parts
+            .ignore_inbound
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test seam: lose each inbound capability part and repair message
+    /// with probability `per_million` / 1,000,000 before this node sees
+    /// it — uniform link loss on every link into this node. 0 turns it
+    /// off. For the soak (`tests/capability_parts_soak.rs`).
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn set_capability_part_loss_for_test(&self, per_million: u32) {
+        self.capability_parts
+            .loss_per_million
+            .store(per_million, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test seam: how many inbound parts and repair messages the loss
+    /// seam has dropped.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn capability_part_losses_for_test(&self) -> u64 {
+        self.capability_parts
+            .loss_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test seam: do not forward part `part_number` of `origin`'s
+    /// `revision` the next time it would be (once), so a link loses
+    /// exactly that part. With `origin` this node's own id, its own next
+    /// send of that part is dropped instead.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn drop_capability_part_forward_for_test(
+        &self,
+        origin: u64,
+        revision: u32,
+        part_number: u16,
+    ) {
+        self.capability_parts
+            .forward_drops
+            .lock()
+            .push((origin, revision, part_number));
+    }
+}
+
+impl CapabilityParts {
+    /// Whether the test seam makes this node ignore parts.
+    #[cfg(any(test, feature = "fixtures"))]
+    fn ignores_inbound(&self) -> bool {
+        self.ignore_inbound
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(not(any(test, feature = "fixtures")))]
+    fn ignores_inbound(&self) -> bool {
+        false
+    }
+
+    /// Whether the loss seam loses this inbound message.
+    #[cfg(any(test, feature = "fixtures"))]
+    fn lost_on_the_link(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let p = self.loss_per_million.load(Ordering::Relaxed);
+        if p == 0 {
+            return false;
+        }
+        // splitmix64 over a shared counter: cheap, lock-free, and good
+        // enough to spread losses uniformly over a soak's parts.
+        let mut z = self
+            .loss_state
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let lost = z % 1_000_000 < u64::from(p);
+        if lost {
+            self.loss_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        lost
+    }
+
+    #[cfg(not(any(test, feature = "fixtures")))]
+    fn lost_on_the_link(&self) -> bool {
+        false
+    }
+
+    /// Whether the test seam drops this forward (once).
+    #[cfg(any(test, feature = "fixtures"))]
+    fn take_forward_drop(&self, origin: u64, revision: u32, part_number: u16) -> bool {
+        let mut drops = self.forward_drops.lock();
+        match drops
+            .iter()
+            .position(|d| *d == (origin, revision, part_number))
+        {
+            Some(i) => {
+                drops.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(not(any(test, feature = "fixtures")))]
+    fn take_forward_drop(&self, _origin: u64, _revision: u32, _part_number: u16) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+#[path = "capability_parts_tests.rs"]
+mod tests;

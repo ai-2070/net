@@ -6501,3 +6501,168 @@ async fn wire10_a_fragment_belongs_to_the_lifetime_that_accepted_it() {
          predecessor accepted"
     );
 }
+
+// ---------------------------------------------------------------
+// Capability announcement parts, slice 0 — gap 1
+// ---------------------------------------------------------------
+
+/// Emit `payload` from `from` to `to_node` as a browser leaf emits a
+/// reliable subprotocol frame too large for one packet: cut at
+/// `MAX_EVENT_SIZE` into one fragment group on stream
+/// `subprotocol`, each piece carrying the subprotocol id. This is
+/// what the leaf's `announce_to_peer` produced for an announcement
+/// over one packet before slice 0 refused to build one.
+async fn leaf_send_fragmented_subprotocol(
+    from: &Arc<MeshNode>,
+    to_node: u64,
+    subprotocol: u16,
+    fragment_id: u16,
+    payload: &[u8],
+) -> usize {
+    use net_wire::protocol::{PacketFlags, FRAG_FRAGMENTED, FRAG_LAST, MAX_EVENT_SIZE};
+
+    let stream_id = u64::from(subprotocol);
+    let session = from
+        .peer_session_for_test(to_node)
+        .expect("a session to the peer")
+        .clone();
+    let mut offset = 0usize;
+    let mut packets = 0usize;
+    while offset < payload.len() {
+        let end = (offset + MAX_EVENT_SIZE).min(payload.len());
+        let last = end == payload.len();
+        let seq = session.get_or_create_stream(stream_id).next_tx_seq();
+        let mut builder = session.thread_local_pool().get();
+        builder.set_channel_hash(0);
+        builder.set_origin_hash(from.node_id());
+        builder.set_fragment(
+            fragment_id,
+            u16::try_from(offset).expect("the leaf's ceiling keeps offsets in u16"),
+            FRAG_FRAGMENTED | if last { FRAG_LAST } else { 0 },
+        );
+        let piece = builder
+            .build_subprotocol(
+                stream_id,
+                seq,
+                &[Bytes::copy_from_slice(&payload[offset..end])],
+                PacketFlags::RELIABLE,
+                subprotocol,
+            )
+            .to_vec();
+        drop(builder);
+        from.send_built_packet_for_test(to_node, &piece)
+            .await
+            .expect("the piece leaves the leaf");
+        packets += 1;
+        offset = end;
+    }
+    packets
+}
+
+/// **Announcement-parts slice 0, gap 1**
+/// (`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): what an anchor
+/// does with a leaf's signed announcement that is too large for one
+/// packet and arrives as an RTC fragment group — the frame the leaf's
+/// reliable `0x0C00` send produced before slice 0 made the leaf refuse
+/// to build one.
+///
+/// The plan read the code as "the anchor reassembles it, folds it, then
+/// forwards it re-serialized to UDP peers, where it is lost". Measured,
+/// the anchor does not get that far: the `0x0C00` arm of
+/// `process_local_packet` runs BEFORE the RTC reassembly, so each piece
+/// is handed to `handle_capability_announcement` on its own and fails to
+/// decode. The announcement is neither folded nor forwarded — lost at
+/// the first hop, silently, which is why the leaf now refuses it typed
+/// (`leaf::node::tests::a_leader_union_over_one_packet_is_refused_and_
+/// nothing_is_sent`). The forwarder's own guard for an over-packet event
+/// that DOES reach the handler is pinned by
+/// `mesh::…::an_announcement_over_one_packet_is_folded_but_never_forwarded`.
+///
+/// The control half first: a small announcement from the same leaf
+/// DOES cross the anchor to C, so C's silence about the large one says
+/// something about the large one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anchor_neither_folds_nor_forwards_a_fragmented_leaf_announcement() {
+    use net::adapter::net::behavior::capability::{
+        CapabilityAnnouncement, CapabilityFilter, CapabilitySet, MAX_ANNOUNCEMENT_WIRE_BYTES,
+    };
+    use net::adapter::net::behavior::fold::capability::capability_tags_for;
+
+    const CAP_ANN: u16 = 0x0C00;
+    const SECRET: [u8; 32] = [0x5B; 32];
+
+    let a = node(Some(rtc_config())).await;
+    let b = node_with_identity(SECRET, rtc_config()).await;
+    let c = node(None).await;
+    let (a_id, b_id, c_id) = (a.node_id(), b.node_id(), c.node_id());
+
+    // C is a native UDP peer of the anchor.
+    let a_pub = *a.public_key();
+    let a_addr = a.local_addr();
+    let a_accept = Arc::clone(&a);
+    let accept = tokio::spawn(async move { a_accept.accept(c_id).await });
+    c.connect(a_addr, &a_pub, a_id).await.expect("connect");
+    accept.await.expect("accept task").expect("accept");
+    a.start();
+    b.start();
+    c.start();
+    // B is the leaf-shaped RTC peer.
+    connect_rtc_loopback(&a, &b)
+        .await
+        .expect("DataChannel + Noise handshake");
+
+    // Control: a small announcement from B crosses A to C.
+    b.announce_capabilities(CapabilitySet::new().add_tag("slice0.small"))
+        .await
+        .expect("a small announcement is published");
+    let small = CapabilityFilter::new().require_tag("slice0.small");
+    assert!(
+        wait_for(
+            || c.find_nodes_by_filter(&small).contains(&b_id),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the anchor must forward B's announcements to C at all, or C's silence \
+         below proves nothing"
+    );
+
+    // The 20 KB announcement, signed by B's own key at a version above
+    // anything B published itself.
+    let keypair = EntityKeypair::from_bytes(SECRET);
+    let caps = CapabilitySet::new()
+        .add_tag("slice0.large")
+        .with_metadata("blob", "x".repeat(20_000));
+    let mut ann = CapabilityAnnouncement::new(b_id, keypair.entity_id().clone(), 1_000_000, caps)
+        .with_ttl(300);
+    ann.sign(&keypair);
+    let bytes = ann.to_bytes();
+    assert!(
+        bytes.len() > MAX_ANNOUNCEMENT_WIRE_BYTES,
+        "the premise: an announcement no packet can carry ({} bytes)",
+        bytes.len()
+    );
+    let packets = leaf_send_fragmented_subprotocol(&b, a_id, CAP_ANN, 0x0C5A, &bytes).await;
+    assert!(packets >= 3, "20 KB is at least three leaf fragments");
+
+    // Neither A nor C learns it. Two seconds is far past what three
+    // loopback datagrams take; the control above crossed in less.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !capability_tags_for(a.capability_fold(), b_id)
+            .iter()
+            .any(|t| t == "slice0.large"),
+        "the anchor folded a fragmented 0x0C00 frame; if control-subprotocol \
+         reassembly was added on purpose, this witness becomes 'folded, not \
+         forwarded, counted' (see the mesh unit witness)"
+    );
+    assert_eq!(
+        a.oversized_announcement_drops(),
+        0,
+        "nothing decoded, so nothing to drop"
+    );
+    let large = CapabilityFilter::new().require_tag("slice0.large");
+    assert!(
+        !c.find_nodes_by_filter(&large).contains(&b_id),
+        "the over-packet announcement reached the anchor's UDP peer"
+    );
+}

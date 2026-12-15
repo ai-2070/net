@@ -141,7 +141,17 @@ pub use net::adapter::net::behavior::capability::{
     AcceleratorInfo, AcceleratorType, CapabilityAnnouncement, CapabilityFilter,
     CapabilityRequirement, CapabilitySet, GpuInfo, GpuVendor, HardwareCapabilities, Modality,
     ModelCapability, ResourceLimits, ScopeFilter, Signature64, SoftwareCapabilities,
-    ToolCapability, MAX_ALLOW_LIST_LEN,
+    ToolCapability, MAX_ALLOW_LIST_LEN, MAX_ANNOUNCEMENT_WIRE_BYTES,
+};
+
+// Capability parts, slice 6: a discovered capability set with its
+// `complete` flag ([`crate::Mesh::capabilities_of`],
+// [`crate::Mesh::find_capabilities`]), and the typed announce refusal
+// ([`crate::SdkError::AnnounceRefused`]) with its classification.
+pub use net::adapter::net::behavior::fold::capability_bridge::CapabilitySnapshot;
+pub use net::error::{
+    classify_announce_refused_wire, parse_announce_refused_wire, AnnounceRefusal,
+    ANNOUNCE_REFUSED_PREFIX,
 };
 
 // v0.4 capability-auth identity types. Aliased on re-export to
@@ -318,7 +328,7 @@ pub mod predicate {
         filter_by_predicate, predicate_from_rpc_headers, predicate_to_rpc_header, AsRpcHeader,
         ClauseStats, ClauseTrace, EvalContext, Predicate, PredicateDebugReport, PredicateNodeWire,
         PredicateRpcDecodeError, PredicateRpcEncodeError, PredicateWire, PredicateWireError,
-        RpcPredicateContext, MAX_PREDICATE_RPC_HEADER_VALUE_LEN, RPC_WHERE_HEADER,
+        RpcPredicateContext, Truth, MAX_PREDICATE_RPC_HEADER_VALUE_LEN, RPC_WHERE_HEADER,
     };
 
     /// Re-export of the substrate's `pred!` macro.

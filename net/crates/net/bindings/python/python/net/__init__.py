@@ -203,6 +203,7 @@ try:
         AsyncNetMesh,
         AsyncNetStream,
         BackpressureError,
+        CapabilityAnnounceRefused,
         ChannelAuthError,
         ChannelError,
         NetKeypair,
@@ -213,6 +214,7 @@ try:
         SessionSupersededError,
         StreamData,
         StreamInbox,
+        announce_refusal_kind,
         generate_net_keypair,
     )
 except ImportError:
@@ -224,6 +226,7 @@ else:
             "AsyncNetMesh",
             "AsyncNetStream",
             "BackpressureError",
+            "CapabilityAnnounceRefused",
             "ChannelAuthError",
             "ChannelError",
             "NetKeypair",
@@ -234,6 +237,7 @@ else:
             "SessionSupersededError",
             "StreamData",
             "StreamInbox",
+            "announce_refusal_kind",
             "generate_net_keypair",
         ]
     )

@@ -45,6 +45,7 @@ export const U64_EVENT_KEYS = [
   'version',
   'from',
   'to',
+  'era',
 ] as const;
 
 /** The node finished its handshake with an anchor and has a session. */
@@ -120,15 +121,69 @@ export interface StreamDataEvent {
   readonly payload: Uint8Array;
 }
 
-/** A signed capability announcement the leaf ingested. */
+/**
+ * A signed capability announcement the leaf ingested.
+ *
+ * The leaf emits it nested — `{"type":"announcement","announcement":{…}}`
+ * — and this is decoded from that object (it used to be read from the
+ * top level, where none of its fields are).
+ */
 export interface AnnouncementEvent {
   readonly type: 'announcement';
   /** The announcing node's mesh id, exact decimal. */
   readonly nodeId: string;
+  /** Its Ed25519 entity id, hex. */
+  readonly entityId: string;
   readonly capabilities: readonly string[];
   readonly rtcAddr: string | null;
-  /** Whether the leaf verified the signature. */
+  /** Its Noise static public key, hex, when it published one. */
+  readonly noisePubkey: string | null;
+  /** The announcement's version (an era, for a parts origin), exact decimal. */
+  readonly version: string;
+  /**
+   * Whether everything the origin announced has arrived. Always `true`
+   * for a whole-set announcement; `false` while an origin that
+   * announces as signed parts still has parts missing — a node with
+   * fewer known capabilities so far, not a broken one.
+   */
+  readonly complete: boolean;
+  /** Tool ids of an origin that announces as parts (empty otherwise). */
+  readonly tools: readonly string[];
+  /** The origin's metadata. */
+  readonly metadata: Readonly<Record<string, string>>;
+  /**
+   * Always `true`: the leaf refuses an announcement it cannot verify
+   * and emits no event for it. Kept so existing readers still compile.
+   */
   readonly verified: boolean;
+}
+
+/**
+ * One capability entry of an origin that announces as signed parts
+ * landed, changed or left. Each entry is usable on its own as it
+ * verifies; `query` reflects it at once.
+ */
+export interface CapabilityEntryEvent {
+  readonly type: 'capability_entry';
+  /** The origin's mesh id, exact decimal. */
+  readonly nodeId: string;
+  /** `node`, `service`, `tool`, `model`, `tags`, `meta`, or a number for an unknown kind. */
+  readonly kind: string;
+  /** A tool id, a service name, a tag namespace or a metadata key; `''` for `node`. */
+  readonly id: string;
+  readonly change: 'added' | 'changed' | 'removed';
+}
+
+/** An origin that announces as parts became complete, or stopped being. */
+export interface CapabilityCompleteEvent {
+  readonly type: 'capability_complete';
+  /** The origin's mesh id, exact decimal. */
+  readonly nodeId: string;
+  readonly complete: boolean;
+  /** Its era (wall-clock milliseconds), exact decimal. */
+  readonly era: string;
+  /** The highest revision of that era seen. */
+  readonly revision: number;
 }
 
 /** A session-independent signalling envelope addressed to this leaf. */
@@ -195,6 +250,8 @@ export type LeafEvent =
   | ChannelMessageEvent
   | StreamDataEvent
   | AnnouncementEvent
+  | CapabilityEntryEvent
+  | CapabilityCompleteEvent
   | SignalEvent
   | RpcResponseEvent
   | DroppedEvent
@@ -253,13 +310,37 @@ export function parseEvent(json: string): LeafEvent {
         seq: num(fields, 'seq'),
         payload: bytes(fields, 'payload'),
       };
-    case 'announcement':
+    case 'announcement': {
+      const announcement = record(fields.announcement);
       return {
         type: 'announcement',
+        nodeId: str(announcement, 'node_id'),
+        entityId: str(announcement, 'entity_id'),
+        capabilities: strArray(announcement, 'capabilities'),
+        rtcAddr: optionalStr(announcement, 'rtc_addr'),
+        noisePubkey: optionalStr(announcement, 'noise_pubkey'),
+        version: str(announcement, 'version'),
+        complete: announcement.complete !== false,
+        tools: strArray(announcement, 'tools'),
+        metadata: stringRecord(announcement.metadata),
+        verified: true,
+      };
+    }
+    case 'capability_entry':
+      return {
+        type: 'capability_entry',
         nodeId: str(fields, 'node_id'),
-        capabilities: strArray(fields, 'capabilities'),
-        rtcAddr: optionalStr(fields, 'rtc_addr'),
-        verified: fields.verified === true,
+        kind: str(fields, 'kind'),
+        id: str(fields, 'id'),
+        change: entryChange(fields.change),
+      };
+    case 'capability_complete':
+      return {
+        type: 'capability_complete',
+        nodeId: str(fields, 'node_id'),
+        complete: fields.complete === true,
+        era: str(fields, 'era'),
+        revision: num(fields, 'revision'),
       };
     case 'signal':
       return {
@@ -411,6 +492,26 @@ export function parseJsonPreservingU64(json: string): unknown {
   const keys = U64_EVENT_KEYS.join('|');
   const exact = json.replace(new RegExp(`("(?:${keys})"\\s*:\\s*)(\\d+)`, 'g'), '$1"$2"');
   return JSON.parse(exact);
+}
+
+/** An object field as a record, or an empty one. */
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** An object of string values, the non-strings dropped. */
+function stringRecord(value: unknown): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const [key, item] of Object.entries(record(value))) {
+    if (typeof item === 'string') out[key] = item;
+  }
+  return out;
+}
+
+function entryChange(value: unknown): CapabilityEntryEvent['change'] {
+  return value === 'changed' || value === 'removed' ? value : 'added';
 }
 
 function str(fields: Record<string, unknown>, key: string): string {

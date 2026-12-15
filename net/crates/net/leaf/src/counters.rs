@@ -123,6 +123,15 @@ pub enum DropReason {
     /// granted. A refused Subscribe rolls that claim back where this
     /// is counted.
     MembershipRefused,
+    /// A capability part (`0x0C05`, slice 7 of the parts design) that
+    /// did not decode, whose signature did not verify under the key it
+    /// names, or that claimed to come straight from its origin (hop 0)
+    /// over another peer's session.
+    CapabilityPartRefused,
+    /// A capability part dropped UNVERIFIED because its session peer
+    /// spent its verification budget for this second (decision 12).
+    /// Counted, no event: a flood must not become an event flood.
+    CapabilityPartOverBudget,
 }
 
 impl DropReason {
@@ -150,12 +159,14 @@ impl DropReason {
             Self::StreamClosed => "stream_closed",
             Self::EstablishmentUnproven => "establishment_unproven",
             Self::MembershipRefused => "membership_refused",
+            Self::CapabilityPartRefused => "capability_part_refused",
+            Self::CapabilityPartOverBudget => "capability_part_over_budget",
         }
     }
 
     /// Every reason, in declaration order. Used by the snapshot so a
     /// new variant appears in the JSON without a second edit.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::NotAddressedToUs,
         Self::RoutingExpired,
         Self::UnknownSubprotocol,
@@ -177,6 +188,8 @@ impl DropReason {
         Self::StreamClosed,
         Self::EstablishmentUnproven,
         Self::MembershipRefused,
+        Self::CapabilityPartRefused,
+        Self::CapabilityPartOverBudget,
     ];
 }
 

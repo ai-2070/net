@@ -976,6 +976,7 @@ class NetMesh:
         noise_static_key: Optional[bytes] = None,
         enable_sensing: Optional[bool] = None,
         sensing_incarnation_path: Optional[str] = None,
+        capability_parts: Optional[bool] = None,
     ) -> None:
         """Construct a new mesh node.
 
@@ -1344,6 +1345,19 @@ class NetMesh:
         tools, tags, limits)."""
         ...
 
+    def capabilities_of(self, node_id: int) -> Optional[Dict[str, Any]]:
+        """``node_id``'s capability set as this node has discovered it:
+        ``{"node_id", "tags", "metadata", "complete"}``, or ``None`` when
+        nothing is known of the node. ``complete`` is False only for a
+        peer announcing as capability parts whose current era has not
+        fully arrived (capability parts, slice 6)."""
+        ...
+
+    def find_capabilities(self, filter: dict) -> List[Dict[str, Any]]:
+        """:meth:`find_nodes` with each match's snapshot and
+        ``complete`` flag, as :meth:`capabilities_of` returns it."""
+        ...
+
     def find_nodes(self, filter: dict) -> list[int]:
         """Query the local capability index. Returns node ids
         (including own when the filter matches this node's own
@@ -1607,6 +1621,18 @@ class ChannelError(Exception):
     invalid name / visibility, unknown channel, rate limit,
     transport failure. Auth rejections raise `ChannelAuthError`
     (subclass of this class)."""
+
+class CapabilityAnnounceRefused(RuntimeError):
+    """An announce refused the capability set it was given; nothing was
+    changed (capability parts, slice 6). ``str(e)`` is the Rust-owned
+    ``announce_refused:<kind>: <message>`` wire string;
+    ``announce_refusal_kind(str(e))`` returns its kind. The shared fixture
+    is ``tests/cross_lang_capability/announce_refusal_vectors.json``."""
+
+def announce_refusal_kind(wire: str) -> Optional[str]:
+    """Rust's classification of an announce-refusal message: its kind, or
+    ``None`` when ``wire`` is not one this build knows."""
+    ...
 
 class ChannelAuthError(ChannelError):
     """Subclass of `ChannelError`. Raised when a Subscribe /
@@ -3968,6 +3994,8 @@ class AsyncNetMesh:
     # read the local fold and return the result directly; there is
     # nothing to await.
     def find_nodes(self, filter: Dict[str, Any]) -> List[int]: ...
+    def capabilities_of(self, node_id: int) -> Optional[Dict[str, Any]]: ...
+    def find_capabilities(self, filter: Dict[str, Any]) -> List[Dict[str, Any]]: ...
     def find_nodes_scoped(
         self, filter: Dict[str, Any], scope: Dict[str, Any]
     ) -> List[int]: ...

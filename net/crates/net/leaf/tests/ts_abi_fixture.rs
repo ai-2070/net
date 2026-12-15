@@ -38,6 +38,9 @@
 use std::path::PathBuf;
 
 use bytes::Bytes;
+use net_leaf::announce::{build_announcement, verify_announcement, VerifiedAnnouncement};
+use net_leaf::cap_parts::EntryChangeKind;
+use net_leaf::identity::{EntityKeypair, LeafIdentity};
 use net_leaf::node::LeafEvent;
 use net_leaf::rpc_wire::{RpcResponsePayload, RpcStatus};
 use serde_json::{json, Value};
@@ -119,6 +122,102 @@ fn vectors() -> Vec<(&'static str, LeafEvent)> {
     ]
 }
 
+/// The capability events (slice 7 of the parts design), with what the
+/// TypeScript decoder must make of each: `browser-ts/test/events.test.ts`
+/// parses every `json` and compares it with `decoded`, so the
+/// announcement event's real nested shape — not a hand-written flat
+/// fixture — is what the decoder is held to (gap 4 of
+/// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+fn capability_vectors() -> Vec<(&'static str, LeafEvent, Value)> {
+    let identity = LeafIdentity::from_secrets(EntityKeypair::from_secret([0x5E; 32]), [0xE5; 32]);
+    let whole = verify_announcement(
+        &build_announcement(
+            &identity,
+            &["chat".to_string()],
+            7,
+            1_765_700_000_123_456_789,
+            300,
+        )
+        .expect("build"),
+    )
+    .expect("verify");
+    let parts = VerifiedAnnouncement {
+        node_id: u64::MAX - 2,
+        entity_id: "ab".repeat(32),
+        capabilities: vec!["ai-tool:search".into(), "leaf".into()],
+        noise_pubkey: None,
+        rtc_addr: Some("198.51.100.7:4433".into()),
+        rtc_bootstrap: None,
+        version: 1_765_700_000_123,
+        timestamp_ns: 1_765_700_000_000_000_000,
+        ttl_secs: 300,
+        complete: false,
+        tools: vec!["search".into()],
+        metadata: [("region".to_string(), "eu-west".to_string())]
+            .into_iter()
+            .collect(),
+    };
+    let decoded_announcement = |a: &VerifiedAnnouncement| {
+        json!({
+            "type": "announcement",
+            "nodeId": a.node_id.to_string(),
+            "entityId": a.entity_id,
+            "capabilities": a.capabilities,
+            "rtcAddr": a.rtc_addr,
+            "noisePubkey": a.noise_pubkey.map(|k| k.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            "version": a.version.to_string(),
+            "complete": a.complete,
+            "tools": a.tools,
+            "metadata": a.metadata,
+            "verified": true,
+        })
+    };
+    vec![
+        (
+            "a whole-set announcement, as the leaf verified it",
+            LeafEvent::Announcement(whole.clone()),
+            decoded_announcement(&whole),
+        ),
+        (
+            "an origin that announces as parts, still incomplete",
+            LeafEvent::Announcement(parts.clone()),
+            decoded_announcement(&parts),
+        ),
+        (
+            "one entry of a parts origin, a u64 node id past 2^53",
+            LeafEvent::CapabilityEntry {
+                node_id: u64::MAX,
+                kind: "tool".into(),
+                id: "search".into(),
+                change: EntryChangeKind::Added,
+            },
+            json!({
+                "type": "capability_entry",
+                "nodeId": u64::MAX.to_string(),
+                "kind": "tool",
+                "id": "search",
+                "change": "added",
+            }),
+        ),
+        (
+            "a parts origin's completeness",
+            LeafEvent::CapabilityCompleteness {
+                node_id: 9_007_199_254_740_993,
+                complete: true,
+                era: 1_765_700_000_123,
+                revision: 4,
+            },
+            json!({
+                "type": "capability_complete",
+                "nodeId": "9007199254740993",
+                "complete": true,
+                "era": "1765700000123",
+                "revision": 4,
+            }),
+        ),
+    ]
+}
+
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../browser-ts/test/fixtures/leaf-abi.json")
 }
@@ -157,6 +256,14 @@ fn the_typescript_fixture_is_exactly_what_the_leaf_emits() {
                  browser-ts/tests/abi_real_package.mjs. Regenerate with \
                  NET_ABI_FIXTURE_WRITE=1 cargo test --test ts_abi_fixture.",
         "streamData": produced,
+        "capabilityEvents": capability_vectors()
+            .into_iter()
+            .map(|(note, event, decoded)| json!({
+                "note": note,
+                "json": event.to_json(),
+                "decoded": decoded,
+            }))
+            .collect::<Vec<Value>>(),
     });
     let serialised = format!(
         "{}\n",

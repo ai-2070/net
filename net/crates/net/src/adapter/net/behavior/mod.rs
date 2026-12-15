@@ -24,6 +24,7 @@ pub mod bloom;
 pub mod bounded_ring;
 pub mod broadcast;
 pub mod capability;
+pub mod capability_entry;
 pub mod context;
 pub mod dataforts_capabilities;
 #[cfg(feature = "meshos")]
@@ -152,7 +153,7 @@ pub use predicate::{
     filter_by_predicate, predicate_from_rpc_headers, predicate_to_rpc_header, AsRpcHeader,
     ClauseStats, ClauseTrace, EvalContext, Predicate, PredicateDebugReport, PredicateNodeWire,
     PredicateRpcDecodeError, PredicateRpcEncodeError, PredicateWire, PredicateWireError,
-    RpcPredicateContext, MAX_PREDICATE_RPC_HEADER_VALUE_LEN, RPC_WHERE_HEADER,
+    RpcPredicateContext, Truth, MAX_PREDICATE_RPC_HEADER_VALUE_LEN, RPC_WHERE_HEADER,
 };
 
 pub use placement::{
