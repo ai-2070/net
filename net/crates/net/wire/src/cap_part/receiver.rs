@@ -847,7 +847,13 @@ impl CapPartReceiver {
                             entry.expiry = entry.expiry.max(expiry);
                         }
                     }
-                    for tombstone in state.tombstones.values_mut() {
+                    // A refusal is extended like the entry it stands for:
+                    // the origin still asserts it.
+                    for tombstone in state
+                        .tombstones
+                        .values_mut()
+                        .chain(state.refused.values_mut())
+                    {
                         if tombstone.era == header.era && tombstone.revision <= header.revision {
                             tombstone.expiry = tombstone.expiry.max(expiry);
                         }

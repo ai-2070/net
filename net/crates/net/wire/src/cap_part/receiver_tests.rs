@@ -1580,3 +1580,40 @@ fn an_oversize_newer_version_drops_the_old_and_keeps_the_stream_incomplete() {
     }
     assert!(rx.is_complete(stream()));
 }
+
+/// A refresh extends a refusal as it extends the entry it stands for —
+/// the origin still asserts it — so the stream does not turn complete
+/// when the refused record's first expiry passes.
+#[test]
+fn a_refresh_extends_a_refusal_like_an_entry() {
+    let profile = ReceiverProfile {
+        max_stream_bytes: 100,
+        ..ReceiverProfile::NATIVE
+    };
+    let mut rx = CapPartReceiver::new(profile);
+    let (a, b) = (body("a", 60), body("b", 60));
+    let records = [
+        EntryRecord::upsert(EntryKind::TOOL, "a", &a),
+        EntryRecord::upsert(EntryKind::TOOL, "b", &b),
+    ];
+    let parts = emit(ERA, 0, &records, EXPIRY);
+    for part in &parts {
+        deliver(&mut rx, part, now());
+    }
+    assert!(!rx.is_complete(stream()), "b is refused here");
+    let count = parts.len() as u16;
+    assert_eq!(
+        deliver(&mut rx, &refresh(ERA, 0, count, EXPIRY + 600), now()),
+        PartVerdict::Accepted
+    );
+    let past_first_expiry = Now {
+        mono_ms: now().mono_ms + 1,
+        unix_ms: (u64::from(EXPIRY) + 1) * 1_000,
+    };
+    rx.tick(past_first_expiry);
+    assert_eq!(held_ids(&rx), ["a"], "the refresh kept a");
+    assert!(
+        !rx.is_complete(stream()),
+        "and kept b's refusal: the origin still asserts b"
+    );
+}
