@@ -52093,17 +52093,41 @@ impl MeshNode {
     /// fan-out. Shared by the immediate announce path and the RT-1 trailing-edge
     /// flush so the two can't drift (RT-1 review Finding 14).
     async fn broadcast_emission(&self, emission: &SendEmission) {
-        // Capability parts (slice 5): what no broadcast has carried yet —
-        // the new era, or the revisions and refresh since the last one.
-        let parts = if self.config.capability_parts {
-            self.capability_parts.own().take_broadcast()
+        let peers: Vec<(u64, u64)> = self
+            .peers
+            .iter()
+            .map(|e| (*e.key(), e.value().session.session_id()))
+            .collect();
+        // Capability parts (slice 5): what each peer lacks of this node's
+        // era — the whole era to a peer that has had none of it on its
+        // current session, else the revisions and refresh since what it
+        // was last given ([`capability_parts::CapabilityParts::own_parts_for`]).
+        let sends: Vec<(u64, Vec<Bytes>)> = if self.config.capability_parts {
+            let live: std::collections::HashSet<u64> =
+                peers.iter().map(|(node_id, _)| *node_id).collect();
+            self.capability_parts
+                .retain_own_marks(|node_id| live.contains(&node_id));
+            peers
+                .iter()
+                .map(|&(node_id, session)| {
+                    (
+                        node_id,
+                        self.capability_parts.own_parts_for(node_id, session),
+                    )
+                })
+                .collect()
         } else {
-            Vec::new()
+            peers
+                .iter()
+                .map(|&(node_id, _)| (node_id, Vec::new()))
+                .collect()
         };
-        let peer_ids: Vec<u64> = self.peers.iter().map(|e| *e.key()).collect();
-        if parts.len() <= capability_parts::EMIT_CHUNK {
-            for node_id in peer_ids {
-                self.send_emission_to(node_id, emission, &parts).await;
+        if sends
+            .iter()
+            .all(|(_, parts)| parts.len() <= capability_parts::EMIT_CHUNK)
+        {
+            for (node_id, parts) in &sends {
+                self.send_emission_to(*node_id, emission, parts).await;
             }
             return;
         }
@@ -52111,10 +52135,9 @@ impl MeshNode {
         // its own pace, so the peers go concurrently. One after another, a
         // 1,600-part era to 30 peers held this call for the sum.
         use futures::stream::StreamExt;
-        futures::stream::iter(peer_ids)
-            .for_each_concurrent(capability_parts::BROADCAST_FAN_OUT, |node_id| {
-                let parts = &parts;
-                async move { self.send_emission_to(node_id, emission, parts).await }
+        futures::stream::iter(sends.iter())
+            .for_each_concurrent(capability_parts::BROADCAST_FAN_OUT, |(node_id, parts)| {
+                async move { self.send_emission_to(*node_id, emission, parts).await }
             })
             .await;
     }
@@ -55223,11 +55246,17 @@ impl MeshNode {
             return;
         };
         // Capability parts (slice 5): a new session gets this node's whole
-        // current era (the replay passes follow with a beacon of it).
-        let parts = if self.config.capability_parts {
-            self.capability_parts.own().full_era()
-        } else {
-            Vec::new()
+        // current era (the replay passes follow with a beacon of it), and is
+        // marked as having it, so the next broadcast sends only what changes.
+        let session = self
+            .peers
+            .get(&peer_node_id)
+            .map(|p| p.value().session.session_id());
+        let parts = match session {
+            Some(session) if self.config.capability_parts => {
+                self.capability_parts.own_parts_for(peer_node_id, session)
+            }
+            _ => Vec::new(),
         };
         self.send_emission_to(peer_node_id, &emission, &parts).await;
     }
