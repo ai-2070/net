@@ -4,7 +4,8 @@
 //!
 //! The owner audience's capability set travels as parts of the stream
 //! [`SCOPE_ORG_OWNER`], each part the sealed plaintext of one version-2
-//! [`ScopedCapabilityAnnouncement`] (a *parts envelope*) on `0x0C04`. This
+//! [`ScopedCapabilityAnnouncement`](super::org_scoped_ann::ScopedCapabilityAnnouncement)
+//! (a *parts envelope*) on `0x0C04`. This
 //! module holds what is checkable without the mesh:
 //!
 //! - [`check_org_part`]: the binding of a decrypted part to the envelope that

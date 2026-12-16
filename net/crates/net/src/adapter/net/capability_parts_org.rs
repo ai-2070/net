@@ -133,6 +133,10 @@ impl OrgCounters {
     }
 }
 
+/// Seals one plain part into a parts envelope: `(part, part expiry, envelope
+/// relay identity) → envelope`, `None` when the seal failed.
+pub(crate) type Sealer<'a> = &'a dyn Fn(&[u8], u32, u64) -> Option<Bytes>;
+
 /// What identifies one sealed part of the origin's era:
 /// `(era, revision, part_number, refresh expiry)`.
 type SealKey = (u64, u32, u16, Option<u32>);
@@ -500,7 +504,7 @@ impl OrgParts {
         ttl_secs: u32,
         now_ms: u64,
         sign: Signer<'_>,
-        seal: &dyn Fn(&[u8], u32, u64) -> Option<Bytes>,
+        seal: Sealer<'_>,
     ) -> Result<Emitted, PartError> {
         if services.len() > MAX_ORG_RECORD_SERVICES {
             self.count(|c| c.set_over_record_cap += 1);
