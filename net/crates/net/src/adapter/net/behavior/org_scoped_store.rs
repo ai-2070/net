@@ -122,6 +122,28 @@ pub enum ScopedStoreOutcome {
 /// are ever refused.
 const MAX_DECLARATIONS_PER_RECORD: usize = 64;
 
+/// The most capability-authority ids one OWNER record may contribute to the
+/// index (slice 11 of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`,
+/// decision S11-2). An owner record names every owner-scoped service its
+/// provider serves, and since slice 11 an owner set travels as capability
+/// parts instead of one 6,144-byte envelope, so the 64 above — which made the
+/// owner plane's real limit 64 services ("gap 3b") — would refuse every set
+/// slice 11 exists to carry. The owner partition holds at most
+/// [`ScopedDiscoveryStore::MAX_ENTRIES_PER_SCOPE`] rows, so the node-wide
+/// association ceiling becomes `1,024 × this + (8,192 − 1,024) × 64` (about
+/// 1.5 million, from 524,288), reachable only by an org insider minting a
+/// thousand providers. Grant records keep [`MAX_DECLARATIONS_PER_RECORD`]:
+/// a granted descriptor is exactly one tag.
+const MAX_OWNER_DECLARATIONS_PER_RECORD: usize = 1_024;
+
+/// The declaration bound for a record in `scope`.
+fn max_declarations_for(scope: &CapabilityAudienceScope) -> usize {
+    match scope {
+        CapabilityAudienceScope::Owner { .. } => MAX_OWNER_DECLARATIONS_PER_RECORD,
+        _ => MAX_DECLARATIONS_PER_RECORD,
+    }
+}
+
 /// A stored `(scope, provider)` key.
 type ScopedKey = (CapabilityAudienceScope, EntityId);
 
@@ -1020,7 +1042,8 @@ impl ScopedDiscoveryState {
     ///
     /// Refused FAIL-CLOSED as [`ScopedStoreOutcome::TooManyDeclarations`], with NO
     /// store, index, or change-stream mutation, if the record declares more than
-    /// `MAX_DECLARATIONS_PER_RECORD` capabilities.
+    /// its scope's bound: `MAX_OWNER_DECLARATIONS_PER_RECORD` for an owner
+    /// record, `MAX_DECLARATIONS_PER_RECORD` for a granted one.
     pub fn ingest(
         &mut self,
         prepared: PreparedScopedCapability,
@@ -1030,7 +1053,7 @@ impl ScopedDiscoveryState {
         let (capability, cap_ids) = prepared.into_parts();
         // Resource-bound hardening: refuse before touching any state so a
         // pathological owner descriptor cannot inflate the index.
-        if cap_ids.len() > MAX_DECLARATIONS_PER_RECORD {
+        if cap_ids.len() > max_declarations_for(capability.scope()) {
             return ScopedStoreOutcome::TooManyDeclarations;
         }
         let scope = capability.scope().clone();
@@ -3094,7 +3117,7 @@ mod tests {
     #[test]
     fn a_record_declaring_too_many_capabilities_is_refused_fail_closed() {
         let mut state = ScopedDiscoveryState::new();
-        let tags: Vec<String> = (0..=MAX_DECLARATIONS_PER_RECORD)
+        let tags: Vec<String> = (0..=MAX_OWNER_DECLARATIONS_PER_RECORD)
             .map(|i| format!("nrpc:svc{i}"))
             .collect();
         let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
@@ -3114,6 +3137,55 @@ mod tests {
             state.take_global_change_batch().dirty,
             DirtyCapabilities::Clean,
             "no dirty"
+        );
+    }
+
+    /// Slice 11, decision S11-2 ("gap 3b"): an OWNER record may declare up to
+    /// the owner bound — a provider's whole owner-scoped set, which slice 11
+    /// carries as parts — and every declaration is indexed; a GRANTED record
+    /// keeps the 64 bound, its descriptor being one tag by rule. Before slice
+    /// 11 an owner record of 65 services was refused, so the owner plane's
+    /// real limit was 64 services however large the envelope.
+    #[test]
+    fn an_owner_record_may_declare_up_to_the_owner_bound_and_a_grant_record_stays_at_64() {
+        let mut state = ScopedDiscoveryState::new();
+        let tags: Vec<String> = (0..MAX_OWNER_DECLARATIONS_PER_RECORD)
+            .map(|i| format!("nrpc:svc{i}"))
+            .collect();
+        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let outcome = ingest_indexed(&mut state, owner_cap_declaring(3, 1, 10_000, &tag_refs), 0);
+        assert_eq!(outcome, ScopedStoreOutcome::Inserted);
+        for probe in ["nrpc:svc0", "nrpc:svc64", "nrpc:svc1023"] {
+            assert_eq!(
+                state
+                    .find_owner_private_providers(Some(&cap_id(probe)), 0, &no_floors())
+                    .len(),
+                1,
+                "{probe} is indexed"
+            );
+        }
+
+        let grant_tags: Vec<String> = (0..=MAX_DECLARATIONS_PER_RECORD)
+            .map(|i| format!("nrpc:g{i}"))
+            .collect();
+        let grant_refs: Vec<&str> = grant_tags.iter().map(String::as_str).collect();
+        let granted = VerifiedScopedCapability::for_test(
+            CapabilityAudienceScope::Grant {
+                grant_id: [0x77; 32],
+                audience_handle: [0x22; 32],
+            },
+            provider(4),
+            org(2),
+            1,
+            10_000,
+            FIXTURE_CERT_GEN,
+            Some([0x5A; 64]),
+            descriptor(&grant_refs),
+        );
+        assert_eq!(
+            ingest_indexed(&mut state, granted, 0),
+            ScopedStoreOutcome::TooManyDeclarations,
+            "a granted record keeps the 64 bound"
         );
     }
 
