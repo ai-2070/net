@@ -1272,3 +1272,154 @@ async fn with_parts_off_nothing_but_the_whole_set_goes_out() {
     assert_eq!(b.capability_part_stats().parts_received, 0);
     assert_eq!(b.capability_entry_count(a_id), 0);
 }
+
+// =========================================================================
+// Past the part TTL (review after v0.48)
+// =========================================================================
+
+/// An origin announcing 200 tools (over one packet: no whole-set copy
+/// rides beside the parts) with a 4 s TTL and a keep-alive every 2 s, and
+/// the moment its era's parts were first signed (they expire one TTL on).
+async fn origin_with_short_ttl() -> (Arc<MeshNode>, Instant) {
+    let cfg = parts_config().with_capability_reannounce_interval(Duration::from_secs(2));
+    let a = build_parts_node_with(EntityKeypair::generate(), cfg).await;
+    a.start();
+    let started = Instant::now();
+    a.announce_capabilities_with(tool_set(0..200), Duration::from_secs(4), true)
+        .await
+        .expect("announce");
+    (a, started)
+}
+
+/// Wait until 6 s after `started`: past the 4 s the era's parts were
+/// first signed with, with keep-alives (refreshes) flowing, and still in
+/// the same era.
+async fn past_the_part_ttl(a: &MeshNode, started: Instant) {
+    tokio::time::sleep(Duration::from_secs(6).saturating_sub(started.elapsed())).await;
+    let stats = a.capability_part_stats();
+    assert_eq!(stats.eras_started, 1, "still the first era: {stats:?}");
+    assert!(stats.refreshes_emitted >= 1, "keep-alives flowed: {stats:?}");
+}
+
+/// Review after v0.48: a peer that attaches to the origin more than one
+/// part TTL into an era gets the era from the session push. Every part
+/// was signed with an expiry one TTL after the era started, and the push
+/// re-sent them as signed: the attacher refused each one as expired
+/// (the receiver checks a part's own expiry before anything else, so the
+/// refreshes still flowing rescued nothing), and its `Want`s were
+/// answered with the same expired parts, until the origin's next era.
+#[tokio::test]
+async fn a_peer_attaching_past_the_part_ttl_gets_the_origins_era() {
+    let (a, started) = origin_with_short_ttl().await;
+    let a_id = a.node_id();
+    past_the_part_ttl(&a, started).await;
+
+    let (b, _) = build_node().await;
+    handshake(&a, &b).await;
+    b.start();
+    assert!(
+        wait_for(Duration::from_secs(10), || complete(&b, a_id)
+            && tool_ids(&b, a_id).len() == 200)
+        .await,
+        "the peer attaching past the TTL never got A's era: {:?}",
+        b.capability_part_stats()
+    );
+    assert_eq!(
+        b.capability_part_stats().wants_sent,
+        0,
+        "the session push carried the whole era unexpired: nothing to repair"
+    );
+}
+
+/// Review after v0.48, the origin's `Want` answer: a part the origin's
+/// session push loses past the part TTL is repaired from the origin with
+/// an unexpired copy.
+#[tokio::test]
+async fn a_part_lost_past_the_part_ttl_is_repaired_from_the_origin() {
+    let (a, started) = origin_with_short_ttl().await;
+    let a_id = a.node_id();
+    past_the_part_ttl(&a, started).await;
+
+    a.drop_capability_part_forward_for_test(a_id, 0, 3);
+    let (b, _) = build_node().await;
+    handshake(&a, &b).await;
+    b.start();
+    assert!(
+        wait_for(Duration::from_secs(10), || complete(&b, a_id)
+            && tool_ids(&b, a_id).len() == 200)
+        .await,
+        "B never repaired the part lost past the TTL: {:?}",
+        b.capability_part_stats()
+    );
+    let (a_stats, b_stats) = (a.capability_part_stats(), b.capability_part_stats());
+    assert!(b_stats.wants_sent >= 1, "{b_stats:?}");
+    assert!(a_stats.own_parts_served >= 1, "{a_stats:?}");
+}
+
+/// Review after v0.48, the relay's replay to a late attacher: A — R, and C
+/// attaches to R only, past the part TTL. R's cache held the era's parts
+/// as first signed, so its replay carried expired parts only (and the
+/// refresh). R now withholds them, fetches unexpired copies from its own
+/// source and passes them on: C completes from the replay alone.
+#[tokio::test]
+async fn a_late_attacher_through_a_relay_past_the_part_ttl_gets_the_era() {
+    let (a, started) = origin_with_short_ttl().await;
+    let a_id = a.node_id();
+    let (r, _) = build_node().await;
+    handshake(&a, &r).await;
+    r.start();
+    assert!(wait_for(Duration::from_secs(5), || tool_ids(&r, a_id).len() == 200).await);
+    past_the_part_ttl(&a, started).await;
+
+    let (c, _) = build_node().await;
+    handshake(&r, &c).await;
+    c.start();
+    assert!(
+        wait_for(Duration::from_secs(10), || complete(&c, a_id)
+            && tool_ids(&c, a_id).len() == 200)
+        .await,
+        "the late attacher behind R never got A's era: {:?} / R {:?}",
+        c.capability_part_stats(),
+        r.capability_part_stats()
+    );
+    let c_stats = c.capability_part_stats();
+    assert_eq!(c_stats.parts_refused, 0, "nothing expired reached C: {c_stats:?}");
+    assert_eq!(
+        c_stats.wants_sent, 0,
+        "the replay carried the era, renewed: {c_stats:?}"
+    );
+}
+
+/// Review after v0.48, a `Want` answered by a relay: A — R — C from the
+/// start, C deaf to parts until past the part TTL (the loss seam). It
+/// then hears A's next refresh, asks R for the whole era, and R — whose
+/// cached copies have expired — answers with unexpired ones it fetched
+/// from A. Before, R answered with the expired copies, and C (which had
+/// heard only a refresh) had no peer to ask in the first place.
+#[tokio::test]
+async fn a_want_to_a_relay_past_the_part_ttl_is_answered_unexpired() {
+    let (a, started) = origin_with_short_ttl().await;
+    let a_id = a.node_id();
+    let (r, _) = build_node().await;
+    let (c, _) = build_node().await;
+    c.set_capability_part_loss_for_test(1_000_000);
+    handshake(&a, &r).await;
+    handshake(&r, &c).await;
+    start_all(&[&r, &c]);
+    assert!(wait_for(Duration::from_secs(5), || tool_ids(&r, a_id).len() == 200).await);
+    past_the_part_ttl(&a, started).await;
+    assert_eq!(c.capability_entry_count(a_id), 0, "C heard nothing yet");
+
+    c.set_capability_part_loss_for_test(0);
+    assert!(
+        wait_for(Duration::from_secs(15), || complete(&c, a_id)
+            && tool_ids(&c, a_id).len() == 200)
+        .await,
+        "C never repaired A's era from R: {:?} / R {:?}",
+        c.capability_part_stats(),
+        r.capability_part_stats()
+    );
+    let (r_stats, c_stats) = (r.capability_part_stats(), c.capability_part_stats());
+    assert!(c_stats.wants_sent >= 1, "{c_stats:?}");
+    assert!(r_stats.wants_received >= 1, "{r_stats:?}");
+}
