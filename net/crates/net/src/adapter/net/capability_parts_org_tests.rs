@@ -246,8 +246,9 @@ fn member_with(n: usize, org_keys: &OrgKeypair) -> Member {
 }
 
 /// A provider floored above its certificate leaves the org plane at the
-/// next housekeeping: its entries, view and cached envelopes are forgotten
-/// and no record is republished.
+/// next housekeeping: its entries, view, cached envelopes and legacy-ignore
+/// mark are forgotten, it is no longer a repair source, and no record is
+/// republished.
 #[test]
 fn a_floored_provider_is_forgotten_at_the_next_housekeeping() {
     let org_keys = OrgKeypair::generate();

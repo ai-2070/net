@@ -747,12 +747,16 @@ impl OrgParts {
     }
 
     /// Whether this node holds anything of `origin`'s org stream: entries,
-    /// cached envelopes or a view (a witness that a non-member holds none).
+    /// cached envelopes, a view, the legacy-ignore mark, or `origin` as a known
+    /// member (a repair source) — a witness that a non-member holds none, and
+    /// that a retracted provider leaves nothing behind.
     #[cfg(any(test, feature = "fixtures"))]
     pub(crate) fn holds_origin(&self, origin: u64) -> bool {
         let inner = self.inner.lock();
         inner.views.contains_key(&origin)
             || inner.cache.streams.contains_key(&origin)
+            || inner.speaks.contains_key(&origin)
+            || inner.known_members.contains_key(&origin)
             || inner
                 .receiver
                 .streams()
@@ -799,6 +803,12 @@ impl OrgParts {
             inner.views.remove(&origin);
             inner.cache.remove(origin);
             inner.speaks.remove(&origin);
+            // No longer a repair source: a floored provider still holds the
+            // audience key until it rotates, so a sealed `Want` sent to it
+            // would tell it what this member lacks, and it answers nothing
+            // (its own standing check), stalling the round until it times
+            // out (review of PR #1619).
+            inner.known_members.remove(&origin);
             inner.dirty.remove(&origin);
             inner.counters.streams_retracted += 1;
         }
