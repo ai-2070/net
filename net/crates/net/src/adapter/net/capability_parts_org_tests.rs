@@ -183,6 +183,102 @@ fn a_reflood_carries_parts_a_member_that_missed_the_era_can_still_take() {
     );
 }
 
+/// Decision 2B (review of PR #1619, open item 2): every parts envelope is
+/// its own relay identity, and the scoped-relay gate used to charge each one
+/// a slot of the ingress link's 1,024. About 22 owner sets of 1,024 services
+/// filled a link, and the fail-closed refusal then dropped every scoped
+/// envelope on it. A provider's parts envelopes now share one slot.
+///
+/// The identities are the real emitter's, for the largest owner set a record
+/// may declare (S11-2) across one retention horizon: an era, three
+/// keep-alives and the re-flood's new era (S11-3), all offered at once.
+///
+/// Red-witness: charging every parts identity a gate slot of its own (the
+/// gate before 2B, which the control below also measures) forwards 1,024 of
+/// them and drops the rest.
+#[test]
+fn a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope() {
+    use crate::adapter::net::behavior::org_scoped_relay::{
+        RelayAdmission, RelayDedupKey, ScopedAnnRelayGate,
+    };
+    const PROVIDERS: u64 = 100;
+    const LINK: u64 = 0x11;
+    let org = OrgParts::new();
+    let mut o = Origin {
+        kp: EntityKeypair::generate(),
+        version: 0,
+    };
+    let seals = Cell::new(0);
+    let set = services(MAX_ORG_RECORD_SERVICES);
+    let mut identities: Vec<u64> = Vec::new();
+    let Emitted::Era { parts, .. } = o.sync(&org, &set, NOW_MS, &seals) else {
+        panic!("era");
+    };
+    identities.extend(org.own_for(7, 1).iter().map(identity));
+    for k in 1..=u64::from(ORG_REFLOOD_EVERY_REFRESHES) {
+        o.sync(&org, &set, NOW_MS + k * 150_000, &seals);
+        identities.extend(org.own_for(7, 1).iter().map(identity));
+    }
+    let mut stats = CapabilityPartStats::default();
+    org.merge_stats(&mut stats);
+    assert_eq!(stats.org_refloods, 1, "the horizon includes the re-flood");
+    assert_eq!(
+        identities.len(),
+        2 * parts + ORG_REFLOOD_EVERY_REFRESHES as usize - 1,
+        "two eras and three keep-alives",
+    );
+    assert!(
+        identities.len() <= ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER,
+        "a full owner set fits its provider's share: {} identities",
+        identities.len(),
+    );
+
+    let key = |provider: u64, generation: u64| {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&provider.to_le_bytes());
+        RelayDedupKey {
+            provider: EntityId::from_bytes(bytes),
+            grant_id: [0u8; 32],
+            audience_handle: [0x11; 32],
+            generation,
+        }
+    };
+    let now_secs = NOW_MS / 1_000 + 600;
+    let total = PROVIDERS as usize * identities.len();
+
+    let gate = ScopedAnnRelayGate::new();
+    let mut forwarded = 0usize;
+    for provider in 0..PROVIDERS {
+        for &generation in &identities {
+            if gate.admit_part(LINK, key(provider, generation), 1, now_secs)
+                == RelayAdmission::Fresh
+            {
+                forwarded += 1;
+            }
+        }
+    }
+    assert_eq!(
+        forwarded, total,
+        "every parts envelope on the link is forwarded"
+    );
+    assert_eq!(gate.len(), total);
+
+    // Control: the same traffic charged a slot per identity, as before 2B.
+    let before = ScopedAnnRelayGate::new();
+    let mut forwarded_before = 0usize;
+    for provider in 0..PROVIDERS {
+        for &generation in &identities {
+            if before.admit(LINK, key(provider, generation), 1, now_secs) == RelayAdmission::Fresh {
+                forwarded_before += 1;
+            }
+        }
+    }
+    assert!(
+        forwarded_before < total,
+        "the gate before 2B forwards only {forwarded_before} of {total}",
+    );
+}
+
 struct Member {
     org: OrgParts,
     provider: EntityKeypair,

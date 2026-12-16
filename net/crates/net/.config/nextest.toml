@@ -159,10 +159,11 @@ retries = 0
 # relay learns nothing, that a non-member obtains nothing by `Want`, that
 # spliced or replayed parts are refused and that a revocation retracts at once,
 # with exact repair counts. The pure units (`behavior::org_scoped_parts::`, the
-# envelope versions in `behavior::org_scoped_ann::`) are deterministic. No
-# retries for any of them.
+# envelope versions in `behavior::org_scoped_ann::`, the relay gate's
+# per-provider parts share in `behavior::org_scoped_relay::`) are
+# deterministic. No retries for any of them.
 [[profile.default.overrides]]
-filter = 'binary(capability_org_parts) or test(/^adapter::net::behavior::org_scoped_parts::/) or test(/^adapter::net::behavior::org_scoped_ann::/)'
+filter = 'binary(capability_org_parts) or test(/^adapter::net::behavior::org_scoped_parts::/) or test(/^adapter::net::behavior::org_scoped_ann::/) or test(/^adapter::net::behavior::org_scoped_relay::/)'
 retries = 0
 
 # Machine-readable results for the named-witness gates.
