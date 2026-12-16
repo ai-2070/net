@@ -275,6 +275,7 @@ const _: () = assert!(
 /// The length prefix is INSIDE the AEAD, so it is neither readable nor
 /// malleable by a relay — unlike the envelope's cleartext `ciphertext_len`,
 /// which after this reveals only the bucket count.
+#[cfg(test)]
 fn pad_descriptor(plaintext: &[u8]) -> Result<Vec<u8>, ScopedAnnouncementError> {
     pad_descriptor_to(plaintext, 0)
 }
@@ -290,9 +291,7 @@ fn pad_descriptor_to(
     let framed = SCOPED_ANN_PAD_LEN_PREFIX + plaintext.len();
     // Round UP to a whole number of buckets (a plaintext that exactly fills a
     // bucket still gets a full one, so `framed` never aliases the boundary).
-    let buckets = framed
-        .max(min_padded)
-        .div_ceil(SCOPED_ANN_PAD_BUCKET_BYTES);
+    let buckets = framed.max(min_padded).div_ceil(SCOPED_ANN_PAD_BUCKET_BYTES);
     let padded_len = buckets * SCOPED_ANN_PAD_BUCKET_BYTES;
     if padded_len > MAX_SCOPED_ANN_CIPHERTEXT_BYTES {
         return Err(ScopedAnnouncementError::DescriptorTooLarge {
@@ -318,6 +317,7 @@ fn pad_descriptor_to(
 /// checks here are structural rather than adversarial — but they stay STRICT
 /// (exact bucket multiple, in-range length, all-zero tail) so a padding-shaped
 /// covert channel cannot be smuggled past a holder of the discovery key.
+#[cfg(test)]
 fn unpad_descriptor(padded: &[u8]) -> Result<Vec<u8>, ScopedAnnouncementError> {
     unpad_descriptor_with(padded, true)
 }
@@ -506,10 +506,9 @@ pub const ORG_PART_PADDED_BYTES: usize = 5 * SCOPED_ANN_PAD_BUCKET_BYTES;
 
 /// The largest capability part a parts envelope can carry: the plaintext
 /// cap rounded down to whole buckets, less the length prefix.
-pub const MAX_ORG_PART_BYTES: usize = (MAX_SCOPED_ANN_CIPHERTEXT_BYTES
-    / SCOPED_ANN_PAD_BUCKET_BYTES)
-    * SCOPED_ANN_PAD_BUCKET_BYTES
-    - SCOPED_ANN_PAD_LEN_PREFIX;
+pub const MAX_ORG_PART_BYTES: usize =
+    (MAX_SCOPED_ANN_CIPHERTEXT_BYTES / SCOPED_ANN_PAD_BUCKET_BYTES) * SCOPED_ANN_PAD_BUCKET_BYTES
+        - SCOPED_ANN_PAD_LEN_PREFIX;
 
 const _: () = assert!(
     ORG_PART_PADDED_BYTES <= MAX_SCOPED_ANN_CIPHERTEXT_BYTES,

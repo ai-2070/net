@@ -6556,9 +6556,17 @@ struct LocalCapabilityEmission {
     // (OA3-4b2), one per active provider grant. A cert-invalidating send-time
     // rebuild clears it (see [`MeshNode::rebuild_cached_announcement`]).
     scoped: Vec<Vec<u8>>,
+    /// The owner-scoped service names of this emission (slice 11 of
+    /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): what the org
+    /// emitter turns into owner-stream parts at the send boundary, sealed under
+    /// `scoped_authority`. Empty when no owner-scoped service is registered or
+    /// no authority and certificate can seal them.
+    owner_scoped: Vec<String>,
     /// The exact `Arc<NodeAuthority>` whose owner audience sealed the OWNER
-    /// envelopes in `scoped` (Kyra OA3-4b1 B2 rotation safety). `Some` only when an
-    /// owner envelope is present. The send path pointer-compares it against the
+    /// envelopes in `scoped`, and seals the org parts of `owner_scoped` (Kyra
+    /// OA3-4b1 B2 rotation safety). `Some` whenever an owner-scoped service is
+    /// registered under an authority and certificate — since slice 11 also when
+    /// the owner set no longer fits a legacy envelope. The send path pointer-compares it against the
     /// currently-installed authority and refuses the send if they differ: a
     /// same-org authority replacement rotates the audience key while keeping the
     /// public cert equal, so neither the cert rebuild nor the visibility check
@@ -26080,6 +26088,16 @@ impl MeshNode {
             &descriptor,
         ) {
             Ok(envelope) => vec![envelope.to_bytes()],
+            // With capability parts on, an owner set over the envelope cap
+            // goes out as org parts (slice 11): only the legacy copy is
+            // missing, and the caller counts it.
+            Err(e) if self.config.capability_parts => {
+                tracing::debug!(
+                    error = %e,
+                    "owner-scoped legacy envelope not built; the set goes out as org parts"
+                );
+                Vec::new()
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -26517,6 +26535,9 @@ impl MeshNode {
                     // re-validation.
                     let send_public = if self.config.capability_parts {
                         self.sync_own_parts(&cached.public);
+                        // Slice 11: the owner set's org parts, sealed under
+                        // the authority this seqlock just validated.
+                        self.sync_org_parts(&cached);
                         bytes.len() <= MAX_ANNOUNCEMENT_WIRE_BYTES
                     } else {
                         true
@@ -27571,6 +27592,9 @@ impl MeshNode {
             .store(Some(Arc::new(LocalCapabilityEmission {
                 public: ann,
                 scoped: Vec::new(),
+                // No sealing authority: the org era is withdrawn at the next
+                // send until a full announce rebuilds it.
+                owner_scoped: Vec::new(),
                 scoped_grants: Vec::new(),
                 // Scoped cleared ⇒ no sealing authority to track (Kyra B2).
                 scoped_authority: None,
@@ -35290,6 +35314,15 @@ impl MeshNode {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
             let now_secs = super::behavior::org::current_timestamp();
             for payload in events {
+                // Slice 11: a repair answer (frame version 2) carries one parts
+                // envelope unicast to this node in answer to its sealed `Want`:
+                // never forwarded, not deduplicated by the relay gate.
+                if let Some(envelope) =
+                    super::behavior::org_scoped_parts::decode_repair_answer_frame(&payload)
+                {
+                    Self::handle_org_part_answer(envelope, from_node, ctx);
+                    continue;
+                }
                 // Decode the relay frame, outer-verify, bind the direct origin,
                 // check expiry, and dedup — a pure decision, no I/O (OA3-5 §3.2).
                 let Some(admit) = super::behavior::org_scoped_relay::decide_scoped_relay(
@@ -35316,17 +35349,32 @@ impl MeshNode {
                 // AEAD open would let a peer solicit repeated crypto work by
                 // replaying one envelope at ever-lower hop counts.
                 if admit.ingest_locally {
-                    let disposition = Self::ingest_scoped_announcement(
-                        &ctx.node_authority,
-                        &ctx.org_revocation,
-                        &ctx.consumer_grant_audiences,
-                        &ctx.scoped_discovery,
-                        &ctx.scoped_publication,
-                        &ctx.scoped_ingest_counters,
-                        &admit.envelope,
-                        from_node,
-                        None,
-                    );
+                    // Slice 11: a parts envelope goes to the org plane; a
+                    // legacy owner envelope from a provider whose org parts
+                    // this node has verified is not applied (decision 11).
+                    let disposition = if admit.envelope.is_parts() {
+                        Self::ingest_org_part_envelope(&admit.envelope, from_node, ctx, true)
+                    } else if admit.envelope.is_owner_audience()
+                        && ctx
+                            .capability_parts
+                            .org()
+                            .speaks_parts(admit.envelope.provider().node_id())
+                    {
+                        ctx.capability_parts.org().count(|c| c.legacy_ignored += 1);
+                        ScopedIngestDisposition::Final
+                    } else {
+                        Self::ingest_scoped_announcement(
+                            &ctx.node_authority,
+                            &ctx.org_revocation,
+                            &ctx.consumer_grant_audiences,
+                            &ctx.scoped_discovery,
+                            &ctx.scoped_publication,
+                            &ctx.scoped_ingest_counters,
+                            &admit.envelope,
+                            from_node,
+                            None,
+                        )
+                    };
                     // §24 — a fail-closed refusal that can clear on its own
                     // (poison, publication race, store capacity) must not
                     // consume the dedup identity for the whole retention
@@ -44860,6 +44908,11 @@ impl MeshNode {
             verify_scoped_ingest, AudienceAuthority, LocalMemberStanding, ScopedIngestContext,
         };
 
+        // Slice 11: a parts envelope's plaintext is one capability part, never
+        // a descriptor; it is the org plane's (`ingest_org_part_envelope`).
+        if envelope.is_parts() {
+            return ScopedIngestDisposition::Final;
+        }
         // The caller has already decoded the frame and outer-verified this
         // envelope (structural + bounds + the provider's outer signature, via
         // `from_bytes`). This is the LOCAL open/store half only: no installed
@@ -51745,11 +51798,19 @@ impl MeshNode {
                 scoped_grants,
                 scoped_authority,
                 provider_grant_snapshot,
+                owner_scoped_names,
             ) = {
                 let owner_scoped = self.rpc_local_services.owner_scoped_snapshot();
                 let granted = self.rpc_local_services.granted_snapshot();
                 if owner_scoped.is_empty() && granted.is_empty() {
-                    (broadcast_ann.clone(), Vec::new(), Vec::new(), None, None)
+                    (
+                        broadcast_ann.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                    )
                 } else {
                     let mut self_caps = caps;
                     for svc in owner_scoped.iter().chain(granted.iter()) {
@@ -51790,6 +51851,7 @@ impl MeshNode {
                     let mut scoped_grants: Vec<Option<ScopedEnvelopeGrant>> = Vec::new();
                     let mut scoped_authority = None;
                     let mut provider_grant_snapshot = None;
+                    let mut owner_scoped_names: Vec<String> = Vec::new();
                     if let (Some(authority), Some(cert)) =
                         (emission_authority.as_ref(), owner_cert.as_ref())
                     {
@@ -51805,10 +51867,21 @@ impl MeshNode {
                                 now_secs,
                                 ttl,
                             );
-                            if !owner_env.is_empty() {
+                            // Slice 11: the owner set also goes out as org
+                            // parts, sealed at the send boundary under this
+                            // same pinned authority, whether or not the legacy
+                            // envelope still fits.
+                            scoped_authority = Some(Arc::clone(authority));
+                            owner_scoped_names = owner_scoped.clone();
+                            if owner_env.is_empty() {
+                                if self.config.capability_parts {
+                                    self.capability_parts
+                                        .org()
+                                        .count(|c| c.legacy_suppressed += 1);
+                                }
+                            } else {
                                 scoped_grants.extend(owner_env.iter().map(|_| None));
                                 scoped_envelopes.extend(owner_env);
-                                scoped_authority = Some(Arc::clone(authority));
                             }
                         }
                         // OA3-4b2: one granted-audience envelope per active provider
@@ -51835,6 +51908,7 @@ impl MeshNode {
                         scoped_grants,
                         scoped_authority,
                         provider_grant_snapshot,
+                        owner_scoped_names,
                     )
                 }
             };
@@ -51842,12 +51916,19 @@ impl MeshNode {
             let self_ann = broadcast_ann.clone();
             #[cfg(not(feature = "cortex"))]
             #[allow(clippy::type_complexity)]
-            let (scoped_envelopes, scoped_grants, scoped_authority, provider_grant_snapshot): (
+            let (
+                scoped_envelopes,
+                scoped_grants,
+                scoped_authority,
+                provider_grant_snapshot,
+                owner_scoped_names,
+            ): (
                 Vec<Vec<u8>>,
                 Vec<Option<ScopedEnvelopeGrant>>,
                 Option<Arc<super::behavior::org_authority::NodeAuthority>>,
                 Option<Arc<super::behavior::org_grant_registry::ProviderGrantSnapshot>>,
-            ) = (Vec::new(), Vec::new(), None, None);
+                Vec<String>,
+            ) = (Vec::new(), Vec::new(), None, None, Vec::new());
 
             // Self-index so local queries see our own caps. Always runs
             // regardless of rate limit — the self-index reflects the
@@ -51928,6 +52009,7 @@ impl MeshNode {
                 .store(Some(Arc::new(LocalCapabilityEmission {
                     public: broadcast_ann,
                     scoped: scoped_envelopes,
+                    owner_scoped: owner_scoped_names,
                     scoped_grants,
                     scoped_authority,
                     provider_grant_snapshot,
@@ -52043,7 +52125,13 @@ impl MeshNode {
     /// unicast both route through it so the public and scoped forms can never
     /// drift (Kyra OA3 — one combined send helper, no second forgettable path).
     /// Best-effort per packet: a failure is logged and skipped.
-    async fn send_emission_to(&self, node_id: u64, emission: &SendEmission, parts: &[Bytes]) {
+    async fn send_emission_to(
+        &self,
+        node_id: u64,
+        emission: &SendEmission,
+        parts: &[Bytes],
+        org_parts: &[Bytes],
+    ) {
         // The peer's send address, for the log lines below only. The
         // sends themselves are node-keyed: an announcement is how a
         // peer learns to trust THIS node's identity, so it has to reach
@@ -52058,6 +52146,9 @@ impl MeshNode {
         // then ignores the whole-set copy behind them (decision 11)
         // instead of folding it and replacing it a moment later.
         self.send_own_parts(node_id, parts).await;
+        // Org parts envelopes (slice 11) before the legacy owner envelope, so
+        // an upgraded member ignores the legacy copy behind them.
+        self.send_own_org_parts(node_id, org_parts).await;
         if emission.send_public {
             if let Err(e) = self
                 .send_subprotocol_to_node(node_id, SUBPROTOCOL_CAPABILITY_ANN, &emission.public)
@@ -52102,10 +52193,14 @@ impl MeshNode {
         // era — the whole era to a peer that has had none of it on its
         // current session, else the revisions and refresh since what it
         // was last given ([`capability_parts::CapabilityParts::own_parts_for`]).
-        let sends: Vec<(u64, Vec<Bytes>)> = if self.config.capability_parts {
+        #[allow(clippy::type_complexity)]
+        let sends: Vec<(u64, Vec<Bytes>, Vec<Bytes>)> = if self.config.capability_parts {
             let live: std::collections::HashSet<u64> =
                 peers.iter().map(|(node_id, _)| *node_id).collect();
             self.capability_parts
+                .retain_own_marks(|node_id| live.contains(&node_id));
+            self.capability_parts
+                .org()
                 .retain_own_marks(|node_id| live.contains(&node_id));
             peers
                 .iter()
@@ -52113,21 +52208,22 @@ impl MeshNode {
                     (
                         node_id,
                         self.capability_parts.own_parts_for(node_id, session),
+                        self.capability_parts.org().own_for(node_id, session),
                     )
                 })
                 .collect()
         } else {
             peers
                 .iter()
-                .map(|&(node_id, _)| (node_id, Vec::new()))
+                .map(|&(node_id, _)| (node_id, Vec::new(), Vec::new()))
                 .collect()
         };
         if sends
             .iter()
-            .all(|(_, parts)| parts.len() <= capability_parts::EMIT_CHUNK)
+            .all(|(_, parts, org)| parts.len() + org.len() <= capability_parts::EMIT_CHUNK)
         {
-            for (node_id, parts) in &sends {
-                self.send_emission_to(*node_id, emission, parts).await;
+            for (node_id, parts, org) in &sends {
+                self.send_emission_to(*node_id, emission, parts, org).await;
             }
             return;
         }
@@ -52136,9 +52232,12 @@ impl MeshNode {
         // 1,600-part era to 30 peers held this call for the sum.
         use futures::stream::StreamExt;
         futures::stream::iter(sends.iter())
-            .for_each_concurrent(capability_parts::BROADCAST_FAN_OUT, |(node_id, parts)| {
-                async move { self.send_emission_to(*node_id, emission, parts).await }
-            })
+            .for_each_concurrent(
+                capability_parts::BROADCAST_FAN_OUT,
+                |(node_id, parts, org)| async move {
+                    self.send_emission_to(*node_id, emission, parts, org).await
+                },
+            )
             .await;
     }
 
@@ -55252,13 +55351,15 @@ impl MeshNode {
             .peers
             .get(&peer_node_id)
             .map(|p| p.value().session.session_id());
-        let parts = match session {
-            Some(session) if self.config.capability_parts => {
-                self.capability_parts.own_parts_for(peer_node_id, session)
-            }
-            _ => Vec::new(),
+        let (parts, org) = match session {
+            Some(session) if self.config.capability_parts => (
+                self.capability_parts.own_parts_for(peer_node_id, session),
+                self.capability_parts.org().own_for(peer_node_id, session),
+            ),
+            _ => (Vec::new(), Vec::new()),
         };
-        self.send_emission_to(peer_node_id, &emission, &parts).await;
+        self.send_emission_to(peer_node_id, &emission, &parts, &org)
+            .await;
     }
 
     // ── Stream API ─────────────────────────────────────────────────────

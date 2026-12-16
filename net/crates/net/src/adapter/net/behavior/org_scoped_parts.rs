@@ -218,9 +218,8 @@ impl<'a> SealedOrgRepair<'a> {
         }
         let asker = EntityId::from_bytes(bytes[2..34].try_into().unwrap());
         let issued_at = u64::from_le_bytes(bytes[34..42].try_into().unwrap());
-        let nonce: [u8; SCOPED_ANN_NONCE_SIZE] = bytes[42..42 + SCOPED_ANN_NONCE_SIZE]
-            .try_into()
-            .unwrap();
+        let nonce: [u8; SCOPED_ANN_NONCE_SIZE] =
+            bytes[42..42 + SCOPED_ANN_NONCE_SIZE].try_into().unwrap();
         let len_at = 42 + SCOPED_ANN_NONCE_SIZE;
         let ct_len = usize::from(u16::from_le_bytes(
             bytes[len_at..len_at + 2].try_into().unwrap(),

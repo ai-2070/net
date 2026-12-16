@@ -91,8 +91,8 @@ struct Member {
 
 fn member(org: &OrgKeypair, generation: u32) -> Member {
     let kp = EntityKeypair::generate();
-    let cert = OrgMembershipCert::try_issue(org, kp.entity_id().clone(), generation, 3_600)
-        .expect("cert");
+    let cert =
+        OrgMembershipCert::try_issue(org, kp.entity_id().clone(), generation, 3_600).expect("cert");
     Member { kp, cert }
 }
 

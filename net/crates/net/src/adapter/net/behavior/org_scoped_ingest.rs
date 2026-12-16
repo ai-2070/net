@@ -236,6 +236,41 @@ impl VerifiedScopedCapability {
         &self.descriptor
     }
 
+    /// An OWNER record derived from a provider's org capability parts (slice 11
+    /// of `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). Crate-only: the
+    /// org-parts plane builds it from parts that each arrived in a parts
+    /// envelope which passed [`verify_scoped_ingest`] (owner audience, the
+    /// provider's certificate and floor, the AEAD) and whose decrypted part
+    /// passed the part-to-envelope binding. `provider_cert_generation` is the
+    /// latest verified envelope's, so query-time currentness applies to the
+    /// record exactly as to a legacy one; `expires_at` must already be clamped
+    /// to that certificate's `not_after`. `descriptor` is a compact
+    /// [`CapabilitySet`] of the provider's owner-scoped `nrpc:` tags.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn owner_record_from_parts(
+        org_id: OrgId,
+        audience_handle: [u8; 32],
+        provider: EntityId,
+        generation: u64,
+        expires_at: u64,
+        provider_cert_generation: u32,
+        descriptor: Vec<u8>,
+    ) -> Self {
+        Self {
+            scope: CapabilityAudienceScope::Owner {
+                org_id,
+                audience_handle,
+            },
+            provider,
+            owner_org: org_id,
+            generation,
+            expires_at,
+            provider_cert_generation,
+            grant_signature: None,
+            descriptor,
+        }
+    }
+
     /// Test-only constructor for a capability of an arbitrary scope, bypassing
     /// the envelope/verify pipeline — used by the scoped-store unit tests (and to
     /// witness the store's `Public`-rejection guard, which the real verify path

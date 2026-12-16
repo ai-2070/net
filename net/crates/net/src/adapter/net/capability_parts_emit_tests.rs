@@ -481,11 +481,18 @@ fn an_org_scoped_emitter_signs_its_scope_into_every_part() {
     };
     assert!(receiver.is_complete(org));
     assert_eq!(receiver.entries(org).count(), 121);
-    assert_eq!(receiver.entries(public).count(), 0, "nothing lands as public");
+    assert_eq!(
+        receiver.entries(public).count(),
+        0,
+        "nothing lands as public"
+    );
     let id = "org.private.service-with-a-long-name-0007";
     assert!(
         receiver
-            .entry(org, EntryKey::derive(SCOPE_ORG_OWNER, EntryKind::SERVICE, id))
+            .entry(
+                org,
+                EntryKey::derive(SCOPE_ORG_OWNER, EntryKind::SERVICE, id)
+            )
             .is_some(),
         "entry keys are derived under the stream's scope"
     );

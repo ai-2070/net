@@ -1,0 +1,247 @@
+//! Unit witnesses of slice 11's org plane: the origin's sealing and
+//! re-flood, retraction, and serving from the org part cache. The
+//! end-to-end witnesses over real UDP are `tests/capability_org_parts.rs`.
+
+use std::cell::Cell;
+
+use super::*;
+use crate::adapter::net::behavior::org::{OrgKeypair, OrgRevocationBundle};
+use crate::adapter::net::identity::EntityKeypair;
+use net_wire::cap_part::{PartRange, RevisionId, SCOPE_PUBLIC};
+
+const NOW_MS: u64 = 1_900_000_000_000;
+
+fn at(mono_ms: u64, unix_ms: u64) -> Now {
+    Now { mono_ms, unix_ms }
+}
+
+fn services(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| format!("org.private.service-with-a-long-name-{i:04}"))
+        .collect()
+}
+
+struct Origin {
+    kp: EntityKeypair,
+    version: u64,
+}
+
+impl Origin {
+    /// Sync `org` to `set` at `now_ms`, sealing with a counting sealer that
+    /// returns each envelope's relay identity as its bytes.
+    fn sync(&mut self, org: &OrgParts, set: &[String], now_ms: u64, seals: &Cell<u64>) -> Emitted {
+        self.version += 1;
+        let kp = self.kp.clone();
+        let sign = move |m: &[u8]| kp.sign(m).to_bytes();
+        let seal = |_: &[u8], _: u32, generation: u64| -> Option<Bytes> {
+            seals.set(seals.get() + 1);
+            Some(Bytes::from(generation.to_le_bytes().to_vec()))
+        };
+        let expiry = (now_ms / 1_000) as u32 + 300;
+        org.sync_own(
+            self.kp.entity_id().0,
+            self.kp.node_id(),
+            self.version,
+            set,
+            b"fence",
+            expiry,
+            300,
+            now_ms,
+            &sign,
+            &seal,
+        )
+        .expect("sync")
+    }
+}
+
+fn identity(envelope: &Bytes) -> u64 {
+    u64::from_le_bytes(envelope[..8].try_into().expect("8 bytes"))
+}
+
+/// The origin seals each part ONCE — every peer gets the same envelope, so
+/// relays dedup copies — gives each peer only what it lacks, and every
+/// fourth keep-alive re-floods the whole era under fresh identities, so a
+/// member reachable only through non-members repairs from that (S11-3).
+#[test]
+fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
+    let org = OrgParts::new();
+    let mut o = Origin {
+        kp: EntityKeypair::generate(),
+        version: 0,
+    };
+    let seals = Cell::new(0);
+    let set = services(200);
+    let Emitted::Era { parts, .. } = o.sync(&org, &set, NOW_MS, &seals) else {
+        panic!("era");
+    };
+    assert!(parts > 2);
+    assert_eq!(seals.get(), parts as u64, "one seal per part");
+    let to_a = org.own_for(7, 1);
+    let to_b = org.own_for(8, 1);
+    assert_eq!(to_a.len(), parts);
+    assert_eq!(to_a, to_b, "every peer gets the same sealed bytes");
+    assert!(
+        org.own_for(7, 1).is_empty(),
+        "nothing new for a peer that has it"
+    );
+
+    for k in 1..=3u64 {
+        assert_eq!(
+            o.sync(&org, &set, NOW_MS + k * 200_000, &seals),
+            Emitted::Refresh
+        );
+        assert_eq!(org.own_for(7, 1).len(), 1, "a keep-alive is one envelope");
+    }
+    let before = seals.get();
+    assert_eq!(
+        o.sync(&org, &set, NOW_MS + 4 * 200_000, &seals),
+        Emitted::Refresh
+    );
+    assert_eq!(
+        seals.get() - before,
+        parts as u64 + 1,
+        "the fourth keep-alive re-seals the whole era and its refresh"
+    );
+    let reflood = org.own_for(7, 1);
+    assert_eq!(reflood.len(), parts + 1, "the whole era goes out again");
+    let first: Vec<u64> = to_a.iter().map(identity).collect();
+    assert!(
+        reflood.iter().map(identity).all(|id| !first.contains(&id)),
+        "under fresh relay identities"
+    );
+    let mut stats = CapabilityPartStats::default();
+    org.merge_stats(&mut stats);
+    assert_eq!(stats.org_refloods, 1);
+}
+
+struct Member {
+    org: OrgParts,
+    provider: EntityKeypair,
+    cert: CertInfo,
+}
+
+/// A member holding `n` services of one provider, each part "opened" from
+/// an envelope whose bytes are `env-<part_number>`.
+fn member_with(n: usize, org_keys: &OrgKeypair) -> Member {
+    let provider = EntityKeypair::generate();
+    let mut emitter = PartEmitter::for_scope(SCOPE_ORG_OWNER);
+    let entries: Vec<EmitEntry> = services(n)
+        .into_iter()
+        .map(|id| EmitEntry {
+            kind: EntryKind::SERVICE,
+            id,
+            body: b"{}".to_vec(),
+        })
+        .collect();
+    let kp = provider.clone();
+    let sign = move |m: &[u8]| kp.sign(m).to_bytes();
+    let now_ms = unix_ms();
+    emitter
+        .sync(
+            provider.entity_id().0,
+            provider.node_id(),
+            1,
+            &entries,
+            b"",
+            (now_ms / 1_000) as u32 + 300,
+            300,
+            now_ms,
+            &sign,
+        )
+        .expect("sync");
+    let cert = CertInfo {
+        owner_org: org_keys.org_id(),
+        audience_handle: [0x11; 32],
+        generation: 1,
+        not_after: now_ms / 1_000 + 3_600,
+    };
+    let org = OrgParts::new();
+    for bytes in emitter.full_era() {
+        let part = Part::decode(&bytes).expect("decode");
+        let envelope = format!("env-{}", part.header.part_number);
+        org.ingest(
+            5,
+            provider.entity_id(),
+            &part,
+            envelope.as_bytes(),
+            cert,
+            at(1, now_ms),
+        );
+    }
+    Member {
+        org,
+        provider,
+        cert,
+    }
+}
+
+/// A provider floored above its certificate leaves the org plane at the
+/// next housekeeping: its entries, view and cached envelopes are forgotten
+/// and no record is republished.
+#[test]
+fn a_floored_provider_is_forgotten_at_the_next_housekeeping() {
+    let org_keys = OrgKeypair::generate();
+    let m = member_with(40, &org_keys);
+    let origin = m.provider.node_id();
+    let now = at(2, unix_ms());
+    assert_eq!(m.org.entry_count(origin), 40);
+    let pass = m.org.housekeeping(now, None, 0, &|_| false);
+    assert_eq!(pass.records.len(), 1, "the record is due");
+    assert_eq!(pass.records[0].services.len(), 40);
+    assert!(pass.records[0].expires_at <= m.cert.not_after);
+
+    let mut floors_map = std::collections::BTreeMap::new();
+    floors_map.insert(m.provider.entity_id().clone(), 2u32);
+    let mut floors = OrgRevocationState::empty();
+    floors.merge_bundle(&OrgRevocationBundle::try_issue(&org_keys, &floors_map).expect("bundle"));
+    let pass = m.org.housekeeping(now, Some(&floors), 0, &|_| false);
+    assert!(pass.records.is_empty(), "nothing is republished");
+    assert_eq!(m.org.entry_count(origin), 0);
+    assert!(!m.org.holds_origin(origin));
+    let mut stats = CapabilityPartStats::default();
+    m.org.merge_stats(&mut stats);
+    assert_eq!(stats.org_streams_retracted, 1);
+}
+
+/// A member answers an opened org `Want` with the verbatim envelopes it
+/// opened, a `NotHeld` for an era it does not hold, and nothing at all for a
+/// `Want` naming another scope.
+#[test]
+fn a_member_serves_the_envelopes_it_opened_and_nothing_for_another_scope() {
+    let org_keys = OrgKeypair::generate();
+    let m = member_with(120, &org_keys);
+    let origin = m.provider.node_id();
+    let era = m.org.stream_era(origin).expect("era");
+    let now = at(3, unix_ms());
+    let target = RevisionId {
+        origin,
+        scope: SCOPE_ORG_OWNER,
+        era,
+        revision: 0,
+    };
+    let want = Want::new(target, vec![PartRange::new(1, 2)]).expect("want");
+    match m.org.serve(9, &want, now) {
+        OrgServed::Envelopes(envelopes) => {
+            assert_eq!(envelopes, vec![Bytes::from("env-1"), Bytes::from("env-2")]);
+        }
+        other => panic!("expected envelopes, got {other:?}"),
+    }
+    let older = Want::new(
+        RevisionId {
+            era: era - 1,
+            ..target
+        },
+        vec![PartRange::single(0)],
+    )
+    .expect("want");
+    assert!(matches!(m.org.serve(9, &older, now), OrgServed::NotHeld(_)));
+    let public = Want::new(
+        RevisionId {
+            scope: SCOPE_PUBLIC,
+            ..target
+        },
+        vec![PartRange::single(0)],
+    )
+    .expect("want");
+    assert!(matches!(m.org.serve(9, &public, now), OrgServed::Nothing));
+}

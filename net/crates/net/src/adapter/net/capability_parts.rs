@@ -182,6 +182,9 @@ const BUCKET_IDLE_MS: u64 = 10_000;
 #[path = "capability_parts_emit.rs"]
 pub(super) mod emit;
 
+#[path = "capability_parts_org.rs"]
+pub(super) mod org;
+
 /// The tenant an origin's parts may reach (RTC tenant confinement, P0
 /// slice 2); nothing without `webrtc`.
 #[cfg(feature = "webrtc")]
@@ -308,6 +311,62 @@ pub struct CapabilityPartStats {
     /// Whole-set `0x0C00` copies not sent because they do not fit one
     /// packet (the transition's dual emission sends only those that do).
     pub legacy_suppressed: u64,
+    /// Org-scoped capability parts (slice 11): this node's own owner-stream
+    /// parts signed (eras, revisions and refreshes).
+    pub org_parts_signed: u64,
+    /// Eras this node started for its own owner stream.
+    pub org_eras_started: u64,
+    /// This node's own parts envelopes sent, one per envelope per link.
+    pub org_envelopes_sent: u64,
+    /// Parts envelopes (`0x0C04` version 2) handed to the local open step,
+    /// flooded or in repair answers — a non-member counts them too, and
+    /// opens none.
+    pub org_envelopes_received: u64,
+    /// Org parts the org receiver took in.
+    pub org_parts_accepted: u64,
+    /// Org parts refused: not bound to their envelope (wrong scope or
+    /// provider, bad signature) or refused by the receiver (stale era,
+    /// expired, inconsistent, already held).
+    pub org_parts_refused: u64,
+    /// Parts envelopes this node could not or would not open: no authority
+    /// (a non-member), not the owner audience, or refused by the owner ingest
+    /// authority.
+    pub org_open_refused: u64,
+    /// Parts envelopes dropped unopened over their session's budget.
+    pub org_over_verify_budget: u64,
+    /// Legacy owner envelopes not built because the owner set no longer fits
+    /// one 6,144-byte envelope (the parts carry it).
+    pub org_legacy_suppressed: u64,
+    /// Legacy owner envelopes not applied because their provider speaks org
+    /// parts (decision 11).
+    pub org_legacy_ignored: u64,
+    /// Owner records written into the scoped-discovery store from parts.
+    pub org_records_published: u64,
+    /// Providers whose org stream was forgotten: floored, or past their
+    /// certificate.
+    pub org_streams_retracted: u64,
+    /// Sealed `Want`s sent.
+    pub org_wants_sent: u64,
+    /// Sealed `Want`s opened and answered (with envelopes or `NotHeld`).
+    pub org_wants_received: u64,
+    /// Repair requests refused, silently: malformed, relayed, stale, over
+    /// budget, not openable (a non-member), a foreign or floored certificate,
+    /// or a scope other than the owner stream.
+    pub org_wants_refused: u64,
+    /// Parts envelopes served in repair answers.
+    pub org_parts_served: u64,
+    /// Sealed `NotHeld`s sent.
+    pub org_not_held_sent: u64,
+    /// Sealed `NotHeld`s received.
+    pub org_not_held_received: u64,
+    /// Repair-answer frames received.
+    pub org_repair_answers_received: u64,
+    /// Own syncs whose owner set is over what a member's record admits.
+    pub org_set_over_record_cap: u64,
+    /// Re-floods of this node's whole org era (decision S11-3).
+    pub org_refloods: u64,
+    /// Bytes the org part cache holds now.
+    pub org_cache_bytes: u64,
 }
 
 /// The per-part dedup key (§3). A refresh carries `part_number` 0, which
@@ -770,16 +829,8 @@ struct Inner {
     verify_buckets: HashMap<u64, TokenBucket>,
     serve_buckets: HashMap<u64, TokenBucket>,
     cache: PartCache,
-    /// Delivering peers per revision, first delivery first.
-    deliverers: HashMap<RevisionKey, Vec<u64>>,
-    repairs: HashMap<RevisionKey, RepairState>,
-    /// Per repair source, a mirror of the serve budget it answers this
-    /// node under ([`REPAIR_SERVE_BUDGET_PER_SEC`]): the repair client
-    /// asks a source for no more parts than it will answer (slice 8).
-    ask_buckets: HashMap<u64, TokenBucket>,
-    /// The last monotonic millisecond any part or refresh of the stream
-    /// was taken in.
-    activity: HashMap<StreamId, u64>,
+    /// The repair client's state (§7).
+    repair: RepairClient,
     /// Origins whose parts verified, until the latest expiry they carried
     /// (unix seconds): their `0x0C00` is not applied meanwhile.
     parts_origins: HashMap<u64, u32>,
@@ -790,6 +841,24 @@ struct Inner {
     /// post-flush floor recheck.
     owners: HashMap<u64, (EntityId, VerifiedOwner)>,
     stats: CapabilityPartStats,
+}
+
+/// The repair client's state (§7): who delivered what, each missing
+/// revision's rounds, and each source's serve budget as this node mirrors
+/// it. One per receiver — the public plane's, and slice 11's org plane's
+/// ([`org`]), which asks with sealed `Want`s instead of cleartext ones.
+#[derive(Debug, Default)]
+pub(super) struct RepairClient {
+    /// Delivering peers per revision, first delivery first.
+    deliverers: HashMap<RevisionKey, Vec<u64>>,
+    repairs: HashMap<RevisionKey, RepairState>,
+    /// Per repair source, a mirror of the serve budget it answers this
+    /// node under ([`REPAIR_SERVE_BUDGET_PER_SEC`]): the repair client
+    /// asks a source for no more parts than it will answer (slice 8).
+    ask_buckets: HashMap<u64, TokenBucket>,
+    /// The last monotonic millisecond any part or refresh of the stream
+    /// was taken in.
+    activity: HashMap<StreamId, u64>,
     /// Test witness: missing revisions the repair client built `Want`s
     /// for (it builds them only for revisions that are due).
     #[cfg(test)]
@@ -807,6 +876,9 @@ pub(crate) struct CapabilityParts {
     /// This node's own emitter (slice 5). Locked on its own, never while
     /// `inner` is held.
     own: parking_lot::Mutex<emit::PartEmitter>,
+    /// The org plane (slice 11): its own receiver, cache, repair client and
+    /// emitter, never sharing the public ones.
+    org: org::OrgParts,
     /// What each session peer was last given of the own era, keyed by
     /// peer node id with the session it was given on
     /// ([`Self::own_parts_for`]). Locked only after `own`.
@@ -924,19 +996,15 @@ impl CapabilityParts {
                 verify_buckets: HashMap::new(),
                 serve_buckets: HashMap::new(),
                 cache: PartCache::new(cache_bytes),
-                deliverers: HashMap::new(),
-                repairs: HashMap::new(),
-                ask_buckets: HashMap::new(),
-                activity: HashMap::new(),
+                repair: RepairClient::default(),
                 parts_origins: HashMap::new(),
                 direct_origins: HashSet::new(),
                 owners: HashMap::new(),
                 stats: CapabilityPartStats::default(),
-                #[cfg(test)]
-                revisions_wanted: 0,
             }),
             wake: tokio::sync::Notify::new(),
             own: parking_lot::Mutex::new(emit::PartEmitter::new()),
+            org: org::OrgParts::new(),
             own_marks: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "fixtures"))]
             forward_drops: parking_lot::Mutex::new(Vec::new()),
@@ -973,7 +1041,14 @@ impl CapabilityParts {
         stats.eras_started = emitted.eras_started;
         stats.revisions_emitted = emitted.revisions_emitted;
         stats.refreshes_emitted = emitted.refreshes_emitted;
+        drop(inner);
+        self.org.merge_stats(&mut stats);
         stats
+    }
+
+    /// The org plane (slice 11).
+    pub(super) fn org(&self) -> &org::OrgParts {
+        &self.org
     }
 
     /// This node's own emitter (slice 5).
@@ -1155,18 +1230,11 @@ impl CapabilityParts {
         }
         let mut store_changed = false;
         if taken {
-            inner.activity.insert(stream, now.mono_ms);
+            inner
+                .repair
+                .note_taken(stream, &header, from, refresh, now.mono_ms);
             if header.hop_count == 0 && from == origin {
                 inner.direct_origins.insert(origin);
-            }
-            if !refresh {
-                let peers = inner
-                    .deliverers
-                    .entry((stream, header.era, header.revision))
-                    .or_default();
-                if !peers.contains(&from) && peers.len() < MAX_DELIVERERS {
-                    peers.push(from);
-                }
             }
             if header.scope == 0 {
                 let held = inner.parts_origins.entry(origin).or_insert(0);
@@ -1208,6 +1276,14 @@ impl CapabilityParts {
         now: Now,
         may_reach: &dyn Fn(&Tenant) -> bool,
     ) -> Served {
+        // Slice 11: cleartext repair never touches another scope. An org
+        // stream is never held here (the org plane has its own receiver and
+        // cache), and the answer is nothing at all — not even `NotHeld` —
+        // so it is the same whether or not such a stream exists.
+        if want.target.scope != net_wire::cap_part::SCOPE_PUBLIC {
+            self.count(|s| s.wants_received += 1);
+            return Served::Nothing;
+        }
         // This node's own parts come from its emitter, verbatim (hop 0:
         // the asker is a session peer of the origin); the relay cache
         // never holds them.
@@ -1295,12 +1371,7 @@ impl CapabilityParts {
             not_held.target.era,
             not_held.target.revision,
         );
-        if let Some(state) = inner.repairs.get_mut(&key) {
-            if !state.excluded.contains(&from) {
-                state.excluded.push(from);
-            }
-            state.next_at_ms = now.mono_ms;
-        }
+        inner.repair.note_not_held(key, from, now.mono_ms);
     }
 
     /// Count an undecodable repair message.
@@ -1374,7 +1445,17 @@ impl CapabilityParts {
         if out.rebuilt {
             out.owners = inner.owners.values().cloned().collect();
         }
-        out.wants = inner.plan_repairs(now, has_session);
+        out.wants = {
+            let Inner {
+                receiver,
+                repair,
+                dedup,
+                ..
+            } = inner;
+            repair.plan(receiver, now, has_session, &[], &mut |key| {
+                dedup.forget(&key)
+            })
+        };
         inner.stats.wants_sent += out.wants.len() as u64;
         inner.stats.want_parts_requested += out
             .wants
@@ -1394,17 +1475,7 @@ impl CapabilityParts {
         inner
             .serve_buckets
             .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
-        inner
-            .ask_buckets
-            .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
-        let live: HashMap<StreamId, u64> = inner
-            .receiver
-            .streams()
-            .filter_map(|stream| inner.receiver.era(stream).map(|(era, _)| (stream, era)))
-            .collect();
-        let current = |key: &RevisionKey| live.get(&key.0) == Some(&key.1);
-        inner.deliverers.retain(|key, _| current(key));
-        inner.activity.retain(|stream, _| live.contains_key(stream));
+        inner.repair.prune(&inner.receiver, mono);
         out
     }
 }
@@ -1528,17 +1599,76 @@ impl Inner {
         }
         changed
     }
+}
 
-    /// The repair client (§7): which `Want`s to send now, to whom.
-    fn plan_repairs(&mut self, now: Now, has_session: &dyn Fn(u64) -> bool) -> Vec<(u64, Want)> {
-        let window = self.receiver.profile().multipart_window_ms;
+impl RepairClient {
+    /// Note a part of `stream` taken in from `from` at `now_ms`: the
+    /// stream's activity, and `from` as a source of its revision.
+    pub(super) fn note_taken(
+        &mut self,
+        stream: StreamId,
+        header: &PartHeader,
+        from: u64,
+        refresh: bool,
+        now_ms: u64,
+    ) {
+        self.activity.insert(stream, now_ms);
+        if !refresh {
+            let peers = self
+                .deliverers
+                .entry((stream, header.era, header.revision))
+                .or_default();
+            if !peers.contains(&from) && peers.len() < MAX_DELIVERERS {
+                peers.push(from);
+            }
+        }
+    }
+
+    /// Peer `from` does not hold revision `key`: ask the next source at once.
+    pub(super) fn note_not_held(&mut self, key: RevisionKey, from: u64, now_ms: u64) {
+        if let Some(state) = self.repairs.get_mut(&key) {
+            if !state.excluded.contains(&from) {
+                state.excluded.push(from);
+            }
+            state.next_at_ms = now_ms;
+        }
+    }
+
+    /// Drop what is no longer needed: idle ask buckets, and the sources and
+    /// activity of streams or eras `receiver` no longer holds.
+    pub(super) fn prune(&mut self, receiver: &CapPartReceiver, mono: u64) {
+        self.ask_buckets
+            .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
+        let live: HashMap<StreamId, u64> = receiver
+            .streams()
+            .filter_map(|stream| receiver.era(stream).map(|(era, _)| (stream, era)))
+            .collect();
+        let current = |key: &RevisionKey| live.get(&key.0) == Some(&key.1);
+        self.deliverers.retain(|key, _| current(key));
+        self.activity.retain(|stream, _| live.contains_key(stream));
+    }
+
+    /// The repair client (§7): which `Want`s to send now, to whom, for the
+    /// streams `receiver` holds. `extra_sources` are asked after the
+    /// delivering peers and before the origin (slice 11: session peers known
+    /// to be members of the audience). `forget` is told each part asked for,
+    /// so the answer is not dropped as a duplicate.
+    pub(super) fn plan(
+        &mut self,
+        receiver: &CapPartReceiver,
+        now: Now,
+        has_session: &dyn Fn(u64) -> bool,
+        extra_sources: &[u64],
+        forget: &mut dyn FnMut(PartKey),
+    ) -> Vec<(u64, Want)> {
+        let window = receiver.profile().multipart_window_ms;
         let mut out = Vec::new();
         let mut still_missing: HashSet<RevisionKey> = HashSet::new();
         // Streams that took a part within the quiet period: nothing of
         // theirs is asked for yet, and their repair state is kept (it
         // restarts on the activity anyway).
         let mut quiet: HashSet<StreamId> = HashSet::new();
-        let mut streams: Vec<StreamId> = self.receiver.streams().collect();
+        let mut streams: Vec<StreamId> = receiver.streams().collect();
         streams.sort();
         for stream in streams {
             let activity = self.activity.get(&stream).copied().unwrap_or(0);
@@ -1549,7 +1679,7 @@ impl Inner {
                 quiet.insert(stream);
                 continue;
             }
-            let missing = self.receiver.missing(stream);
+            let missing = receiver.missing(stream);
             for revision in missing {
                 let key = (stream, revision.era, revision.revision);
                 still_missing.insert(key);
@@ -1625,6 +1755,7 @@ impl Inner {
                 for (_, peers) in era_peers {
                     peers.iter().copied().for_each(&mut push);
                 }
+                extra_sources.iter().copied().for_each(&mut push);
                 if has_session(stream.origin) {
                     push(stream.origin);
                 }
@@ -1694,7 +1825,7 @@ impl Inner {
                     // expired marks its parts missing again).
                     for range in &want.ranges {
                         for part_number in range.first..=range.last {
-                            self.dedup.forget(&PartKey {
+                            forget(PartKey {
                                 origin: stream.origin,
                                 scope: stream.scope,
                                 era: revision.era,
@@ -1872,6 +2003,12 @@ impl MeshNode {
                 return;
             }
         }
+        // Slice 11: a sealed org repair (message type 0x03) goes to the org
+        // plane; only a member can open it.
+        if crate::adapter::net::behavior::org_scoped_parts::is_sealed_org_repair(payload) {
+            Self::handle_org_repair(payload, from_node, ctx);
+            return;
+        }
         let Ok(message) = RepairMessage::decode(payload) else {
             parts.note_repair_undecodable();
             return;
@@ -1987,6 +2124,7 @@ impl MeshNode {
     /// ack-range verdicts, the scheduler wake, the `peer_subnets`
     /// binding of direct speakers, and the repair client's `Want`s.
     async fn capability_parts_tick(ctx: &DispatchCtx) {
+        Self::org_parts_tick(ctx).await;
         let parts = &ctx.capability_parts;
         let now = parts.now();
         let has_session = |node: u64| ctx.peers.contains_key(&node);
@@ -2230,6 +2368,44 @@ impl MeshNode {
     /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
     pub fn capability_part_stats(&self) -> CapabilityPartStats {
         self.capability_parts.stats()
+    }
+
+    /// How many org-scoped (owner audience) capability entries this node
+    /// holds for `origin`, learned from its parts envelopes (slice 11).
+    pub fn org_capability_entry_count(&self, origin: u64) -> usize {
+        self.capability_parts.org().entry_count(origin)
+    }
+
+    /// Test seam (slice 11): whether this node holds anything of `origin`'s
+    /// org stream — entries, a view or cached envelopes.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn holds_org_capability_stream_for_test(&self, origin: u64) -> bool {
+        self.capability_parts.org().holds_origin(origin)
+    }
+
+    /// Test seam (slice 11): the era this node holds of `origin`'s org stream.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn org_capability_stream_era_for_test(&self, origin: u64) -> Option<u64> {
+        self.capability_parts.org().stream_era(origin)
+    }
+
+    /// Test seam (slice 11): in this node's next own org-era send to a peer
+    /// carrying more than `index` parts, do not send the part at `index`
+    /// (once), so the link loses exactly one org part.
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn drop_org_part_send_for_test(&self, index: usize) {
+        self.capability_parts.org().drop_next_send_at(index);
+    }
+
+    /// Test seam (slice 11): drop every inbound parts envelope from now on, as
+    /// a member that predates slice 11 does (it reads only legacy envelopes).
+    #[cfg(any(test, feature = "fixtures"))]
+    #[doc(hidden)]
+    pub fn ignore_org_capability_parts_for_test(&self) {
+        self.capability_parts.org().ignore_inbound_from_now();
     }
 
     /// How many capability entries this node holds for `origin`'s public
