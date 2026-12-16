@@ -329,16 +329,44 @@ async fn random_routing_distributes_across_servers() {
     );
 }
 
-/// `LowestLatency` falls back deterministically when no
-/// candidates have proximity data (the bridge returns `None` for
-/// every candidate). The fallback picks the lexicographically
-/// first sorted node id, so all calls land on the same server
-/// even though we asked for "lowest latency."
+/// `LowestLatency` routes each call to the provider the caller's
+/// proximity graph ranks nearest, the smaller node id on a tie.
+///
+/// This replaces `lowest_latency_falls_back_to_first_when_no_proximity_data`,
+/// whose premise stopped holding with SEL-01 (e27b9a205). A directly
+/// connected peer always has a proximity entry: `connect` / `accept` seed
+/// one, and each heartbeat's pingwave refreshes its latency estimate.
+/// Before SEL-01 the policy looked candidates up by the wrong key, never
+/// found those entries and always fell back to the smallest id, so that
+/// test passed. Since SEL-01 the policy reads them, and on loopback two
+/// providers' estimates are noise that a heartbeat can reorder: whenever
+/// the 20 calls spanned a heartbeat (more often under coverage
+/// instrumentation, where calls are slower), they split between A and B
+/// and the test failed. The no-data fallback itself is pinned, without a
+/// network, by the unit test
+/// `mesh_rpc::proximity_key_tests::lowest_latency_without_measurements_falls_back_to_the_first_candidate`.
+///
+/// Each call is judged against the graph as the policy saw it: both
+/// providers' entries are read before and after the call, and the call
+/// counts only if neither changed in between. An admitted pingwave always
+/// moves `last_seen`, so an unchanged pair means the selection read exactly
+/// those latencies. A call that a pingwave straddled is skipped, not
+/// guessed at. The heartbeat is slowed to 1 s here so that most calls are
+/// judged even when each one is slow; at the suite's 200 ms, two providers
+/// refresh on average every 100 ms.
 #[tokio::test]
-async fn lowest_latency_falls_back_to_first_when_no_proximity_data() {
-    let server_a = build_node().await;
-    let server_b = build_node().await;
-    let caller = build_node().await;
+async fn lowest_latency_routes_each_call_to_the_provider_ranked_nearest() {
+    async fn build_slow_heartbeat_node() -> Arc<MeshNode> {
+        let cfg = test_config().with_heartbeat_interval(Duration::from_secs(1));
+        Arc::new(
+            MeshNode::new(EntityKeypair::generate(), cfg)
+                .await
+                .expect("MeshNode::new"),
+        )
+    }
+    let server_a = build_slow_heartbeat_node().await;
+    let server_b = build_slow_heartbeat_node().await;
+    let caller = build_slow_heartbeat_node().await;
     handshake_pair(&caller, &server_a).await;
     handshake_pair(&caller, &server_b).await;
 
@@ -376,29 +404,75 @@ async fn lowest_latency_falls_back_to_first_when_no_proximity_data() {
         .await,
     );
 
-    // 20 calls under LowestLatency. Without proximity data
-    // populated by pingwave broadcast (which the test config
-    // doesn't enable), every candidate looks like u64::MAX
-    // latency, so the fallback picks `candidates[0]` (the
-    // lexicographically smallest sorted node id) deterministically.
+    // The proximity graph is keyed by graph id: the node id,
+    // little-endian, zero-padded to 32 bytes.
+    let graph_key = |node_id: u64| {
+        let mut key = [0u8; 32];
+        key[..8].copy_from_slice(&node_id.to_le_bytes());
+        key
+    };
+    let (a_id, b_id) = (server_a.node_id(), server_b.node_id());
+    let graph = caller.proximity_graph();
+    let entry = |node_id: u64| {
+        graph
+            .get_node(&graph_key(node_id))
+            .map(|n| (n.latency_us, n.last_seen))
+    };
+    let snapshot = || (entry(a_id), entry(b_id));
+
+    let (a0, b0) = snapshot();
+    assert!(
+        a0.is_some() && b0.is_some(),
+        "a directly connected provider always has a proximity entry — the \
+         reason a no-data premise cannot hold here",
+    );
+
     let opts = CallOptions {
         routing_policy: RoutingPolicy::LowestLatency,
         ..Default::default()
     };
-    for _ in 0..20 {
+    let mut judged = 0;
+    let mut attempts = 0;
+    while judged < 20 {
+        attempts += 1;
+        assert!(
+            attempts <= 400,
+            "only {judged} of {attempts} calls ran without a pingwave landing \
+             during them",
+        );
+        let before = snapshot();
+        let (a_before, b_before) = (
+            count_a.load(Ordering::SeqCst),
+            count_b.load(Ordering::SeqCst),
+        );
         caller
             .call_service("echo", Bytes::from_static(b"x"), opts.clone())
             .await
             .expect("call_service");
+        let after = snapshot();
+        let went_to_a = count_a.load(Ordering::SeqCst) - a_before;
+        let went_to_b = count_b.load(Ordering::SeqCst) - b_before;
+        assert_eq!(
+            went_to_a + went_to_b,
+            1,
+            "every call must land on exactly one server",
+        );
+        if before != after {
+            continue;
+        }
+        let (Some((lat_a, _)), Some((lat_b, _))) = before else {
+            panic!("a provider's proximity entry disappeared: {before:?}");
+        };
+        let nearest_is_a = lat_a < lat_b || (lat_a == lat_b && a_id < b_id);
+        assert_eq!(
+            went_to_a == 1,
+            nearest_is_a,
+            "LowestLatency must pick the provider ranked nearest: A={a_id:#x} \
+             at {lat_a} us, B={b_id:#x} at {lat_b} us, but the call went to {}",
+            if went_to_a == 1 { "A" } else { "B" },
+        );
+        judged += 1;
     }
-    let a = count_a.load(Ordering::Relaxed);
-    let b = count_b.load(Ordering::Relaxed);
-    assert_eq!(a + b, 20, "every call must land on exactly one server");
-    assert!(
-        (a == 20 && b == 0) || (a == 0 && b == 20),
-        "LowestLatency with no proximity data must pin all calls to one \
-         deterministic fallback target; got A={a}, B={b}",
-    );
 }
 
 /// `filter_unhealthy=true` (the default) does NOT incorrectly

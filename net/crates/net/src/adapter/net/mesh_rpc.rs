@@ -15774,4 +15774,48 @@ mod proximity_key_tests {
             "the measurably nearer candidate wins, not the smallest id"
         );
     }
+
+    /// The no-data fallback, pinned without a network. With no measured
+    /// candidate `LowestLatency` picks the first one (the smallest id, as
+    /// `routable_service_candidates` sorts them), every time; a measured
+    /// candidate then beats the unmeasured ones wherever it sorts.
+    ///
+    /// The integration suite used to pin this over real sessions and could
+    /// not: a directly connected peer always has a proximity entry
+    /// (`connect` / `accept` seed one, heartbeats refresh it), so once
+    /// SEL-01 made the lookups find those entries its "no proximity data"
+    /// premise was false, and it failed whenever a heartbeat reordered two
+    /// loopback estimates mid-loop.
+    #[tokio::test]
+    async fn lowest_latency_without_measurements_falls_back_to_the_first_candidate() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = MeshNode::new(
+            EntityKeypair::generate(),
+            MeshNodeConfig::new(addr, [7u8; 32]),
+        )
+        .await
+        .expect("MeshNode::new");
+        let candidates = [0x10u64, 0x20, 0x30];
+        for &id in &candidates {
+            assert!(
+                node.proximity_graph()
+                    .get_node(&MeshNode::proximity_key(id))
+                    .is_none(),
+                "the premise: no candidate is measured",
+            );
+        }
+        for _ in 0..20 {
+            assert_eq!(
+                node.select_target(&candidates, &RoutingPolicy::LowestLatency),
+                candidates[0],
+                "with nothing measured, every call falls back to the first candidate",
+            );
+        }
+        seed(&node, candidates[2], 1_000);
+        assert_eq!(
+            node.select_target(&candidates, &RoutingPolicy::LowestLatency),
+            candidates[2],
+            "a measured candidate beats unmeasured ones even when it sorts last",
+        );
+    }
 }
