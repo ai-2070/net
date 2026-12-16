@@ -186,7 +186,35 @@ pub fn scoped_ann_associated_data(
     generation: u64,
     expires_at: u64,
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(32 * 4 + 8 + 8);
+    scoped_ann_associated_data_for(
+        SCOPED_ANN_WIRE_VERSION,
+        provider,
+        owner_org,
+        audience_handle,
+        grant_id,
+        generation,
+        expires_at,
+    )
+}
+
+/// The AEAD associated data of an envelope of wire version `version`.
+/// Version 1 (a descriptor) is [`scoped_ann_associated_data`] unchanged;
+/// version 2 (one capability part, slice 11) prefixes it with
+/// [`ORG_PART_AAD_DOMAIN`], so a ciphertext sealed as one kind never opens
+/// as the other even under the same key and framing.
+pub fn scoped_ann_associated_data_for(
+    version: u8,
+    provider: &EntityId,
+    owner_org: &OrgId,
+    audience_handle: &[u8; 32],
+    grant_id: &[u8; 32],
+    generation: u64,
+    expires_at: u64,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(ORG_PART_AAD_DOMAIN.len() + 32 * 4 + 8 + 8);
+    if version == SCOPED_ANN_PARTS_WIRE_VERSION {
+        aad.extend_from_slice(ORG_PART_AAD_DOMAIN);
+    }
     aad.extend_from_slice(provider.as_bytes());
     aad.extend_from_slice(owner_org.as_bytes());
     aad.extend_from_slice(audience_handle);
@@ -248,10 +276,23 @@ const _: () = assert!(
 /// malleable by a relay — unlike the envelope's cleartext `ciphertext_len`,
 /// which after this reveals only the bucket count.
 fn pad_descriptor(plaintext: &[u8]) -> Result<Vec<u8>, ScopedAnnouncementError> {
+    pad_descriptor_to(plaintext, 0)
+}
+
+/// [`pad_descriptor`], padded to at least `min_padded` bytes (rounded up to
+/// a whole bucket). Slice 11 pads every parts envelope of a stream to one
+/// size, so a relay cannot tell a refresh part from a full one by its
+/// bucket count.
+fn pad_descriptor_to(
+    plaintext: &[u8],
+    min_padded: usize,
+) -> Result<Vec<u8>, ScopedAnnouncementError> {
     let framed = SCOPED_ANN_PAD_LEN_PREFIX + plaintext.len();
     // Round UP to a whole number of buckets (a plaintext that exactly fills a
     // bucket still gets a full one, so `framed` never aliases the boundary).
-    let buckets = framed.div_ceil(SCOPED_ANN_PAD_BUCKET_BYTES);
+    let buckets = framed
+        .max(min_padded)
+        .div_ceil(SCOPED_ANN_PAD_BUCKET_BYTES);
     let padded_len = buckets * SCOPED_ANN_PAD_BUCKET_BYTES;
     if padded_len > MAX_SCOPED_ANN_CIPHERTEXT_BYTES {
         return Err(ScopedAnnouncementError::DescriptorTooLarge {
@@ -278,6 +319,21 @@ fn pad_descriptor(plaintext: &[u8]) -> Result<Vec<u8>, ScopedAnnouncementError> 
 /// (exact bucket multiple, in-range length, all-zero tail) so a padding-shaped
 /// covert channel cannot be smuggled past a holder of the discovery key.
 fn unpad_descriptor(padded: &[u8]) -> Result<Vec<u8>, ScopedAnnouncementError> {
+    unpad_descriptor_with(padded, true)
+}
+
+/// [`unpad_descriptor`], with the bucket-count check optional. A descriptor
+/// envelope (`exact_buckets`) must use exactly the buckets its length needs,
+/// so a sender cannot inflate it into a length channel. A parts envelope
+/// (slice 11) is padded to one size per stream ON PURPOSE, so a refresh and a
+/// full part look alike; there the tail must still be all zero, but any whole
+/// number of buckets up to the plaintext cap is accepted — the size is the
+/// origin's policy, and a larger part format fits without a wire change
+/// (decision S11-6).
+fn unpad_descriptor_with(
+    padded: &[u8],
+    exact_buckets: bool,
+) -> Result<Vec<u8>, ScopedAnnouncementError> {
     if padded.len() < SCOPED_ANN_PAD_BUCKET_BYTES
         || !padded.len().is_multiple_of(SCOPED_ANN_PAD_BUCKET_BYTES)
     {
@@ -295,7 +351,9 @@ fn unpad_descriptor(padded: &[u8]) -> Result<Vec<u8>, ScopedAnnouncementError> {
     // The declared length must be consistent with the bucket count it was
     // sealed under — otherwise a sender could inflate the envelope while
     // claiming a short descriptor, reintroducing a (coarser) length channel.
-    if end.div_ceil(SCOPED_ANN_PAD_BUCKET_BYTES) * SCOPED_ANN_PAD_BUCKET_BYTES != padded.len() {
+    if exact_buckets
+        && end.div_ceil(SCOPED_ANN_PAD_BUCKET_BYTES) * SCOPED_ANN_PAD_BUCKET_BYTES != padded.len()
+    {
         return Err(ScopedAnnouncementError::InvalidFormat);
     }
     if padded[end..].iter().any(|b| *b != 0) {
@@ -342,9 +400,21 @@ pub(crate) fn seal_descriptor_with_nonce(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ScopedAnnouncementError> {
+    seal_padded_with_nonce(discovery_key, nonce, aad, plaintext, 0)
+}
+
+/// The shared seal: pad `plaintext` to at least `min_padded` bytes, then
+/// seal it under `discovery_key` with `nonce` and `aad`.
+fn seal_padded_with_nonce(
+    discovery_key: &[u8; 32],
+    nonce: &[u8; SCOPED_ANN_NONCE_SIZE],
+    aad: &[u8],
+    plaintext: &[u8],
+    min_padded: usize,
+) -> Result<Vec<u8>, ScopedAnnouncementError> {
     // Pad FIRST — the bound applies to what actually goes under the AEAD, and
     // therefore to what `ciphertext_len` will report on the wire.
-    let padded = pad_descriptor(plaintext)?;
+    let padded = pad_descriptor_to(plaintext, min_padded)?;
     let aead = XChaCha20Poly1305::new(discovery_key.into());
     aead.encrypt(
         nonce.into(),
@@ -370,6 +440,17 @@ pub fn open_descriptor(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, ScopedAnnouncementError> {
+    open_padded(discovery_key, nonce, aad, ciphertext, true)
+}
+
+/// The shared open: AEAD, then [`unpad_descriptor_with`].
+fn open_padded(
+    discovery_key: &[u8; 32],
+    nonce: &[u8; SCOPED_ANN_NONCE_SIZE],
+    aad: &[u8],
+    ciphertext: &[u8],
+    exact_buckets: bool,
+) -> Result<Vec<u8>, ScopedAnnouncementError> {
     if ciphertext.len() < SCOPED_ANN_AEAD_TAG_SIZE {
         return Err(ScopedAnnouncementError::InvalidFormat);
     }
@@ -390,14 +471,50 @@ pub fn open_descriptor(
             },
         )
         .map_err(|_| ScopedAnnouncementError::SealOpenFailed)?;
-    unpad_descriptor(&padded)
+    unpad_descriptor_with(&padded, exact_buckets)
 }
 
 /// Wire-format version byte at the head of a serialized
-/// [`ScopedCapabilityAnnouncement`]. Producers always emit `1`; decoders reject
-/// any other value — there is no fallback probing (a format change bumps this
-/// byte and [`SCOPED_ANN_SIG_DOMAIN`] together).
+/// [`ScopedCapabilityAnnouncement`] that seals a descriptor. Decoders accept
+/// exactly this and [`SCOPED_ANN_PARTS_WIRE_VERSION`] and reject any other
+/// value — there is no fallback probing. Both versions share the layout and
+/// [`SCOPED_ANN_SIG_DOMAIN`]; the version byte itself is signed, and the two
+/// kinds' associated data differ.
 pub const SCOPED_ANN_WIRE_VERSION: u8 = 1;
+
+/// Wire version of a **parts envelope** (slice 11 of
+/// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`): the same layout as
+/// version 1, but its sealed plaintext is ONE signed capability part of the
+/// owner audience's stream (`net_wire::cap_part::SCOPE_ORG_OWNER`), not a
+/// descriptor. The version byte is under the outer signature, and the
+/// associated data is domain-separated ([`ORG_PART_AAD_DOMAIN`]), so a parts
+/// envelope and a descriptor envelope cannot be taken for one another.
+/// Pre-slice-11 decoders refuse it, so old relays do not forward it.
+pub const SCOPED_ANN_PARTS_WIRE_VERSION: u8 = 2;
+
+/// Domain prefix of a parts envelope's associated data (slice 11).
+pub const ORG_PART_AAD_DOMAIN: &[u8] = b"net.cap.org-part.v1";
+
+/// The padded plaintext size an origin seals every parts envelope of its
+/// owner stream to, for today's format-`0x01` parts (at most 1,144 bytes,
+/// 1,146 with the length prefix): five buckets. A refresh part and a full
+/// part then look the same to a relay. This is the origin's policy, not a
+/// wire rule: a receiver accepts any whole-bucket size up to
+/// [`MAX_SCOPED_ANN_CIPHERTEXT_BYTES`], which leaves room for a larger part
+/// format (slice 11, decision S11-6).
+pub const ORG_PART_PADDED_BYTES: usize = 5 * SCOPED_ANN_PAD_BUCKET_BYTES;
+
+/// The largest capability part a parts envelope can carry: the plaintext
+/// cap rounded down to whole buckets, less the length prefix.
+pub const MAX_ORG_PART_BYTES: usize = (MAX_SCOPED_ANN_CIPHERTEXT_BYTES
+    / SCOPED_ANN_PAD_BUCKET_BYTES)
+    * SCOPED_ANN_PAD_BUCKET_BYTES
+    - SCOPED_ANN_PAD_LEN_PREFIX;
+
+const _: () = assert!(
+    ORG_PART_PADDED_BYTES <= MAX_SCOPED_ANN_CIPHERTEXT_BYTES,
+    "a parts envelope's fixed plaintext must fit the envelope's plaintext cap"
+);
 
 /// Length of the encoded envelope up to and including the `ciphertext_len`
 /// field — every fixed field before the variable ciphertext. The ciphertext and
@@ -437,6 +554,9 @@ const _: () = assert!(
 /// accessors and [`Self::open_with`] below.
 #[derive(Clone)]
 pub struct ScopedCapabilityAnnouncement {
+    /// [`SCOPED_ANN_WIRE_VERSION`] (a descriptor) or
+    /// [`SCOPED_ANN_PARTS_WIRE_VERSION`] (one capability part).
+    version: u8,
     provider: EntityId,
     owner_org: OrgId,
     owner_cert: OrgMembershipCert,
@@ -534,6 +654,7 @@ impl ScopedCapabilityAnnouncement {
         );
         let (nonce, ciphertext) = seal_descriptor(discovery_key, &aad, descriptor)?;
         Self::finish(
+            SCOPED_ANN_WIRE_VERSION,
             provider_keypair,
             provider,
             owner_org,
@@ -578,6 +699,7 @@ impl ScopedCapabilityAnnouncement {
         );
         let ciphertext = seal_descriptor_with_nonce(discovery_key, &nonce, &aad, descriptor)?;
         Self::finish(
+            SCOPED_ANN_WIRE_VERSION,
             provider_keypair,
             provider,
             owner_org,
@@ -653,6 +775,54 @@ impl ScopedCapabilityAnnouncement {
         )
     }
 
+    /// Build, seal, and sign an owner-audience **parts envelope** (slice 11):
+    /// [`SCOPED_ANN_PARTS_WIRE_VERSION`], the reserved zero grant id, and as
+    /// plaintext ONE signed capability part of the owner stream, padded to at
+    /// least `padded_len` bytes ([`ORG_PART_PADDED_BYTES`] for today's parts).
+    /// `generation` is the envelope's relay identity, unique per sealed part
+    /// (relays dedup on it); `expires_at` should not outlive the part or the
+    /// owner certificate. A part over [`MAX_ORG_PART_BYTES`] is
+    /// [`ScopedAnnouncementError::DescriptorTooLarge`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_owner_part(
+        provider_keypair: &EntityKeypair,
+        owner_org: OrgId,
+        owner_cert: OrgMembershipCert,
+        audience_handle: [u8; 32],
+        owner_discovery_key: &[u8; 32],
+        generation: u64,
+        expires_at: u64,
+        part: &[u8],
+        padded_len: usize,
+    ) -> Result<Self, ScopedAnnouncementError> {
+        let provider = provider_keypair.entity_id().clone();
+        let aad = scoped_ann_associated_data_for(
+            SCOPED_ANN_PARTS_WIRE_VERSION,
+            &provider,
+            &owner_org,
+            &audience_handle,
+            &OWNER_AUDIENCE_GRANT_SENTINEL,
+            generation,
+            expires_at,
+        );
+        let nonce = random_scoped_ann_nonce();
+        let ciphertext =
+            seal_padded_with_nonce(owner_discovery_key, &nonce, &aad, part, padded_len)?;
+        Self::finish(
+            SCOPED_ANN_PARTS_WIRE_VERSION,
+            provider_keypair,
+            provider,
+            owner_org,
+            owner_cert,
+            audience_handle,
+            OWNER_AUDIENCE_GRANT_SENTINEL,
+            generation,
+            expires_at,
+            nonce,
+            ciphertext,
+        )
+    }
+
     /// Assemble the struct and apply the outer signature. Fallible ONLY on a
     /// public-only provider keypair: the seal already bounded the plaintext (so
     /// the ciphertext fits the `u16` length prefix and the whole envelope fits
@@ -662,6 +832,7 @@ impl ScopedCapabilityAnnouncement {
     /// keypair cannot sign (Kyra OA3 closure).
     #[allow(clippy::too_many_arguments)]
     fn finish(
+        version: u8,
         provider_keypair: &EntityKeypair,
         provider: EntityId,
         owner_org: OrgId,
@@ -678,6 +849,7 @@ impl ScopedCapabilityAnnouncement {
             SCOPED_ANN_PREFIX_LEN + ciphertext.len() + 64 <= MAX_SCOPED_ANN_ENCODED_BYTES
         );
         let mut env = Self {
+            version,
             provider,
             owner_org,
             owner_cert,
@@ -706,7 +878,7 @@ impl ScopedCapabilityAnnouncement {
     /// the decoder's bound check.
     fn encode_unsigned(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(SCOPED_ANN_PREFIX_LEN + self.ciphertext.len());
-        buf.push(SCOPED_ANN_WIRE_VERSION);
+        buf.push(self.version);
         buf.extend_from_slice(self.provider.as_bytes());
         buf.extend_from_slice(self.owner_org.as_bytes());
         buf.extend_from_slice(&self.owner_cert.to_bytes());
@@ -759,7 +931,8 @@ impl ScopedCapabilityAnnouncement {
         if data.len() < SCOPED_ANN_PREFIX_LEN + 64 {
             return Err(ScopedAnnouncementError::InvalidFormat);
         }
-        if data[0] != SCOPED_ANN_WIRE_VERSION {
+        let version = data[0];
+        if version != SCOPED_ANN_WIRE_VERSION && version != SCOPED_ANN_PARTS_WIRE_VERSION {
             return Err(ScopedAnnouncementError::InvalidFormat);
         }
         let mut off = 1;
@@ -811,6 +984,7 @@ impl ScopedCapabilityAnnouncement {
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&data[off..off + 64]);
         let env = Self {
+            version,
             provider,
             owner_org,
             owner_cert,
@@ -829,6 +1003,18 @@ impl ScopedCapabilityAnnouncement {
             .verify_bytes(&env.signing_input(), &env.signature)
             .map_err(|_| ScopedAnnouncementError::SignatureInvalid)?;
         Ok(env)
+    }
+
+    /// The envelope's wire version: [`SCOPED_ANN_WIRE_VERSION`] or
+    /// [`SCOPED_ANN_PARTS_WIRE_VERSION`].
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// True iff this is a parts envelope (slice 11): its plaintext is one
+    /// capability part, never a descriptor.
+    pub fn is_parts(&self) -> bool {
+        self.version == SCOPED_ANN_PARTS_WIRE_VERSION
     }
 
     /// The publishing provider P (also the outer-signature verifier).
@@ -879,7 +1065,8 @@ impl ScopedCapabilityAnnouncement {
     /// The AEAD associated data binding this envelope's framing, recomputed from
     /// the authenticated fields — passed to [`open_descriptor`] at ingest.
     pub fn associated_data(&self) -> Vec<u8> {
-        scoped_ann_associated_data(
+        scoped_ann_associated_data_for(
+            self.version,
             &self.provider,
             &self.owner_org,
             &self.audience_handle,
@@ -895,11 +1082,12 @@ impl ScopedCapabilityAnnouncement {
     /// secret whose commitment matches the signed grant). Returns the descriptor
     /// plaintext, or an opaque failure that is not a decryption oracle.
     pub fn open_with(&self, discovery_key: &[u8; 32]) -> Result<Vec<u8>, ScopedAnnouncementError> {
-        open_descriptor(
+        open_padded(
             discovery_key,
             &self.nonce,
             &self.associated_data(),
             &self.ciphertext,
+            !self.is_parts(),
         )
     }
 }
@@ -907,6 +1095,7 @@ impl ScopedCapabilityAnnouncement {
 impl std::fmt::Debug for ScopedCapabilityAnnouncement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScopedCapabilityAnnouncement")
+            .field("version", &self.version)
             .field("provider", &self.provider)
             .field("owner_org", &self.owner_org)
             .field("grant_id", &hex::encode(&self.grant_id[..8]))
@@ -1096,6 +1285,13 @@ mod tests {
         assert_eq!(
             unpad_descriptor(&pad_descriptor(b"abc").unwrap()).unwrap(),
             b"abc"
+        );
+        // Slice 11: a parts envelope may be padded past its buckets on purpose
+        // (one size per stream), but its tail must still be all zero.
+        assert_eq!(unpad_descriptor_with(&inflated, false).unwrap(), b"abc");
+        assert_eq!(
+            unpad_descriptor_with(&dirty, false),
+            Err(ScopedAnnouncementError::InvalidFormat)
         );
     }
 
@@ -1358,8 +1554,10 @@ mod tests {
         .expect("build");
         let good = env.to_bytes();
 
+        // Version 2 is the parts envelope (slice 11); its relabelling is
+        // witnessed by `a_parts_envelope_and_a_descriptor_envelope_cannot_be_confused`.
         let mut bad_version = good.clone();
-        bad_version[0] = 2;
+        bad_version[0] = 3;
         assert_eq!(
             ScopedCapabilityAnnouncement::from_bytes(&bad_version).unwrap_err(),
             ScopedAnnouncementError::InvalidFormat
@@ -1389,6 +1587,145 @@ mod tests {
         let huge = vec![0u8; MAX_SCOPED_ANN_ENCODED_BYTES + 1];
         assert!(matches!(
             ScopedCapabilityAnnouncement::from_bytes(&huge),
+            Err(ScopedAnnouncementError::DescriptorTooLarge { .. })
+        ));
+    }
+
+    // ---------------------------------------------------------------------
+    // Slice 11 — parts envelopes (version 2)
+    // ---------------------------------------------------------------------
+
+    fn owner_part_envelope(
+        pk: &EntityKeypair,
+        org: &OrgKeypair,
+        key: &[u8; 32],
+        part: &[u8],
+        padded: usize,
+    ) -> Result<ScopedCapabilityAnnouncement, ScopedAnnouncementError> {
+        let cert = deterministic_cert(org, pk.entity_id());
+        ScopedCapabilityAnnouncement::build_owner_part(
+            pk,
+            org.org_id(),
+            cert,
+            HANDLE,
+            key,
+            77,
+            1_234,
+            part,
+            padded,
+        )
+    }
+
+    /// A parts envelope and a descriptor envelope can never be taken for one
+    /// another: the version byte is under the outer signature, and the parts
+    /// envelope's associated data is domain-separated, so neither form's
+    /// ciphertext opens as the other even under the same key and framing.
+    #[test]
+    fn a_parts_envelope_and_a_descriptor_envelope_cannot_be_confused() {
+        let pk = provider_keypair();
+        let org = owner_keypair();
+        let key = [42u8; 32];
+        let env = owner_part_envelope(&pk, &org, &key, b"part-bytes", ORG_PART_PADDED_BYTES)
+            .expect("build parts envelope");
+        assert!(env.is_parts() && env.is_owner_audience());
+        let bytes = env.to_bytes();
+        assert_eq!(bytes[0], SCOPED_ANN_PARTS_WIRE_VERSION);
+        let decoded = ScopedCapabilityAnnouncement::from_bytes(&bytes).expect("decode + verify");
+        assert!(decoded.is_parts());
+        assert_eq!(decoded.open_with(&key).expect("open"), b"part-bytes");
+
+        // Relabelled as a descriptor envelope: the outer signature fails.
+        let mut relabelled = bytes.clone();
+        relabelled[0] = SCOPED_ANN_WIRE_VERSION;
+        assert_eq!(
+            ScopedCapabilityAnnouncement::from_bytes(&relabelled).unwrap_err(),
+            ScopedAnnouncementError::SignatureInvalid
+        );
+        // The parts ciphertext under the descriptor AD: does not open.
+        let v1_aad = scoped_ann_associated_data(
+            pk.entity_id(),
+            &org.org_id(),
+            &HANDLE,
+            &OWNER_AUDIENCE_GRANT_SENTINEL,
+            77,
+            1_234,
+        );
+        assert_eq!(
+            open_descriptor(&key, decoded.nonce(), &v1_aad, decoded.ciphertext()),
+            Err(ScopedAnnouncementError::SealOpenFailed)
+        );
+        // And a descriptor envelope's ciphertext under the parts AD.
+        let cert = deterministic_cert(&org, pk.entity_id());
+        let legacy = ScopedCapabilityAnnouncement::build_owner(
+            &pk,
+            org.org_id(),
+            cert,
+            HANDLE,
+            &key,
+            77,
+            1_234,
+            b"descriptor",
+        )
+        .expect("legacy");
+        assert!(!legacy.is_parts());
+        let v2_aad = scoped_ann_associated_data_for(
+            SCOPED_ANN_PARTS_WIRE_VERSION,
+            pk.entity_id(),
+            &org.org_id(),
+            &HANDLE,
+            &OWNER_AUDIENCE_GRANT_SENTINEL,
+            77,
+            1_234,
+        );
+        assert_eq!(
+            open_descriptor(&key, legacy.nonce(), &v2_aad, legacy.ciphertext()),
+            Err(ScopedAnnouncementError::SealOpenFailed)
+        );
+        // An unknown version is refused at decode.
+        let mut unknown = bytes;
+        unknown[0] = 3;
+        assert_eq!(
+            ScopedCapabilityAnnouncement::from_bytes(&unknown).unwrap_err(),
+            ScopedAnnouncementError::InvalidFormat
+        );
+    }
+
+    /// Every parts envelope an origin seals to one padded size has the same
+    /// length, whatever its part — a refresh and a full part look alike to a
+    /// relay. The size is a floor, not a cap: a part up to the envelope's
+    /// plaintext budget still seals (room for a larger part format, decision
+    /// S11-6), and one past it is refused, never trimmed.
+    #[test]
+    fn every_parts_envelope_of_a_stream_is_the_same_size() {
+        let pk = provider_keypair();
+        let org = owner_keypair();
+        let key = [42u8; 32];
+        let refresh = owner_part_envelope(&pk, &org, &key, &[7u8; 121], ORG_PART_PADDED_BYTES)
+            .expect("refresh-sized");
+        let full = owner_part_envelope(&pk, &org, &key, &[7u8; 1_144], ORG_PART_PADDED_BYTES)
+            .expect("full part");
+        assert_eq!(refresh.to_bytes().len(), full.to_bytes().len());
+        assert_eq!(
+            full.to_bytes().len(),
+            SCOPED_ANN_FIXED_OVERHEAD + ORG_PART_PADDED_BYTES + SCOPED_ANN_AEAD_TAG_SIZE
+        );
+        let largest = owner_part_envelope(
+            &pk,
+            &org,
+            &key,
+            &vec![7u8; MAX_ORG_PART_BYTES],
+            ORG_PART_PADDED_BYTES,
+        )
+        .expect("a part up to the budget seals");
+        assert!(largest.to_bytes().len() <= MAX_SCOPED_ANN_ENCODED_BYTES);
+        assert!(matches!(
+            owner_part_envelope(
+                &pk,
+                &org,
+                &key,
+                &vec![7u8; MAX_ORG_PART_BYTES + 1],
+                ORG_PART_PADDED_BYTES
+            ),
             Err(ScopedAnnouncementError::DescriptorTooLarge { .. })
         ));
     }

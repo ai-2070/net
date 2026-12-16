@@ -71,6 +71,7 @@ pub mod org_routing;
 pub mod org_routing_registry;
 pub(crate) mod org_routing_state;
 pub mod org_scoped_ann;
+pub mod org_scoped_parts;
 pub mod org_scoped_ingest;
 pub mod org_scoped_relay;
 pub mod org_scoped_store;
