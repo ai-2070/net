@@ -706,3 +706,331 @@ async fn rpc03_a_failed_first_client_stream_send_keeps_its_credit() {
     call.finish().await.expect("finish");
     assert_eq!(*seen.lock(), vec![Bytes::from_static(b"small")]);
 }
+
+// ============================================================================
+// Upload frames wait out a full request-stream window (#1511).
+// ============================================================================
+
+/// Fixtures-only: refuse or lose the caller's upload frames on demand, through
+/// the stream deliver hook (after admission, before the socket).
+///
+/// A refusal is the exact `publish: stream … backpressured` error a full
+/// retransmit window returns since #1511, and it sends nothing (the admission
+/// is rolled back), so it stands in for a full window deterministically. A
+/// loss is wire loss: the frame keeps its retransmit slot until the peer
+/// acknowledges a retransmission, so enough of them fill the real window.
+#[cfg(feature = "fixtures")]
+mod upload_window {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use net::adapter::net::{MeshNode, StreamDeliverHook, StreamDeliverVerdict};
+
+    /// Channel-keyed publish streams carry this bit
+    /// (`MeshNode::publish_stream_id`); during a call the caller's only ones
+    /// are the call's request stream.
+    const CHANNEL_STREAM_BIT: u64 = 1 << 48;
+
+    #[derive(Default)]
+    pub struct UploadWindow {
+        refuse_left: AtomicUsize,
+        refused: AtomicUsize,
+        lose: AtomicBool,
+        lost: AtomicUsize,
+    }
+
+    impl UploadWindow {
+        pub fn install(node: &MeshNode) -> Arc<Self> {
+            let window = Arc::new(Self::default());
+            let hook: StreamDeliverHook = {
+                let window = Arc::clone(&window);
+                Arc::new(move |stream_id, _, _| {
+                    let verdict = window.verdict(stream_id);
+                    Box::pin(async move { verdict })
+                })
+            };
+            node.set_stream_deliver_hook_for_test(Some(hook));
+            window
+        }
+
+        fn verdict(&self, stream_id: u64) -> StreamDeliverVerdict {
+            if stream_id & CHANNEL_STREAM_BIT == 0 {
+                return StreamDeliverVerdict::Deliver;
+            }
+            let refuse = self
+                .refuse_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if refuse {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                StreamDeliverVerdict::Refuse
+            } else if self.lose.load(Ordering::SeqCst) {
+                self.lost.fetch_add(1, Ordering::SeqCst);
+                StreamDeliverVerdict::Lose
+            } else {
+                StreamDeliverVerdict::Deliver
+            }
+        }
+
+        /// Refuse the next `n` upload frames as backpressure.
+        pub fn refuse_next(&self, n: usize) {
+            self.refuse_left.store(n, Ordering::SeqCst);
+        }
+
+        pub fn refused(&self) -> usize {
+            self.refused.load(Ordering::SeqCst)
+        }
+
+        /// Lose every upload frame's first transmission while `on`.
+        pub fn lose(&self, on: bool) {
+            self.lose.store(on, Ordering::SeqCst);
+        }
+
+        pub fn lost(&self) -> usize {
+            self.lost.load(Ordering::SeqCst)
+        }
+    }
+}
+
+/// #1511 — every upload frame of a client-streaming call (the opening
+/// REQUEST, a REQUEST_CHUNK and the REQUEST_END) waits out a refusal for a
+/// full window, and the server still gets the whole upload in order. Pre-fix
+/// the first refusal was the call's error:
+/// `Transport(Connection("publish: stream … backpressured"))`.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn upload_frames_wait_out_a_full_window() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let _serve = server
+        .serve_rpc_client_stream(
+            "collect",
+            Arc::new(CollectingHandler { seen: seen.clone() }),
+        )
+        .expect("serve_rpc_client_stream");
+    let window = upload_window::UploadWindow::install(&caller);
+    let mut call = caller
+        .call_client_stream(server.node_id(), "collect", CallOptions::default())
+        .await
+        .expect("call_client_stream");
+
+    window.refuse_next(3);
+    call.send(Bytes::from(vec![0u8]))
+        .await
+        .expect("the opening REQUEST waits out the full window");
+    window.refuse_next(3);
+    call.send(Bytes::from(vec![1u8]))
+        .await
+        .expect("a REQUEST_CHUNK waits out the full window");
+    for i in 2..10u8 {
+        call.send(Bytes::from(vec![i])).await.expect("send");
+    }
+    window.refuse_next(3);
+    let reply = tokio::time::timeout(Duration::from_secs(10), call.finish())
+        .await
+        .expect("finish")
+        .expect("the REQUEST_END waits out the full window");
+    assert_eq!(window.refused(), 9, "every frame under test was refused");
+    assert_eq!(u64::from_le_bytes(reply.body[..8].try_into().unwrap()), 10);
+    let bodies: Vec<u8> = seen.lock().iter().map(|b| b[0]).collect();
+    assert_eq!(bodies, (0..10).collect::<Vec<u8>>());
+}
+
+/// #1511 — the CI shape: an upload that outruns the server's acknowledgements
+/// fills the real retransmit window (every first transmission lost, so no
+/// slot frees until a retransmission is acknowledged), and the send that
+/// meets the full window waits for it to refill instead of failing. The
+/// server gets every chunk once, in order.
+#[cfg(feature = "fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_waits_for_a_real_full_retransmit_window_to_refill() {
+    // The retransmit window holds 128 packets (64 KiB / 512 B); twice that
+    // is sure to meet it full.
+    const CHUNKS: u32 = 300;
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let _serve = server
+        .serve_rpc_client_stream(
+            "collect",
+            Arc::new(CollectingHandler { seen: seen.clone() }),
+        )
+        .expect("serve_rpc_client_stream");
+    let window = upload_window::UploadWindow::install(&caller);
+    let mut call = caller
+        .call_client_stream(server.node_id(), "collect", CallOptions::default())
+        .await
+        .expect("call_client_stream");
+    call.send(Bytes::copy_from_slice(&0u32.to_le_bytes()))
+        .await
+        .expect("open");
+
+    window.lose(true);
+    let sent = Arc::new(AtomicUsize::new(1));
+    let upload = {
+        let sent = sent.clone();
+        tokio::spawn(async move {
+            for i in 1..CHUNKS {
+                call.send(Bytes::copy_from_slice(&i.to_le_bytes())).await?;
+                sent.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok::<_, RpcError>(call)
+        })
+    };
+    // Lose until the window is full (or the upload has failed on it).
+    assert!(
+        wait_until(
+            || window.lost() >= 128 || upload.is_finished(),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the upload never filled the window",
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    window.lose(false);
+    let call = tokio::time::timeout(Duration::from_secs(20), upload)
+        .await
+        .expect("the upload resumes once the window refills")
+        .expect("upload task")
+        .unwrap_or_else(|e| {
+            panic!(
+                "a send failed after {} chunks: {e:?}",
+                sent.load(Ordering::SeqCst)
+            )
+        });
+    let reply = tokio::time::timeout(Duration::from_secs(20), call.finish())
+        .await
+        .expect("finish")
+        .expect("finish");
+    assert_eq!(
+        u64::from_le_bytes(reply.body[..8].try_into().unwrap()),
+        u64::from(CHUNKS)
+    );
+    let got: Vec<u32> = seen
+        .lock()
+        .iter()
+        .map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()))
+        .collect();
+    assert_eq!(got, (0..CHUNKS).collect::<Vec<u32>>());
+}
+
+/// #1511 — the window wait is bounded by the call's deadline: a send that
+/// meets a window that never refills fails with `RpcError::Timeout` at the
+/// deadline, not the backpressure, and not a hang.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn the_deadline_bounds_an_upload_waiting_for_the_window() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_client_stream("ignore", Arc::new(IgnoreEverythingHandler))
+        .expect("serve_rpc_client_stream");
+    let window = upload_window::UploadWindow::install(&caller);
+    let mut call = caller
+        .call_client_stream(
+            server.node_id(),
+            "ignore",
+            CallOptions {
+                deadline: Some(std::time::Instant::now() + Duration::from_millis(400)),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_client_stream");
+    call.send(Bytes::from_static(b"a")).await.expect("send a");
+    window.refuse_next(usize::MAX);
+    let err = tokio::time::timeout(Duration::from_secs(5), call.send(Bytes::from_static(b"b")))
+        .await
+        .expect("the deadline bounds the wait")
+        .expect_err("the window never refills");
+    assert!(matches!(err, RpcError::Timeout { .. }), "got {err:?}");
+    assert!(window.refused() > 1, "the send retried before the deadline");
+}
+
+/// #1511 — the window wait ends with the call: a server terminal that lands
+/// while a send waits for the window refuses the send with that terminal.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn a_remote_terminal_ends_an_upload_waiting_for_the_window() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_client_stream("reject", Arc::new(RejectLaterHandler))
+        .expect("serve_rpc_client_stream");
+    let window = upload_window::UploadWindow::install(&caller);
+    let mut call = caller
+        .call_client_stream(server.node_id(), "reject", CallOptions::default())
+        .await
+        .expect("call_client_stream");
+    call.send(Bytes::from_static(b"a")).await.expect("send a");
+    window.refuse_next(usize::MAX);
+    let refused = tokio::time::timeout(Duration::from_secs(5), call.send(Bytes::from_static(b"b")))
+        .await
+        .expect("a send must not outlive the call's terminal")
+        .expect_err("the call is over");
+    assert!(
+        matches!(&refused, RpcError::ServerError { message, .. } if message == "no thanks"),
+        "the send reports the call's own terminal, got {refused:?}",
+    );
+    let terminal = call.finish().await.expect_err("the terminal");
+    assert!(
+        matches!(&terminal, RpcError::ServerError { message, .. } if message == "no thanks"),
+        "finish still returns the terminal, got {terminal:?}",
+    );
+}
+
+/// #1511 + RPC-03 — the window wait is cancel-safe: a send dropped while it
+/// waits sends nothing and gives its credit back. The call's only credit
+/// carries the retry, and the server sees the chunk once.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn a_send_dropped_while_waiting_for_the_window_keeps_its_credit() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let _serve = server
+        .serve_rpc_client_stream(
+            "collect",
+            Arc::new(CollectingHandler { seen: seen.clone() }),
+        )
+        .expect("serve_rpc_client_stream");
+    let window = upload_window::UploadWindow::install(&caller);
+    let mut call = caller
+        .call_client_stream(
+            server.node_id(),
+            "collect",
+            CallOptions {
+                request_window_initial: Some(1),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_client_stream");
+    window.refuse_next(usize::MAX);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            call.send(Bytes::from_static(b"a"))
+        )
+        .await
+        .is_err(),
+        "the send waits for the window, and is dropped mid-wait",
+    );
+    assert!(
+        window.refused() > 1,
+        "the send retried before it was dropped"
+    );
+    window.refuse_next(0);
+    tokio::time::timeout(Duration::from_secs(5), call.send(Bytes::from_static(b"a")))
+        .await
+        .expect("the dropped send must not have spent the only credit")
+        .expect("retry");
+    call.finish().await.expect("finish");
+    assert_eq!(*seen.lock(), vec![Bytes::from_static(b"a")]);
+}

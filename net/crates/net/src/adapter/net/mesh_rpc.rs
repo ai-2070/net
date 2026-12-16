@@ -2673,6 +2673,10 @@ impl Drop for RpcStream {
 /// `request_channel_hash` and `request_stream_id` (cached on
 /// `ClientStreamCallRaw`) so the per-chunk client-stream send path
 /// doesn't re-run `ChannelId::new` + xxh3 on every chunk.
+///
+/// A full request-stream window is waited out (see
+/// [`publish_upload_frame`]).
+#[allow(clippy::too_many_arguments)]
 async fn publish_request_chunk(
     mesh: &Arc<MeshNode>,
     target: u64,
@@ -2680,22 +2684,129 @@ async fn publish_request_chunk(
     request_stream_id: u64,
     self_origin: u64,
     chunk: &RpcRequestChunkPayload,
-) -> Result<(), RpcError> {
+    call: UploadCall<'_>,
+) -> Result<UploadPublish, RpcError> {
     let meta = EventMeta::new(DISPATCH_RPC_REQUEST_CHUNK, 0, self_origin, chunk.call_id, 0);
     let mut buf = Vec::with_capacity(EVENT_META_SIZE + RPC_ROUTE_V1_SIZE + chunk.encoded_len());
     buf.extend_from_slice(&meta.to_bytes());
     encode_rpc_route(&mut buf, request_channel_hash);
     chunk.encode_into(&mut buf);
     let payload = Bytes::from(buf);
-    mesh.publish_to_peer(
+    publish_upload_frame(
+        mesh,
         target,
         request_channel_hash,
         request_stream_id,
-        /* reliable */ true,
-        std::slice::from_ref(&payload),
+        &payload,
+        call,
     )
     .await
-    .map_err(RpcError::Transport)
+}
+
+/// The call an upload frame belongs to, as far as waiting out a full
+/// request-stream window needs it: what ends the wait.
+#[derive(Clone, Copy)]
+struct UploadCall<'a> {
+    /// The call's terminal, as the upload half sees it.
+    terminal: &'a StreamSendTerminal,
+    /// The call's deadline in Unix nanoseconds; 0 when it has none.
+    deadline_ns: u64,
+    /// When the call started, for `RpcError::Timeout::elapsed_ms`.
+    started: Instant,
+}
+
+/// How an upload frame's publish ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadPublish {
+    /// The frame is on the wire.
+    Sent,
+    /// The call got its terminal while the frame waited for the window, so
+    /// nothing was sent: the server's call is gone and the frame has no one
+    /// to go to.
+    CallEnded,
+}
+
+/// How long until `deadline_ns` (Unix nanoseconds) passes: `None` when the
+/// call has no deadline, zero once it has passed.
+fn time_to_unix_deadline(deadline_ns: u64) -> Option<std::time::Duration> {
+    if deadline_ns == 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some(std::time::Duration::from_nanos(
+        deadline_ns.saturating_sub(now),
+    ))
+}
+
+/// Publish one caller-to-server upload frame of a client-streaming or duplex
+/// call — the initial REQUEST, a REQUEST_CHUNK, or the REQUEST_END — waiting
+/// out a full request-stream window instead of failing on it.
+///
+/// A reliable publish is refused as backpressure when the stream's
+/// retransmit window or send credit is full (RPC-06, #1511): it used to
+/// evict the oldest unacknowledged packet instead. The refusal sends
+/// nothing, and the window refills as the server acknowledges, so the frame
+/// is retried with the reply path's backoff
+/// ([`publish_stream_chunk_to_caller`]) rather than handed to the caller as
+/// a transport error mid-upload. Without the wait, an upload that outran the
+/// server's acknowledgements — a thousand chunks on a loaded host — failed
+/// on a window that was about to refill.
+///
+/// The wait ends when the frame is sent; when the call gets its terminal
+/// ([`UploadPublish::CallEnded`], nothing sent); at the call's deadline
+/// (`RpcError::Timeout`); or after [`STREAM_CHUNK_WINDOW_WAIT`], when the
+/// backpressure is returned as it was. Any other failure is returned at
+/// once. Nothing is held across the wait but the frame itself, so dropping
+/// the future mid-wait sends nothing — the caller's credit permit, if any,
+/// drops with it and is given back (RPC-03).
+async fn publish_upload_frame(
+    mesh: &MeshNode,
+    target: u64,
+    request_channel_hash: ChannelHash,
+    request_stream_id: u64,
+    payload: &Bytes,
+    call: UploadCall<'_>,
+) -> Result<UploadPublish, RpcError> {
+    const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
+    let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+    let mut backoff = std::time::Duration::from_millis(1);
+    loop {
+        let refused = match mesh
+            .publish_to_peer(
+                target,
+                request_channel_hash,
+                request_stream_id,
+                /* reliable */ true,
+                std::slice::from_ref(payload),
+            )
+            .await
+        {
+            Ok(()) => return Ok(UploadPublish::Sent),
+            Err(e) if super::mesh::is_publish_backpressure(&e) => e,
+            Err(e) => return Err(RpcError::Transport(e)),
+        };
+        if call.terminal.get().is_some() {
+            return Ok(UploadPublish::CallEnded);
+        }
+        let mut nap = backoff;
+        if let Some(left) = time_to_unix_deadline(call.deadline_ns) {
+            if left.is_zero() {
+                return Err(RpcError::Timeout {
+                    elapsed_ms: call.started.elapsed().as_millis() as u64,
+                });
+            }
+            nap = nap.min(left);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= give_up {
+            return Err(RpcError::Transport(refused));
+        }
+        tokio::time::sleep(nap.min(give_up - now)).await;
+        backoff = (backoff * 2).min(BACKOFF_CAP);
+    }
 }
 
 /// Why an upload `send` is refused once its call has a terminal (RPC-02).
@@ -2711,6 +2822,19 @@ fn send_after_terminal_error(resp: &RpcResponsePayload, elapsed_ms: u64) -> RpcE
         };
     }
     classify_stream_terminal(resp.clone(), elapsed_ms)
+}
+
+/// A `send` whose frame waited for the window while the call got its
+/// terminal ([`UploadPublish::CallEnded`]): refused with that terminal, as
+/// [`acquire_send_credit`] refuses a send that arrives after it.
+fn upload_call_ended(call: UploadCall<'_>) -> RpcError {
+    let elapsed_ms = call.started.elapsed().as_millis() as u64;
+    match call.terminal.get() {
+        Some(resp) => send_after_terminal_error(resp, elapsed_ms),
+        // `CallEnded` is reported only once the terminal is latched, and a
+        // latch is never cleared.
+        None => RpcError::Cancelled,
+    }
 }
 
 /// The upload gate in front of every client-streaming / duplex `send`:
@@ -2736,12 +2860,7 @@ async fn acquire_send_credit(
         return Ok(None);
     };
     let acquire = Arc::clone(sem).acquire_owned();
-    let acquired = if deadline_ns > 0 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let remaining = std::time::Duration::from_nanos(deadline_ns.saturating_sub(now));
+    let acquired = if let Some(remaining) = time_to_unix_deadline(deadline_ns) {
         match tokio::time::timeout(remaining, acquire).await {
             Ok(acquired) => acquired,
             Err(_elapsed) => {
@@ -2917,6 +3036,10 @@ impl ClientStreamCallRaw {
     /// wakes with it. The wait is also bounded by [`CallOptions::deadline`]
     /// (`RpcError::Timeout`). [`Self::finish`] still returns the terminal.
     ///
+    /// A `send` that meets a full request-stream window — the transport's
+    /// backpressure, separate from flow-control credit — waits for it to
+    /// refill, under the same bounds, for at most 30 seconds.
+    ///
     /// A failed `send` spends no credit, so it can be retried.
     pub async fn send(&mut self, body: Bytes) -> Result<(), RpcError> {
         match self.state {
@@ -2963,7 +3086,9 @@ impl ClientStreamCallRaw {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
+                if self.publish_initial_request(&req).await? == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
                 relay.sent(&self.mesh);
                 self.initial_headers.clear();
                 self.state = ClientStreamState::Sending;
@@ -2975,15 +3100,19 @@ impl ClientStreamCallRaw {
                     headers: vec![],
                     body: body.clone(),
                 };
-                publish_request_chunk(
+                let published = publish_request_chunk(
                     &self.mesh,
                     self.target_node_id,
                     self.request_channel_hash,
                     self.request_stream_id,
                     self.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
                 .await?;
+                if published == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
             }
             ClientStreamState::Finishing | ClientStreamState::Done => unreachable!(),
         }
@@ -3032,8 +3161,15 @@ impl ClientStreamCallRaw {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
-                relay.sent(&self.mesh);
+                // A terminal that lands while the opening waits for the
+                // window ends the call unopened: read it below.
+                let published = self
+                    .publish_initial_request(&req)
+                    .await
+                    .inspect_err(|e| self.latch_upload_timeout(e))?;
+                if published == UploadPublish::Sent {
+                    relay.sent(&self.mesh);
+                }
             }
             // The terminal is already here: the server's call is gone, so
             // there is no upload left to end. Read it below.
@@ -3045,6 +3181,8 @@ impl ClientStreamCallRaw {
                     headers: vec![],
                     body: Bytes::new(),
                 };
+                // `CallEnded`: the terminal landed while the END waited for
+                // the window. Read it below, as above.
                 publish_request_chunk(
                     &self.mesh,
                     self.target_node_id,
@@ -3052,8 +3190,10 @@ impl ClientStreamCallRaw {
                     self.request_stream_id,
                     self.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
-                .await?;
+                .await
+                .inspect_err(|e| self.latch_upload_timeout(e))?;
             }
             ClientStreamState::Finishing | ClientStreamState::Done => {
                 return Err(RpcError::Codec {
@@ -3148,7 +3288,29 @@ impl ClientStreamCallRaw {
         })
     }
 
-    async fn publish_initial_request(&self, req: &RpcRequestPayload) -> Result<(), RpcError> {
+    /// What ends this call's upload-frame window wait.
+    fn upload_call(&self) -> UploadCall<'_> {
+        UploadCall {
+            terminal: &self.send_terminal,
+            deadline_ns: self.deadline_ns,
+            started: self.started,
+        }
+    }
+
+    /// `finish`'s own deadline expiry latches the observer's timeout class;
+    /// one met while its upload frame waited for the window does too.
+    fn latch_upload_timeout(&self, err: &RpcError) {
+        if matches!(err, RpcError::Timeout { .. }) {
+            self.observer.latch_timeout();
+        }
+    }
+
+    /// The initial REQUEST, waiting out a full window
+    /// ([`publish_upload_frame`]).
+    async fn publish_initial_request(
+        &self,
+        req: &RpcRequestPayload,
+    ) -> Result<UploadPublish, RpcError> {
         let meta = EventMeta::new(DISPATCH_RPC_REQUEST, 0, self.self_origin, self.call_id, 0);
         let mut buf = Vec::with_capacity(EVENT_META_SIZE + RPC_ROUTE_V1_SIZE + req.encoded_len());
         buf.extend_from_slice(&meta.to_bytes());
@@ -3157,16 +3319,15 @@ impl ClientStreamCallRaw {
         let payload = Bytes::from(buf);
         // PERF_AUDIT §3.10 — use the cached hash + stream_id from
         // construction; no per-publish `ChannelId::new` + xxh3.
-        self.mesh
-            .publish_to_peer(
-                self.target_node_id,
-                self.request_channel_hash,
-                self.request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(&payload),
-            )
-            .await
-            .map_err(RpcError::Transport)
+        publish_upload_frame(
+            &self.mesh,
+            self.target_node_id,
+            self.request_channel_hash,
+            self.request_stream_id,
+            &payload,
+            self.upload_call(),
+        )
+        .await
     }
 }
 
@@ -3344,7 +3505,9 @@ impl DuplexSink {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
+                if self.publish_initial_request(&req).await? == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
                 relay.sent(&self.inner.mesh);
                 self.initial_headers.clear();
                 self.inner.initial_sent.store(true, Ordering::SeqCst);
@@ -3357,15 +3520,19 @@ impl DuplexSink {
                     headers: vec![],
                     body: body.clone(),
                 };
-                publish_request_chunk(
+                let published = publish_request_chunk(
                     &self.inner.mesh,
                     self.inner.target_node_id,
                     self.inner.request_channel_hash,
                     self.inner.request_stream_id,
                     self.inner.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
                 .await?;
+                if published == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
             }
             ClientStreamState::Finishing | ClientStreamState::Done => unreachable!(),
         }
@@ -3416,9 +3583,12 @@ impl DuplexSink {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
-                relay.sent(&self.inner.mesh);
-                self.inner.initial_sent.store(true, Ordering::SeqCst);
+                // A terminal that lands while the opening waits for the
+                // window ends the call unopened, as the check above does.
+                if self.publish_initial_request(&req).await? == UploadPublish::Sent {
+                    relay.sent(&self.inner.mesh);
+                    self.inner.initial_sent.store(true, Ordering::SeqCst);
+                }
             }
             ClientStreamState::Sending => {
                 let chunk = RpcRequestChunkPayload {
@@ -3427,6 +3597,8 @@ impl DuplexSink {
                     headers: vec![],
                     body: Bytes::new(),
                 };
+                // `CallEnded`: the terminal landed while the END waited for
+                // the window, so there is no upload left to end — as above.
                 publish_request_chunk(
                     &self.inner.mesh,
                     self.inner.target_node_id,
@@ -3434,6 +3606,7 @@ impl DuplexSink {
                     self.inner.request_stream_id,
                     self.inner.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
                 .await?;
             }
@@ -3459,7 +3632,21 @@ impl DuplexSink {
         self.credit_sem.is_some()
     }
 
-    async fn publish_initial_request(&self, req: &RpcRequestPayload) -> Result<(), RpcError> {
+    /// What ends this call's upload-frame window wait.
+    fn upload_call(&self) -> UploadCall<'_> {
+        UploadCall {
+            terminal: &self.inner.send_terminal,
+            deadline_ns: self.deadline_ns,
+            started: self.inner.observer.started,
+        }
+    }
+
+    /// The initial REQUEST, waiting out a full window
+    /// ([`publish_upload_frame`]).
+    async fn publish_initial_request(
+        &self,
+        req: &RpcRequestPayload,
+    ) -> Result<UploadPublish, RpcError> {
         let meta = EventMeta::new(
             DISPATCH_RPC_REQUEST,
             0,
@@ -3474,17 +3661,15 @@ impl DuplexSink {
         let payload = Bytes::from(buf);
         // PERF_AUDIT §3.10 — cached hash + stream_id from the
         // inner `ClientStreamCallRaw`.
-        self.inner
-            .mesh
-            .publish_to_peer(
-                self.inner.target_node_id,
-                self.inner.request_channel_hash,
-                self.inner.request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(&payload),
-            )
-            .await
-            .map_err(RpcError::Transport)
+        publish_upload_frame(
+            &self.inner.mesh,
+            self.inner.target_node_id,
+            self.inner.request_channel_hash,
+            self.inner.request_stream_id,
+            &payload,
+            self.upload_call(),
+        )
+        .await
     }
 }
 
