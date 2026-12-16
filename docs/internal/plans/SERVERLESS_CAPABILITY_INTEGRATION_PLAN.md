@@ -19,18 +19,39 @@ HTTP/authentication dependencies are gated below, not silently selected here.
 
 ## Status
 
-**Draft — not started; not implementation-ready at the authority boundary.**
-Source baseline: `master` at
-`49118b9d43a928aa40492a0320a02f134d28aaf7`, read in
-`C:/Users/chief/Desktop/github/net`. The checkout was clean before creating this
-file. Existing APIs were inspected; no runtime, package or cloud tests were run
-for this plan.
+**Draft — G1 proposed 2026-12-16 (§3), awaiting owner approval. Not
+implementation-ready: G2–G5 remain open.**
 
-The product contract below comes from the serverless discussion recorded in the
-WebRTC worktree's `BROWSER_NATIVE_WEBRTC_TRANSPORT_PLAN.md`. That worktree and
-this checkout are different histories. No unmerged WebRTC/browser symbol or
-review closure is assumed present here. Rebase and re-read the implementation
-base before dispatch; do not transplant historical HOLDs as current defects.
+**Baseline refreshed 2026-12-16** to `master` at
+`524f99349a0868a89ab13d5ce83f029f2a7dc1df`, read in the clean `serverless`
+worktree (`C:/Users/chief/orca/workspaces/net/serverless`). That is 3,464
+commits after the original draft's baseline (`49118b9d4`, read in
+`C:/Users/chief/Desktop/github/net`). Every citation below was re-read at the
+new head; the original draft's line numbers no longer hold. Source was read
+only: no Cargo build, package or cloud test was run for this revision.
+
+Changes since the original baseline that bear on this plan:
+
+- **The WebRTC plan has merged.** Its §Follow-on: serverless capability
+  providers and callers, the source of the product contract below, is present
+  at this head (`docs/internal/plans/BROWSER_NATIVE_WEBRTC_TRANSPORT_PLAN.md:3177`).
+  The original caveat that the two were different histories no longer applies.
+  Still do not transplant historical HOLDs as current defects.
+- **Org-protected streaming now exists in the SDK**: `call_streaming`,
+  `call_client_stream`, `call_duplex` (`sdk/src/org/call.rs:733–914`) and
+  `serve_org_streaming` / `serve_org_streaming_bytes`
+  (`sdk/src/org/serve.rs:265–315`). The streaming deferral below is updated:
+  streaming now waits only for a named consumer; the core support it was
+  waiting on has landed.
+- **Selection gained an advisory sensed order.** `OrgClient` still selects
+  deterministically by lowest provider `EntityId`, but sensing can reorder
+  candidates, and a call deadline becomes a selection input
+  (`sdk/src/org/call.rs:13`, `:526–544`). See §5.
+- **The leaf crate carries a byte-identical, wasm32-clean port of org proof
+  minting and admission** (`leaf/src/org/mod.rs:1–12`). It is relevant only to
+  the deferred non-custodial variant (§3, Phase 2).
+- **`OrgClient::bind_node` is now `#[doc(hidden)]`**; the public entry point is
+  `Mesh::org(credentials)` (`sdk/src/org/client.rs:1209`, `:1328`).
 
 This is a **separate capability-integration plan**, not another WebRTC stage.
 It does not reopen the browser/game-store milestone, packaged anchor, Docker,
@@ -93,22 +114,30 @@ Serverless caller -> authenticated HTTPS -> adapter -> authorized selection
 ## Context — what can be reused, and what cannot be assumed
 
 Paths in this table are relative to `net/crates/net/`; citations refer to the
-pinned baseline, not the WebRTC worktree.
+refreshed baseline (`524f99349`).
 
 | Existing surface | Verified source | Implication |
 |---|---|---|
-| Org-scoped caller facade | `sdk/src/org/call.rs:151–179`, `OrgClient::call(service, request)` | Existing caller verb resolves internally; it has no explicit provider-organization argument at this facade entry point. A new `organization + capability` selector must actually constrain the candidate pool, not merely appear in HTTP JSON. |
-| Private discovery and exact request proof | `sdk/src/org/call.rs:19–43,84–129` | Reuse the authorized discovery/admission pipeline. Same-org and granted audiences differ; a routing preference must not widen either. The facade documents no second attempt. |
-| Identity-bound org client | `sdk/src/org/client.rs:1133–1160` | `OrgClient::bind_node` requires configured node identity, installed org authority and membership matching that node. It cannot simply accept an HTTP caller's certificate and operate as that caller. |
-| Protected provider registration | `sdk/src/org/serve.rs:10–39,166–217` | `serve_org`/`serve_org_bytes` combine protected serving with private discovery; provider policy is applied after proof admission. Reuse them where the approved representation permits. |
-| Verified caller projection | `sdk/src/org/serve.rs:77–109,333–346` | `OrgCaller` comes from admitted facts, not a caller-supplied `peer` field. Transporting it over HTTPS requires a separately authenticated, request-bound delivery. |
-| Existing TS SDK package | `sdk-ts/package.json:38–49` | It depends on native `@net-mesh/core`; importing it wholesale does not meet the lightweight serverless boundary. |
+| Org-scoped caller facade | `sdk/src/org/call.rs:481–513`, `OrgClient::call(service, request)` / `call_bytes` | Existing caller verb resolves internally; it has no explicit provider-organization argument at this facade entry point. A new `organization + capability` selector must actually constrain the candidate pool, not merely appear in HTTP JSON. |
+| Private discovery, selection and exact request proof | `sdk/src/org/call.rs:1–17` (pipeline), `:1482–1500` (`select_candidate`) | Reuse the authorized discovery/admission pipeline. Same-org and granted audiences differ; a routing preference must not widen either. The facade documents no second attempt. Protected RPC is **direct-session-only**: selection takes the first authorized candidate that has a live direct session. |
+| Identity-bound org client | `sdk/src/org/client.rs:1209–1240` (`bind_node`, now `#[doc(hidden)]`), `:1328` (`Mesh::org`) | Binding requires a configured persistent identity, an installed node authority whose owner org matches, and a membership naming that node's entity. It cannot simply accept an HTTP caller's certificate and operate as that caller. |
+| One dispatcher grant per credential set | `sdk/src/org/credentials.rs:44–49`; `DispatcherScope::{Exact, Any}` at `src/adapter/net/behavior/org_grant.rs:210–216` | An `OrgClient` acts under exactly one dispatcher grant, scoped to one capability or to all. Bears on how narrowly a deployment's outbound authority can be scoped (§3). |
+| Admission binds the proof to the channel peer | `src/adapter/net/behavior/org_admission.rs:31` (step 5), `:141–142` (`MemberBindingMismatch`), `:388–391` (`authenticated_caller`) | A proof carried over a session whose peer is not the proof's signer is refused as relayed. This is the fact §3 is built around. |
+| The call binding names the exact callee and call id | `src/adapter/net/behavior/org_call.rs:14–23` | A caller cannot sign before the provider is selected. Rules out "function signs once, adapter picks the provider". |
+| Protected provider registration | `sdk/src/org/serve.rs:193–255` (`serve_org`, `serve_org_bytes`) | `serve_org`/`serve_org_bytes` combine protected serving with private discovery; provider policy is applied after proof admission. Under the G1 proposal the adapter uses `serve_org_bytes` unchanged. |
+| Verified caller projection | `sdk/src/org/serve.rs:94–124` (`OrgCaller`) | `OrgCaller` carries caller entity, acting org, provider org, provider and capability, all projected from admitted facts; it does not carry the raw proof. Transporting it over HTTPS requires a separately authenticated, request-bound delivery. |
+| Node provisioning and issuance | `sdk/src/org/provision.rs:1–19`; `cli/src/commands/org.rs:54–128` | `net node adopt` writes a node's authority files; `net org issue-cert`, `grant-dispatcher`, `grant-capability`, `remove`, `revoke-grant` and `issue-floors` already cover issuing and revoking everything a deployment identity needs. |
+| Multiple org nodes in one process | `sdk/src/org/tests_live.rs:58` (`bring_up_all`), `:251` (`provisioned_mesh`) | The live org tests already run several provisioned meshes with distinct identities in one process. The capacity of one adapter process is unmeasured. |
+| Existing TS SDK package | `sdk-ts/package.json:57`, `:60` | It still depends on native `@net-mesh/core`; importing it wholesale does not meet the lightweight serverless boundary. |
+| Delegation chains | `sdk/src/delegation.rs:1–30` | `DelegationChain` is a `TokenChain` for *attribution* on channels. Org admission does not read it, so it cannot carry org invocation authority without a core change. |
+| Credential-forwarding doctrine | `docs/internal/plans/MCP_CREDENTIAL_FORWARDING_PLAN.md` (Preference order) | "Provider-held credentials > Net delegation/identity > forwarded credentials." The G1 proposal sits at the first rung. |
+| HTTP stack already in the graph | `sdk/Cargo.toml:79–157` (axum 0.8, hyper 1, hyper-rustls), gated by `rtc-bootstrap` (`:242–256`); `payments/Cargo.toml:81` (reqwest 0.13, `http-facilitator`) | Reuse these crate versions in the adapter so the lockfile gains no second copy. Do **not** enable `rtc-bootstrap` to get axum: it pulls in the WebRTC stack. |
 | Adapter precedent | `adapters/mcp/`, its dependency-boundary test; repository `AGENTS.md` | Prefer public SDK composition. If a necessary seam is absent, add a reviewed narrow SDK seam rather than reaching into private core modules. |
 
-No serverless-named source/package was found in this checkout during the
-inventory. That is not proof that every reusable HTTP/auth helper is absent.
-Stage 0 must inventory suitable existing transport and credential dependencies
-before adding another one.
+No serverless package or adapter exists at this head. The only
+serverless-named source is the leaf's `ControlPlane` boundary
+(`leaf/src/control_plane.rs:8–28`), which belongs to the separate deferred
+browser-anchor replacement, not to this plan.
 
 ## Design decisions
 
@@ -150,7 +179,7 @@ registration/operator configuration. Scope permitted destinations and block
 unintended metadata/private-network access; support private targets only through
 explicit configuration, not caller-chosen URL forwarding.
 
-### 3. Authority and provider representation are a pre-code gate
+### 3. Authority and provider representation — the G1 gate and its proposal
 
 **G1 — choose and prove the authority model before implementing the bridge.**
 The current SDK binds org credentials to an actual node identity. There is no
@@ -183,6 +212,105 @@ prove that an arbitrary client is the adapter. The endpoint must not provide a
 public bypass around Net admission. Runtime delivery authentication and the
 provider's own business policy remain separate checks.
 
+#### G1 proposal (2026-12-16) — awaiting owner approval
+
+**What the current source forces.** Three facts at the refreshed baseline
+decide the shape:
+
+1. **A proof cannot be carried by a node other than its signer.** Admission
+   step 5 is "TOFU member binding (proof caller == channel peer)"
+   (`src/adapter/net/behavior/org_admission.rs:31`). A mismatch is
+   `AdmissionDenied::MemberBindingMismatch`, documented as "a relayed or
+   transplanted proof" (`:141–142`). The engine reads the peer from the
+   session (`AdmissionContext::authenticated_caller`, `:388–391`), not from the
+   proof.
+2. **The proof names the exact callee and call id.** The `net-org-call-v1`
+   transcript covers acting org, caller, provider org, exact callee, call id,
+   capability, expiry and the request digest
+   (`src/adapter/net/behavior/org_call.rs:14–23`). Nothing can be signed
+   before the provider is selected.
+3. **Protected RPC is direct-session-only.** Selection takes the first
+   authorized candidate with a live direct session
+   (`sdk/src/org/call.rs:1482–1500`). Whatever node holds the authority must
+   also hold the session.
+
+So today's admission engine refuses, by design, an HTTPS adapter that
+forwards function-signed proofs, and a function scaled to zero cannot be a
+channel peer. Whatever signs a call must be a live mesh node.
+
+**Proposal: custodial per-deployment identities hosted by the adapter.**
+Each registered deployment is a real org member with its own persistent
+entity identity. The adapter holds that identity's key and runs one mesh
+node per hosted deployment. The function never holds a mesh key, and no
+identity is minted per invocation.
+
+| G1 question | Answer under this proposal |
+|---|---|
+| Who owns each mesh provider identity and signing key; who may register it | The adapter operator holds each deployment's entity key at rest in the adapter's state directory: one authority directory per deployment, the same files `net node adopt` writes (`sdk/src/org/provision.rs:1–19`). Registration is the existing issuance ceremony run by an org-authority holder: `net node adopt`, then `net org issue-cert` and `net org grant-dispatcher` for that identity, plus the provider org's `grant-capability` for cross-org use (`cli/src/commands/org.rs:54–128`). A function cannot register itself, and no unauthenticated HTTP request registers anything. |
+| How a function authenticates its workload identity without an org root | Through a per-deployment workload credential that is not an org credential and cannot mint one. v1 proposal: an ed25519 workload key generated for the deployment, its private half in the platform secret store, its public half registered at the adapter against exactly one deployment identity. Each request to the adapter is signed over the body digest, deployment id, deadline, nonce and timestamp. It authorizes one thing: "use deployment D's org credentials, within D's grants". Platform-native identity (IAM, OIDC) is a G2 follow-on. |
+| What the provider verifies cryptographically, and what is adapter-attested | The provider's admission engine verifies D's membership, dispatcher grant, any cross-org grant and the call binding, all unchanged; the binding is signed with D's key, which the adapter holds. That the request came from deployment D's code is **adapter-attested** through the workload-credential check, not a function signature. Audit records and docs must say "deployment D, custodied by adapter G", never "signed by the function". |
+| Two deployments of one capability selectable without fabricated NodeIds | Each deployment is its own entity and its own node, so two deployments are two real candidates and existing selection chooses between them. No per-instance identity, no overwritten handler, no hidden balancer. |
+| Same-org and cross-org constraints | Unchanged. D's dispatcher grant (`DispatcherScope::Exact` or `Any`) bounds what D may invoke; cross-org calls additionally need the provider org's capability grant with INVOKE. Membership alone never executes. |
+| Revocation, rotation, freshness, replay, adapter restart | Revoke D through the existing paths (`net org remove`, `issue-floors`, `revoke-grant`). The adapter also disables D's workload key locally, which takes effect at once. Rotating D's mesh key is a re-registration as a new entity; a key-migration path is out of v1. Proof freshness and the replay guard are the existing provider-side admission machinery. The adapter's own replay window for workload-signed requests must survive restart or be bounded by the timestamp window (G3). |
+
+**Provider direction (native → function).** D's node serves the capability
+with `serve_org_bytes` (`sdk/src/org/serve.rs:244–255`), so discovery,
+admission and the provider policy hook run unchanged at the adapter. The
+handler receives the admitted `OrgCaller` (`serve.rs:94–105`) and the request
+bytes. It delivers them to the deployment over HTTPS in an envelope signed by
+an adapter delivery key, binding deployment id, call correlation, request
+digest and deadline. The npm handler wrapper verifies that envelope before
+any application code runs. On Lambda the function is also invocable only
+through IAM-restricted invocation, so bypassing Net admission takes two
+independent failures.
+
+**Caller direction (function → mesh).** The function sends
+`{organization, capability, request, deadline}` signed with its workload key.
+The adapter verifies it, then calls through D's `OrgClient` (`Mesh::org`,
+`sdk/src/org/client.rs:1328`). Selection, proof minting and the no-retry rule
+are the facade's own.
+
+**Function → function** composes the two. When one adapter hosts both
+deployments, D_A's node needs a direct session to D_B's node, like any other
+pair.
+
+**What this costs.**
+
+- **Custody is concentrated.** The adapter holds every hosted deployment's
+  key. A compromised adapter can act as any of them, bounded by their grants
+  and revocable through the org. Narrow grants (`Exact` scope per deployment)
+  are the main limit; one adapter per trust domain is the deployment advice.
+- **One node per deployment.** Every hosted deployment is a separate mesh node
+  with its own sessions. Running several org nodes in one process is what the
+  live org tests already do (`sdk/src/org/tests_live.rs:58`), but no one has
+  measured beyond a handful. Stage 2 must state a supported ceiling.
+- **One dispatcher grant per credential set.** `OrgCredentials` holds a single
+  `OrgDispatcherGrant` (`sdk/src/org/credentials.rs:44–49`). A deployment that
+  calls several capabilities needs either `Any` scope or one credential set,
+  and one `OrgClient`, per capability. G3 decides.
+
+The proposal needs no core, admission, wire or leaf change for v1. It
+therefore triggers no OA-style admission review and changes no CI witness
+floor.
+
+**Rejected for v1.**
+
+| Alternative | Why not |
+|---|---|
+| The adapter calls under its own identity | Every function shares the adapter's authority and providers cannot tell callers apart: the powerful shared adapter credential this section forbids. |
+| The function runs the wasm leaf as its own node, through the adapter | Passes admission unchanged, but needs a new leaf transport other than WebRTC, pays two Noise handshakes per cold start, and covers only the caller direction. A provider scaled to zero still needs a live node. |
+| The function signs its own proofs and the adapter carries them (non-custodial) | Fails admission step 5 today. It needs a new carried-proof admission rule (an org-issued gateway grant, with the gateway bound into the transcript), mirrored in the leaf port, with cross-language vectors and an OA-style review. It also costs two function↔adapter round trips per call, because the proof names the exact callee and call id. Kept as Phase 2. |
+
+**Phase 2 (deferred, separately gated): non-custodial callers.** If an owner
+needs the adapter unable to forge a deployment's calls, the leaf's
+byte-identical wasm port of proof signing and admission
+(`leaf/src/org/mod.rs:1–12`) lets a function mint its own `OrgCallProof`
+without a mesh runtime. The missing piece is the carried-proof admission rule
+above. The same port would let a provider handler re-verify the original
+caller's proof end to end; that also needs the raw proof passed through,
+because `OrgCaller` carries projected facts only. This proposal authorizes
+neither.
+
 ### 4. One org-scoped invocation path in both directions
 
 Full nodes and the adapter reuse authorized candidate resolution. The target
@@ -193,8 +321,11 @@ request; policy changes during resolution must fail or safely re-resolve before
 submission, not retarget an already-submitted call.
 
 The adapter needs an explicit identity/credential binding for each caller under
-G1. Function A invoking B uses A's approved scope. Delegating the original
-requester's authority through A is outside v1 unless separately approved.
+G1. Under the G1 proposal that binding is one verified workload key mapped to
+exactly one hosted deployment identity; a workload key can never select
+another deployment's credentials. Function A invoking B uses A's approved
+scope. Delegating the original requester's authority through A is outside v1
+unless separately approved.
 
 ### 5. Latency is an optional ranking input, not a second authority plane
 
@@ -222,6 +353,18 @@ selection. Add only a reviewed shared planning seam if needed; no parallel
 unverified candidate registry or selector. A first release may use the explicit
 unknown-observation fallback while optional latency ranking is separately gated
 and accurately advertised.
+
+**What the facade does at the refreshed baseline.** It filters by authority
+first, then orders candidates deterministically by lowest provider `EntityId`
+(`sdk/src/org/call.rs:13`). When sensing is active it applies an advisory
+sensed order, and a call deadline becomes a `ConsumerLatencyBudget` selection
+input (`:526–544`); that deadline path, `call_bytes_deadline`, is
+`#[doc(hidden)]` binding plumbing, not an application API. Among candidates
+with a live direct session, the first one wins (`:1482–1500`). The v1
+fallback should be stated honestly: with two healthy deployments and no
+sensing, every call goes to the deployment with the lower `EntityId`. That is
+stable but does not spread load. Whether the adapter feeds serverless start
+estimates (cold start included) into sensing is G4.
 
 ### 6. Bounded unary protocol and honest outcomes
 
@@ -278,15 +421,24 @@ retention contract and must not be implied by reconnecting a socket.
 
 Acceptance requires the named consumer's real platform path, including slow
 consumers, interruption, late-frame fencing and terminal error propagation.
-**Independent substrate prerequisite:** org-protected streaming is currently
-unsupported in the core, including Rust; public nRPC streaming and its capability
-gate do not supply organization admission. The separate
-[Organization-Scoped Streaming RPC Plan](ORG_SCOPED_STREAMING_PLAN.md) owns that
-protocol gap. An org-scoped streaming adapter requires acceptance of the relevant
-core shape as well as its own platform bridge evidence. Do not bypass the gap
-with public streaming, handwritten org headers or a WebSocket wrapper. Neither
-substrate streaming nor adapter streaming is a prerequisite for this plan's
-unary release, and no streaming work is authorized by recording this deferral.
+**Substrate status (refreshed 2026-12-16):** when this plan was first drafted,
+org-protected streaming did not exist in the core. At the refreshed baseline
+the SDK exposes org-protected streaming verbs (`call_streaming`,
+`call_client_stream`, `call_duplex` in `sdk/src/org/call.rs:733–914`;
+`serve_org_streaming` / `serve_org_streaming_bytes` in
+`sdk/src/org/serve.rs:265–315`), with their own streaming call-binding domain
+(`net-org-stream-call-v1`, `src/adapter/net/behavior/org_call.rs:62`). The
+[Organization-Scoped Streaming RPC Plan](ORG_SCOPED_STREAMING_PLAN.md) owns
+that substrate. Its status block still records Stage 4 as not authorized, so
+re-read it before scoping any streaming slice here. Streaming proofs also
+carry a session binding (`AdmissionDenied::SessionBindingMismatch`,
+`src/adapter/net/behavior/org_admission.rs:118–122`), which the
+G1 custodial model satisfies because the adapter's node holds the session.
+An org-scoped streaming adapter still needs its own platform bridge evidence.
+Do not bypass the substrate with public streaming, handwritten org headers or
+a WebSocket wrapper. Neither substrate streaming nor adapter streaming is a
+prerequisite for this plan's unary release, and no streaming work is
+authorized by recording this deferral.
 
 ## Proposed implementation surfaces
 
@@ -296,8 +448,8 @@ factoring while retaining the dependency boundaries and acceptance outcomes.
 | Surface | Proposed path / existing integration |
 |---|---|
 | Portable npm package | New `net/crates/net/sdk-serverless/` with `src/`, `test/`, `examples/`, manifest and lockfile |
-| Rust HTTPS adapter | New `net/crates/net/adapters/serverless/`, depending on public `net-mesh-sdk` |
-| Narrow org SDK seams, only if G1 requires | Existing `net/crates/net/sdk/src/org/{client,call,serve}.rs`; tests beside existing org tests |
+| Rust HTTPS adapter | New `net/crates/net/adapters/serverless/`, depending on public `net-mesh-sdk` only, with a dependency-boundary test modelled on `adapters/mcp/tests/dependency_boundary.rs`. Hosts one mesh node per registered deployment identity (G1 proposal). HTTP crates at the versions already locked (axum 0.8, hyper 1, rustls 0.23), taken directly rather than through the SDK's `rtc-bootstrap` feature |
+| Narrow org SDK seams | None required by the G1 proposal for v1. Phase 2 (non-custodial callers, end-to-end re-verification) would need core admission changes and a raw-proof pass-through; separately gated |
 | Contract fixtures | New `net/crates/net/adapters/serverless/tests/fixtures/`, consumed by Rust and TS tests |
 | Integration/packaging CI | Existing `.github/workflows/ci.yml` plus a scoped hosted acceptance job if credentialed execution needs separation |
 | Release documentation | Existing `net/crates/net/docs/releases/RELEASE_STEPS.md` and release-note/mirror conventions; new package publication job only after release approval |
@@ -321,6 +473,18 @@ fallback policy. Return G1 for owner/reviewer approval.
 new API list; fixture definitions and negative schedules. No production listener
 or public npm exports before this gate. No dependence on unmerged WebRTC work.
 
+**Progress (2026-12-16 revision).** Done: baseline re-read and diffed
+(Status); SDK selection traced through admission (§3 G1 proposal, §5);
+reusable HTTP and credential dependencies inventoried (Context table); G1
+proposed for owner approval. Remaining before Stage 0 can exit: G1 approval;
+G2 (first platform, runtime, invocation mode, endpoint and workload
+authentication); G3 (HTTP schema and bounds, registration persistence, the
+target-org selection seam, dispatcher-scope policy, the workload replay
+window); the fixture and negative schedules. Two G2 constraints already
+follow from §6: on Lambda only synchronous invocation fits, because
+asynchronous invocation retries on its own; and request and response bounds
+must sit inside the platform's synchronous payload limit.
+
 ### Stage 1 — Portable contract and npm client
 
 Create validators, codecs, typed outcomes and dependency-boundary tests. Write
@@ -343,7 +507,9 @@ real adapter and mesh, not direct registry insertion alone.
 **Exit:** deployment registrations survive supported restart/idle behavior;
 withdrawal removes eligibility within the named bound; unprivileged workload
 cannot register another org or redirect an existing provider. Unsupported
-representation fails explicitly rather than collapsing targets silently.
+representation fails explicitly rather than collapsing targets silently. Under
+the G1 proposal, also: a supported number of deployment nodes per adapter
+process, stated from a measurement, not assumed.
 
 ### Stage 3 — Native caller to serverless provider
 
@@ -447,9 +613,9 @@ per probe; docs-only planning requires no Cargo build.
 
 | Gate | Required decision | Blocks |
 |---|---|---|
-| G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding | Any production bridge or security claim |
-| G2 | First platform, supported runtime, endpoint auth and invocation mode | Platform wrapper and hosted acceptance; not a portable contract draft |
-| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam | Public exports, registry and request execution |
+| G1 | Caller authority, provider identity/representation, signed or delegated HTTP-to-mesh binding. **Proposed 2026-12-16 (§3): custodial per-deployment identities hosted by the adapter; awaiting owner approval** | Any production bridge or security claim |
+| G2 | First platform, supported runtime, endpoint auth and invocation mode. AWS Lambda remains the candidate; synchronous invocation only (§6); workload key vs platform-native identity | Platform wrapper and hosted acceptance; not a portable contract draft |
+| G3 | Exact HTTP schema/bounds, registration persistence, target-org selection seam; dispatcher scope per deployment (`Exact` per capability vs `Any`); workload-request replay window across adapter restart; supported deployments per adapter | Public exports, registry and request execution |
 | G4 | Latency observation/ranking seam and unknown fallback | Latency-selection claim; not basic fallback-only invocation |
 | G5 | Hosted account/resource/cost approval and secret provisioning | Cloud deployment/hosted tests, never satisfied by publishing credentials in a report |
 
@@ -460,9 +626,16 @@ bounded; do not convert every optional follow-on into a prerequisite.
 ## Related plans and source references
 
 - [Browser-Native WebRTC Plan](BROWSER_NATIVE_WEBRTC_TRANSPORT_PLAN.md) — distinct
-  browser/game milestone; the serverless capability follow-on was recorded on
-  its separate development branch. The browser-anchor replacement remains
-  deferred and is not this integration.
+  browser/game milestone, now merged; the serverless capability follow-on this
+  plan implements is its §Follow-on at line 3177. The browser-anchor
+  replacement (its §Follow-on: serverless control plane, and the leaf's
+  `ControlPlane` trait) remains deferred and is not this integration.
+- [MCP Credential Forwarding Plan](MCP_CREDENTIAL_FORWARDING_PLAN.md) — the
+  credential-locality doctrine the G1 proposal follows.
+- `net/crates/net/src/adapter/net/behavior/{org_admission,org_call}.rs` — the
+  admission order and call-binding transcript that decide G1.
+- `net/crates/net/leaf/src/org/` — the wasm-clean org proof port, relevant only
+  to the deferred non-custodial Phase 2.
 - [Capability Sensing SDK Integration Plan](CAPABILITY_SENSING_SDK_INTEGRATION_PLAN.md)
   — reuse applicable selection/projection semantics; live sensing is not required.
 - [Organization Capability Load Balancing Plan](ORG_CAPABILITY_LOAD_BALANCING_PLAN.md)
@@ -480,3 +653,16 @@ bounded; do not convert every optional follow-on into a prerequisite.
   and target-organization selection gap instead of claiming HTTPS forwarding
   automatically preserves org authority. Documentation only; no implementation,
   hosted evidence or acceptance is claimed.
+- 2026-12-16 revision: refreshed the baseline to `524f99349` (3,464 commits
+  later) and re-cited every source reference at that head. Recorded what
+  changed (WebRTC plan merged, org streaming verbs in the SDK, advisory sensed
+  selection order, the leaf's wasm org port, `bind_node` hidden behind
+  `Mesh::org`). Traced admission and found the deciding constraints: step 5
+  binds the proof's signer to the channel peer, the binding names the exact
+  callee and call id, and protected RPC is direct-session-only. Proposed G1 as
+  custodial per-deployment identities hosted by the adapter, which needs no
+  core change for v1, with three rejected alternatives and a gated
+  non-custodial Phase 2. Updated §4, §5, the streaming deferral, the
+  implementation surfaces, Stage 0 progress and the gate table to match.
+  Source read only; no build, test or hosted evidence is claimed. Unmeasured:
+  how many deployment nodes one adapter process can host.
