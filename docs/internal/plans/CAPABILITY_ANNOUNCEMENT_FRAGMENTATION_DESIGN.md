@@ -1127,7 +1127,7 @@ Slice 11 is therefore about the **owner audience**. Granted envelopes stay as th
 
   - It is sealed under the owner audience key.
   - A non-member sees an opaque message of about 400 bytes from a session peer. It cannot open it, and drops it without answering, which looks the same as a member that holds nothing.
-  - The certificate rides inside the ciphertext, so a non-member cannot read the asker's certificate. It does learn that the asker holds the owner audience key, since only members send this message type (review of PR #1619, open item 3).
+  - The certificate rides inside the ciphertext, so a non-member cannot read the asker's certificate. It does learn that the asker holds the owner audience key, since only members send this message type (review of PR #1619, open item 3). The owner accepted this on 2026-12-16 as S11-5-class metadata (see S11-5 below).
 - **Who may ask:** a current member — a node holding the owner audience key AND a membership certificate of this org that is valid and not below its revocation floor. The server checks, in order:
   1. the asker is the session peer (`from_node`): a sealed request is never relayed;
   2. `issued_at` is within ±60 s;
@@ -1276,6 +1276,8 @@ The owner took each decision as recommended on 2026-12-16. The implementation on
 - **S11-5. The metadata relays keep seeing.** Parts envelopes keep the legacy cleartext framing (provider, owner org, certificate, handle, the zero grant sentinel) and add an envelope count per change.
   - *Chosen:* accept it, as already documented for legacy envelopes (`org_scoped_relay.rs:13-38`).
   - Hiding the count would need constant-rate cover traffic.
+  - **Also accepted (2026-12-16, open item 3 of the review of PR #1619): a sealed repair shows that its sender is a member.** Only members send `0x0C06` type `0x03`, so a session peer that cannot open one still learns from its type and size that the sender holds the owner audience key. That is metadata of the same class as the framing above: it reveals standing, never content (the certificate, the `Want` and the stream it names stay sealed). It reaches only a direct session peer, because a sealed repair is never relayed. Hiding it would need cover traffic of the same type and size.
+  - *Not chosen:* cover traffic for the sealed repair.
 - **S11-6. Scoped part size under a post-quantum part format** (this is CA-D9 of `CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`, PR #1613).
   - Slice 11 bounds a scoped part by the envelope: at most 5,630 bytes, padded inside the AEAD to a size the origin chooses per stream.
   - If CA-D1 (a) is chosen in the post-quantum plans, composite scoped parts are capped at 5,630 bytes rather than the 8,104 bytes public composite parts get, leaving about 2,200 bytes of payload each.
@@ -1393,9 +1395,9 @@ Mutations run by the review, each turning its witness RED and then reverted:
 - the sealed repair's `issued_at` window off fails `org_scoped_parts::tests::a_sealed_repair_opens_only_for_a_current_member_asking_directly`;
 - the public serve path's scope check off fails `mesh::capability_parts::tests::a_cleartext_want_for_an_org_scope_is_never_answered`.
 
-**Open items (owner decision):**
+**Open items, decided by the owner on 2026-12-16:**
 
-1. **Late attachers and repair between one TTL and the next new era** (Medium; shared with the public plane). The same expiry applies outside the re-flood. From 300 s after an era starts, nothing sent from that era can be used:
+1. **Late attachers and repair between one TTL and the next new era** (Medium; shared with the public plane). **Decided A: re-sign the era's parts with a fresh expiry at each keep-alive. Pending the shared mechanism; not implemented on this branch yet.** The rejected alternative was a re-flood once per TTL. The same expiry applies outside the re-flood. From 300 s after an era starts, nothing sent from that era can be used:
    - the origin's session push to a new peer (`own_for`);
    - a sealed `Want` answered by the origin or from a member's cache;
    - in the public plane (slice 5), a late attacher's catch-up and relay-cache replay.
@@ -1405,13 +1407,15 @@ Mutations run by the review, each turning its witness RED and then reverted:
    - a re-flood cadence no longer than the TTL (twice S11-3's cost).
 
    Not fixed: it is pre-existing in the public plane, and each fix changes S11-3 or the wire emitter.
-2. **Relay-gate capacity** (Medium). Every parts envelope is its own identity in `ScopedAnnRelayGate`. The gate holds 8,192 identities, 1,024 per ingress peer, for 600 s, and it is fail-closed: a refused identity is neither forwarded nor ingested locally. A provider costs about N + 4 identities per 600 s, where N is its parts per era (re-flooded every ~600 s) and 4 is its refreshes. Before slice 11 it cost about 4 legacy envelopes.
+
+   **Status.** The same expiry bug is being fixed in the public plane on master (branch `parts-expiry-catchup`), which builds the re-sign mechanism in the shared emitter and serve code so that the org plane can adopt it. PR #1619 adopts that mechanism in a later round, after it lands; until then the org plane keeps the behaviour above (the re-flood at most about 5 minutes later is the bound).
+2. **Relay-gate capacity** (Medium). **Decided B: a per-provider share for parts envelopes.** The rejected alternative was raising the gate's caps. To be implemented on this branch, after this record. Every parts envelope is its own identity in `ScopedAnnRelayGate`. The gate holds 8,192 identities, 1,024 per ingress peer, for 600 s, and it is fail-closed: a refused identity is neither forwarded nor ingested locally. A provider costs about N + 4 identities per 600 s, where N is its parts per era (re-flooded every ~600 s) and 4 is its refreshes. Before slice 11 it cost about 4 legacy envelopes.
    - With 300 services (11 parts) that is about 15 identities; with 1,024 services (about 41 parts), about 45.
    - So about 68 providers of 300 services, or about 22 of 1,024, behind one ingress link fill that link's share. The same share held about 250 providers before.
    - Past that, every scoped envelope from that peer is dropped until the horizon: parts, legacy and granted, of any provider.
 
    Options: raise the gate's caps (about 100 bytes per identity), or give parts envelopes a per-provider share. This is outside S11-1 to S11-6, so it is the owner's call.
-3. **The sealed repair shows that its sender is a member** (Low). Only members send `0x0C06` type `0x03`. A session peer that cannot open the message still learns from its type and size that the sender holds the owner audience key. Whether to accept this as S11-5-class metadata, or to add cover traffic, is the owner's call.
+3. **The sealed repair shows that its sender is a member** (Low). **Decided A: accept it**, documented beside S11-5 in "Decisions taken (S11)". Documentation only; no code change. Only members send `0x0C06` type `0x03`. A session peer that cannot open the message still learns from its type and size that the sender holds the owner audience key. Whether to accept this as S11-5-class metadata, or to add cover traffic, was the owner's call.
 
 **Low, noted, not fixed:**
 - `views` is never pruned. It is bounded by the org's membership.
