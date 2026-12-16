@@ -807,3 +807,189 @@ async fn rpc_streaming_recovers_lost_reply_packets() {
         "every chunk, in order"
     );
 }
+
+// ============================================================================
+// Response-credit grants wait out a full request-stream window (#1511).
+// ============================================================================
+
+/// Fixtures-only: refuse the caller's next grants as backpressure, through
+/// the stream deliver hook (after admission, before the socket), and count
+/// what is delivered. The refusal is the exact `publish: stream …
+/// backpressured` error a full retransmit window returns since #1511, and it
+/// sends nothing.
+#[cfg(feature = "fixtures")]
+struct GrantWindow {
+    refuse_left: std::sync::atomic::AtomicUsize,
+    refused: std::sync::atomic::AtomicUsize,
+    delivered: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "fixtures")]
+impl GrantWindow {
+    /// Channel-keyed publish streams carry this bit
+    /// (`MeshNode::publish_stream_id`); once a streaming call is open, the
+    /// caller's only ones are its grants on the call's request stream.
+    const CHANNEL_STREAM_BIT: u64 = 1 << 48;
+
+    fn install(node: &MeshNode) -> Arc<Self> {
+        use net::adapter::net::{StreamDeliverHook, StreamDeliverVerdict};
+        let window = Arc::new(Self {
+            refuse_left: Default::default(),
+            refused: Default::default(),
+            delivered: Default::default(),
+        });
+        let hook: StreamDeliverHook = {
+            let window = Arc::clone(&window);
+            Arc::new(move |stream_id, _, _| {
+                let verdict = if stream_id & Self::CHANNEL_STREAM_BIT == 0 {
+                    StreamDeliverVerdict::Deliver
+                } else if window
+                    .refuse_left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    window.refused.fetch_add(1, Ordering::SeqCst);
+                    StreamDeliverVerdict::Refuse
+                } else {
+                    window.delivered.fetch_add(1, Ordering::SeqCst);
+                    StreamDeliverVerdict::Deliver
+                };
+                Box::pin(async move { verdict })
+            })
+        };
+        node.set_stream_deliver_hook_for_test(Some(hook));
+        window
+    }
+
+    fn refuse_next(&self, n: usize) {
+        self.refuse_left.store(n, Ordering::SeqCst);
+    }
+
+    fn refused(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
+    }
+
+    fn delivered(&self) -> usize {
+        self.delivered.load(Ordering::SeqCst)
+    }
+}
+
+/// Emits `n` chunks, then waits `linger` before it returns.
+#[cfg(feature = "fixtures")]
+struct EmitThenLinger {
+    n: usize,
+    linger: Duration,
+}
+
+#[cfg(feature = "fixtures")]
+#[async_trait::async_trait]
+impl RpcStreamingHandler for EmitThenLinger {
+    async fn call(&self, _ctx: RpcContext, sink: RpcResponseSink) -> Result<(), RpcHandlerError> {
+        for i in 0..self.n {
+            sink.send(format!("c-{i}").into_bytes());
+        }
+        tokio::time::sleep(self.linger).await;
+        Ok(())
+    }
+}
+
+/// #1511 — a response-credit grant refused by a full request-stream window
+/// waits and is sent, so a flow-controlled reply completes. Pre-fix the
+/// refusal dropped the grant: the server's pump ran out of credit and the
+/// call stalled until its deadline.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn a_refused_stream_grant_is_retried_not_dropped() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_streaming(
+            "emit",
+            Arc::new(EmitThenLinger {
+                n: 20,
+                linger: Duration::ZERO,
+            }),
+        )
+        .expect("serve_rpc_streaming");
+    let window = GrantWindow::install(&caller);
+    let mut stream = caller
+        .call_streaming(
+            server.node_id(),
+            "emit",
+            Bytes::new(),
+            CallOptions {
+                stream_window_initial: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("call_streaming");
+    window.refuse_next(3);
+    let mut got = Vec::new();
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the reply must not stall on a dropped grant")
+    {
+        got.push(String::from_utf8(item.expect("chunk").to_vec()).unwrap());
+    }
+    assert_eq!(window.refused(), 3, "the grants under test were refused");
+    assert_eq!(got, (0..20).map(|i| format!("c-{i}")).collect::<Vec<_>>());
+}
+
+/// #1511 — a grant waiting for the window when its call ends is not sent:
+/// the call has no credit left to give.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn a_stream_grant_waiting_when_its_call_ends_is_not_sent() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_streaming(
+            "linger",
+            Arc::new(EmitThenLinger {
+                n: 2,
+                linger: Duration::from_millis(300),
+            }),
+        )
+        .expect("serve_rpc_streaming");
+    let window = GrantWindow::install(&caller);
+    let mut stream = caller
+        .call_streaming(
+            server.node_id(),
+            "linger",
+            Bytes::new(),
+            CallOptions {
+                stream_window_initial: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("call_streaming");
+    window.refuse_next(usize::MAX);
+    let mut got = 0;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the call ends")
+    {
+        item.expect("chunk");
+        got += 1;
+    }
+    assert_eq!(got, 2);
+    assert!(
+        window.refused() > 0,
+        "the grants were waiting when it ended"
+    );
+    // The window refills after the call has ended: nothing may follow. The
+    // stream is still held, so its CANCEL-on-drop is not in the count.
+    let before = window.delivered();
+    window.refuse_next(0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        window.delivered(),
+        before,
+        "a grant was sent for a call that had ended"
+    );
+    drop(stream);
+}

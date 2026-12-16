@@ -1034,3 +1034,51 @@ async fn a_send_dropped_while_waiting_for_the_window_keeps_its_credit() {
     call.finish().await.expect("finish");
     assert_eq!(*seen.lock(), vec![Bytes::from_static(b"a")]);
 }
+
+/// #1511 — the server-side mirror: an upload REQUEST_GRANT refused by a full
+/// reply-stream window waits and is sent, so a flow-controlled upload
+/// completes. Pre-fix the grant drainer dropped the refused grant with a
+/// warning, and the caller's `send` waited on credit that never came.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn a_refused_request_grant_is_retried_not_dropped() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let _serve = server
+        .serve_rpc_client_stream(
+            "collect",
+            Arc::new(CollectingHandler { seen: seen.clone() }),
+        )
+        .expect("serve_rpc_client_stream");
+    // On the SERVER: its channel-keyed frames are the caller's reply
+    // channel — REQUEST_GRANTs, and the terminal at the very end. The
+    // refusals are spent on the first grant's attempts.
+    let window = upload_window::UploadWindow::install(&server);
+    window.refuse_next(3);
+    let mut call = caller
+        .call_client_stream(
+            server.node_id(),
+            "collect",
+            CallOptions {
+                request_window_initial: Some(2),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_client_stream");
+    for i in 0..10u8 {
+        tokio::time::timeout(Duration::from_secs(10), call.send(Bytes::from(vec![i])))
+            .await
+            .expect("an upload must not stall on a dropped grant")
+            .expect("send");
+    }
+    tokio::time::timeout(Duration::from_secs(10), call.finish())
+        .await
+        .expect("finish")
+        .expect("finish");
+    assert_eq!(window.refused(), 3, "the grants under test were refused");
+    let bodies: Vec<u8> = seen.lock().iter().map(|b| b[0]).collect();
+    assert_eq!(bodies, (0..10).collect::<Vec<u8>>());
+}
