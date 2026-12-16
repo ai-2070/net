@@ -1,0 +1,684 @@
+//! Org-scoped capability announcements on parts — slice 11 of
+//! `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`,
+//! over real loopback UDP.
+//!
+//! A provider P serves owner-scoped services; its owner set travels as signed
+//! parts of the owner stream, each sealed in a version-2 `0x0C04` envelope. A
+//! consumer C shares P's org and owner audience; a relay R has no authority
+//! at all. The witnesses carry the slice's security and delivery properties:
+//!
+//! - a non-member relay forwards every envelope and learns nothing;
+//! - a non-member cannot obtain an org part by `Want`, cleartext or sealed;
+//! - a spliced, relabelled or replayed org part is refused;
+//! - an owner set larger than one 6,144-byte envelope lands complete;
+//! - one lost part costs one sealed `Want`;
+//! - the legacy and parts forms of one set never count twice, and a node that
+//!   predates parts still discovers a small set;
+//! - a revocation floor retracts the provider at once.
+//!
+//! Pinned by name in `.github/workflows/ci.yml` and given `retries = 0` in
+//! `.config/nextest.toml`: these assert exact counts and refusals, which a
+//! retry could only turn from a defect into green.
+#![cfg(all(feature = "cortex", feature = "fixtures"))]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use net::adapter::net::behavior::broadcast::{
+    SUBPROTOCOL_CAPABILITY_REPAIR, SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
+};
+use net::adapter::net::behavior::capability::CapabilitySet;
+use net::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert, OrgRevocationBundle};
+use net::adapter::net::behavior::org_authority::{NodeAuthority, OwnerAudienceCredential};
+use net::adapter::net::behavior::org_grant::CapabilityAuthorityId;
+use net::adapter::net::behavior::org_revocation::OrgRevocationStore;
+use net::adapter::net::behavior::org_scoped_ann::{
+    ScopedCapabilityAnnouncement, ORG_PART_PADDED_BYTES, SCOPED_ANN_WIRE_VERSION,
+};
+use net::adapter::net::behavior::org_scoped_parts::seal_org_repair;
+use net::adapter::net::behavior::org_scoped_relay::ScopedCapabilityRelayFrame;
+use net::adapter::net::cortex::{
+    RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
+};
+use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
+use net_wire::cap_part::{
+    encode_records_part, EntryKind, EntryRecord, PartHeader, PartRange, RepairMessage, RevisionId,
+    Want, SCOPE_ORG_OWNER, SCOPE_PUBLIC,
+};
+
+const PSK: [u8; 32] = [0x42u8; 32];
+const TEST_BUFFER_SIZE: usize = 256 * 1024;
+
+fn test_config() -> MeshNodeConfig {
+    let addr = "127.0.0.1:0".parse().expect("addr");
+    let mut cfg = MeshNodeConfig::new(addr, PSK)
+        .with_heartbeat_interval(Duration::from_millis(200))
+        .with_session_timeout(Duration::from_secs(5))
+        .with_handshake(4, Duration::from_secs(4))
+        .with_capability_gc_interval(Duration::from_millis(250));
+    cfg.socket_buffers = SocketBufferConfig {
+        send_buffer_size: TEST_BUFFER_SIZE,
+        recv_buffer_size: TEST_BUFFER_SIZE,
+    };
+    // A short coalescing window, so a re-announce inside a test loop ships.
+    cfg.min_announce_interval = Duration::from_millis(50);
+    cfg
+}
+
+async fn node(seed: u8) -> Arc<MeshNode> {
+    Arc::new(
+        MeshNode::new(EntityKeypair::from_bytes([seed; 32]), test_config())
+            .await
+            .expect("MeshNode::new"),
+    )
+}
+
+/// A direct session `initiator → responder`, neither node started.
+async fn connect_no_start(initiator: &Arc<MeshNode>, responder: &Arc<MeshNode>) {
+    let r_id = responder.node_id();
+    let r_pub = *responder.public_key();
+    let r_addr = responder.local_addr();
+    let i_id = initiator.node_id();
+    let responder_c = responder.clone();
+    let accept = tokio::spawn(async move { responder_c.accept(i_id).await });
+    initiator
+        .connect(r_addr, &r_pub, r_id)
+        .await
+        .expect("connect failed");
+    accept
+        .await
+        .expect("accept task panicked")
+        .expect("accept failed");
+}
+
+async fn wait_until<F: Fn() -> bool>(limit: Duration, cond: F) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    cond()
+}
+
+struct TrivialHandler;
+
+#[async_trait::async_trait]
+impl RpcHandler for TrivialHandler {
+    async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: vec![],
+            body: Bytes::from_static(b"ok"),
+        })
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+fn service(i: usize) -> String {
+    format!("org.private.service-number-{i:04}")
+}
+
+fn cap(service: &str) -> CapabilityAuthorityId {
+    CapabilityAuthorityId::for_tag(&format!("nrpc:{service}"))
+}
+
+/// One org: its key, its owner audience, and a scratch directory.
+struct Org {
+    keys: OrgKeypair,
+    audience: [u8; OwnerAudienceCredential::ENCODED_SIZE],
+    base: std::path::PathBuf,
+}
+
+impl Org {
+    fn new(seed: u8, tag: &str) -> Self {
+        let keys = OrgKeypair::from_bytes([seed; 32]);
+        let audience = OwnerAudienceCredential::generate(keys.org_id()).encode_config();
+        let base = std::env::temp_dir().join(format!("net-s11-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        Self {
+            keys,
+            audience,
+            base,
+        }
+    }
+
+    fn credential(&self) -> OwnerAudienceCredential {
+        OwnerAudienceCredential::decode_config(&self.audience).expect("audience")
+    }
+
+    fn cert(&self, node: &MeshNode, generation: u32) -> OrgMembershipCert {
+        OrgMembershipCert::try_issue(&self.keys, node.entity_id().clone(), generation, 3_600)
+            .expect("cert")
+    }
+
+    /// Adopt `node` into this org with the shared owner audience, and return
+    /// its revocation store (to raise floors on later).
+    fn adopt(&self, node: &MeshNode, name: &str) -> Arc<OrgRevocationStore> {
+        let mut authority = NodeAuthority::adopt(
+            &self.base.join(name),
+            self.cert(node, 1),
+            node.entity_id(),
+            0,
+            None,
+        )
+        .expect("adopt");
+        authority.audience = self.credential();
+        let revocation = authority.revocation.clone();
+        node.install_node_authority(Arc::new(authority))
+            .expect("install authority");
+        revocation
+    }
+}
+
+/// P serves `n` owner-scoped services under `org`, with owner-cert emission on.
+fn serve_owner_set(p: &Arc<MeshNode>, n: usize) -> Vec<net::adapter::net::mesh_rpc::ServeHandle> {
+    p.set_owner_cert_emission(true).expect("emission");
+    (0..n)
+        .map(|i| {
+            p.serve_rpc_owner_scoped(&service(i), Arc::new(TrivialHandler), Arc::new(|_| true))
+                .expect("owner-scoped serve")
+        })
+        .collect()
+}
+
+/// Re-announce P until `done` holds (a coalesced or lost send is retried).
+async fn announce_until<F: Fn() -> bool>(p: &MeshNode, limit: Duration, done: F) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if done() {
+            return true;
+        }
+        p.announce_capabilities(CapabilitySet::new()).await.ok();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    done()
+}
+
+fn resolves(c: &MeshNode, p: &MeshNode, service: &str) -> bool {
+    c.owner_private_capability_providers(&cap(service))
+        .iter()
+        .any(|row| &row.provider == p.entity_id())
+}
+
+/// An owner set about twice what one 6,144-byte envelope carries reaches a
+/// member two hops away, through a relay with no authority, and every
+/// service is discoverable. The legacy envelope cannot carry it: the
+/// provider sends none and counts it suppressed (gap 3 was a silent drop).
+#[tokio::test]
+async fn an_org_set_over_one_envelope_lands_complete_at_a_member() {
+    const N: usize = 300;
+    let org = Org::new(0xA1, "over");
+    let p = node(0xB1).await;
+    let r = node(0xB2).await;
+    let c = node(0xB3).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    let _serves = serve_owner_set(&p, N);
+    connect_no_start(&p, &r).await;
+    connect_no_start(&r, &c).await;
+    p.start();
+    r.start();
+    c.start();
+
+    let landed = announce_until(&p, Duration::from_secs(30), || {
+        c.org_capability_entry_count(p.node_id()) == N
+            && (0..N).step_by(37).all(|i| resolves(&c, &p, &service(i)))
+            && resolves(&c, &p, &service(N - 1))
+    })
+    .await;
+    assert!(
+        landed,
+        "all {N} owner-scoped services reach C; C holds {}",
+        c.org_capability_entry_count(p.node_id())
+    );
+    for i in 0..N {
+        assert!(resolves(&c, &p, &service(i)), "service {i} is discoverable");
+    }
+    assert!(
+        p.announcement_scoped_for_send_for_test().is_empty(),
+        "the legacy owner envelope cannot carry {N} services"
+    );
+    let ps = p.capability_part_stats();
+    assert!(
+        ps.org_legacy_suppressed > 0,
+        "P counts the legacy copy suppressed"
+    );
+    assert!(ps.org_parts_signed > 1 && ps.org_envelopes_sent > 1);
+    let cs = c.capability_part_stats();
+    assert!(cs.org_records_published > 0);
+}
+
+/// A relay with no authority forwards every parts envelope (its relay gate
+/// admitted them, and C — reachable only through it — completes), opens
+/// none, and holds nothing of P's org stream: no entry, no cached envelope,
+/// no record, and no service name in anything it learned of P.
+#[tokio::test]
+async fn a_non_member_relay_forwards_but_never_learns_entries() {
+    const N: usize = 200;
+    let org = Org::new(0xA2, "relay");
+    let p = node(0xC1).await;
+    let r = node(0xC2).await;
+    let c = node(0xC3).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    let _serves = serve_owner_set(&p, N);
+    connect_no_start(&p, &r).await;
+    connect_no_start(&r, &c).await;
+    p.start();
+    r.start();
+    c.start();
+
+    assert!(
+        announce_until(&p, Duration::from_secs(30), || {
+            c.org_capability_entry_count(p.node_id()) == N
+        })
+        .await,
+        "C completes through R"
+    );
+    let rs = r.capability_part_stats();
+    assert!(
+        rs.org_envelopes_received > 0,
+        "R saw the parts envelopes it forwarded"
+    );
+    assert!(
+        r.scoped_relay_gate_len_for_test() > 1,
+        "R admitted them through its relay gate"
+    );
+    assert_eq!(rs.org_parts_accepted, 0, "R opened nothing");
+    assert_eq!(r.org_capability_entry_count(p.node_id()), 0);
+    assert!(
+        !r.holds_org_capability_stream_for_test(p.node_id()),
+        "R holds no org stream, view or cached envelope of P"
+    );
+    assert!(r.scoped_owner_providers_for_test(now_secs()).is_empty());
+    if let Some(snapshot) = r.capability_snapshot(p.node_id()) {
+        for tag in snapshot.tag_strings() {
+            assert!(
+                !tag.contains("org.private"),
+                "no owner-scoped name reaches R's public view: {tag}"
+            );
+        }
+    }
+}
+
+/// A non-member session peer N of a member C — which holds P's whole org
+/// stream and its envelopes — asks C and P for an org part: with a cleartext
+/// `Want` naming the org scope and the real era, and with sealed `Want`s
+/// under a foreign key and a foreign org's certificate. It gets nothing at
+/// all: no part, no envelope in a repair answer, no `NotHeld`.
+#[tokio::test]
+async fn a_non_member_cannot_obtain_an_org_part_by_want() {
+    const N: usize = 60;
+    let org = Org::new(0xA3, "want");
+    let foreign = OrgKeypair::from_bytes([0xA4; 32]);
+    let p = node(0xD1).await;
+    let c = node(0xD2).await;
+    let n = node(0xD3).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    let _serves = serve_owner_set(&p, N);
+    connect_no_start(&p, &c).await;
+    connect_no_start(&n, &c).await;
+    connect_no_start(&n, &p).await;
+    p.start();
+    c.start();
+    n.start();
+    assert!(
+        announce_until(&p, Duration::from_secs(30), || {
+            c.org_capability_entry_count(p.node_id()) == N
+        })
+        .await,
+        "C holds P's org stream"
+    );
+    let era = c
+        .org_capability_stream_era_for_test(p.node_id())
+        .expect("C knows P's org era");
+    let want = Want::new(
+        RevisionId {
+            origin: p.node_id(),
+            scope: SCOPE_ORG_OWNER,
+            era,
+            revision: 0,
+        },
+        vec![PartRange::new(0, 63)],
+    )
+    .expect("want");
+    let want_bytes = RepairMessage::Want(want).encode().expect("encode");
+    let n_kp = EntityKeypair::from_bytes([0xD3; 32]);
+    let foreign_cert =
+        OrgMembershipCert::try_issue(&foreign, n.entity_id().clone(), 1, 3_600).expect("cert");
+    let wrong_key =
+        seal_org_repair(&n_kp, &foreign_cert, &[0x99; 32], now_secs(), &want_bytes).expect("seal");
+    // The real audience key, but a certificate of another org.
+    let right_key_foreign_cert = seal_org_repair(
+        &n_kp,
+        &foreign_cert,
+        org.credential().discovery_key(),
+        now_secs(),
+        &want_bytes,
+    )
+    .expect("seal");
+
+    let before = n.capability_part_stats();
+    let c_before = c.capability_part_stats();
+    let p_before = p.capability_part_stats();
+    for target in [c.node_id(), p.node_id()] {
+        for message in [&want_bytes, &wrong_key, &right_key_foreign_cert] {
+            n.send_subprotocol_to_node(target, SUBPROTOCOL_CAPABILITY_REPAIR, message)
+                .await
+                .expect("send");
+        }
+    }
+    // Long enough for any answer to arrive.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = n.capability_part_stats();
+    // N receives public parts (P's and C's keep-alives) like any peer; what
+    // it must never receive is a part of the org scope, bare or otherwise.
+    assert_eq!(
+        after.parts_out_of_bounds, before.parts_out_of_bounds,
+        "no bare org-scope part reaches N"
+    );
+    assert_eq!(
+        after.not_held_received, before.not_held_received,
+        "no NotHeld"
+    );
+    assert_eq!(
+        after.org_repair_answers_received, before.org_repair_answers_received,
+        "no repair answer reaches N"
+    );
+    assert_eq!(after.org_not_held_received, before.org_not_held_received);
+    assert_eq!(n.org_capability_entry_count(p.node_id()), 0);
+    let c_after = c.capability_part_stats();
+    let p_after = p.capability_part_stats();
+    assert_eq!(
+        c_after.not_held_sent, c_before.not_held_sent,
+        "the cleartext Want for an org scope is not even NotHeld-answered"
+    );
+    assert_eq!(c_after.org_parts_served, c_before.org_parts_served);
+    assert_eq!(p_after.org_parts_served, p_before.org_parts_served);
+    assert!(
+        c_after.org_wants_refused >= c_before.org_wants_refused + 2
+            && p_after.org_wants_refused >= p_before.org_wants_refused + 2,
+        "both sealed Wants are refused at C and at P"
+    );
+}
+
+/// Envelopes a member M of the org crafts and sends C directly (hop 0, M as
+/// the provider): every one passes the outer checks a relay makes, and each
+/// is refused by the part's binding, the version byte's signature or the era
+/// rule — nothing it carries is stored.
+#[tokio::test]
+async fn a_spliced_or_replayed_org_part_is_refused() {
+    let org = Org::new(0xA5, "splice");
+    let p_kp = EntityKeypair::from_bytes([0xE1; 32]);
+    let c = node(0xE2).await;
+    let m = node(0xE3).await;
+    let m_kp = EntityKeypair::from_bytes([0xE3; 32]);
+    org.adopt(&c, "c");
+    connect_no_start(&m, &c).await;
+    m.start();
+    c.start();
+    let m_cert = org.cert(&m, 1);
+    let credential = org.credential();
+    let mut generation = 1u64;
+    let mut envelope = |part: &[u8], version_override: Option<u8>| -> Vec<u8> {
+        generation += 1;
+        let env = ScopedCapabilityAnnouncement::build_owner_part(
+            &m_kp,
+            org.keys.org_id(),
+            m_cert.clone(),
+            credential.audience_handle,
+            credential.discovery_key(),
+            generation,
+            now_secs() + 300,
+            part,
+            ORG_PART_PADDED_BYTES,
+        )
+        .expect("seal");
+        let mut bytes = env.to_bytes();
+        if let Some(v) = version_override {
+            bytes[0] = v;
+        }
+        ScopedCapabilityRelayFrame::encode(0, &bytes)
+    };
+    let part = |signer: &EntityKeypair, scope: u16, era: u64, id: &str| -> Vec<u8> {
+        let header = PartHeader {
+            hop_count: 0,
+            entity_id: signer.entity_id().0,
+            scope,
+            era,
+            revision: 0,
+            part_number: 0,
+            part_count: 1,
+            expiry: (now_secs() + 300) as u32,
+        };
+        encode_records_part(
+            &header,
+            &[EntryRecord::upsert(EntryKind::SERVICE, id, b"{}")],
+        )
+        .expect("part")
+        .sign_with(|msg| signer.sign(msg).to_bytes())
+    };
+    let era = 1_900_000_000_000u64;
+    let send = |frame: Vec<u8>| {
+        let m = m.clone();
+        let c_id = c.node_id();
+        async move {
+            m.send_subprotocol_to_node(c_id, SUBPROTOCOL_SCOPED_CAPABILITY_ANN, &frame)
+                .await
+                .expect("send");
+        }
+    };
+
+    // (1) M's PUBLIC part sealed into a parts envelope: wrong scope.
+    send(envelope(
+        &part(&m_kp, SCOPE_PUBLIC, era, "spliced-public"),
+        None,
+    ))
+    .await;
+    // (2) P's org part re-wrapped by M: wrong provider.
+    send(envelope(
+        &part(&p_kp, SCOPE_ORG_OWNER, era, "spliced-other"),
+        None,
+    ))
+    .await;
+    // (3) A parts envelope relabelled as a descriptor envelope: the outer
+    //     signature over the version byte fails; it is not even forwarded.
+    send(envelope(
+        &part(&m_kp, SCOPE_ORG_OWNER, era, "relabelled"),
+        Some(SCOPED_ANN_WIRE_VERSION),
+    ))
+    .await;
+    // (4) The current era, then a validly signed OLDER era: the older is a
+    //     replay and is refused.
+    send(envelope(
+        &part(&m_kp, SCOPE_ORG_OWNER, era + 10, "current"),
+        None,
+    ))
+    .await;
+    assert!(
+        wait_until(Duration::from_secs(5), || resolves(&c, &m, "current")).await,
+        "the well-formed part lands (the control)"
+    );
+    send(envelope(
+        &part(&m_kp, SCOPE_ORG_OWNER, era, "replayed"),
+        None,
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    for refused in ["spliced-public", "spliced-other", "relabelled", "replayed"] {
+        assert!(
+            c.owner_private_capability_providers(&cap(refused))
+                .is_empty(),
+            "{refused} is not discoverable"
+        );
+    }
+    let cs = c.capability_part_stats();
+    assert!(
+        cs.org_parts_refused >= 3,
+        "the wrong scope, the wrong provider and the older era are refused: {cs:?}"
+    );
+    assert_eq!(
+        c.org_capability_entry_count(m.node_id()),
+        1,
+        "only `current`"
+    );
+}
+
+/// One envelope of P's era is lost on the only link to C. C asks for it with
+/// exactly one sealed `Want`, P serves exactly that one envelope, and C
+/// completes.
+#[tokio::test]
+async fn a_lost_org_part_is_repaired_by_one_sealed_want() {
+    const N: usize = 300;
+    let org = Org::new(0xA6, "repair");
+    let p = node(0xF1).await;
+    let c = node(0xF2).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    let _serves = serve_owner_set(&p, N);
+    // Let P's org era settle before C attaches (P has no peer yet, so these
+    // announces only sync its emitters): the first send to C then carries
+    // the whole era at once, with one part withheld.
+    for _ in 0..4 {
+        p.announce_capabilities(CapabilitySet::new()).await.ok();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    p.drop_org_part_send_for_test(5);
+    connect_no_start(&c, &p).await;
+    p.start();
+    c.start();
+
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            c.org_capability_entry_count(p.node_id()) == N
+        })
+        .await,
+        "C completes by repair; holds {}",
+        c.org_capability_entry_count(p.node_id())
+    );
+    let cs = c.capability_part_stats();
+    let ps = p.capability_part_stats();
+    assert_eq!(cs.org_wants_sent, 1, "exactly one sealed Want");
+    assert_eq!(ps.org_wants_received, 1);
+    assert_eq!(
+        ps.org_parts_served, 1,
+        "exactly the lost envelope is served"
+    );
+    assert_eq!(cs.org_repair_answers_received, 1);
+    assert_eq!(ps.org_wants_refused, 0);
+}
+
+/// A small owner set goes out in both forms. An upgraded member keeps ONE
+/// record for P — the parts one — and counts the legacy copies it ignores; a
+/// member that predates parts (it drops parts envelopes) still discovers P
+/// from the legacy envelope.
+#[tokio::test]
+async fn legacy_and_parts_forms_of_one_set_do_not_double_count() {
+    const N: usize = 5;
+    let org = Org::new(0xA7, "dual");
+    let p = node(0x91).await;
+    let c = node(0x92).await;
+    let old = node(0x93).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    org.adopt(&old, "old");
+    old.ignore_org_capability_parts_for_test();
+    let _serves = serve_owner_set(&p, N);
+    connect_no_start(&p, &c).await;
+    connect_no_start(&p, &old).await;
+    p.start();
+    c.start();
+    old.start();
+
+    assert!(
+        announce_until(&p, Duration::from_secs(20), || {
+            resolves(&c, &p, &service(0))
+                && resolves(&old, &p, &service(0))
+                && c.capability_part_stats().org_legacy_ignored >= 2
+        })
+        .await,
+        "both members discover P, and C ignores legacy copies"
+    );
+    assert!(
+        !p.announcement_scoped_for_send_for_test().is_empty(),
+        "a small set still goes out as the legacy envelope too"
+    );
+    let rows = c.owner_private_capability_providers(&cap(&service(0)));
+    assert_eq!(rows.len(), 1, "one record for P");
+    assert_ne!(
+        rows[0].generation & (1 << 63),
+        0,
+        "and it is the parts record"
+    );
+    let old_rows = old.owner_private_capability_providers(&cap(&service(0)));
+    assert_eq!(old_rows.len(), 1);
+    assert_eq!(
+        old_rows[0].generation & (1 << 63),
+        0,
+        "the old member holds the legacy record"
+    );
+    assert_eq!(old.org_capability_entry_count(p.node_id()), 0);
+}
+
+/// A floor raised above P's certificate at C retracts P at once — no
+/// owner-scoped service of P is discoverable — and C's org plane forgets
+/// P's stream, so nothing is republished.
+#[tokio::test]
+async fn revocation_retracts_an_org_set() {
+    const N: usize = 40;
+    let org = Org::new(0xA8, "revoke");
+    let p = node(0x81).await;
+    let c = node(0x82).await;
+    org.adopt(&p, "p");
+    let c_revocation = org.adopt(&c, "c");
+    let _serves = serve_owner_set(&p, N);
+    connect_no_start(&p, &c).await;
+    p.start();
+    c.start();
+    assert!(
+        announce_until(&p, Duration::from_secs(20), || {
+            c.org_capability_entry_count(p.node_id()) == N && resolves(&c, &p, &service(0))
+        })
+        .await,
+        "C discovers P"
+    );
+
+    let mut floors = std::collections::BTreeMap::new();
+    floors.insert(p.entity_id().clone(), 2u32);
+    c_revocation
+        .apply_bundle(&OrgRevocationBundle::try_issue(&org.keys, &floors).expect("bundle"))
+        .expect("raise P's floor");
+
+    for i in 0..N {
+        assert!(
+            !resolves(&c, &p, &service(i)),
+            "service {i} is retracted at once"
+        );
+    }
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            c.capability_part_stats().org_streams_retracted >= 1
+                && !c.holds_org_capability_stream_for_test(p.node_id())
+        })
+        .await,
+        "C forgets P's org stream"
+    );
+    // P keeps announcing with its floored certificate: nothing comes back.
+    for _ in 0..5 {
+        p.announce_capabilities(CapabilitySet::new()).await.ok();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(!resolves(&c, &p, &service(0)));
+    assert_eq!(c.org_capability_entry_count(p.node_id()), 0);
+}

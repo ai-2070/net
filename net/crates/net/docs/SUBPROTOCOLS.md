@@ -27,6 +27,7 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 | `0x0A03` | Session incumbency probe (`SUBPROTOCOL_SESSION_PROBE`, NHS-02): Probe / Ack, 9 bytes (kind, nonce), on the session being asked about |
 | `0x0B00` | Stream-window flow control |
 | `0x0C00` | Capability announcement |
+| `0x0C04` | Scoped (org-private) capability announcement (`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`): an encrypted, provider-signed envelope for one audience, flooded opaque — a descriptor envelope (version 1), or since slice 11 one sealed capability part of the owner stream (version 2); see the note below |
 | `0x0C05` | Capability announcement part (`SUBPROTOCOL_CAPABILITY_PART`): one signed datagram of whole entry records, one slice of a multi-part entry, or a refresh — sent and handled by default since v0.48 (see the note below; codec in `net_wire::cap_part`) |
 | `0x0C06` | Capability part repair (`SUBPROTOCOL_CAPABILITY_REPAIR`): `Want` / `NotHeld` — sent and handled since v0.48 (see the note below) |
 | `0x0D00` | NAT-traversal reflex |
@@ -77,6 +78,52 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 > transition release), and still sends the whole-set `0x0C00` copy beside
 > them while the set fits one packet. The next breaking release removes
 > `0x0C00`.
+
+> **`0x0C04` carries org-scoped announcements**
+> (`ScopedCapabilityAnnouncement`, `behavior/org_scoped_ann.rs`; slice 11 of
+> `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md` for version 2).
+>
+> - **Frame.** Each event is a frame. Relay-frame version 1 is
+>   `0x01 ‖ hop_count ‖ envelope`; every node outer-verifies it, deduplicates
+>   it on `(provider, grant_id, audience_handle, generation)`, and forwards it
+>   opaque up to 16 hops. Version 2 is a **repair answer**, `0x02 ‖ envelope`:
+>   unicast in answer to a sealed `Want`, never forwarded, and not
+>   deduplicated by the relay gate.
+> - **Envelope.** The envelope (at most 6,144 bytes) is
+>   `version ‖ provider ‖ owner_org ‖ owner_cert ‖ audience_handle ‖
+>   grant_id ‖ generation ‖ expires_at ‖ nonce ‖ ct_len ‖ ciphertext ‖
+>   signature`. The provider signs every byte before the signature under
+>   `net-org-scoped-ann-v1`. The ciphertext is XChaCha20-Poly1305 under the
+>   audience key, with the framing as associated data and the plaintext
+>   padded inside the AEAD to 256-byte buckets.
+> - **Envelope version 1** seals a descriptor (`nrpc:` tags): one envelope
+>   per owner audience or per grant.
+> - **Envelope version 2** (a parts envelope, owner audience only) seals ONE
+>   signed capability part of scope 1, the owner stream.
+>   - Its associated data is prefixed with `net.cap.org-part.v1`, so neither
+>     version's ciphertext opens as the other's.
+>   - Its `generation` is a per-envelope relay identity.
+>   - The origin pads every parts envelope of a stream to one size (1,280
+>     plaintext bytes for format-`0x01` parts); a receiver accepts any
+>     whole-bucket size up to the cap.
+>   - A receiver takes the part only if its scope is 1 and its `entity_id` is
+>     the envelope's provider.
+>   - Pre-slice-11 nodes refuse version 2 at decode and do not forward it.
+>   - During the transition a provider still sends the version-1 owner
+>     envelope beside its parts while it fits the cap. A node whose org
+>     parts from that provider have verified does not apply it.
+> - **`0x0C06` message type `0x03`** is a sealed org repair:
+>   `0x03 ‖ 0x01 ‖ asker ‖ issued_at ‖ nonce ‖ ct_len ‖ ciphertext ‖
+>   signature`.
+>   - It carries the asker's membership certificate and a `Want` or `NotHeld`
+>     for the owner stream, sealed under the owner audience key with
+>     associated data `net.cap.org-repair.v1 ‖ asker ‖ issued_at`, and signed
+>     by the asker.
+>   - It is accepted only from the asker's own session, within ±60 s, from a
+>     member whose certificate is valid and above its floor. Anything else
+>     gets no answer.
+> - **Cleartext `Want` / `NotHeld`** never name a scope but 0. A cleartext
+>   `Want` for another scope is answered with nothing at all.
 
 > **`0x0601` was reclaimed.** Handshake relay originally consumed a
 > subprotocol ID. It no longer does: a relayed Noise NKpsk0 handshake rides as

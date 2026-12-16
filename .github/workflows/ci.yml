@@ -1763,6 +1763,43 @@ jobs:
           --test integration_tool_announce
           --test serve_rpc_reannounce_baseline
 
+      # === Org-scoped capability parts (slice 11) =========================
+      # `tests/capability_org_parts.rs`: the owner audience's capability set
+      # as signed parts sealed one per version-2 `0x0C04` envelope, the sealed
+      # `0x0C06` repair, and the transition beside the legacy envelope
+      # (CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md, slice 11). Same
+      # `cortex tool fixtures` graph as the steps above (owner-scoped serving
+      # is `cortex`; the drop and old-member seams are `fixtures`), so it
+      # reuses that compile. `--retries 0`, and `.config/nextest.toml` pins
+      # the binary to `retries = 0` too: the witnesses assert exact counts
+      # (one sealed `Want`, one envelope served) and refusals, which a retry
+      # could only turn from a defect into green. The named witnesses carry
+      # the security properties: a non-member relay learns nothing, a
+      # non-member obtains nothing by `Want`, a spliced or replayed part is
+      # refused, and a revocation floor retracts at once. `--min` counts
+      # every case. The `--test` target is spelled literally for the pin
+      # guard.
+      - name: Org-scoped capability parts
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          CHECK="$GITHUB_WORKSPACE/.github/scripts/check-witness-results.py"
+          python3 "$CHECK" --self-test || exit 1
+
+          rm -f target/nextest/default/junit.xml
+          cargo nextest run --color never --no-fail-fast --no-tests=fail --retries 0 \
+            --features "cortex tool fixtures" --test capability_org_parts \
+            || { echo "::error::capability_org_parts did not pass as a whole"; exit 1; }
+
+          python3 "$CHECK" \
+            --junit target/nextest/default/junit.xml \
+            --suite capability_org_parts \
+            --min 7 \
+            a_non_member_relay_forwards_but_never_learns_entries \
+            a_non_member_cannot_obtain_an_org_part_by_want \
+            a_spliced_or_replayed_org_part_is_refused \
+            revocation_retracts_an_org_set
+
       # === Sensing (SENSING_INTEREST_COALESCING_PLAN) =====================
       # The SI-* sensing-interest suite. Reuses the CortEX crate build:
       # `cortex` chains cortex → redex → net, which covers every sensing
