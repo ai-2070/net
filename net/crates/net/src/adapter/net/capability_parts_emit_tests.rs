@@ -431,3 +431,76 @@ fn catch_up_sends_each_peer_what_it_lacks() {
     o.emitter.withdraw();
     assert_eq!(o.emitter.catch_up(b), (Vec::new(), None));
 }
+
+/// Slice 11: an emitter of another scope signs that scope into every part
+/// it emits — revision 0, a diff and a refresh — derives its entry keys
+/// under it, and answers `Want`s for its own scope only. A part signed for
+/// the owner audience therefore cannot be taken for a public part (or the
+/// reverse): the scope is in the signed bytes.
+#[test]
+fn an_org_scoped_emitter_signs_its_scope_into_every_part() {
+    use net_wire::cap_part::{EntryKey, SCOPE_ORG_OWNER, SCOPE_PUBLIC};
+    let mut o = Origin::new();
+    o.emitter = PartEmitter::for_scope(SCOPE_ORG_OWNER);
+    assert_eq!(o.emitter.scope(), SCOPE_ORG_OWNER);
+    let services = |n: usize| -> Vec<EmitEntry> {
+        (0..n)
+            .map(|i| {
+                entry(
+                    EntryKind::SERVICE,
+                    &format!("org.private.service-with-a-long-name-{i:04}"),
+                    "{}",
+                )
+            })
+            .collect()
+    };
+    let Emitted::Era { era, parts } = o.sync(&services(120)) else {
+        panic!("era");
+    };
+    assert!(parts > 2, "more than one part: {parts}");
+    o.sync(&services(121)); // one diff
+    o.sync_at(&services(121), b"", NOW_MS + 200_000); // one refresh
+    let all = o.emitter.full_era();
+    assert!(all.iter().any(|b| decode(b).is_refresh()));
+    for bytes in &all {
+        assert_eq!(
+            decode(bytes).header.scope,
+            SCOPE_ORG_OWNER,
+            "every part, diff and refresh carries the emitter's scope"
+        );
+    }
+    let mut receiver = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    deliver(&mut receiver, &o, &all);
+    let org = StreamId {
+        origin: o.id(),
+        scope: SCOPE_ORG_OWNER,
+    };
+    let public = StreamId {
+        origin: o.id(),
+        scope: SCOPE_PUBLIC,
+    };
+    assert!(receiver.is_complete(org));
+    assert_eq!(receiver.entries(org).count(), 121);
+    assert_eq!(receiver.entries(public).count(), 0, "nothing lands as public");
+    let id = "org.private.service-with-a-long-name-0007";
+    assert!(
+        receiver
+            .entry(org, EntryKey::derive(SCOPE_ORG_OWNER, EntryKind::SERVICE, id))
+            .is_some(),
+        "entry keys are derived under the stream's scope"
+    );
+    let want = |scope: u16| Want {
+        target: RevisionId {
+            origin: o.id(),
+            scope,
+            era,
+            revision: 0,
+        },
+        ranges: vec![PartRange { first: 0, last: 0 }],
+    };
+    assert!(o.emitter.lookup(&want(SCOPE_ORG_OWNER)).is_ok());
+    assert!(
+        o.emitter.lookup(&want(SCOPE_PUBLIC)).is_err(),
+        "an org emitter never answers for the public scope"
+    );
+}

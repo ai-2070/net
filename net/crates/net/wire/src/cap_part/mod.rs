@@ -55,6 +55,17 @@ pub use repair::{
 
 use crate::protocol::{EventFrame, HEADER_SIZE, TAG_SIZE};
 
+/// The public announce stream's scope (§2): every bare `0x0C05` part.
+pub const SCOPE_PUBLIC: u16 = 0;
+
+/// The owner audience's announce stream (slice 11): an origin's
+/// owner-scoped capabilities, readable only by the members of the org its
+/// membership certificate names. Its parts are never sent bare: each is
+/// the sealed plaintext of one version-2 `0x0C04` envelope, and a native
+/// or leaf receiver refuses a bare part of any scope but
+/// [`SCOPE_PUBLIC`].
+pub const SCOPE_ORG_OWNER: u16 = 1;
+
 /// Subprotocol id of a capability part (§2). The next free id in the
 /// `0x0C` capability family after `0x0C04` (scoped announcements).
 pub const SUBPROTOCOL_CAPABILITY_PART: u16 = 0x0C05;

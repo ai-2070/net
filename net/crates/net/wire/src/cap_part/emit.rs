@@ -136,10 +136,15 @@ pub struct SentMark {
     pub refresh: Option<u32>,
 }
 
-/// The origin's emitter for its public stream (scope 0). See the module
+/// The origin's emitter for one of its announce streams: the public one
+/// (scope 0, [`PartEmitter::new`]) or another scope
+/// ([`PartEmitter::for_scope`], slice 11's owner audience). See the module
 /// docs.
 #[derive(Debug, Default)]
 pub struct PartEmitter {
+    /// The stream's scope, signed into every part's header and every
+    /// entry key it derives (§2, §3).
+    scope: u16,
     entity: [u8; 32],
     /// This node's id (derived from `entity`), once anything was synced.
     origin: Option<u64>,
@@ -159,9 +164,26 @@ pub struct PartEmitter {
 pub type Signer<'a> = &'a dyn Fn(&[u8]) -> [u8; 64];
 
 impl PartEmitter {
-    /// An emitter that has emitted nothing.
+    /// An emitter of the public stream (scope 0) that has emitted nothing.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An emitter of the stream `scope` that has emitted nothing. The
+    /// scope is in every part's signed header, so a part it signs cannot
+    /// be taken for another stream's (slice 11: the owner audience's
+    /// parts are [`SCOPE_ORG_OWNER`](super::SCOPE_ORG_OWNER), and only ever
+    /// travel sealed inside `0x0C04` envelopes).
+    pub fn for_scope(scope: u16) -> Self {
+        Self {
+            scope,
+            ..Self::default()
+        }
+    }
+
+    /// The scope this emitter signs its parts for.
+    pub fn scope(&self) -> u16 {
+        self.scope
     }
 
     /// This node's id, once it emitted anything.
@@ -339,7 +361,7 @@ impl PartEmitter {
         let header = PartHeader {
             hop_count: 0,
             entity_id: self.entity,
-            scope: 0,
+            scope: self.scope,
             era: state.era,
             revision: state.revision,
             part_number: 0,
@@ -365,14 +387,14 @@ impl PartEmitter {
         expiry: u32,
         sign: Signer<'_>,
     ) -> Result<Vec<Bytes>, PartError> {
-        let packed = pack_records(0, records)?;
+        let packed = pack_records(self.scope, records)?;
         let count = u16::try_from(packed.len()).map_err(|_| PartError::PartNumberOutOfRange)?;
         let mut out = Vec::with_capacity(packed.len());
         for (number, payload) in packed.iter().enumerate() {
             let header = PartHeader {
                 hop_count: 0,
                 entity_id: self.entity,
-                scope: 0,
+                scope: self.scope,
                 era,
                 revision,
                 part_number: number as u16,
@@ -499,7 +521,7 @@ impl PartEmitter {
             return Err((0, 0));
         };
         let held = (state.era, state.revision);
-        if want.target.scope != 0 || want.target.era != state.era {
+        if want.target.scope != self.scope || want.target.era != state.era {
             return Err(held);
         }
         let parts: Vec<Bytes> = state
