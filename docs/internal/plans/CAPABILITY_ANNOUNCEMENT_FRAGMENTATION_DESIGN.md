@@ -2,7 +2,7 @@
 
 ## Status
 
-**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases. Slice 11 designed and implemented 2026-12-16 (section "Slice 11: org-scoped announcements on parts"), owner decisions S11-1..S11-6 open.** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
+**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases. Slice 11 designed and implemented 2026-12-16 (section "Slice 11: org-scoped announcements on parts"); the owner took decisions S11-1..S11-6 as recommended the same day.** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
 
 - **The problem.** DISC-01 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) was resolved the same day by refusing an announcement that does not fit one packet (`83e995dc7`, `a66f3b887`). The audit's repair direction offered "implement end-to-end announcement fragmentation" as the alternative. This note designs that alternative.
 - **History.** The first draft of this note (`1e08ff586`) compared three designs and recommended B, a signed head with a content-addressed body. The owner chose C, independently signed partitions, with the ten refinements below. They are requirements. This revision designs refined C. It keeps A and B as alternatives considered, with the reason each was not taken.
@@ -1009,7 +1009,7 @@ Fixes to slices 0–9 from the code review, one commit each (`fix(discovery): ca
 
 ### Slice 11: org-scoped announcements on parts (decision 10)
 
-**Status: designed 2026-12-16 against `b26285528` (master, v0.48.0); implemented the same day on `announce-parts-org` (see "Done 2026-12-16" at the end of this section). The owner decisions S11-1 to S11-6 are open; the code follows their recommendations.** This section answers the questions slice 11 was left with: scope ids, packing, forwarding and caches, repair, the fold and ownership, the transition, the leaf, and the SDK surface. "Decisions for the owner" at the end lists what needs a choice. Each has a recommendation, and the implementation follows the recommendations until the owner says otherwise. Line numbers below are at `b26285528`.
+**Status: designed 2026-12-16 against `b26285528` (master, v0.48.0); implemented the same day on `announce-parts-org` (see "Done 2026-12-16" at the end of this section). The owner took decisions S11-1 to S11-6 as recommended on 2026-12-16, and the code implements them.** This section answers the questions slice 11 was left with: scope ids, packing, forwarding and caches, repair, the fold and ownership, the transition, the leaf, and the SDK surface. "Decisions taken (S11)" at the end records each choice and the alternatives not chosen. Line numbers below are at `b26285528`.
 
 #### What is org-scoped today
 
@@ -1253,34 +1253,34 @@ Named, each confirmed RED by mutation and recorded here when it lands:
   - the public serve path staying silent on scope ≠ 0;
   - the leaf's refusal.
 
-#### Decisions for the owner
+#### Decisions taken (S11)
 
-Each has a recommendation, and the implementation follows the recommendation until the owner says otherwise.
+The owner took each decision as recommended on 2026-12-16. The implementation on `announce-parts-org` follows them.
 
 - **S11-1. Parts per envelope, and envelope size.**
-  - *Recommended:* one part per envelope. Every envelope of a stream is padded to one size: 1,687 bytes for format-`0x01` parts, IP-fragmented like every `0x0C04` envelope today. The size is the origin's policy within the envelope cap, not a wire rule (see S11-6).
-  - *Alternative:* four parts per envelope: fewer signatures, but coarser loss and repair.
-  - *Alternative:* MTU-sized envelopes with inner parts of about 735 bytes. This needs an emitter part-size parameter, and is worth doing if org sets grow large.
+  - *Chosen:* one part per envelope. Every envelope of a stream is padded to one size: 1,687 bytes for format-`0x01` parts, IP-fragmented like every `0x0C04` envelope today. The size is the origin's policy within the envelope cap, not a wire rule (see S11-6).
+  - *Not chosen:* four parts per envelope: fewer signatures, but coarser loss and repair.
+  - *Not chosen:* MTU-sized envelopes with inner parts of about 735 bytes. This needs an emitter part-size parameter, and is worth doing if org sets grow large.
 - **S11-2. The owner record's declaration bound.** Today it is 64 for every record (gap 3b).
-  - *Recommended:* 1,024 for owner records, keeping 64 for granted ones (whose descriptor is one tag).
+  - *Chosen:* 1,024 for owner records, keeping 64 for granted ones (whose descriptor is one tag).
   - The owner partition holds at most 1,024 rows. The node-wide worst case therefore rises from 524,288 index associations (8,192 rows × 64) to about 1.5 million (1,024 × 1,024 + 7,168 × 64). Only an org insider minting a thousand providers can reach it.
   - Members refuse a provider with more than 1,024 owner-scoped services whole, as they refuse one with more than 64 today. The provider logs it and counts `org_set_over_record_cap`.
-  - *Alternative:* a node-wide association budget instead of a per-record bound.
+  - *Not chosen:* a node-wide association budget instead of a per-record bound.
 - **S11-3. Anti-entropy for members behind non-member relays.**
-  - *Recommended:* the origin re-floods its org era every fourth keep-alive (about 10 minutes).
-  - *Alternative:* nothing. Such a member then stays incomplete until the origin's next era (a compaction or a restart).
-  - *Alternative:* non-member relays serve envelopes by a deterministic `(era, revision, part)` identity. That exposes the numbering in clear, and puts an org-envelope cache on every relay.
+  - *Chosen:* the origin re-floods its org era every fourth keep-alive (about 10 minutes).
+  - *Not chosen:* nothing. Such a member then stays incomplete until the origin's next era (a compaction or a restart).
+  - *Not chosen:* non-member relays serve envelopes by a deterministic `(era, revision, part)` identity. That exposes the numbering in clear, and puts an org-envelope cache on every relay.
 - **S11-4. Granted audiences stay on legacy envelopes.**
-  - *Recommended:* yes. A granted descriptor is one tag by rule, and scopes `2..` stay reserved.
+  - *Chosen:* yes. A granted descriptor is one tag by rule, and scopes `2..` stay reserved.
   - Revisit only if granted descriptors grow.
 - **S11-5. The metadata relays keep seeing.** Parts envelopes keep the legacy cleartext framing (provider, owner org, certificate, handle, the zero grant sentinel) and add an envelope count per change.
-  - *Recommended:* accept it, as already documented for legacy envelopes (`org_scoped_relay.rs:13-38`).
+  - *Chosen:* accept it, as already documented for legacy envelopes (`org_scoped_relay.rs:13-38`).
   - Hiding the count would need constant-rate cover traffic.
 - **S11-6. Scoped part size under a post-quantum part format** (this is CA-D9 of `CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`, PR #1613).
   - Slice 11 bounds a scoped part by the envelope: at most 5,630 bytes, padded inside the AEAD to a size the origin chooses per stream.
-  - If CA-D1 (a) is chosen, composite scoped parts are capped at 5,630 bytes rather than the 8,104 bytes public composite parts get, leaving about 2,200 bytes of payload each.
-  - *Recommended:* accept that bound for scoped streams, which are small by nature (gap 3 was about 150 services).
-  - *Alternative:* shrink `SCOPED_ANN_TRANSPORT_RESERVE` (2,048 bytes today, against about 90 bytes of real header, tag and framing) to admit parts of about 7,400 bytes. That changes the cap old nodes enforce, so it is a coordinated wire change.
+  - If CA-D1 (a) is chosen in the post-quantum plans, composite scoped parts are capped at 5,630 bytes rather than the 8,104 bytes public composite parts get, leaving about 2,200 bytes of payload each.
+  - *Chosen:* accept that bound for scoped streams, which are small by nature (gap 3 was about 150 services).
+  - *Not chosen:* shrink `SCOPED_ANN_TRANSPORT_RESERVE` (2,048 bytes today, against about 90 bytes of real header, tag and framing) to admit parts of about 7,400 bytes. That changes the cap old nodes enforce, so it is a coordinated wire change.
   - Either way, a composite signature on the envelope itself is a new envelope version, outside both plans.
   - Slice 11 allocates no new subprotocol id. It reuses `0x0C04` and `0x0C06`, and leaves `0x0C07` and `0x0A04` to the plans that propose them.
 
@@ -1306,7 +1306,7 @@ Commits on `announce-parts-org`, after the design (`3ae0386dd`, amended for the 
 - `7e8fc48c5` `docs(plans): capability parts slice 11 — as landed, with the witnesses' mutations` (this record)
 - `e943632fe` `fix(discovery): capability parts slice 11 — pre-push: a Sealer alias and a resolvable doc link`
 
-As landed, with the decisions taken as recommended (S11-1 to S11-6 stay open for the owner) and the deviations:
+As landed, with decisions S11-1 to S11-6 as the owner took them (as recommended, 2026-12-16) and the deviations:
 
 - **Wire.** `PartEmitter::for_scope` signs its scope into every header and derives entry keys under it. `PartEmitter::new` is still the public emitter, so the core's public stream and the leaf are unchanged. `net_wire::cap_part` gains `SCOPE_PUBLIC` and `SCOPE_ORG_OWNER`.
 - **Envelope** (`org_scoped_ann.rs`).
@@ -1376,7 +1376,7 @@ As landed, with the decisions taken as recommended (S11-1 to S11-6 stay open for
 
 ## Decisions taken
 
-The owner took every decision as recommended on 2026-12-14. Before that, on the same day, the owner chose C over B, with entry granularity, per-part signatures, no manifest or part 0, incremental materialization, atomic multi-part entries with timeouts, selective re-request and local leaf budgets (the ten rules).
+The owner took every decision as recommended on 2026-12-14; slice 11's own decisions (S11-1 to S11-6) were likewise taken as recommended on 2026-12-16 and are recorded in that slice's section. Before that, on the same day, the owner chose C over B, with entry granularity, per-part signatures, no manifest or part 0, incremental materialization, atomic multi-part entries with timeouts, selective re-request and local leaf budgets (the ten rules).
 
 1. **What "generation" means in rule 5.** **Chosen: the era, with diffs as revisions within it** (§4, §6). Rule 5 fences partials across eras, and a newer revision of an entry supersedes that entry's partial. *Not chosen:* every diff as a new generation. Any diff would then drop every in-flight partial, and a lost multi-part entry could be recovered only by a full emission.
 2. **Negated predicates on partly known nodes.** **Chosen:**
