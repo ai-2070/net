@@ -1543,7 +1543,10 @@ jobs:
       # change as one diff, compaction without flicker, the keep-alive as
       # one refresh part, a restart's higher era, the origin answering
       # `Want`s for its own parts, a direct late attacher's whole era, the
-      # dual emission to a node that predates parts, and parts off).
+      # dual emission to a node that predates parts, and parts off), plus
+      # the 4 witnesses of the review after v0.48 (parts past their TTL: a
+      # peer attaching to the origin, a part repaired from the origin, a
+      # late attacher behind a relay, a `Want` answered by a relay).
       # The `--test` target is spelled literally for the pin guard.
       - name: Capability announcement parts
         if: ${{ !cancelled() }}
@@ -1560,7 +1563,7 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_entry_parts \
-            --min 19 \
+            --min 23 \
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 

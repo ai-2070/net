@@ -1298,7 +1298,10 @@ async fn past_the_part_ttl(a: &MeshNode, started: Instant) {
     tokio::time::sleep(Duration::from_secs(6).saturating_sub(started.elapsed())).await;
     let stats = a.capability_part_stats();
     assert_eq!(stats.eras_started, 1, "still the first era: {stats:?}");
-    assert!(stats.refreshes_emitted >= 1, "keep-alives flowed: {stats:?}");
+    assert!(
+        stats.refreshes_emitted >= 1,
+        "keep-alives flowed: {stats:?}"
+    );
 }
 
 /// Review after v0.48: a peer that attaches to the origin more than one
@@ -1383,7 +1386,10 @@ async fn a_late_attacher_through_a_relay_past_the_part_ttl_gets_the_era() {
         r.capability_part_stats()
     );
     let c_stats = c.capability_part_stats();
-    assert_eq!(c_stats.parts_refused, 0, "nothing expired reached C: {c_stats:?}");
+    assert_eq!(
+        c_stats.parts_refused, 0,
+        "nothing expired reached C: {c_stats:?}"
+    );
     assert_eq!(
         c_stats.wants_sent, 0,
         "the replay carried the era, renewed: {c_stats:?}"
