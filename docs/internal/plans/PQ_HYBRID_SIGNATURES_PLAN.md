@@ -1,7 +1,8 @@
 # Hybrid Ed25519 + ML-DSA-65 Signatures — Plan
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
-Each phase opens only on its own sign-off. Read at `master` `05c59f127`.
+Each phase opens only on its own sign-off. Written at `master` `05c59f127`
+(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16.
 
 This plan moves Net's signed formats from Ed25519 alone to a **composite**
 signature: Ed25519 plus ML-DSA-65, where both must verify.
@@ -33,13 +34,13 @@ exists for that reason.
 ### Keys and seeds today
 
 - **Entities.** `EntityKeypair` (`src/adapter/net/identity/entity.rs:190`)
-  wraps an `ed25519_dalek::SigningKey` built from 32 random bytes (`:214-229`).
+  wraps an `ed25519_dalek::SigningKey` built from 32 random bytes (`:214-232`).
   - `EntityId` *is* the 32-byte verifying key (`:23`).
   - `node_id` and `origin_hash` are BLAKE2s derivations of it (`:47`, `:61`).
   - Verification uses `verify_strict` (`:79-81`).
 - **SDK persistence.** The SDK persists an identity as its **32-byte seed**
-  (`sdk/src/identity.rs:97` `from_seed`; `to_bytes` per the doc comment at
-  `:101-108`).
+  (`sdk/src/identity.rs:97` `from_seed`; `to_bytes` at `:113`, doc comment
+  `:101-112`).
 - **Org roots.** `OrgKeypair` (`src/adapter/net/behavior/org.rs:195`) is the
   same shape. `OrgId` is the raw verifying key (`:106`, `:121`).
   - Org authority state lives in files such as `owner-membership.json` and
@@ -50,13 +51,18 @@ exists for that reason.
   device-enrollment seeds.
 - **Precedent for derived keys.** The Noise static key is already derived from
   the identity seed with a versioned BLAKE3 context:
-  `NOISE_STATIC_KEY_CONTEXT = "net-noise-static-key-v1"` (`mesh.rs:3138`),
-  `NoiseStaticKey::derive_from_identity` (`mesh.rs:3170-3173`), pinned by a
-  golden vector. "No second secret to store" is an established pattern here.
+  `NOISE_STATIC_KEY_CONTEXT = "net-noise-static-key-v1"` (`mesh.rs:3493`),
+  `NoiseStaticKey::derive_from_identity` (`mesh.rs:3525-3527`), pinned by a
+  golden vector (`a_derived_noise_key_follows_the_identity_seed`,
+  `mesh.rs:63417`). "No second secret to store" is an established pattern here.
 - **Browser leaf.** The leaf has its own Ed25519 helpers
   (`leaf/src/identity.rs:191` `sign -> [u8; 64]`, `:203`
   `verify_entity_signature`) and its own `ed25519-dalek` dependency
-  (`leaf/Cargo.toml:70`). Anything added here must also build for wasm32.
+  (`leaf/Cargo.toml:88`). Anything added here must also build for wasm32.
+  Since 0.48 the leaf also signs and verifies capability parts, through the
+  shared sans-IO emitter/receiver in `net-mesh-wire` (`wire/src/cap_part/`),
+  which takes the Ed25519 signer from the caller and has no signature
+  implementation of its own.
 
 ### Fixed sizes and caps that a ~3.4 KB composite signature hits
 
@@ -67,10 +73,27 @@ Composite size, as an estimate: 64 B Ed25519 + 3309 B ML-DSA-65 + 1 B
 |---|---|---|---|---|
 | `OrgCallProof` header | `MAX_ORG_CALL_PROOF_BYTES = 1024` (`behavior/org_call.rs:156`) | cert 156 B + grant 185 B (+ grant 318 B) + call signature | ~10 KB same-org, ~14 KB cross-org | [`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md) |
 | Sensing frame (0x0C03) | `MAX_SENSING_FRAME_BYTES = 4096` (`behavior/sensing/wire.rs:107`) | one 64 B signature per attestation | 3.4 KB signature alone, per attestation | [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md) |
-| `CapabilityAnnouncement` (JSON, hex) + `owner_cert` | one packet, `MAX_PACKET_SIZE = 8192` (`wire/src/protocol.rs:33`) | ~0.2 KB of signatures | ~13 KB as hex (2 signatures) | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) |
-| `ScopedCapabilityAnnouncement` | `MAX_SCOPED_ANN_ENCODED_BYTES = MAX_PACKET_SIZE − reserve` (`behavior/org_scoped_ann.rs:79`) | embedded cert 156 B + own signature | ~6.9 KB of signature material before the ciphertext | same as above |
+| Capability **part** (`0x0C05`, format `0x01`; new in 0.48, on by default) | one part ≤ `MAX_PART_BYTES` = 1,144 B (1,232-byte datagram; `wire/src/cap_part/mod.rs:68-72`); fixed overhead 121 B = 57 B header + 64 B signature (`:84-94`) | one 64 B Ed25519 signature per part over `"net.cap.part.v1" ‖ part[1..end−64]` (`:105-107`); the `owner_cert` travels inside the `NODE` entry | a ~3,373 B composite signature is larger than a whole part: **size-blocked at the part level**, however the entries are packed | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) (format-`0x02` parts, CA1–CA4; part size vs signed per-revision root is its decision CA-D1) |
+| Legacy `CapabilityAnnouncement` (JSON, hex) + `owner_cert` on `0x0C00` | one packet, `MAX_PACKET_SIZE = 8192` (`wire/src/protocol.rs:33`); still sent while a set fits one packet; an oversize set is refused with a typed `AnnounceRefusal` (`src/error.rs:93`) with parts off, sent as parts with parts on | ~0.2 KB of signatures | ~13 KB as hex (2 signatures): **can never carry a composite signature** | not migrated: slice 10 removes `0x0C00` (next breaking release), and that removal is a prerequisite of HS6 for announcements (see HS6) |
+| `ScopedCapabilityAnnouncement` (`0x0C04`) | `MAX_SCOPED_ANN_ENCODED_BYTES = MAX_PACKET_SIZE − reserve` (`behavior/org_scoped_ann.rs:79`) | embedded cert 156 B + own signature | ~6.9 KB of signature material before the ciphertext | same as above (org-scoped parts, "slice 11", are not done) |
+| Sensing interest frame (`0x0C02`): `OrgCapabilityRegistration`, `OrgProviderRegistration`, `GrantedProviderRegistration` (`behavior/sensing/frames.rs:165`, `:205`, `:247`) | `MAX_SENSING_FRAME_BYTES = 4096`, both sensing subprotocols (`behavior/sensing/wire.rs:107`); inline constraints up to 1 KiB of it | org variants embed the registering hop's `OrgMembershipCert` (156 B); the granted (SENSE) variant adds the `OrgDispatcherGrant` and `OrgCapabilityGrant`: 659 B of credentials | ~3.5 KB per org variant; ~10.6 KB for the granted variant | **no sibling plan covers it** (decision HD10). Missed at `05c59f127`, where the variants already existed; 0.48 made them user-facing (org sensing leader, SENSE grants) |
+| Subnet admission `Present` (`0x0A02`, `subnet/admission_wire.rs:36`) | credential set ≤ `MAX_SET_BYTES = 4096` (`:38`); the 238 B presentation rides beside it, and the whole message is one unfragmented event, ≤ `MAX_EVENT_SIZE` = 8,104 B (`wire/src/protocol.rs:55`, enforced in `send_subprotocol_to_node`) | presentation 238 B + leaf grant 198 B (+ issuer grant 158 B for `OneHop`) | `Direct`: set ~3.5 KB, message ~7.2 KB, fits, barely; `OneHop`: set ~7 KB, message ~10.7 KB, over both caps | **no sibling plan covers it** (decision HD10) |
 | Revocation relay header | `MAX_RELAY_HEADER_BYTES = 4 KiB`, ≤16 items (`behavior/org_revocation_relay.rs:46`, `:49`) | 16 bundles fit | about one bundle fits | the credential-cache plan (reference by digest) |
-| `TokenChain` | `MAX_CHAIN_DEPTH = 8` (`identity/token.rs:777`) | 8 × 169 B ≈ 1.4 KB | 8 × ~3.5 KB ≈ 28 KB | Part B B2 (token v2), then reference by digest (HS0 audit decides) |
+| `TokenChain` (also carried raw in the MCP `net-delegation` nRPC header, values ≤ `MAX_RPC_HEADER_VALUE_LEN = 4096`, `cortex/rpc.rs:429`, leaf `rpc_wire.rs:114`) | `MAX_CHAIN_DEPTH = 8` (`identity/token.rs:777`) | 8 × 169 B ≈ 1.4 KB; the MCP gateway chain is 3 links, 507 B | 8 × ~3.5 KB ≈ 28 KB; the 3-link MCP chain ~10.5 KB, over the header cap | Part B B2 (token v2), then reference by digest (HS0 audit decides) |
+
+**Updated 2026-12-16 — checked and not signed, so out of scope:** the gang
+quorum frames on `0x1200` (`behavior/gang/quorum_wire.rs:27`) ride the
+authenticated session unsigned, but a `Propose` embeds the proposer's fold
+`SignedAnnouncement<ReservationAnnouncement>` (`:45`), a new carrier of an
+existing family (HS4). Capability-part repair (`Want` / `NotHeld` on `0x0C06`)
+is session-authenticated and unsigned (`wire/src/cap_part/repair.rs:10-11`).
+The NHS-02 incumbency proof is a BLAKE2s MAC (`net-routed-rotation-v1`,
+`wire/src/crypto.rs:1171`), and its `0x0A03` session probe carries no
+signature. The REPL-07 chain digest is non-cryptographic `xxh3_64`
+(`redex/chain.rs`). The org sensing leader relays providers' own
+`ReadinessAttestation`s and signs nothing new; the SENSE right is a bit in
+the existing `OrgCapabilityGrant` rights (`org_grant.rs:142`), which stays
+318 B.
 
 **Fixed-size codecs** assert their sizes at compile time, and each needs a new
 format version, not a resized field:
@@ -81,29 +104,60 @@ format version, not a resized field:
 - `PermissionToken` 169 B (`token.rs:174`)
 - five subnet credential codecs at `WIRE_SIZE = SIGNED_PAYLOAD_SIZE + 64`
   (`subnet/auth.rs:357`, `:578`, `:764`, `:923`, `:1830`)
+- capability part format `0x01`: `PART_SIGNATURE_SIZE = 64`, the last 64
+  bytes of every part (`wire/src/cap_part/mod.rs:90`). The part carries a
+  signed `format` byte, so format `0x02` is the new version (CA plan).
+- blind-relay `REGISTER_LEN = 1 + 32 + 16 + 64`
+  (`traversal/blind_relay.rs:126`)
+- the MCP delegated-invoke envelope `ENVELOPE_LEN = 8 + 8 + 64`
+  (`adapters/mcp/src/wrap/delegation.rs:52`)
+
+**Bounded variable-size formats** whose caps are local constants rather than
+a transport limit (the enrollment family rides its own TCP/Noise channel with
+`u16`-length frames). A composite signature does not fit several of them, so
+their v2 forms need new caps:
+
+| Format | Cap | Fits a composite signature? |
+|---|---|---|
+| `MembershipInvite` (`sdk/src/enrollment/invite.rs:43`, domain `net-mesh membership invite v1`) | `MAX_INVITE_BYTES = 1024` | no; and the `netmesh-join_` token string grows by ~4.6 KB of base64 |
+| membership receipt (`sdk/src/enrollment/bundle.rs:27-28`) | `MAX_RECEIPT_BYTES = 512` | no |
+| redemption request: signed invite + intent + subject signature (`sdk/src/enrollment/redeem.rs:43`) | `MAX_REQUEST_BYTES = 4096` | no (~7 KB with two composite signatures) |
+| enrollment bundle (`redeem.rs:45`) | `MAX_BUNDLE_BYTES = 32 KiB` | yes |
+| browser bootstrap credential (`sdk/src/bootstrap_credential.rs:98`, domain `net-mesh browser bootstrap credential v2`) | `MAX_CREDENTIAL_BYTES = 8 KiB` | yes, one signature; the string form is the open question (HS0) |
 
 ### Hot paths (per-operation cost matters)
 
 - **Org-gated RPC.** `verify_org_admission` (`behavior/org_admission.rs:507`)
   runs on every call (3 checks same-org, 4 cross-org, uncached). Call-binding
   checks are at `:770`, `:782`.
-- **Sensing.** `sign_attestation` at `mesh.rs:29746` runs once per beat (50 ms
-  floor per stream). `verify_attestation` at `mesh.rs:41668` runs per received
-  attestation.
+- **Sensing.** `sign_attestation` (`behavior/sensing/wire.rs:456`, called at
+  `mesh.rs:30599`) runs once per beat (50 ms floor per stream); refusal beats
+  sign at `mesh.rs:43613`. `verify_attestation` (`sensing/wire.rs:505`,
+  called at `mesh.rs:43003`) runs per received attestation.
+- **Capability parts.** Every part is verified on arrival, one Ed25519 verify
+  per part, and an origin re-signs the parts of each new revision.
 
 ### ABI and other languages
 
 - **C ABI.** Three functions hard-code 64-byte Ed25519 signatures:
   - `net_identity_sign` writes exactly 64 bytes into `out_sig[64]`
-    (`include/net.go.h:723`);
+    (comment `include/net.go.h:729`, declaration `:747-749`; mirrored in
+    `go/net.h:732`);
   - `net_verify_signature` requires `signature_len == 64` and
-    `entity_id_len == 32` (`include/net.go.h:724-740`);
+    `entity_id_len == 32` (`include/net.go.h:730-745`);
   - `NetDeckOperatorSignature` says `signature_len` "MUST be 64"
-    (`include/net_deck.h:602-609`).
+    (`include/net_deck.h:602-610`).
+
+  The headers added since (`net_sensing.h`, `net_subnet.h`,
+  `net_transport.h`) carry no signature-length assumption.
 - **Payments golden vectors verify Ed25519 natively** in each language:
   - Go: `ed25519.Verify` (`go/payments_golden_vectors_test.go:248`)
-  - Node: KeyObject SPKI (`bindings/node/test/payments_golden_vectors.test.ts:174`)
-  - Python: `cryptography` (`bindings/python/tests/test_payments_golden_vectors.py:89-90`)
+  - Node: KeyObject SPKI (`bindings/node/test/payments_golden_vectors.test.ts:174-180`)
+  - Python: `cryptography` (`bindings/python/tests/test_payments_golden_vectors.py:94-95`)
+
+  The six `SignedEnvelope` implementors are unchanged: quote, quote request,
+  billing event, verification event, settlement ref and asset registry
+  (`payments/src/core/*.rs`).
 
   These either gain a native ML-DSA verifier or switch to verifying through the
   binding.
@@ -112,8 +166,12 @@ format version, not a resized field:
 - **Signature bytes used as identity.** The routing registry keys
   currentness on `grant_signature: [u8; 64]`
   (`behavior/org_routing_registry.rs:229`). The CI witness
-  `the_signed_grant_identity_is_part_of_scope_currentness` pins this
-  (`.github/workflows/ci.yml:283`).
+  `the_signed_grant_identity_is_part_of_scope_currentness`
+  (`org_routing_wiring_tests.rs:4764`) pins this
+  (`.github/workflows/ci.yml:295`).
+- **Capability-part vectors** pin the 64-byte signature too:
+  `tests/cross_lang_wire/capability_part_*.json` (`signature_hex`,
+  `signing_message_hex`), replayed by `tests/cross_lang_wire.rs`.
 
 ---
 
@@ -180,7 +238,7 @@ xi = BLAKE3-derive_key("net-ml-dsa-65-seed-v1", ed25519_seed)   // 32 B
 (mldsa_pk, mldsa_sk) = ML-DSA-65.KeyGen_internal(xi)          // FIPS 204 seeded keygen
 ```
 
-This mirrors `NoiseStaticKey::derive_from_identity` (`mesh.rs:3170`).
+This mirrors `NoiseStaticKey::derive_from_identity` (`mesh.rs:3525`).
 
 **Consequences:**
 
@@ -259,7 +317,7 @@ other lifetimes.
 |---|---|---|---|
 | Org-gated RPC (server) | 3–4 verifies per call | +~150–400 µs per call, and doesn't fit in the 1 KB header | credentials verified once per session/cache; per call ≈ one composite verify, +~50–100 µs |
 | Sensing origin | ~2,500–3,300 streams per core at 20 signatures/s | ~150–400 streams per core; ~68 KB/s of signatures per stream | one composite signature per tick per origin, independent of stream count |
-| Capability announcements | per-ingest verify of announcement + cert | ~2–3× verify CPU per ingest; doesn't fit in a packet | binary encoding; certs verified once and cached by digest |
+| Capability announcements | one verify per part on arrival (0.48 parts), plus announcement + cert on legacy `0x0C00` | ~2–3× verify CPU per part; a composite signature doesn't fit in a part | format-`0x02` parts (CA plan); signature count per revision depends on CA-D1; certs verified once and cached by digest |
 | Connection setup, data path | — | unchanged by this plan | unchanged |
 
 The three size plans pay off today on CPU and bandwidth with Ed25519 alone, and
@@ -289,8 +347,12 @@ merged. Each later wave also requires the relevant sibling plan.
    prototype feature. Record p50 and p99. Repeat on wasm32 for the leaf.
 3. **Byte-stability audit** (§1.4). List every place that keys on, digests or
    dedups signature bytes, and whether it assumes deterministic re-signing.
-4. **Per-format size and lifetime audit.** Complete the §0 table for all 28
-   signed families. For each, record:
+4. **Per-format size and lifetime audit.** Complete the §0 table for all
+   signed families: the 28 counted at `05c59f127` (Part B §B.1), plus
+   capability parts (`net.cap.part.v1`), which landed since, so 29. Part B's
+   "none are in the wire crate" no longer holds: the part codec and its
+   signing message live in `net-mesh-wire`, though the signer is the
+   caller's. For each, record:
    - carrier and cap;
    - signatures per message;
    - credential lifetime;
@@ -299,10 +361,22 @@ merged. Each later wave also requires the relevant sibling plan.
    - non-Rust parsers.
 
    Cases to confirm explicitly:
-   - MCP `net-delegation-sig` header limits;
+   - MCP `net-delegation-sig` header limits. **Updated 2026-12-16:** the
+     envelope is a fixed 80 B (`ENVELOPE_LEN`) signed under
+     `net-mcp-invoke-v2` (DELEGATION-01, which binds the provider's node id);
+     nRPC header values are capped at 4,096 B, so the ~3.4 KB composite
+     envelope fits alone but the `net-delegation` chain beside it does not
+     (§0 table). DELEGATION-01 cut v1 off with **no** compatibility window;
+     that is a precedent this plan does not follow (HD8 dual-issue, §1.5
+     dual-accept);
    - subnet admission (presentation + leaf grant + optional issuer grant in one
-     message);
-   - fold `SignedAnnouncement` payload sizes;
+     message). **Updated 2026-12-16:** read from the code, the `OneHop` set
+     does not fit `MAX_SET_BYTES = 4096` with composite signatures (§0 table);
+     HS0 measures and HD10 decides;
+   - fold `SignedAnnouncement` payload sizes, including its new carrier, the
+     gang-quorum `Propose` on `0x1200`;
+   - the sensing interest frame's embedded credentials (`0x0C02`, §0 table);
+   - the enrollment family's local caps (§0 bounded-format table);
    - the browser bootstrap credential's string form (URL or QR length, ~4.6 KB
      of base64 for the signature alone).
 
@@ -324,7 +398,8 @@ merged. Each later wave also requires the relevant sibling plan.
   - malleated ML-DSA is rejected;
   - a wrong `SigAlg` is rejected.
 - wasm: add `composite_signature_round_trip_runs_on_wasm` to the `wasm-wire`
-  REQUIRED list and the leaf suite.
+  job's executed-test list (the `for t in …` loop, `ci.yml:7201`) and the
+  leaf suite.
 
 **HS2 — keys reach verifiers** *(work owned by [`PQ_IDENTITY_PLAN.md`](PQ_IDENTITY_PLAN.md))*
 
@@ -336,15 +411,28 @@ cache must have landed.
 
 Single signature per message, not packet-bound or with room to spare:
 
-- identity proof (once per session)
-- blind-relay REGISTER
-- leaf `EstablishmentProof` and `SignalEnvelope`
+- identity proof (once per session; `0x0A01`, `identity/proof.rs:76`)
+- blind-relay REGISTER (`traversal/blind_relay.rs`; a fixed 113 B today, so
+  v2 is a new length)
+- leaf `EstablishmentProof` and `SignalEnvelope` (`leaf/src/establish.rs:186`,
+  `leaf/src/control_plane.rs:162`)
 - subnet control facts and floors. The floor store persists exact signed bytes
   and re-verifies them on load, so both versions must load.
-- subnet credentials, if the HS0 audit shows admission fits
-- `IdentityEnvelope`
-- MeshOS `OperatorSignature`. This is a C ABI change; see HS5.
-- the enrollment family (TCP channel; confirmed per format in HS0)
+- subnet credentials, if the HS0 audit shows admission fits. **Updated
+  2026-12-16:** read from the code, it fits only for the `Direct` set; a
+  `OneHop` set (issuer grant + leaf) exceeds the 4,096 B `MAX_SET_BYTES` on
+  `0x0A02`, and the whole message exceeds one packet (§0 table). Unless HD10
+  resolves the v2 `Present` here, the subnet grant formats move to HS4.
+- `IdentityEnvelope` (`identity/envelope.rs:191`)
+- MeshOS `OperatorSignature` (`behavior/meshos/ice.rs:166`; its `signature`
+  is already a `Vec<u8>`). This is a C ABI change; see HS5.
+- the enrollment family (TCP channel; confirmed per format in HS0).
+  **Updated 2026-12-16:** the invite (1,024 B), receipt (512 B) and
+  redemption request (4,096 B) caps do not admit a composite signature (§0
+  bounded-format table). These are local constants on a channel with
+  `u16`-length frames, so each v2 format takes a new cap; the invite's join
+  token string length is the real constraint, as for the bootstrap
+  credential.
 - the browser bootstrap credential, if the HS0 string-length audit passes
 
 Each format gets:
@@ -356,13 +444,19 @@ Each format gets:
 
 **HS4 — wave 2: formats gated on the size plans**
 
+HS4 opens when CC3, CA4 (with CA-D1 decided), SB5 and Part B B2 (token v2)
+have landed, matching the roadmap's wave 3, plus the HD10 carriers below.
+
 | Format(s) | Requires |
 |---|---|
-| `OrgMembershipCert`, `OrgDispatcherGrant`, `OrgCapabilityGrant`, `OrgCallProof` / `OrgStreamCallProof` | [`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md) (credentials once per session, reference by digest) |
+| `OrgMembershipCert`, `OrgDispatcherGrant`, `OrgCapabilityGrant`, `OrgCallProof` / `OrgStreamCallProof` | [`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md) (credentials once per session, reference by digest; CC3) |
 | `OrgRevocationBundle`, `OrgGrantRevocationBundle` in the relay header | same plan (reference by digest), or a raised relay-header cap |
-| `CapabilityAnnouncement` + `owner_cert`, `ScopedCapabilityAnnouncement`, fold `SignedAnnouncement` | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) |
-| `ReadinessAttestation` | [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md) |
-| `PermissionToken` / `TokenChain` | Part B B2 (token v2), then a digest-reference carrier for chains (HS0 decides) |
+| Capability parts (format `0x01` → format-`0x02` parts on `0x0C05`, signed `sig_alg`, domain `net.cap.part.v2`, capability tag `net.capability.parts_v2@1`); `ScopedCapabilityAnnouncement` (`0x0C04`); fold `SignedAnnouncement` (fold wire and the gang `0x1200` `Propose`) | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) CA1–CA4. A composite signature does not fit a 1,144 B part, so CA4 cannot ship before CA-D1 (larger PQ parts vs a signed per-revision root) is decided |
+| Legacy `CapabilityAnnouncement` + `owner_cert` on `0x0C00` | never migrated: removed by fragmentation slice 10, a prerequisite of HS6 (below) |
+| `ReadinessAttestation` | [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md) (SB5; the batch frame is provisionally `0x0C07`) |
+| Credentials embedded in the sensing interest frame (`0x0C02`) | HD10 (no sibling plan covers it) |
+| Subnet admission `Present` with a `OneHop` set (`0x0A02`) | HD10, if not handled in HS3 |
+| `PermissionToken` / `TokenChain`, including the MCP `net-delegation` header, and the MCP `net-mcp-invoke-v2` per-invoke signature presented with it | Part B B2 (token v2), then a digest-reference carrier for chains (HS0 decides) |
 
 **Routing registry.** Change `grant_signature: [u8; 64]` to a 32-byte digest
 of the signature bytes, which works for both algorithms. Update the
@@ -380,20 +474,36 @@ commit, with its semantics unchanged.
   - `net_identity_sign` and `net_verify_signature` stay Ed25519-only and are
     documented as such.
   - `NetDeckOperatorSignature` lengths are validated per algorithm.
-  - ABI changes land with `include/*.h`, `go/net.h` and
-    `abi_stability_*_test.go` in one commit.
+  - ABI changes land with `include/*.h`, `go/net.h` and the Go guards in
+    one commit: `go/header_parity_test.go` keeps `go/net.h` and
+    `include/net.go.h` functionally identical, and `go/abi_stability_test.go`
+    plus the `abi_stability_*_test.go` files pin constants and selected
+    declarations. None of them pins `net_identity_sign` /
+    `net_verify_signature` specifically today, so HS5 adds a guard for the
+    new entry points.
 - **Payments `SignedEnvelope` objects:**
   - quotes, quote requests, billing, verification, settlement refs, asset
     registry;
   - v2 `object@2` tags;
   - the Go/Node/Python golden-vector tests either use a native ML-DSA verifier
     where the language has a vetted one, or verify through the binding.
-- **Cross-language fixtures.** New v2 vectors in `cross_lang_org`,
-  `cross_lang_wire` (enrollment) and `cross_lang_payments`. Bump the
-  per-language roster counts in `ci.yml` in the same commit as the vectors.
+- **Cross-language fixtures.** New v2 vectors in `tests/cross_lang_org`,
+  `tests/cross_lang_wire` (enrollment) and `tests/cross_lang_payments`. The
+  format-`0x02` capability-part vectors beside
+  `tests/cross_lang_wire/capability_part_*.json` belong to the CA plan (CA1).
+  Bump the per-language roster counts in `ci.yml` in the same commit as the
+  vectors (for example the streaming-opening authority's `== 130 rows` pin,
+  `ci.yml:3375`).
 
 **HS6 — end dual-accept (the actual security milestone)**
 
+- **Prerequisite for announcements: fragmentation slice 10 has shipped.**
+  Legacy `0x0C00` can never carry a composite signature, and 0.48 still sends
+  it for every set that fits one packet (and, alone, for a set that cannot be
+  entries). While a verifier accepts `0x0C00`, an Ed25519 forger presents
+  announcements there, so v1 acceptance cannot end for capability
+  announcements, and Milestone S cannot be claimed, until slice 10 removes
+  `0x0C00` in a breaking release.
 - Org and subnet authorities can publish `min_sig_alg` floors (§1.5).
 - Mesh `signature_policy` defaults move from `CompositeWhenSupported` to
   `CompositeRequired` on the roadmap's schedule.
@@ -423,8 +533,9 @@ commit, with its semantics unchanged.
 - Composite keys are derived from existing seeds, with no new secret files.
 - Composite sign/verify runs on native and wasm32, with measured p50/p99 in the
   two signature benchmarks.
-- The three size plans have landed, and no carrier exceeds its cap with
-  composite signatures.
+- The three size plans have landed, the HD10 carriers are resolved, and no
+  carrier exceeds its cap with composite signatures.
+- Legacy `0x0C00` announcements are gone (fragmentation slice 10).
 - Authorities can require composite via signed floors. With that floor set,
   verifiers refuse v1 objects.
 - The ABI and every binding expose algorithm-aware sign/verify. v1 entry points
@@ -445,6 +556,7 @@ commit, with its semantics unchanged.
 | HD7 | Dual-accept window length | Longer than the longest-lived v1 credential in the deployment. At least the 30-day subnet grant cap; set per format in HS0. |
 | HD8 | Long-lived credentials during the window | Dual-issue v1 + v2. |
 | HD9 | Payments signed objects | Include in HS5 (they are Net-signed, unlike chain signatures). |
+| HD10 | *(new 2026-12-16)* Size-blocked carriers no sibling plan covers: credentials embedded in the sensing interest frame (`0x0C02`, 4 KiB cap; ~10.6 KB for a granted registration), the subnet admission `Present` (`0x0A02`, 4 KiB set cap inside one ≤ 8,104 B event; `OneHop` ~10.7 KB), and the enrollment family's local caps (invite 1 KiB, receipt 512 B, redemption request 4 KiB) | Owner to decide. Suggested: carry org credentials in `0x0C02` by digest, reusing the credential-cache plan's CC2/CC3 install, rather than raising the 4 KiB sensing cap; for `Present`, either the same by-reference install for the issuer grant or a multi-message exchange, since a `OneHop` message exceeds one packet; give the v2 enrollment formats new caps sized from HS0, since their caps are local constants, not a transport limit. |
 
 ## 5. Not in this plan
 

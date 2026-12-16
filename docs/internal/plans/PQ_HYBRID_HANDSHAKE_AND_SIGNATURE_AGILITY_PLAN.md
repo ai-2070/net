@@ -2,7 +2,8 @@
 
 **Status: DRAFT FOR REVIEW (2026-12-02; cross-links updated 2026-12-04).**
 Nothing here is authorized for build. Each phase opens only on its own
-sign-off. Read at `master` `05c59f127`.
+sign-off. Written at `master` `05c59f127` (2026-12-04); re-read and updated at
+`b26285528` (v0.48.0) on 2026-12-16.
 
 This plan is part of the set sequenced by
 [`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md).
@@ -17,16 +18,20 @@ This plan covers two independent tracks:
   version bump, not a redesign. Part B ships **no** post-quantum signatures.
 
 Neither track changes the per-packet data path: payload AEAD stays
-ChaCha20-Poly1305 via `ring`, with the same keys and code path once a session
-exists.
+ChaCha20-Poly1305 (`ring` natively, the pure-Rust `chacha20poly1305` on wasm32
+and ESP-IDF, behind the `wire/src/aead.rs` seam), with the same code path once
+a session exists.
 
 ---
 
 ## 0. Where things stand
 
-- **Handshake.** `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` (`wire/src/crypto.rs:22`),
-  prologue tag `net-handshake-v2` (`wire/src/crypto.rs:61`). Classical only.
-- **Signatures.** Ed25519 everywhere (28 signed object families, inventory in
+- **Handshake.** `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` (`wire/src/crypto.rs:23`),
+  prologue tag `net-handshake-v2` (`HANDSHAKE_VERSION_TAG`, `wire/src/crypto.rs:70`).
+  Classical only. Since v0.48 (NHS-02) every handshake message carries a
+  flags byte, and a routed msg1 can carry a proof of incumbency (A.1).
+- **Signatures.** Ed25519 everywhere (29 signed object families: the 28 of
+  the first draft plus capability parts, which landed in v0.48; inventory in
   B.1). No object carries an algorithm identifier. Identities (`EntityId`,
   `OrgId`) *are* raw 32-byte Ed25519 public keys.
 - **Post-quantum code.** None. No `ml-kem`, `ml-dsa`, `pqcrypto` or Kyber crate
@@ -56,65 +61,149 @@ So the PSK is not a reliable outsider defence until
 [`ENROLLMENT_PQ_HANDSHAKE_PLAN.md`](ENROLLMENT_PQ_HANDSHAKE_PLAN.md) ships. That
 plan targets no later than A4's release N+1.
 
+**Updated 2026-12-16: NHS-02 and what v3 does not change.** Under NKpsk0 the
+initiator is anonymous, so any PSK holder can claim a node id. v0.48's NHS-02
+(`docs/internal/plans/NHS02_ROUTED_REPLACEMENT_DESIGN.md`) lets a routed msg1
+replace a *live* session only with a proof of incumbency (a BLAKE2s-MAC under a
+key derived from the incumbent session's route-hop keys) or after the
+incumbent fails a probe on subprotocol `0x0A03`. The release notes list its
+remainder as not fixed: a PSK holder can still claim a node id that has no
+session, and a replayed msg1 is admitted once its incumbent is silent or fails
+a probe. v3 keeps NKpsk0, so:
+
+- **v3 changes none of that remainder.** The initiator stays anonymous. A
+  replayed v3 msg1 still displaces without yielding keys, just as a v2 one
+  does: the replayer holds neither the X25519 ephemeral nor the ML-KEM
+  decapsulation key. Closing the remainder means binding node ids to
+  identities, which is
+  [`PQ_IDENTITY_PLAN.md`](PQ_IDENTITY_PLAN.md) and identity-proof work, not
+  this plan.
+- **The proof stays classically protected inside v3.** It rides in msg1,
+  which Noise encrypts under `es` and the PSK. `ss_kem` exists only from msg2
+  on. By design the tag does not bind the msg1 ephemeral. So a PSK holder
+  with a quantum computer *at the time of the attack* could read a live tag
+  and reuse it in a fresh msg1 to replace a live incumbent. That falls under
+  the third row of the table above, alongside breaking the responder's static
+  key, and stays out of scope. Recorded traffic gives nothing later: a tag is
+  worthless once its incumbent session is replaced.
+
 ---
 
 # Part A — Hybrid handshake (`net-handshake-v3`)
 
 ## A.1 Findings
 
-**Message sizes today** (UDP payload, before IP/UDP headers; header is 68 B,
-routing header 18 B):
+**Message sizes today** (UDP payload, before IP/UDP headers; header is 68 B
+(`wire/src/protocol.rs:17`), routing header 18 B (`wire/src/route_codec.rs:25`);
+a Noise message is the 32-byte ephemeral, the payload and a 16-byte tag):
 
 | Path | msg1 | msg2 |
 |---|---|---|
-| Direct, `NetAdapter`, RTC direct | 116 B | 116 B |
-| Routed (`connect_via`; msg1 carries the 8-byte node id) | 142 B | 134 B |
-| Leaf-relayed | 134 B | 134 B |
+| Direct `MeshNode` (`connect` / `accept`) and native RTC | 117 B | 117 B |
+| `NetAdapter` (point-to-point) | 116 B | 116 B |
+| Browser leaf to anchor (RTC; leaf msg1, anchor `accept_rtc` msg2) | 116 B | 117 B |
+| Routed (`connect_via`) | 143 B; **183 B with an incumbency proof** | 135 B |
+| Leaf-relayed (leaf to leaf through an anchor) | 134 B | 134 B |
 
-Both Noise payloads are empty on every path except routed msg1
-(`mesh.rs:54627-54629`).
+**Updated 2026-12-16 (NHS-02, v0.48).** Noise payloads are no longer empty
+(`src/adapter/net/handshake_payload.rs`):
+
+```text
+routed msg1        = node_id (u64 LE) ‖ flags (u8) ‖ [ session_id (u64 LE) ‖ tag (32) ]
+direct msg1, msg2  = flags (u8)          // MeshNode direct, routed msg2, RTC
+```
+
+- `flags`: `0x01` answers incumbency probes, `0x02` a proof follows (routed
+  msg1 only).
+- The proof is `IncumbencyProof { session_id, tag }`. Its tag is
+  `rotation_tag` (`wire/src/crypto.rs:1212`) under `rotation_key`
+  (`:1189`), which is derived from the incumbent's route-hop keys
+  (labels `net-rotation-key-v1` and `net-routed-rotation-v1`). The
+  initiator attaches it when it already holds a session with the
+  destination (`try_connect_via_once`, `mesh.rs:56408-56419`).
+- `NetAdapter` (`src/adapter/net/mod.rs:891`, `:1153`) and the leaf
+  (`leaf/src/session.rs:199`, `:324`) still send empty payloads.
+- Every decoder ignores bytes past what it reads, and a message with no flags
+  byte comes from an older peer. **The v2 payloads are therefore open-ended:**
+  later fields can be appended.
 
 **Key derivation** (`wire/src/crypto.rs`):
 
-- Raw Split outputs via snow's `dangerously_get_raw_split()` (`:415`, needs the
-  `risky-raw-split` feature, already on).
-- `DirectionalKeys::derive` (`:503-536`) expands each Split output with
-  `derive_key` (`:1130-1149`): keyed BLAKE2s-MAC extract (`"net-kdf-v1"`) then
+- Raw Split outputs via snow's `dangerously_get_raw_split()` (`:431`, needs the
+  `risky-raw-split` feature, already on for every target in `wire/Cargo.toml`).
+- `DirectionalKeys::derive` (`:519-552`) expands each Split output with
+  `derive_key` (`:1146-1165`): keyed BLAKE2s-MAC extract (`"net-kdf-v1"`) then
   expand over `label ‖ handshake_hash`. Labels `net-packet-{i2r,r2i}-v2`,
-  `net-route-hop-{i2r,r2i}-v2` (`:470-473`).
+  `net-route-hop-{i2r,r2i}-v2` (`:486-489`).
+- The NHS-02 `rotation_key` (`:1189`) is derived from a session's route-hop
+  keys. A v3 session's rotation key therefore inherits the hybrid derivation
+  with no change.
 - BLAKE2s-MAC keys are capped at 32 bytes, so a concatenated 64-byte secret
   can't be fed in as the MAC key directly. A.2 hashes first.
 
 **Where handshakes are driven:**
 
-- **Direct, initiator:** `handshake_initiator` (`mesh.rs:55576`) →
-  `try_handshake_initiator` (`:55627`). The initiator state is reused across
-  retries, and retransmitted msg1s are byte-identical on purpose
-  (`:55572-55575`).
-- **Direct, responder:** `handshake_responder` (`mesh.rs:55833`) →
-  `try_handshake_responder` (`:55945`), paced by `handshake_pacer` (`:56034`).
-- **RTC:** `connect_rtc` / `accept_rtc` (`mesh.rs:27006`, `:27081`).
-- **Routed:** `try_connect_via_once` (`mesh.rs:54609`, fresh Noise state per
-  attempt) and `handle_routed_handshake` (`:32625`).
-- **Point-to-point:** `NetAdapter::perform_handshake` (`src/adapter/net/mod.rs:825`).
-- **Browser leaf:** `leaf/src/session.rs:176/224/291`. The leaf links
+- **Direct, initiator:** `handshake_initiator` (`mesh.rs:57412`) →
+  `try_handshake_initiator` (`:57464`). The initiator state is reused across
+  retries, and retransmitted msg1s are byte-identical on purpose (the doc at
+  `:57386-57411`).
+- **Direct, responder:** `handshake_responder` (`mesh.rs:57674`) →
+  `try_handshake_responder` (`:57786`), paced by `handshake_pacer`
+  (`check_and_record` at `:57875`).
+- **RTC:** `connect_rtc` (`mesh.rs:27740`, which drives `handshake_initiator`)
+  and `accept_rtc` (`:27818`).
+- **Routed:** `try_connect_via_once` (`mesh.rs:56387`, fresh Noise state per
+  attempt) and `handle_routed_handshake` (`:33585`). Since NHS-02 the routed
+  responder verifies msg1 there and then runs the rotation gate and install in
+  `install_routed_msg1`. That step may hold msg2 through a probe round
+  (`hold_for_probe`, `:34260`; at most `MAX_PENDING_PROBE_REPLACEMENTS` = 64
+  held, `:4884`).
+- **Point-to-point:** `NetAdapter::perform_handshake` (`src/adapter/net/mod.rs:831`).
+- **Browser leaf:** `LeafSession` `initiate` / `read_msg2` / `respond`
+  (`leaf/src/session.rs:187/236/297`). The leaf links
   `net-mesh-wire` and runs **the same `NoiseHandshake` compiled to wasm32**
-  over a WebRTC DataChannel (DTLS underneath, NKpsk0 inside).
+  over a WebRTC DataChannel (DTLS underneath, NKpsk0 inside). The leaf does
+  not do routed handshakes.
+- **Install:** since NHS-05, no path installs a session after shutdown. The
+  direct and RTC paths go through `install_peer_transition` /
+  `install_peer_locked` (`mesh.rs:28406`, `:28483`), and the routed path
+  through `install_routed_msg1`. v3 changes the keys these receive and adds no
+  install path.
 
 **Non-Rust code:** none implements Noise or the session KDF. TS, Python and Go
 go through napi / pyo3 / the C ABI. The only change outside Rust is new API
 surface (A3).
 
-**wasm32 constraint:** CI compiles and *runs* the wire crate on wasm32
-(`wasm-wire`, `ci.yml:6834`). `wasm-wire-no-native-deps` (`ci.yml:6954-6995`)
-rejects native-only crates. **This rules out `aws-lc-rs` for the wire crate**,
-even though it is already in the tree via `str0m`. The ML-KEM implementation
-must be pure Rust and wasm32-clean.
+**wasm32 and ESP32 constraint:** CI compiles and *runs* the wire crate on
+wasm32 (`wasm-wire`, `ci.yml:7090`).
+
+- **Corrected 2026-12-16:** `wasm-wire-no-native-deps` (`ci.yml:7210-7256`)
+  does not reject native crypto. It asserts only that the wire crate's host
+  and wasm32 graphs contain no `tokio`, `mio`, `socket2` or `net-mesh`.
+- What rules out C-built crypto is the per-target dependency split in
+  `wire/Cargo.toml`. On wasm32 and ESP-IDF the wire crate swaps `ring` for the
+  pure-Rust `snow` resolver and `chacha20poly1305`, because `ring` needs a C
+  toolchain for those targets. `wasm-wire` then has to build and run.
+- Since v0.48 the wire crate and the leaf also build for ESP32 (ESP-IDF;
+  `fff392d02`, `4afccd1b8`, `031c95ad6`). That port trimmed flash and
+  per-session heap. No CI job builds ESP-IDF.
+
+**So `aws-lc-rs` stays ruled out for the wire crate**, even though it is
+already in the tree via `str0m`. The ML-KEM implementation must be pure Rust,
+build for wasm32 and ESP-IDF, and pass `wasm-wire`. Its flash and heap cost on
+ESP32 should be measured in A0 (D1).
 
 **Packet size:** `MAX_PACKET_SIZE = 8192` (`wire/src/protocol.rs:33`). Data
 datagrams already reach 8192 B on UDP. There is no PMTU discovery and no
 Net-level fragmentation on UDP. So a ~1.3 KB handshake creates no new class of
-problem.
+problem for data-path reachability.
+
+**Updated 2026-12-16:** capability parts (v0.48) did adopt a no-IP-fragmentation
+ceiling for one control message: `MAX_PART_DATAGRAM = 1,232`
+(`wire/src/cap_part/mod.rs:68`), the IPv6 minimum MTU less 48 B of headers.
+Every v3 msg1 (1,300–1,367 B UDP payload, A.2) is over that ceiling; every
+v3 msg2 (1,204–1,223 B) is under it. Whether the handshake should meet the
+same ceiling is decision D9.
 
 **Version negotiation:** none exists. A v2 node fails a v1 peer at msg1
 because the prologue differs. The initiator learns the responder's static key
@@ -122,19 +211,29 @@ out of band:
 
 - `connect(addr, pubkey, node_id)` in every SDK and binding
 - the CLI `--node-pubkey`
-- invites: `Rendezvous` `addr|hex|id` (`sdk/src/mesh_enroll.rs:55-97`) and
-  `MeshContact.noise_pubkey`
+- invites: `Rendezvous` `addr|hex|id` (`sdk/src/mesh_enroll.rs:56-91`; `decode`
+  refuses a fourth field, so adding one is a format change) and
+  `MeshContact.noise_pubkey` (`sdk/src/enrollment/bundle.rs:206`)
 - the browser credential (`anchor_noise_pubkey`, `CREDENTIAL_VERSION = 2`,
   `sdk/src/bootstrap_credential.rs:82`)
-- signed `CapabilityAnnouncement.noise_pubkey`
+- signed `noise_pubkey` in the capability announcement: the legacy
+  `CapabilityAnnouncement` field on `0x0C00`, and in capability parts
+  (`0x0C05`, v0.48) the `node` entry's `NodeBody::noise_pubkey`
+  (`behavior/capability_entry.rs:139`)
 
 Capability tags of the form `net.<subsystem>.<feature>@<n>`, such as
 `net.stream.fragment_reassembly@1` (`capability.rs:682`), are the existing way
-to advertise optional features.
+to advertise optional features. In capability parts the `net` namespace rides
+the signed `node` entry (`NODE_NAMESPACES`, `capability_entry.rs:82`).
 
 **Replay guard (routed path):** keyed on the clear initiator ephemeral (first
-32 bytes of msg1, `mesh.rs:32691-32699`). v3 keeps the ephemeral in the same
-position, so this is unchanged.
+32 bytes of msg1, captured in `handle_routed_handshake` at `mesh.rs:33646-33661`).
+The check itself is rule 0 of the NHS-02 gate, `routed_rotation_outcome`
+(`mesh.rs:2208`): a msg1 whose ephemeral installed the current incumbent is
+dropped, proven or not. Any other replayed msg1 counts as unproven and is
+admitted once the incumbent is silent or fails a probe (NHS-02's remainder,
+section 0). v3 keeps the ephemeral
+in the same position, so this is unchanged.
 
 **Benchmarks:** no dedicated handshake benchmark. `benches/cold_start.rs`
 reports a "handshake (connect + accept)" stage.
@@ -145,9 +244,27 @@ reports a "handshake (connect + accept)" stage.
 `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` and the existing prologue layout, with
 the tag changed to `net-handshake-v3`:
 
-- **msg1 payload** = ML-KEM-768 encapsulation key `ek` (1184 B) ‖ existing
-  payload (empty, or the 8-byte node id on the routed path).
-- **msg2 payload** = ML-KEM-768 ciphertext `ct` (1088 B).
+- **msg1 payload** = ML-KEM-768 encapsulation key `ek` (1184 B) ‖ the v2 msg1
+  payload. That payload is empty (`NetAdapter`, leaf), the flags byte (direct
+  `MeshNode`, RTC), or on the routed path `node_id ‖ flags ‖ [incumbency
+  proof]`.
+- **msg2 payload** = ML-KEM-768 ciphertext `ct` (1088 B) ‖ the v2 msg2 payload
+  (empty, or the flags byte).
+
+**How v3 carries the NHS-02 proof (updated 2026-12-16).** It carries it
+unchanged, after `ek`.
+
+- `ek` goes first because the NHS-02 payload is open-ended: decoders ignore
+  trailing bytes, for later fields. A fixed-length prefix keeps that true
+  under v3. The responder splits off the first 1184 bytes and hands the rest
+  to the existing `handshake_payload` decoders.
+- The proof is keyed by the *incumbent* session's route-hop keys, whatever
+  version made that session. So a v3 msg1 can prove incumbency over a v2
+  incumbent (the upgrade case D3b relies on), and a v2 msg1 over a v3
+  incumbent.
+- The proof stays in msg1, protected by `es` and the PSK but not by ML-KEM
+  (section 0).
+- The `0x0A03` probe and the rotation gate are unchanged.
 
 Both travel inside Noise's AEAD, so:
 
@@ -204,29 +321,53 @@ two.
   gets a fresh keypair.
 - The decapsulation key and `ss_kem` are zeroized on drop.
 
-**Responder version dispatch.** A v2 msg1 is exactly 48 B of Noise (56 B
-routed), and a v3 msg1 is at least 1232 B. The responder picks the prologue by
-length before `read_message`, then applies policy. Versions aren't secret, so
-dispatching on length leaks nothing. This means the responder state must be
-built after seeing msg1, not before. Today it is built before on the direct
-path (`mesh.rs:55956-55979`), so that path needs reordering.
+**Responder version dispatch.** A v3 msg1 is at least 1232 B of Noise
+(32 + 1184 + 16). The responder picks the prologue by length before
+`read_message`, then applies policy. Versions aren't secret, so dispatching on
+length leaks nothing.
+
+- **Updated 2026-12-16:** a v2 msg1 no longer has one fixed length. It is
+  48 B of Noise from `NetAdapter`, the leaf or a pre-0.48 peer, and 49 B from a
+  0.48 `MeshNode`. Routed it is 56 B (pre-0.48), 57 B, or 97 B with a proof.
+  Because NHS-02 leaves the payload open to later fields, the rule is a
+  threshold (below 1232 B means v2), not an exact match.
+- That threshold binds every future v2 extension: **a v2 msg1 payload must
+  stay under 1184 B.** A1 pins this with a test.
+- The responder state must be built after seeing msg1, not before. Today the
+  direct responder builds ONE responder before the wait and reuses it for
+  every candidate datagram (`mesh.rs:57799-57820`, to avoid re-parsing the
+  pattern per junk datagram), and `accept_rtc` builds before reading too
+  (`:27833`). Both need reordering: keep one reusable responder per version
+  and pick by length. The routed responder already builds per msg1
+  (`:33638`), so it only needs the length check first.
 
 **Input validation.** The responder rejects a v3 msg1 whose decrypted payload
-is not exactly 1184 B (or 1192 B routed), and performs the FIPS 203
-encapsulation-key check before encapsulating.
+is shorter than 1184 B (1192 B routed: `ek` plus the 8-byte node id). It
+decodes the remainder with the existing `handshake_payload` decoders. Before
+encapsulating, it performs the FIPS 203 encapsulation-key check on `ek`. The
+initiator likewise rejects a v3 msg2 payload shorter than 1088 B.
 
 **Sizes after the change:**
 
+Updated 2026-12-16 for the NHS-02 payloads (v2 column as in A.1; v3 adds
+1184 B to msg1 and 1088 B to msg2):
+
 | Path | msg1 v2 → v3 | msg2 v2 → v3 |
 |---|---|---|
-| Direct / `NetAdapter` / RTC | 116 → **1300 B** | 116 → **1204 B** |
-| Routed | 142 → **1326 B** | 134 → **1222 B** |
+| Direct `MeshNode` / native RTC | 117 → **1301 B** | 117 → **1205 B** |
+| `NetAdapter` | 116 → **1300 B** | 116 → **1204 B** |
+| Leaf to anchor (RTC) | 116 → **1300 B** | 117 → **1205 B** |
+| Routed, no proof | 143 → **1327 B** | 135 → **1223 B** |
+| Routed, with incumbency proof | 183 → **1367 B** | 135 → **1223 B** |
 | Leaf-relayed | 134 → **1318 B** | 134 → **1222 B** |
 
-With IP and UDP headers the largest is 1374 B on IPv6, under a 1500-byte MTU.
-It is above the IPv6 minimum of 1280, so tunnels with a small MTU would
-fragment it. Data packets already exceed that today. This corrects an earlier
-estimate (+2.3 KB on msg1), which assumed a static KEM as well.
+With IP and UDP headers, the largest is a routed msg1 that carries a proof:
+**1,415 B on IPv6** (1,367 + 48). The first draft said 1,374 B, before the
+NHS-02 proof added 41 B to the routed msg1. That is still under a 1500-byte
+MTU. It is above the IPv6 minimum of 1280, so tunnels with a small MTU would
+fragment it. Data packets already exceed that today; see D9 for the
+capability-part ceiling. This corrects an earlier estimate (+2.3 KB on msg1),
+which assumed a static KEM as well.
 
 **Policy and negotiation.** No blind try-and-fall-back: a timeout-driven
 fallback would add a handshake timeout to every first contact with an old
@@ -246,7 +387,10 @@ pub enum HandshakePolicy {
 A peer is "known to support v3" through any of these signals (decision D3):
 
 1. **Capability tag** `net.handshake.hybrid_mlkem768@1` in its signed
-   announcement. Ed25519-signed, so it can't be stripped without a forgery.
+   announcement. Since v0.48 that means the `node` entry of its capability
+   parts (`0x0C05`, `net` namespace), and the legacy `0x0C00` announcement
+   while it is still sent. Ed25519-signed, so it can't be stripped without a
+   forgery.
 2. **Out-of-band key material** that carries the responder's static key gains a
    v3 flag:
    - `Rendezvous` string (format change)
@@ -259,7 +403,10 @@ A peer is "known to support v3" through any of these signals (decision D3):
 
 **Optional, decision D3b — upgrade on announcement.** When a v2 session's peer
 starts advertising the tag, re-handshake once to v3. This is guarded by the
-existing busy-rotation logic, so live streams aren't dropped.
+existing busy-rotation logic, so live streams aren't dropped. On the routed
+path the upgrade carries an NHS-02 proof over the v2 incumbent. Without one,
+the responder's gate refuses it while the incumbent is live: gate rules 3 and
+4 probe the incumbent or wait for it to fall silent.
 
 **Visibility:**
 
@@ -277,9 +424,10 @@ existing busy-rotation logic, so live streams aren't dropped.
 2. **Baseline benchmark.** Add `benches/handshake.rs`: an in-memory
    initiator/responder round-trip for v2, plus message sizes. That replaces the
    estimates in this plan with measurements.
-3. **Choose the ML-KEM crate** (decision D1). It must be pure Rust, pass
-   `wasm-wire-no-native-deps`, be constant-time, and pass the NIST FIPS 203
-   known-answer tests. Candidates: RustCrypto `ml-kem` and `libcrux-ml-kem`.
+3. **Choose the ML-KEM crate** (decision D1). It must be pure Rust, build for
+   wasm32 (`wasm-wire`) and ESP-IDF, keep `wasm-wire-no-native-deps` green, be
+   constant-time, and pass the NIST FIPS 203 known-answer tests. Record its
+   ESP32 flash and per-handshake heap cost. Candidates: RustCrypto `ml-kem` and `libcrux-ml-kem`.
    Check each one's current audit and verification status at decision time.
 
 **A1 — wire crate (`net-mesh-wire`)**
@@ -295,14 +443,20 @@ existing busy-rotation logic, so live streams aren't dropped.
   - v3 keys ≠ v2 keys for identical Noise inputs;
   - a v2 responder refuses v3 msg1, and a v3 responder refuses v2 msg1;
   - tampered `ek` / `ct` fails;
-  - wrong-length payload is rejected;
+  - a short payload is rejected, and the v2 payload after `ek` (flags,
+    routed node id, incumbency proof) round-trips through the
+    `handshake_payload` decoders;
+  - the dispatch threshold: the largest v2 msg1 this version can send (a
+    routed msg1 with a proof) is under 1232 B of Noise;
   - **keys depend on `ss_kem`**: same Split output, different `ss_kem`, so
     different keys. This is the hybrid analogue of
     `nhs01_session_keys_are_not_a_function_of_the_public_handshake_hash`;
-  - msg1 ≤ 1400 B assertion;
+  - msg1 ≤ 1400 B assertion (UDP payload, measured on the routed msg1 with a
+    proof: 1,367 B);
   - a deterministic fixed-seed vector pinning the v3 KDF output.
 - wasm: add `hybrid_handshake_round_trip_runs_on_wasm` to `wire/tests/wasm_wire.rs`
-  and to the `wasm-wire` REQUIRED list (`ci.yml:6945-6947`).
+  and to the `wasm-wire` required-test loop (`ci.yml:7201-7203`, beside
+  `routed_round_trip_runs_on_wasm`).
 
 **A2 — mesh integration**
 
@@ -315,13 +469,22 @@ existing busy-rotation logic, so live streams aren't dropped.
   - `connect_direct*`
   - `ensure_session`
   - `blind_relay`
-- Responder reorder on the direct path (build the responder after reading
-  msg1).
-- Capability tag emission, the support lookup, and the sticky upgrade on
-  `PeerInfo`.
+- Responder reorder on the direct and `accept_rtc` paths: pick the version by
+  msg1 length, with one reusable responder per version.
+- The v3 payload split (`ek` ‖ NHS-02 payload) on every path. The routed
+  initiator keeps attaching the incumbency proof, and the routed responder
+  keeps running the NHS-02 gate (`install_routed_msg1`) unchanged.
+- Capability tag emission, the support lookup, and the sticky upgrade. The
+  first draft put these on `PeerInfo`. NHS-02 put its per-handshake probe bit
+  on `NetSession` (`set_peer_answers_probe`, `wire/src/session.rs:735`), so
+  the handshake version probably belongs there too, beside it (D10).
+- A handshake over a 1280-MTU path (the D9 measurement).
 - **Recommended, not required:** apply `handshake_pacer` to the routed responder
-  too. Today it paces only the direct responder (`mesh.rs:56034`). A PSK holder
-  can now trigger X25519 + encapsulation per routed msg1.
+  too. It still paces only the direct responder (`mesh.rs:57875`). A PSK
+  holder can now trigger X25519 + encapsulation per routed msg1. Each
+  unproven msg1 against a probe-answering incumbent also holds its msg2 (now
+  carrying `ct`) through a probe round, bounded by
+  `MAX_PENDING_PROBE_REPLACEMENTS` (64).
 - New integration test file `tests/handshake_hybrid.rs`. Per repo rules it must
   be pinned in `ci.yml` (`integration-net-core`, next to
   `handshake_retry_resync`). Scenarios:
@@ -331,7 +494,14 @@ existing busy-rotation logic, so live streams aren't dropped.
   - a v3 handshake routed through an old relay (relays forward the bytes
     without decrypting, so this must pass);
   - sticky upgrade survives a re-handshake;
-  - a replayed v3 msg1 on the routed path is dropped.
+  - a replayed v3 msg1 whose ephemeral installed the incumbent is dropped
+    (NHS-02 gate rule 0). Other replays are NHS-02's open remainder, not a
+    v3 property;
+  - a proven routed v3 msg1 replaces a live v2 incumbent (the D3b upgrade),
+    and an unproven one is refused while the incumbent answers its `0x0A03`
+    probe;
+  - shutdown during a v3 handshake installs nothing (the NHS-05 witnesses
+    hold under v3).
 
 **A3 — leaf, SDKs and bindings**
 
@@ -377,8 +547,36 @@ existing busy-rotation logic, so live streams aren't dropped.
 
 ## B.1 Findings
 
-28 signed object families. None are in the wire crate, and all use plain
-Ed25519.
+29 signed object families: the 28 of the first draft, plus capability parts,
+which landed in v0.48. All use plain Ed25519.
+
+The wire crate (`net-mesh-wire`) has no Ed25519 dependency, and nothing in it
+signs or verifies. Since v0.48 it does own one signed *format*: the
+capability-part codec and its signed-bytes function (`wire/src/cap_part/`).
+Each caller signs and verifies.
+
+**Re-checked 2026-12-16.** Since `05c59f127`, the set of non-test files that
+sign or verify gained only capability parts. Those are
+`src/adapter/net/capability_parts.rs` (core emitter, signing at `:2167`, and
+verifier at `:1802`), `leaf/src/cap_parts.rs:196` (leaf verifier) and
+`leaf/src/node.rs:3455` (leaf emitter). The candidates the review was asked
+to check are not new signed formats:
+
+- The gang quorum frames (`0x1200`, `behavior/gang/quorum_wire.rs`) are
+  unsigned and ride the session. A `Propose` carries the proposer's existing
+  fold `SignedAnnouncement<ReservationAnnouncement>` as its authority, so the
+  fold gap below now also travels inside `0x1200`.
+- `net-mcp-invoke-v2` (`adapters/mcp/src/wrap/delegation.rs:49`) was already
+  v2 at `05c59f127`; it is the "MCP delegated invoke" row.
+- SENSE grants reuse `OrgCapabilityGrant` (the `SENSE` right bit,
+  `org_grant.rs:142`). The org and granted sensing audiences
+  (`net.sensing.org-audience.v1`, `net.sensing.granted-audience.v1`) are
+  BLAKE3 commitments, not signatures.
+- The org sensing leader and coalesced watch add no signature.
+- REPL-07 chain digests are unsigned xxh3 (`redex/chain.rs`).
+- DECK-01 signs ICE commits with the existing `OperatorSignature`.
+- Capability-part repair messages (`Want` / `NotHeld` on `0x0C06`,
+  `wire/src/cap_part/repair.rs`) are unsigned and ride the session.
 
 **Most already sign a domain tag or version.** That means "the tag names the
 algorithm" is already possible: a `-v1` tag means Ed25519, and a new algorithm
@@ -391,8 +589,9 @@ arrives under a new tag.
 | Sensing | `ReadinessAttestation` (`behavior/sensing/wire.rs`) | yes (`net.sensing.attestation.sig.v1`) |
 | Session / transport | identity proof, blind-relay REGISTER, leaf `EstablishmentProof`, leaf `SignalEnvelope` | yes |
 | Enrollment | join/renewal, invite/receipt, redeem, members, org floor/grant-revocation attestations, browser bootstrap credential (`sdk/src/enrollment*`, `bootstrap_credential.rs`) | yes |
-| MeshOS / MCP / payments | `OperatorSignature`, MCP delegated invoke, payments `SignedEnvelope` objects | yes (domain or `object@1` tag) |
-| **Gaps** | **`PermissionToken` / `TokenChain`** (`identity/token.rs:141`), **`CapabilityAnnouncement`** (`behavior/capability.rs:2388`), **fold `SignedAnnouncement`** (`behavior/fold/wire.rs:78`), **`IdentityEnvelope`** (`identity/envelope.rs:191`; its version byte is outside the signature) | **no** |
+| MeshOS / MCP / payments | `OperatorSignature` (`net.meshos.ice.v1`, `net.meshos.admin.v1`), MCP delegated invoke (`net-mcp-invoke-v2`), payments `SignedEnvelope` objects | yes (domain or `object@1` tag) |
+| Capability parts (new in v0.48) | part signature over `"net.cap.part.v1" ‖ part[1..end−64]` (`wire/src/cap_part/header.rs`, `PART_SIGNING_DOMAIN` at `mod.rs:107`); signed by the core and leaf emitters, verified as listed above | yes (domain + a signed `format` byte, `0x01`); no `sig_alg`, fixed 64-byte signature |
+| **Gaps** | **`PermissionToken` / `TokenChain`** (`identity/token.rs:141`), **legacy `CapabilityAnnouncement`** (JSON on `0x0C00`, `behavior/capability.rs:2394`), **fold `SignedAnnouncement`** (`behavior/fold/wire.rs:78`), **`IdentityEnvelope`** (`identity/envelope.rs:191`; its version byte is outside the signature) | **no** |
 
 **Structural findings:**
 
@@ -403,15 +602,23 @@ arrives under a new tag.
      `leaf/src/org/*`).
    - Only payments has a trait (`SignedEnvelope`).
 2. **Fixed-64-byte assumptions at boundaries:**
-   - `include/net_deck.h:602-609` ("len MUST be 64");
-   - the raw sign/verify FFI;
+   - `include/net_deck.h:602-609` ("len MUST be 64"), and
+     `net_deck_operator_identity_sign_proposal` (`net_deck.h:780-789`), which
+     writes a 64-byte signature into a caller buffer with no length;
+   - the raw sign/verify FFI: `net_identity_sign` writes into `out_sig[64]`
+     with no length parameter, and `net_verify_signature` requires
+     `signature_len` to be exactly 64 (`include/net.go.h:728-749`, mirrored in
+     `go/net.h:714-734`; `src/ffi/mesh.rs:3288`, `:3338`);
+   - capability parts: `PART_SIGNATURE_SIZE = 64`, the emitter's
+     `Signer = &dyn Fn(&[u8]) -> [u8; 64]` (`wire/src/cap_part/emit.rs:159`),
+     and the `cross_lang_wire/capability_part_single.json` golden vector;
    - Node, Python and Go org-vector tests that assert a fixed signature offset
      and a 65-byte postcard field;
    - `grant_signature: [u8; 64]` used as a routing-currentness key
      (`org_routing_registry.rs:229`, pinned by the CI witness
      `the_signed_grant_identity_is_part_of_scope_currentness`).
 3. **Signature bytes feed identifiers:**
-   - org-call credential digests (`org_call.rs:161`)
+   - org-call credential digests (`credential_digest`, `org_call.rs:162`)
    - `OrgDispatcherGrant::revocation_id`
 
    Any byte change to those formats changes those identifiers.
@@ -424,7 +631,9 @@ arrives under a new tag.
    - org-gated RPC calls (4 uncached `verify_strict` same-org, 5 cross-org,
      counting the provider's re-check of its own owner certificate; see
      [`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md));
-   - capability announcements (per received announcement).
+   - capability announcements: one verify per received part (after a
+     per-peer admit gate, `capability_parts.rs:1797-1803`), plus one per legacy
+     `0x0C00` announcement while that is still sent.
 
    Any refactor here gets a before/after benchmark.
 
@@ -436,7 +645,7 @@ future algorithm ships as a new tag version that also carries an explicit
 `sig_alg` byte inside the signed bytes. Verifiers dispatch on the tag and reject
 unknown versions.
 
-**Recommendation: do not add an explicit algorithm byte to all 28 formats
+**Recommendation: do not add an explicit algorithm byte to all 29 formats
 now** (decision D6). It would change the bytes of every format, including:
 
 - cross-language fixtures;
@@ -448,8 +657,17 @@ The work is in the gaps:
 
 - **A shared signing layer.** One `SigAlg` registry, one place where
   `verify_strict` is called, one place to add ML-DSA later.
-- **The four formats that sign no version or domain.**
+- **The four formats that sign no version or domain.** One of them, the
+  legacy `0x0C00` announcement, is now closed by retiring it (B2).
 - **Length-agnostic boundaries**, where that is cheap.
+
+Capability parts (v0.48) are the first format built to this rule from the
+start. They have a versioned domain (`net.cap.part.v1`) and a signed `format`
+byte. Their post-quantum successor, format `0x02` on `0x0C05`, adds a signed
+`sig_alg` and the domain `net.cap.part.v2`, and draws its codes from the
+`SigAlg` registry below
+([`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md),
+CA-D2).
 
 ```rust
 #[non_exhaustive]
@@ -467,16 +685,35 @@ pub fn verify(key: &PublicKey, domain: &'static [u8], msg: &[u8], sig: &Signatur
 
 Where it lives is decision D5. The recommendation is a `sig` module in
 `net-mesh-wire` behind a feature, so core and leaf share one implementation
-instead of two. `ed25519-dalek` is pure Rust, but this must be confirmed
-against `wasm-wire-no-native-deps`.
+instead of two.
+
+**Corrected 2026-12-16.** The first draft said `ed25519-dalek` "must be
+confirmed against `wasm-wire-no-native-deps`". That guard checks only for
+runtime crates (A.1), so it passes trivially. The real evidence is already
+in: the leaf builds `ed25519-dalek` 3 for wasm32 in the `leaf-wasm` job and
+for ESP32.
+
+What D5 does change is a property v0.48 relied on. The wire crate has no
+Ed25519 dependency today, and the capability-part codec was written to keep
+it that way: callers sign and verify, and the emitter takes a
+`Signer = &dyn Fn(&[u8]) -> [u8; 64]`. With the feature on, format-`0x02`
+parts (CA1) could verify inside the wire crate. With it off, CA1 keeps the
+callback shape and widens it to variable-length signatures.
 
 ## B.3 Phases
 
 **B0 — shared signing layer (no wire change)**
 
 - Add the module, `SigAlg`, `SignatureBytes`, `sign` / `verify`, and a test
-  registry of every domain tag in use. The test asserts each tag is unique and
-  ends in a version.
+  registry of every domain tag in use (`net.cap.part.v1` included). The test
+  asserts each tag is unique and carries a version. The tags in use spell it
+  several ways, which the test must accept rather than rename:
+  - `-v1`, as in `net-org-cert-v1`;
+  - `.v1`, as in `net.subnet.grant.v1`;
+  - ` v1`, as in `net-mesh blind relay register v1` and the SDK enrollment
+    domains;
+  - `.v1\0`, as in `net.meshos.ice.v1\0`;
+  - `@1`, the payments object tags.
 - Add before/after benchmarks to the existing `org_signature` and
   `sensing_signature` benches.
 
@@ -489,24 +726,33 @@ Order by blast radius:
 3. MeshOS / MCP;
 4. org family (cross-language fixtures);
 5. sensing and org-call (hot paths);
-6. leaf mirrors;
-7. `IdentityEnvelope`.
+6. capability parts (core emitter and verifier in `capability_parts.rs`; a
+   hot path, one verify per part);
+7. leaf mirrors (including `leaf/src/cap_parts.rs` and the leaf part
+   emitter);
+8. `IdentityEnvelope`.
 
 **The proof of "no wire change"** is that every existing golden vector,
 cross-language fixture, persisted-store test and CI count floor passes
 **unmodified**:
 
-- `cross_lang_wire`, `cross_lang_org`, the payments golden vectors
+- `cross_lang_wire` (now including the capability-part vector
+  `capability_part_single.json`), `cross_lang_org`, the payments golden
+  vectors
 - Go / Node / Python vector rosters
 - leaf floors
 - org routing / gate / mesh floors
 
 No fixture may be regenerated in B1. Benchmarks must show no regression on the
-two hot paths.
+hot paths.
 
 **B2 — close the four gaps**
 
-Each gets a v2 that signs `domain ‖ version ‖ sig_alg ‖ body`. Rollout:
+**Updated 2026-12-16:** three of the gaps get a v2 here: the fold envelope,
+the token and `IdentityEnvelope`. The fourth, the legacy `0x0C00`
+announcement, gets no v2. It is retired by capability-parts slice 10 (the next
+breaking release), and the parts that replace it already follow the tag rule.
+Each of the three signs `domain ‖ version ‖ sig_alg ‖ body`. Rollout:
 
 - Verifiers accept v1 and v2 for one release.
 - Emitters switch to v2 in the next release.
@@ -514,17 +760,21 @@ Each gets a v2 that signs `domain ‖ version ‖ sig_alg ‖ body`. Rollout:
 
 | Format | Notes / hazards to resolve in review |
 |---|---|
-| `CapabilityAnnouncement` (JSON) | **Resolved: needs a new frame, not a new field.** Core verifiers and forwarders re-encode the parsed struct. An added field would break old nodes, and an old forwarder would strip it and break the signature for everyone downstream. Delivered by [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md): binary v2 on subprotocol `0x0C05`, domain `net-capability-announcement-v2`. That plan's CA phases replace this row. |
-| fold `SignedAnnouncement<P>` (postcard) | Postcard isn't self-describing, so an added field breaks old parsers. Version it at the envelope level (or via `kind` space). |
-| `PermissionToken` / `TokenChain` (169 B fixed) | Largest change. `subnet/auth.rs:25-28` requires the layout to stay byte-identical, so read why first. The C ABI `net_parse_token` / `net_verify_token` and Go/TS/Python wrappers, the `enroll_exchange.json` fixture, and SDK stores (NMDJ/NMSM/NMCM) all carry it. |
+| Capability announcement | **Rewritten 2026-12-16.** v0.48 (PR #1615, on by default) made the announcement two formats. (1) **Legacy `CapabilityAnnouncement` JSON on `0x0C00`**, still sent while a set fits one packet. This is the gap, and it is never versioned: no v2 field can survive old forwarders, which re-encode the parsed struct. Capability-parts slice 10 removes `0x0C00` in the next breaking release. That removal is a prerequisite of the post-quantum milestone, because `0x0C00` can never carry a PQ signature. (2) **Capability parts on `0x0C05`** (`SUBPROTOCOL_CAPABILITY_PART`, `wire/src/cap_part/mod.rs:60`). Each part is at most 1,144 B and independently Ed25519-signed over `"net.cap.part.v1" ‖ part[1..end−64]`, with a signed `format` byte (`0x01`) and no `sig_alg`. Forwarders bump only the unsigned `hop_count` byte, so the re-encode hazard is gone. Repair on `0x0C06` is unsigned. Agility for parts is delivered by [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md): format-`0x02` parts on `0x0C05` with a signed `sig_alg`, domain `net.cap.part.v2` and a signature whose length follows `sig_alg`. Its codec is CA1, and core verification is CA2, which needs B0. A composite signature (about 3,373 B) does not fit a 1,144-byte part, which is that plan's CA-D1. The support tag is `net.capability.parts_v2@1`. That plan's CA phases replace this row; the subprotocol `0x0C05` and domain `net-capability-announcement-v2` that this row first named are superseded. |
+| fold `SignedAnnouncement<P>` (postcard) | Postcard isn't self-describing, so an added field breaks old parsers. Version it at the envelope level (or via `kind` space). Since v0.48 the envelope also rides inside gang-quorum `Propose` frames (`0x1200`, postcard behind `QUORUM_WIRE_VERSION = 1`), as the proposer's authority. A v2 envelope therefore needs a quorum wire version bump, or a decoder that accepts both, in the same release. |
+| `PermissionToken` / `TokenChain` (169 B fixed) | Largest change. `subnet/auth.rs:25-31` requires the layout to stay byte-identical, so read why first. The C ABI `net_parse_token` / `net_verify_token` and Go/TS/Python wrappers, the `enroll_exchange.json` fixture, and SDK stores (NMDJ/NMSM/NMCM) all carry it. |
 | `IdentityEnvelope` (209 B) | Sign the version byte and add a domain. Bump to version 2. Old snapshots (`SNAPSHOT_VERSION = 2`) must still open. |
 
 **B3 — length-agnostic boundaries**
 
 - **C ABI:** signature lengths are validated per algorithm instead of being
   documented as "MUST be 64" (`net_deck.h`, raw sign/verify). Add an
-  `alg`-aware sign call that reports the length. ABI changes land with the
-  headers, `go/net.h` and `abi_stability_*_test.go` in one commit.
+  `alg`-aware sign call that reports the length, for `net_identity_sign` and
+  `net_deck_operator_identity_sign_proposal`, which today write 64 bytes into
+  a caller buffer with no length. ABI changes land with the headers,
+  `go/net.h` and `abi_stability_*_test.go` in one commit.
+- **Capability parts:** the variable signature length (the 64-byte `Signer`
+  and `Part::signature()`) is CA1's work in the binary-encoding plan, not B3's.
 - **Go/TS/Python vector tests:** derive signature offsets from the encoded
   length instead of constants.
 - **`grant_signature: [u8; 64]` routing key:** leave it, and document it. It
@@ -549,13 +799,15 @@ B0 ──► B1 ──► B2 ──► B3 ──► B4        (independent of A;
 
 **Part A is the priority.** It is the only part that changes the security
 posture today. B0/B1 are mechanical and can run alongside it. B2 is the only
-part of B that changes wire formats.
+part of B that changes wire formats. B0 also gates CA2 (format-`0x02`
+capability parts) in the binary-encoding plan.
 
 ## Done means
 
 - **Part A:**
   - v3 is negotiated between upgraded nodes on every handshake path
-    (direct, routed, RTC, leaf, `NetAdapter`);
+    (direct, routed, RTC, leaf, `NetAdapter`), and carries the NHS-02 flags
+    and incumbency proof unchanged;
   - `HybridRequired` refuses v2 both ways;
   - an old relay forwards v3 unchanged;
   - the per-packet data path is unchanged;
@@ -566,7 +818,8 @@ part of B that changes wire formats.
   - every signature in core, SDK and leaf goes through one layer;
   - every signed format signs a versioned domain tag;
   - no fixture was regenerated in B0/B1;
-  - the four gap formats have v2 shipped and v1 deprecated;
+  - the three remaining gap formats (fold envelope, token, `IdentityEnvelope`)
+    have v2 shipped and v1 deprecated, and `0x0C00` is retired (slice 10);
   - ABI boundaries no longer hard-code 64 bytes;
   - adding ML-DSA later requires a new tag version per format plus the identity
     redesign, and nothing else.
@@ -575,15 +828,17 @@ part of B that changes wire formats.
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | ML-KEM crate | Pure Rust, wasm32-clean, FIPS 203 KAT-passing. Choose between RustCrypto `ml-kem` and `libcrux-ml-kem` on current audit/verification status. `aws-lc-rs` is excluded from the wire crate. |
+| D1 | ML-KEM crate | Pure Rust, builds for wasm32 and ESP-IDF, FIPS 203 KAT-passing; ESP32 flash/heap cost measured. Choose between RustCrypto `ml-kem` and `libcrux-ml-kem` on current audit/verification status. `aws-lc-rs` is excluded from the wire crate. |
 | D2 | Key combiner | The A.2 construction, signed off by a cryptography reviewer (external if possible) before A1 merges. |
 | D3 | Support signals | Capability tag + v3 flag on Rendezvous / `MeshContact` / browser credential + sticky upgrade. No blind fallback. |
 | D3b | Upgrade on announcement | Yes, guarded by busy-rotation. |
 | D4 | Default policy per release | Table in A4. |
-| D5 | Signing-layer location | `sig` module in `net-mesh-wire`, shared by core and leaf. |
+| D5 | Signing-layer location | `sig` module in `net-mesh-wire`, shared by core and leaf, behind a feature. The wire crate's v0.48 capability-part codec stays usable without the feature (callers keep signing through a callback). |
 | D6 | Explicit `sig_alg` in all formats now vs. tag rule | Tag rule now; explicit byte only in new tag versions. |
 | D7 | v1 deprecation window for the B2 formats | One minor release of dual acceptance. |
 | D8 | Enrollment protocol | **Answered:** [`ENROLLMENT_PQ_HANDSHAKE_PLAN.md`](ENROLLMENT_PQ_HANDSHAKE_PLAN.md), shipping no later than A4's N+1. |
+| D9 | **New 2026-12-16.** Must the v3 handshake fit the 1,232-byte no-IP-fragmentation ceiling that capability parts adopted (`MAX_PART_DATAGRAM`)? Every v3 msg1 is over it, at 1,300–1,367 B UDP payload. | Accept it, as data packets already do. Fitting would mean carrying `ek` across two messages, which NKpsk0's two-message pattern has no room for. Measure handshake success over a 1280-MTU path in A2. Revisit only if that fails or field reports show it. |
+| D10 | **New 2026-12-16.** v3's handshake-version field and support state: on `NetSession`, beside NHS-02's probe bit, or on `PeerInfo` as first drafted. | `NetSession`: it describes the handshake that made that session, as NHS-02 decided for its flag. |
 
 ## Not in this plan
 
@@ -602,7 +857,12 @@ sequences them.
   - capability announcements: [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md)
 - **Post-quantum responder authentication** (a static ML-KEM key,
   KEMTLS-style). It defends only against an attacker who has a quantum
-  computer at handshake time.
+  computer at handshake time. The same class covers lifting a live NHS-02
+  incumbency tag out of a v3 msg1 (section 0).
+- **NHS-02's remainder** (an unproven claim on a node id with no session; a
+  replayed msg1 admitted once its incumbent is silent or fails a probe). v3
+  neither fixes nor worsens it. Binding node ids to identities is
+  [`PQ_IDENTITY_PLAN.md`](PQ_IDENTITY_PLAN.md) and identity-proof work.
 - **The enrollment redeem protocol.** See
   [`ENROLLMENT_PQ_HANDSHAKE_PLAN.md`](ENROLLMENT_PQ_HANDSHAKE_PLAN.md).
 - **Payments chain signatures** (EIP-3009, SVM, XRPL). These are set by the

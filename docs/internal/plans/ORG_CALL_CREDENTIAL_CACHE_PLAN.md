@@ -1,7 +1,21 @@
 # Org-Call Credential Cache — Plan
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
-Each phase opens only on its own sign-off. Read at `master` `05c59f127`.
+Each phase opens only on its own sign-off. Written at `master` `05c59f127`
+(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16.
+
+**Updated 2026-12-16 (what moved).** Between the two heads, none of the files
+holding the admission engine, the proof codec or the credential types changed
+(`behavior/org_call.rs`, `behavior/org_admission.rs`, `org_admission_gate.rs`,
+`behavior/org.rs`, `behavior/org_grant.rs`, `behavior/org_authority.rs`,
+`behavior/caller_identity.rs`, `leaf/src/org/admission.rs`). Their line
+numbers below still hold. `mesh_rpc.rs`, `cortex/rpc.rs`, `ci.yml` and the leaf
+RPC files moved, and their numbers are updated. The verify count was traced
+again end to end and holds: 4 same-org, 5 cross-org on core, plus two items the
+first draft left out (§1.3). The v0.48 org changes (load spreading under
+`org.call`, the live-session requirement, granted SENSE, delegated MCP invokes
+`net-mcp-invoke-v2`) add no verification to the provider's per-call path. §1.8
+says where each one touches this plan.
 
 Part of the post-quantum plan set; see [`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md).
 Siblings:
@@ -84,17 +98,31 @@ the bytes behind each digest.
 
 ### 1.3 Verification per call (provider side)
 
-**Core gate.** `admit_protected_opening` path in `mesh_rpc.rs`. In order:
+**Core gate.** `admit_protected_opening` (`mesh_rpc.rs:1407`), called from the
+unary bridge `admit_and_dispatch_protected` (`mesh_rpc.rs:1637`, call at
+`:1755`) and the streaming bridge `admit_and_dispatch_protected_stream`
+(`:1970`, call at `:2085`). Before it, each bridge runs
+`resolve_direct_caller` (`:1678` / `:2008`) and then
+`ingest_relayed_org_revocations` (`:1737` / `:2054`; see "Relayed revocation
+material" below). In order:
 
-1. Decode, and compute `org_request_digest` (`org_admission_gate.rs:61`).
+0. Reserve on `(caller, call_id)` before decode and before any signature work
+   (`mesh_rpc.rs:1430`).
+1. Decode, and compute `org_request_digest` (`org_admission_gate.rs:61`;
+   `mesh_rpc.rs:1443-1449`). For a subnet-exported registration,
+   `verify_subnet_export` (`org_admission_gate.rs:358`, called at
+   `mesh_rpc.rs:1470`) checks a pre-verified gateway set. It does **no**
+   signature work.
 2. Provider self-verify: `verify_provider_authority`
-   (`org_admission_gate.rs:228`) → `NodeAuthorityConfig::self_verify_at`
+   (`org_admission_gate.rs:228`, called at `mesh_rpc.rs:1476`) →
+   `NodeAuthorityConfig::self_verify_at`
    (`behavior/org_authority.rs:207`). This calls the provider's **own owner
    cert's** `is_valid_at_with_skew`, which runs `verify()`. **One Ed25519
-   verify per call.**
-3. Rate limiter "before the signature work" (`mesh_rpc.rs:1520`).
+   verify per call.** It runs *before* the throttle, so a throttled peer still
+   costs this verify.
+3. Rate limiter "throttle BEFORE the signature work" (`mesh_rpc.rs:1521-1527`).
 4. `verify_org_admission` (`behavior/org_admission.rs:507`, called at
-   `mesh_rpc.rs:1526`).
+   `mesh_rpc.rs:1529`).
 
 **Inside the engine, step 8** (`org_admission.rs:661-749`):
 
@@ -118,13 +146,31 @@ check (`org.rs:617`; `org_grant.rs:679`, `:1048`).
 
 **Total: 4 Ed25519 verifies per same-org call and 5 per cross-org call, all
 uncached.** That corrects the "3–4" stated earlier in this plan set: provider
-self-verify adds one.
+self-verify adds one. Re-counted at `b26285528`: unchanged, and the same for
+unary and streaming openings (both go through `admit_protected_opening`).
+
+**Relayed revocation material (not in the 4 / 5).** A protected REQUEST may
+carry a second credential header, `net-org-revocations`
+(`ORG_REVOCATIONS_HEADER`, `behavior/org_revocation_relay.rs:42`; at most
+`MAX_RELAY_HEADER_BYTES` = 4 KiB and `MAX_RELAY_ITEMS` = 16 bundles,
+`:46`, `:49`). `ingest_relayed_org_revocations` (`mesh_rpc.rs:1187`) verifies
+each relayed bundle once per digest (`first_sighting`, `:548` in the relay
+module): at most `MAX_INLINE_RELAY_APPLIES` = 2 inline (`mesh_rpc.rs:1166`),
+and only when this node has a freshness policy for the bundle's org and its
+material is stale; the rest go to a background task. So a call can cost up to
+two extra bundle verifies, but only on a first sighting, never in the steady
+state. That digest-keyed "already seen" set is the existing precedent for the
+CC1 memo. This plan does not change it.
 
 **Leaf (browser).** `leaf/src/org/admission.rs:421` is a byte-for-byte mirror
-of the engine, called from `leaf/src/rpc_serve.rs:718`. Leaf callers mint
-proofs at `leaf/src/rpc_stream.rs:1236` and `:1258`. Core callers mint them in
-`sign_admission_proof` (`mesh_rpc.rs`, the `OrgCallProof::sign_for_call` call
-at `:9627`).
+of the engine, called from `leaf/src/rpc_serve.rs:722`. The leaf has **no
+per-call provider self-verify**: the host hands it `provider` and
+`RevocationFacts` (`ServeAdmission`, `leaf/src/rpc_serve.rs:177`). So a leaf
+provider runs 3 verifies same-org and 4 cross-org, and does not handle the
+relay header. Leaf callers mint proofs at `leaf/src/rpc_stream.rs:1237` and
+`:1259`. Core callers mint them in `sign_admission_proof`
+(`mesh_rpc.rs:10145`; the `OrgCallProof::sign_for_call` call at `:10168`,
+`OrgStreamCallProof::sign_for_stream_call` at `:10197`).
 
 ### 1.4 What is and isn't cacheable
 
@@ -154,9 +200,23 @@ at `:9627`).
 
 - **Streaming calls** already bind the full Noise handshake hash
   (`AdmissionContext::session_binding`), resolved from the receiving session.
-- **Unary calls** carry no session binding today.
+- **Unary calls** carry no session binding in the proof today. The gate
+  already has one, though: both bridges take one atomic
+  `peer_session_snapshot` (`mesh.rs:23305`, returning
+  `(session_id, handshake_binding)`) of the session that carried the frame,
+  and pass it as `SessionIdentity::establishment` (`mesh_rpc.rs:1746-1753`,
+  WIRE-1). The leaf's `ServePeer::session_binding` is set for unary calls too
+  (`leaf/src/rpc_serve.rs:165`). CC2's per-session table (I2) can key on that
+  without any wire change.
 - **Protected calls must arrive on a direct session**
-  (`resolve_direct_caller`, `behavior/caller_identity.rs:71`).
+  (`resolve_direct_caller`, `behavior/caller_identity.rs:71`). "Direct" means
+  an end-to-end session with the caller, whatever path its packets take: a
+  routed session that `connect_via` installed counts. A call another node
+  forwards on its own session does not.
+- **Session replacement (v0.48, NHS-02).** An unproven routed handshake can no
+  longer replace a live session (the `0x0A03` session probe). A proven
+  replacement is still a new handshake, so it still yields a new binding and
+  an empty CC2 table (I2).
 - **The channel peer's entity is authenticated per session** by the identity
   proof, whose transcript includes the 8-byte session id
   (`identity/proof.rs:230-260`).
@@ -168,33 +228,102 @@ to handlers or break the digest:
 
 | Site | Location |
 |---|---|
-| `is_org_credential_header` | `org_call.rs:137` |
+| `is_org_credential_header` (handler strip; its callers are `cortex/rpc.rs:2058`, `:6906`, `:8097`, `:8818`) | `org_call.rs:137` |
 | `org_request_digest` strip | `org_admission_gate.rs:61-77` |
-| raw-needle strip | `mesh_rpc.rs:1136-1146` |
-| provider extraction | `mesh_rpc.rs:1450` |
-| caller-side guards | `mesh_rpc.rs:9421`, `:9446` |
-| leaf equivalents | leaf |
+| raw-needle strip (public services) | `mesh_rpc.rs:1139-1149` |
+| provider extraction | `mesh_rpc.rs:1450-1455` |
+| caller-side guards | `mesh_rpc.rs:9962`, `:9987` |
+| leaf: digest strip | `leaf/src/org/digest.rs:59` |
+| leaf: provider extraction | `leaf/src/rpc_serve.rs:677-682` |
+| leaf: caller guard and header push | `leaf/src/rpc_stream.rs:1215`, `:1280` |
+
+**Note (2026-12-16): two credential headers, two treatments.**
+`is_org_credential_header` already names two headers: `net-org-admission` and
+the revocation relay header `net-org-revocations`. Both are stripped before a
+protected handler. Only `net-org-admission` is removed from
+`org_request_digest`. The relay header is bound into the request digest, so the
+caller signs it. `net-org-admission-ref` must be treated like
+`net-org-admission` at every site above: stripped from the handler **and** from
+the digest. The caller-side retry at `mesh_rpc.rs:9987`, which drops the relay
+when the request no longer fits one packet, must drop the new name too.
 
 ### 1.7 Tests and CI that cover this path
 
 - **Integration binaries:**
-  - `org_ownership`, `org_admission_wire` (`ci.yml:1430-1431`)
-  - `integration_nrpc_protected` (`:1612`)
-  - `org_admission_gate`, `org_rpc_streaming` (`:1631-1632`)
-  - `org_rpc_streaming` floor 51 (`:1863`)
-- **Unit filter:** `test(/^adapter::net::org_admission_gate/)` (`:6642`).
-- **Security binaries** run with `retries = 0` (`.config/nextest.toml:112`).
+  - `org_ownership`, `org_admission_wire` (`ci.yml:1483-1484`)
+  - `integration_nrpc_protected` (`:1721`)
+  - `org_admission_gate`, `org_rpc_streaming` (`:1740-1741`)
+  - `org_rpc_streaming` floor 51, name-pinned (`run_binary org_rpc_streaming 51`,
+    `:1992`)
+- **Unit filters:** the "Org + authority unit tests" step (`ci.yml:6890`) runs
+  `test(/^adapter::net::behavior::org/)` and
+  `test(/^adapter::net::org_admission_gate/)` as two separate
+  `--no-tests=fail` invocations (`:6896`, `:6898`). That step has **no count
+  floor**.
+- **Count floors that do *not* cover this path.** The routing/org floors in
+  `ci.yml` pin other modules: `MIN=275` (`:152`, the moved wire suite),
+  `MIN=93` (`:271`, `org_routing_wiring_tests`), `MIN=24` (`:392`,
+  `behavior::org_routing::`), `REG_MIN=62` / `STATE_MIN=41` (`:455-456`),
+  `GATE_MIN=61` / `MESH_MIN=75` (`:700-701`, the **sensing** org gate
+  `behavior::sensing::org_gate::tests` and
+  `mesh::sensing_authority_witness_tests`), `MIN=21` (`:1011`,
+  `behavior::capability_entry::`). None counts RPC admission witnesses. So
+  "count floors unchanged or raised" (CC1) is a statement about
+  `org_rpc_streaming` 51 and, if D10 brings the sensing gate in, about
+  `GATE_MIN` / `MESH_MIN`.
+- **Security binaries** run with `retries = 0` (`.config/nextest.toml:112-113`;
+  the filter now also lists the sensing and `sensed_nrpc` binaries).
 - **Cross-language streaming opening vectors**
   (`tests/cross_lang_org/streaming_opening_vectors.json`). Rosters for Node
-  (`ci.yml:3906`), Python (`:4453`) and Go (`:5157`); the Go test is
+  (`ci.yml:4109`), Python (`:4682`) and Go (`:5413`); the Go test is
   `go/org_streaming_opening_vectors_test.go`. These pin the inline proof bytes
   and must stay **unchanged**: the inline form is retained.
-- **Error vocabulary fixture:** `gen_org_error_fixtures --check` (`ci.yml:3172`).
+- **Fixture generator:** `sdk/examples/gen_org_error_fixtures.rs` writes both
+  `error_vectors.json` (the `org:` error vocabulary) and
+  `streaming_opening_vectors.json`. **Corrected 2026-12-16:** its CI
+  `--check` step (`ci.yml:3364-3376`) is the *streaming-opening fixture
+  authority*. It pins `== 130 rows, 0 failed` (`:3375`). The error-vocabulary
+  drift guard is the `cargo test` in `sdk/src/org/tests_fixture.rs`.
   The wire carries only `CoarseAdmissionReason`
   (`Denied` / `NotSupported` / `Unavailable`, `org_admission.rs:269-289`).
 - **Benchmark:** `benches/org_signature.rs` measures one isolated cert verify,
   issue, bundle verify and codec round trip. It does not measure a whole
-  admission.
+  admission. `benches/org_admission.rs` still does not exist.
+
+### 1.8 v0.48 org changes and where they touch this plan (added 2026-12-16)
+
+None of these adds or removes a verification on the provider's per-call path.
+
+- **Load spreading under `org.call`** (`OrgClient::select_spread`,
+  `sdk/src/org/call.rs:1527`). For an unsensed call, the caller picks among
+  the authorized, directly reachable providers by power of two choices
+  (`p2c_spread_choice`, `:2165`) over its own outstanding org calls per
+  provider (`MeshNode::org_call_in_flight`, `mesh.rs:20462`). This is
+  caller-side selection, before the mint. **Effect on CC2:** a caller's calls to
+  one capability now spread over several providers, so it pays the inline
+  first call once per *(provider, session)*, not once per capability. CC2's
+  caller state is already keyed that way (§2.3). Spreading reads only the
+  outstanding-call signal and does not consider install state (decision D9).
+- **An org-call provider needs a live session** (OLB-01, #1590, #1608;
+  `sdk/src/org/call.rs:1845-1865`). A candidate is "direct" only when this node
+  has a live session with it whose pin is that provider. A retained pin alone
+  no longer selects it. This is also caller-side. It matches CC2: the caller
+  only sends a by-reference proof on a live session it can name by binding.
+- **Granted cross-org sensing (the `SENSE` right,
+  `GrantRights::SENSE`, `behavior/org_grant.rs:142`).** This is a separate
+  admission surface: `verify_granted_admission` in
+  `behavior/sensing/org_gate.rs` admits a sensing *registration*, not an RPC
+  call. It runs `is_valid_at_with_skew` (so `verify()`) on the same three
+  credential types (membership `:824`, dispatcher `:837`, capability grant
+  `:840`; same-org registrations verify the membership only, `:699`). It is not
+  on the call path, but a node-wide memo keyed on exact bytes could serve it
+  too (decision D10).
+- **Delegated MCP invokes, `net-mcp-invoke-v2`** (DELEGATION-01, #1506;
+  `adapters/mcp/src/wrap/delegation.rs:49`). This is a separate gate with its
+  own headers (`net-delegation`, `net-delegation-sig`) that verifies a
+  delegation chain and a per-invoke envelope signature. It is not the org
+  admission path, does not touch `OrgCallProof`, and is out of scope here
+  ("Not in this plan").
 
 ---
 
@@ -213,7 +342,9 @@ to handlers or break the digest:
 - **I2 — A credential referenced by digest resolves only within the session
   that installed it.**
   - The session table is keyed by the receiving session's full handshake
-    binding and the authenticated caller.
+    binding and the authenticated caller. On core that binding is the
+    `SessionIdentity::establishment` the bridge already snapshots (§1.5). On
+    the leaf it is `ServePeer::session_binding`.
   - A hand-built session (binding `None`) cannot use references.
   - A re-handshake yields a new binding and therefore an empty table.
 - **I3 — The signed transcript is unchanged.** The digests in the transcript
@@ -247,10 +378,11 @@ to handlers or break the digest:
 - **Provider self-verify** memoizes the same way, keyed on the owner cert's
   bytes. Floor and time checks still run every call.
 - **Leaf** gets the same change in its mirror: `leaf/src/org/admission.rs` and
-  `org/cert.rs` / `org/grant.rs`.
+  `org/cert.rs` / `org/grant.rs`. The leaf has no per-call self-verify (§1.3),
+  so there the memo saves two or three verifies, not three or four.
 
 **Effect:** per call, one Ed25519 verify (the call binding) instead of four or
-five. The extra work is three or four 32-byte hash lookups. The credential
+five on core (three or four on the leaf). The extra work is three or four 32-byte hash lookups. The credential
 digests are already computed for the transcript, so the memo key costs nothing
 extra.
 
@@ -343,6 +475,13 @@ credentials):
 - **Without this plan:** the inline proof is over the 1024-byte proof cap, the
   4096-byte header cap, and the 8192-byte packet limit (`MAX_PACKET_SIZE`,
   `wire/src/protocol.rs:33`). **Calls would not fit.**
+- **The relay header shares the packet.** `net-org-revocations` (up to 4 KiB,
+  16 bundles) rides the same single packet as the request and its proof. If the
+  request no longer fits, the caller drops the relay and finalizes again
+  without it (`mesh_rpc.rs:9978-9991`). Relayed bundles are signed too, so
+  under PQ they grow along with the proof, and the relay will be dropped more
+  often. This plan does not change that; it is noted so CC3 and the PQ
+  signatures plan count both headers against the packet.
 - **With this plan:** the ~3.5 KB per-call proof is under the 4096-byte header
   cap, but over the 1024-byte proof cap. The cap rises for the composite form
   in [`PQ_HYBRID_SIGNATURES_PLAN.md`](PQ_HYBRID_SIGNATURES_PLAN.md).
@@ -374,7 +513,11 @@ credentials):
   negative entries) and wire it into step 8 and provider self-verify, in core
   and leaf.
 - New witnesses: unit tests in `org_admission.rs` tests and the
-  `org_admission_gate` unit module, so they fall under the existing CI filters.
+  `org_admission_gate` unit module, so they fall under the existing CI filters
+  (`ci.yml:6896`, `:6898`). Those filters have no count floor (§1.7), so CC1
+  should name-pin its eight witnesses in that step, as `org_rpc_streaming`
+  does at `:1992`. Otherwise a renamed witness drops out without anyone
+  noticing.
   1. Cached cert, then the floor rises → `MembershipRevoked` on the next call.
   2. Cached cert past `not_after` → `MembershipInvalid`.
   3. Cached grant, then a grant-revocation bundle arrives →
@@ -423,10 +566,12 @@ credentials):
   `streaming_opening_vectors.json` only if the bindings decode or emit the
   opening envelope themselves. Then bump the Node/Python/Go rosters in the
   same commit. The existing inline rows must stay byte-identical.
-- **Error fixture:** if a new fine-grained `AdmissionDenied` variant (for
+- **Fixtures:** if a new fine-grained `AdmissionDenied` variant (for
   example `CredentialNotInstalled`) changes the `gen_org_error_fixtures`
-  output, regenerate it and update the `ci.yml:3172` expectation in the same
-  commit.
+  output, regenerate it in the same commit. That means updating the
+  error-vocabulary guard (`sdk/src/org/tests_fixture.rs`) and, if
+  reference-form opening rows are added, the `== 130 rows` pin at
+  `ci.yml:3375`.
 - **Metrics:** memo hit rate, by-reference vs inline ratio, misses per reason.
 
 **CC3 — explicit install exchange (designed here, built with PQ signatures)**
@@ -497,6 +642,8 @@ This is an authorization path. Before CC1 and before CC2 merge:
 | D6 | Install mechanism | Implicit on first inline admission (CC2); explicit size-agnostic exchange only with PQ credentials (CC3) |
 | D7 | Bounds | Provisional: 16 entries per session, node-wide cap sized after CC0; entries expire at credential `not_after` + skew ceiling |
 | D8 | Review | Independent review against I1–I7 before CC1 and CC2 merge |
+| D9 | *(new 2026-12-16)* Should `org.call` load spreading (§1.8) prefer providers whose session already holds the caller's credentials? | No. Spreading stays credential-blind and keeps its outstanding-call signal. The cost is one inline call per (provider, session), paid once. Revisit only if CC0/CC2 metrics show the inline share stays high |
+| D10 | *(new 2026-12-16)* Does the CC1 memo also serve the sensing org gate (`behavior/sensing/org_gate.rs`, same-org and granted `SENSE` registrations), which verifies the same credential types? | Not in CC1. The memo's API is shared, so the gate can adopt it in a later slice under its own witnesses and the `GATE_MIN` / `MESH_MIN` floors (`ci.yml:700-701`). CC1 stays scoped to RPC admission |
 
 ## Not in this plan
 
@@ -506,6 +653,10 @@ This is an authorization path. Before CC1 and before CC2 merge:
   evaluated, if at all, in
   [`PQ_HYBRID_SIGNATURES_PLAN.md`](PQ_HYBRID_SIGNATURES_PLAN.md).
 - **Caching admission decisions or floor results.**
+- **Other signature gates.** The delegated MCP invoke gate
+  (`net-mcp-invoke-v2`, `adapters/mcp/src/wrap/delegation.rs`) and the
+  relayed-revocation ingest (§1.3) keep their own verification. The sensing
+  org gate is D10.
 - **Any change to the transcript, the inline proof format, or the replay
   guard.**
 - **Cross-org floor distribution** (the §14 boundary).
