@@ -1709,6 +1709,24 @@ type StreamCallKey = (u64, u64, u64, u64);
 /// `session_id`).
 type InFlightCalls = Arc<Mutex<HashMap<StreamCallKey, RpcCancellationToken>>>;
 
+/// Whether a server fold still has the call `(from_node, caller_origin,
+/// call_id)` in flight — the identity an [`RpcRequestGrantEmitter`] is
+/// handed. A REQUEST_GRANT refused by a full reply-stream window waits
+/// only while this holds: once the call has ended, its grant has no one
+/// to credit and is not sent.
+pub(crate) type RequestCallLiveness = Arc<dyn Fn(u64, u64, u64) -> bool + Send + Sync>;
+
+/// [`RequestCallLiveness`] over a fold's in-flight set. The grant identity
+/// carries no session id, so any incarnation of the call counts.
+fn in_flight_liveness(in_flight: &InFlightCalls) -> RequestCallLiveness {
+    let in_flight = Arc::clone(in_flight);
+    Arc::new(move |from_node, caller_origin, call_id| {
+        in_flight.lock().keys().any(|&(from, _, origin, call)| {
+            from == from_node && origin == caller_origin && call == call_id
+        })
+    })
+}
+
 /// How long the unary server fold remembers a CANCEL that arrived before
 /// its REQUEST ([`RpcServerFold`]'s `early_cancels`).
 const EARLY_CANCEL_TTL_NS: u64 = 30_000_000_000;
@@ -7557,6 +7575,12 @@ impl RpcStreamingRequestFold {
         self
     }
 
+    /// Whether this fold still has a call in flight — see
+    /// [`RequestCallLiveness`].
+    pub(crate) fn call_liveness(&self) -> RequestCallLiveness {
+        in_flight_liveness(&self.in_flight)
+    }
+
     /// Attach a per-service metrics handle. Hooks the spawned
     /// handler task to bump `handler_invocations_total` /
     /// `handler_in_flight` / `handler_panics_total` /
@@ -8335,6 +8359,12 @@ impl RpcDuplexFold {
     pub fn with_grant_emitter(mut self, grant_emit: RpcRequestGrantEmitter) -> Self {
         self.grant_emit = Some(grant_emit);
         self
+    }
+
+    /// Whether this fold still has a call in flight — see
+    /// [`RequestCallLiveness`].
+    pub(crate) fn call_liveness(&self) -> RequestCallLiveness {
+        in_flight_liveness(&self.in_flight)
     }
 
     /// Attach a per-service metrics handle. Bumps
@@ -9426,6 +9456,12 @@ impl RpcClientPending {
         if let Some((_, (_, entry))) = self.senders.remove(&call_id) {
             entry.cancel_locally();
         }
+    }
+
+    /// Whether `call_id` still has a pending entry: false once the call
+    /// has its terminal, was cancelled, or its handle was dropped.
+    pub(crate) fn is_pending(&self, call_id: u64) -> bool {
+        self.senders.contains_key(&call_id)
     }
 
     /// Test-only observation of actual pending ownership, not a second counter.

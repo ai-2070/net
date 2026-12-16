@@ -378,6 +378,12 @@ pub struct ReceiverCounters {
     pub streams_evicted: u64,
 }
 
+/// A gap at least this long between two arrivals of a revision's parts
+/// is a pause in its flow, not its pace: [`MissingRevision::overdue`]
+/// times the flow on the shorter gaps. The repair clients' shortest
+/// quiet period (§7).
+pub const FLOW_PAUSE_MS: u64 = 500;
+
 /// One revision whose parts are not all present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingRevision {
@@ -394,6 +400,67 @@ pub struct MissingRevision {
     /// When the last part of the revision arrived (monotonic ms), if any:
     /// what a repair client times its quiet period from.
     pub last_arrival_ms: Option<u64>,
+    /// How long the revision's parts have spent arriving (ms): the gaps
+    /// between consecutive arrivals of new parts, leaving out pauses of
+    /// [`FLOW_PAUSE_MS`] or more. With [`Self::arrivals`], the pace the
+    /// revision flows at — not counting the time it stood still.
+    pub flowing_ms: u64,
+    /// How many parts of the revision have arrived new (a part marked
+    /// missing again and delivered again counts twice).
+    pub arrivals: u32,
+    /// The highest part number of the revision that has arrived, if any:
+    /// how far its flow has come. A missing part below it is a hole; one
+    /// above it is the tail, which may still be on its way.
+    pub highest_arrived: Option<u16>,
+}
+
+impl MissingRevision {
+    /// What of this revision a repair client should ask for once its
+    /// stream has been quiet for `quiet_ms`, or `None` while nothing is
+    /// overdue (review of PR #1617: asking for every missing part after a
+    /// fixed quiet period re-requested parts a slow or stalled flood was
+    /// still delivering — about five parts resent per part lost).
+    ///
+    /// Missing parts are overdue once the stream has been quiet as long
+    /// as they would take to arrive at the pace the revision's parts have
+    /// flowed at ([`Self::flowing_ms`]), held to
+    /// `[min_quiet_ms, max_quiet_ms]`: a few parts
+    /// lost from a flowing revision are asked for after `min_quiet_ms`; a
+    /// revision whose flow paused half-way is not re-requested while the
+    /// rest would still be on time; and nothing waits past `max_quiet_ms`.
+    /// The holes below the highest part that arrived are timed on their
+    /// own count, so they are asked for before the tail beyond it, which
+    /// is asked for (with them) on the count of everything missing.
+    ///
+    /// A revision with fewer than two arrivals, or whose part count is not
+    /// known, has no pace: everything it misses is overdue after
+    /// `min_quiet_ms`.
+    #[must_use]
+    pub fn overdue(&self, quiet_ms: u64, min_quiet_ms: u64, max_quiet_ms: u64) -> Option<Self> {
+        let max_quiet_ms = max_quiet_ms.max(min_quiet_ms);
+        if !self.count_known || self.arrivals < 2 {
+            return (quiet_ms >= min_quiet_ms).then(|| self.clone());
+        }
+        let gaps = u64::from(self.arrivals - 1);
+        let wait = |parts: usize| {
+            (self.flowing_ms.saturating_mul(parts as u64) / gaps).clamp(min_quiet_ms, max_quiet_ms)
+        };
+        let count = |ranges: &[PartRange]| ranges.iter().map(PartRange::len).sum::<usize>();
+        if quiet_ms >= wait(count(&self.ranges)) {
+            return Some(self.clone());
+        }
+        let highest = self.highest_arrived?;
+        let holes: Vec<PartRange> = self
+            .ranges
+            .iter()
+            .filter(|r| r.first < highest)
+            .map(|r| PartRange::new(r.first, r.last.min(highest - 1)))
+            .collect();
+        (!holes.is_empty() && quiet_ms >= wait(count(&holes))).then(|| Self {
+            ranges: holes,
+            ..self.clone()
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -402,6 +469,10 @@ struct Bitmap {
     bits: Vec<u64>,
     have: u32,
     last_arrival_ms: Option<u64>,
+    last_new_ms: Option<u64>,
+    flowing_ms: u64,
+    arrivals: u32,
+    highest_arrived: Option<u16>,
 }
 
 impl Bitmap {
@@ -411,6 +482,10 @@ impl Bitmap {
             bits: vec![0; usize::from(part_count).div_ceil(64)],
             have: 0,
             last_arrival_ms: None,
+            last_new_ms: None,
+            flowing_ms: 0,
+            arrivals: 0,
+            highest_arrived: None,
         }
     }
 
@@ -425,6 +500,24 @@ impl Bitmap {
             self.bits[i / 64] |= 1 << (i % 64);
             self.have += 1;
         }
+    }
+
+    /// Part `part` arrived at `now_ms`: held, and counted in the
+    /// revision's flow (a part already held only moves the last arrival).
+    fn arrive(&mut self, part: u16, now_ms: u64) {
+        let had = self.have;
+        self.set(part);
+        if self.have > had {
+            self.arrivals = self.arrivals.saturating_add(1);
+            if let Some(gap) = self.last_new_ms.map(|last| now_ms.saturating_sub(last)) {
+                if gap < FLOW_PAUSE_MS {
+                    self.flowing_ms = self.flowing_ms.saturating_add(gap);
+                }
+            }
+            self.last_new_ms = Some(now_ms);
+            self.highest_arrived = Some(self.highest_arrived.map_or(part, |h| h.max(part)));
+        }
+        self.last_arrival_ms = Some(now_ms);
     }
 
     fn clear(&mut self, part: u16) {
@@ -835,8 +928,7 @@ impl CapPartReceiver {
             Bitmap::new(header.part_count)
         });
         if !part.is_refresh() {
-            bitmap.set(header.part_number);
-            bitmap.last_arrival_ms = Some(now.mono_ms);
+            bitmap.arrive(header.part_number, now.mono_ms);
         }
 
         match &part.payload {
@@ -1430,6 +1522,9 @@ impl CapPartReceiver {
                     ranges: bitmap.missing_ranges(),
                     count_known: true,
                     last_arrival_ms: bitmap.last_arrival_ms,
+                    flowing_ms: bitmap.flowing_ms,
+                    arrivals: bitmap.arrivals,
+                    highest_arrived: bitmap.highest_arrived,
                 }),
                 None => out.push(MissingRevision {
                     era: state.era,
@@ -1437,6 +1532,9 @@ impl CapPartReceiver {
                     ranges: vec![PartRange::new(0, MAX_WANT_PARTS as u16 - 1)],
                     count_known: false,
                     last_arrival_ms: None,
+                    flowing_ms: 0,
+                    arrivals: 0,
+                    highest_arrived: None,
                 }),
             }
         }

@@ -37,7 +37,7 @@ use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, Publ
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
 use crate::adapter::net::cancel_registry::CancelLease;
 use crate::adapter::net::cortex::rpc::{
-    ProtectedStreamOwners, StreamSendTerminal, StreamTerminalReason,
+    ProtectedStreamOwners, RequestCallLiveness, StreamSendTerminal, StreamTerminalReason,
 };
 use crate::adapter::net::cortex::{
     build_trace_headers, encode_request_grant, encode_rpc_route, encode_stream_grant,
@@ -2358,6 +2358,9 @@ pub struct RpcStream {
     request_stream_id: u64,
     self_origin: u64,
     call_id: u64,
+    /// The call's deadline in Unix nanoseconds; 0 when it has none. Bounds
+    /// a grant's wait for a full request-stream window.
+    deadline_ns: u64,
     inner: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
     /// Set true once we've yielded the terminal item (or an
     /// error). Subsequent polls return `None`.
@@ -2436,6 +2439,7 @@ impl RpcStream {
             request_stream_id: self.request_stream_id,
             self_origin: self.self_origin,
             call_id: self.call_id,
+            deadline_ns: self.deadline_ns,
             flow_controlled: self.flow_controlled(),
         }
     }
@@ -2452,6 +2456,9 @@ pub struct RpcStreamGrant {
     request_stream_id: u64,
     self_origin: u64,
     call_id: u64,
+    /// The call's deadline in Unix nanoseconds; 0 when it has none. Bounds
+    /// a grant's wait for a full request-stream window.
+    deadline_ns: u64,
     flow_controlled: bool,
 }
 
@@ -2462,15 +2469,7 @@ impl RpcStreamGrant {
         if !self.flow_controlled || amount == 0 {
             return;
         }
-        spawn_grant_publish(
-            Arc::clone(&self.mesh),
-            self.target_node_id,
-            self.request_channel_hash,
-            self.request_stream_id,
-            self.self_origin,
-            self.call_id,
-            amount,
-        );
+        spawn_grant_publish(self.clone(), amount);
     }
 }
 
@@ -2514,31 +2513,74 @@ fn accumulate_auto_grant(pending: &mut u32, window: u32) -> Option<u32> {
 /// `request_stream_id` as pre-computed inputs (cached on
 /// `RpcStream`) so the per-chunk grant path doesn't re-run
 /// `ChannelId::new` + xxh3 on every call.
-fn spawn_grant_publish(
-    mesh: Arc<MeshNode>,
-    target: u64,
-    request_channel_hash: ChannelHash,
-    request_stream_id: u64,
-    self_origin: u64,
-    call_id: u64,
-    amount: u32,
-) {
+///
+/// A grant refused as backpressure by a full request-stream window
+/// (#1511) waits for the window and is sent again, with the upload path's
+/// backoff ([`publish_upload_frame`]). Before, the refusal dropped it, and a
+/// flow-controlled reply whose credit rode that grant stalled until its
+/// deadline. A refusal sends nothing, so the retried grant credits once;
+/// grants are additive, so their order does not matter. The wait ends when
+/// the call ends (its pending entry is gone: terminal, cancel or handle
+/// drop), at its deadline, or after [`STREAM_CHUNK_WINDOW_WAIT`] — and
+/// nothing is sent after it ends.
+fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
     tokio::spawn(async move {
-        let meta = EventMeta::new(DISPATCH_RPC_STREAM_GRANT, 0, self_origin, call_id, 0);
+        const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
+        let meta = EventMeta::new(
+            DISPATCH_RPC_STREAM_GRANT,
+            0,
+            grant.self_origin,
+            grant.call_id,
+            0,
+        );
         let mut buf = Vec::with_capacity(EVENT_META_SIZE + RPC_ROUTE_V1_SIZE + 4);
         buf.extend_from_slice(&meta.to_bytes());
-        encode_rpc_route(&mut buf, request_channel_hash);
+        encode_rpc_route(&mut buf, grant.request_channel_hash);
         buf.extend_from_slice(&encode_stream_grant(amount));
         let payload = Bytes::from(buf);
-        let _ = mesh
-            .publish_to_peer(
-                target,
-                request_channel_hash,
-                request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(&payload),
-            )
-            .await;
+        let pending = grant.mesh.rpc_client_pending_arc();
+        let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            match grant
+                .mesh
+                .publish_to_peer(
+                    grant.target_node_id,
+                    grant.request_channel_hash,
+                    grant.request_stream_id,
+                    /* reliable */ true,
+                    std::slice::from_ref(&payload),
+                )
+                .await
+            {
+                Err(e) if super::mesh::is_publish_backpressure(&e) => {}
+                // Sent, or a failure no wait can fix: best-effort as ever.
+                _ => return,
+            }
+            let mut nap = backoff;
+            if let Some(left) = time_to_unix_deadline(grant.deadline_ns) {
+                if left.is_zero() {
+                    return;
+                }
+                nap = nap.min(left);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= give_up {
+                tracing::debug!(
+                    call_id = grant.call_id,
+                    target_node = format!("{:#x}", grant.target_node_id),
+                    "rpc STREAM_GRANT: request-stream window still full; grant dropped",
+                );
+                return;
+            }
+            tokio::time::sleep(nap.min(give_up - now)).await;
+            // The call ended while the grant waited: it has no one to
+            // credit, so nothing is sent.
+            if !pending.is_pending(grant.call_id) {
+                return;
+            }
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+        }
     });
 }
 
@@ -2597,15 +2639,7 @@ impl futures::Stream for RpcStream {
                 if let Some(window) = self.stream_window {
                     let mut pending = self.grant_pending;
                     if let Some(amount) = accumulate_auto_grant(&mut pending, window) {
-                        spawn_grant_publish(
-                            Arc::clone(&self.mesh),
-                            self.target_node_id,
-                            self.request_channel_hash,
-                            self.request_stream_id,
-                            self.self_origin,
-                            self.call_id,
-                            amount,
-                        );
+                        spawn_grant_publish(self.grant_handle(), amount);
                     }
                     self.grant_pending = pending;
                 }
@@ -2673,6 +2707,10 @@ impl Drop for RpcStream {
 /// `request_channel_hash` and `request_stream_id` (cached on
 /// `ClientStreamCallRaw`) so the per-chunk client-stream send path
 /// doesn't re-run `ChannelId::new` + xxh3 on every chunk.
+///
+/// A full request-stream window is waited out (see
+/// [`publish_upload_frame`]).
+#[allow(clippy::too_many_arguments)]
 async fn publish_request_chunk(
     mesh: &Arc<MeshNode>,
     target: u64,
@@ -2680,22 +2718,129 @@ async fn publish_request_chunk(
     request_stream_id: u64,
     self_origin: u64,
     chunk: &RpcRequestChunkPayload,
-) -> Result<(), RpcError> {
+    call: UploadCall<'_>,
+) -> Result<UploadPublish, RpcError> {
     let meta = EventMeta::new(DISPATCH_RPC_REQUEST_CHUNK, 0, self_origin, chunk.call_id, 0);
     let mut buf = Vec::with_capacity(EVENT_META_SIZE + RPC_ROUTE_V1_SIZE + chunk.encoded_len());
     buf.extend_from_slice(&meta.to_bytes());
     encode_rpc_route(&mut buf, request_channel_hash);
     chunk.encode_into(&mut buf);
     let payload = Bytes::from(buf);
-    mesh.publish_to_peer(
+    publish_upload_frame(
+        mesh,
         target,
         request_channel_hash,
         request_stream_id,
-        /* reliable */ true,
-        std::slice::from_ref(&payload),
+        &payload,
+        call,
     )
     .await
-    .map_err(RpcError::Transport)
+}
+
+/// The call an upload frame belongs to, as far as waiting out a full
+/// request-stream window needs it: what ends the wait.
+#[derive(Clone, Copy)]
+struct UploadCall<'a> {
+    /// The call's terminal, as the upload half sees it.
+    terminal: &'a StreamSendTerminal,
+    /// The call's deadline in Unix nanoseconds; 0 when it has none.
+    deadline_ns: u64,
+    /// When the call started, for `RpcError::Timeout::elapsed_ms`.
+    started: Instant,
+}
+
+/// How an upload frame's publish ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadPublish {
+    /// The frame is on the wire.
+    Sent,
+    /// The call got its terminal while the frame waited for the window, so
+    /// nothing was sent: the server's call is gone and the frame has no one
+    /// to go to.
+    CallEnded,
+}
+
+/// How long until `deadline_ns` (Unix nanoseconds) passes: `None` when the
+/// call has no deadline, zero once it has passed.
+fn time_to_unix_deadline(deadline_ns: u64) -> Option<std::time::Duration> {
+    if deadline_ns == 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some(std::time::Duration::from_nanos(
+        deadline_ns.saturating_sub(now),
+    ))
+}
+
+/// Publish one caller-to-server upload frame of a client-streaming or duplex
+/// call — the initial REQUEST, a REQUEST_CHUNK, or the REQUEST_END — waiting
+/// out a full request-stream window instead of failing on it.
+///
+/// A reliable publish is refused as backpressure when the stream's
+/// retransmit window or send credit is full (RPC-06, #1511): it used to
+/// evict the oldest unacknowledged packet instead. The refusal sends
+/// nothing, and the window refills as the server acknowledges, so the frame
+/// is retried with the reply path's backoff
+/// ([`publish_stream_chunk_to_caller`]) rather than handed to the caller as
+/// a transport error mid-upload. Without the wait, an upload that outran the
+/// server's acknowledgements — a thousand chunks on a loaded host — failed
+/// on a window that was about to refill.
+///
+/// The wait ends when the frame is sent; when the call gets its terminal
+/// ([`UploadPublish::CallEnded`], nothing sent); at the call's deadline
+/// (`RpcError::Timeout`); or after [`STREAM_CHUNK_WINDOW_WAIT`], when the
+/// backpressure is returned as it was. Any other failure is returned at
+/// once. Nothing is held across the wait but the frame itself, so dropping
+/// the future mid-wait sends nothing — the caller's credit permit, if any,
+/// drops with it and is given back (RPC-03).
+async fn publish_upload_frame(
+    mesh: &MeshNode,
+    target: u64,
+    request_channel_hash: ChannelHash,
+    request_stream_id: u64,
+    payload: &Bytes,
+    call: UploadCall<'_>,
+) -> Result<UploadPublish, RpcError> {
+    const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
+    let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+    let mut backoff = std::time::Duration::from_millis(1);
+    loop {
+        let refused = match mesh
+            .publish_to_peer(
+                target,
+                request_channel_hash,
+                request_stream_id,
+                /* reliable */ true,
+                std::slice::from_ref(payload),
+            )
+            .await
+        {
+            Ok(()) => return Ok(UploadPublish::Sent),
+            Err(e) if super::mesh::is_publish_backpressure(&e) => e,
+            Err(e) => return Err(RpcError::Transport(e)),
+        };
+        if call.terminal.get().is_some() {
+            return Ok(UploadPublish::CallEnded);
+        }
+        let mut nap = backoff;
+        if let Some(left) = time_to_unix_deadline(call.deadline_ns) {
+            if left.is_zero() {
+                return Err(RpcError::Timeout {
+                    elapsed_ms: call.started.elapsed().as_millis() as u64,
+                });
+            }
+            nap = nap.min(left);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= give_up {
+            return Err(RpcError::Transport(refused));
+        }
+        tokio::time::sleep(nap.min(give_up - now)).await;
+        backoff = (backoff * 2).min(BACKOFF_CAP);
+    }
 }
 
 /// Why an upload `send` is refused once its call has a terminal (RPC-02).
@@ -2711,6 +2856,19 @@ fn send_after_terminal_error(resp: &RpcResponsePayload, elapsed_ms: u64) -> RpcE
         };
     }
     classify_stream_terminal(resp.clone(), elapsed_ms)
+}
+
+/// A `send` whose frame waited for the window while the call got its
+/// terminal ([`UploadPublish::CallEnded`]): refused with that terminal, as
+/// [`acquire_send_credit`] refuses a send that arrives after it.
+fn upload_call_ended(call: UploadCall<'_>) -> RpcError {
+    let elapsed_ms = call.started.elapsed().as_millis() as u64;
+    match call.terminal.get() {
+        Some(resp) => send_after_terminal_error(resp, elapsed_ms),
+        // `CallEnded` is reported only once the terminal is latched, and a
+        // latch is never cleared.
+        None => RpcError::Cancelled,
+    }
 }
 
 /// The upload gate in front of every client-streaming / duplex `send`:
@@ -2736,12 +2894,7 @@ async fn acquire_send_credit(
         return Ok(None);
     };
     let acquire = Arc::clone(sem).acquire_owned();
-    let acquired = if deadline_ns > 0 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let remaining = std::time::Duration::from_nanos(deadline_ns.saturating_sub(now));
+    let acquired = if let Some(remaining) = time_to_unix_deadline(deadline_ns) {
         match tokio::time::timeout(remaining, acquire).await {
             Ok(acquired) => acquired,
             Err(_elapsed) => {
@@ -2917,6 +3070,10 @@ impl ClientStreamCallRaw {
     /// wakes with it. The wait is also bounded by [`CallOptions::deadline`]
     /// (`RpcError::Timeout`). [`Self::finish`] still returns the terminal.
     ///
+    /// A `send` that meets a full request-stream window — the transport's
+    /// backpressure, separate from flow-control credit — waits for it to
+    /// refill, under the same bounds, for at most 30 seconds.
+    ///
     /// A failed `send` spends no credit, so it can be retried.
     pub async fn send(&mut self, body: Bytes) -> Result<(), RpcError> {
         match self.state {
@@ -2963,7 +3120,9 @@ impl ClientStreamCallRaw {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
+                if self.publish_initial_request(&req).await? == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
                 relay.sent(&self.mesh);
                 self.initial_headers.clear();
                 self.state = ClientStreamState::Sending;
@@ -2975,15 +3134,19 @@ impl ClientStreamCallRaw {
                     headers: vec![],
                     body: body.clone(),
                 };
-                publish_request_chunk(
+                let published = publish_request_chunk(
                     &self.mesh,
                     self.target_node_id,
                     self.request_channel_hash,
                     self.request_stream_id,
                     self.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
                 .await?;
+                if published == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
             }
             ClientStreamState::Finishing | ClientStreamState::Done => unreachable!(),
         }
@@ -3032,8 +3195,15 @@ impl ClientStreamCallRaw {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
-                relay.sent(&self.mesh);
+                // A terminal that lands while the opening waits for the
+                // window ends the call unopened: read it below.
+                let published = self
+                    .publish_initial_request(&req)
+                    .await
+                    .inspect_err(|e| self.latch_upload_timeout(e))?;
+                if published == UploadPublish::Sent {
+                    relay.sent(&self.mesh);
+                }
             }
             // The terminal is already here: the server's call is gone, so
             // there is no upload left to end. Read it below.
@@ -3045,6 +3215,8 @@ impl ClientStreamCallRaw {
                     headers: vec![],
                     body: Bytes::new(),
                 };
+                // `CallEnded`: the terminal landed while the END waited for
+                // the window. Read it below, as above.
                 publish_request_chunk(
                     &self.mesh,
                     self.target_node_id,
@@ -3052,8 +3224,10 @@ impl ClientStreamCallRaw {
                     self.request_stream_id,
                     self.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
-                .await?;
+                .await
+                .inspect_err(|e| self.latch_upload_timeout(e))?;
             }
             ClientStreamState::Finishing | ClientStreamState::Done => {
                 return Err(RpcError::Codec {
@@ -3148,7 +3322,29 @@ impl ClientStreamCallRaw {
         })
     }
 
-    async fn publish_initial_request(&self, req: &RpcRequestPayload) -> Result<(), RpcError> {
+    /// What ends this call's upload-frame window wait.
+    fn upload_call(&self) -> UploadCall<'_> {
+        UploadCall {
+            terminal: &self.send_terminal,
+            deadline_ns: self.deadline_ns,
+            started: self.started,
+        }
+    }
+
+    /// `finish`'s own deadline expiry latches the observer's timeout class;
+    /// one met while its upload frame waited for the window does too.
+    fn latch_upload_timeout(&self, err: &RpcError) {
+        if matches!(err, RpcError::Timeout { .. }) {
+            self.observer.latch_timeout();
+        }
+    }
+
+    /// The initial REQUEST, waiting out a full window
+    /// ([`publish_upload_frame`]).
+    async fn publish_initial_request(
+        &self,
+        req: &RpcRequestPayload,
+    ) -> Result<UploadPublish, RpcError> {
         let meta = EventMeta::new(DISPATCH_RPC_REQUEST, 0, self.self_origin, self.call_id, 0);
         let mut buf = Vec::with_capacity(EVENT_META_SIZE + RPC_ROUTE_V1_SIZE + req.encoded_len());
         buf.extend_from_slice(&meta.to_bytes());
@@ -3157,16 +3353,15 @@ impl ClientStreamCallRaw {
         let payload = Bytes::from(buf);
         // PERF_AUDIT §3.10 — use the cached hash + stream_id from
         // construction; no per-publish `ChannelId::new` + xxh3.
-        self.mesh
-            .publish_to_peer(
-                self.target_node_id,
-                self.request_channel_hash,
-                self.request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(&payload),
-            )
-            .await
-            .map_err(RpcError::Transport)
+        publish_upload_frame(
+            &self.mesh,
+            self.target_node_id,
+            self.request_channel_hash,
+            self.request_stream_id,
+            &payload,
+            self.upload_call(),
+        )
+        .await
     }
 }
 
@@ -3224,6 +3419,9 @@ struct DuplexInner {
     request_stream_id: u64,
     self_origin: u64,
     call_id: u64,
+    /// The call's deadline in Unix nanoseconds; 0 when it has none. Bounds
+    /// a response-credit grant's wait for a full request-stream window.
+    deadline_ns: u64,
     /// Whether the initial REQUEST was successfully published.
     /// `false` means we never reached the wire — no CANCEL needed
     /// (server doesn't know about the call).
@@ -3344,7 +3542,9 @@ impl DuplexSink {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
+                if self.publish_initial_request(&req).await? == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
                 relay.sent(&self.inner.mesh);
                 self.initial_headers.clear();
                 self.inner.initial_sent.store(true, Ordering::SeqCst);
@@ -3357,15 +3557,19 @@ impl DuplexSink {
                     headers: vec![],
                     body: body.clone(),
                 };
-                publish_request_chunk(
+                let published = publish_request_chunk(
                     &self.inner.mesh,
                     self.inner.target_node_id,
                     self.inner.request_channel_hash,
                     self.inner.request_stream_id,
                     self.inner.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
                 .await?;
+                if published == UploadPublish::CallEnded {
+                    return Err(upload_call_ended(self.upload_call()));
+                }
             }
             ClientStreamState::Finishing | ClientStreamState::Done => unreachable!(),
         }
@@ -3416,9 +3620,12 @@ impl DuplexSink {
                     )?,
                     None => PendingRelay(None),
                 };
-                self.publish_initial_request(&req).await?;
-                relay.sent(&self.inner.mesh);
-                self.inner.initial_sent.store(true, Ordering::SeqCst);
+                // A terminal that lands while the opening waits for the
+                // window ends the call unopened, as the check above does.
+                if self.publish_initial_request(&req).await? == UploadPublish::Sent {
+                    relay.sent(&self.inner.mesh);
+                    self.inner.initial_sent.store(true, Ordering::SeqCst);
+                }
             }
             ClientStreamState::Sending => {
                 let chunk = RpcRequestChunkPayload {
@@ -3427,6 +3634,8 @@ impl DuplexSink {
                     headers: vec![],
                     body: Bytes::new(),
                 };
+                // `CallEnded`: the terminal landed while the END waited for
+                // the window, so there is no upload left to end — as above.
                 publish_request_chunk(
                     &self.inner.mesh,
                     self.inner.target_node_id,
@@ -3434,6 +3643,7 @@ impl DuplexSink {
                     self.inner.request_stream_id,
                     self.inner.self_origin,
                     &chunk,
+                    self.upload_call(),
                 )
                 .await?;
             }
@@ -3459,7 +3669,21 @@ impl DuplexSink {
         self.credit_sem.is_some()
     }
 
-    async fn publish_initial_request(&self, req: &RpcRequestPayload) -> Result<(), RpcError> {
+    /// What ends this call's upload-frame window wait.
+    fn upload_call(&self) -> UploadCall<'_> {
+        UploadCall {
+            terminal: &self.inner.send_terminal,
+            deadline_ns: self.deadline_ns,
+            started: self.inner.observer.started,
+        }
+    }
+
+    /// The initial REQUEST, waiting out a full window
+    /// ([`publish_upload_frame`]).
+    async fn publish_initial_request(
+        &self,
+        req: &RpcRequestPayload,
+    ) -> Result<UploadPublish, RpcError> {
         let meta = EventMeta::new(
             DISPATCH_RPC_REQUEST,
             0,
@@ -3474,17 +3698,15 @@ impl DuplexSink {
         let payload = Bytes::from(buf);
         // PERF_AUDIT §3.10 — cached hash + stream_id from the
         // inner `ClientStreamCallRaw`.
-        self.inner
-            .mesh
-            .publish_to_peer(
-                self.inner.target_node_id,
-                self.inner.request_channel_hash,
-                self.inner.request_stream_id,
-                /* reliable */ true,
-                std::slice::from_ref(&payload),
-            )
-            .await
-            .map_err(RpcError::Transport)
+        publish_upload_frame(
+            &self.inner.mesh,
+            self.inner.target_node_id,
+            self.inner.request_channel_hash,
+            self.inner.request_stream_id,
+            &payload,
+            self.upload_call(),
+        )
+        .await
     }
 }
 
@@ -3542,13 +3764,18 @@ impl futures::Stream for DuplexStream {
                 // finite response window ran dry and stayed dry (RPC-01).
                 if let Some(window) = self.stream_window {
                     if let Some(amount) = accumulate_auto_grant(&mut self.grant_pending, window) {
+                        let inner = &self.inner;
                         spawn_grant_publish(
-                            Arc::clone(&self.inner.mesh),
-                            self.inner.target_node_id,
-                            self.inner.request_channel_hash,
-                            self.inner.request_stream_id,
-                            self.inner.self_origin,
-                            self.inner.call_id,
+                            RpcStreamGrant {
+                                mesh: Arc::clone(&inner.mesh),
+                                target_node_id: inner.target_node_id,
+                                request_channel_hash: inner.request_channel_hash,
+                                request_stream_id: inner.request_stream_id,
+                                self_origin: inner.self_origin,
+                                call_id: inner.call_id,
+                                deadline_ns: inner.deadline_ns,
+                                flow_controlled: true,
+                            },
                             amount,
                         );
                     }
@@ -3904,11 +4131,97 @@ fn request_grant_route(from_node: u64) -> (Option<u64>, ResponseRouteFallback) {
     }
 }
 
+/// One REQUEST_GRANT on its way to the caller's reply channel, as
+/// [`build_request_grant_emitter`]'s drainer sends it — and, when a full
+/// reply-stream window refuses it, as it waits for the window.
+///
+/// Before, the refusal (#1511) dropped the grant with a warning, and a
+/// flow-controlled upload whose credit rode it stalled until its deadline. A
+/// refusal sends nothing, so the retried grant credits once; grants are
+/// additive, so their order does not matter.
+struct RefusedRequestGrant {
+    mesh: Arc<MeshNode>,
+    from_node: u64,
+    caller_origin: u64,
+    call_id: u64,
+    target_hint: Option<u64>,
+    fallback: ResponseRouteFallback,
+    reply_channel: ChannelName,
+    reply_channel_hash: ChannelHash,
+    reply_stream_id: u64,
+    /// Set once the fold exists; see [`RequestCallLiveness`].
+    live: Arc<std::sync::OnceLock<RequestCallLiveness>>,
+    diag_tag: &'static str,
+}
+
+impl RefusedRequestGrant {
+    async fn send(&self, prepared: &PreparedResponse) -> Result<(), AdapterError> {
+        send_prepared_response(
+            &self.mesh,
+            self.caller_origin,
+            0,
+            self.target_hint,
+            &self.reply_channel,
+            self.reply_channel_hash,
+            self.reply_stream_id,
+            prepared,
+            self.fallback,
+        )
+        .await
+    }
+
+    /// Whether the call is still in flight on the server. Unknown (the
+    /// fold not yet wired) counts as live: the wait is bounded anyway.
+    fn call_is_live(&self) -> bool {
+        self.live
+            .get()
+            .is_none_or(|live| live(self.from_node, self.caller_origin, self.call_id))
+    }
+
+    fn report_unsent(&self, e: &AdapterError) {
+        tracing::warn!(
+            error = %e,
+            caller_origin = format!("{:#x}", self.caller_origin),
+            call_id = self.call_id,
+            tag = self.diag_tag,
+            "rpc grant drainer: REQUEST_GRANT publish failed");
+    }
+
+    /// Retry a refused grant with the reply path's backoff until it is
+    /// sent, the call ends (nothing is sent after that), or
+    /// [`STREAM_CHUNK_WINDOW_WAIT`] passes.
+    async fn wait_out_window(self, prepared: PreparedResponse) {
+        const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
+        let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= give_up {
+                self.report_unsent(&AdapterError::Connection(format!(
+                    "reply-stream window still full after {STREAM_CHUNK_WINDOW_WAIT:?}"
+                )));
+                return;
+            }
+            tokio::time::sleep(backoff.min(give_up - now)).await;
+            if !self.call_is_live() {
+                return;
+            }
+            match self.send(&prepared).await {
+                Err(e) if super::mesh::is_publish_backpressure(&e) => {}
+                Ok(()) => return,
+                Err(e) => return self.report_unsent(&e),
+            }
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+        }
+    }
+}
+
 fn build_request_grant_emitter(
     mesh: Arc<MeshNode>,
     service: String,
     server_origin: u64,
     diag_tag: &'static str,
+    live: Arc<std::sync::OnceLock<RequestCallLiveness>>,
 ) -> RpcRequestGrantEmitter {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, u64, u32)>();
     tokio::spawn(async move {
@@ -3955,26 +4268,45 @@ fn build_request_grant_emitter(
                 buf.extend_from_slice(&meta.to_bytes());
                 buf.extend_from_slice(&encode_request_grant(call_id, credits));
                 let (target_hint, fallback) = request_grant_route(from_node);
-                if let Err(e) = publish_response_to_caller(
+                let grant = RefusedRequestGrant {
+                    mesh: Arc::clone(&mesh),
+                    from_node,
+                    caller_origin: caller,
+                    call_id,
+                    target_hint,
+                    fallback,
+                    reply_channel,
+                    reply_channel_hash,
+                    reply_stream_id,
+                    live: Arc::clone(&live),
+                    diag_tag,
+                };
+                let prepared = match prepare_response_to_caller(
                     &mesh,
                     caller,
                     call_id,
                     0,
                     target_hint,
-                    &reply_channel,
+                    &grant.reply_channel,
                     reply_channel_hash,
-                    reply_stream_id,
                     Bytes::from(buf),
                     fallback,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        error = %e,
-                        caller_origin = format!("{:#x}", caller),
-                        call_id,
-                        tag = diag_tag,
-                        "rpc grant drainer: REQUEST_GRANT publish failed");
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        grant.report_unsent(&e);
+                        continue;
+                    }
+                };
+                match grant.send(&prepared).await {
+                    Ok(()) => {}
+                    // A full reply-stream window: wait it out off the
+                    // drainer, so one call's grant does not hold back the
+                    // others'.
+                    Err(e) if super::mesh::is_publish_backpressure(&e) => {
+                        tokio::spawn(grant.wait_out_window(prepared));
+                    }
+                    Err(e) => grant.report_unsent(&e),
                 }
             }
         }
@@ -6685,11 +7017,13 @@ impl MeshNode {
         // REQUEST_GRANT emitter — coalesces per-chunk credits into
         // a single drainer task that batches by call_id. Avoids the
         // tokio::spawn-per-emit storm under bursting.
+        let grant_live = Arc::new(std::sync::OnceLock::new());
         let emit_grant = build_request_grant_emitter(
             Arc::clone(&mesh_for_emit),
             service_for_emit.clone(),
             server_origin,
             "serve_rpc_client_stream",
+            Arc::clone(&grant_live),
         );
 
         let metrics_handle = self.rpc_metrics_arc().for_service(service);
@@ -6702,6 +7036,7 @@ impl MeshNode {
                 .with_grant_emitter(emit_grant)
                 .with_metrics(metrics_handle),
         ));
+        let _ = grant_live.set(fold.lock().call_liveness());
         // Q3/C9 (org-streaming §2.2): `ServeHandle::drop` retires this
         // registration's live PROTECTED streams (Stage 2 slice 2.2 — the
         // CS fold's protected set is fed only by the protected bridge arm).
@@ -7343,11 +7678,13 @@ impl MeshNode {
 
         // Request-direction grant emitter — same coalescing
         // drainer shape as serve_rpc_client_stream.
+        let grant_live = Arc::new(std::sync::OnceLock::new());
         let emit_grant = build_request_grant_emitter(
             Arc::clone(&mesh_for_emit),
             service_for_emit.clone(),
             server_origin,
             "serve_rpc_duplex",
+            Arc::clone(&grant_live),
         );
 
         let metrics_handle = self.rpc_metrics_arc().for_service(service);
@@ -7359,6 +7696,7 @@ impl MeshNode {
                 .with_grant_emitter(emit_grant)
                 .with_metrics(metrics_handle),
         ));
+        let _ = grant_live.set(fold.lock().call_liveness());
         // Q3/C9 (org-streaming §2.2): `ServeHandle::drop` retires this
         // registration's live PROTECTED streams (Stage 2 slice 2.2 — the
         // DX fold's protected set is fed only by the protected bridge arm).
@@ -7738,6 +8076,7 @@ impl MeshNode {
             request_stream_id: route.request_stream_id,
             self_origin,
             call_id,
+            deadline_ns,
             initial_sent: std::sync::atomic::AtomicBool::new(false),
             clean_close: std::sync::atomic::AtomicBool::new(false),
             send_terminal,
@@ -7921,6 +8260,7 @@ impl MeshNode {
             request_stream_id: route.request_stream_id,
             self_origin,
             call_id,
+            deadline_ns: opts.deadline.map(instant_to_unix_nanos).unwrap_or(0),
             inner: rx,
             done: false,
             stream_window: opts.stream_window_initial,

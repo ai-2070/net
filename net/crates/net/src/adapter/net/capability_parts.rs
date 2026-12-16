@@ -87,7 +87,10 @@ pub const REPAIR_SERVE_BUDGET_PER_SEC: u32 = 256;
 pub const RELAY_PART_CACHE_BYTES: usize = 64 << 20;
 
 /// How long after the last part of a revision arrived the repair client
-/// waits before asking for what is missing (§7).
+/// waits, at least, before asking for what is missing (§7). A revision
+/// missing more than its pace would deliver in that time waits longer, up
+/// to the multipart window
+/// ([`MissingRevision::overdue`](net_wire::cap_part::MissingRevision::overdue)).
 pub const REPAIR_QUIET_MS: u64 = 500;
 
 /// After a revision's repair rounds give up (every source said `NotHeld`,
@@ -667,8 +670,15 @@ struct RepairState {
     /// or refresh since (an answer among them) starts them afresh.
     round_activity: u64,
     /// A round split over the source's serve budget: the highest part
-    /// number asked so far; the next ask continues past it.
+    /// number asked so far; the next ask continues past it, and the round
+    /// ends when nothing is missing past it any more.
     asked_through: Option<u16>,
+    /// The highest part number these rounds have asked for. A part past
+    /// it that becomes overdue later (the tail of a revision whose flow
+    /// paused, `MissingRevision::overdue`) starts the rounds afresh: it
+    /// was never asked for, so the back-off of the rounds that asked for
+    /// the holes does not hold it.
+    reach: Option<u16>,
     /// Peers that answered `NotHeld` this round.
     excluded: Vec<u64>,
     /// How many rounds went to each source: the next round goes to the
@@ -684,6 +694,18 @@ impl RepairState {
             .saturating_mul(1 << self.idle_cycles.min(8))
             .min(REPAIR_RETRY_MAX_MS);
         self.resume_at_ms = now_ms.saturating_add(wait);
+    }
+
+    /// The whole revision has been asked for, of `peer` last: one attempt
+    /// more, and the next round after the back-off (within `window`).
+    fn end_round(&mut self, peer: u64, now_ms: u64, window: u64) {
+        self.asked_through = None;
+        self.attempts += 1;
+        *self.asked.entry(peer).or_insert(0) += 1;
+        let backoff = REPAIR_QUIET_MS
+            .saturating_mul(1 << self.attempts.min(4))
+            .min(window);
+        self.next_at_ms = now_ms.saturating_add(backoff);
     }
 }
 
@@ -1531,10 +1553,21 @@ impl Inner {
             for revision in missing {
                 let key = (stream, revision.era, revision.revision);
                 still_missing.insert(key);
+                // What is overdue (review of PR #1617): the missing parts
+                // once the stream has been quiet as long as they would take
+                // at the pace the revision has flowed at, the holes below
+                // its highest arrival first. A fixed quiet period asked for
+                // the rest of a revision whose flood had only paused
+                // (forwards held up behind a busy relay), and the soak
+                // resent about five parts per part lost.
                 let quiet_from = revision.last_arrival_ms.unwrap_or(0).max(activity);
-                if now.mono_ms < quiet_from.saturating_add(REPAIR_QUIET_MS) {
+                let Some(revision) = revision.overdue(
+                    now.mono_ms.saturating_sub(quiet_from),
+                    REPAIR_QUIET_MS,
+                    window,
+                ) else {
                     continue;
-                }
+                };
                 let state = self.repairs.entry(key).or_default();
                 if let Some(mark) = state.gave_up_at {
                     if mark == activity && now.mono_ms < state.resume_at_ms {
@@ -1553,10 +1586,14 @@ impl Inner {
                         ..RepairState::default()
                     };
                 }
-                if state.attempts > 0 && state.round_activity != activity {
+                if state.attempts > 0
+                    && (state.round_activity != activity
+                        || revision.ranges.last().map(|r| r.last) > state.reach)
+                {
                     // The stream moved while rounds were under way (an
-                    // answer, a new part, a refresh): what is still missing
-                    // gets a fresh round, at once.
+                    // answer, a new part, a refresh), or parts no round has
+                    // asked for are overdue now: what is still missing gets
+                    // a fresh round, at once.
                     *state = RepairState::default();
                 }
                 if now.mono_ms < state.next_at_ms {
@@ -1623,6 +1660,19 @@ impl Inner {
                 let wanted = revision_wants(stream, &revision);
                 let wanted = wants_after(wanted, state.asked_through);
                 let total: usize = wanted.iter().map(Want::part_total).sum();
+                if total == 0 {
+                    // A split round with nothing left past its split point:
+                    // the rest of the revision arrived meanwhile, and what
+                    // is still missing was asked for earlier in the round
+                    // (an answer lost, or a part marked missing again). The
+                    // whole revision has been asked for, so the round ends
+                    // here and the next one asks again. Left open, the
+                    // continuation asked for nothing on every pass and the
+                    // revision was never asked for again (the soak's stuck
+                    // node: no attempt, so no back-off, window or give-up).
+                    state.end_round(peer, now.mono_ms, window);
+                    continue;
+                }
                 let room = bucket.take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms, total);
                 if room == 0 {
                     continue;
@@ -1637,6 +1687,7 @@ impl Inner {
                     .filter_map(|w| w.ranges.last().map(|r| r.last))
                     .max()
                     .or(state.asked_through);
+                state.reach = state.reach.max(state.asked_through);
                 for want in &asking {
                     // The answers must not be dropped as duplicates of
                     // parts this node once held (a partial entry that
@@ -1661,13 +1712,7 @@ impl Inner {
                 if room < total {
                     continue;
                 }
-                state.asked_through = None;
-                state.attempts += 1;
-                *state.asked.entry(peer).or_insert(0) += 1;
-                let backoff = REPAIR_QUIET_MS
-                    .saturating_mul(1 << state.attempts.min(4))
-                    .min(window);
-                state.next_at_ms = now.mono_ms.saturating_add(backoff);
+                state.end_round(peer, now.mono_ms, window);
             }
         }
         self.repairs

@@ -733,6 +733,9 @@ fn missing_parts_name_exact_ranges() {
             ranges: vec![PartRange::new(2, 4), PartRange::single(7)],
             count_known: true,
             last_arrival_ms: Some(t.mono_ms),
+            flowing_ms: 0,
+            arrivals: 6,
+            highest_arrived: Some(9),
         }
     );
     assert_eq!(missing[1].revision, 1);
@@ -1616,4 +1619,80 @@ fn a_refresh_extends_a_refusal_like_an_entry() {
         !rx.is_complete(stream()),
         "and kept b's refusal: the origin still asserts b"
     );
+}
+
+// ─────── review of #1617: what of a missing revision is overdue ───────
+
+/// A revision of 300 parts whose flow paused after part 19, part 7 lost
+/// on the way: parts arrived one every 40 ms. Its missing parts are
+/// overdue once the stream has been quiet as long as they would take at
+/// that pace (pauses left out), held to the bounds: the hole (one part,
+/// 40 ms) at the minimum, the tail (281 parts, 11 s) only at the maximum.
+/// A revision whose count is unknown, or with one arrival, has no pace:
+/// all of it at the minimum.
+#[test]
+fn a_missing_revision_is_overdue_at_the_pace_it_flowed_holes_first() {
+    let mut rx = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    let one = body("p", 20);
+    let part = |number: u16| {
+        let header = PartHeader {
+            hop_count: 0,
+            entity_id: [0xE1; 32],
+            scope: 0,
+            era: ERA,
+            revision: 0,
+            part_number: number,
+            part_count: 300,
+            expiry: EXPIRY,
+        };
+        let id = format!("p{number}");
+        encode_records_part(&header, &[EntryRecord::upsert(EntryKind::TOOL, &id, &one)])
+            .expect("encode")
+            .with_signature([0x5A; PART_SIGNATURE_SIZE])
+    };
+    let t = now();
+    // Part 0, then a pause (left out of the pace), then 1..=19 but 7.
+    deliver(&mut rx, &part(0), t);
+    for n in (1..20u16).filter(|n| *n != 7) {
+        let at = later(t, 2_000 + 40 * u64::from(n));
+        assert_eq!(deliver(&mut rx, &part(n), at), PartVerdict::Accepted);
+    }
+    let missing = rx.missing(stream()).remove(0);
+    assert_eq!(missing.arrivals, 19);
+    assert_eq!(missing.highest_arrived, Some(19));
+    // 16 gaps of 40 ms and one of 80 ms (over the lost part 7); the
+    // 2,040 ms pause after part 0 is not the pace.
+    assert_eq!(missing.flowing_ms, 16 * 40 + 80);
+    let hole = [PartRange::single(7)];
+    let all = [PartRange::single(7), PartRange::new(20, 299)];
+    let asked = |quiet: u64| missing.overdue(quiet, 500, 5_000).map(|m| m.ranges);
+    assert_eq!(asked(499), None, "nothing inside the minimum");
+    assert_eq!(asked(500).as_deref(), Some(&hole[..]), "the hole first");
+    assert_eq!(asked(4_999).as_deref(), Some(&hole[..]), "the tail on time");
+    assert_eq!(
+        asked(5_000).as_deref(),
+        Some(&all[..]),
+        "everything at the cap"
+    );
+    // A flow at a fast pace: the tail is due at the minimum too.
+    let fast = MissingRevision {
+        flowing_ms: 18,
+        ..missing.clone()
+    };
+    assert_eq!(
+        fast.overdue(500, 500, 5_000).map(|m| m.ranges).as_deref(),
+        Some(&all[..])
+    );
+    // No pace: everything at the minimum.
+    let unknown = MissingRevision {
+        count_known: false,
+        ..missing.clone()
+    };
+    assert_eq!(unknown.overdue(499, 500, 5_000), None);
+    assert_eq!(unknown.overdue(500, 500, 5_000), Some(unknown.clone()));
+    let lone = MissingRevision {
+        arrivals: 1,
+        ..missing
+    };
+    assert_eq!(lone.overdue(500, 500, 5_000), Some(lone.clone()));
 }

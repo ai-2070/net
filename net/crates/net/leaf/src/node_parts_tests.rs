@@ -662,12 +662,19 @@ fn an_announce_over_the_send_window_drains_as_credit_returns() {
         "the premise: over one window: {report:?}"
     );
     let total = report.parts_sent + report.parts_pending;
+    // One instant for the whole drain. Credit returns with the peer's
+    // grants, not with time, so nothing here needs the clock to move; and
+    // a moving clock lets the peer's repair fire (500 ms quiet) on a slow
+    // run and ask for parts still queued behind the window, whose answers
+    // this count would then include (CI saw 113 for 85). A test SLEEP of
+    // 700 ms per round reproduced exactly that.
+    let at = clock::now();
     let mut delivered = 0;
     for _ in 0..64 {
-        delivered += count(&pump(&mut a, &mut b), SUBPROTOCOL_CAPABILITY_PART);
-        b.tick(clock::now());
-        pump(&mut b, &mut a);
-        a.tick(clock::now());
+        delivered += count(&pump_at(&mut a, &mut b, at), SUBPROTOCOL_CAPABILITY_PART);
+        b.tick(at);
+        pump_at(&mut b, &mut a, at);
+        a.tick(at);
         if delivered == total {
             break;
         }

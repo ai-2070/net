@@ -898,3 +898,137 @@ async fn rpc03_a_failed_first_duplex_send_keeps_its_credit() {
         Bytes::from_static(b"echo:small"),
     );
 }
+
+/// Fixtures-only: refuse the caller's next upload frames as backpressure,
+/// through the stream deliver hook (after admission, before the socket). The
+/// refusal is the exact `publish: stream … backpressured` error a full
+/// retransmit window returns since #1511, and it sends nothing.
+#[cfg(feature = "fixtures")]
+fn refuse_upload_frames(node: &MeshNode) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    use net::adapter::net::{StreamDeliverHook, StreamDeliverVerdict};
+    // Channel-keyed publish streams carry bit 48
+    // (`MeshNode::publish_stream_id`); during a call the caller's only ones
+    // are the call's request stream.
+    const CHANNEL_STREAM_BIT: u64 = 1 << 48;
+    let (left, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let hook: StreamDeliverHook = {
+        let (left, refused) = (left.clone(), refused.clone());
+        Arc::new(move |stream_id, _, _| {
+            let refuse = stream_id & CHANNEL_STREAM_BIT != 0
+                && left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+            if refuse {
+                refused.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                if refuse {
+                    StreamDeliverVerdict::Refuse
+                } else {
+                    StreamDeliverVerdict::Deliver
+                }
+            })
+        })
+    };
+    node.set_stream_deliver_hook_for_test(Some(hook));
+    (left, refused)
+}
+
+/// #1511 — every upload frame of a duplex call (the opening REQUEST, a
+/// REQUEST_CHUNK and the REQUEST_END) waits out a refusal for a full window,
+/// and the server echoes the whole upload in order. Pre-fix the first refusal
+/// was the call's error:
+/// `Transport(Connection("publish: stream … backpressured"))`.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn duplex_upload_frames_wait_out_a_full_window() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_duplex("echo", Arc::new(EchoDuplexHandler))
+        .expect("serve_rpc_duplex");
+    let (refuse_next, refused) = refuse_upload_frames(&caller);
+    let mut call = caller
+        .call_duplex(server.node_id(), "echo", CallOptions::default())
+        .await
+        .expect("call_duplex");
+
+    refuse_next.store(3, Ordering::SeqCst);
+    call.send(Bytes::from_static(b"a"))
+        .await
+        .expect("the opening REQUEST waits out the full window");
+    refuse_next.store(3, Ordering::SeqCst);
+    call.send(Bytes::from_static(b"b"))
+        .await
+        .expect("a REQUEST_CHUNK waits out the full window");
+    call.send(Bytes::from_static(b"c")).await.expect("send c");
+    refuse_next.store(3, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), call.finish_sending())
+        .await
+        .expect("finish_sending")
+        .expect("the REQUEST_END waits out the full window");
+    assert_eq!(
+        refused.load(Ordering::SeqCst),
+        9,
+        "every frame under test was refused"
+    );
+
+    let mut collected: Vec<String> = Vec::new();
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(10), call.next())
+        .await
+        .expect("the response stream ends")
+    {
+        collected.push(String::from_utf8(item.expect("chunk").to_vec()).unwrap());
+    }
+    assert_eq!(collected, ["echo:a", "echo:b", "echo:c", "total:3"]);
+}
+
+/// #1511 — a duplex response-credit grant refused by a full request-stream
+/// window waits and is sent, so the flow-controlled echo completes. Pre-fix
+/// the refusal dropped the grant and the server's pump stalled for good.
+#[cfg(feature = "fixtures")]
+#[tokio::test]
+async fn duplex_refused_response_grant_is_retried_not_dropped() {
+    let server = build_node().await;
+    let caller = build_node().await;
+    handshake_pair(&caller, &server).await;
+    let _serve = server
+        .serve_rpc_duplex("echo", Arc::new(EchoDuplexHandler))
+        .expect("serve_rpc_duplex");
+    let (refuse_next, refused) = refuse_upload_frames(&caller);
+    let mut call = caller
+        .call_duplex(
+            server.node_id(),
+            "echo",
+            CallOptions {
+                stream_window_initial: Some(2),
+                ..CallOptions::default()
+            },
+        )
+        .await
+        .expect("call_duplex");
+    for body in [b"a", b"b", b"c", b"d", b"e"] {
+        call.send(Bytes::from_static(body)).await.expect("send");
+    }
+    call.finish_sending().await.expect("finish_sending");
+    // The upload is done: from here the caller's only request-stream
+    // frames are its response-credit grants.
+    refuse_next.store(3, Ordering::SeqCst);
+    let mut collected: Vec<String> = Vec::new();
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(10), call.next())
+        .await
+        .expect("the reply must not stall on a dropped grant")
+    {
+        collected.push(String::from_utf8(item.expect("chunk").to_vec()).unwrap());
+    }
+    assert_eq!(
+        refused.load(Ordering::SeqCst),
+        3,
+        "the grants under test were refused"
+    );
+    assert_eq!(
+        collected,
+        ["echo:a", "echo:b", "echo:c", "echo:d", "echo:e", "total:5"]
+    );
+}

@@ -837,3 +837,90 @@ fn an_embedded_leaf_repairs_a_large_anchor_era_within_its_verification_budget() 
         assert_eq!(run.verified, n, "every part verified once: {run:?}");
     }
 }
+
+/// An anchor era of about 300 parts whose flood paused after part 19:
+/// parts `0..=19` but part 7 reach the store from [`RELAY`], one every
+/// 40 ms from 1,000 ms (the last at 1,760 ms). Returns the parts.
+fn a_paused_flood(store: &mut PartsStore) -> Vec<Vec<u8>> {
+    let parts = anchor_era(300);
+    assert!(parts.len() > 250, "{}", parts.len());
+    for bytes in &parts {
+        let (origin, part) = verify_part(bytes).expect("verify");
+        let n = part.header.part_number;
+        if n < 20 && n != 7 {
+            let mut changes = Vec::new();
+            store.ingest(
+                RELAY,
+                origin,
+                &part,
+                now_at(1_000 + 40 * u64::from(n)),
+                true,
+                &mut changes,
+            );
+        }
+    }
+    parts
+}
+
+/// The core's soak over-request (review of PR #1617), on the leaf: 500 ms
+/// into a pause of its flood, the repair client asked for every part the
+/// revision missed — the whole tail still on its way. A missing part is
+/// overdue once the stream has been quiet as long as the parts missing
+/// would take at the pace the revision flowed at: part 7, a hole below
+/// the highest arrival, after the quiet period; the tail not while it
+/// could still be on time.
+///
+/// Inverse: the first round names part 7 and the tail `20..`.
+#[test]
+fn a_revision_whose_flood_paused_is_asked_for_its_holes_not_its_tail() {
+    let mut store = PartsStore::new();
+    a_paused_flood(&mut store);
+    assert!(store.due_wants(2_259, |_| usize::MAX).is_empty());
+    let wants = store.due_wants(2_260, |_| usize::MAX);
+    assert_eq!(wants.len(), 1, "{wants:?}");
+    let (peer, want) = &wants[0];
+    assert_eq!(*peer, RELAY);
+    assert_eq!(want.ranges, vec![PartRange::single(7)], "the hole alone");
+    let mut t = 2_300;
+    while t < 4_000 {
+        for (_, want) in store.due_wants(t, |_| usize::MAX) {
+            assert!(
+                want.ranges.iter().all(|r| r.last < 20),
+                "the tail asked for at {t} ms: {want:?}"
+            );
+        }
+        t += 50;
+    }
+}
+
+/// A tail that was lost for good is still repaired: asked for once the
+/// stream has been quiet for the multipart window, at once then — not
+/// held by the back-off or the window of the rounds that asked for the
+/// hole.
+///
+/// Inverse (no fresh run for parts no round asked for): the hole's
+/// rounds have stopped at their window by then, and the tail is never
+/// asked for until the stream's next part.
+#[test]
+fn the_tail_of_a_revision_whose_flow_stopped_is_asked_for_by_the_window() {
+    let mut store = PartsStore::new();
+    a_paused_flood(&mut store);
+    let mut tail_at = None;
+    let mut t = 1_800;
+    while t <= 60_000 && tail_at.is_none() {
+        let wants = store.due_wants(t, |_| usize::MAX);
+        if wants
+            .iter()
+            .any(|(_, w)| w.ranges.iter().any(|r| r.last >= 20))
+        {
+            tail_at = Some(t);
+        }
+        t += 50;
+    }
+    let tail_at = tail_at.expect("the tail is asked for");
+    assert!(
+        (1_760 + MULTIPART_WINDOW_MS..1_760 + MULTIPART_WINDOW_MS + 50).contains(&tail_at),
+        "the tail asked for at {tail_at} ms, the window after the last arrival is {}",
+        1_760 + MULTIPART_WINDOW_MS
+    );
+}
