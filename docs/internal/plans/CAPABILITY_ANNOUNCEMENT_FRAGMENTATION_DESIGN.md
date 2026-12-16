@@ -1065,6 +1065,24 @@ Slice 11 is therefore about the **owner audience**. Granted envelopes stay as th
   - A 1,689-byte envelope rides IP fragmentation, as every `0x0C04` envelope already does (they reach 6 KB today).
   - An MTU-sized parts envelope would need inner parts of about 735 bytes. That means an emitter part-size parameter and a second part-size profile.
   - It is recorded as a later refinement under decision S11-1.
+- **The fixed size is the emitter's policy, not a wire rule.**
+  - On the wire, a parts envelope's plaintext is one part, length-prefixed and padded inside the AEAD to whole 256-byte buckets, up to the envelope's existing plaintext cap (5,632 padded bytes, so a part of at most 5,630 bytes).
+  - A receiver accepts any such size. The origin pads every envelope of a stream to one size: 1,280 bytes for today's format-`0x01` parts.
+  - This keeps a larger part format possible without a new envelope version (next bullet).
+- **Post-quantum part formats (the signature-agility plan, PR #1613, `CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`, CA-D1 and CA-D9).** That plan proposes a part format `0x02` with a signed `sig_alg`. A composite Ed25519 + ML-DSA-65 signature is about 3,373 bytes, and under its recommended CA-D1 (a) a public part grows to `MAX_EVENT_SIZE` (8,104 bytes).
+  - **Such a part cannot ride one envelope.** 8,104 bytes is over the 5,630-byte part cap, and over the whole 8,192-byte packet once the 391-byte framing is added. So a scoped stream's parts must stay at or under 5,630 bytes. A composite part of that size still carries about 2,200 bytes of payload after its ~3,431 bytes of header and signature.
+  - **What slice 11 commits to.** Nothing in its packing or scope binding assumes format `0x01`:
+    - the plaintext size is the emitter's choice within the cap;
+    - the binding checks read `scope` and `entity_id`, which format `0x02` keeps (shifted by one byte);
+    - the envelope's version byte and AAD domain name the envelope kind, not the part format.
+  - **What would change with format `0x02`:**
+    - the scoped emitter takes a part-size bound (5,630 bytes, not 8,104);
+    - the origin pads composite-part envelopes to the full 5,632 bytes;
+    - the receiver's `Part::decode` learns format `0x02`;
+    - the org stream key gains the format, as that plan does for public streams (CA-D3).
+  - **The envelope itself** carries its own Ed25519 outer signature and the provider's 156-byte certificate. Moving it to a composite signature is a new envelope version, which that plan leaves out of its scope.
+  - **Under CA-D1 (b)** (a signed root per revision), data parts stay at 1,144 bytes and fit as they do now. The ~3.5 KB root unit fits one envelope's 5,630-byte part budget.
+  - This is decision S11-6.
 
 #### 3. Forwarding, identities and caches
 
@@ -1240,7 +1258,7 @@ Named, each confirmed RED by mutation and recorded here when it lands:
 Each has a recommendation, and the implementation follows the recommendation until the owner says otherwise.
 
 - **S11-1. Parts per envelope, and envelope size.**
-  - *Recommended:* one part per envelope, every envelope a fixed 1,687 bytes, IP-fragmented like every `0x0C04` envelope today.
+  - *Recommended:* one part per envelope. Every envelope of a stream is padded to one size: 1,687 bytes for format-`0x01` parts, IP-fragmented like every `0x0C04` envelope today. The size is the origin's policy within the envelope cap, not a wire rule (see S11-6).
   - *Alternative:* four parts per envelope: fewer signatures, but coarser loss and repair.
   - *Alternative:* MTU-sized envelopes with inner parts of about 735 bytes. This needs an emitter part-size parameter, and is worth doing if org sets grow large.
 - **S11-2. The owner record's declaration bound.** Today it is 64 for every record (gap 3b).
@@ -1258,6 +1276,13 @@ Each has a recommendation, and the implementation follows the recommendation unt
 - **S11-5. The metadata relays keep seeing.** Parts envelopes keep the legacy cleartext framing (provider, owner org, certificate, handle, the zero grant sentinel) and add an envelope count per change.
   - *Recommended:* accept it, as already documented for legacy envelopes (`org_scoped_relay.rs:13-38`).
   - Hiding the count would need constant-rate cover traffic.
+- **S11-6. Scoped part size under a post-quantum part format** (this is CA-D9 of `CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`, PR #1613).
+  - Slice 11 bounds a scoped part by the envelope: at most 5,630 bytes, padded inside the AEAD to a size the origin chooses per stream.
+  - If CA-D1 (a) is chosen, composite scoped parts are capped at 5,630 bytes rather than the 8,104 bytes public composite parts get, leaving about 2,200 bytes of payload each.
+  - *Recommended:* accept that bound for scoped streams, which are small by nature (gap 3 was about 150 services).
+  - *Alternative:* shrink `SCOPED_ANN_TRANSPORT_RESERVE` (2,048 bytes today, against about 90 bytes of real header, tag and framing) to admit parts of about 7,400 bytes. That changes the cap old nodes enforce, so it is a coordinated wire change.
+  - Either way, a composite signature on the envelope itself is a new envelope version, outside both plans.
+  - Slice 11 allocates no new subprotocol id. It reuses `0x0C04` and `0x0C06`, and leaves `0x0C07` and `0x0A04` to the plans that propose them.
 
 #### Reconciling the earlier notes with the code
 
