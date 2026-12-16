@@ -3581,6 +3581,14 @@ impl LeafNode {
             self.refuse_part();
             return;
         };
+        // Slice 11: a bare part of any scope but the public one is ignored
+        // BEFORE its signature is checked or a budget token spent.
+        // Org-scoped parts travel only sealed inside `0x0C04` envelopes, and
+        // a leaf holds no org credentials to open them.
+        if part.header.scope != net_wire::cap_part::SCOPE_PUBLIC {
+            self.announcements.parts_mut().note_scope_ignored();
+            return;
+        }
         let origin = crate::identity::node_id_for_entity(&part.header.entity_id);
         if origin == self.node_id() {
             return;
