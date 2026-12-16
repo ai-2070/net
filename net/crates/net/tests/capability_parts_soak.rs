@@ -402,7 +402,23 @@ fn services(prefix: &str, n: usize) -> CapabilitySet {
 /// parts). Every node completes the era, by repair: `Want`s are sent and
 /// answered, and the parts resent are a small fraction of the parts on
 /// the links (no whole-set resend).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+///
+/// **Sixteen workers, not four.** Each of the ten nodes stands for a
+/// machine with its own CPU and runtime; here they share one process. On
+/// four tokio workers they are scheduled cooperatively: a node's receive
+/// loop keeps its worker while packets are queued (up to tokio's
+/// cooperative budget per poll), verifying each one inline, so on a slow
+/// host a node queued behind a busy worker hears nothing at all. Under
+/// cargo-llvm-cov, and locally on one pinned core, nodes went silent for
+/// 4-14 s mid-flood with their peers' packets waiting in the socket. Past
+/// the 5 s repair window such a node asks for the whole rest of the era,
+/// which then also arrives by the flood, and the resend bound below failed
+/// (coverage on `047f6c7ae`) on the harness's scheduling, not on the
+/// repair client. With more threads than nodes the OS preempts them
+/// fairly, as separate machines would run: in the same pinned runs the
+/// silences stayed around 1 s, no `Want` named more than a few parts, and
+/// the parts served fell from 5-20 % of the link traffic to 1-3 %.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn soak_smoke_a_lossy_mesh_converges() {
     let mesh = nodes(10, 2 << 20).await;
     connect_edges(&mesh, &random_graph(10, 3, 7)).await;
@@ -434,6 +450,14 @@ async fn soak_smoke_a_lossy_mesh_converges() {
     assert!(
         t.parts_served * 5 < t.parts_received,
         "repair resent too much — a lost part must cost one part, not the set: {t:?}"
+    );
+    // Exact, not statistical: a source serves a part only in answer to a
+    // `Want` that named it, so the mesh never serves more parts than its
+    // `Want`s asked for. The ratio above cannot see a source that answers
+    // each `Want` with the whole set while few `Want`s go out.
+    assert!(
+        t.parts_served <= t.want_parts_requested,
+        "a source served parts no Want asked for: {t:?}"
     );
 }
 
