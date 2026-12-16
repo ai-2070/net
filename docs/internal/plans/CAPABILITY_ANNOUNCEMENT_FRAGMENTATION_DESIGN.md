@@ -2,7 +2,7 @@
 
 ## Status
 
-**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases. Slice 11 designed 2026-12-16 (section "Slice 11: org-scoped announcements on parts").** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
+**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases. Slice 11 designed and implemented 2026-12-16 (section "Slice 11: org-scoped announcements on parts"), owner decisions S11-1..S11-6 open.** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
 
 - **The problem.** DISC-01 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) was resolved the same day by refusing an announcement that does not fit one packet (`83e995dc7`, `a66f3b887`). The audit's repair direction offered "implement end-to-end announcement fragmentation" as the alternative. This note designs that alternative.
 - **History.** The first draft of this note (`1e08ff586`) compared three designs and recommended B, a signed head with a content-addressed body. The owner chose C, independently signed partitions, with the ten refinements below. They are requirements. This revision designs refined C. It keeps A and B as alternatives considered, with the reason each was not taken.
@@ -1009,7 +1009,7 @@ Fixes to slices 0–9 from the code review, one commit each (`fix(discovery): ca
 
 ### Slice 11: org-scoped announcements on parts (decision 10)
 
-**Status: designed 2026-12-16 against `b26285528` (master, v0.48.0). Each step is marked done here as it lands.** This section answers the questions slice 11 was left with: scope ids, packing, forwarding and caches, repair, the fold and ownership, the transition, the leaf, and the SDK surface. "Decisions for the owner" at the end lists what needs a choice. Each has a recommendation, and the implementation follows the recommendations until the owner says otherwise. Line numbers below are at `b26285528`.
+**Status: designed 2026-12-16 against `b26285528` (master, v0.48.0); implemented the same day on `announce-parts-org` (see "Done 2026-12-16" at the end of this section). The owner decisions S11-1 to S11-6 are open; the code follows their recommendations.** This section answers the questions slice 11 was left with: scope ids, packing, forwarding and caches, repair, the fold and ownership, the transition, the leaf, and the SDK surface. "Decisions for the owner" at the end lists what needs a choice. Each has a recommendation, and the implementation follows the recommendations until the owner says otherwise. Line numbers below are at `b26285528`.
 
 #### What is org-scoped today
 
@@ -1292,6 +1292,85 @@ Each has a recommendation, and the implementation follows the recommendation unt
 
   Slice 11 keeps that rule: org parts never travel bare.
 - **The leaf** ignores a scope ≠ 0 part after verifying it (`cap_parts.rs:806`, `scopes_ignored`). Slice 11 moves the check before verification.
+
+#### Done 2026-12-16 (as landed)
+
+Commits on `announce-parts-org`, after the design (`3ae0386dd`, amended for the post-quantum interaction in `07e131f73`):
+
+- `dedb818f8` `feat(discovery): capability parts slice 11 — a part emitter for any scope`
+- `e4ff4f8e0` `feat(discovery): capability parts slice 11 — the parts envelope and sealed org repair`
+- `0bb879970` `feat(discovery): capability parts slice 11 — an owner record may declare up to 1,024 capabilities`
+- `234a5f371` `feat(discovery): capability parts slice 11 — the org plane: owner sets on sealed parts`
+- `fb40354f1` `test(discovery): capability parts slice 11 — org-scoped parts over real UDP, pinned in CI`
+- `1bea1f971` `feat(leaf): capability parts slice 11 — a bare org-scope part is ignored before verification`
+
+As landed, with the decisions taken as recommended (S11-1 to S11-6 stay open for the owner) and the deviations:
+
+- **Wire.** `PartEmitter::for_scope` signs its scope into every header and derives entry keys under it. `PartEmitter::new` is still the public emitter, so the core's public stream and the leaf are unchanged. `net_wire::cap_part` gains `SCOPE_PUBLIC` and `SCOPE_ORG_OWNER`.
+- **Envelope** (`org_scoped_ann.rs`).
+  - Version 2, `build_owner_part`, `is_parts()`, and `scoped_ann_associated_data_for(version, …)`.
+  - The fixed size is the origin's policy (`ORG_PART_PADDED_BYTES` = 1,280). A receiver accepts any whole-bucket size up to `MAX_ORG_PART_BYTES` (5,630). The bucket-count check of `unpad` is waived for version 2 only; the all-zero tail check stays.
+  - Version-1 encoding and both golden vectors are unchanged.
+  - The one pre-existing witness that used version 2 as its "unknown version" now uses 3.
+- **`behavior::org_scoped_parts`** holds `check_org_part`, the repair-answer frame and `SealedOrgRepair` (parse → `check_binding` → `open`). It is pure, and is unit-witnessed on its own.
+- **Store.** `MAX_OWNER_DECLARATIONS_PER_RECORD` = 1,024 for owner records; grant records keep 64. `VerifiedScopedCapability::owner_record_from_parts` is crate-only.
+- **The org plane** (`src/adapter/net/capability_parts_org.rs`, `mesh::capability_parts::org`).
+  - **Separate state.** `OrgParts` holds its own `CapPartReceiver` (native profile, interest `service` only), `RepairClient`, views, org part cache (16 MiB), verify and serve buckets, `speaks` map and known members. It also holds the origin's `OrgEmitter`, which keeps one sealed envelope per part of the current era, keyed `(era, revision, part, refresh expiry)`, and one mark per peer.
+  - **Repair client reuse.** The public repair client was extracted into `RepairClient` (`note_taken`, `note_not_held`, `prune`, `plan(receiver, now, has_session, extra_sources, forget)`) and is reused unchanged in timing. The public plane passes no extra sources and its dedup's `forget`. The org plane passes the session peers known to be members, and no `forget`: its part numbers are sealed, so there is no pre-open dedup to forget.
+  - **Sealing at the send boundary.** `sync_org_parts` runs beside `sync_own_parts` in `announcement_bytes_for_send_probed`'s validated branch. It seals under `cached.scoped_authority` and `cached.public.owner_cert`, which that seqlock just validated. It withdraws the org era when the emission has no owner-scoped service, authority or certificate; a certificate-invalidating rebuild clears `owner_scoped`.
+  - **What the emission records.** `LocalCapabilityEmission` gains `owner_scoped`, and `scoped_authority` is now set whenever an owner-scoped service is registered under an authority, not only when the legacy envelope sealed. The send-time authority check therefore also covers parts.
+  - **Relay identity:** `max(previous + 1, unix_ms × 1,024)` per sealed envelope.
+- **Send order.** `send_emission_to` sends public parts, then org envelopes, then the whole-set copy, then legacy scoped envelopes.
+  - Broadcast and the session push compute each peer's org envelopes with `OrgParts::own_for` (per-peer marks).
+  - The re-flood (S11-3) drops the seals and the marks every fourth refresh, so the next broadcast re-seals and resends the whole era.
+- **Receive** (`0x0C04` arm).
+  - A repair-answer frame goes to `handle_org_part_answer`: open budget, then `from_bytes`, then ingest, never forwarded.
+  - A relay frame goes through `decide_scoped_relay` as before, then:
+    - a parts envelope goes to `ingest_org_part_envelope`: the owner ingest authority, `check_org_part`, then the org receiver;
+    - a legacy owner envelope from a provider whose org parts verified is counted `org_legacy_ignored` and not applied;
+    - anything else is legacy ingest.
+  - `ingest_scoped_announcement` itself refuses a parts envelope (defence in depth for its test seams; no witness drives it).
+- **Records.** Records are built in the org housekeeping pass (run at the start of every capability-parts tick) from the receiver's held entries: `service` kind, body exactly `{}`. A record with no such entry is published empty, expiring a second later, which retracts its declarations. Each record goes through `publication.commit` after rechecking the authority's org and handle, the provider's floor and this node's own standing.
+- **Repair** (`0x0C06` type `0x03`, `handle_org_repair`). Binding, freshness, then the serve budget, then authority and own standing, then `open`, then serve. Answers are repair-answer frames, or a sealed `NotHeld`. Every refusal is silent.
+- **Deviation: known members come from parts envelopes only.** The design (§4) also named legacy envelopes as a source. The legacy ingest path is a static function shared with its test seams, and adding a side effect there was left out; a member that publishes only legacy envelopes is still reached as a deliverer or as the origin.
+- **Leaf.** A bare scope ≠ 0 part is ignored before the dedup, the budget and the signature (`PartsStore::note_scope_ignored`).
+- **Diagnostics.** `CapabilityPartStats` gains:
+  - emission: `org_parts_signed`, `org_eras_started`, `org_envelopes_sent`, `org_legacy_suppressed`, `org_set_over_record_cap`, `org_refloods`;
+  - receive: `org_envelopes_received`, `org_parts_accepted`, `org_parts_refused`, `org_open_refused`, `org_over_verify_budget`, `org_legacy_ignored`;
+  - records: `org_records_published`, `org_streams_retracted`;
+  - repair: `org_wants_sent`, `org_wants_received`, `org_wants_refused`, `org_parts_served`, `org_not_held_sent`, `org_not_held_received`, `org_repair_answers_received`;
+  - the cache gauge: `org_cache_bytes`.
+
+  `MeshNode` gains `org_capability_entry_count(origin)` and the fixtures seams `holds_org_capability_stream_for_test`, `org_capability_stream_era_for_test`, `drop_org_part_send_for_test(index)` and `ignore_org_capability_parts_for_test`.
+- **Docs.** `SUBPROTOCOLS.md` gains a `0x0C04` row and note: both envelope versions, both frame versions, and the sealed `0x0C06` message.
+- **CI.**
+  - A new step, `Org-scoped capability parts`, on the `cortex tool fixtures` graph: `--retries 0`, `--min 7`, four witnesses pinned by name.
+  - `.config/nextest.toml` gives `retries = 0` to the binary, `behavior::org_scoped_parts::` and `behavior::org_scoped_ann::`.
+  - The leaf native floor rises 531 → 532.
+  - The org plane's units live under `mesh::capability_parts::`, which already has its `retries = 0` override.
+  - No `ci.yml` minimum-count floor covers the modules that gained witnesses here (`capability_entry::` is untouched).
+- **Witnesses, and the mutations that turn them RED.** Each mutation was applied, the named witness failed, and the change was reverted.
+  - **Wire:** `mesh::capability_parts::emit::tests::an_org_scoped_emitter_signs_its_scope_into_every_part` — the signed header's scope back to 0.
+  - **Envelope:** `org_scoped_ann::tests::a_parts_envelope_and_a_descriptor_envelope_cannot_be_confused` — the AAD domain removed; the strict bucket-count unpad applied to parts. `…::every_parts_envelope_of_a_stream_is_the_same_size` — the fixed padding ignored.
+  - **Binding and sealed repair:**
+    - `org_scoped_parts::tests::a_decrypted_part_must_be_its_providers_owner_stream_part` — the scope check removed; the provider check removed.
+    - `…::a_sealed_repair_opens_only_for_a_current_member_asking_directly` — the session binding removed; the floor check removed; the certificate-member check removed.
+  - **Store:** `org_scoped_store::tests::an_owner_record_may_declare_up_to_the_owner_bound_and_a_grant_record_stays_at_64` — the owner bound back to 64.
+  - **Org plane:**
+    - `mesh::capability_parts::tests::a_cleartext_want_for_an_org_scope_is_never_answered` — the public serve path's scope check removed.
+    - `mesh::capability_parts::org::tests::the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive` — the re-flood off.
+    - `…::a_floored_provider_is_forgotten_at_the_next_housekeeping` — retraction off.
+    - `…::a_member_serves_the_envelopes_it_opened_and_nothing_for_another_scope` — the org serve path's scope check removed.
+  - **Leaf:** `node::parts_tests::a_bare_org_scope_part_is_ignored_before_verifying` — the early refusal removed (the part is then verified and refused instead).
+  - **Integration** (`tests/capability_org_parts.rs`, real UDP):
+    - `legacy_and_parts_forms_of_one_set_do_not_double_count` — legacy-ignore off.
+    - `a_spliced_or_replayed_org_part_is_refused` — the part-to-envelope binding bypassed (the decrypted bytes taken as a part unchecked).
+    - `a_lost_org_part_is_repaired_by_one_sealed_want` — the org repair client off.
+    - `a_non_member_cannot_obtain_an_org_part_by_want` — the public serve path's scope check removed (C then answers the cleartext org `Want` with `NotHeld`).
+    - `revocation_retracts_an_org_set` — retraction off (the record is still hidden by query-time currentness, but the stream is kept).
+    - `an_org_set_over_one_envelope_lands_complete_at_a_member` and `a_non_member_relay_forwards_but_never_learns_entries` — org emission off (with the legacy envelope over its cap, nothing reaches C).
+  - **Not mutated separately:** the relay witness's absence assertions (no entry, view, cached envelope or record at R). No code path writes org state before the owner ingest authority opens an envelope, so no single-line mutation produces such state; the witness guards against one being added.
+- **Not run on this host:** `#[cfg(unix)]` code, the leaf's headless-Chromium wasm runner (the wasm target was clippy-checked), the binding jobs (no binding surface changed), and the full workspace test suite. Run instead: the affected unit families on CI's unit feature set, the integration binary on CI's `cortex tool fixtures` graph, the leaf native suite (532), and the AGENTS.md pre-push checklist.
 
 ## Decisions taken
 
