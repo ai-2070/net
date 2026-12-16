@@ -24,12 +24,18 @@ export interface Release {
   prerelease: boolean;
 }
 
+/** The build's version stamp, shared with every page through the root layout.
+ *
+ * It holds no release notes on purpose. The layout hands this to a client
+ * context, so Next.js serializes it into every page it renders: when it carried
+ * all release bodies, every docs page shipped ~1.5 MB of hidden release HTML
+ * and passed 2 MB. The landing page reads its releases with `getHomeReleases`.
+ */
 export interface RepoInfo {
   version: string;
   codename: string;
   buildDate: string;
   sha: string;
-  releases: ReadonlyArray<Release>;
 }
 
 export const REPO = "ai-2070/net";
@@ -39,7 +45,6 @@ export const FALLBACK: RepoInfo = {
   codename: "—",
   buildDate: "—",
   sha: "0000000",
-  releases: [],
 };
 
 export interface GhCommit {
@@ -163,16 +168,43 @@ export async function fetchAllReleases(): Promise<ReadonlyArray<Release>> {
 }
 
 export async function getRepoInfo(): Promise<RepoInfo> {
-  const [release, head, releases] = await Promise.all([
+  const [release, head] = await Promise.all([
     fetchLatestRelease(),
     fetchHeadCommit(),
-    fetchAllReleases(),
   ]);
   return {
     version: release?.tag ?? FALLBACK.version,
     codename: release?.codename ?? FALLBACK.codename,
     buildDate: head ? formatDate(head.date) : FALLBACK.buildDate,
     sha: head ? head.sha : FALLBACK.sha,
-    releases,
   };
+}
+
+/** A release as the landing page lists it, with its page in the docs if one exists. */
+export interface HomeRelease extends Release {
+  docsHref: string | null;
+}
+
+/** How many releases the landing page shows in full; the rest live in the docs. */
+export const HOME_RELEASES = 3;
+
+// `v0.48.0` → `0.48`, `v0.45.1` → `0.45.1`: the form the docs' release
+// file names use (`RELEASE_v0.48_COMIN_UNDER_FIRE.md`).
+function docsVersion(tag: string): string {
+  return tag.replace(/^v/i, "").replace(/^(\d+\.\d+)\.0$/, "$1");
+}
+
+/** The newest releases for the landing page, each linked to its docs page.
+ *
+ * `releaseSlugs` are the docs' release page slugs (`release-v0.48-comin-under-fire`),
+ * passed in so this module stays free of the docs tree. */
+export async function getHomeReleases(
+  releaseSlugs: ReadonlyArray<string>,
+): Promise<ReadonlyArray<HomeRelease>> {
+  const all = await fetchAllReleases();
+  return all.slice(0, HOME_RELEASES).map((r) => {
+    const prefix = `release-v${docsVersion(r.tag)}-`;
+    const slug = releaseSlugs.find((s) => s.startsWith(prefix));
+    return { ...r, docsHref: slug ? `/docs/releases/${slug}` : null };
+  });
 }
