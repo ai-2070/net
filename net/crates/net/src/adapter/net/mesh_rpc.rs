@@ -9160,17 +9160,26 @@ impl MeshNode {
             Err(_elapsed) => {
                 // Timeout: leave `completed=false` so Drop emits
                 // CANCEL automatically; surface Timeout to caller.
+                //
+                // `elapsed_ms` is the whole call, from entry — the span
+                // the deadline bounds and the one the observer reports
+                // for this same timeout. `started` is taken only after
+                // the reply-channel subscription, which on a first call
+                // to a target is a round trip to it: measured from
+                // there, a 300 ms deadline was reported as "timeout
+                // after 234ms" when that subscription took 66 ms.
+                let elapsed = started_total.elapsed();
                 metrics_guard.record(CallOutcome::Timeout);
                 self.fire_rpc_observer_outbound(
                     target_node_id,
                     service,
-                    started_total.elapsed().as_millis() as u32,
+                    elapsed.as_millis() as u32,
                     crate::adapter::net::cortex::rpc_observer::RpcCallStatus::Timeout,
                     request_bytes_len,
                     0,
                 );
                 return Err(RpcError::Timeout {
-                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    elapsed_ms: elapsed.as_millis() as u64,
                 });
             }
         };
@@ -15763,6 +15772,50 @@ mod proximity_key_tests {
             node.select_target(&[slow, fast], &RoutingPolicy::LowestLatency),
             fast,
             "the measurably nearer candidate wins, not the smallest id"
+        );
+    }
+
+    /// The no-data fallback, pinned without a network. With no measured
+    /// candidate `LowestLatency` picks the first one (the smallest id, as
+    /// `routable_service_candidates` sorts them), every time; a measured
+    /// candidate then beats the unmeasured ones wherever it sorts.
+    ///
+    /// The integration suite used to pin this over real sessions and could
+    /// not: a directly connected peer always has a proximity entry
+    /// (`connect` / `accept` seed one, heartbeats refresh it), so once
+    /// SEL-01 made the lookups find those entries its "no proximity data"
+    /// premise was false, and it failed whenever a heartbeat reordered two
+    /// loopback estimates mid-loop.
+    #[tokio::test]
+    async fn lowest_latency_without_measurements_falls_back_to_the_first_candidate() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let node = MeshNode::new(
+            EntityKeypair::generate(),
+            MeshNodeConfig::new(addr, [7u8; 32]),
+        )
+        .await
+        .expect("MeshNode::new");
+        let candidates = [0x10u64, 0x20, 0x30];
+        for &id in &candidates {
+            assert!(
+                node.proximity_graph()
+                    .get_node(&MeshNode::proximity_key(id))
+                    .is_none(),
+                "the premise: no candidate is measured",
+            );
+        }
+        for _ in 0..20 {
+            assert_eq!(
+                node.select_target(&candidates, &RoutingPolicy::LowestLatency),
+                candidates[0],
+                "with nothing measured, every call falls back to the first candidate",
+            );
+        }
+        seed(&node, candidates[2], 1_000);
+        assert_eq!(
+            node.select_target(&candidates, &RoutingPolicy::LowestLatency),
+            candidates[2],
+            "a measured candidate beats unmeasured ones even when it sorts last",
         );
     }
 }
