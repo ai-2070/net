@@ -20,10 +20,17 @@ import { PropertiesSection } from "@/components/PropertiesSection";
 import { WhyNotBestEffortSection } from "@/components/WhyNotBestEffortSection";
 import { TopologyClassesSection } from "@/components/TopologyClassesSection";
 import { PageContainer } from "@/components/PageContainer";
+import type { HomeRelease } from "@/lib/repo-info";
 
 // The landing page's body. A client component because several sections
 // below rely on it (state and hooks without their own "use client").
-export function HomePage(): JSX.Element {
+export function HomePage({
+  releases,
+  totalReleases,
+}: {
+  releases: ReadonlyArray<HomeRelease>;
+  totalReleases: number;
+}): JSX.Element {
   return (
     <PageContainer className="world-field world-notebook field-grain">
       <NavBar world="field" />
@@ -42,7 +49,7 @@ export function HomePage(): JSX.Element {
         <InstallSection />
         <ApplicationsSection />
         <BlackwallSection />
-        <ReleasesSection />
+        <ReleasesSection releases={releases} total={totalReleases} />
         <ClosingSection />
         <Footer world="field" />
       </main>

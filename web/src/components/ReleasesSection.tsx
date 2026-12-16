@@ -1,11 +1,20 @@
-import { useRepoInfo } from "./RepoInfoProvider";
+import Link from "next/link";
+import type { HomeRelease } from "@/lib/repo-info";
 import { FieldLabel as SectionLabel } from "./field/FieldLabel";
 import { FieldHeading as DisplayHeading } from "./field/FieldHeading";
 import { Lede } from "./field/Lede";
 import { formatReleaseDate } from "@/lib/utils";
 
-export function ReleasesSection() {
-  const { releases } = useRepoInfo();
+// The newest few releases in full. The page receives only these (see
+// `getHomeReleases`), so the landing page doesn't carry every release note;
+// the full history is in the docs.
+export function ReleasesSection({
+  releases,
+  total,
+}: {
+  releases: ReadonlyArray<HomeRelease>;
+  total: number;
+}) {
   if (releases.length === 0) return null;
 
   return (
@@ -14,7 +23,7 @@ export function ReleasesSection() {
       <DisplayHeading>net releases.</DisplayHeading>
 
       <Lede>
-        Every tagged release pulled directly from{" "}
+        The latest tagged releases, pulled directly from{" "}
         <a
           href="https://github.com/ai-2070/net/releases"
           target="_blank"
@@ -36,9 +45,18 @@ export function ReleasesSection() {
           >
             <header className="flex items-baseline justify-between gap-4 mb-3 flex-wrap">
               <div className="flex items-baseline gap-3 flex-wrap">
-                <span className="font-mono text-[16px] text-accent font-semibold">
-                  {r.tag}
-                </span>
+                {r.docsHref ? (
+                  <Link
+                    href={r.docsHref}
+                    className="font-mono text-[16px] text-accent font-semibold hover:text-ink transition-colors"
+                  >
+                    {r.tag}
+                  </Link>
+                ) : (
+                  <span className="font-mono text-[16px] text-accent font-semibold">
+                    {r.tag}
+                  </span>
+                )}
                 {r.codename ? (
                   <span className="font-mono text-[14px] text-ink uppercase tracking-[0.12em]">
                     <span className="text-ink-faint">Codename:</span> &ldquo;
@@ -75,6 +93,15 @@ export function ReleasesSection() {
         ))}
         <div aria-hidden className="h-20" />
       </div>
+
+      <p className="mt-6 font-mono text-[13px]">
+        <Link
+          href="/docs/releases"
+          className="text-accent hover:text-ink transition-colors"
+        >
+          all {total} release notes →
+        </Link>
+      </p>
     </section>
   );
 }

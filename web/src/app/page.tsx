@@ -1,7 +1,9 @@
 import type { Metadata } from "next";
 import { JSX } from "react";
 import { HomePage } from "@/components/HomePage";
+import { getAllSlugs } from "@/lib/docs";
 import globals from "@/lib/globals";
+import { getHomeReleases } from "@/lib/repo-info";
 import { jsonLd, pageMeta, SITE_NAME } from "@/lib/page-meta";
 
 export const metadata: Metadata = pageMeta({
@@ -37,14 +39,19 @@ const STRUCTURED = {
   ],
 };
 
-export default function Home(): JSX.Element {
+export default async function Home(): Promise<JSX.Element> {
+  const releaseSlugs = getAllSlugs()
+    .filter((s) => s.length === 2 && s[0] === "releases")
+    .map((s) => s[1]);
+  const releases = await getHomeReleases(releaseSlugs);
+
   return (
     <>
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={jsonLd(STRUCTURED)}
       />
-      <HomePage />
+      <HomePage releases={releases} totalReleases={releaseSlugs.length} />
     </>
   );
 }
