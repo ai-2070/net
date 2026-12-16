@@ -373,9 +373,20 @@ async fn rpc_deadline_surfaces_as_timeout_and_emits_cancel() {
     let elapsed = started.elapsed();
     match err {
         RpcError::Timeout { elapsed_ms } => {
+            // `elapsed_ms` spans the whole call, so it covers the full
+            // 300 ms deadline window: at least 299 after `as_millis`
+            // truncates the few microseconds between computing the
+            // deadline and entering `call`. It used to start after the
+            // reply-channel subscription — on this first call to the
+            // server, a round trip to it — and read short by however
+            // long that took: 234 under coverage instrumentation.
             assert!(
-                elapsed_ms >= 250,
-                "elapsed_ms must reflect ~deadline window, got {elapsed_ms}"
+                elapsed_ms >= 299,
+                "elapsed_ms must reflect the whole deadline window, got {elapsed_ms}"
+            );
+            assert!(
+                u128::from(elapsed_ms) <= elapsed.as_millis(),
+                "elapsed_ms ({elapsed_ms}) cannot exceed the caller's own wall clock ({elapsed:?})"
             );
             assert!(
                 elapsed < Duration::from_secs(2),

@@ -9160,17 +9160,26 @@ impl MeshNode {
             Err(_elapsed) => {
                 // Timeout: leave `completed=false` so Drop emits
                 // CANCEL automatically; surface Timeout to caller.
+                //
+                // `elapsed_ms` is the whole call, from entry — the span
+                // the deadline bounds and the one the observer reports
+                // for this same timeout. `started` is taken only after
+                // the reply-channel subscription, which on a first call
+                // to a target is a round trip to it: measured from
+                // there, a 300 ms deadline was reported as "timeout
+                // after 234ms" when that subscription took 66 ms.
+                let elapsed = started_total.elapsed();
                 metrics_guard.record(CallOutcome::Timeout);
                 self.fire_rpc_observer_outbound(
                     target_node_id,
                     service,
-                    started_total.elapsed().as_millis() as u32,
+                    elapsed.as_millis() as u32,
                     crate::adapter::net::cortex::rpc_observer::RpcCallStatus::Timeout,
                     request_bytes_len,
                     0,
                 );
                 return Err(RpcError::Timeout {
-                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    elapsed_ms: elapsed.as_millis() as u64,
                 });
             }
         };
