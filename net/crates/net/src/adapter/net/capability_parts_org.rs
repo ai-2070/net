@@ -11,9 +11,10 @@
 //!   step with the announcement the send seqlock just validated, and seals each
 //!   new part ONCE, under the authority that seqlock validated, so every peer
 //!   gets the same bytes and relays dedup copies. Each peer is sent what it
-//!   lacks of the era ([`OrgParts::own_for`]); the whole era is re-flooded,
-//!   freshly sealed, every [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive, for
-//!   members whose every path runs through non-members (decision S11-3).
+//!   lacks of the era ([`OrgParts::own_for`]); the whole set is re-flooded,
+//!   as a new era freshly signed and sealed, every
+//!   [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive, for members whose every
+//!   path runs through non-members (decision S11-3).
 //! - **A member** opens each envelope through the owner ingest authority,
 //!   binds the part to it (`org_scoped_parts::check_org_part`), and feeds it
 //!   to its own [`CapPartReceiver`] — never the public one, so no org entry
@@ -58,10 +59,12 @@ use crate::adapter::net::identity::EntityId;
 /// answer sealed `Want`s (slice 11).
 pub const ORG_PART_CACHE_BYTES: usize = 16 << 20;
 
-/// The origin re-floods its whole current org era, freshly sealed, every this
-/// many keep-alives (decision S11-3): about ten minutes with the default
-/// 150 s cadence. A member reachable only through non-members — which cannot
-/// answer a sealed `Want` — repairs from that.
+/// The origin re-floods its whole org set every this many keep-alives
+/// (decision S11-3): about ten minutes with the default 150 s cadence. A
+/// member reachable only through non-members — which cannot answer a sealed
+/// `Want` — repairs from that. The re-flood is a new era, signed and sealed
+/// afresh: the current era's parts expire one TTL after it started, before
+/// the re-flood is due.
 pub const ORG_REFLOOD_EVERY_REFRESHES: u32 = 4;
 
 /// The generation of an owner record built from parts is `BASE | n`: above
@@ -489,9 +492,9 @@ impl OrgParts {
     /// and seal every part of the current era not yet sealed with `seal`
     /// (`part, part expiry, envelope relay identity → envelope`). `fence` is
     /// the era fence (owner org ‖ audience handle ‖ certificate). Every
-    /// [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive drops the seals and the
-    /// peer marks, so the next broadcast re-floods the whole era under fresh
-    /// identities (decision S11-3).
+    /// [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive starts a new era of the
+    /// same set and drops the seals and the peer marks, so the next broadcast
+    /// re-floods the whole set, signed and sealed afresh (decision S11-3).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_own(
         &self,
@@ -521,7 +524,7 @@ impl OrgParts {
             })
             .collect();
         let mut own = self.own.lock();
-        let emitted = own.emitter.sync(
+        let mut emitted = own.emitter.sync(
             entity, origin, version, &entries, fence, expiry, ttl_secs, now_ms, sign,
         )?;
         let mut reflood = false;
@@ -533,7 +536,19 @@ impl OrgParts {
             Emitted::Refresh => {
                 own.refreshes_since_flood += 1;
                 if own.refreshes_since_flood >= ORG_REFLOOD_EVERY_REFRESHES {
+                    // The re-flood is a NEW era of the same set, signed now.
+                    // The current era's parts carry the expiry they were
+                    // signed with — one TTL after the era started, long past
+                    // by the fourth keep-alive — so re-sealing them would
+                    // flood envelopes every member refuses as expired. A
+                    // member holding the era keeps its entries in place as
+                    // the new era's parts land (decision 3); one that missed
+                    // parts takes them (review of PR #1619).
                     own.sealed.clear();
+                    own.emitter.withdraw();
+                    emitted = own.emitter.sync(
+                        entity, origin, version, &entries, fence, expiry, ttl_secs, now_ms, sign,
+                    )?;
                     own.refreshes_since_flood = 0;
                     reflood = true;
                 }

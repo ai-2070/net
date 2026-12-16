@@ -60,8 +60,9 @@ fn identity(envelope: &Bytes) -> u64 {
 
 /// The origin seals each part ONCE — every peer gets the same envelope, so
 /// relays dedup copies — gives each peer only what it lacks, and every
-/// fourth keep-alive re-floods the whole era under fresh identities, so a
-/// member reachable only through non-members repairs from that (S11-3).
+/// fourth keep-alive re-floods the whole set, as a new era under fresh
+/// identities, so a member reachable only through non-members repairs from
+/// that (S11-3).
 #[test]
 fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
     let org = OrgParts::new();
@@ -93,17 +94,20 @@ fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
         assert_eq!(org.own_for(7, 1).len(), 1, "a keep-alive is one envelope");
     }
     let before = seals.get();
-    assert_eq!(
-        o.sync(&org, &set, NOW_MS + 4 * 200_000, &seals),
-        Emitted::Refresh
+    assert!(
+        matches!(
+            o.sync(&org, &set, NOW_MS + 4 * 200_000, &seals),
+            Emitted::Era { parts: again, .. } if again == parts
+        ),
+        "the fourth keep-alive starts a new era of the same set"
     );
     assert_eq!(
         seals.get() - before,
-        parts as u64 + 1,
-        "the fourth keep-alive re-seals the whole era and its refresh"
+        parts as u64,
+        "the fourth keep-alive seals the whole new era"
     );
     let reflood = org.own_for(7, 1);
-    assert_eq!(reflood.len(), parts + 1, "the whole era goes out again");
+    assert_eq!(reflood.len(), parts, "the whole set goes out again");
     let first: Vec<u64> = to_a.iter().map(identity).collect();
     assert!(
         reflood.iter().map(identity).all(|id| !first.contains(&id)),
@@ -112,6 +116,72 @@ fn the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive() {
     let mut stats = CapabilityPartStats::default();
     org.merge_stats(&mut stats);
     assert_eq!(stats.org_refloods, 1);
+}
+
+/// The re-flood (S11-3) exists for a member that missed parts of the era and
+/// has no one to repair from. It must carry parts such a member can still
+/// take. A part signed when the era started carries that moment's expiry —
+/// one TTL (300 s) — and the fourth keep-alive comes about 600 s in, so
+/// re-sealing the era's original parts floods envelopes every member refuses
+/// as expired. Review of PR #1619.
+#[test]
+fn a_reflood_carries_parts_a_member_that_missed_the_era_can_still_take() {
+    const N: usize = 200;
+    let org = OrgParts::new();
+    let kp = EntityKeypair::generate();
+    let set = services(N);
+    // The sealer hands back the plain part, so what a peer is sent can be fed
+    // straight to a member's receiver.
+    let sync = |version: u64, now_ms: u64| -> Emitted {
+        let signer = kp.clone();
+        let sign = move |m: &[u8]| signer.sign(m).to_bytes();
+        let seal = |part: &[u8], _: u32, _: u64| -> Option<Bytes> {
+            Some(Bytes::copy_from_slice(part))
+        };
+        org.sync_own(
+            kp.entity_id().0,
+            kp.node_id(),
+            version,
+            &set,
+            b"fence",
+            (now_ms / 1_000) as u32 + 300,
+            300,
+            now_ms,
+            &sign,
+            &seal,
+        )
+        .expect("sync")
+    };
+    assert!(matches!(sync(1, NOW_MS), Emitted::Era { .. }));
+    assert!(!org.own_for(7, 1).is_empty(), "peer 7 is given the era");
+    let mut reflood_at = NOW_MS;
+    for k in 1..=u64::from(ORG_REFLOOD_EVERY_REFRESHES) {
+        reflood_at = NOW_MS + k * 150_000;
+        sync(1 + k, reflood_at);
+    }
+    let mut stats = CapabilityPartStats::default();
+    org.merge_stats(&mut stats);
+    assert_eq!(stats.org_refloods, 1, "the fourth keep-alive re-floods");
+    let reflood = org.own_for(7, 1);
+    assert!(reflood.len() > 2, "the whole era goes out again");
+
+    // A member that missed the era hears the re-flood, at the time it is sent.
+    let member = OrgParts::new();
+    let cert = CertInfo {
+        owner_org: OrgKeypair::generate().org_id(),
+        audience_handle: [0x11; 32],
+        generation: 1,
+        not_after: reflood_at / 1_000 + 3_600,
+    };
+    for bytes in &reflood {
+        let part = Part::decode(bytes).expect("decode");
+        member.ingest(7, kp.entity_id(), &part, bytes, cert, at(1, reflood_at));
+    }
+    assert_eq!(
+        member.entry_count(kp.node_id()),
+        N,
+        "every service of the re-flood is taken in"
+    );
 }
 
 struct Member {
