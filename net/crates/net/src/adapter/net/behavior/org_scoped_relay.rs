@@ -386,10 +386,10 @@ impl ScopedAnnRelayGate {
     /// per-entry accounting), independent of how many providers are minted.
     pub const MAX_PART_IDENTITIES: usize = 131_072;
     /// The most parts identities delivered by ONE ingress peer that the gate
-    /// holds at once: an eighth, as for [`Self::MAX_ENTRIES_PER_PEER`], so one
-    /// peer cannot exhaust the parts side for everyone else. About 150
-    /// providers of 1,024 services per ingress link; with smaller sets the
-    /// per-peer slot cap (one slot per provider) binds first.
+    /// holds at once: an eighth, as for the per-peer slot cap (1,024 of
+    /// 8,192), so one peer cannot exhaust the parts side for everyone else.
+    /// About 150 providers of 1,024 services per ingress link; with smaller
+    /// sets the per-peer slot cap (one slot per provider) binds first.
     pub const MAX_PART_IDENTITIES_PER_PEER: usize = Self::MAX_PART_IDENTITIES / 8;
 
     /// A fresh, empty gate.
