@@ -35382,7 +35382,14 @@ impl MeshNode {
                     // delivery of the SAME generation is reconsidered rather
                     // than silently dropped as a duplicate.
                     if disposition == ScopedIngestDisposition::Retryable {
-                        ctx.scoped_relay_gate.release(&admit.dedup_key);
+                        // A parts envelope was charged to its provider's
+                        // share (slice 11, decision 2B), so it is released
+                        // from there.
+                        if admit.envelope.is_parts() {
+                            ctx.scoped_relay_gate.release_part(&admit.dedup_key);
+                        } else {
+                            ctx.scoped_relay_gate.release(&admit.dedup_key);
+                        }
                     }
                 }
             }
