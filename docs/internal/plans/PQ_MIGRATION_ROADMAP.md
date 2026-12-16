@@ -177,7 +177,8 @@ anywhere else in the tree. (They disagree elsewhere: see §3 item 4.)
 
 **Per-plan decisions** are in each plan's own table: handshake D1–D10,
 enrollment EQ-D1–EQ-D7, credential cache D1–D10, announcements CA-D1–CA-D9
-(the first draft's D1–D8 are withdrawn), sensing D1–D10, identity ID1–ID8,
+(CA-D9 decided 2026-12-16 by slice 11's S11-6; the first draft's D1–D8
+are withdrawn), sensing D1–D10, identity ID1–ID8,
 signatures HD1–HD10. Three plans use `D1…` numbering,
 so cite them as e.g. "CA-D2" or "SB-D7".
 

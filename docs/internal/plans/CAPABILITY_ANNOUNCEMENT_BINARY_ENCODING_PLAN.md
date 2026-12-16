@@ -300,6 +300,20 @@ would need the part size for scoped streams to leave room for the envelope.
 Under (b) the data parts fit, and the root unit is the problem. Whichever
 option is chosen, slice 11's design must take it as an input (CA-D9).
 
+**Settled 2026-12-16 by slice 11's decision S11-6** (PR #1619, branch
+`announce-parts-org`; "Slice 11: org-scoped announcements on parts" in
+`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). Slice 11 seals one part
+per version-2 `0x0C04` envelope, padded inside the AEAD to a size the origin
+chooses per stream; receivers accept any padded size, so format `0x02` needs
+no envelope change. A scoped part is bounded by the envelope at 5,630 bytes.
+The owner accepted that bound for scoped streams, which are small by nature.
+Under CA-D1 (a), scoped composite parts are therefore capped at 5,630 bytes,
+not the 8,104 bytes public ones get, leaving about 2,200 bytes of payload
+each. Not chosen: shrinking `SCOPED_ANN_TRANSPORT_RESERVE` to admit parts of
+about 7,400 bytes, a coordinated wire change. A composite signature on the
+envelope itself would be a new envelope version, outside this plan and
+slice 11.
+
 ---
 
 ## Phases
@@ -400,7 +414,7 @@ binary body codec, which every SDK would have to read.
 | CA-D6 | Verification budgets under composite signatures | Re-set from CA0: the native 2,000/s and the embedded 64/s per session. Under (a), consider a budget in bytes as well as parts. |
 | CA-D7 | CA5 | No, unless CA0 shows body bytes dominate; if yes, per-entry compression before a binary body codec. |
 | CA-D8 | CLI | `cap announce --parts-dir` gains `--part-format`; the legacy JSON document goes with slice 10. |
-| CA-D9 | Slice 11 | Slice 11's design takes CA-D1 as an input: the part size of scoped streams must fit inside a `0x0C04` envelope. |
+| CA-D9 | Slice 11 | **Decided 2026-12-16** (slice 11's S11-6, taken as recommended): scoped parts are bounded at 5,630 bytes by the `0x0C04` envelope, whichever CA-D1 option is chosen; format `0x02` needs no envelope change. See "Interaction with slice 11". |
 
 The 2026-12-04 draft's D1–D8 (chunks under a signed head, the `0x0C05` v2
 frame, the chunk digest and body cap, the `V1 → Dual → V2` defaults, the
