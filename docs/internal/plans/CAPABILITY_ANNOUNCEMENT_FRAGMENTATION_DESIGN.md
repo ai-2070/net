@@ -1409,7 +1409,7 @@ Mutations run by the review, each turning its witness RED and then reverted:
    Not fixed: it is pre-existing in the public plane, and each fix changes S11-3 or the wire emitter.
 
    **Status.** The same expiry bug is being fixed in the public plane on master (branch `parts-expiry-catchup`), which builds the re-sign mechanism in the shared emitter and serve code so that the org plane can adopt it. PR #1619 adopts that mechanism in a later round, after it lands; until then the org plane keeps the behaviour above (the re-flood at most about 5 minutes later is the bound).
-2. **Relay-gate capacity** (Medium). **Decided B: a per-provider share for parts envelopes.** The rejected alternative was raising the gate's caps. To be implemented on this branch, after this record. Every parts envelope is its own identity in `ScopedAnnRelayGate`. The gate holds 8,192 identities, 1,024 per ingress peer, for 600 s, and it is fail-closed: a refused identity is neither forwarded nor ingested locally. A provider costs about N + 4 identities per 600 s, where N is its parts per era (re-flooded every ~600 s) and 4 is its refreshes. Before slice 11 it cost about 4 legacy envelopes.
+2. **Relay-gate capacity** (Medium). **Decided B: a per-provider share for parts envelopes, implemented in `e9b667928`** (witnesses `f5e1051a2`; see "Parts envelopes in the relay gate: a share per provider" below). The rejected alternative was raising the gate's caps. Every parts envelope is its own identity in `ScopedAnnRelayGate`. The gate holds 8,192 identities, 1,024 per ingress peer, for 600 s, and it is fail-closed: a refused identity is neither forwarded nor ingested locally. A provider costs about N + 4 identities per 600 s, where N is its parts per era (re-flooded every ~600 s) and 4 is its refreshes. Before slice 11 it cost about 4 legacy envelopes.
    - With 300 services (11 parts) that is about 15 identities; with 1,024 services (about 41 parts), about 45.
    - So about 68 providers of 300 services, or about 22 of 1,024, behind one ingress link fill that link's share. The same share held about 250 providers before.
    - Past that, every scoped envelope from that peer is dropped until the horizon: parts, legacy and granted, of any provider.
@@ -1423,6 +1423,44 @@ Mutations run by the review, each turning its witness RED and then reverted:
 - The org server charges one serve token per request plus one per envelope; the client's mirror charges one per part. A round asking for 256 parts therefore gets 255. An owner set never reaches that: it is at most about 41 parts.
 - `org_set_over_record_cap` counts every sync, not every set.
 - Two checks have no witness that fails when they are removed: the server's own-standing check in `handle_org_repair`, and the open budget charged before the outer signature in `handle_org_part_answer`.
+
+#### Parts envelopes in the relay gate: a share per provider (decision 2B, as landed)
+
+The owner's decision on open item 2 of the review of PR #1619 (2026-12-16): give parts envelopes a per-provider share, not larger gate caps. Implemented in `e9b667928` (`behavior::org_scoped_relay`, and the mesh's release dispatch), with a rustdoc fix in `2e35e3981`; witnesses in `f5e1051a2`. No wire change.
+
+- **What stays.** Every parts envelope is still its own relay identity, `(provider, grant_id, handle, generation)`, deduplicated globally across ingress peers, with the §8 shorter-path rule, the local 600 s horizon and the §24 release. Old relays charge it as before.
+- **What changes is the cost.** `decide_scoped_relay` reads the envelope version from the cleartext framing. A version-2 envelope goes to `ScopedAnnRelayGate::admit_part`:
+  - **One gate slot per provider.** A provider's parts identities share one slot of the gate, keyed by `(provider, grant_id, audience_handle)`. The slot is charged like a legacy identity: to the ingress peer that delivered the share's first identity (1,024 per peer) and to the global cap (8,192). It returns when the share's last identity passes its horizon or is released.
+  - **A per-provider bound.** A share holds at most `MAX_PART_IDENTITIES_PER_PROVIDER` = 256 identities. Sizing (S11-2 and S11-1): the largest owner set a record may declare, 1,024 services, is 52 parts at one part per envelope (with the 43-byte names the witnesses use). Within one horizon a provider sends at most about two eras of it (the re-flood comes every ~600 s) and a keep-alive refresh per 150 s: 107 identities, measured from the real emitter by the first witness below. 256 leaves room for revisions. A provider past its bound is refused alone; its members repair by sealed `Want`, or take the next re-flood.
+  - **A memory bound for the parts side.** At most `MAX_PART_IDENTITIES` = 131,072 parts identities in all and `MAX_PART_IDENTITIES_PER_PEER` = 16,384 per delivering peer (an eighth, as for slots). About 8 MiB at the cap by generous per-entry accounting, against about 1 MiB for the slot side.
+- **Only cleartext S11-5 already exposes.** The share key is three fields of the relay identity, and "is parts" is the version byte. A non-member relay needs nothing it could not read before, and nothing new goes on the wire.
+- **Capacity.** One ingress link now carries about 150 providers of 1,024 services (16,384 / 107, the parts budget binding), or up to its 1,024 slots of providers with smaller sets. Before: about 22 and 68. Heavy parts traffic takes one slot per provider, so legacy and granted envelopes keep the rest of the link's share.
+- **What an attacker gets.** The outer signature binds each envelope to its provider, so no one can spend another provider's share. Minting providers, as an outsider or an org insider, costs one slot per provider, so it hits the same per-peer and global caps as minting legacy identities, fail-closed as before. Flooding parts through minted providers fills that peer's parts budget (64 providers of 256) and leaves its legacy slots and every other peer alone. At most 131,072 parts identities are held in all.
+- **The sweep** now runs at most once per second. Deadlines are whole seconds, so a second sweep in the same second removes nothing; this keeps the per-admission cost flat with the larger parts side.
+- **Release.** A retryable refusal of a parts envelope (a poisoned revocation store) releases it from its share (`release_part`); the mesh dispatches on the envelope version.
+
+Witnesses. Each was run against each mutation below, and the named witness failed; each mutation was then reverted.
+
+- `mesh::capability_parts::org::tests::a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope` — the real emitter's identities for 1,024 services across one horizon (an era, three keep-alives, the re-flood's era: 107), for 100 providers on one link: all 10,700 forwarded. Its control runs the same traffic through `admit` (a slot per identity) and forwards fewer. Mutations: `admit_part` delegating to `admit` (the gate before 2B); every parts identity also charged to `per_peer`.
+- `behavior::org_scoped_relay::tests::legacy_and_granted_envelopes_pass_while_parts_traffic_is_heavy` — 153 full sets fill one link's parts budget; the link's other 871 slots still take legacy and granted envelopes. Mutations: the same two.
+- `…::one_provider_over_its_share_is_bounded_without_affecting_others` — a provider offering 32,768 identities holds 256; 100 full sets on the same link pass whole. Mutation: the per-provider bound removed.
+- `…::an_insider_minting_providers_still_hits_the_gates_overall_caps` — one peer minting 2,048 providers holds 1,024 and its legacy envelopes are then refused, as before; eight such peers fill the global 8,192 and a ninth's new provider and legacy envelope are refused, with nothing evicted. Mutation: a new share opened without charging a slot.
+- `…::parts_identities_are_bounded_per_peer_and_in_total` — 64 providers × 256 fill a peer's parts budget (its legacy slots untouched); eight peers fill the total, after which a fresh peer's part is refused and its legacy envelope passes. Mutations: the per-peer parts bound removed; the total parts bound removed.
+- `…::a_shares_slot_and_identities_return_at_the_horizon_and_on_release` — release returns a share's slot with its last identity; at the horizon the link gets its whole slot share back. Mutations: the sweep keeping an emptied share's slot; `release_part` keeping it.
+- `…::decide_relay_charges_a_parts_envelope_to_its_providers_share` — three real version-2 envelopes of one provider take one share; a descriptor envelope takes a slot. Mutation: `decide_scoped_relay` sending every envelope to `admit`.
+- `…::a_parts_identity_dedups_globally_and_keeps_the_shorter_path_rule` — §8 and global dedup for parts identities (not mutated separately: the code path is `SeenEntry::redelivered`, shared with `admit` and covered by the existing §8 witnesses).
+
+The mutations also turned other witnesses RED (for example the gate-before-2B mutation failed six of them); the list names the witness each one was aimed at.
+
+CI: `.config/nextest.toml` adds `behavior::org_scoped_relay::` to the slice-11 `retries = 0` override. No `ci.yml` floor or named pin covers that module or `mesh::capability_parts::org::`, so `ci.yml` is unchanged.
+
+Run on this host: the `behavior::org_scoped*`, `mesh::capability_parts::` and `mesh::scoped*` unit families (179) on CI's unit feature set, `tests/capability_org_parts.rs` (7) on `cortex tool fixtures`, and the AGENTS.md pre-push checklist.
+
+Limits:
+- A provider whose set churns fast can exceed 256 identities in a horizon; relays then drop its excess and members repair (sealed `Want`) or wait for the re-flood. The bound is per relay, local, and can be raised without a wire change.
+- A session peer can still fill its own link's parts budget with minted providers (64 × 256). That stops parts from other providers arriving over that link only; legacy and granted envelopes on it, and every other link, are unaffected. This is the per-link fail-closed property the gate already had, now confined to the parts side.
+- Relays that predate 2B still charge one slot per parts envelope, so the capacity gain needs upgraded relays on the path, like slice 11 itself.
+- The parts side's worst-case memory is about 8 MiB per relay (from about 1 MiB), and reaching it needs eight session peers each flooding their full budget.
 
 ## Decisions taken
 
