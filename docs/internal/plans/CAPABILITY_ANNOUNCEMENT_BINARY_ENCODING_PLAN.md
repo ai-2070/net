@@ -1,444 +1,424 @@
-# Capability Announcement Binary Encoding — Plan
+# Capability Announcement Parts — Signature Agility and Post-Quantum Size Budget (was: Binary Encoding) — Plan
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
-Each phase opens only on its own sign-off. Read at `master` `05c59f127`.
+Each phase opens only on its own sign-off. Written at `master` `05c59f127`
+(2026-12-04); re-read and **reworked** at `b26285528` (v0.48.0) on 2026-12-16.
 
 Part of the post-quantum plan set; the umbrella is
-[`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md). This plan is item 3 of
-the performance discussion: `CapabilityAnnouncement` is JSON, rides one
-datagram, and will not fit a post-quantum signature. It also **implements the
-`CapabilityAnnouncement` row of Part B phase B2** in
-[`PQ_HYBRID_HANDSHAKE_AND_SIGNATURE_AGILITY_PLAN.md`](PQ_HYBRID_HANDSHAKE_AND_SIGNATURE_AGILITY_PLAN.md)
-(the format signs no domain or version today). B2 should point here instead of
-designing that row separately.
+[`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md). This plan implements the
+capability-announcement row of Part B phase B2 in
+[`PQ_HYBRID_HANDSHAKE_AND_SIGNATURE_AGILITY_PLAN.md`](PQ_HYBRID_HANDSHAKE_AND_SIGNATURE_AGILITY_PLAN.md),
+and it is what lets
+[`PQ_HYBRID_SIGNATURES_PLAN.md`](PQ_HYBRID_SIGNATURES_PLAN.md) sign
+announcements.
 
-**Worth doing without post-quantum.** Announcements over ~8 KB are already
-silently undelivered today (F4), and every hop pays two JSON serializations it
-does not need (F6). The post-quantum signature plan
-([`PQ_HYBRID_SIGNATURES_PLAN.md`](PQ_HYBRID_SIGNATURES_PLAN.md)) cannot sign
-announcements until this lands.
+**Updated 2026-12-16 — why this plan was reworked.** The 2026-12-04 draft
+designed a binary "v2" announcement on a new subprotocol `0x0C05`: a signed
+head plus content-addressed chunks, so that an announcement could exceed one
+packet. Master has since shipped a different answer to the same problem.
+PR #1615, released in v0.48 and **on by default**, announces capabilities as
+independently signed **entry parts**
+([`CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`](CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md),
+"refined option C", slices 0–9). Parts own `0x0C05` (parts) and `0x0C06`
+(repair). The owner chose per-part signatures over a signed head with a
+content-addressed body (that design's alternative B, which is what this plan's
+draft was), and wrote that choice into the parts design's rules 1–3. So:
+
+- the draft's v2 frame, its `0x0C05` allocation, its chunk scheme and its
+  `V1 → Dual → V2` rollout are **withdrawn**;
+- what the draft wanted that parts already deliver is recorded in F2 below, and
+  is not redesigned;
+- what remains is narrower and is this plan: give the part format a signed
+  algorithm and a versioned domain (agility), and decide how a post-quantum
+  signature fits a part at all, because a composite Ed25519 + ML-DSA-65
+  signature (~3,373 B) is three times the size of a whole part (1,144 B).
+
+The filename is kept so the cross-references in the other seven plans stay
+valid.
 
 ---
 
 ## Findings
 
-**F1 — Shape.** `CapabilityAnnouncement` (`src/adapter/net/behavior/capability.rs:2388`)
-is serde JSON (`to_bytes` / `from_bytes`, `:2954` / `:2968`). Optional fields are
-omitted when empty via `skip_serializing_if`, which is how every field added
-since v0.1 kept old signatures valid: `hop_count` (`:2429-2430`), `reflex_addr`,
-the three `allowed_*` lists (capped at 64, `MAX_ALLOW_LIST_LEN`, `:2607`),
-`owner_cert` (`:2531`), `noise_pubkey` (`:2552`) and the three RTC fields
-(through `rtc_stun_addr`, `:2600`). Binary values encode badly:
+Paths are relative to `net/crates/net/`. `mesh.rs` is
+`src/adapter/net/mesh.rs`; `capability.rs` is
+`src/adapter/net/behavior/capability.rs`.
 
-- `signature` and `entity_id` are hex strings (`Signature64`, `:2720-2758`;
-  `EntityId`, `identity/entity.rs:127-137`).
-- `owner_cert` is hex: 156 B becomes 312 characters (`behavior/org.rs:707-726`).
-- `noise_pubkey` is `[u8; 32]` with no custom serde, so it is a JSON array of
-  decimal integers: 32 B becomes ~100–130 characters (visible in
-  `tests/cross_lang_wire/capability_announcement_rtc.json`).
+**F1 — Two announcement formats are live today.**
 
-**F2 — How the signature is computed (decides mixed-version behaviour).**
+- **Legacy whole-set `0x0C00`.** `CapabilityAnnouncement` (`capability.rs:2394`)
+  is serde JSON (`to_bytes` / `from_bytes`, `:2976` / `:2990`), signed by
+  re-serializing the parsed struct (`signed_payload`, `:2922`), with no domain
+  string and no algorithm field. A forwarder re-serializes it. It is capped at
+  `MAX_ANNOUNCEMENT_WIRE_BYTES` = `MAX_EVENT_SIZE − 16` = 8,088 B
+  (`capability.rs:2617-2629`). In v0.48 a node still sends it beside the parts
+  while the set fits one packet (`check_announcement_fits`, `mesh.rs:51503`),
+  and still accepts it, except from an origin whose parts it has verified
+  (decision 11 of the parts design). **Slice 10** of the parts design removes
+  `0x0C00` emission and ingest in the next breaking release.
+- **Capability parts `0x0C05` / repair `0x0C06`.** The codec is
+  `net_wire::cap_part` (`wire/src/cap_part/`), shared by the core and the leaf.
+  A part is at most `MAX_PART_BYTES` = 1,144 B, in a datagram of at most
+  `MAX_PART_DATAGRAM` = 1,232 B (`wire/src/cap_part/mod.rs:68-72`), with a
+  57-byte header and a 64-byte Ed25519 signature (`PART_OVERHEAD` = 121 B,
+  `:84-94`). The signature is over
+  `"net.cap.part.v1" ‖ part[1 .. end−64]` (`PART_SIGNING_DOMAIN`, `:107`):
+  every byte but `hop_count` (offset 0, bumped by forwarders) and the
+  signature. The header's `format` byte (offset 1) is signed and is
+  `PART_FORMAT_V1` = `0x01` (`:75`); a decoder refuses any other format
+  (`PartError::UnknownFormat`) and any part over 1,144 B
+  (`PartError::PartTooLarge`). The 32-byte `entity_id` in the header is the
+  origin's Ed25519 key, and the origin's node id is derived from it. Repair
+  messages (`Want` / `NotHeld`) are unsigned; they ride an authenticated
+  session, and the parts they draw are the origin's signed parts, resent
+  verbatim.
 
-- **Core:** `signed_payload` (`capability.rs:2900`) re-serializes the **parsed
-  struct** through `SignedPayloadCanonical` (`:2623`), omitting `signature` and
-  `hop_count`. The receiver never signs or verifies the bytes it received.
-- **Core forwarding:** the relay clones the parsed struct, bumps `hop_count` and
-  re-encodes it (`mesh.rs:45869-45873`). Replay to late joiners re-encodes too
-  (`mesh.rs:46293`).
-- **Leaf:** `signed_transcript` (`leaf/src/announce.rs:344`) works on the raw
-  JSON `Value` with `preserve_order` (`leaf/Cargo.toml:85`), dropping only the
-  two unsigned fields. It tolerates unknown fields.
-- **Consequence:** adding any field to the JSON breaks every *core* node that
-  predates it, twice. As a verifier, serde ignores the unknown field and the
-  re-serialized transcript no longer matches. As a forwarder, it strips the
-  field, so the signature fails at **every downstream node, including upgraded
-  ones**. The leaf is unaffected. This is why `owner_cert` emission is gated
-  until the whole fleet is upgraded (field docs above `:2531`). It answers the
-  "confirm before choosing" note in the B2 table: a new JSON field is a hard
-  break, so the format change has to be a new frame, not a new field.
+**F2 — What the 2026-12-04 draft wanted, and what master now does.**
 
-**F3 — Transport.**
+| Draft goal | Status on `b26285528` |
+|---|---|
+| CA0: make an oversize announcement loud instead of silently dropped (the draft's F4) | **Done.** DISC-01 refuses an over-one-packet announcement at announce time and at service registration; v0.48 makes the refusal typed (`AdapterError::AnnounceRefused(AnnounceRefusal::OverOnePacket { .. })`, `src/error.rs:93`) and Go/C `NET_ERR_CAPABILITY_REFUSED` (-138). With parts on (the default) such a set is announced as parts. Slice 0 also stopped the leaf and `net-mesh cap announce` from producing what no peer could receive. |
+| Announcements larger than one packet | **Done, as parts.** No size limit on the set beyond the receivers' budgets (1 MiB per entry, 8 MiB per origin, natively). |
+| Verify over the received bytes; forward them verbatim with `hop_count` patched | **Done for parts** (`hop_count` is outside the signature). `0x0C00` still re-serializes until slice 10. |
+| Replay to late joiners from stored bytes | **Done for parts**: a 64 MiB relay cache of each origin's current era, replayed paced. |
+| A refresh with unchanged content costs one small packet (the draft's CA5) | **Done**: a refresh part is 121 B (decision 4 of the parts design). |
+| Don't re-verify an unchanged owner certificate on every refresh | **Done in effect**: the cert rides in the origin's `node` entry, and a refresh part carries no entries, so a keep-alive neither resends nor re-verifies it. |
+| A binary codec in `net-mesh-wire`, shared by core and leaf | **Done for the envelope**: the part header and entry-record framing are binary (`wire/src/cap_part/{header,record}.rs`); the leaf decodes and verifies with the same code (`leaf/src/cap_parts.rs:186-199`). **Entry bodies stay canonical JSON** by the parts design's choice ("Not in scope: a compact codec for entry bodies"). |
+| A versioned domain tag and a signed `sig_alg` | **Half done.** Parts have a domain string (`net.cap.part.v1`) and a signed `format` byte, but no algorithm field, and the signature is a fixed 64 bytes everywhere: `PART_SIGNATURE_SIZE` (`mod.rs:90`), the emitter's `Signer = &dyn Fn(&[u8]) -> [u8; 64]` (`wire/src/cap_part/emit.rs:159`), `Part::signature() -> [u8; 64]` (`header.rs:264`), and the verifiers `EntityId::verify_bytes(&[u8], &[u8; 64])` (core, `capability_parts.rs:1801-1803`, in `handle_capability_part` at `:1731`) and `verify_entity_signature` (leaf, `leaf/src/cap_parts.rs:196`). **This is CA1–CA3.** |
+| Fit a post-quantum signature | **Not possible in today's part size.** See F3. **This is CA-D1.** |
 
-- Subprotocol `0x0C00` (`behavior/broadcast.rs:14`). One announcement is one
-  event in one packet.
-- `send_subprotocol_to_node` refuses payloads over `MAX_EVENT_SIZE` (8,104 B,
-  `wire/src/protocol.rs:55`) with `AdapterError::Fatal` (`mesh.rs:49223-49230`),
-  pinned by `an_oversized_subprotocol_payload_is_refused_before_sending`
-  (`org_routing_wiring_tests.rs`).
-- No fragmentation on this path. Fragment reassembly exists only for **streams
-  to RTC peers** that advertise `net.stream.fragment_reassembly@1`
-  (`peer_reassembles_fragments`, `mesh.rs:594-611`; ceiling
-  `MAX_FRAGMENTED_EVENT_SIZE`, `wire/src/protocol.rs:75`). UDP peers never
-  reassemble.
+**F3 — A composite signature does not fit a part.**
 
-**F4 — Announcements over 8,104 B are already silently lost.**
+- A composite Ed25519 + ML-DSA-65 signature is 64 + 3,309 = 3,373 B. A whole
+  part is 1,144 B, and the part size was chosen (decision 8 of the parts
+  design) so that no part depends on IP fragmentation.
+- Rule 3 of the parts design, the owner's verbatim requirement, is "each part
+  signed individually; verified at arrival; no root signature, no deferred
+  trust". Rule 2 is "no part depends on another to be parseable or
+  verifiable".
+- So under composite signatures, either the part datagram grows past the
+  IPv6 minimum MTU (keeping rules 2 and 3), or one signature covers several
+  datagrams (relaxing them). There is no third choice inside 1,232 bytes.
+  CA-D1 below is that choice, and it is the owner's.
 
-- Announce-time validation (`check_augmented_announceable`, `mesh.rs:49857`)
-  checks only tag count and length: up to 8,192 tags of 256 B
-  (`fold/tag_dictionary.rs:37-40`), i.e. 2 MiB of tag data by design
-  (CAPABILITY_FOLD_SCALE_PLAN "Tag cap raised"). Nothing checks the encoded
-  size.
-- Tool schemas travel in `metadata` (`tool::<id>::input_schema`,
-  `capability.rs:508`, written at `:1624`). They are broadcast, and their JSON
-  is escaped again inside the announcement's JSON.
-- When the encoded announcement exceeds 8,104 B, the per-peer send fails and is
-  logged **at trace level only** (`send_emission_to`, `mesh.rs:50375`). The
-  local self-fold accepts the announcement, so the node believes it announced.
-  Peers never learn its capabilities.
-- **Estimate:** a node with roughly 15–40 tools carrying real JSON schemas, or
-  about 200+ plain tags, is past the limit. MCP-bridge-style nodes are the
-  likely victims.
-- Not yet reproduced with a test; CA0 does that first.
+**F4 — Signing and verification costs (measured for Ed25519, estimated for
+ML-DSA).** The parts soak
+([`../performance/CAPABILITY_ENTRY_PARTS_SOAK.md`](../performance/CAPABILITY_ENTRY_PARTS_SOAK.md),
+"Signing, verification and the union rebuild") measured 26–69 µs per part to
+build and sign and ~35 µs per part to verify, so the 2,000 verifications per
+second per session budget (`PART_VERIFY_BUDGET_PER_SEC`,
+`capability_parts.rs:81`) costs at most ~7 % of a core. The embedded leaf's
+budget is 64 verifications per second, unmeasured on hardware. ML-DSA-65
+verification is several times Ed25519's and signing more so (estimates; the
+signatures plan's HS0 measures them), so a per-part composite signature
+changes both budgets.
 
-**F5 — Cadence and dedup.**
+**F5 — Producers and consumers of parts.**
 
-- Re-announce defaults to every 150 s (`capability_reannounce_interval`,
-  `mesh.rs:3809`). TTL is twice the effective cadence (`mesh.rs:4727-4747`).
-- Every announce bumps `capability_version` (`mesh.rs:49998`), so a periodic
-  refresh with unchanged content is a new version. Dedup on
-  `(origin, version, is_direct)` (`mesh.rs:45615-45619`) does not save the
-  re-verification.
-- The embedded `owner_cert` is identical on every refresh and is re-verified on
-  every one (`ingest_announcement_with_owner_projection`, `mesh.rs:14919`).
-- Signature-verified announcements are held for replay to new peers as parsed
-  structs (`HeldAnnouncement`, `mesh.rs:11800`) and re-encoded on replay.
+- **Producers:** the shared emitter `PartEmitter` (`wire/src/cap_part/emit.rs`),
+  driven by the core at the send boundary and by the leaf's
+  `LeafNode::announce_capabilities`; and `net-mesh cap announce --parts-dir`
+  (`cli/src/commands/cap.rs:179-180`, via `capability_entry::era_parts`,
+  `src/adapter/net/behavior/capability_entry.rs:897`), which writes one file
+  per signed part.
+- **Consumers:** the core's `handle_capability_part` / `handle_capability_repair`
+  (`capability_parts.rs:1731`, `:1859`), the leaf's `cap_parts` module, and
+  the shared sans-IO receiver `CapPartReceiver`.
+- **No SDK or binding parses part bytes.** They receive capability snapshots
+  (with v0.48's `complete` flag) and fold query results, so the external APIs
+  are untouched by anything here.
 
-**F6 — Per-hop CPU today** (estimate). Each received announcement costs:
+**F6 — Fixtures and gates.**
 
-- one JSON parse;
-- one JSON serialize for `signed_payload`;
-- one more JSON serialize to forward;
-- an Ed25519 verify;
-- an owner-cert verify when a cert is present.
+- Part vectors: `tests/cross_lang_wire/capability_part_{single,packed,slices,tombstone,refresh,repair}.json`,
+  with copies in `leaf/src/test_vectors/` and `wire/src/test_vectors/`,
+  regenerated from the codec and a fixed key by `tests/cross_lang_wire.rs`.
+  They are replayed natively by `leaf/tests/fixture_parity.rs` and in wasm by
+  `leaf/tests/wasm_leaf.rs`.
+- Nightly fuzz targets `capability_part_decode` and `capability_repair_decode`.
+- CI: the `Capability announcement parts` step in `integration-net-core`
+  (`tests/capability_entry_parts.rs`, `--retries 0`, REQUIRED names
+  `a_spliced_or_replayed_part_is_refused` and
+  `the_verification_budget_drops_before_verifying`), the
+  `Capability entry witnesses` floor (`behavior::capability_entry::`), the
+  wire-suite roster, and the `Capability parts soak (smoke)` step.
+- The legacy vectors `tests/cross_lang_wire/capability_announcement{,_leaf,_rtc}.json`
+  are removed by slice 10.
 
-The 2026-05-28 audit measured `CapabilitySet` JSON serialize at ~54 µs and
-parse at ~6 µs on the ~31-tag bench fixture
-(`docs/internal/misc/PERF_AUDIT_2026_05_28_CAPABILITY.md`). That audit predates
-later sort changes, so CA0 re-measures. On those numbers, JSON is over half of
-the ~200 µs per-hop cost. The audit already proposed a compact announcement
-codec as "fix #3 follow-up" and deferred it because postcard cannot reproduce
-`skip_serializing_if` omissions (comment at `capability.rs:2945-2953`).
-
-**F7 — The fold path is separate.**
-
-- `SignedAnnouncement<P>` (`fold/wire.rs:78`, postcard, subprotocol `0x1000`)
-  carries reservation, island and routing folds.
-- `publish_capability_membership` (`mesh.rs:49086`) can publish capability state
-  that way, but its only caller is a unit test (`mesh.rs:58431`).
-- Production capability state enters the capability fold **only** through
-  `0x0C00` JSON → `handle_capability_announcement` (`mesh.rs:45532`) → fold
-  ingest.
-- The fold envelope's own agility gap is a separate B2 row and is not solved
-  here.
-
-**F8 — Producers and consumers.**
-
-- **Producers:**
-  - core `announce_loop` (`mesh.rs:49990-50052`, signs at the end);
-  - the browser leaf's `build_announcement` (`leaf/src/announce.rs:234`);
-  - CLI `net-mesh cap announce`, which writes signed JSON to stdout or a file
-    for offline pipelines (`cli/src/commands/cap.rs:438-453`).
-- **Wire consumers:** core `handle_capability_announcement` and leaf
-  `verify_announcement` (`leaf/src/announce.rs:365`).
-- **No SDK or binding exposes announcement wire bytes.**
-  - Go, Node and Python reference `CapabilityAnnouncement` only to build
-    structs for `test_inject_capability_announcement`
-    (`bindings/node/src/lib.rs:3434`, `bindings/python/src/lib.rs:3018`,
-    `bindings/go/compute-ffi/src/lib.rs:2330`).
-  - Applications read capabilities through fold queries and `CapabilitySet`.
-  - The leaf's `query_json` (`leaf/src/announce.rs:602`) renders its own JSON
-    view for `@net-mesh/browser`.
-  - **So the external JSON APIs can stay exactly as they are while the wire
-    changes.** The only external *document* format is the CLI's signed JSON.
-
-**F9 — Fixtures and gates.**
-
-- `tests/cross_lang_wire/capability_announcement{,_leaf,_rtc}.json` (wire bytes
-  214, 561 and 439 B).
-- The leaf parity test `leaf/tests/fixture_parity.rs` (the leaf module docs still name a `tests/announcement_parity.rs` that does not exist), with fixtures mirrored in `leaf/src/test_vectors/`.
-- The wasm replay of `cross_lang_wire` in headless Chromium (`ci.yml:7590`).
-- `integration-net-core` pins `capability_broadcast`, `capability_multihop`,
-  `capability_scope`, `capability_auth_*`, `cross_lang_capability_fixtures` and
-  `cross_lang_wire` (`ci.yml:1423-1437`).
-- Benches: `capability_announcement` in `benches/net.rs:2176`,
-  `capability_propagation` and `capability_burst` (`Cargo.toml:609`, `:622`).
-- Subprotocol ids `0x0C05` and up are free. This plan takes `0x0C05`, and
-  [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md)
-  takes `0x0C06`. `docs/SUBPROTOCOLS.md:28` lists
-  only `0x0C00` of the family (0x0C01–0x0C04 are missing there, which is
-  documentation drift).
+**F7 — The fold path is separate.** `SignedAnnouncement<P>`
+(`src/adapter/net/behavior/fold/wire.rs:78`, postcard, subprotocol `0x1000`)
+carries reservation, island and routing folds. Its agility gap is its own B2
+row and is not solved here.
 
 ---
 
 ## Design
 
-### Size estimates (JSON v1 vs. binary v2)
+### Format `0x02`: a signed algorithm and a versioned domain
 
-| Component | JSON v1 | Binary v2 |
-|---|---|---|
-| Fixed fields (ids, version, timestamp, TTL, empty caps) | 214 B (measured fixture) | ~66 B |
-| Ed25519 signature | ~142 B | 65 B |
-| `noise_pubkey` | ~110–140 B | 32 B |
-| `owner_cert` | ~329 B | 156 B (or a 32 B reference, below) |
-| Per tag of length *n* | *n* + 3 | *n* + 1 |
-| Tool-schema metadata | +10–20% escaping | raw |
-| **Typical core node** (cert + 30 tags of ~30 chars) | **~1.7 KB** | **~1.2 KB** |
-| **Composite Ed25519 + ML-DSA-65 signature** | ~6.8 KB (hex) | ~3.4 KB |
-| **ML-DSA-signed owner cert** | ~7 KB (hex) | ~3.5 KB |
-| **Composite signature + PQ cert, zero tags** | **~14 KB: does not fit** | **~3.5 KB head + ~3.5 KB cert chunk** |
-
-All rows except the fixture are estimates from the field layouts. Binary
-saves ~30% on a typical announcement: the savings come from the fixed fields,
-and tag text dominates large announcements. The decisive gains are structural:
-
-- announcements bigger than one packet become possible;
-- re-broadcasts stop re-verifying certificates they have already verified;
-- relays forward the bytes they received instead of re-encoding them.
-
-### v2 frame
-
-**A new subprotocol, `SUBPROTOCOL_CAPABILITY_ANN_V2 = 0x0C05`** (decision D2),
-rather than sniffing the first byte on `0x0C00`.
-
-- Old nodes drop it at the unknown-subprotocol guard, the same degradation
-  `0x0C01` and `0x0C04` already document (`broadcast.rs:16-28`, `:35-44`).
-- The `0x0C00` handler is untouched until v1 is retired.
-
-Two frame types share the id.
-
-**Head** (always one packet):
+A new part format, alongside `0x01`, on the same subprotocol `0x0C05`. No new
+subprotocol id is needed: the `format` byte is already signed and already
+refused when unknown (F1).
 
 ```text
-type=0x01 ‖ format=0x02 ‖ hop_count:u8                    ← NOT signed; relays patch this byte
-── signed region ──────────────────────────────────────────
-sig_alg:u8                                                  (SigAlg registry, Part B B0)
-node_id:u64 ‖ entity_id:[32] ‖ version:u64 ‖ timestamp_ns:u64 ‖ ttl_secs:u32
-present:u16                                                 bitmap of optional fields
-[noise_pubkey:[32]] [reflex_addr] [rtc_addr] [rtc_bootstrap:str] [rtc_stun_addr:str]
-[allowed_nodes] [allowed_subnets] [allowed_groups]          varint count ≤ 64 each
-body: inline(len:varint ‖ bytes) | manifest(count ‖ (kind:u8 ‖ digest:[32] ‖ len:u32)*)
-── end signed ──────────────────────────────────────────────
-sig_len:varint ‖ signature
+offset size  field          signed
+0      1     hop_count      no   (as format 0x01)
+1      1     format = 0x02  yes
+2      1     sig_alg        yes  SigAlg registry (Part B B0): 0x01 Ed25519, 0x03 composite
+3      1     flags          yes  as format 0x01
+4      32    entity_id      yes  (see "Identity" below)
+36     …     scope, era, revision, part_number, part_count, expiry, [slice framing], payload
+                            yes  as format 0x01, shifted by one byte
+end−L  L     signature      —    L is fixed by sig_alg (64 for 0x01, 3,373 for 0x03)
 ```
 
-**Transcript** = `b"net-capability-announcement-v2" ‖ signed region`. That
-domain tag, plus the signed `sig_alg`, follows the Part B rule ("a new
-algorithm is a new tag version with a signed `sig_alg`"). Today `sig_alg` is
-always Ed25519 and `entity_id` is the raw key. Under
-[`PQ_IDENTITY_PLAN.md`](PQ_IDENTITY_PLAN.md) a composite `sig_alg` reinterprets
-`entity_id` as the hash of an algorithm-tagged key, and the key itself rides a
-`key` chunk. So the identity change needs no v3 of this frame.
+- **Transcript:** `"net.cap.part.v2" ‖ part[1 .. end−L]`. The new domain plus
+  the signed `sig_alg` follow the Part B rule ("a new algorithm is a new tag
+  version with a signed `sig_alg`").
+- **The signature length is implied by `sig_alg`**, not carried, so a part
+  cannot be re-framed to move bytes between payload and signature (CA-D2).
+- **Everything else is unchanged:** entry records, slicing, eras, revisions,
+  refreshes, tombstones, the receiver, repair, the relay cache and forwarding.
+  The changes are the header offsets, the signature length, and the size
+  budget (CA-D1).
+- **Agility only (sig_alg `0x01`):** a format-`0x02` part signed with Ed25519
+  is the same size as a format-`0x01` part plus one byte. It closes the B2 row
+  on its own, before any post-quantum code exists.
+- **Identity.** Under [`PQ_IDENTITY_PLAN.md`](PQ_IDENTITY_PLAN.md) a composite
+  identity's `entity_id` becomes a 32-byte fingerprint of an algorithm-tagged
+  key, so the header field keeps its size. A receiver then needs the key
+  before it can verify a part: from its key cache, or through the identity
+  plan's key distribution. Until the key is held, a part from that origin is
+  unverifiable and is dropped, uncounted against the verification budget, and
+  repaired by `Want` once the key arrives. That keeps "verified at arrival":
+  nothing is held unverified.
 
-**Chunk** frame: `type=0x02 ‖ origin:u64 ‖ version:u64 ‖ digest:[32] ‖ bytes`.
+### The post-quantum size budget (CA-D1)
 
-- A chunk is accepted only if a **verified** head for `(origin, version)` lists
-  that digest. Chunks carry no signature of their own; the head's signature
-  covers their digests.
-- Chunk kinds: `caps` (canonical `CapabilitySet` bytes, possibly split),
-  `owner_cert`, and later `key`.
-- When everything fits in one packet, the body is inline and there is no chunk
-  frame. That is the common case today.
-- When it doesn't, the origin sends the head and then the chunks.
+Three ways to carry a composite signature. All numbers are estimates from the
+field layouts and the parts design's entry-record sizes ("The same sets as
+entry parts"); CA0 replaces them.
 
-**Canonical body encoding.** A hand-written codec: tags sorted exactly as the
-JSON path sorts them today, as varint-length strings; `metadata` as a sorted
-`BTreeMap` of varint-length pairs. Not derived postcard. This is the explicit
-wire struct the 2026-05-28 audit called for, so omitted-field semantics are
-explicit rather than inherited from serde attributes.
+**(a) Per-part composite signature, with the part size set by `sig_alg`.**
+Format-`0x02` parts signed with `0x03` may be up to `MAX_EVENT_SIZE` = 8,104 B
+(datagram up to `MAX_PACKET_SIZE` = 8,192 B). An Ed25519 part keeps the
+1,144-byte bound.
 
-**The certificate by reference, for free.** `owner_cert` becomes a chunk. A
-receiver that already holds a verified cert with that digest skips both
-download and verification. That is the same verified-cert cache
-[`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md) builds
-for org calls (one cache, keyed by digest of the cert's wire bytes). Until that
-cache exists, CA2 verifies the cert as today.
+- **Keeps rules 1–3** exactly: every part is signed on its own, verified at
+  arrival, forwarded cut-through.
+- **Costs:** about 42 % of each part is header and signature (3,431 of 8,104
+  B), and a part is IP-fragmented into about six fragments at a 1,500-byte MTU,
+  so one lost fragment loses the part, which repair then re-requests. That
+  reverses decision 8 for composite parts. On Linux batched ingress the socket
+  sets `IP_PMTUDISC_DO` (`src/adapter/net/linux.rs:537-538`), so a datagram
+  over the path MTU may fail to send; the parts design recorded that as
+  untested, and today's 8 KB packets carry the same exposure. CA0 tests it.
+- A refresh becomes ~3.4 KB instead of 121 B: about 0.8 MB mesh-wide per
+  keep-alive per origin in the soak's 50-node mesh, against 28 KB today
+  (scaled from the soak's measured 28 KB).
 
-**Codec home** (decision D3). A module in `net-mesh-wire`: bytes-only, no
-serde, no new dependencies. The digest is BLAKE2s-256, which the wire crate
-already has. Core and leaf share it, so the leaf stops being "a deliberate,
-named second writer" (`leaf/src/announce.rs` module docs) for v2. Signing and
-verification go through the shared `sig` layer from Part B B0, so the codec
-itself holds no crypto.
+**(b) A signed root per revision, with a Merkle inclusion proof in each
+part.** Data parts stay at 1,144 B and carry no signature, but a path of
+32 × ⌈log₂ part_count⌉ bytes (256 B for a 201-part revision). One composite
+signature per `(era, revision)` covers the root over the revision's parts; it
+rides either one ~3.5 KB root datagram (IP-fragmented) or four slices of an
+atomic root unit. A refresh is a newly signed root.
 
-### Receive, forward, replay
+- **Fewer bytes and far fewer signatures** than (a) for large sets, and no IP
+  fragmentation for data parts.
+- **Relaxes rules 2 and 3:** a data part cannot be verified until its root
+  has arrived and verified. A data part that arrives first is either held
+  unverified in a bounded buffer (deferred trust) or dropped and re-requested
+  once the root verifies (an extra round trip). Relays cannot forward a data
+  part before its root, or unverified bytes become an amplification vector, so
+  cut-through holds only after the root.
+- [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md)
+  designs the same construction (salted leaves, domain-separated interior
+  nodes, a signed root) for sensing beats; (b) would share its tree code.
 
-- **Verify over the received bytes.** No re-serialization. Then the same
-  checks as today, in the same order: provisional-peer gate, blob-heat cap,
-  direct-peer `node_id`, origin self-check, dedup, signed-mode, signature,
-  `node_id == entity_id.node_id()`, TOFU pin on hop 0 only, subnet binding,
-  route install, forward, reserved-metadata strip, heat filter, owner-cert
-  projection.
-- **Dedup is shared across formats.** v1 and v2 of the same `(origin, version)`
-  hit the same `seen_announcements` key, so a node receiving both processes
-  only the first.
-- **Forward the received bytes** with `hop_count` patched. Same split-horizon,
-  tenant and partition rules (`mesh.rs:46131` onward).
-- **Replay to late joiners from stored bytes.** `HeldAnnouncement` stores the
-  raw v2 head and chunks.
-- **Reassembly bounds:**
-  - a per-origin pending budget;
-  - a cap on chunks per announcement (D5);
-  - a pending head expires after a few seconds;
-  - chunks without a verified head are dropped. The next 150 s refresh heals
-    any loss, as it does today.
+**(c) Slice the signature across 1,232-byte datagrams.** Every option of this
+shape makes a part unverifiable on its own. Listed only to rule it out.
 
-### Mixed-version rollout
+| Set (entry records) | Today, Ed25519, format `0x01` | (a) composite per part | (b) signed root per revision |
+|---|---|---|---|
+| Bare node (283 B) | 1 part, 404 B | 1 part, ~3.7 KB | 1 part + root, ~3.8 KB |
+| 40 MCP-bridge tools (17.2 KB) | 21 parts, 19.7 KB | ~4–5 parts, ~31 KB | ~19 parts + root, ~25 KB |
+| 1,600 tools, no schema (130 KB) | 133 parts, 146 KB | ~28 parts, ~226 KB | ~157 parts + root, ~183 KB |
+| 200 tools with schemas (160 KB) | 201 parts, 184 KB | ~35 parts, ~280 KB | ~193 parts + root, ~224 KB |
+| Signatures per full era | one per part | one per part (4–35 here) | one per revision |
+| Refresh (keep-alive) | 121 B | ~3.4 KB | ~3.5 KB |
 
-| Config `capability_wire` | Emits | Accepts |
-|---|---|---|
-| `V1` | JSON on `0x0C00` to all peers (today) | v1 + v2 |
-| `Dual` | v1 to all peers **and** v2 to peers advertising `net.capability.announcement_v2@1` | v1 + v2 |
-| `V2` | v2 only | v1 + v2 (until v1 retirement) |
+**Recommendation, pending CA0:** (a). It is the only option that keeps the
+owner's rules 2 and 3 as written; its costs are bytes and IP fragmentation,
+which CA0 can measure, not a change to the trust model. (b) is worth choosing
+only if CA0 shows (a)'s fragmentation loss or bandwidth to be unacceptable, and
+it needs the owner to amend rules 2 and 3 first.
 
-- The support tag rides the v1 announcement, so the first exchange is always v1.
-- **Relays forward each format independently, as received.** A relay cannot
-  transcode v2 to v1 (it would need the origin's key), so a v1-only node behind
-  a v2-only path misses that origin. That is why `Dual` keeps v1 flooding to
-  everyone until `V2` is chosen.
-- **An announcement that does not fit v1** (F4 today, or any post-quantum
-  signature) is sent as v2 only, even under `Dual`, and is counted. v1-only
-  peers do not see it, which is what happens today except that it becomes
-  visible.
+### Coexistence of formats `0x01` and `0x02`
 
-**Leaf:**
+- **Receivers** accept both formats from release N (CA2/CA3), with a stream
+  key extended by the format: `(origin, scope, format)`. Without that, the two
+  formats' parts of one era would collide on the per-part dedup key
+  `(origin, scope, era, revision, part_number)` while carrying different
+  packings. Repair `Want`s need the same extension (CA-D3).
+- **One level down from decision 11:** once a receiver has verified a
+  format-`0x02` part from an origin, it ignores that origin's format-`0x01`
+  parts until the `0x02` parts expire. That limits downgrade after first
+  contact. It does not help on first contact; only HS6's `min_sig_alg` floor
+  ends Ed25519 acceptance.
+- **Origins** emit format `0x02` alongside `0x01` during a window, then `0x02`
+  only. A v0.48 relay refuses a format-`0x02` part at decode and does not
+  forward it, so, as in v0.48's own transition, **relays upgrade first**.
+- **Support tag** `net.capability.parts_v2@1` on the origin's `node` entry
+  tells an origin whether its direct peers read `0x02` (CA-D4).
 
-- dispatches `0x0C05`;
-- verifies with the shared codec;
-- advertises the tag;
-- emits v2 to anchors that advertise it;
-- keeps `query_json` output unchanged.
+### Interaction with slice 10 (removing `0x0C00`)
 
-**CLI:** `net-mesh cap announce` keeps emitting the v1 JSON document while v1
-is accepted, and gains `--format v2` (D8).
+- `0x0C00` never gets a post-quantum signature. A composite signature in its
+  JSON would be ~6.8 KB of hex against the 8,088-byte cap, and adding any
+  field to its signed JSON breaks every older core verifier and forwarder
+  (the draft's F2, still true: `signed_payload` re-serializes the parsed
+  struct).
+- So while `0x0C00` is accepted, an attacker who can forge Ed25519 can forge
+  whole-set announcements, and the TOFU pin a direct `0x0C00` announcement
+  sets. **Slice 10 is therefore a prerequisite of HS6 and Milestone S.**
+- **Recommended order:** CA1–CA3 (accept format `0x02`) can land before
+  slice 10. Composite emission (CA4 step 2) is best after slice 10, so the
+  transition carries two part formats and not three announcement forms
+  (CA-D5).
+- Slice 10's own open question, what becomes of a set that cannot be split
+  into entries but fits one packet (the parts design, "Review of PR #1615"),
+  must be settled before slice 10 lands. Nothing here depends on its answer.
+
+### Interaction with slice 11 (org-scoped parts in `0x0C04`)
+
+Slice 11 carries scope ≠ 0 parts inside the encrypted `0x0C04` envelope,
+bounded by `MAX_SCOPED_ANN_ENCODED_BYTES` / `MAX_SCOPED_ANN_CIPHERTEXT_BYTES`
+(`src/adapter/net/behavior/org_scoped_ann.rs:79-93`). Under CA-D1 (a), an
+8 KB composite part does not fit inside an envelope of that size, so slice 11
+would need the part size for scoped streams to leave room for the envelope.
+Under (b) the data parts fit, and the root unit is the problem. Whichever
+option is chosen, slice 11's design must take it as an input (CA-D9).
 
 ---
 
 ## Phases
 
-**CA0 — make the existing limit loud; measure (no wire change)**
+**CA0 — measure (no wire change).** *Old CA0, "make the oversize failure
+loud", is done on master (F2).*
 
-- **Size check at announce time.** If the encoded public announcement exceeds
-  `MAX_EVENT_SIZE`, log at warn with the size and limit, bump an
-  `capability_announce_oversize_total` counter, and record it in the
-  announce result (D6).
-- **Two-node integration tests:**
-  - an announcement just under the limit is delivered;
-  - one just over is reported, not silently dropped.
+- Composite-signed part sizes and part counts for the soak's sets under (a)
+  and (b), from a prototype codec off the build graph.
+- Composite sign and verify per part, natively, in wasm, and on the ESP32
+  harness, once [`PQ_HYBRID_SIGNATURES_PLAN.md`](PQ_HYBRID_SIGNATURES_PLAN.md)
+  HS0 has a prototype signer. What the 2,000/s and 64/s verification budgets
+  become in CPU.
+- An 8 KB datagram over native UDP on Linux batched ingress with
+  `IP_PMTUDISC_DO`, and over RTC: does it send, and what loss does
+  fragmentation add at 1 % and 5 % packet loss.
+- The share of part bytes that is entry-body JSON, by set kind (input to CA5).
 
-  This reproduces F4.
-- **A histogram of emitted announcement sizes**, so the rollout can see the
-  real distribution.
-- **Re-run benches** `capability_announcement` (`benches/net.rs:2176`) and
-  `capability_propagation` to replace the F6 estimates.
+**CA1 — format `0x02` codec in `net-mesh-wire` (no behaviour change).**
 
-**CA1 — codec in `net-mesh-wire` (no behaviour change)**
+- Header with `sig_alg`, `net.cap.part.v2`, signature length by `sig_alg`, the
+  part-size bound by `sig_alg` per CA-D1, and (if (b)) the root unit and
+  inclusion proofs.
+- The fixed 64-byte signature leaves the codec's API: `Signer` returns a
+  variable-length signature, and `Part::signature()` a slice.
+- Golden vectors `tests/cross_lang_wire/capability_part_v2_*.json`, with leaf
+  and `wire/src/test_vectors/` copies, generated and drift-checked like the
+  format-`0x01` set; fuzz targets extended.
 
-- Head and chunk encode/decode, transcript builder, canonical body codec,
-  digest, bounds. Fuzz target for the decoder (`net/crates/net/fuzz/`).
-- **Golden vectors:**
-  - `tests/cross_lang_wire/capability_announcement_v2.json` (inline),
-  - `capability_announcement_v2_chunked.json`,
-  - a leaf-generated `capability_announcement_v2_leaf.json`, pinned from both
-    directions as the v1 leaf fixture is.
-- **wasm:** a round-trip test in `wire/tests/wasm_wire.rs`, added to the
-  `wasm-wire` REQUIRED list.
+**CA2 — core receive, verify and forward of format `0x02` (needs B0).**
 
-**CA2 — core integration behind `capability_wire` (default `V1`)**
+- Verification through the Part B B0 `sig` layer for both formats.
+- The `(origin, scope, format)` stream key, dedup and `Want` (CA-D3).
+- Forwarding, caching and repair unchanged in behaviour.
+- Emission of format `0x02` behind a config (`capability_part_format`,
+  default `0x01`).
+- Witnesses in `tests/capability_entry_parts.rs`: a format-`0x02` era
+  converges; a part whose `sig_alg` is changed fails; a `0x02` part re-framed
+  as `0x01` fails; `0x01` is ignored after `0x02` from the same origin; a
+  v0.48-style receiver (`0x01` only) refuses `0x02` and counts it. Floors and
+  REQUIRED names raised in the same commit.
 
-- Receive and dedup on `0x0C05`.
-- Verification through the Part B B0 `sig` layer (**needs B0**).
-- Byte-forwarding, raw-byte replay storage, reassembly with budgets.
-- Owner-cert chunk, with a hook for the shared verified-cert cache.
-- Emit under `Dual` / `V2`. Advertise the tag.
-- Allocate `0x0C05` in `broadcast.rs` and in `docs/SUBPROTOCOLS.md`, and
-  backfill 0x0C01–0x0C04 there.
-- **New integration test file `tests/capability_announcement_v2.rs`, pinned in
-  `integration-net-core`.** Scenarios:
-  - v2↔v2 inline;
-  - v2 chunked over UDP;
-  - `Dual` through a v1-only relay (v1 still arrives; v2 does not cross it);
-  - an oversized announcement reaches v2 peers;
-  - an orphan chunk is refused;
-  - a tampered chunk is refused;
-  - an unchanged cert is not re-verified on refresh;
-  - TOFU still pins on hop 0 only.
-- **Existing gates unchanged:** `capability_broadcast`, `capability_multihop`,
-  the auth suites and `cross_lang_wire` pass unmodified under `V1` and `Dual`.
+**CA3 — leaf.**
 
-**CA3 — leaf**
+- Decode, verify and store format `0x02`; emit it under the same config.
+- Leaf fixture parity and the wasm replay extended.
+- ESP32: a composite verify per part within the embedded profile, or a
+  recorded decision that an ESP32 leaf reads only Ed25519 parts until it can
+  (with HS6 not claimable for such deployments).
 
-- Decoder, verify, dispatch, tag, emit.
-- `leaf/tests/fixture_parity.rs` extended to v2, with the v2 fixtures mirrored into `leaf/src/test_vectors/`.
-- Fixtures replayed in the `leaf-wasm` headless-Chromium job.
-
-**CA4 — rollout and v1 retirement**
+**CA4 — rollout.**
 
 | Release | Default |
 |---|---|
-| N | `V1` (receivers accept v2) |
-| N+1 | `Dual` |
-| N+2 | `V2` |
+| N | Receivers accept format `0x02`; origins emit `0x01` |
+| N+1 | Origins emit `0x02` with `sig_alg = 0x01` beside `0x01` (agility exercised, no PQ) |
+| After HS2 and slice 10 | Origins emit `0x02` with `sig_alg = 0x03` (composite); `0x01` only to peers without the support tag |
+| HS6 | The authority floors refuse `sig_alg = 0x01` parts |
 
-- v1 acceptance is removed on the Part B B2 deprecation window (decision D7
-  there).
-- CLI `--format`.
-- Per-format counters.
-- A note in `docs/BEHAVIOR.md` / `CAPABILITIES_SCHEMA.md`.
-- Release notes, mirrored with `bun run sync:releases`.
+- CLI: `cap announce --parts-dir` gains `--part-format` (CA-D8).
+- Per-format counters in `CapabilityPartStats`.
+- A note in `docs/BEHAVIOR.md` and `docs/SUBPROTOCOLS.md` (`0x0C05` gains
+  format `0x02`); release notes mirrored with `bun run sync:releases`.
 
-**CA5 — optional: skip unchanged chunks**
+**CA5 — optional: binary entry bodies or per-entry compression.**
 
-- **Push side:** an origin skips chunks whose digest it has already sent to
-  that peer this session.
-- **Pull side:** a receiver missing a chunk asks the sender for it.
-
-This turns a refresh with unchanged capabilities into a single head packet. Do
-it only if CA0's numbers show refresh bandwidth matters.
+Entry bodies are canonical JSON by design, and the parts design keeps
+per-entry body compression as an unscheduled follow-up. Under (a), fewer and
+larger parts make body bytes matter less than signature bytes. Do this only if
+CA0 shows bodies dominate. Compression (no new body schema) is preferred over a
+binary body codec, which every SDK would have to read.
 
 ---
 
 ## Done means
 
-- Oversized announcements are reported (CA0), and with v2 they are delivered
-  over UDP, up to the D5 cap.
-- Core and leaf share one v2 codec with golden vectors from both directions,
-  verified natively and in wasm.
-- v2 signs a versioned domain tag and `sig_alg`, which closes this row of
-  Part B B2.
-- Per-hop JSON re-serialization is gone on v2. Certificate re-verification on
-  unchanged refreshes is gone once the shared cache exists. Bench numbers before
-  and after are recorded.
-- A composite post-quantum signature plus a post-quantum owner cert fits
-  (head ≤ 1 packet, cert as a chunk). So
-  [`PQ_HYBRID_SIGNATURES_PLAN.md`](PQ_HYBRID_SIGNATURES_PLAN.md) can sign
-  announcements with no further format work.
-- External JSON APIs are unchanged: fold queries, bindings, the leaf's
-  `query_json`, and the CLI document while v1 lives.
+- Parts sign a versioned domain and a signed `sig_alg`, which closes the
+  announcement row of Part B B2.
+- A composite-signed announcement of any set the native budgets allow
+  reaches every upgraded peer, with the per-part trust model the owner chose
+  (or the amended one, if CA-D1 (b) is chosen).
+- Core and leaf share the format-`0x02` codec, with golden vectors verified
+  natively and in wasm.
+- `0x0C00` is gone (slice 10) before HS6, so no Ed25519-only announcement form
+  is accepted after Milestone S.
+- External APIs are unchanged: capability snapshots, fold queries, bindings,
+  and the leaf's query output.
 
 ## Decisions needed from the owner
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | How announcements exceed one packet | Content-addressed chunks under a signed head. Extending UDP fragmentation to subprotocol packets is the alternative: more general, but a transport change, and it gives no cert or refresh caching. |
-| D2 | Frame id | New `0x0C05`; leave `0x0C00` untouched until v1 is retired. |
-| D3 | Codec home | Hand-written codec in `net-mesh-wire`, shared by core and leaf; crypto via the B0 `sig` layer. |
-| D4 | Chunk digest | BLAKE2s-256 (already in the wire crate). |
-| D5 | Body cap | 64 chunks per announcement (~512 KiB), plus a per-origin pending budget. This bounds the wire well below the fold's 2 MiB tag-data cap. |
-| D6 | CA0 behaviour for an oversized v1 | Warn + counter + flag in the announce result now. Becomes a typed error only once v2 offers a remedy. |
-| D7 | Rollout defaults | `V1` → `Dual` → `V2` over three releases. |
-| D8 | CLI document format | Keep v1 JSON while v1 is accepted; add `--format v2`. |
+| CA-D1 | How a composite signature fits a part | (a) a per-part composite signature with the part size set by `sig_alg` (up to `MAX_EVENT_SIZE`), keeping rules 1–3. (b), a signed root per revision with inclusion proofs, only if CA0 rules out (a), and only after amending rules 2 and 3. |
+| CA-D2 | Format `0x02` layout | A signed `sig_alg` byte after `format`; the signature length implied by `sig_alg`; domain `net.cap.part.v2`; same subprotocol `0x0C05`. |
+| CA-D3 | Two formats from one origin | Receivers key streams, dedup and `Want` by `(origin, scope, format)`; once `0x02` verifies from an origin, its `0x01` parts are ignored until the `0x02` parts expire. |
+| CA-D4 | Support signalling | `net.capability.parts_v2@1` on the `node` entry; origins dual-emit until the floor. |
+| CA-D5 | Order against slice 10 | Slice 10 before HS6 (required). Composite emission after slice 10 (recommended). |
+| CA-D6 | Verification budgets under composite signatures | Re-set from CA0: the native 2,000/s and the embedded 64/s per session. Under (a), consider a budget in bytes as well as parts. |
+| CA-D7 | CA5 | No, unless CA0 shows body bytes dominate; if yes, per-entry compression before a binary body codec. |
+| CA-D8 | CLI | `cap announce --parts-dir` gains `--part-format`; the legacy JSON document goes with slice 10. |
+| CA-D9 | Slice 11 | Slice 11's design takes CA-D1 as an input: the part size of scoped streams must fit inside a `0x0C04` envelope. |
+
+The 2026-12-04 draft's D1–D8 (chunks under a signed head, the `0x0C05` v2
+frame, the chunk digest and body cap, the `V1 → Dual → V2` defaults, the
+oversize warn-and-count, the CLI `--format v2`) are withdrawn: master's parts
+design decided those questions differently (F2).
 
 ## Not in this plan
 
-- **The fold envelope `SignedAnnouncement<P>`** (`0x1000`, postcard, no domain).
-  It is a separate Part B B2 row. Merging capability state onto the fold path
-  is possible later, but not required.
-- **Tag compression or a shared tag dictionary on the wire.** Tag text
-  dominates large announcements, but a dictionary needs shared state between
-  peers.
-- **Post-quantum signatures themselves** and the identity change. This plan
-  only leaves room for them (`sig_alg`, the `key` chunk).
-- **`ScopedCapabilityAnnouncement` (`0x0C04`)**, which already has a version
-  byte and a signed domain.
-- **Changing what is announced:** tags, the metadata strip, allow-list
-  semantics, TOFU, routing from announcements.
+- **The fold envelope `SignedAnnouncement<P>`** (`0x1000`). It is a separate
+  Part B B2 row.
+- **`ScopedCapabilityAnnouncement` (`0x0C04`)**, which has its own version
+  byte and signed domain, and slice 11, which the parts design owns (CA-D9 is
+  only the size constraint).
+- **The composite signature itself, and the identity change.** This plan only
+  leaves room for them (`sig_alg`; a fingerprint `entity_id` and the key
+  cache).
+- **Changing what is announced**, or the parts design's semantics: entries,
+  eras, completeness, three-valued evaluation, the TOFU pin, routing from
+  announcements.
+- **Slice 10 itself.** It is the parts design's; this plan only records that
+  Milestone S depends on it.
