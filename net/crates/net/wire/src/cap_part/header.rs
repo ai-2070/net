@@ -291,7 +291,7 @@ fn read_header(bytes: &[u8]) -> PartHeader {
         revision: u32_at(45),
         part_number: u16_at(49),
         part_count: u16_at(51),
-        expiry: u32_at(53),
+        expiry: u32_at(EXPIRY_OFFSET),
     }
 }
 
@@ -413,6 +413,32 @@ pub fn encode_slice_part(
 /// `header.part_number` must be 0.
 pub fn encode_refresh_part(header: &PartHeader) -> Result<UnsignedPart, PartError> {
     finish(header, FLAG_REFRESH, &[])
+}
+
+/// Where `expiry` sits in a part (see the layout in the module docs).
+const EXPIRY_OFFSET: usize = 53;
+
+/// The part `part` with its expiry set to `expiry`, unsigned: every other
+/// byte as it was — `hop_count`, the header, the slice framing and the
+/// payload — and the signature zeroed until it is signed again.
+///
+/// This is how an origin keeps the parts it holds obtainable past the
+/// expiry they were first signed with (review after v0.48): a refresh
+/// extends the entries a receiver already holds, but a receiver refuses a
+/// part whose own expiry has passed before it looks at anything else, so
+/// a part re-sent as first signed — to a new session, in a `Want` answer,
+/// from a relay's cache — is useless one TTL into its era. A renewed part
+/// keeps its place (`era`, `revision`, `part_number`), so a holder drops
+/// it as a duplicate of the copy it holds, unverified.
+///
+/// Refused if `part` does not decode.
+pub fn renew_part(part: &[u8], expiry: u32) -> Result<UnsignedPart, PartError> {
+    Part::decode(part)?;
+    let mut out = part.to_vec();
+    out[EXPIRY_OFFSET..EXPIRY_OFFSET + 4].copy_from_slice(&expiry.to_le_bytes());
+    let at = out.len() - PART_SIGNATURE_SIZE;
+    out[at..].fill(0);
+    Ok(UnsignedPart(out))
 }
 
 impl PackedPart {

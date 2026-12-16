@@ -30,6 +30,11 @@
 //!   recently used origin first out. It answers `Want`s (any holder can:
 //!   parts are signed) under a per-peer token bucket
 //!   ([`REPAIR_SERVE_BUDGET_PER_SEC`]) and replays to late attachers.
+//!   A cached part past its own signed expiry is never sent (review
+//!   after v0.48): every receiver refuses it before anything else, and a
+//!   refused part also sits in the receiver's dedup. The cache fetches an
+//!   unexpired copy instead, from its own source for that revision, and
+//!   passes it on to the peers that wanted it ([`PULL_WAIT_MS`]).
 //! - **The repair client** (§7): a revision with parts missing is asked
 //!   for [`REPAIR_QUIET_MS`] after its last part arrived, from the peers
 //!   that delivered parts of it, then the peers that delivered parts of
@@ -44,7 +49,8 @@
 //!   this node's own parts come from the [`emit::PartEmitter`] it holds
 //!   here, which keeps the current era's parts so the node answers `Want`s
 //!   for them and replays a beacon of them to late attachers (the relay
-//!   cache never holds a node's own parts).
+//!   cache never holds a node's own parts). The emitter renews them at
+//!   each keep-alive, so they never expire while the node announces.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -52,7 +58,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use net_wire::cap_part::{
     revision_wants, set_part_hop_count, CapPartReceiver, EntryRecord, NotHeld, Part, PartHeader,
-    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, StreamId, Want,
+    PartVerdict, ReceiverEvent, ReceiverProfile, RepairMessage, RevisionId, StreamId, Want,
 };
 
 use super::{
@@ -105,6 +111,21 @@ pub const REPAIR_RETRY_MS: u64 = 5_000;
 
 /// The longest wait between slow retries.
 pub const REPAIR_RETRY_MAX_MS: u64 = 30_000;
+
+/// How long a peer that wanted a cached part this node held only past
+/// its expiry (a `Want`, or a late attacher's replay) is passed the
+/// unexpired copies of that revision as they arrive (review after v0.48).
+/// One slow retry: an asker that heard `NotHeld` asks again by then.
+pub const PULL_WAIT_MS: u64 = REPAIR_RETRY_MS;
+
+/// At most one fetch of a revision's expired cached parts per this long:
+/// the parts of one revision a round of `Want`s names arrive together,
+/// and one fetch asks for every expired part of the revision.
+const PULL_INTERVAL_MS: u64 = 1_000;
+
+/// Peers waiting on one revision's unexpired copies; past it, a peer
+/// waits for its next `Want`.
+const MAX_PULL_WAITERS: usize = 16;
 
 /// Own parts sent back to back before a short pause (slice 5 pacing).
 pub(super) const EMIT_CHUNK: usize = 16;
@@ -274,6 +295,17 @@ pub struct CapabilityPartStats {
     pub repair_undecodable: u64,
     /// Parts replayed to late attachers.
     pub parts_replayed: u64,
+    /// Cached parts not replayed or served because their own signed
+    /// expiry had passed (review after v0.48).
+    pub cache_parts_expired: u64,
+    /// `Want`s this node sent for unexpired copies of cached parts that
+    /// had expired.
+    pub cache_pulls_sent: u64,
+    /// Cached parts replaced by a copy expiring later.
+    pub cache_parts_renewed: u64,
+    /// Unexpired copies passed on to the peers waiting for them (each
+    /// waits 5 s from its `Want` or replay).
+    pub renewed_parts_passed_on: u64,
     /// Whole-set `0x0C00` announcements not applied because their origin
     /// speaks parts (decision 11).
     pub legacy_ignored: u64,
@@ -297,6 +329,10 @@ pub struct CapabilityPartStats {
     pub revisions_emitted: u64,
     /// Refresh (keep-alive) parts this node emitted.
     pub refreshes_emitted: u64,
+    /// This node's own held parts re-signed at its keep-alives, so none
+    /// it hands out has expired (review after v0.48; also counted in
+    /// `parts_signed`).
+    pub parts_renewed: u64,
     /// This node's own parts sent, one count per part per link
     /// (broadcast, session push, replay beacon).
     pub parts_sent: u64,
@@ -421,7 +457,8 @@ impl TokenBucket {
 #[derive(Debug)]
 struct CachedStream<T = Tenant> {
     era: u64,
-    revisions: BTreeMap<u32, BTreeMap<u16, Bytes>>,
+    /// Each revision's parts by number: `(signed expiry, bytes)`.
+    revisions: BTreeMap<u32, BTreeMap<u16, (u32, Bytes)>>,
     /// The latest refresh: `(revision, expiry, bytes)`.
     refresh: Option<(u32, u32, Bytes)>,
     bytes: usize,
@@ -474,7 +511,10 @@ impl<T: CacheTenant> PartCache<T> {
     /// Keep one verified part of `stream`'s current era, held until
     /// `expiry` (its signed expiry, clamped to the receiver's maximum
     /// TTL). A part of another era than the held one replaces the stream
-    /// (the caller only offers parts of the receiver's current era).
+    /// (the caller only offers parts of the receiver's current era). A
+    /// part already held is replaced by a copy whose signed expiry is
+    /// later (an origin's renewal, review after v0.48). Returns whether
+    /// this data part was taken (new, or renewing the held copy).
     fn insert(
         &mut self,
         stream: StreamId,
@@ -483,7 +523,7 @@ impl<T: CacheTenant> PartCache<T> {
         refresh: bool,
         bytes: &[u8],
         tenant: T,
-    ) {
+    ) -> bool {
         self.clock += 1;
         let held = self
             .streams
@@ -504,6 +544,7 @@ impl<T: CacheTenant> PartCache<T> {
             held.tenant = tenant;
         }
         let cost = bytes.len() + CACHED_PART_OVERHEAD;
+        let mut taken = false;
         if refresh {
             let newer = held.refresh.as_ref().is_none_or(|(revision, expiry, _)| {
                 (header.revision, header.expiry) > (*revision, *expiry)
@@ -523,17 +564,29 @@ impl<T: CacheTenant> PartCache<T> {
             }
         } else {
             let revision = held.revisions.entry(header.revision).or_default();
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                revision.entry(header.part_number)
-            {
-                slot.insert(Bytes::copy_from_slice(bytes));
-                held.bytes += cost;
-                self.bytes += cost;
+            match revision.entry(header.part_number) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((header.expiry, Bytes::copy_from_slice(bytes)));
+                    held.bytes += cost;
+                    self.bytes += cost;
+                    taken = true;
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot)
+                    if slot.get().0 < header.expiry =>
+                {
+                    let old = slot.get().1.len();
+                    slot.insert((header.expiry, Bytes::copy_from_slice(bytes)));
+                    held.bytes = held.bytes - old + bytes.len();
+                    self.bytes = self.bytes - old + bytes.len();
+                    taken = true;
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
             }
         }
         held.expiry = held.expiry.max(expiry);
         held.touched = self.clock;
         self.evict_over_budget(stream);
+        taken
     }
 
     /// Evict least recently used streams until the cache is within its
@@ -558,9 +611,11 @@ impl<T: CacheTenant> PartCache<T> {
         }
     }
 
-    /// The parts of `want` this cache holds, in order, or what it holds
+    /// The parts of `want` this cache holds unexpired at `now_secs`, in
+    /// order, and the numbers of those it holds only past their signed
+    /// expiry (never sent: every receiver refuses them); or what it holds
     /// instead: `Err((held_era, held_revision))`, `(0, 0)` for nothing.
-    fn lookup(&mut self, want: &Want) -> Result<Vec<Bytes>, (u64, u32)> {
+    fn lookup(&mut self, want: &Want, now_secs: u64) -> Result<CacheLookup, (u64, u32)> {
         let stream = StreamId {
             origin: want.target.origin,
             scope: want.target.scope,
@@ -574,34 +629,59 @@ impl<T: CacheTenant> PartCache<T> {
         if held.era != want.target.era {
             return Err(held_at);
         }
-        let parts: Vec<Bytes> = held
-            .revisions
-            .get(&want.target.revision)
-            .map(|revision| {
-                want.ranges
-                    .iter()
-                    .flat_map(|range| revision.range(range.first..=range.last))
-                    .map(|(_, bytes)| bytes.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if parts.is_empty() {
+        let mut found = CacheLookup::default();
+        if let Some(revision) = held.revisions.get(&want.target.revision) {
+            for range in &want.ranges {
+                for (number, (expiry, bytes)) in revision.range(range.first..=range.last) {
+                    if u64::from(*expiry) > now_secs {
+                        found.fresh.push(bytes.clone());
+                    } else {
+                        found.expired.push(*number);
+                    }
+                }
+            }
+        }
+        if found.fresh.is_empty() && found.expired.is_empty() {
             return Err(held_at);
         }
         held.touched = clock;
-        Ok(parts)
+        Ok(found)
+    }
+
+    /// The numbers of the parts of `(stream, era, revision)` held only
+    /// past their signed expiry at `now_secs`.
+    fn expired_parts(&self, stream: StreamId, era: u64, revision: u32, now_secs: u64) -> Vec<u16> {
+        self.streams
+            .get(&stream)
+            .filter(|held| held.era == era)
+            .and_then(|held| held.revisions.get(&revision))
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|(_, (expiry, _))| u64::from(*expiry) <= now_secs)
+                    .map(|(number, _)| *number)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Everything held of every stream but `exclude_origin`'s that
     /// `may_reach` allows: each revision's parts in order, then the
     /// latest refresh. With `beacons_only`, one part per stream: its
     /// latest refresh, else the first part of its highest revision.
+    ///
+    /// Nothing past its own signed expiry at `now_secs` goes (review
+    /// after v0.48): the second value names each revision with parts
+    /// held only expired (none with `beacons_only`), for the caller to
+    /// fetch unexpired copies of.
     fn replay(
         &self,
         exclude_origin: u64,
         beacons_only: bool,
         may_reach: &dyn Fn(&T) -> bool,
-    ) -> Vec<Bytes> {
+        now_secs: u64,
+    ) -> (Vec<Bytes>, Vec<RevisionKey>) {
+        let live = |expiry: u32| u64::from(expiry) > now_secs;
         let mut streams: Vec<(&StreamId, &CachedStream<T>)> = self
             .streams
             .iter()
@@ -609,29 +689,41 @@ impl<T: CacheTenant> PartCache<T> {
             .collect();
         streams.sort_by_key(|(stream, _)| **stream);
         let mut out = Vec::new();
-        for (_, held) in streams {
+        let mut expired = Vec::new();
+        for (stream, held) in streams {
+            let refresh = held
+                .refresh
+                .as_ref()
+                .filter(|(_, expiry, _)| live(*expiry))
+                .map(|(_, _, bytes)| bytes.clone());
             if beacons_only {
-                let beacon = held
-                    .refresh
-                    .as_ref()
-                    .map(|(_, _, bytes)| bytes.clone())
-                    .or_else(|| {
-                        held.revisions
+                let beacon = refresh.or_else(|| {
+                    held.revisions.values().next_back().and_then(|parts| {
+                        parts
                             .values()
-                            .next_back()
-                            .and_then(|parts| parts.values().next().cloned())
-                    });
+                            .find(|(expiry, _)| live(*expiry))
+                            .map(|(_, bytes)| bytes.clone())
+                    })
+                });
                 out.extend(beacon);
                 continue;
             }
-            for parts in held.revisions.values() {
-                out.extend(parts.values().cloned());
+            for (revision, parts) in &held.revisions {
+                let mut any_expired = false;
+                for (expiry, bytes) in parts.values() {
+                    if live(*expiry) {
+                        out.push(bytes.clone());
+                    } else {
+                        any_expired = true;
+                    }
+                }
+                if any_expired {
+                    expired.push((*stream, held.era, *revision));
+                }
             }
-            if let Some((_, _, bytes)) = &held.refresh {
-                out.push(bytes.clone());
-            }
+            out.extend(refresh);
         }
-        out
+        (out, expired)
     }
 
     /// Drop every stream all of whose parts have expired.
@@ -711,6 +803,15 @@ impl RepairState {
 
 type RevisionKey = (StreamId, u64, u32);
 
+/// What the relay cache holds of one `Want` ([`PartCache::lookup`]).
+#[derive(Debug, Default)]
+struct CacheLookup {
+    /// The parts held unexpired, in order.
+    fresh: Vec<Bytes>,
+    /// The numbers of the parts held only past their signed expiry.
+    expired: Vec<u16>,
+}
+
 /// What one verified part did.
 #[derive(Debug)]
 pub(super) struct Ingest {
@@ -721,6 +822,9 @@ pub(super) struct Ingest {
     pub(super) forward: bool,
     /// Whether the store changed (a flush is due).
     pub(super) store_changed: bool,
+    /// Unexpired copies for the peers waiting on them ([`PULL_WAIT_MS`]),
+    /// hop count bumped.
+    pub(super) pass_on: Vec<(u64, Bytes)>,
 }
 
 /// What one housekeeping pass asks the glue to do.
@@ -780,6 +884,12 @@ struct Inner {
     /// The last monotonic millisecond any part or refresh of the stream
     /// was taken in.
     activity: HashMap<StreamId, u64>,
+    /// When this node last asked for unexpired copies of a revision's
+    /// expired cached parts ([`PULL_INTERVAL_MS`]).
+    pulls: HashMap<RevisionKey, u64>,
+    /// The peers to pass a revision's unexpired copies on to, each until
+    /// a monotonic millisecond ([`PULL_WAIT_MS`]).
+    waiters: HashMap<RevisionKey, Vec<(u64, u64)>>,
     /// Origins whose parts verified, until the latest expiry they carried
     /// (unix seconds): their `0x0C00` is not applied meanwhile.
     parts_origins: HashMap<u64, u32>,
@@ -892,6 +1002,39 @@ fn trim_wants(wants: Vec<Want>, max_parts: usize) -> Vec<Want> {
     out
 }
 
+/// `Want`s naming exactly `parts` (ascending part numbers) of `target`,
+/// each within the `Want` bounds (at most [`MAX_WANT_RANGES`] ranges and
+/// [`MAX_WANT_PARTS`] parts).
+///
+/// [`MAX_WANT_RANGES`]: net_wire::cap_part::MAX_WANT_RANGES
+/// [`MAX_WANT_PARTS`]: net_wire::cap_part::MAX_WANT_PARTS
+fn wants_for_parts(target: RevisionId, parts: &[u16]) -> Vec<Want> {
+    use net_wire::cap_part::{PartRange, MAX_WANT_PARTS, MAX_WANT_RANGES};
+    let mut out = Vec::new();
+    let mut ranges: Vec<PartRange> = Vec::new();
+    let mut total = 0usize;
+    for &part in parts {
+        let extends = ranges
+            .last()
+            .is_some_and(|r| r.last.checked_add(1) == Some(part));
+        if total == MAX_WANT_PARTS || (!extends && ranges.len() == MAX_WANT_RANGES) {
+            if let Ok(want) = Want::new(target, std::mem::take(&mut ranges)) {
+                out.push(want);
+            }
+            total = 0;
+        }
+        match ranges.last_mut() {
+            Some(range) if range.last.checked_add(1) == Some(part) => range.last = part,
+            _ => ranges.push(PartRange::single(part)),
+        }
+        total += 1;
+    }
+    if let Ok(want) = Want::new(target, ranges) {
+        out.push(want);
+    }
+    out
+}
+
 /// A copy of a cached part as this node sends it on: `hop_count` one
 /// higher, held below the forwarding limit.
 fn relayed_copy(bytes: &Bytes) -> Bytes {
@@ -928,6 +1071,8 @@ impl CapabilityParts {
                 repairs: HashMap::new(),
                 ask_buckets: HashMap::new(),
                 activity: HashMap::new(),
+                pulls: HashMap::new(),
+                waiters: HashMap::new(),
                 parts_origins: HashMap::new(),
                 direct_origins: HashSet::new(),
                 owners: HashMap::new(),
@@ -973,6 +1118,7 @@ impl CapabilityParts {
         stats.eras_started = emitted.eras_started;
         stats.revisions_emitted = emitted.revisions_emitted;
         stats.refreshes_emitted = emitted.refreshes_emitted;
+        stats.parts_renewed = emitted.parts_renewed;
         stats
     }
 
@@ -1142,6 +1288,7 @@ impl CapabilityParts {
         let inner = &mut *guard;
         inner.dedup.insert(PartKey::of(origin, &header, refresh));
         let verdict = inner.receiver.receive(from, origin, part, now);
+        let mut pass_on = Vec::new();
         // What the part may claim to live, held to the receiver's maximum
         // TTL, as the receiver holds it.
         let expiry = inner.receiver.profile().clamp_expiry(header.expiry, now);
@@ -1159,23 +1306,26 @@ impl CapabilityParts {
             if header.hop_count == 0 && from == origin {
                 inner.direct_origins.insert(origin);
             }
-            if !refresh {
-                let peers = inner
-                    .deliverers
-                    .entry((stream, header.era, header.revision))
-                    .or_default();
-                if !peers.contains(&from) && peers.len() < MAX_DELIVERERS {
-                    peers.push(from);
-                }
+            // A refresh's deliverer is a source too (review after v0.48):
+            // a late attacher that heard only the refresh — its peer
+            // withholds expired parts — still has a peer to ask.
+            let peers = inner
+                .deliverers
+                .entry((stream, header.era, header.revision))
+                .or_default();
+            if !peers.contains(&from) && peers.len() < MAX_DELIVERERS {
+                peers.push(from);
             }
             if header.scope == 0 {
                 let held = inner.parts_origins.entry(origin).or_insert(0);
                 *held = (*held).max(expiry);
             }
-            if inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era) {
-                inner
+            if inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era)
+                && inner
                     .cache
-                    .insert(stream, &header, expiry, refresh, part.bytes(), tenant);
+                    .insert(stream, &header, expiry, refresh, part.bytes(), tenant)
+            {
+                pass_on = inner.pass_on(stream, &header, part.bytes(), from, now);
             }
             // The receiver emits no event for a refresh: the store's
             // entries are extended here, or the union would expire at its
@@ -1190,24 +1340,45 @@ impl CapabilityParts {
                 store_changed = true;
             }
         }
+        // A copy of a part this node holds, expiring later than the one
+        // cached (an origin's renewal, fetched for a peer that wanted it):
+        // the receiver has nothing to learn from it, but the cache keeps
+        // it and passes it on. It is not forwarded.
+        if verdict == PartVerdict::Duplicate
+            && !refresh
+            && inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era)
+            && inner
+                .cache
+                .insert(stream, &header, expiry, false, part.bytes(), tenant)
+        {
+            inner.stats.cache_parts_renewed += 1;
+            pass_on = inner.pass_on(stream, &header, part.bytes(), from, now);
+        }
         let events = inner.receiver.take_events();
         store_changed |= inner.apply_events(events, Some(entity), floors);
         Ingest {
             verdict,
             forward: taken,
             store_changed,
+            pass_on,
         }
     }
 
     /// Answer `want` from peer `from` out of the relay part cache, under
-    /// the peer's serve budget (§7).
+    /// the peer's serve budget (§7). Cached parts past their signed
+    /// expiry are not sent (review after v0.48): with none unexpired the
+    /// answer is `NotHeld`, so the asker moves to its next source, and
+    /// the second value asks this node's own source for unexpired copies
+    /// (`has_session` says who can be asked), which are passed on to
+    /// `from` as they arrive ([`PULL_WAIT_MS`]).
     pub(super) fn serve(
         &self,
         from: u64,
         want: &Want,
         now: Now,
         may_reach: &dyn Fn(&Tenant) -> bool,
-    ) -> Served {
+        has_session: &dyn Fn(u64) -> bool,
+    ) -> (Served, Vec<(u64, Want)>) {
         // This node's own parts come from its emitter, verbatim (hop 0:
         // the asker is a session peer of the origin); the relay cache
         // never holds them.
@@ -1224,6 +1395,7 @@ impl CapabilityParts {
             scope: want.target.scope,
         };
         let is_own = own.is_some();
+        let mut pulls = Vec::new();
         let found = match own {
             Some(found) => found,
             None => {
@@ -1232,10 +1404,30 @@ impl CapabilityParts {
                     .streams
                     .get(&stream)
                     .is_none_or(|held| may_reach(&held.tenant));
-                if reachable {
-                    inner.cache.lookup(want)
+                let looked = if reachable {
+                    inner.cache.lookup(want, now.unix_ms / 1_000)
                 } else {
                     Err((0, 0))
+                };
+                match looked {
+                    Ok(found) => {
+                        if !found.expired.is_empty() {
+                            inner.stats.cache_parts_expired += found.expired.len() as u64;
+                            let key = (stream, want.target.era, want.target.revision);
+                            pulls = inner.pull(key, from, now, has_session);
+                        }
+                        if found.fresh.is_empty() {
+                            let held = inner
+                                .cache
+                                .streams
+                                .get(&stream)
+                                .map_or((0, 0), |held| (held.era, held.highest_revision()));
+                            Err(held)
+                        } else {
+                            Ok(found.fresh)
+                        }
+                    }
+                    Err(held) => Err(held),
                 }
             }
         };
@@ -1261,23 +1453,25 @@ impl CapabilityParts {
                 if is_own {
                     inner.stats.own_parts_served += out.len() as u64;
                 }
-                if out.is_empty() {
+                let served = if out.is_empty() {
                     Served::Nothing
                 } else {
                     Served::Parts(out)
-                }
+                };
+                (served, pulls)
             }
             Err((held_era, held_revision)) => {
                 if !bucket.take(rate, now.mono_ms) {
                     inner.stats.serve_over_budget += 1;
-                    return Served::Nothing;
+                    return (Served::Nothing, pulls);
                 }
                 inner.stats.not_held_sent += 1;
-                Served::NotHeld(NotHeld {
+                let not_held = Served::NotHeld(NotHeld {
                     target: want.target,
                     held_era,
                     held_revision,
-                })
+                });
+                (not_held, pulls)
             }
         }
     }
@@ -1309,22 +1503,33 @@ impl CapabilityParts {
     }
 
     /// The cached parts to replay to newly attached `peer` (see
-    /// [`PartCache::replay`]), hop count bumped.
+    /// [`PartCache::replay`]), hop count bumped, and the `Want`s that
+    /// fetch unexpired copies of the cached parts that have expired
+    /// (review after v0.48), passed on to `peer` as they arrive
+    /// ([`PULL_WAIT_MS`]). A peer that predates this fix never asks a
+    /// peer that delivered it only a refresh, so a late attacher is sent
+    /// the copies, not left to ask for them.
     pub(super) fn replay_for(
         &self,
         peer: u64,
         beacons_only: bool,
         may_reach: &dyn Fn(&Tenant) -> bool,
-    ) -> Vec<Bytes> {
-        let mut inner = self.inner.lock();
-        let parts: Vec<Bytes> = inner
-            .cache
-            .replay(peer, beacons_only, may_reach)
-            .iter()
-            .map(relayed_copy)
-            .collect();
+        has_session: &dyn Fn(u64) -> bool,
+    ) -> (Vec<Bytes>, Vec<(u64, Want)>) {
+        let now = self.now();
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        let (parts, expired) =
+            inner
+                .cache
+                .replay(peer, beacons_only, may_reach, now.unix_ms / 1_000);
+        let parts: Vec<Bytes> = parts.iter().map(relayed_copy).collect();
         inner.stats.parts_replayed += parts.len() as u64;
-        parts
+        let mut pulls = Vec::new();
+        for key in expired {
+            pulls.extend(inner.pull(key, peer, now, has_session));
+        }
+        (parts, pulls)
     }
 
     /// One housekeeping pass at `now`: the receiver's windows and
@@ -1405,6 +1610,13 @@ impl CapabilityParts {
         let current = |key: &RevisionKey| live.get(&key.0) == Some(&key.1);
         inner.deliverers.retain(|key, _| current(key));
         inner.activity.retain(|stream, _| live.contains_key(stream));
+        inner
+            .pulls
+            .retain(|key, at| current(key) && mono.saturating_sub(*at) < PULL_WAIT_MS);
+        inner.waiters.retain(|key, peers| {
+            peers.retain(|(_, until)| *until > mono);
+            current(key) && !peers.is_empty()
+        });
         out
     }
 }
@@ -1530,6 +1742,139 @@ impl Inner {
     }
 
     /// The repair client (§7): which `Want`s to send now, to whom.
+    /// `waiter` wanted parts of revision `key` that the relay cache holds
+    /// only past their signed expiry (review after v0.48): pass it the
+    /// unexpired copies as they arrive, and — at most once per
+    /// [`PULL_INTERVAL_MS`] — ask this node's own source for every
+    /// expired part of the revision. The source is chosen as the repair
+    /// client chooses one (§7: a peer that delivered parts of the
+    /// revision, then of its era, then the origin if it is a session
+    /// peer), never `waiter`, under the same per-source ask budget. A
+    /// source whose cache has expired too does the same in turn, so the
+    /// copies come down a chain of relays hop by hop. Returns the `Want`s
+    /// to send.
+    fn pull(
+        &mut self,
+        key: RevisionKey,
+        waiter: u64,
+        now: Now,
+        has_session: &dyn Fn(u64) -> bool,
+    ) -> Vec<(u64, Want)> {
+        let until = now.mono_ms.saturating_add(PULL_WAIT_MS);
+        let waiters = self.waiters.entry(key).or_default();
+        if let Some(slot) = waiters.iter_mut().find(|(peer, _)| *peer == waiter) {
+            slot.1 = until;
+        } else if waiters.len() < MAX_PULL_WAITERS {
+            waiters.push((waiter, until));
+        }
+        if self
+            .pulls
+            .get(&key)
+            .is_some_and(|at| now.mono_ms.saturating_sub(*at) < PULL_INTERVAL_MS)
+        {
+            return Vec::new();
+        }
+        let (stream, era, revision) = key;
+        let expired = self
+            .cache
+            .expired_parts(stream, era, revision, now.unix_ms / 1_000);
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        let mut sources: Vec<u64> = Vec::new();
+        let mut push = |peer: u64| {
+            if peer != waiter && !sources.contains(&peer) {
+                sources.push(peer);
+            }
+        };
+        if let Some(peers) = self.deliverers.get(&key) {
+            peers.iter().copied().for_each(&mut push);
+        }
+        let mut era_peers: Vec<(&RevisionKey, &Vec<u64>)> = self
+            .deliverers
+            .iter()
+            .filter(|((s, e, _), _)| *s == stream && *e == era)
+            .collect();
+        era_peers.sort_by_key(|(key, _)| key.2);
+        for (_, peers) in era_peers {
+            peers.iter().copied().for_each(&mut push);
+        }
+        if has_session(stream.origin) {
+            push(stream.origin);
+        }
+        let Some(&source) = sources.first() else {
+            return Vec::new();
+        };
+        let bucket = self
+            .ask_buckets
+            .entry(source)
+            .or_insert_with(|| TokenBucket::full(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms));
+        let room = bucket.take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms, expired.len());
+        if room == 0 {
+            return Vec::new();
+        }
+        self.pulls.insert(key, now.mono_ms);
+        let target = RevisionId {
+            origin: stream.origin,
+            scope: stream.scope,
+            era,
+            revision,
+        };
+        let wants = wants_for_parts(target, &expired[..room]);
+        for want in &wants {
+            for range in &want.ranges {
+                for part_number in range.first..=range.last {
+                    // The answers must not be dropped as duplicates of
+                    // the expired copies this node verified once.
+                    self.dedup.forget(&PartKey {
+                        origin: stream.origin,
+                        scope: stream.scope,
+                        era,
+                        revision,
+                        part_number,
+                        refresh_expiry: None,
+                    });
+                }
+            }
+        }
+        self.stats.cache_pulls_sent += wants.len() as u64;
+        wants.into_iter().map(|want| (source, want)).collect()
+    }
+
+    /// The copies of a part just taken into the relay cache for the peers
+    /// waiting on its revision ([`Self::pull`]), never back to `from`,
+    /// each under that peer's serve budget.
+    fn pass_on(
+        &mut self,
+        stream: StreamId,
+        header: &PartHeader,
+        bytes: &[u8],
+        from: u64,
+        now: Now,
+    ) -> Vec<(u64, Bytes)> {
+        let Some(waiters) = self.waiters.get(&(stream, header.era, header.revision)) else {
+            return Vec::new();
+        };
+        let rate = REPAIR_SERVE_BUDGET_PER_SEC;
+        let mut out = Vec::new();
+        for &(peer, until) in waiters {
+            if peer == from || until <= now.mono_ms {
+                continue;
+            }
+            let bucket = self
+                .serve_buckets
+                .entry(peer)
+                .or_insert_with(|| TokenBucket::full(rate, now.mono_ms));
+            if bucket.take(rate, now.mono_ms) {
+                out.push((peer, relayed_copy(&Bytes::copy_from_slice(bytes))));
+            } else {
+                self.stats.serve_over_budget += 1;
+            }
+        }
+        self.stats.renewed_parts_passed_on += out.len() as u64;
+        out
+    }
+
     fn plan_repairs(&mut self, now: Now, has_session: &dyn Fn(u64) -> bool) -> Vec<(u64, Want)> {
         let window = self.receiver.profile().multipart_window_ms;
         let mut out = Vec::new();
@@ -1835,6 +2180,15 @@ impl MeshNode {
         if ingest.store_changed {
             parts.wake();
         }
+        // Unexpired copies for the peers that wanted them (review after
+        // v0.48), one send task per peer.
+        let mut pass_on: HashMap<u64, Vec<Bytes>> = HashMap::new();
+        for (peer, bytes) in ingest.pass_on {
+            pass_on.entry(peer).or_default().push(bytes);
+        }
+        for (peer, copies) in pass_on {
+            Self::send_capability_events(ctx, peer, SUBPROTOCOL_CAPABILITY_PART, copies);
+        }
         // Cut-through (§8): forward the moment it verifies, verbatim but
         // for the hop count, which is outside the signature.
         if ingest.forward && header.hop_count < MAX_CAPABILITY_HOPS - 1 {
@@ -1889,7 +2243,10 @@ impl MeshNode {
                 };
                 #[cfg(not(feature = "webrtc"))]
                 let may_reach = |_: &Tenant| true;
-                let answer = match parts.serve(from_node, &want, now, &may_reach) {
+                let has_session = |node: u64| ctx.peers.contains_key(&node);
+                let (served, pulls) = parts.serve(from_node, &want, now, &may_reach, &has_session);
+                Self::send_pulls(ctx, pulls);
+                let answer = match served {
                     Served::Parts(answer) => (SUBPROTOCOL_CAPABILITY_PART, answer),
                     Served::NotHeld(not_held) => match RepairMessage::NotHeld(not_held).encode() {
                         Ok(bytes) => (SUBPROTOCOL_CAPABILITY_REPAIR, vec![Bytes::from(bytes)]),
@@ -1902,6 +2259,21 @@ impl MeshNode {
             RepairMessage::NotHeld(not_held) => {
                 parts.note_not_held(from_node, &not_held, now);
                 parts.wake();
+            }
+        }
+    }
+
+    /// Send the relay cache's `Want`s for unexpired copies of expired
+    /// cached parts ([`CapabilityParts::serve`]), each to its source.
+    fn send_pulls(ctx: &DispatchCtx, pulls: Vec<(u64, Want)>) {
+        for (peer, want) in pulls {
+            if let Ok(bytes) = RepairMessage::Want(want).encode() {
+                Self::send_capability_events(
+                    ctx,
+                    peer,
+                    SUBPROTOCOL_CAPABILITY_REPAIR,
+                    vec![Bytes::from(bytes)],
+                );
             }
         }
     }
@@ -1949,7 +2321,27 @@ impl MeshNode {
         };
         #[cfg(not(feature = "webrtc"))]
         let may_reach = |_: &Tenant| true;
-        let events = parts.replay_for(peer, !full, &may_reach);
+        let has_session = |node: u64| peers.contains_key(&node);
+        let (events, pulls) = parts.replay_for(peer, !full, &may_reach, &has_session);
+        // The fetches for the cached parts that have expired go first:
+        // their answers are passed on to `peer` as they arrive.
+        for (source, want) in pulls {
+            let Some(recipient) = peers.get(&source).map(|p| PeerRecipient {
+                addr: p.addr(),
+                session: p.session.clone(),
+            }) else {
+                continue;
+            };
+            if let Ok(bytes) = RepairMessage::Want(want).encode() {
+                send_subprotocol_event(
+                    sink,
+                    &recipient,
+                    SUBPROTOCOL_CAPABILITY_REPAIR,
+                    Bytes::from(bytes),
+                )
+                .await;
+            }
+        }
         // This node's own era (slice 5): the session push sent all of it
         // when the session opened, possibly before the peer could take
         // it; one beacon per pass tells the peer the current era and

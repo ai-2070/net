@@ -25,6 +25,18 @@
 //!   carries a refresh when the last extension is more than half a TTL
 //!   old, so a change landing on a keep-alive tick does not leave the
 //!   unchanged entries unextended.
+//! - **Renewal at each keep-alive (review after v0.48).** Every refresh
+//!   also re-signs the era's held parts with its expiry
+//!   ([`renew_part`]), so what the emitter hands out — the whole era to a
+//!   new peer ([`PartEmitter::catch_up`], [`PartEmitter::full_era`]),
+//!   `Want` answers ([`PartEmitter::lookup`]) — is never past its expiry
+//!   while the origin keeps announcing. A receiver refuses an expired part
+//!   before anything else, refreshes notwithstanding, so parts held as
+//!   first signed were useless one TTL into the era. Nothing renewed is
+//!   broadcast: a peer that holds a part drops the renewed copy as a
+//!   duplicate (same `era`, `revision`, `part_number`), so only peers that
+//!   lack a part are ever sent one. A renewed part carries the refresh's
+//!   expiry, so it asserts nothing for longer than the refresh does.
 //! - **Compaction (§6).** A new era instead of another revision when the
 //!   era already has [`COMPACT_AFTER_REVISIONS`] revisions, or when its
 //!   tombstones would exceed a quarter of the live entries. Also when the
@@ -36,7 +48,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    encode_refresh_part, pack_records, EntryKind, EntryRecord, PartError, PartHeader, Want,
+    encode_refresh_part, pack_records, renew_part, EntryKind, EntryRecord, PartError, PartHeader,
+    Want,
 };
 use bytes::Bytes;
 
@@ -95,6 +108,9 @@ pub struct EmitCounters {
     pub revisions_emitted: u64,
     /// Refresh parts emitted.
     pub refreshes_emitted: u64,
+    /// Held parts re-signed with a keep-alive's expiry (also counted in
+    /// `parts_signed`).
+    pub parts_renewed: u64,
 }
 
 #[derive(Debug)]
@@ -108,6 +124,9 @@ struct EraState {
     tombstoned: BTreeSet<Key>,
     /// The signed parts of every revision, indexed by revision.
     revisions: Vec<Vec<Bytes>>,
+    /// The expiry each revision's parts are signed with, indexed by
+    /// revision (all of a revision's parts carry one).
+    signed_until: Vec<u32>,
     /// The latest refresh of the current revision: `(expiry, bytes)`.
     refresh: Option<(u32, Bytes)>,
     /// The expiry every live entry is extended to at least (the era's
@@ -270,6 +289,7 @@ impl PartEmitter {
         };
         state.revision = revision;
         state.revisions.push(parts);
+        state.signed_until.push(expiry);
         state.live = entries
             .iter()
             .map(|e| ((e.kind, e.id.clone()), e.body.clone()))
@@ -311,6 +331,7 @@ impl PartEmitter {
                 .collect(),
             tombstoned: BTreeSet::new(),
             revisions: vec![parts],
+            signed_until: vec![expiry],
             refresh: None,
             covered_expiry: expiry,
             fence: fence.to_vec(),
@@ -331,7 +352,8 @@ impl PartEmitter {
         Ok(Emitted::Refresh)
     }
 
-    /// A refresh of the current revision, valid until `expiry`.
+    /// A refresh of the current revision, valid until `expiry`, and the
+    /// era's held parts renewed to it ([`Self::renew`]).
     fn make_refresh(&mut self, expiry: u32, sign: Signer<'_>) -> Result<(), PartError> {
         let Some(state) = self.state.as_ref() else {
             return Ok(());
@@ -354,6 +376,30 @@ impl PartEmitter {
             state.covered_expiry = state.covered_expiry.max(expiry);
         }
         self.refresh_broadcast = false;
+        self.renew(expiry, sign)
+    }
+
+    /// Re-sign every held part signed with an expiry before `expiry`
+    /// with `expiry` (see the module docs: renewal at each keep-alive).
+    /// Only the held copies change: nothing is queued for a broadcast,
+    /// and no peer's [`SentMark`] moves.
+    fn renew(&mut self, expiry: u32, sign: Signer<'_>) -> Result<(), PartError> {
+        let Some(state) = self.state.as_mut() else {
+            return Ok(());
+        };
+        let mut renewed = 0u64;
+        for (parts, until) in state.revisions.iter_mut().zip(&mut state.signed_until) {
+            if *until >= expiry {
+                continue;
+            }
+            for part in parts.iter_mut() {
+                *part = Bytes::from(renew_part(part, expiry)?.sign_with(sign));
+            }
+            renewed += parts.len() as u64;
+            *until = expiry;
+        }
+        self.counters.parts_signed += renewed;
+        self.counters.parts_renewed += renewed;
         Ok(())
     }
 

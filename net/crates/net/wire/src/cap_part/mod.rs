@@ -40,7 +40,8 @@ pub use emit::{
 };
 pub use header::{
     encode_records_part, encode_records_payload, encode_refresh_part, encode_slice_part,
-    part_hop_count, set_part_hop_count, Part, PartHeader, PartPayload, SliceFraming, UnsignedPart,
+    part_hop_count, renew_part, set_part_hop_count, Part, PartHeader, PartPayload, SliceFraming,
+    UnsignedPart,
 };
 pub use receiver::{
     revision_wants, CapPartReceiver, Entry, KindInterest, MissingRevision, Now, PartVerdict,

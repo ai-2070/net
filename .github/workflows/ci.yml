@@ -1543,7 +1543,10 @@ jobs:
       # change as one diff, compaction without flicker, the keep-alive as
       # one refresh part, a restart's higher era, the origin answering
       # `Want`s for its own parts, a direct late attacher's whole era, the
-      # dual emission to a node that predates parts, and parts off).
+      # dual emission to a node that predates parts, and parts off), plus
+      # the 4 witnesses of the review after v0.48 (parts past their TTL: a
+      # peer attaching to the origin, a part repaired from the origin, a
+      # late attacher behind a relay, a `Want` answered by a relay).
       # The `--test` target is spelled literally for the pin guard.
       - name: Capability announcement parts
         if: ${{ !cancelled() }}
@@ -1560,7 +1563,7 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_entry_parts \
-            --min 19 \
+            --min 23 \
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 
@@ -7802,9 +7805,11 @@ jobs:
           # this command (+11 `cap_parts::tests`, +11 `node::parts_tests`,
           # and the leaf suites added since 498 was set). 531 since the
           # review of PR #1617 (+2 `cap_parts::tests`: the repair client's
-          # paused-flood witnesses; the measured inventory).
-          if [ "$total" -lt 531 ]; then
-            echo "::error::the leaf's native surface ran $total tests, floor is 531 — \
+          # paused-flood witnesses; the measured inventory). 533 since the
+          # review after v0.48 (+2 `node::parts_tests`: a peer announced to,
+          # and a `Want` answered, past the part TTL).
+          if [ "$total" -lt 533 ]; then
+            echo "::error::the leaf's native surface ran $total tests, floor is 533 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi

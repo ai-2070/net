@@ -282,7 +282,7 @@ fn the_relay_cache_answers_a_want_and_names_what_it_holds_otherwise() {
         revision: 0,
     };
     let want = Want::new(target, vec![PartRange::single(1)]).expect("want");
-    match parts.serve(9, &want, at(10), &|_| true) {
+    match parts.serve(9, &want, at(10), &|_| true, &no_session).0 {
         Served::Parts(answer) => {
             assert_eq!(answer.len(), 1);
             let part = Part::decode(&answer[0]).expect("decode");
@@ -299,7 +299,7 @@ fn the_relay_cache_answers_a_want_and_names_what_it_holds_otherwise() {
         vec![PartRange::single(0)],
     )
     .expect("want");
-    match parts.serve(9, &newer, at(11), &|_| true) {
+    match parts.serve(9, &newer, at(11), &|_| true, &no_session).0 {
         Served::NotHeld(not_held) => {
             assert_eq!((not_held.held_era, not_held.held_revision), (era, 0));
         }
@@ -313,7 +313,7 @@ fn the_relay_cache_answers_a_want_and_names_what_it_holds_otherwise() {
         vec![PartRange::single(0)],
     )
     .expect("want");
-    match parts.serve(9, &unknown, at(12), &|_| true) {
+    match parts.serve(9, &unknown, at(12), &|_| true, &no_session).0 {
         Served::NotHeld(not_held) => {
             assert_eq!((not_held.held_era, not_held.held_revision), (0, 0));
         }
@@ -349,17 +349,17 @@ fn the_serve_budget_bounds_what_one_peer_can_draw() {
         vec![PartRange::new(0, 7)],
     )
     .expect("want");
-    let Served::Parts(answer) = parts.serve(9, &want, at(20), &|_| true) else {
+    let Served::Parts(answer) = parts.serve(9, &want, at(20), &|_| true, &no_session).0 else {
         panic!("expected parts");
     };
     assert_eq!(answer.len(), 4, "four tokens a second");
     assert!(matches!(
-        parts.serve(9, &want, at(21), &|_| true),
+        parts.serve(9, &want, at(21), &|_| true, &no_session).0,
         Served::Nothing
     ));
     // Another peer has its own bucket.
     assert!(matches!(
-        parts.serve(10, &want, at(21), &|_| true),
+        parts.serve(10, &want, at(21), &|_| true, &no_session).0,
         Served::Parts(_)
     ));
     assert_eq!(parts.stats().serve_over_budget, 4 + 8 + 4);
@@ -620,7 +620,7 @@ fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own()
     let b_part = records_part(&b, &header(&b, era, 0, 0, 1), &[tool_entry("b")]);
     feed(&parts, b.node_id(), &b_part, at(6));
 
-    let full = parts.replay_for(99, false, &|_| true);
+    let full = parts.replay_for(99, false, &|_| true, &no_session).0;
     assert_eq!(
         full.len(),
         3 + 1 + 1,
@@ -628,9 +628,11 @@ fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own()
     );
     assert!(full.iter().all(|p| p[0] == 1), "replayed as forwards");
     // Never echo a peer's own parts back to it.
-    let to_b = parts.replay_for(b.node_id(), false, &|_| true);
+    let to_b = parts
+        .replay_for(b.node_id(), false, &|_| true, &no_session)
+        .0;
     assert_eq!(to_b.len(), 4);
-    let beacons = parts.replay_for(99, true, &|_| true);
+    let beacons = parts.replay_for(99, true, &|_| true, &no_session).0;
     assert_eq!(beacons.len(), 2);
     let a_beacon = beacons
         .iter()
@@ -639,7 +641,10 @@ fn replay_sends_every_cached_part_or_one_beacon_per_stream_never_the_peers_own()
         .expect("a's beacon");
     assert!(a_beacon.is_refresh(), "the latest refresh is the beacon");
     // A tenant filter that refuses everything sends nothing.
-    assert!(parts.replay_for(99, false, &|_| false).is_empty());
+    assert!(parts
+        .replay_for(99, false, &|_| false, &no_session)
+        .0
+        .is_empty());
 }
 
 /// Slice 8: a repair round asks one source for no more parts than that
@@ -747,8 +752,10 @@ fn a_far_future_expiry_is_held_only_to_the_maximum_ttl() {
 
 /// The review's tick: many incomplete junk streams. The repair client
 /// builds `Want`s for none of them while they are in their quiet period,
-/// nor once they have no source to ask, nor on the ticks after it gave
-/// up — only for a revision that is due, from a source with room.
+/// nor once its source has no room — only for a revision that is due,
+/// from a source with room. The peer that delivered the junk refreshes
+/// is their source (review after v0.48: a refresh's deliverer is asked
+/// too), so the junk costs that peer's serve budget and no more.
 #[test]
 fn the_repair_client_builds_wants_only_for_revisions_that_are_due() {
     let parts = CapabilityParts::new();
@@ -771,17 +778,19 @@ fn the_repair_client_builds_wants_only_for_revisions_that_are_due() {
         "no Want built for a stream in its quiet period"
     );
 
-    // Past the quiet period, with no source: every revision gives up
-    // before any `Want` is built, and stays given up.
-    for t in [600, 650, 700, 2_000] {
-        let pass = parts.housekeeping(at(t), &fold, &no_session, false);
-        assert!(pass.wants.is_empty());
-    }
+    // Past the quiet period, the refreshes' deliverer is asked, within its
+    // serve budget; the next tick builds nothing more.
+    let pass = parts.housekeeping(at(600), &fold, &no_session, false);
+    assert!(pass.wants.iter().all(|(peer, _)| *peer == 7));
+    let asked: usize = pass.wants.iter().map(|(_, want)| want.part_total()).sum();
     assert_eq!(
-        built(&parts),
-        0,
-        "no Want built for a revision with no source"
+        asked, REPAIR_SERVE_BUDGET_PER_SEC as usize,
+        "its budget, no more"
     );
+    let after = built(&parts);
+    let pass = parts.housekeeping(at(601), &fold, &no_session, false);
+    assert!(pass.wants.is_empty());
+    assert_eq!(built(&parts), after, "no Want built without room to ask");
 
     // With the origins as sources, revisions are due and asked for —
     // within each source's serve budget.
@@ -825,10 +834,19 @@ fn a_new_era_keeps_the_tenant_its_stream_was_confined_to() {
     let reaches =
         |tenant: u32| move |held: &Option<u32>| held.is_none_or(|confined| confined == tenant);
     assert!(
-        cache.replay(0, false, &reaches(U)).is_empty(),
+        cache
+            .replay(0, false, &reaches(U), unix_ms() / 1_000)
+            .0
+            .is_empty(),
         "never replayed to another tenant's session"
     );
-    assert_eq!(cache.replay(0, false, &reaches(T)).len(), 1);
+    assert_eq!(
+        cache
+            .replay(0, false, &reaches(T), unix_ms() / 1_000)
+            .0
+            .len(),
+        1
+    );
 
     // A new era delivered where a tenant does resolve takes it.
     let third = header(&kp, era() + 2, 0, 0, 1);
@@ -1148,4 +1166,142 @@ fn the_tail_of_a_revision_whose_flow_stopped_is_asked_for_by_the_window() {
         "the tail asked for at {tail_at} ms, the window after the last arrival is {}",
         1_760 + window
     );
+}
+
+/// Review after v0.48: a relay never sends a cached part past its own
+/// signed expiry — every receiver refuses it before anything else, so it
+/// only spent the asker's verifications and sat in its dedup. With no
+/// unexpired copy the `Want` is answered `NotHeld` (the asker moves to
+/// its next source), and the relay asks its own source for the revision's
+/// expired parts, once per [`PULL_INTERVAL_MS`]; the unexpired copies
+/// replace the cached ones and are passed on to the asker as they arrive.
+/// The replay to a late attacher withholds them likewise and names the
+/// revision to fetch.
+///
+/// Inverses: serve the expired copies (the asker gets three parts it
+/// refuses); no fetch (no `Want` upstream, nothing passed on); keep the
+/// first copy (the renewed one is not cached, and the second `Want` is
+/// `NotHeld` again).
+#[test]
+fn a_relay_withholds_an_expired_cached_part_and_passes_on_an_unexpired_copy() {
+    let kp = EntityKeypair::generate();
+    let origin = kp.node_id();
+    let parts = CapabilityParts::new();
+    let era = era();
+    let tools = ["t0", "t1", "t2"];
+    for (i, tool) in tools.iter().enumerate() {
+        let bytes = records_part(&kp, &header(&kp, era, 0, i as u16, 3), &[tool_entry(tool)]);
+        feed(&parts, origin, &bytes, at(i as u64));
+    }
+    // 400 s on: past the 300 s the parts were signed for.
+    let late = Now {
+        mono_ms: 10_000,
+        unix_ms: unix_ms() + 400_000,
+    };
+    let late_secs = late.unix_ms / 1_000;
+    let target = RevisionId {
+        origin,
+        scope: 0,
+        era,
+        revision: 0,
+    };
+    let want = Want::new(target, vec![PartRange::new(0, 2)]).expect("want");
+    let (served, pulls) = parts.serve(9, &want, late, &|_| true, &no_session);
+    assert!(
+        matches!(served, Served::NotHeld(_)),
+        "no expired part is sent: {served:?}"
+    );
+    assert_eq!(pulls.len(), 1, "one fetch for the revision");
+    let (source, pull) = &pulls[0];
+    assert_eq!(*source, origin, "the peer that delivered the revision");
+    assert_eq!(pull.target, target);
+    assert_eq!(pull.ranges, vec![PartRange::new(0, 2)]);
+    // Within the interval, no second fetch.
+    let again = Now {
+        mono_ms: late.mono_ms + 10,
+        ..late
+    };
+    assert!(parts
+        .serve(9, &want, again, &|_| true, &no_session)
+        .1
+        .is_empty());
+    // The replay withholds the expired parts and names their revision.
+    let stream = StreamId { origin, scope: 0 };
+    let (replayed, expired) = parts
+        .inner
+        .lock()
+        .cache
+        .replay(99, false, &|_| true, late_secs);
+    assert!(replayed.is_empty(), "nothing expired is replayed");
+    assert_eq!(expired, vec![(stream, era, 0)]);
+
+    // The origin's renewed copies: the receiver holds the parts, the
+    // cache takes the later-expiring copy and passes it on to peer 9.
+    let mut renewed_header = header(&kp, era, 0, 0, 3);
+    renewed_header.expiry = (late_secs + 300) as u32;
+    for (i, tool) in tools.iter().enumerate() {
+        let bytes = records_part(
+            &kp,
+            &PartHeader {
+                part_number: i as u16,
+                ..renewed_header
+            },
+            &[tool_entry(tool)],
+        );
+        let ingest = feed(&parts, origin, &bytes, late).expect("admitted: asked for");
+        assert_eq!(ingest.verdict, PartVerdict::Duplicate);
+        assert!(!ingest.forward, "a renewal is not forwarded");
+        assert_eq!(ingest.pass_on.len(), 1, "passed on to the asker");
+        let (peer, copy) = &ingest.pass_on[0];
+        assert_eq!(*peer, 9);
+        let copy = Part::decode(copy).expect("decode");
+        assert_eq!(copy.header.expiry, renewed_header.expiry);
+        assert_eq!(copy.header.hop_count, 1);
+    }
+    match parts.serve(9, &want, late, &|_| true, &no_session) {
+        (Served::Parts(answer), pulls) => {
+            assert_eq!(answer.len(), 3);
+            assert!(pulls.is_empty());
+        }
+        other => panic!("expected the renewed parts, got {other:?}"),
+    }
+    let stats = parts.stats();
+    assert_eq!(stats.cache_parts_expired, 6, "{stats:?}");
+    assert_eq!(stats.cache_pulls_sent, 1);
+    assert_eq!(stats.cache_parts_renewed, 3);
+    assert_eq!(stats.renewed_parts_passed_on, 3);
+    assert_eq!(stats.not_held_sent, 2);
+}
+
+/// Review after v0.48: the peer that delivered a refresh is a repair
+/// source. A late attacher whose peer withholds expired parts hears only
+/// the refresh; before, it then had no peer to ask (the sources were the
+/// peers that delivered data parts, and the origin only if a session
+/// peer) and stayed incomplete.
+///
+/// Inverse: record deliverers for data parts only — no `Want`.
+#[test]
+fn the_peer_that_delivered_only_a_refresh_is_asked_for_the_era() {
+    let kp = EntityKeypair::generate();
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let era = era();
+    feed(
+        &parts,
+        7,
+        &refresh_part(
+            &kp,
+            &PartHeader {
+                hop_count: 1,
+                ..header(&kp, era, 0, 0, 3)
+            },
+        ),
+        at(1_000),
+    );
+    let wants = parts
+        .housekeeping(at(1_600), &fold, &no_session, false)
+        .wants;
+    assert_eq!(wants.len(), 1, "{wants:?}");
+    assert_eq!(wants[0].0, 7);
+    assert_eq!(wants[0].1.ranges, vec![PartRange::new(0, 2)]);
 }
