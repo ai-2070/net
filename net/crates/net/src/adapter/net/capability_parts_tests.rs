@@ -1028,3 +1028,124 @@ fn a_split_round_whose_rest_arrived_meanwhile_asks_again_for_what_is_missing() {
         scope: 0
     }));
 }
+
+// ─────── review of #1617: a paused flood is not asked for again ───────
+
+/// Part `n` of a 301-part revision 0.
+fn part_of_301(kp: &EntityKeypair, era: u64, n: u16) -> Vec<u8> {
+    let entry = if n == 0 {
+        node_entry()
+    } else {
+        tool_entry(&format!("t{n}"))
+    };
+    records_part(kp, &header(kp, era, 0, n, 301), &[entry])
+}
+
+/// Revision 0 of 301 parts whose flood paused after part 19: parts
+/// `0..=19` but part 7 arrive from peer 11, one every 40 ms from 1,000 ms
+/// (the last at 1,760 ms). Returns the origin's key and the era.
+fn a_paused_flood(parts: &CapabilityParts) -> (EntityKeypair, u64) {
+    let kp = EntityKeypair::generate();
+    let era = era();
+    for n in (0..20u16).filter(|n| *n != 7) {
+        let t = 1_000 + 40 * u64::from(n);
+        feed(parts, 11, &part_of_301(&kp, era, n), at(t)).expect("admitted");
+    }
+    (kp, era)
+}
+
+/// The soak's over-request (PR #1617's CI run 49664310431: 2,715 parts
+/// asked for and 1,993 served against 367 lost): a node whose flood
+/// paused for seconds behind a busy relay asked, 500 ms into the pause,
+/// for the whole rest of the revision, and the flood then delivered
+/// nearly all of it anyway.
+///
+/// The parts missing are overdue only once the stream has been quiet as
+/// long as they would take at the rate the revision has been arriving:
+/// part 7, a hole below the highest arrival, after the 500 ms quiet
+/// period; the 281 parts past part 19 not while their flood may still be
+/// on time. When the flood resumes, nothing past part 19 was ever asked
+/// for.
+///
+/// Inverse: the first round, at 2,260 ms, names part 7 and the tail
+/// `20..` up to the source's serve budget.
+#[test]
+fn a_revision_whose_flood_paused_is_asked_for_its_holes_not_its_tail() {
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let (kp, era) = a_paused_flood(&parts);
+    let hole = PartRange::single(7);
+    assert!(parts
+        .housekeeping(at(2_200), &fold, &no_session, false)
+        .wants
+        .is_empty());
+    let first = parts
+        .housekeeping(at(2_260), &fold, &no_session, false)
+        .wants;
+    let asked: Vec<(u64, Vec<PartRange>)> = first
+        .iter()
+        .map(|(peer, want)| (*peer, want.ranges.clone()))
+        .collect();
+    assert_eq!(asked, vec![(11, vec![hole])], "the hole alone");
+    // The pause lasts: still nothing past the highest arrival is asked
+    // for while the rest would be on time at the revision's rate.
+    let mut t = 2_300;
+    while t < 4_000 {
+        for (_, want) in parts.housekeeping(at(t), &fold, &no_session, false).wants {
+            assert!(
+                want.ranges.iter().all(|r| r.last < 20),
+                "the tail asked for at {t} ms: {want:?}"
+            );
+        }
+        t += 50;
+    }
+    // The flood resumes and the hole's answer lands: complete, with only
+    // the hole ever asked for.
+    for n in (7..301u16).filter(|n| *n == 7 || *n >= 20) {
+        feed(&parts, 11, &part_of_301(&kp, era, n), at(4_000)).expect("admitted");
+    }
+    assert!(parts.inner.lock().receiver.is_complete(StreamId {
+        origin: kp.node_id(),
+        scope: 0
+    }));
+    let requested = parts.stats().want_parts_requested;
+    assert!(
+        requested <= 2,
+        "the hole, and at most its one retry: {requested}"
+    );
+}
+
+/// The other half of the over-request fix: a tail that was lost (the
+/// flow stopped for good, no part past 19 will come) is still repaired —
+/// once the stream has been quiet for the multipart window, and at once
+/// then, not after the back-off of the rounds that asked for the hole or
+/// a slow retry.
+///
+/// Inverse (no fresh round for parts no round asked for): the tail waits
+/// out the back-off of the hole's rounds, gives up with them past the
+/// window, and is first asked for by the slow retry, at 14,300 ms.
+#[test]
+fn the_tail_of_a_revision_whose_flow_stopped_is_asked_for_by_the_window() {
+    let parts = CapabilityParts::new();
+    let fold = new_fold();
+    let window = parts.inner.lock().receiver.profile().multipart_window_ms;
+    a_paused_flood(&parts);
+    let mut tail_at = None;
+    let mut t = 1_800;
+    while t <= 60_000 && tail_at.is_none() {
+        let wants = parts.housekeeping(at(t), &fold, &no_session, false).wants;
+        if wants
+            .iter()
+            .any(|(_, w)| w.ranges.iter().any(|r| r.last >= 20))
+        {
+            tail_at = Some(t);
+        }
+        t += 50;
+    }
+    let tail_at = tail_at.expect("the tail is asked for");
+    assert!(
+        (1_760 + window..1_760 + window + 50).contains(&tail_at),
+        "the tail asked for at {tail_at} ms, the window after the last arrival is {}",
+        1_760 + window
+    );
+}

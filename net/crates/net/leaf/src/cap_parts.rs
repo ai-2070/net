@@ -32,8 +32,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use net_wire::cap_part::{
-    CapPartReceiver, EmitEntry, Entry, EntryKind, Now, Part, PartRange, PartVerdict, ReceiverEvent,
-    ReceiverProfile, StreamId, Want, MAX_ENTRY_ID_LEN,
+    revision_wants, CapPartReceiver, EmitEntry, Entry, EntryKind, MissingRevision, Now, Part,
+    PartRange, PartVerdict, ReceiverEvent, ReceiverProfile, StreamId, Want, MAX_ENTRY_ID_LEN,
 };
 use serde_json::{Map, Value};
 
@@ -107,8 +107,10 @@ pub const PART_VERIFY_BUDGET_PER_SEC: u64 = 64;
 /// default). A `NotHeld` costs one token too.
 pub const REPAIR_SERVE_BUDGET_PER_SEC: u64 = 256;
 
-/// How long a stream must be quiet before the repair client asks for
-/// what it is missing (§7).
+/// How long a stream must be quiet, at least, before the repair client
+/// asks for what it is missing (§7). A revision missing more than its
+/// pace would deliver in that time waits longer, up to
+/// [`MULTIPART_WINDOW_MS`] ([`MissingRevision::overdue`]).
 pub const REPAIR_QUIET_MS: u64 = 500;
 
 /// The most `Want`s one stream sends per repair round. A round asks
@@ -672,6 +674,11 @@ struct Repair {
     /// When the next ask may go.
     next_ask_ms: u64,
     attempts: u32,
+    /// The furthest `(revision, part)` overdue when a round of this run
+    /// asked: a part past it that becomes overdue later (the tail of a
+    /// revision whose flow paused) starts a fresh run of rounds, since no
+    /// round has asked for it.
+    reach: Option<(u32, u16)>,
 }
 
 /// Counters of the parts path, all monotonic.
@@ -827,11 +834,13 @@ impl PartsStore {
                 first_ask_ms: None,
                 next_ask_ms: 0,
                 attempts: 0,
+                reach: None,
             });
             repair.peer = peer;
             repair.activity_ms = now.mono_ms;
             repair.first_ask_ms = None;
             repair.attempts = 0;
+            repair.reach = None;
         }
         self.drain(changes);
         Some(verdict)
@@ -943,10 +952,17 @@ impl PartsStore {
     }
 
     /// The repair client (§7): for every stream quiet for
-    /// [`REPAIR_QUIET_MS`] with parts missing, `Want`s for them, to the
+    /// [`REPAIR_QUIET_MS`] with parts overdue, `Want`s for them, to the
     /// peer that delivered its latest part. Rounds back off 1 s, 2 s,
     /// 4 s … and stop once [`MULTIPART_WINDOW_MS`] has passed since the
-    /// first; the stream's next part or refresh starts over.
+    /// first; the stream's next part or refresh starts over, and so do
+    /// parts no round has asked for becoming overdue.
+    ///
+    /// A missing part is overdue once the stream has been quiet as long as
+    /// the parts missing would take at the pace their revision flowed at
+    /// ([`MissingRevision::overdue`], review of PR #1617): a revision whose
+    /// flood paused is asked for its holes, not for the tail that may
+    /// still be on its way.
     ///
     /// `room(peer)` is how many parts this leaf can verify from `peer`
     /// right now (its verification bucket's tokens): a round asks one
@@ -963,9 +979,33 @@ impl PartsStore {
         let mut out = Vec::new();
         let mut asked: BTreeMap<u64, usize> = BTreeMap::new();
         for (origin, repair) in &mut self.repair {
-            if now_ms < repair.activity_ms.saturating_add(REPAIR_QUIET_MS)
-                || now_ms < repair.next_ask_ms
-            {
+            if now_ms < repair.activity_ms.saturating_add(REPAIR_QUIET_MS) {
+                continue;
+            }
+            let stream = stream(*origin);
+            let overdue: Vec<MissingRevision> = self
+                .receiver
+                .missing(stream)
+                .into_iter()
+                .filter_map(|missing| {
+                    let from = missing.last_arrival_ms.unwrap_or(0).max(repair.activity_ms);
+                    missing.overdue(
+                        now_ms.saturating_sub(from),
+                        REPAIR_QUIET_MS,
+                        MULTIPART_WINDOW_MS,
+                    )
+                })
+                .collect();
+            let reach = overdue
+                .iter()
+                .filter_map(|m| m.ranges.last().map(|r| (m.revision, r.last)))
+                .max();
+            if reach > repair.reach {
+                repair.first_ask_ms = None;
+                repair.next_ask_ms = 0;
+                repair.attempts = 0;
+            }
+            if now_ms < repair.next_ask_ms {
                 continue;
             }
             if let Some(first) = repair.first_ask_ms {
@@ -973,7 +1013,10 @@ impl PartsStore {
                     continue;
                 }
             }
-            let wants = self.receiver.wants(stream(*origin));
+            let wants: Vec<Want> = overdue
+                .iter()
+                .flat_map(|missing| revision_wants(stream, missing))
+                .collect();
             if wants.is_empty() {
                 continue;
             }
@@ -986,6 +1029,7 @@ impl PartsStore {
             repair.first_ask_ms.get_or_insert(now_ms);
             repair.next_ask_ms = now_ms.saturating_add(1_000u64 << repair.attempts.min(16));
             repair.attempts = repair.attempts.saturating_add(1);
+            repair.reach = repair.reach.max(reach);
             for want in wants {
                 *used += want.part_total();
                 self.counters.wants_sent += 1;

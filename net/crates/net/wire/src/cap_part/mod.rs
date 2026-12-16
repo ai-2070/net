@@ -44,7 +44,7 @@ pub use header::{
 };
 pub use receiver::{
     revision_wants, CapPartReceiver, Entry, KindInterest, MissingRevision, Now, PartVerdict,
-    ReceiverCounters, ReceiverEvent, ReceiverProfile, RemovalReason, StreamId,
+    ReceiverCounters, ReceiverEvent, ReceiverProfile, RemovalReason, StreamId, FLOW_PAUSE_MS,
 };
 pub use record::{
     decode_records, pack_records, EntryKey, EntryKind, EntryRecord, PackedPart, ENTRY_KEY_DOMAIN,
