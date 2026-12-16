@@ -1303,6 +1303,8 @@ Commits on `announce-parts-org`, after the design (`3ae0386dd`, amended for the 
 - `234a5f371` `feat(discovery): capability parts slice 11 — the org plane: owner sets on sealed parts`
 - `fb40354f1` `test(discovery): capability parts slice 11 — org-scoped parts over real UDP, pinned in CI`
 - `1bea1f971` `feat(leaf): capability parts slice 11 — a bare org-scope part is ignored before verification`
+- `7e8fc48c5` `docs(plans): capability parts slice 11 — as landed, with the witnesses' mutations` (this record)
+- `e943632fe` `fix(discovery): capability parts slice 11 — pre-push: a Sealer alias and a resolvable doc link`
 
 As landed, with the decisions taken as recommended (S11-1 to S11-6 stay open for the owner) and the deviations:
 
