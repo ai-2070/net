@@ -135,9 +135,8 @@ fn a_reflood_carries_parts_a_member_that_missed_the_era_can_still_take() {
     let sync = |version: u64, now_ms: u64| -> Emitted {
         let signer = kp.clone();
         let sign = move |m: &[u8]| signer.sign(m).to_bytes();
-        let seal = |part: &[u8], _: u32, _: u64| -> Option<Bytes> {
-            Some(Bytes::copy_from_slice(part))
-        };
+        let seal =
+            |part: &[u8], _: u32, _: u64| -> Option<Bytes> { Some(Bytes::copy_from_slice(part)) };
         org.sync_own(
             kp.entity_id().0,
             kp.node_id(),
