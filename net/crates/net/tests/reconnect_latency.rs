@@ -1,0 +1,774 @@
+//! Reconnect latency, measured against the physical floor.
+//!
+//! `docs/internal/plans/RECONNECTION_LATENCY_PLAN.md`, slice 0. A node B
+//! is *reconnected* at a peer when that peer's capability view holds B's
+//! current set and a call from the peer to a capability B serves executes
+//! at B. Every scenario here measures that time from the event (B's new
+//! process is up, the path is back, B's address moved) and asserts the
+//! bound the code achieves today. Later slices tighten each bound toward
+//! the floor: `d` (one-way delay) for the view, `R` (round trip) for the
+//! first call.
+//!
+//! # Topology
+//!
+//! Nodes never talk to each other directly. Every link runs through a
+//! [`Link`]: an in-test UDP proxy that holds one socket facing each end
+//! and forwards every datagram after a fixed one-way delay. That gives
+//! the test a real, known `d` on loopback without touching production
+//! code, and it lets a scenario restart a node on a new port (retarget
+//! the proxy), cut a link (drop everything), or move a node's apparent
+//! address the way a NAT rebind does (rebind the proxy socket the far
+//! side sees it on).
+//!
+//! # Timers
+//!
+//! Every timer is its production default divided by [`SCALE`], so the
+//! *ratios* between the gates match a real deployment and a scenario
+//! that costs `150 s` at defaults costs `3 s` here. The handshake
+//! attempt timeout is the exception: it stays at 1 s so a loaded CI
+//! runner does not turn a slow handshake into a spurious failure.
+//!
+//! Each test prints one `[reconnect]` line with its measurements; run
+//! with `--no-capture` to see them.
+
+#![cfg(all(feature = "net", feature = "cortex"))]
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use net::adapter::net::behavior::capability::CapabilitySet;
+use net::adapter::net::cortex::{
+    RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
+};
+use net::adapter::net::mesh_rpc::CallOptions;
+use net::adapter::net::{
+    EntityKeypair, MeshNode, MeshNodeConfig, NoiseStaticKey, SocketBufferConfig,
+};
+use net::adapter::Adapter;
+use parking_lot::Mutex;
+use tokio::net::UdpSocket;
+use tokio::task::JoinHandle;
+
+const PSK: [u8; 32] = [0x52u8; 32];
+
+/// Production defaults divided by this. See the module docs.
+const SCALE: u32 = 50;
+
+/// One-way delay each [`Link`] adds. The floor for a view is one of
+/// these per hop; for a call, two.
+const ONE_WAY: Duration = Duration::from_millis(10);
+
+/// While timing the first successful call, a new attempt starts this
+/// often. It is the resolution of every call measurement below.
+const PROBE_EVERY: Duration = Duration::from_millis(20);
+
+/// Each attempt's own deadline. Long enough for a first call's setup
+/// round trips across two delayed hops; short enough that attempts
+/// stuck on a dead session stay well under `max_in_flight_per_target`.
+const PROBE_CALL_DEADLINE: Duration = Duration::from_millis(600);
+
+// ─────────────────────────────────────────────────────────────────────
+// The delay proxy
+// ─────────────────────────────────────────────────────────────────────
+
+/// A bidirectional UDP link between two nodes, `A` and `B`, with a fixed
+/// one-way delay.
+///
+/// `A` reaches `B` at [`Link::b_as_seen_by_a`] and `B` reaches `A` at
+/// [`Link::a_as_seen_by_b`]. Each is a proxy socket: a datagram arriving
+/// on one face leaves from the other face after [`ONE_WAY`], aimed at
+/// the far node's real address.
+struct Link {
+    state: Arc<LinkState>,
+    pumps: Mutex<[Option<JoinHandle<()>>; 2]>,
+}
+
+struct LinkState {
+    delay: Duration,
+    /// `[face A talks to, face B talks to]`.
+    faces: Mutex<[Arc<UdpSocket>; 2]>,
+    /// `[A's real address, B's real address]`.
+    targets: Mutex<[SocketAddr; 2]>,
+    /// While set, every datagram in both directions is dropped.
+    cut: AtomicBool,
+}
+
+impl Link {
+    async fn new(a_real: SocketAddr, b_real: SocketAddr) -> Arc<Self> {
+        let face_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let face_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let state = Arc::new(LinkState {
+            delay: ONE_WAY,
+            faces: Mutex::new([face_a.clone(), face_b.clone()]),
+            targets: Mutex::new([a_real, b_real]),
+            cut: AtomicBool::new(false),
+        });
+        let link = Arc::new(Self {
+            state: state.clone(),
+            pumps: Mutex::new([None, None]),
+        });
+        // Datagrams A sends arrive on face 0 and leave from face 1 to B.
+        link.spawn_pump(0, face_a);
+        link.spawn_pump(1, face_b);
+        link
+    }
+
+    /// Run the pump that reads `face` (index `from`) and forwards to the
+    /// other end.
+    fn spawn_pump(&self, from: usize, face: Arc<UdpSocket>) {
+        let state = self.state.clone();
+        let to = 1 - from;
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                // On Windows a send that met a closed port (a node that
+                // just shut down, say) surfaces as `WSAECONNRESET` on the
+                // NEXT receive. That is not this socket failing: keep
+                // reading. A pump stops only when it is aborted.
+                let Ok((n, _src)) = face.recv_from(&mut buf).await else {
+                    continue;
+                };
+                if state.cut.load(Ordering::Acquire) {
+                    continue;
+                }
+                let datagram = buf[..n].to_vec();
+                let out = state.faces.lock()[to].clone();
+                let dest = state.targets.lock()[to];
+                let delay = state.delay;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = out.send_to(&datagram, dest).await;
+                });
+            }
+        });
+        if let Some(old) = self.pumps.lock()[from].replace(handle) {
+            old.abort();
+        }
+    }
+
+    /// Where `A` sends to reach `B`.
+    fn b_as_seen_by_a(&self) -> SocketAddr {
+        self.state.faces.lock()[0].local_addr().unwrap()
+    }
+
+    /// Where `B` sends to reach `A`.
+    fn a_as_seen_by_b(&self) -> SocketAddr {
+        self.state.faces.lock()[1].local_addr().unwrap()
+    }
+
+    /// `B` restarted on a new socket: deliver to its new address.
+    fn retarget_b(&self, b_real: SocketAddr) {
+        self.state.targets.lock()[1] = b_real;
+    }
+
+    fn cut(&self) {
+        self.state.cut.store(true, Ordering::Release);
+    }
+
+    fn heal(&self) {
+        self.state.cut.store(false, Ordering::Release);
+    }
+
+    /// `B`'s NAT mapping moved: `A` now sees `B`'s datagrams from a new
+    /// source port, and whatever `A` sends to the old one is lost, which
+    /// is exactly what a rebind looks like from the far side.
+    async fn rebind_b(&self) {
+        let fresh = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        self.state.faces.lock()[0] = fresh.clone();
+        // Replacing the pump aborts the one reading the old socket, and
+        // dropping its last handle closes that socket.
+        self.spawn_pump(0, fresh);
+    }
+}
+
+// No `Drop` that stops the pumps: a scenario that destructures its
+// fixture with `..` would silently cut every link it did not name, and
+// both ends would then (correctly) fail each other. The pumps end with
+// the test's runtime.
+
+// ─────────────────────────────────────────────────────────────────────
+// Nodes
+// ─────────────────────────────────────────────────────────────────────
+
+/// What a node keeps across a restart: its entity and its Noise key.
+#[derive(Clone)]
+struct Ident {
+    entity: EntityKeypair,
+    noise: [u8; 32],
+}
+
+impl Ident {
+    fn generate() -> Self {
+        // Any 32 random bytes make a Noise private key; borrow the
+        // entity generator's randomness rather than adding a dependency.
+        let noise = *EntityKeypair::generate().secret_bytes();
+        Self {
+            entity: EntityKeypair::generate(),
+            noise,
+        }
+    }
+}
+
+fn scaled(default: Duration) -> Duration {
+    default / SCALE
+}
+
+fn config(ident: &Ident) -> MeshNodeConfig {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut cfg = MeshNodeConfig::new(addr, PSK)
+        .with_heartbeat_interval(scaled(Duration::from_secs(5)))
+        .with_session_timeout(scaled(Duration::from_secs(30)))
+        .with_handshake(3, Duration::from_secs(1))
+        .with_min_announce_interval(scaled(Duration::from_secs(10)))
+        .with_capability_reannounce_interval(scaled(Duration::from_secs(150)))
+        // A direct upgrade would route around the delay proxy.
+        .with_auto_direct_upgrade(false)
+        .with_static_key(NoiseStaticKey::from_private(ident.noise));
+    cfg.socket_buffers = SocketBufferConfig {
+        send_buffer_size: 256 * 1024,
+        recv_buffer_size: 256 * 1024,
+    };
+    cfg
+}
+
+async fn build(
+    ident: &Ident,
+    tweak: impl FnOnce(MeshNodeConfig) -> MeshNodeConfig,
+) -> Arc<MeshNode> {
+    Arc::new(
+        MeshNode::new(ident.entity.clone(), tweak(config(ident)))
+            .await
+            .expect("MeshNode::new"),
+    )
+}
+
+/// `a` dials `b` through `link` with the direct protocol (both not yet
+/// started), then both start.
+async fn pair(a: &Arc<MeshNode>, b: &Arc<MeshNode>, link: &Link) {
+    let a_id = a.node_id();
+    let b_clone = b.clone();
+    let accept = tokio::spawn(async move { b_clone.accept(a_id).await });
+    a.connect(link.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("connect");
+    accept.await.expect("accept task").expect("accept");
+    a.start();
+    b.start();
+}
+
+/// `newcomer` joins `running`, which has already started (so it can no
+/// longer `accept`), through `link` with the routed protocol.
+async fn join_running(newcomer: &Arc<MeshNode>, running: &Arc<MeshNode>, link: &Link) {
+    newcomer.start();
+    newcomer
+        .connect_via(
+            link.b_as_seen_by_a(),
+            running.public_key(),
+            running.node_id(),
+        )
+        .await
+        .expect("connect_via");
+}
+
+struct Echo;
+
+#[async_trait::async_trait]
+impl RpcHandler for Echo {
+    async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: vec![],
+            body: ctx.payload.body,
+        })
+    }
+}
+
+/// Serve `service` and announce it.
+async fn serve(node: &Arc<MeshNode>, service: &str) {
+    // Keep the handler registered for the node's whole life: dropping
+    // the handle unregisters it.
+    std::mem::forget(node.serve_rpc(service, Arc::new(Echo)).expect("serve_rpc"));
+    node.announce_capabilities(CapabilitySet::new())
+        .await
+        .expect("announce");
+}
+
+fn opts(deadline: Duration) -> CallOptions {
+    CallOptions {
+        deadline: Some(Instant::now() + deadline),
+        ..CallOptions::default()
+    }
+}
+
+/// Time from now until the first call that `attempt` makes succeeds.
+///
+/// A fresh attempt starts every [`PROBE_EVERY`], each with its own
+/// [`PROBE_CALL_DEADLINE`], and the result is when the first one to
+/// succeed *completed*. Overlapping the attempts keeps a failed attempt
+/// (which can run to its whole deadline on a dead session) from hiding a
+/// success that became possible meanwhile, so the error is at most one
+/// [`PROBE_EVERY`]. `None` if nothing started within `budget` succeeds.
+async fn first_success<F, Fut>(budget: Duration, attempt: F) -> Option<Duration>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    let start = Instant::now();
+    let mut running = tokio::task::JoinSet::new();
+    let mut next = start;
+    loop {
+        if start.elapsed() < budget && Instant::now() >= next {
+            running.spawn(attempt());
+            next += PROBE_EVERY;
+        } else if start.elapsed() >= budget && running.is_empty() {
+            return None;
+        }
+        let wait = next
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        tokio::select! {
+            Some(done) = running.join_next() => {
+                if matches!(done, Ok(true)) {
+                    running.abort_all();
+                    return Some(start.elapsed());
+                }
+            }
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// Time from now until `caller` can run `service` through its own
+/// capability view (`call_service`).
+async fn time_to_call_service(
+    caller: &Arc<MeshNode>,
+    service: &str,
+    budget: Duration,
+) -> Option<Duration> {
+    first_success(budget, || {
+        let caller = caller.clone();
+        let service = service.to_string();
+        async move {
+            caller
+                .call_service(
+                    &service,
+                    Bytes::from_static(b"ping"),
+                    opts(PROBE_CALL_DEADLINE),
+                )
+                .await
+                .is_ok()
+        }
+    })
+    .await
+}
+
+/// Time from now until a direct `call` from `caller` to `target` succeeds.
+async fn time_to_call(
+    caller: &Arc<MeshNode>,
+    target: u64,
+    service: &str,
+    budget: Duration,
+) -> Option<Duration> {
+    first_success(budget, || {
+        let caller = caller.clone();
+        let service = service.to_string();
+        async move {
+            caller
+                .call(
+                    target,
+                    &service,
+                    Bytes::from_static(b"ping"),
+                    opts(PROBE_CALL_DEADLINE),
+                )
+                .await
+                .is_ok()
+        }
+    })
+    .await
+}
+
+/// Time from now until `cond` holds, polled every millisecond.
+async fn time_until(budget: Duration, mut cond: impl FnMut() -> bool) -> Option<Duration> {
+    let start = Instant::now();
+    while start.elapsed() < budget {
+        if cond() {
+            return Some(start.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    cond().then(|| start.elapsed())
+}
+
+/// Two adjacent nodes `a` (the survivor) and `b` (the one that will
+/// crash, drop or move), joined by one [`Link`], with `b` serving `echo`
+/// and `a` already able to call it.
+struct Adjacent {
+    a: Arc<MeshNode>,
+    b: Arc<MeshNode>,
+    b_ident: Ident,
+    link: Arc<Link>,
+}
+
+async fn adjacent(tweak: fn(MeshNodeConfig) -> MeshNodeConfig) -> Adjacent {
+    let a = build(&Ident::generate(), tweak).await;
+    let b_ident = Ident::generate();
+    let b = build(&b_ident, tweak).await;
+    let link = Link::new(a.local_addr(), b.local_addr()).await;
+    pair(&a, &b, &link).await;
+    serve(&b, "echo").await;
+    assert!(
+        time_to_call_service(&a, "echo", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "precondition: a can call b's echo before any disruption"
+    );
+    Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    }
+}
+
+fn same(cfg: MeshNodeConfig) -> MeshNodeConfig {
+    cfg
+}
+
+/// Crash `b` and bring up a new process with the same identity on a new
+/// port, serving `services`. The proxy is retargeted at it. Returns the
+/// new node and how long it took to build and start.
+async fn restart(
+    b: &Arc<MeshNode>,
+    ident: &Ident,
+    link: &Link,
+    services: &[&str],
+    tweak: fn(MeshNodeConfig) -> MeshNodeConfig,
+) -> (Arc<MeshNode>, Duration) {
+    b.shutdown().await.expect("shutdown");
+    let started = Instant::now();
+    let b2 = build(ident, tweak).await;
+    b2.start();
+    for service in services {
+        serve(&b2, service).await;
+    }
+    let startup = started.elapsed();
+    link.retarget_b(b2.local_addr());
+    (b2, startup)
+}
+
+fn ms(d: Option<Duration>) -> String {
+    d.map_or_else(|| "never".to_string(), |d| format!("{}ms", d.as_millis()))
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Scenarios
+// ─────────────────────────────────────────────────────────────────────
+
+/// B crashes, restarts with the same identity and the same capability,
+/// and redials A (its application calls `connect_via`; core never
+/// redials). Floor: A can call B one round trip after B dials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_and_redial() {
+    let Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    } = adjacent(same).await;
+    let old_session = a.peer_session_id(b.node_id());
+    let (b2, startup) = restart(&b, &b_ident, &link, &["echo"], same).await;
+
+    let t0 = Instant::now();
+    b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
+        .await
+        .expect("restarted node redials its neighbour");
+    let dial = t0.elapsed();
+    let session = time_until(Duration::from_secs(5), || {
+        a.peer_session_id(b2.node_id()) != old_session
+    })
+    .await
+    .map(|_| t0.elapsed());
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(10))
+        .await
+        .map(|_| t0.elapsed());
+
+    eprintln!(
+        "[reconnect] restart_and_redial startup={} dial={} session={} call={}",
+        ms(Some(startup)),
+        ms(Some(dial)),
+        ms(session),
+        ms(call)
+    );
+    let call = call.expect("a reaches the restarted b");
+    // Today: the routed handshake waits out NHS-02's probe round
+    // (min(1.5 s, 3 heartbeats, handshake_timeout / 2) = 300 ms here).
+    // Floor: 2 × ONE_WAY.
+    assert!(
+        call < Duration::from_secs(3),
+        "restart-and-redial regressed: {call:?}"
+    );
+}
+
+/// B restarts serving a *different* capability. A must learn the new
+/// set. Floor: one-way delay after B's session push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_with_a_new_capability() {
+    let Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    } = adjacent(same).await;
+    let (b2, _) = restart(&b, &b_ident, &link, &["echo-v2"], same).await;
+
+    let t0 = Instant::now();
+    b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
+        .await
+        .expect("redial");
+    let view = time_until(Duration::from_secs(10), || {
+        a.find_service_nodes("echo-v2").contains(&b2.node_id())
+    })
+    .await
+    .map(|_| t0.elapsed());
+    let call = time_to_call_service(&a, "echo-v2", Duration::from_secs(10))
+        .await
+        .map(|_| t0.elapsed());
+
+    eprintln!(
+        "[reconnect] restart_with_a_new_capability view={} call={}",
+        ms(view),
+        ms(call)
+    );
+    let call = call.expect("a learns the restarted b's new capability");
+    // Today: a routed reconnect pushes no announcement, so the new set
+    // arrives with B's next keep-alive part (3 s here, 150 s at
+    // defaults). Floor: one-way delay after the session exists.
+    assert!(
+        call < scaled(Duration::from_secs(150)) + Duration::from_secs(1),
+        "restart-with-a-new-capability regressed past the keep-alive: {call:?}"
+    );
+}
+
+/// B restarts and does not redial (it lost its peer list, or A was the
+/// one that dialed). Nothing in core redials from A's side, so A stays
+/// on the dead session. This test pins that gap; slice 2 flips it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_without_a_redial() {
+    let Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    } = adjacent(same).await;
+    let (_b2, _) = restart(&b, &b_ident, &link, &["echo"], same).await;
+
+    let budget = Duration::from_secs(3);
+    let call = time_to_call_service(&a, "echo", budget).await;
+    eprintln!("[reconnect] restart_without_a_redial call={}", ms(call));
+    assert!(
+        call.is_none(),
+        "today nothing redials a restarted peer; if this now reconnects, \
+         tighten the bound (slice 2)"
+    );
+}
+
+/// X holds an end-to-end session with B through A. B restarts and
+/// redials only A. X's calls ride its stale session: B drops them
+/// silently, so each one runs to its deadline instead of failing fast.
+/// This pins the hang; slices 2 and 3 replace it with a fast failure and
+/// a new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_end_to_end_session_hangs_until_the_deadline() {
+    let a = build(&Ident::generate(), same).await;
+    let b_ident = Ident::generate();
+    let b = build(&b_ident, same).await;
+    let x = build(&Ident::generate(), same).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    assert!(
+        time_to_call(&x, b.node_id(), "echo", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "precondition: x can call b"
+    );
+
+    let (b2, _) = restart(&b, &b_ident, &ab, &["echo"], same).await;
+    b2.connect_via(ab.a_as_seen_by_b(), a.public_key(), a.node_id())
+        .await
+        .expect("b redials a");
+    assert!(
+        time_to_call(&a, b2.node_id(), "echo", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "a reaches the restarted b"
+    );
+
+    let deadline = Duration::from_millis(800);
+    let t0 = Instant::now();
+    let outcome = x
+        .call(
+            b2.node_id(),
+            "echo",
+            Bytes::from_static(b"ping"),
+            opts(deadline),
+        )
+        .await;
+    let took = t0.elapsed();
+    eprintln!(
+        "[reconnect] stale_end_to_end_session ok={} took={}ms",
+        outcome.is_ok(),
+        took.as_millis()
+    );
+    assert!(outcome.is_err(), "x's stale session cannot reach the new b");
+    assert!(
+        took >= deadline - Duration::from_millis(50),
+        "today the call hangs until its deadline ({took:?}); if it now \
+         fails fast, tighten this (slice 2)"
+    );
+}
+
+/// The link drops for less than the failure detector's verdict (3 ×
+/// session_timeout) and comes back. Nothing was torn down, so the floor
+/// is one round trip after the heal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_drop() {
+    let Adjacent { a, link, .. } = adjacent(same).await;
+    link.cut();
+    tokio::time::sleep(scaled(Duration::from_secs(30))).await; // one session_timeout
+    link.heal();
+    let t0 = Instant::now();
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(5)).await;
+    eprintln!("[reconnect] short_drop call={}", ms(call));
+    let call = call.expect("a short drop recovers");
+    assert!(
+        call < Duration::from_millis(500),
+        "short drop regressed: {call:?} after heal ({:?} since t0)",
+        t0.elapsed()
+    );
+}
+
+/// The link drops for longer than the failure verdict. A tears down B's
+/// pin and capability entries, and `on_recovery` restores only the
+/// route. Measured: B's capability does not come back at all — not with
+/// its keep-alive parts (every 3 s here, 150 s at defaults), and once
+/// the session has been Failed for 30 × session_timeout the dead-peer
+/// sweep removes it and nothing redials. This pins that gap; slice 1
+/// makes the recovery push the announcements both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_drop() {
+    let Adjacent { a, b, link, .. } = adjacent(same).await;
+    link.cut();
+    // Past 3 × session_timeout plus a heartbeat tick for the sweep.
+    tokio::time::sleep(scaled(Duration::from_secs(30)) * 4).await;
+    let evicted = !a.find_service_nodes("echo").contains(&b.node_id());
+    link.heal();
+    // Two keep-alive intervals: long enough for a refresh to have
+    // restored the entry if refreshes did that.
+    let budget = scaled(Duration::from_secs(150)) * 2;
+    let call = time_to_call_service(&a, "echo", budget).await;
+    eprintln!(
+        "[reconnect] long_drop evicted_during_outage={evicted} call={}",
+        ms(call)
+    );
+    assert!(
+        evicted,
+        "precondition: the outage outlasted the failure verdict"
+    );
+    assert!(
+        call.is_none(),
+        "today a long drop never restores the capability; if it now does, \
+         tighten the bound (slice 1)"
+    );
+}
+
+/// B's NAT mapping moves. A sees B's traffic from a new source but keeps
+/// sending to the old one, so the link is one-way and nothing repairs it.
+/// This pins the gap; slice 6 flips it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nat_rebind() {
+    let Adjacent { a, link, .. } = adjacent(same).await;
+    link.rebind_b().await;
+    let budget = Duration::from_secs(3);
+    let call = time_to_call_service(&a, "echo", budget).await;
+    eprintln!("[reconnect] nat_rebind call={}", ms(call));
+    assert!(
+        call.is_none(),
+        "today a rebind is never repaired; if this now recovers, tighten \
+         the bound (slice 6)"
+    );
+}
+
+/// B registers a second capability right after its first broadcast.
+/// `min_announce_interval` holds it until the window ends (200 ms here,
+/// 10 s at defaults). Slice 1 replaces the window with a burst budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_registration() {
+    let Adjacent { a, b, .. } = adjacent(same).await;
+    // `adjacent` announced `echo`; the window is open now.
+    let t0 = Instant::now();
+    std::mem::forget(b.serve_rpc("echo-late", Arc::new(Echo)).expect("serve_rpc"));
+    let view = time_until(Duration::from_secs(5), || {
+        a.find_service_nodes("echo-late").contains(&b.node_id())
+    })
+    .await;
+    eprintln!(
+        "[reconnect] late_registration view={} (t0 {}ms ago)",
+        ms(view),
+        t0.elapsed().as_millis()
+    );
+    let view = view.expect("a late registration is advertised eventually");
+    assert!(
+        view < scaled(Duration::from_secs(10)) + Duration::from_millis(500),
+        "late registration regressed past the announce window: {view:?}"
+    );
+}
+
+/// The legacy whole-set announcement path (capability parts off, as on
+/// older nodes). B restarts with a different capability; its version
+/// counter restarts at 0, so A may refuse the new announcement as stale.
+fn legacy(cfg: MeshNodeConfig) -> MeshNodeConfig {
+    let mut cfg = cfg;
+    cfg.capability_parts = false;
+    cfg
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_restart_with_a_new_capability() {
+    let Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    } = adjacent(legacy).await;
+    let (b2, _) = restart(&b, &b_ident, &link, &["echo-v2"], legacy).await;
+    let t0 = Instant::now();
+    b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
+        .await
+        .expect("redial");
+    let view = time_until(Duration::from_secs(5), || {
+        a.find_service_nodes("echo-v2").contains(&b2.node_id())
+    })
+    .await;
+    eprintln!(
+        "[reconnect] legacy_restart_with_a_new_capability view={} ({}ms)",
+        ms(view),
+        t0.elapsed().as_millis()
+    );
+    // Today: like the parts path, the new set rides the next keep-alive;
+    // B's restarted version counter has not (yet) been refused here
+    // because the keep-alive carries a full set. Floor: one-way delay.
+    let view = view.expect("the legacy path learns the new capability");
+    assert!(
+        view < scaled(Duration::from_secs(150)) + Duration::from_secs(1),
+        "legacy restart regressed past the keep-alive: {view:?}"
+    );
+}

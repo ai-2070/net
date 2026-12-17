@@ -2,8 +2,9 @@
 
 ## Status
 
-**Planned, not started** (2026-12-17, revision 2). No target release assigned.
-Branch `zero-drop-reconnection`.
+**In progress** (2026-12-17, revision 2). No target release assigned. Branch
+`zero-drop-reconnection`. Slice 0 is done; see its section for the measured
+baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
   node's capabilities are advertised and can be executed by its peers*, and the
@@ -13,8 +14,9 @@ Branch `zero-drop-reconnection`.
   missed the costliest gaps: calls hanging on a stale session, capabilities not
   returning after a recovery, and the subscribe round trips on the first call.
 
-Every number in "The gap" comes from reading the code (two traces, 2026-12-17)
-and has not been measured. Slice 0 measures it.
+The numbers in "The gap" come from reading the code (two traces, 2026-12-17).
+Slice 0's measurements, at timers scaled 1/50, are in its section. They confirm
+the gaps and add two the reading missed.
 
 ## What "reconnected" means, and where the floor is
 
@@ -274,31 +276,72 @@ disruption did not invalidate is kept.
 
 ## The slices
 
-### Slice 0: measure against the floor
+### Slice 0: measure against the floor — done (2026-12-17)
 
-`tests/reconnect_latency.rs`, pinned in ci.yml.
+`tests/reconnect_latency.rs`, pinned in ci.yml next to
+`failure_detector_matrix`.
 
-- **Network setup.** Nodes talk through an in-test UDP delay proxy with a fixed
-  one-way delay. This needs no production change. Restarting a node means
-  dropping it and starting a new one with the same identity on the same port.
-- **What it records**, for adjacent and 2-hop peers:
-  - `T_ready`, split into: session, view current, first call executed;
-  - process startup, reported separately.
-- **Scenarios:**
-  - restart, with B redialing;
-  - restart, where a survivor must redial B;
-  - drops shorter and longer than 90 s;
-  - a NAT rebind;
-  - a stale-session call;
-  - capabilities registered after connecting;
-  - an older peer;
-  - legacy parts-off.
-- **Proof:** the suite prints the breakdown, and the baseline replaces this
-  plan's estimates together with the command that produced it. Each scenario
-  asserts its current bound, and later slices tighten it toward the floor plus
-  ε. ε is a few ms for crypto and scheduling, and slice 0 measures it. One
-  natsim scenario adds `tc netem` delay and a conntrack flush to cover a real
-  NAT.
+- **Network setup.** Nodes never talk directly. Each link is an in-test UDP
+  proxy (`Link`) with one socket facing each end and a fixed 10 ms one-way
+  delay, so no production code changes.
+  - **Restart:** the test shuts B down and builds a new process with the same
+    entity and Noise key on a new port. The proxy is retargeted at it.
+  - **NAT rebind:** the proxy rebinds the socket A sees B on, so A sees B's
+    traffic from a new port and its sends to the old one are lost.
+  - **Drop:** the proxy cuts the link.
+- **Timers.** Every timer is its default divided by 50, so the ratios between
+  gates match a deployment. The exception is the 1 s handshake attempt timeout.
+- **Measuring a call.** The time to the first successful call comes from
+  overlapping attempts, a new one every 20 ms. The resolution is 20 ms.
+- **Proof:** each scenario asserts today's bound or today's failure. Later
+  slices tighten each assertion toward the floor, which is 10 ms for the view
+  and 20 ms for a call on one hop.
+
+**Baseline**, from `cargo nextest run --no-capture --features fixtures --test
+reconnect_latency` on the development box (Windows). Real-time equivalents (× 50)
+are in brackets.
+
+- `restart_and_redial`: call at 1.21 s, with the redial alone taking 1.15 s
+  [about 60 s at defaults]. Floor: 20 ms.
+- `restart_with_a_new_capability`: view at 3.05 s, the keep-alive [150 s].
+  Floor: 10 ms after the session.
+- `legacy_restart_with_a_new_capability`: view at 2.66 s, the keep-alive
+  [150 s].
+- `restart_without_a_redial`: never reconnects.
+- `stale_end_to_end_session_hangs_until_the_deadline`: an 800 ms call hangs for
+  815 ms, its whole deadline.
+- `short_drop` (one `session_timeout`): call 95 ms after the heal. Floor:
+  20 ms.
+- `long_drop` (past the Failed verdict): **never recovers.**
+- `nat_rebind`: never recovers.
+- `late_registration`: view at 141 ms, inside the 200 ms window [10 s].
+- Process startup (build plus start): 2–3 ms.
+
+**What the measurements add to "The gap":**
+
+1. **A long drop is permanent, not 150 s.** B's keep-alive parts do not
+   restore the entries the Failed verdict removed. Thirty `session_timeout`s
+   later the dead-peer sweep drops the session, and nothing redials. Gap 3 is
+   therefore as costly as gap 1.
+2. **The redial's first handshake attempt fails outright.** It costs one full
+   1 s attempt timeout plus the retry, where the code reading predicted the
+   300 ms probe round. The likely cause is that A refuses the unproven msg1
+   (`RefuseFresh`) while the old session was heard within `busy_liveness`; not
+   yet traced. Slice 3 removes the wait either way.
+3. **A short drop costs one heartbeat tick (95 ms against a 20 ms floor).** Not
+   yet traced. Slice 6 checks the health filter in `call_service`.
+
+**Not covered yet:** the 2-hop view; an older peer that doesn't answer probes,
+which has no test hook for building one; and the natsim conntrack scenario.
+Each later slice that needs one adds it.
+
+**Two harness defects found while building the suite, both fixed in the test
+itself:**
+- On Windows, a send to a closed port surfaces as `WSAECONNRESET` on the next
+  receive, which killed the proxy pump. The pump now skips those errors.
+- A `Drop` on the proxy aborted its pumps, so a test that destructured its
+  fixture with `..` silently cut its own link, and both nodes then correctly
+  failed each other. The `Drop` is removed.
 
 ### Slice 1: cheap wins (no wire change)
 
