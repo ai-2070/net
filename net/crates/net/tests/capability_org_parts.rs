@@ -875,7 +875,10 @@ async fn a_member_attaching_through_a_member_relay_past_the_part_ttl_gets_the_or
             && resolves(&c, &p, &service(N - 1))
     })
     .await;
-    eprintln!("the member behind R answered {:?} into the era", started.elapsed());
+    eprintln!(
+        "the member behind R answered {:?} into the era",
+        started.elapsed()
+    );
     let (ps, rs, cs) = (
         p.capability_part_stats(),
         r.capability_part_stats(),
