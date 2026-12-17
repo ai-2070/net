@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
+use super::single_flight::Turn;
 use super::tx_progress::RetryPacer;
 use crate::adapter::net::cancel_registry::CancelLease;
 use crate::adapter::net::cortex::rpc::{
@@ -9297,7 +9298,64 @@ impl MeshNode {
     /// the peer being unreachable: subscribing again on the session it
     /// now has is the recovery, not `NoRoute`. Only when no session
     /// remains does the call fail (CODE_REVIEW_2026_10_28 AIB-5).
+    ///
+    /// **Concurrent first calls subscribe once** (`ReplySubscribing`):
+    /// one caller per `(target, service)` does it and the others take its
+    /// outcome, refusal included, and the first subscribe at a target goes
+    /// alone.
     async fn ensure_reply_subscription(
+        self: &Arc<Self>,
+        target_node_id: u64,
+        service: &str,
+        reply_channel: ChannelName,
+        reply_hash: ChannelHash,
+    ) -> Result<(), RpcError> {
+        let registry = self.rpc_reply_subscriptions_arc();
+        let service_hash = xxhash_rust::xxh3::xxh3_64(service.as_bytes());
+        if reply_subscription_covers(&registry, target_node_id, service_hash, service) {
+            return Ok(());
+        }
+        let subscribing = self.rpc_reply_subscribing();
+        let leader = match subscribing
+            .by_service
+            .join((target_node_id, service.to_string()))
+            .await
+        {
+            Turn::Lead(leader) => leader,
+            Turn::Joined(outcome) => {
+                return outcome.map_err(|reason| RpcError::NoRoute {
+                    target: target_node_id,
+                    reason,
+                })
+            }
+        };
+        // A caller cancelled while it led leaves the gate to the next
+        // waiter; one that finished, either way, opens it for all of them.
+        let subscribed_there = registry.iter().any(|e| e.key().0 == target_node_id);
+        let first_contact = if subscribed_there {
+            None
+        } else {
+            match subscribing.first_contact.join(target_node_id).await {
+                Turn::Lead(first) => Some(first),
+                Turn::Joined(()) => None,
+            }
+        };
+        let result = self
+            .subscribe_reply_channel(target_node_id, service, reply_channel, reply_hash)
+            .await;
+        if let Some(first) = first_contact {
+            first.finish(());
+        }
+        leader.finish(match &result {
+            Ok(()) => Ok(()),
+            Err(RpcError::NoRoute { reason, .. }) => Err(reason.clone()),
+            Err(other) => Err(other.to_string()),
+        });
+        result
+    }
+
+    /// The subscribe itself, for the one caller doing it.
+    async fn subscribe_reply_channel(
         self: &Arc<Self>,
         target_node_id: u64,
         service: &str,
@@ -9330,7 +9388,7 @@ impl MeshNode {
         })
     }
 
-    /// One subscribe pass for [`Self::ensure_reply_subscription`].
+    /// One subscribe pass for [`Self::subscribe_reply_channel`].
     /// `Ok(true)`: subscribed and cached. `Ok(false)`: the target's
     /// session failed or was replaced during the pass, so the fence rolled
     /// the entry back and nothing is cached.

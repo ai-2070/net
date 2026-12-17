@@ -1051,6 +1051,8 @@ use super::session::{
     StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
     CONTROL_STREAM_ID,
 };
+#[cfg(feature = "cortex")]
+use super::single_flight::SingleFlight;
 use super::stream::{Stream, StreamConfig, StreamError, StreamStats};
 use super::subnet::{
     route_hop::AuthenticatedNextHop, DropReason, ProtectedRelayStats, SubnetAuthError,
@@ -5380,6 +5382,25 @@ where
 {
     let _train_slot = train_slot;
     tokio::join!(sender, observer);
+}
+
+/// Reply-channel subscribes under way, shared by concurrent first calls.
+///
+/// A target refuses a reply subscribe until it has pinned this node's
+/// identity, and throttles a peer for `auth_throttle_duration` after
+/// `max_auth_failures_per_window` refusals. First calls that each
+/// subscribed for themselves turned a burst into that many refusals, and
+/// the burst locked itself out (PERF_AUDIT_2026_12_17 finding 3).
+#[cfg(feature = "cortex")]
+#[derive(Default)]
+pub(super) struct ReplySubscribing {
+    /// Per `(target, service)`: one caller subscribes, the rest take its
+    /// outcome. `Err` is the [`super::mesh_rpc::RpcError::NoRoute`] reason.
+    pub(super) by_service: SingleFlight<(u64, String), Result<(), String>>,
+    /// Per target nothing is subscribed at yet: the first service goes
+    /// alone, because it is what gets this node pinned there. The others
+    /// wait for it to end, however it ends, and then go together.
+    pub(super) first_contact: SingleFlight<u64, ()>,
 }
 
 /// RAII single-flight gate over an `AtomicBool`.
@@ -14007,6 +14028,9 @@ pub struct MeshNode {
     /// re-subscribe instead of a correctness bug.
     #[cfg(feature = "cortex")]
     rpc_reply_subscriptions: Arc<dashmap::DashMap<(u64, u64), ReplySubscription>>,
+    /// Reply subscribes under way, so concurrent first calls make one.
+    #[cfg(feature = "cortex")]
+    rpc_reply_subscribing: ReplySubscribing,
     /// Targets we have already fired one corrective re-announce at.
     /// Bounds the amplification described on
     /// `MembershipFailure::warrants_reannounce`; cleared on peer failure
@@ -16895,6 +16919,8 @@ impl MeshNode {
             rpc_corrective_announced,
             #[cfg(feature = "cortex")]
             rpc_corrective_budget,
+            #[cfg(feature = "cortex")]
+            rpc_reply_subscribing: ReplySubscribing::default(),
             #[cfg(feature = "cortex")]
             rpc_peer_failure_gen,
             #[cfg(feature = "cortex")]
@@ -39006,6 +39032,12 @@ impl MeshNode {
         &self,
     ) -> Arc<dashmap::DashMap<(u64, u64), ReplySubscription>> {
         self.rpc_reply_subscriptions.clone()
+    }
+
+    /// Reply subscribes under way ([`ReplySubscribing`]).
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_reply_subscribing(&self) -> &ReplySubscribing {
+        &self.rpc_reply_subscribing
     }
 
     /// This node's `origin_hash` (8-byte BLAKE2s of the entity
@@ -74409,6 +74441,10 @@ mod exported_discovery_pin_coherence_tests {
 #[cfg(all(test, feature = "cortex"))]
 #[path = "mesh_rpc_large_response_tests.rs"]
 mod rpc_large_response_lifecycle_tests;
+
+#[cfg(all(test, feature = "cortex"))]
+#[path = "mesh_rpc_cold_start_tests.rs"]
+mod rpc_cold_start_tests;
 
 #[cfg(test)]
 #[path = "mesh_stream_inbound_tests.rs"]

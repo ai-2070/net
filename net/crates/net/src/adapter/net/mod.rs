@@ -177,6 +177,8 @@ mod stream {
 
     pub use super::stream_handle::Stream;
 }
+#[cfg(feature = "cortex")]
+mod single_flight;
 mod stream_handle;
 pub mod subnet;
 pub mod subprotocol;
