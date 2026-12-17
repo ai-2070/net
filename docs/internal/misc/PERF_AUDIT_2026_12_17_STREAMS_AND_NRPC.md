@@ -4,8 +4,9 @@ Written at `master` `90f03babb`. Line numbers refer to that commit. Paths are
 relative to `net/crates/net/` unless they start with `docs/`.
 
 > **Status (2026-12-17): findings 1, 2 and 3 are fixed** on
-> `LZL0/performance`; see [What was fixed](#what-was-fixed). Findings 4–9 are
-> open. The sections below describe the code as audited, before the fixes.
+> `LZL0/performance`, and so is the peer scan in finding 6; see
+> [What was fixed](#what-was-fixed). The rest of finding 6 and findings 4, 5
+> and 7–9 are open. The sections below describe the code as audited, before the fixes.
 
 The June audits (`PERF_AUDIT_2026_06_09_HOT_PATH.md`,
 `PERF_AUDIT_2026_06_10_FULL_CRATE.md`) closed most of what they found.
@@ -31,11 +32,12 @@ what was added after them.
 | # | Change | Commit |
 |---|---|---|
 | 1 | A sender waiting on a full window is woken by the grant or SACK-range ack (`src/adapter/net/tx_progress.rs`). The backoff stays as the fallback and still bounds the total wait. The committed-prefix flush, large-response fragments and nRPC's chunk, upload and grant publishes wait the same way. | `352cbce75` |
-| 3 | One caller per `(target, service)` subscribes to the reply channel and the others take its outcome; the first subscribe at a target goes alone (`src/adapter/net/single_flight.rs`). | `f3dddaa9b` |
+| 3 | One caller per `(target, service)` subscribes to the reply channel and the others take its outcome; the first subscribe at a target goes alone (`src/adapter/net/single_flight.rs`). A subscribe that stalls is relieved by a waiter after 50 ms, and a membership request is repeated after 200 ms: sharing alone let one lost datagram hold up every later call. | `f3dddaa9b`, `2f7fef6f1` |
 | 2 | The stranded-call walk runs only while a reply holds fragment budget. One 100 ms pass per node replaces the per-call timer. The node's own origin hash comes from its keypair. | `55a95c172` |
+| 6 | A direct frame that misses the address lookup is resolved through `session_id_to_node` instead of a scan of every peer. | `f64b1ef42` |
 
-Measured on the finished branch against `90f03babb`, Linux, six interleaved
-rounds, medians:
+Measured at `55a95c172` against `90f03babb`, Linux, six interleaved rounds,
+medians:
 
 | Workload | Before | After |
 |---|---|---|
@@ -259,7 +261,7 @@ in there delays every peer.
 - **Unknown session ids scan every peer.** On the direct path a miss falls back
   to `peers.iter().find(..)` (`mesh.rs:33504`), before any authentication. The
   routed path uses `session_id_to_node` for the same lookup (`:33300`).
-  *Fix:* use the index here too.
+  *Fixed* in `f64b1ef42`: the index is used here too.
 - **Sensing leader rescans on every announcement.** With sensing coalescing on,
   `mesh.rs:47812` collects every legacy capability id with live interest, and
   the de-duplication is a linear search per entry
@@ -371,7 +373,7 @@ by one task:
 
 ## Suggested order for what is open
 
-1. **Finding 6, first three items.** Each is contained.
+1. **Finding 6, first two items.** Each is contained.
 2. **Findings 4 and 5.** Time them first, to confirm the read.
 
 Findings 7–9 can wait for a workload that shows them.
