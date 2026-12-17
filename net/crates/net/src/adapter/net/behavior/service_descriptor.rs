@@ -270,8 +270,10 @@ impl ServiceDescriptor {
     /// over anything left in a caller's baseline.
     ///
     /// The descriptor must have passed [`Self::validate`].
+    ///
+    /// [`Self::clear`] is the inverse.
     pub fn apply(&self, service: &str, mut caps: CapabilitySet) -> CapabilitySet {
-        caps = clear(service, caps);
+        caps = Self::clear(service, caps);
         for (key, value) in [
             (Self::input_schema_metadata_key(service), &self.input_schema),
             (
@@ -292,24 +294,26 @@ impl ServiceDescriptor {
         }
         caps
     }
-}
 
-/// `caps` with everything it says about `service`'s descriptor removed.
-fn clear(service: &str, mut caps: CapabilitySet) -> CapabilitySet {
-    for key in [
-        ServiceDescriptor::input_schema_metadata_key(service),
-        ServiceDescriptor::output_schema_metadata_key(service),
-        ServiceDescriptor::codec_metadata_key(service),
-    ] {
-        caps.metadata.remove(&key);
+    /// `caps` with everything it says about `service`'s descriptor removed:
+    /// its three metadata keys and its selector tags. The `nrpc:` tag
+    /// itself is left.
+    pub fn clear(service: &str, mut caps: CapabilitySet) -> CapabilitySet {
+        for key in [
+            Self::input_schema_metadata_key(service),
+            Self::output_schema_metadata_key(service),
+            Self::codec_metadata_key(service),
+        ] {
+            caps.metadata.remove(&key);
+        }
+        caps.tags.retain(|tag| {
+            let Tag::Legacy(rendered) = tag else {
+                return true;
+            };
+            selector_of(rendered).is_none_or(|(_, named, _)| named != service)
+        });
+        caps
     }
-    caps.tags.retain(|tag| {
-        let Tag::Legacy(rendered) = tag else {
-            return true;
-        };
-        selector_of(rendered).is_none_or(|(_, named, _)| named != service)
-    });
-    caps
 }
 
 /// Which selector a tag is.

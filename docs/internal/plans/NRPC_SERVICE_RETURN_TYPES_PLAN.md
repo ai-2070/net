@@ -121,23 +121,33 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   `src/adapter/net/behavior/capability_entry.rs`. Shared vectors:
   `tests/cross_lang_capability/service_descriptor.json`.
 
-### 2. Core
+### 2. Core — landed
 
-- Let the local service registry (`LocalServiceRegistry`, held as
-  `rpc_local_services` in `src/adapter/net/mesh.rs`) hold a descriptor per
-  service.
-- Emit it on both announcement paths, for public services.
+- **A descriptor registry beside the service registry**
+  (`src/adapter/net/service_descriptions.rs`). The service registry still
+  decides which names are announced and to whom; the new one only says what a
+  name declares. A descriptor reaches an announcement only for a name the
+  service registry reports as public.
+- **`MeshNode::describe_service(service, descriptor)`** returns a
+  `ServiceDescription`; dropping it withdraws the descriptor. Describing and
+  serving are independent, so it works with every serve variant, and either
+  may come first.
+- **Both announcement formats** emit it, from the one place the public set is
+  built (`augment_public_caps`), and the self-index carries it too.
+- **Refusals are typed and happen when declared.** A malformed or oversized
+  descriptor, a second descriptor for one service, and a descriptor that
+  would make the node's announcement unsendable (a node announcing whole sets
+  must fit one packet) are each refused, and nothing is kept. Served after
+  being described, the registration makes the same check and fails.
 - **Org-scoped (private) services are not described in this plan.** Found
   while building phase 1: a member accepts an org-scoped `service` entry only
   when its body is exactly `{}` (`src/adapter/net/capability_parts_org.rs`),
   so a described private service would disappear for every member on a
   current release. Describing them needs its own change to the scoped record,
-  with a version step. Until then a private service is announced exactly as
-  today, and a descriptor declared for one is not sent.
-- Rebuild it on receive: `union_of` (`capability_entry.rs:964`) restores the
-  tag today and would restore the metadata keys too, so both formats read the
-  same.
-- Refuse an oversized schema at serve time with a typed error.
+  with a version step. A descriptor declared for a private service is kept
+  but never sent, and anything a caller's baseline says about a private
+  service's descriptor is removed from the plaintext set, as its `nrpc:` tag
+  is.
 
 ### 3. Rust SDK
 
@@ -263,5 +273,5 @@ Needs phases 1 and 4.
 
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
-- Phase 1: landed.
-- Phases 2–9: in progress, in order.
+- Phases 1–2: landed.
+- Phases 3–9: in progress, in order.

@@ -178,6 +178,8 @@ mod stream {
     pub use super::stream_handle::Stream;
 }
 #[cfg(feature = "cortex")]
+mod service_descriptions;
+#[cfg(feature = "cortex")]
 mod single_flight;
 mod stream_handle;
 pub mod subnet;
@@ -265,6 +267,8 @@ pub use mesh::{StreamDeliverHook, StreamDeliverVerdict};
 pub use net_wire::channel::name::{stream_id_from_label, LABELED_STREAM_DISCRIMINATOR};
 #[cfg(feature = "netdb")]
 pub use netdb::{MemoriesFilter, NetDb, NetDbBuilder, NetDbError, NetDbSnapshot, TasksFilter};
+#[cfg(feature = "cortex")]
+pub use service_descriptions::{DescribeServiceError, ServiceDescription};
 // `SharedPacketPool` is intentionally not re-exported — see
 // `pool.rs` for the cross-pool nonce-reuse rationale.
 // `PacketPool` itself stays exposed because tests reference it;
