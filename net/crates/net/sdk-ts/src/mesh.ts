@@ -400,6 +400,13 @@ export interface MeshNodeConfig {
    * identity material. Needs an `org`-feature build.
    */
   sensingIncarnationPath?: string;
+  /**
+   * File recording the peers this node dials (node ids, Noise public keys,
+   * addresses — nothing secret). Every recorded peer is kept attached, and a
+   * node started on the same file redials them all. Register handlers before
+   * `start()` so a restarted node never advertises itself before it can serve.
+   */
+  peerStore?: string;
 }
 
 // Drift guard (NODE_SDK_GAPS_PLAN.md S2). `MeshNode.create` once dropped four
@@ -598,6 +605,7 @@ export class MeshNode {
       permissiveChannels: config.permissiveChannels,
       enableSensing: config.enableSensing,
       sensingIncarnationPath: config.sensingIncarnationPath,
+      peerStore: config.peerStore,
       ...subnetOptions,
     });
     return new MeshNode(native);
@@ -691,6 +699,34 @@ export class MeshNode {
   /** Number of connected peers. */
   peerCount(): number {
     return this.native.peerCount();
+  }
+
+  /**
+   * Keep `peerNodeId` attached: redial it whenever its session is missing,
+   * goes quiet, is suspected, its process was replaced, or its address
+   * moved. Uses the address and key this node last dialed it with; `false`
+   * when it never dialed it (see `keepAttachedVia`).
+   */
+  keepAttached(peerNodeId: bigint): boolean {
+    return this.native.keepAttached(peerNodeId);
+  }
+
+  /**
+   * `keepAttached`, dialing the peer at `via` (the peer itself or a relay
+   * toward it) with its hex-encoded Noise public key.
+   */
+  keepAttachedVia(peerNodeId: bigint, via: string, peerPublicKey: string): void {
+    this.native.keepAttachedVia(peerNodeId, via, peerPublicKey);
+  }
+
+  /** Stop keeping `peerNodeId` attached; its session stays. Whether it was kept. */
+  releaseAttached(peerNodeId: bigint): boolean {
+    return this.native.releaseAttached(peerNodeId);
+  }
+
+  /** The peers this node keeps attached, ascending. */
+  attachedPeers(): bigint[] {
+    return this.native.attachedPeers();
   }
 
   // ─── Receive ─────────────────────────────────────────────────────
