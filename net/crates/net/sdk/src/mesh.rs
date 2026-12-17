@@ -400,6 +400,10 @@ impl MeshBuilder {
     /// it starts instead of waiting for them. The file holds node ids,
     /// Noise public keys and addresses, nothing secret. See
     /// [`Mesh::keep_attached`].
+    ///
+    /// The redial runs when the node starts: register handlers before
+    /// starting it, so a restarted process never reaches a peer that still
+    /// lists its capabilities before it can serve them.
     pub fn peer_store(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.peer_store = Some(path.into());
         self

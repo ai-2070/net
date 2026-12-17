@@ -3868,6 +3868,12 @@ pub struct MeshNodeConfig {
     /// peer: node id, Noise public key, the address dialed — public
     /// material only. `None` (the default) records nothing; peers can still
     /// be kept attached explicitly.
+    ///
+    /// The redial runs on [`MeshNode::start`], and each new session carries
+    /// whatever this node has registered at that moment. Register handlers
+    /// (`serve_rpc`) before `start`, so a restarted node never advertises
+    /// itself to a peer that still lists its capabilities before it can
+    /// serve them (RECONNECTION_LATENCY_PLAN slice 5).
     pub peer_store: Option<std::path::PathBuf>,
     /// Visibility applied on publish when a channel has **no**
     /// registered config in the local

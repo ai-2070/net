@@ -1009,3 +1009,62 @@ async fn a_restarted_node_sees_its_neighbours_capabilities_at_once() {
         "the neighbour's push waited for the settle again: {call:?}"
     );
 }
+
+/// Slice 5: a restarted process that registers its handlers before it
+/// starts advertises a complete set from its first packet, so no caller is
+/// ever answered `NotFound` for a capability it still saw in the old
+/// process's announcement. (The peer-store redial runs on `start`, and the
+/// session push carries whatever is registered at that moment.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handlers_registered_before_start_leave_no_not_found_window() {
+    use net::adapter::net::mesh_rpc::RpcError;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("peers");
+    let a = build(&Ident::generate(), same).await;
+    let b_ident = Ident::generate();
+    let with_store = {
+        let store = store.clone();
+        move |cfg: MeshNodeConfig| cfg.with_peer_store(store.clone())
+    };
+    let b = build(&b_ident, with_store.clone()).await;
+    let link = Link::new(b.local_addr(), a.local_addr()).await;
+    pair(&b, &a, &link).await;
+    serve(&b, "echo").await;
+    assert!(time_to_call_service(&a, "echo", Duration::from_secs(5))
+        .await
+        .is_some());
+
+    link.cut();
+    b.shutdown().await.expect("shutdown");
+    tokio::time::sleep(ONE_WAY * 2).await;
+    let b2 = build(&b_ident, with_store).await;
+    // Ready before start: the handler exists before any peer can hear of
+    // this process.
+    serve(&b2, "echo").await;
+    link.state.targets.lock()[0] = b2.local_addr();
+    link.heal();
+    b2.start();
+
+    let start = Instant::now();
+    let (mut ok, mut not_found) = (0u32, 0u32);
+    while start.elapsed() < Duration::from_millis(800) {
+        match a
+            .call_service(
+                "echo",
+                Bytes::from_static(b"x"),
+                opts(Duration::from_millis(200)),
+            )
+            .await
+        {
+            Ok(_) => ok += 1,
+            Err(RpcError::ServerError { status, .. }) if status == 0x0001 => not_found += 1,
+            Err(_) => {}
+        }
+    }
+    eprintln!("[reconnect] ready_before_start ok={ok} not_found={not_found}");
+    assert_eq!(
+        not_found, 0,
+        "a caller was told NotFound during the restart"
+    );
+    assert!(ok > 0, "the restarted node served");
+}

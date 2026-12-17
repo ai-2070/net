@@ -3,8 +3,8 @@
 ## Status
 
 **In progress** (2026-12-17, revision 2). No target release assigned. Branch
-`zero-drop-reconnection`. Slices 0–4 are done; slice 0's section has the
-measured baseline.
+`zero-drop-reconnection`. Slices 0–5 are done (5 in part); slice 0's section has
+the measured baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
   node's capabilities are advertised and can be executed by its peers*, and the
@@ -599,12 +599,33 @@ one round trip more than a warm call.
   answers without the subscription, is an nRPC change. It is listed under
   "Not in scope" as a follow-up.
 
-### Slice 5: serve readiness
+### Slice 5: serve readiness — done in part (2026-12-17)
 
-Design 4's ready-gated dial and the retryable not-yet-serving error.
+Design 4: B never advertises what it can't serve, and a restart can't produce
+`NotFound`.
 
-- **Proof:** a call that races B's restart gets the retryable error, never
-  `NotFound`. A retry after B is ready succeeds.
+**Landed: readiness by ordering, documented and witnessed.**
+- The peer-store redial runs on `start`, and every new session carries what
+  is registered at that moment.
+- A node that registers its handlers before `start` therefore advertises a
+  complete set from its first packet.
+- `MeshNodeConfig::peer_store` and the SDK's `MeshBuilder::peer_store` now
+  say so.
+
+**Proof:**
+- `handlers_registered_before_start_leave_no_not_found_window` (new). A
+  caller hammers the service across the restart: 22 successes, 0 `NotFound`
+  answers.
+- The design's token bucket for registrations after start landed in slice 1
+  (`announce_burst`).
+
+**Deferred: a retryable "not serving yet" answer** for a call that races a
+restart whose application registers its handlers after `start`.
+- It needs a new `RpcStatus` code, which is a wire value mirrored in every
+  binding's error classifier (`error_kind_mirror`, the cross-language
+  fixtures).
+- It belongs with slice 7's binding work, or in its own change. Until then,
+  the ordering above closes the window for applications that follow it.
 
 ### Slice 6: drops and rebinds
 
