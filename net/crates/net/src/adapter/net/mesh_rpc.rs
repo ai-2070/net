@@ -9294,7 +9294,7 @@ impl MeshNode {
     /// **Concurrent first calls subscribe once** (`ReplySubscribing`):
     /// one caller per `(target, service)` does it and the others take its
     /// outcome, refusal included, and the first subscribe at a target goes
-    /// alone.
+    /// alone. One that stalls is relieved by a waiter.
     async fn ensure_reply_subscription(
         self: &Arc<Self>,
         target_node_id: u64,
@@ -9308,9 +9308,10 @@ impl MeshNode {
             return Ok(());
         }
         let subscribing = self.rpc_reply_subscribing();
+        let session = self.peer_session_id(target_node_id).unwrap_or(0);
         let leader = match subscribing
             .by_service
-            .join((target_node_id, service.to_string()))
+            .join((target_node_id, session, service.to_string()))
             .await
         {
             Turn::Lead(leader) => leader,
@@ -9327,7 +9328,11 @@ impl MeshNode {
         let first_contact = if subscribed_there {
             None
         } else {
-            match subscribing.first_contact.join(target_node_id).await {
+            match subscribing
+                .first_contact
+                .join((target_node_id, session))
+                .await
+            {
                 Turn::Lead(first) => Some(first),
                 Turn::Joined(()) => None,
             }

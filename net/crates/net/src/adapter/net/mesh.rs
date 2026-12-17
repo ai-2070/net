@@ -3698,6 +3698,8 @@ pub struct MeshNodeConfig {
     /// block is unchanged. All attempts reuse one nonce; the receiver
     /// dedupes on it (see `membership_dedupe`), so a retransmit is
     /// re-acked from the cached verdict instead of being re-authorized.
+    /// With more than one attempt, the first is also repeated early
+    /// (after 200 ms, when the attempts are further apart than that).
     ///
     /// `1` restores the pre-fix single-shot behavior.
     pub membership_max_attempts: u32,
@@ -5390,6 +5392,26 @@ where
     tokio::join!(sender, observer);
 }
 
+/// How long to wait for the ack after each transmission of a membership
+/// request: `attempts` even slices of `budget`, the first one split by an
+/// early repeat.
+///
+/// Even slices alone put the first retransmit 1.7 s out by default, and the
+/// likeliest loss needs far less: a request sent the moment a session is
+/// replaced reaches the peer before the peer has that session. The later
+/// transmissions stay where they were, so a longer outage is still outlived.
+/// One attempt means one transmission.
+fn membership_waits(budget: Duration, attempts: u32) -> impl Iterator<Item = Duration> {
+    const EARLY: Duration = Duration::from_millis(200);
+    let attempts = attempts.max(1);
+    let slice = budget / attempts;
+    let early = (attempts > 1 && slice > EARLY * 2).then_some(EARLY);
+    early
+        .into_iter()
+        .chain(std::iter::once(slice - early.unwrap_or_default()))
+        .chain((1..attempts).map(move |_| slice))
+}
+
 /// Reply-channel subscribes under way, shared by concurrent first calls.
 ///
 /// A target refuses a reply subscribe until it has pinned this node's
@@ -5397,16 +5419,40 @@ where
 /// `max_auth_failures_per_window` refusals. First calls that each
 /// subscribed for themselves turned a burst into that many refusals, and
 /// the burst locked itself out (PERF_AUDIT_2026_12_17 finding 3).
+///
+/// Both are keyed by the session too. A subscribe is a datagram: one sent on
+/// a session that is then replaced, or simply lost, hears nothing until its
+/// retransmit, and calls made since must not wait for that.
 #[cfg(feature = "cortex")]
-#[derive(Default)]
 pub(super) struct ReplySubscribing {
-    /// Per `(target, service)`: one caller subscribes, the rest take its
-    /// outcome. `Err` is the [`super::mesh_rpc::RpcError::NoRoute`] reason.
-    pub(super) by_service: SingleFlight<(u64, String), Result<(), String>>,
-    /// Per target nothing is subscribed at yet: the first service goes
-    /// alone, because it is what gets this node pinned there. The others
-    /// wait for it to end, however it ends, and then go together.
-    pub(super) first_contact: SingleFlight<u64, ()>,
+    /// Per `(target, session, service)`: one caller subscribes, the rest
+    /// take its outcome. `Err` is the
+    /// [`super::mesh_rpc::RpcError::NoRoute`] reason.
+    pub(super) by_service: SingleFlight<(u64, u64, String), Result<(), String>>,
+    /// Per `(target, session)` nothing is subscribed at yet: the first
+    /// service goes alone, because it is what gets this node pinned there.
+    /// The others wait for it to end, however it ends, and then go together.
+    pub(super) first_contact: SingleFlight<(u64, u64), ()>,
+}
+
+#[cfg(feature = "cortex")]
+impl ReplySubscribing {
+    /// How long the other calls rely on the first subscribe alone before one
+    /// of them sends its own. Covers the refusal, corrective announce and
+    /// retry of a first contact on an ordinary link; where it does not, the
+    /// extra subscribes come one at a time and ever further apart, so they
+    /// stay far below the refusals that throttle a peer.
+    const PATIENCE: Duration = Duration::from_millis(50);
+}
+
+#[cfg(feature = "cortex")]
+impl Default for ReplySubscribing {
+    fn default() -> Self {
+        Self {
+            by_service: SingleFlight::new(Self::PATIENCE),
+            first_contact: SingleFlight::new(Self::PATIENCE),
+        }
+    }
 }
 
 /// RAII single-flight gate over an `AtomicBool`.
@@ -40612,8 +40658,8 @@ impl MeshNode {
         // back as a hard error, on the control plane whose callers all just
         // retry. So put the request on the wire up to
         // `membership_max_attempts` times, splitting the ONE
-        // `membership_ack_timeout` budget across the attempts rather than
-        // giving each its own: the documented "blocks until the Ack arrives or
+        // `membership_ack_timeout` budget across the attempts
+        // (`membership_waits`) rather than giving each its own: the documented "blocks until the Ack arrives or
         // `membership_ack_timeout` elapses" contract is unchanged, and the
         // caller just gets more than one shot inside it.
         //
@@ -40624,10 +40670,10 @@ impl MeshNode {
         // re-runs an idempotent path. A fresh nonce per attempt would look
         // like N distinct requests and defeat both.
         let attempts = self.config.membership_max_attempts.max(1);
-        let per_attempt = self.config.membership_ack_timeout / attempts;
 
         let mut ack = None;
-        for attempt in 0..attempts {
+        let waits = membership_waits(self.config.membership_ack_timeout, attempts);
+        for (sent, wait) in waits.enumerate() {
             // Node-keyed: the membership request is addressed to a peer we
             // already identified. Round-tripping that id through an address
             // could not reach a peer we hold only a routed session with —
@@ -40643,7 +40689,7 @@ impl MeshNode {
             // for the next attempt — taking `rx` by value would drop the
             // channel and orphan the `Ack` still in flight from an earlier
             // transmission, turning a merely-slow publisher into a failure.
-            match tokio::time::timeout(per_attempt, &mut rx).await {
+            match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(a)) => {
                     ack = Some(a);
                     break;
@@ -40653,18 +40699,13 @@ impl MeshNode {
                         "membership ack channel closed".into(),
                     )));
                 }
-                Err(_) => {
-                    if attempt + 1 < attempts {
-                        tracing::debug!(
-                            nonce,
-                            publisher = publisher_node_id,
-                            channel = %channel,
-                            attempt = attempt + 1,
-                            attempts,
-                            "membership ack not received; retransmitting"
-                        );
-                    }
-                }
+                Err(_) => tracing::debug!(
+                    nonce,
+                    publisher = publisher_node_id,
+                    channel = %channel,
+                    transmissions = sent + 1,
+                    "membership ack not received yet"
+                ),
             }
         }
 

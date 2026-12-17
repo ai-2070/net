@@ -147,3 +147,81 @@ async fn a_burst_refused_for_good_does_not_throttle_the_peer() {
     let errors = burst(&caller, server.node_id(), &["open".to_string()]).await;
     assert!(errors.is_empty(), "the peer was throttled: {}", errors[0]);
 }
+
+/// A first subscribe that stalls (its datagram lost, say) holds up the calls
+/// behind it only briefly. This one never finishes, so nothing but relief
+/// by a waiter can release them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_first_subscribe_does_not_stall_later_calls() {
+    use super::super::single_flight::Turn;
+    let (caller, server) = connected_pair().await;
+    let services = ["cold".to_string(), "other".to_string()];
+    let _serving = serve(&server, &services);
+    let target = server.node_id();
+    let session = caller.peer_session_id(target).expect("a session");
+
+    let subscribing = caller.rpc_reply_subscribing();
+    let Turn::Lead(_stalled) = subscribing
+        .by_service
+        .join((target, session, "cold".to_string()))
+        .await
+    else {
+        panic!("nothing else is subscribing")
+    };
+    let Turn::Lead(_first) = subscribing.first_contact.join((target, session)).await else {
+        panic!("nothing else is subscribing")
+    };
+
+    let start = Instant::now();
+    let errors = burst(&caller, target, &services).await;
+    assert!(errors.is_empty(), "{}", errors[0]);
+    assert!(
+        start.elapsed() < Duration::from_millis(1_500),
+        "the calls waited {:?} behind a stalled subscribe",
+        start.elapsed()
+    );
+}
+
+/// A lone first call whose subscribe is lost recovers on an early
+/// retransmit. The first one used to be a third of the 5 s ack budget away,
+/// so this call could not take less than 1.6 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_first_subscribe_is_sent_again_soon() {
+    let (caller, server) = connected_pair().await;
+    let services = ["cold".to_string()];
+    let _serving = serve(&server, &services);
+    // The server hears nothing from the caller for a moment.
+    server.block_peer(caller.local_addr());
+    let heal = {
+        let (server, from) = (server.clone(), caller.local_addr());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.unblock_peer(&from);
+        })
+    };
+    let start = Instant::now();
+    let errors = burst(&caller, server.node_id(), &services).await;
+    heal.await.unwrap();
+    assert!(errors.is_empty(), "{}", errors[0]);
+    assert!(
+        start.elapsed() < Duration::from_millis(1_500),
+        "the lost subscribe cost {:?}",
+        start.elapsed()
+    );
+}
+
+/// The early repeat is added to the even schedule, not taken from it: the
+/// later transmissions stay where they were and the budget is unchanged.
+#[test]
+fn membership_waits_add_an_early_repeat_to_an_even_schedule() {
+    let ms = Duration::from_millis;
+    let plan = |budget, attempts| membership_waits(budget, attempts).collect::<Vec<_>>();
+    assert_eq!(plan(ms(3_000), 3), [ms(200), ms(800), ms(1_000), ms(1_000)]);
+    assert_eq!(plan(ms(300), 3), [ms(100); 3], "already close together");
+    assert_eq!(
+        plan(ms(5_000), 1),
+        [ms(5_000)],
+        "one attempt is single-shot"
+    );
+    assert_eq!(plan(ms(5_000), 0), [ms(5_000)]);
+}
