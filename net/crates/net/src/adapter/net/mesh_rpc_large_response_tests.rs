@@ -379,6 +379,44 @@ async fn partial_response_node_shutdown_releases_call_without_deadline() {
     partial_call_cleanup(End::Shutdown).await;
 }
 
+/// A call with no deadline on a node already shut down ends rather than
+/// waiting for a pass that will not run again.
+#[tokio::test]
+async fn a_call_after_shutdown_ends_without_a_deadline() {
+    let (caller, server) = connected_pair(true).await;
+    let (entered, _entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    release.notify_one();
+    let _serve = server
+        .serve_rpc(
+            "late",
+            Arc::new(PausedHandler {
+                entered,
+                release,
+                calls: Arc::default(),
+            }),
+        )
+        .unwrap();
+    let call = || {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            caller.call(
+                server.node_id(),
+                "late",
+                Bytes::new(),
+                CallOptions::default(),
+            ),
+        )
+    };
+    // Subscribed to the reply channel, so the next call gets as far as
+    // waiting for its reply; nothing releases that one's handler.
+    call().await.expect("in time").expect("the first call");
+    caller.shutdown().await.unwrap();
+    assert!(call().await.expect("the call must end").is_err());
+    assert_eq!(caller.rpc_client_pending_arc().retained_for_test(), (0, 0));
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn fragment_credit_stall_is_bounded_and_credit_can_be_reused() {
     // No receive loops: peer credit cannot be replenished by the network.

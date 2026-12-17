@@ -422,3 +422,22 @@ async fn a_cancelled_or_unretried_send_leaves_no_watch() {
     );
     assert_eq!(a.tx_progress.watched_streams(), 0);
 }
+
+/// PERF_AUDIT_2026_12_17 finding 2 — the node's own origin hash is read from
+/// its keypair, where it is cached. `EntityId::origin_hash` is a keyed
+/// BLAKE2s, and the publish path ran it twice for every packet. Both give the
+/// same value, so only the source can tell them apart.
+#[test]
+fn the_nodes_own_origin_hash_is_not_recomputed() {
+    let key = EntityKeypair::generate();
+    assert_eq!(key.origin_hash(), key.entity_id().origin_hash());
+    for (file, src) in [
+        ("mesh.rs", include_str!("mesh.rs")),
+        ("mesh_rpc.rs", include_str!("mesh_rpc.rs")),
+    ] {
+        assert!(
+            !src.contains("self.identity.entity_id().origin_hash()"),
+            "{file} recomputes the cached hash: use `self.identity.origin_hash()`"
+        );
+    }
+}

@@ -116,6 +116,12 @@ const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 /// receiver NACK.
 const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 
+/// How often pending unary calls are checked against their sessions
+/// ([`MeshNode::spawn_rpc_pending_loop`]), so the longest a call without a
+/// deadline outlives the session it was sent on.
+#[cfg(feature = "cortex")]
+const RPC_PENDING_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// How long [`MeshNode::shutdown`] waits for one background task,
 /// first for it to finish and then again for a cancellation to land.
 ///
@@ -17380,7 +17386,7 @@ impl MeshNode {
     /// stable identifier to admit in a caller-scoped authorization check
     /// (distinct from [`node_id`](Self::node_id)).
     pub fn origin_hash(&self) -> u64 {
-        self.identity.entity_id().origin_hash()
+        self.identity.origin_hash()
     }
 
     /// The per-packet authorization fast path. Writes land here on
@@ -23585,11 +23591,22 @@ impl MeshNode {
     /// table can retain a retired session (notably on shutdown), so identity
     /// alone is insufficient. Advisory inactivity is deliberately not a fence.
     pub(super) fn rpc_session_is_live(&self, node_id: u64, session_id: u64) -> bool {
-        !self.is_shutdown()
-            && self.peers.get(&node_id).is_some_and(|peer| {
-                peer.session.session_id() == session_id
-                    && !peer.session.is_receive_lifetime_retired()
-            })
+        !self.is_shutdown() && Self::holds_live_session(&self.peers, node_id, session_id)
+    }
+
+    /// The peer-table half of [`Self::rpc_session_is_live`].
+    fn holds_live_session(peers: &DashMap<u64, PeerInfo>, node_id: u64, session_id: u64) -> bool {
+        peers.get(&node_id).is_some_and(|peer| {
+            peer.session.session_id() == session_id && !peer.session.is_receive_lifetime_retired()
+        })
+    }
+
+    /// End every unary call whose session is no longer live, or whose caller
+    /// is gone.
+    #[cfg(feature = "cortex")]
+    fn retire_dead_unary_calls(&self) {
+        self.rpc_client_pending
+            .retire_unary(|node, session| self.rpc_session_is_live(node, session));
     }
 
     /// Topology epoch this node evaluates subnet authority against.
@@ -29344,6 +29361,8 @@ impl MeshNode {
         let heartbeat_handle = self.spawn_heartbeat_loop();
         let stream_grant_drainer_handle = self.spawn_stream_grant_drainer_loop();
         let retransmit_handle = self.spawn_retransmit_loop();
+        #[cfg(feature = "cortex")]
+        let rpc_pending_handle = self.spawn_rpc_pending_loop();
         let router_handle = match self.router.start() {
             Some(h) => h,
             None => {
@@ -29481,6 +29500,8 @@ impl MeshNode {
             tasks.push(heartbeat_handle);
             tasks.push(stream_grant_drainer_handle);
             tasks.push(retransmit_handle);
+            #[cfg(feature = "cortex")]
+            tasks.push(rpc_pending_handle);
             tasks.push(router_handle);
             tasks.push(capability_gc_handle);
             tasks.push(capability_parts_handle);
@@ -37328,6 +37349,28 @@ impl MeshNode {
         })
     }
 
+    /// End unary calls whose session has gone, every
+    /// [`RPC_PENDING_CHECK_INTERVAL`]. One pass over the pending calls for
+    /// the node, where each call used to arm a timer of its own.
+    #[cfg(feature = "cortex")]
+    fn spawn_rpc_pending_loop(&self) -> JoinHandle<()> {
+        let pending = self.rpc_client_pending.clone();
+        let peers = self.peers.clone();
+        let shutdown = self.shutdown.clone();
+        let shutdown_notify = self.shutdown_notify.clone();
+        tokio::spawn(async move {
+            while !shutdown.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = tokio::time::sleep(RPC_PENDING_CHECK_INTERVAL) => {}
+                    // `shutdown` makes the last pass itself.
+                    _ = shutdown_notify.notified() => continue,
+                }
+                pending
+                    .retire_unary(|node, session| Self::holds_live_session(&peers, node, session));
+            }
+        })
+    }
+
     /// Timeout-driven retransmit (STREAM_RETRANSMIT D-4). Every
     /// [`RETRANSMIT_TICK`], walk peers' reliable streams for packets whose
     /// RTO has elapsed and resend them (rebuilt with a fresh AEAD counter,
@@ -39046,7 +39089,7 @@ impl MeshNode {
     /// headers.
     #[cfg(feature = "cortex")]
     pub(super) fn public_key_origin_hash(&self) -> u64 {
-        self.identity.entity_id().origin_hash()
+        self.identity.origin_hash()
     }
 
     /// Per-service nRPC route lookup with lazy build.
@@ -50865,7 +50908,7 @@ impl MeshNode {
         // origin_hash; routing-hash collisions in the lower 32
         // bits are benign for the chain-routing use case (the
         // receiver compares full hashes when it matters).
-        builder.set_origin_hash(self.identity.entity_id().origin_hash());
+        builder.set_origin_hash(self.identity.origin_hash());
         // The ticket's flags: the stream's effective mode, and the boundary
         // statement if this sequence holds it.
         let flags = ticket.flags();
@@ -50917,7 +50960,7 @@ impl MeshNode {
                 fragment: None,
                 header: Some(net_wire::reliability::HeaderStamp {
                     channel_hash: channel_hash as u16,
-                    origin_hash: self.identity.entity_id().origin_hash(),
+                    origin_hash: self.identity.origin_hash(),
                 }),
             })
         });
@@ -59464,6 +59507,11 @@ impl Adapter for MeshNode {
         // `ServeHandleDropped` — before the task drain.
         #[cfg(feature = "cortex")]
         super::cortex::rpc::org_registry_retire_all(self.protected_call_registry_key);
+        // The flag is up, so no session counts as live any more: every
+        // unary call still waiting ends here. One registered after this pass
+        // sees the flag itself.
+        #[cfg(feature = "cortex")]
+        self.retire_dead_unary_calls();
         self.shutdown_notify.notify_waiters();
         self.router.stop();
 

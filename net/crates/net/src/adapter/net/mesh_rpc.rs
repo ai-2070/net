@@ -9088,22 +9088,14 @@ impl MeshNode {
         // short-circuit to RpcError::Cancelled, leaving
         // guard.completed = false so Drop fires CANCEL on the wire.
 
-        // The pending entry owns all incomplete fragments. Retire it on
-        // session turnover even when the caller chose no deadline.
-        let rx = async {
-            tokio::pin!(rx);
-            let mut check = tokio::time::interval(std::time::Duration::from_millis(100));
-            loop {
-                tokio::select! {
-                    result = &mut rx => return result,
-                    _ = check.tick() => {
-                        if !self.rpc_session_is_live(target_node_id, expected_session) {
-                            pending.cancel(call_id);
-                        }
-                    }
-                }
-            }
-        };
+        // The pending entry owns all incomplete fragments, and is retired on
+        // session turnover even when the caller chose no deadline: by the
+        // node's pass over every pending call (`retire_dead_unary_calls`).
+        // Checked once here because the last such pass, at shutdown, may
+        // have run before this entry existed.
+        if !self.rpc_session_is_live(target_node_id, expected_session) {
+            pending.cancel(call_id);
+        }
 
         // Race the receiver against the deadline AND the cancel
         // signal. Each branch lifts to the same outcome shape
