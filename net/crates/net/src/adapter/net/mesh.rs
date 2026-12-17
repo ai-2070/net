@@ -23162,6 +23162,42 @@ impl MeshNode {
         );
     }
 
+    /// Bench/test helper — install `node_id` at `addr` through the production
+    /// install path, indexes included (which [`Self::test_install_session`]
+    /// leaves out): a direct peer, or with `routed` one attached through a
+    /// single-hop routed handshake.
+    ///
+    /// Gated like the seams above: a live session is security-relevant state.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn test_install_neighbour(
+        &self,
+        node_id: u64,
+        addr: SocketAddr,
+        keys: SessionKeys,
+        routed: bool,
+    ) {
+        let addr = PeerAddr::Udp(addr);
+        if routed {
+            self.install_routed(node_id, addr, keys, None, None, false);
+        } else {
+            self.install_direct(node_id, addr, keys, None, None);
+        }
+    }
+
+    /// Bench/test helper — the receive path's session lookup for a frame
+    /// without a routing header, as `(source, session id) -> node id`. One
+    /// dispatch context serves every call, as it does on the receive task.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn test_direct_frame_resolver(&self) -> impl Fn(SocketAddr, u64) -> Option<u64> {
+        let ctx = self.dispatch_ctx();
+        move |source, session_id| {
+            Self::resolve_direct_frame(PeerAddr::Udp(source), session_id, &ctx)
+                .map(|found| found.peer_node_id)
+        }
+    }
+
     /// Test/debug accessor for the live [`NetSession`] to a peer.
     /// Integration tests use it to drive session-level state (e.g. open
     /// a stream to make a session "busy" for the upgrade C3 gate), and
