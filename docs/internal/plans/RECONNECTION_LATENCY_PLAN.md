@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (2026-12-17, revision 2). No target release assigned. Branch
-`zero-drop-reconnection`. Slices 0 and 1 are done; slice 0's section has the
+`zero-drop-reconnection`. Slices 0–2 are done; slice 0's section has the
 measured baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
@@ -323,11 +323,14 @@ are in brackets.
    restore the entries the Failed verdict removed. Thirty `session_timeout`s
    later the dead-peer sweep drops the session, and nothing redials. Gap 3 is
    therefore as costly as gap 1.
-2. **The redial's first handshake attempt fails outright.** It costs one full
-   1 s attempt timeout plus the retry, where the code reading predicted the
-   300 ms probe round. The likely cause is that A refuses the unproven msg1
-   (`RefuseFresh`) while the old session was heard within `busy_liveness`; not
-   yet traced. Slice 3 removes the wait either way.
+2. ~~**The redial's first handshake attempt fails outright.**~~ **Corrected in
+   slice 2: this was a harness artifact.** The proxy forwarded datagrams from
+   any source, and the shut-down process's socket still emitted one
+   authenticated datagram. A therefore saw its old session "answer" the NHS-02
+   probe round and correctly refused the new handshake. The proxy now accepts
+   only each end's current address, and `restart()` cuts the link before the
+   shutdown, which models a crash. The redial then takes the predicted probe
+   round: 359 ms, of which 300 ms is the round.
 3. **A short drop costs one heartbeat tick (95 ms against a 20 ms floor).** Not
    yet traced. Slice 6 checks the health filter in `call_service`.
 
@@ -402,20 +405,72 @@ Planned as design 5's re-push on recovery, design 4's token bucket, and design
 - Not yet extended: org-scoped parts (`capability_parts_org`). Their failure
   path is unchanged, and the recovery push resends the org era too.
 
-### Slice 2: redial
+### Slice 2: redial — done (2026-12-17)
 
 Design 2: the persisted peer set, the parallel fan-out, the survivor-side probe
-and redial, the core keep-attached set, the SDK API, and the CLI's attach step
-moved onto it.
+and redial, the core keep-attached set, and the SDK API. One constraint shapes
+it. A Noise NK handshake can be started only by the side that knows the other's
+static key, so a restarted node can redial only the peers it originally dialed,
+and peers that dialed it must redial it themselves. Both halves are therefore
+needed.
 
-- **Proof:**
-  - restart with B redialing: session at `R + ε` with current peers, still above
-    the floor because the probe round remains;
-  - restart with a survivor redialing: `d + 2R + ε`;
-  - a stale-session call now fails fast instead of hanging;
-  - the existing CLI tests `cli/tests/relay_join.rs` and
-    `cli/tests/subnet_join.rs` pass;
-  - N survivors redialing one hub keep `responder_handshakes_paced` at 0.
+**Landed** (`src/adapter/net/redial.rs`, a child module of `mesh`):
+
+- **Dial recording.** Every session a node initiates (`connect`, and
+  `connect_via` to a plain address) records the peer's node id, Noise key and
+  the address dialed.
+- **`MeshNodeConfig::peer_store`** (SDK: `MeshBuilder::peer_store`). When set,
+  the recorded peers persist to a text file: one line per peer, public material
+  only, replaced atomically on change. They are also kept attached. A node
+  built on the same file redials all of them in parallel on its supervisor's
+  first pass after `start`.
+- **Keep-attached.** `MeshNode::keep_attached`, `keep_attached_via`,
+  `release_attached` and `attached_peers`, mirrored on the SDK's `Mesh`. A
+  supervisor pass runs every half heartbeat interval and wakes on cues. It
+  checks each kept peer:
+  - **Missing session:** dial.
+  - **Suspect session:** probe it (NHS-02), and dial if nothing authenticated
+    arrives within one probe window. A session is suspect when it is direct and
+    has been silent for three heartbeat intervals, when the failure detector
+    suspects or failed the peer, or when cued.
+  - **The cue:** the capability-part path signals it when a kept peer's era
+    advances. A replaced process starts a new era, which is how a survivor
+    holding an idle routed session learns of a restart with no heartbeat to
+    miss.
+  - **Failed redials** back off from 100 ms, doubling to 5 s, with up to a
+    quarter of jitter.
+- **Push on a single-hop routed install.** A single-hop routed handshake (the
+  relay is the destination: a remote attach, or a restarted node redialing its
+  neighbour) is an adjacency, so it now pushes the announcement both ways, as
+  `connect` and `accept` do:
+  - the initiator pushes at once;
+  - the responder pushes after the existing replay settle.
+
+  Before, the far end learned the restarted node's capabilities only from its
+  next keep-alive.
+- **Not done here: moving the CLI's `spawn_joined_link` onto keep-attached.**
+  Its loop also presents subnet credentials and renews leaves per session.
+  The bindings come in slice 7.
+
+**Proof** (`reconnect_latency`; floors are 10 ms for a view and 20 ms for a
+call):
+- `a_restarted_node_redials_its_peer_store` (new): session 357 ms after the
+  restarted process starts, first call at 422 ms. Before, it never
+  reconnected. The 300 ms of A's probe round left in it is slice 3's.
+- `a_survivor_redials_a_restarted_peer_it_keeps_attached` (was
+  `restart_without_a_redial`): 706 ms, against never. That is three silent
+  heartbeats plus one probe window plus one handshake. A restarted peer that
+  knows nothing of the survivor cannot tell it anything sooner.
+- `a_stale_end_to_end_session_is_replaced_on_the_era_cue` (was
+  `stale_end_to_end_session_hangs_until_the_deadline`): X's call through A
+  succeeds 960 ms after the restarted B dials A. Before, every call hung to
+  its deadline.
+- `nothing_redials_a_peer_that_is_not_kept` (new): the old behaviour, for
+  unkept peers.
+- `restart_with_a_new_capability`: 3.06 s → 389 ms for the view.
+  `legacy_restart_with_a_new_capability`: 2.68 s → 385 ms.
+- Units in `redial::tests` (5): the backoff bounds, a store round trip, a
+  damaged store line, kept versus recorded, and cues.
 
 ### Slice 3: restart proof
 

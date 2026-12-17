@@ -1036,6 +1036,8 @@ fn stream_stats_of(state: &StreamState) -> StreamStats {
 }
 #[path = "capability_parts.rs"]
 mod capability_parts;
+#[path = "redial.rs"]
+mod redial;
 use super::reroute::ReroutePolicy;
 use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
@@ -3224,6 +3226,9 @@ struct DispatchCtx {
     /// the relay part cache and the repair client. See the matching field
     /// on `MeshNode`.
     capability_parts: Arc<capability_parts::CapabilityParts>,
+    /// Keep-attached redial state: a newer capability era from a kept
+    /// peer cues a check of its session (RECONNECTION_LATENCY_PLAN slice 2).
+    redial: Arc<redial::Redial>,
     /// Whether inbound `CapabilityAnnouncement` packets without a
     /// signature are dropped. Validity is not enforced yet.
     require_signed_capabilities: bool,
@@ -3836,6 +3841,15 @@ pub struct MeshNodeConfig {
     /// whose identity is not configured must supply its stored key here,
     /// or every restart strands the nodes that pinned it.
     pub static_key: Option<NoiseStaticKey>,
+    /// Where this node records the peers it dials, so that it redials them
+    /// when it is restarted on the same store (RECONNECTION_LATENCY_PLAN
+    /// slice 2). With a store, every peer this node initiates a session to
+    /// is also kept attached ([`MeshNode::keep_attached`]): redialed when
+    /// its session goes quiet or its process is replaced. One line per
+    /// peer: node id, Noise public key, the address dialed — public
+    /// material only. `None` (the default) records nothing; peers can still
+    /// be kept attached explicitly.
+    pub peer_store: Option<std::path::PathBuf>,
     /// Visibility applied on publish when a channel has **no**
     /// registered config in the local
     /// [`ChannelConfigRegistry`]. Defaults to
@@ -4204,6 +4218,7 @@ impl MeshNodeConfig {
             subnet_control_channel: None,
             subnet_floor_store: None,
             static_key: None,
+            peer_store: None,
             default_visibility: Visibility::Global,
             unregistered_channels: UnregisteredChannelPolicy::default(),
             min_announce_interval: Duration::from_secs(10),
@@ -4601,6 +4616,13 @@ impl MeshNodeConfig {
     /// [`Self::static_key`].
     pub fn with_static_key(mut self, key: NoiseStaticKey) -> Self {
         self.static_key = Some(key);
+        self
+    }
+
+    /// Record dialed peers in `path` and redial them on restart. See
+    /// [`Self::peer_store`].
+    pub fn with_peer_store(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.peer_store = Some(path.into());
         self
     }
 
@@ -14969,6 +14991,8 @@ pub struct MeshNode {
     /// installs into `capability_fold`, the relay part cache that answers
     /// `Want`s and replays to late attachers, and the repair client.
     capability_parts: Arc<capability_parts::CapabilityParts>,
+    /// Keep-attached redial state (RECONNECTION_LATENCY_PLAN slice 2).
+    redial: Arc<redial::Redial>,
     /// Origin-side announce rate-limit state. Compared against
     /// `config.min_announce_interval` on every `announce_capabilities_with`
     /// call; within-window calls coalesce to a local self-index
@@ -16017,6 +16041,9 @@ impl MeshNode {
         // announcement through the node, which only exists once `start`
         // has populated `self_weak`.
         let capability_parts = Arc::new(capability_parts::CapabilityParts::new());
+        // Slice 2: the keep-attached state, loaded from the peer store if one
+        // is configured, shared with the dispatch context for era cues.
+        let redial = Arc::new(redial::Redial::new(config.peer_store.clone()));
         let capability_parts_failure = capability_parts.clone();
         let capability_parts_recovery = capability_parts.clone();
         let self_weak: Arc<std::sync::OnceLock<std::sync::Weak<MeshNode>>> =
@@ -17112,6 +17139,7 @@ impl MeshNode {
             seen_announcements: Arc::new(DashMap::new()),
             relay_announcements: Arc::new(DashMap::new()),
             capability_parts,
+            redial,
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
             chain_holders: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -27793,6 +27821,10 @@ impl MeshNode {
             .handshake_initiator(PeerAddr::Udp(peer_addr), peer_pubkey, peer_node_id)
             .await?;
         let session_id = keys.session_id;
+        let dial = redial::DialInfo {
+            pubkey: *peer_pubkey,
+            via: peer_addr,
+        };
 
         // Shared peer install (NetSession + router + peers +
         // peer_addrs + addr_to_node). DIRECT: the peer answered at
@@ -27806,6 +27838,9 @@ impl MeshNode {
             return Err(self.install_refused());
         }
         self.note_peer_flags(peer_node_id, session_id, peer_flags);
+        // This node initiated, so it holds the peer's Noise key: it can
+        // redial it (RECONNECTION_LATENCY_PLAN slice 2).
+        self.redial.record_dial(peer_node_id, dial);
 
         // Direct-handshake-only post-install wiring. Routed
         // handshakes (`connect_via`) intentionally skip these:
@@ -29145,6 +29180,11 @@ impl MeshNode {
         #[cfg(feature = "nat-traversal")]
         if transition == StartTransition::Started {
             let _upgrade_loop_handle = self.spawn_direct_upgrade_loop();
+        }
+        // Keep-attached redial (RECONNECTION_LATENCY_PLAN slice 2): peers
+        // recorded in a peer store are dialed on the supervisor's first pass.
+        if transition == StartTransition::Started {
+            self.spawn_redial_supervisor();
         }
         match transition {
             StartTransition::Started | StartTransition::AlreadyStarted => Ok(()),
@@ -31071,6 +31111,7 @@ impl MeshNode {
             seen_announcements: self.seen_announcements.clone(),
             relay_announcements: self.relay_announcements.clone(),
             capability_parts: self.capability_parts.clone(),
+            redial: self.redial.clone(),
             require_signed_capabilities: self.config.require_signed_capabilities,
             local_subnet: self.local_subnet,
             local_subnet_policy: self.local_subnet_policy.clone(),
@@ -34312,7 +34353,14 @@ impl MeshNode {
         let replay = hop_count == 0;
         // Only across a BLIND relay (not a mesh member, so nothing floods
         // between the two ends); a mesh relay floods both announcements.
-        let this = if matches!(source, PeerAddr::Relayed { .. }) {
+        // And to a peer that attached to THIS node (`hop_count == 0`, the
+        // same peers that get the replay): no mesh hop sits between us to
+        // flood it, so without the push such a peer — a restarted node that
+        // redialed us — learned our capabilities only from our next
+        // keep-alive (RECONNECTION_LATENCY_PLAN slice 2). The push waits
+        // out the settle, as the replay does, because it could otherwise
+        // overtake the initiator's install of its end.
+        let this = if matches!(source, PeerAddr::Relayed { .. }) || hop_count == 0 {
             ctx.self_weak.get().cloned()
         } else {
             None
@@ -56812,6 +56860,18 @@ impl MeshNode {
             return Err(self.install_refused());
         }
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
+        // An initiator holds the far end's Noise key, so it can redial it
+        // through the same relay (RECONNECTION_LATENCY_PLAN slice 2). A
+        // blind-relay or RTC endpoint is not a plain address to dial again.
+        if let PeerAddr::Udp(addr) = via {
+            self.redial.record_dial(
+                dest_node_id,
+                redial::DialInfo {
+                    pubkey: *dest_pubkey,
+                    via: addr,
+                },
+            );
+        }
         // A peer behind a BLIND relay learns this node's own announcement
         // (its direct hint included) now rather than at the next
         // re-announce: the relay is not a mesh member, so nothing floods
@@ -56820,6 +56880,16 @@ impl MeshNode {
         // (`rtc_classifier::an_ice_pair_schedules_the_upgrade_attempt`).
         if matches!(via, PeerAddr::Relayed { .. }) {
             self.spawn_routed_announcement_push(dest_node_id);
+        } else if hops == 0 {
+            // A single-hop routed handshake (the relay IS the destination:
+            // a remote attach, or a restarted node redialing its
+            // neighbour) is an adjacency, and no mesh hop floods our
+            // announcement to the far end: push it, as `connect` does.
+            // No settle is needed on this side: the responder installed
+            // its end before it sent the msg2 we just read. Without this
+            // the far end learned a restarted node's capabilities only
+            // from its next keep-alive (RECONNECTION_LATENCY_PLAN slice 2).
+            self.push_local_announcement(dest_node_id).await;
         }
 
         Ok(dest_node_id)

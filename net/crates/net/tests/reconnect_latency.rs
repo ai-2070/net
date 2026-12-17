@@ -94,6 +94,9 @@ struct LinkState {
     targets: Mutex<[SocketAddr; 2]>,
     /// While set, every datagram in both directions is dropped.
     cut: AtomicBool,
+    /// Datagrams dropped because they came from an address that is not
+    /// (or no longer) the end a face serves.
+    foreign: std::sync::atomic::AtomicU64,
 }
 
 impl Link {
@@ -105,6 +108,7 @@ impl Link {
             faces: Mutex::new([face_a.clone(), face_b.clone()]),
             targets: Mutex::new([a_real, b_real]),
             cut: AtomicBool::new(false),
+            foreign: std::sync::atomic::AtomicU64::new(0),
         });
         let link = Arc::new(Self {
             state: state.clone(),
@@ -128,10 +132,18 @@ impl Link {
                 // just shut down, say) surfaces as `WSAECONNRESET` on the
                 // NEXT receive. That is not this socket failing: keep
                 // reading. A pump stops only when it is aborted.
-                let Ok((n, _src)) = face.recv_from(&mut buf).await else {
+                let Ok((n, src)) = face.recv_from(&mut buf).await else {
                     continue;
                 };
                 if state.cut.load(Ordering::Acquire) {
+                    continue;
+                }
+                // Only the end this face serves may send through it, as
+                // only the live process holds its address: whatever a
+                // replaced process still emits from its old socket is not
+                // on the network any more.
+                if src != state.targets.lock()[from] {
+                    state.foreign.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let datagram = buf[..n].to_vec();
@@ -447,7 +459,14 @@ async fn restart(
     services: &[&str],
     tweak: fn(MeshNodeConfig) -> MeshNodeConfig,
 ) -> (Arc<MeshNode>, Duration) {
+    // A crash, not a goodbye: cut the link first so nothing the old
+    // process sends while shutting down (or still has in flight through
+    // the proxy's delay) reaches its peers. A survivor that heard from the
+    // old session after a new handshake's probe round began would
+    // rightly refuse the new handshake (NHS-02).
+    link.cut();
     b.shutdown().await.expect("shutdown");
+    tokio::time::sleep(ONE_WAY * 2).await;
     let started = Instant::now();
     let b2 = build(ident, tweak).await;
     b2.start();
@@ -456,6 +475,7 @@ async fn restart(
     }
     let startup = started.elapsed();
     link.retarget_b(b2.local_addr());
+    link.heal();
     (b2, startup)
 }
 
@@ -552,11 +572,46 @@ async fn restart_with_a_new_capability() {
     );
 }
 
-/// B restarts and does not redial (it lost its peer list, or A was the
-/// one that dialed). Nothing in core redials from A's side, so A stays
-/// on the dead session. This test pins that gap; slice 2 flips it.
+/// B restarts without redialing anyone: A dialed B, so only A holds the
+/// Noise key a handshake needs. Before slice 2 nothing in core redialed,
+/// and A stayed on the dead session. Now A keeps B attached: three silent
+/// heartbeat intervals make the session suspect, a probe goes unanswered,
+/// and A redials. Floor for this direction: noticing the silence, since a
+/// restarted B that knows nothing of A cannot tell it anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restart_without_a_redial() {
+async fn a_survivor_redials_a_restarted_peer_it_keeps_attached() {
+    let Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    } = adjacent(same).await;
+    assert!(
+        a.keep_attached(b.node_id()),
+        "a dialed b, so it can keep it"
+    );
+    let (_b2, _) = restart(&b, &b_ident, &link, &["echo"], same).await;
+
+    let t0 = Instant::now();
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(5)).await;
+    eprintln!(
+        "[reconnect] survivor_redials call={} ({}ms)",
+        ms(call),
+        t0.elapsed().as_millis()
+    );
+    let call = call.expect("a keeps the restarted b attached");
+    // Three silent heartbeats (300 ms here), one probe window (300 ms),
+    // one routed handshake.
+    assert!(
+        call < scaled(Duration::from_secs(5)) * 3 + Duration::from_millis(900),
+        "survivor redial regressed: {call:?}"
+    );
+}
+
+/// Without keep-attached nothing redials: the gap slice 2 closes only for
+/// the peers a node keeps (or records in a peer store).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_redials_a_peer_that_is_not_kept() {
     let Adjacent {
         a,
         b,
@@ -564,24 +619,76 @@ async fn restart_without_a_redial() {
         link,
     } = adjacent(same).await;
     let (_b2, _) = restart(&b, &b_ident, &link, &["echo"], same).await;
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(2)).await;
+    eprintln!("[reconnect] not_kept call={}", ms(call));
+    assert!(call.is_none(), "an unkept peer is not redialed");
+}
 
-    let budget = Duration::from_secs(3);
-    let call = time_to_call_service(&a, "echo", budget).await;
-    eprintln!("[reconnect] restart_without_a_redial call={}", ms(call));
+/// B dialed A, recording it in its peer store. B crashes and a new process
+/// starts on the same store: it redials A the moment it starts. What is
+/// left above the floor is A's NHS-02 probe round on the old session
+/// (slice 3 removes it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_node_redials_its_peer_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("peers");
+    let a = build(&Ident::generate(), same).await;
+    let b_ident = Ident::generate();
+    let with_store = {
+        let store = store.clone();
+        move |cfg: MeshNodeConfig| cfg.with_peer_store(store.clone())
+    };
+    let b = build(&b_ident, with_store.clone()).await;
+    // B is the dialer here, so the link's "A" end is B.
+    let link = Link::new(b.local_addr(), a.local_addr()).await;
+    pair(&b, &a, &link).await;
+    serve(&b, "echo").await;
     assert!(
-        call.is_none(),
-        "today nothing redials a restarted peer; if this now reconnects, \
-         tighten the bound (slice 2)"
+        time_to_call_service(&a, "echo", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "precondition: a can call b"
+    );
+    assert_eq!(b.attached_peers(), vec![a.node_id()], "b recorded a");
+
+    // Crash B: cut, shut down, start a new process on the same store.
+    link.cut();
+    b.shutdown().await.expect("shutdown");
+    tokio::time::sleep(ONE_WAY * 2).await;
+    let old_session = a.peer_session_id(b.node_id());
+    let b2 = build(&b_ident, with_store).await;
+    // The proxy's "A" end is B: point it at the new process.
+    link.state.targets.lock()[0] = b2.local_addr();
+    link.heal();
+    serve(&b2, "echo").await;
+    let t0 = Instant::now();
+    b2.start();
+    let session = time_until(Duration::from_secs(5), || {
+        a.peer_session_id(b2.node_id()) != old_session
+    })
+    .await;
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(5))
+        .await
+        .map(|_| t0.elapsed());
+    eprintln!(
+        "[reconnect] peer_store_redial session={} call={}",
+        ms(session),
+        ms(call)
+    );
+    let call = call.expect("the restarted b redials a from its store");
+    assert!(
+        call < Duration::from_secs(1),
+        "peer-store redial regressed: {call:?}"
     );
 }
 
-/// X holds an end-to-end session with B through A. B restarts and
-/// redials only A. X's calls ride its stale session: B drops them
-/// silently, so each one runs to its deadline instead of failing fast.
-/// This pins the hang; slices 2 and 3 replace it with a fast failure and
-/// a new session.
+/// X holds an end-to-end session with B through A, and keeps B attached.
+/// B restarts and redials A. B's new capability era reaches X through A,
+/// which cues X to probe its session with B; the old process cannot
+/// answer, so X redials B through A and its calls go through again. Before
+/// slice 2 X's calls rode the dead session and each ran to its deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_end_to_end_session_hangs_until_the_deadline() {
+async fn a_stale_end_to_end_session_is_replaced_on_the_era_cue() {
     let a = build(&Ident::generate(), same).await;
     let b_ident = Ident::generate();
     let b = build(&b_ident, same).await;
@@ -595,6 +702,10 @@ async fn stale_end_to_end_session_hangs_until_the_deadline() {
         .await
         .expect("x opens an end-to-end session with b through a");
     assert!(
+        x.keep_attached(b.node_id()),
+        "x dialed b, so it can keep it"
+    );
+    assert!(
         time_to_call(&x, b.node_id(), "echo", Duration::from_secs(5))
             .await
             .is_some(),
@@ -602,37 +713,20 @@ async fn stale_end_to_end_session_hangs_until_the_deadline() {
     );
 
     let (b2, _) = restart(&b, &b_ident, &ab, &["echo"], same).await;
+    let t0 = Instant::now();
     b2.connect_via(ab.a_as_seen_by_b(), a.public_key(), a.node_id())
         .await
         .expect("b redials a");
+    let call = time_to_call(&x, b2.node_id(), "echo", Duration::from_secs(5))
+        .await
+        .map(|_| t0.elapsed());
+    eprintln!("[reconnect] stale_end_to_end call={}", ms(call));
+    let call = call.expect("x replaces its stale session with b");
+    // B's redial (probe round at A), the era's flight to X, X's probe
+    // window on the stale session, and X's routed handshake.
     assert!(
-        time_to_call(&a, b2.node_id(), "echo", Duration::from_secs(5))
-            .await
-            .is_some(),
-        "a reaches the restarted b"
-    );
-
-    let deadline = Duration::from_millis(800);
-    let t0 = Instant::now();
-    let outcome = x
-        .call(
-            b2.node_id(),
-            "echo",
-            Bytes::from_static(b"ping"),
-            opts(deadline),
-        )
-        .await;
-    let took = t0.elapsed();
-    eprintln!(
-        "[reconnect] stale_end_to_end_session ok={} took={}ms",
-        outcome.is_ok(),
-        took.as_millis()
-    );
-    assert!(outcome.is_err(), "x's stale session cannot reach the new b");
-    assert!(
-        took >= deadline - Duration::from_millis(50),
-        "today the call hangs until its deadline ({took:?}); if it now \
-         fails fast, tighten this (slice 2)"
+        call < Duration::from_millis(1500),
+        "stale end-to-end session regressed: {call:?}"
     );
 }
 

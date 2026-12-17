@@ -890,6 +890,11 @@ pub(super) struct Ingest {
     /// Unexpired copies for the peers waiting on them ([`PULL_WAIT_MS`]),
     /// hop count bumped.
     pub(super) pass_on: Vec<(u64, Bytes)>,
+    /// The origin's stream moved to a newer era than the one held: a
+    /// restarted process starts a new era, so a session this node holds
+    /// with the origin may belong to the process it replaced
+    /// (RECONNECTION_LATENCY_PLAN slice 2).
+    pub(super) era_advanced: bool,
 }
 
 /// What one housekeeping pass asks the glue to do.
@@ -1413,7 +1418,11 @@ impl CapabilityParts {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         inner.dedup.insert(PartKey::of(origin, &header, refresh));
+        let era_before = inner.receiver.era(stream).map(|(era, _)| era);
         let verdict = inner.receiver.receive(from, origin, part, now);
+        let era_after = inner.receiver.era(stream).map(|(era, _)| era);
+        let era_advanced =
+            matches!((era_before, era_after), (Some(before), Some(after)) if after > before);
         let mut pass_on = Vec::new();
         // What the part may claim to live, held to the receiver's maximum
         // TTL, as the receiver holds it.
@@ -1487,6 +1496,7 @@ impl CapabilityParts {
             forward: taken,
             store_changed,
             pass_on,
+            era_advanced,
         }
     }
 
@@ -2394,6 +2404,11 @@ impl MeshNode {
         );
         if ingest.store_changed {
             parts.wake();
+        }
+        // A newer era from a peer this node keeps attached: its process
+        // may have been replaced, so check the session it holds with it.
+        if ingest.era_advanced {
+            ctx.redial.cue(origin);
         }
         // Unexpired copies for the peers that wanted them (review after
         // v0.48), one send task per peer.

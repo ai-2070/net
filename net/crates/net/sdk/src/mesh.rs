@@ -246,6 +246,7 @@ pub struct MeshBuilder {
     subnet_attachment: Option<crate::subnet::TopologySubnetId>,
     subnet_control_channel: Option<net::adapter::net::ChannelName>,
     subnet_floor_store: Option<std::path::PathBuf>,
+    peer_store: Option<std::path::PathBuf>,
     static_key: Option<net::adapter::net::NoiseStaticKey>,
     subnet_exports: Vec<crate::subnet::NamedSubnetExport>,
     /// RTC transport for this node (R6): a browser-facing anchor
@@ -286,6 +287,7 @@ impl MeshBuilder {
             subnet_attachment: None,
             subnet_control_channel: None,
             subnet_floor_store: None,
+            peer_store: None,
             static_key: None,
             subnet_exports: Vec::new(),
             #[cfg(feature = "webrtc")]
@@ -389,6 +391,17 @@ impl MeshBuilder {
     /// should not rely on.
     pub fn subnet_attachment(mut self, path: crate::subnet::TopologySubnetId) -> Self {
         self.subnet_attachment = Some(path);
+        self
+    }
+
+    /// Record the peers this node dials in the file at `path`, keep them
+    /// attached, and redial all of them when a node is built again on the
+    /// same file — a restarted process reconnects to its peers the moment
+    /// it starts instead of waiting for them. The file holds node ids,
+    /// Noise public keys and addresses, nothing secret. See
+    /// [`Mesh::keep_attached`].
+    pub fn peer_store(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.peer_store = Some(path.into());
         self
     }
 
@@ -621,6 +634,9 @@ impl MeshBuilder {
         }
         if let Some(channel) = self.subnet_control_channel {
             config = config.with_subnet_control_channel(channel);
+        }
+        if let Some(path) = self.peer_store {
+            config = config.with_peer_store(path);
         }
         if let Some(dir) = self.subnet_floor_store {
             config = config.with_subnet_floor_store(dir);
@@ -917,6 +933,38 @@ impl Mesh {
         budget: std::time::Duration,
     ) -> Result<net::adapter::net::SessionPath> {
         Ok(self.node.ensure_session(node_id, budget).await?)
+    }
+
+    /// Keep `node_id` attached: redial it whenever its session is missing,
+    /// goes quiet for three heartbeat intervals, is suspected by the failure
+    /// detector, or a newer capability era from it shows its process was
+    /// replaced and its session no longer answers. Uses the address and key
+    /// of the session this node last opened to it; returns `false` when this
+    /// node never dialed it (the handshake needs the peer's Noise key — see
+    /// [`Self::keep_attached_via`]).
+    pub fn keep_attached(&self, node_id: u64) -> bool {
+        self.node.keep_attached(node_id)
+    }
+
+    /// [`Self::keep_attached`], dialing `node_id` at `via` (the peer itself
+    /// or a relay toward it) with its Noise public key `pubkey`.
+    pub fn keep_attached_via(&self, node_id: u64, via: &str, pubkey: &[u8; 32]) -> Result<()> {
+        let addr: SocketAddr = via
+            .parse()
+            .map_err(|e| SdkError::Config(format!("invalid address: {}", e)))?;
+        self.node.keep_attached_via(node_id, addr, *pubkey);
+        Ok(())
+    }
+
+    /// Stop keeping `node_id` attached; its session, if any, stays.
+    /// Returns whether it was kept.
+    pub fn release_attached(&self, node_id: u64) -> bool {
+        self.node.release_attached(node_id)
+    }
+
+    /// The peers this node keeps attached, ascending.
+    pub fn attached_peers(&self) -> Vec<u64> {
+        self.node.attached_peers()
     }
 
     pub async fn connect_via(
