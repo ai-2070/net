@@ -1085,7 +1085,8 @@ async fn handlers_registered_before_start_leave_no_not_found_window() {
             .await
         {
             Ok(_) => ok += 1,
-            Err(RpcError::ServerError { status, .. }) if status == 0x0001 => not_found += 1,
+            // 0x0001 is `RpcStatus::NotFound`.
+            Err(RpcError::ServerError { status: 0x0001, .. }) => not_found += 1,
             Err(_) => {}
         }
     }
