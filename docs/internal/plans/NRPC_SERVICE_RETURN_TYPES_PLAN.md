@@ -1,8 +1,8 @@
 # nRPC service return types — plan
 
-**Status: design decisions agreed (2026-12-18); no phase is authorized for
-build yet.** Phases 7–9 (type generation, optional validation, selecting by
-contract) were added the same day. Written at `master` `c8b113c08`. Paths are relative to
+**Status: being built (2026-12-18).** The design decisions were agreed and
+the build authorized the same day. The Status section at the end says which
+phases have landed. Written at `master` `c8b113c08`. Paths are relative to
 `net/crates/net/` unless they start with `docs/` or `go/`.
 
 ## The gap
@@ -85,39 +85,55 @@ Agreed by the owner on 2026-12-18.
 
 ## Phases
 
-Each phase opens on its own sign-off.
+### 1. Wire — landed
 
-### 1. Wire
+What was built differs from the first draft in one way, for the reason the
+Risks section anticipated: the schemas do not ride the service's own entry.
 
-- Add optional `output_schema`, `input_schema` and `codec` to `ServiceBody`.
-  Each is omitted from the encoding when unset.
-- Add the two selector fields now, although phase 9 is what uses them, so the
-  wire format changes once:
-  - `contract`: a version string the provider chooses, such as `2`.
-  - a fingerprint of the declared schemas and codec, computed by the
-    provider.
-- Both selectors must also be readable as tags, since tags are what provider
-  filters match. Settle their tag form, and count them against the per-origin
-  tag budget (`MAX_CAPABILITY_TAGS`), where a service costs one tag today.
-- Define the canonical form the fingerprint is taken over, so two nodes given
-  the same schema text agree on it.
-- Mirror them in the whole-set format as metadata keys:
-  `nrpc::<service>::output_schema`, `::input_schema`, `::codec`.
-- Prove two things before anything else is built:
-  - an undeclared service's entry bytes, and therefore its signature input,
-    do not change;
-  - a receiver from before this change ignores the new fields and still
-    derives `nrpc:<service>`.
-- Settle the size rule (see Risks) and what a leaf with a small entry budget
-  sees.
+- **Selectors ride the service entry.** `ServiceBody` gains two optional
+  fields, `contract` and `fingerprint`, omitted when unset. An undeclared
+  service's body is still `{}`.
+- **Selectors are also tags**, which is what provider filters match:
+  `nrpc-contract:<service>=<contract>` and
+  `nrpc-schema:<service>=<fingerprint>`. In the whole-set format they are
+  carried as tags; in the parts format the receiver derives them from the
+  entry. Each is charged to the per-origin tag budget.
+- **Schemas and the codec are metadata**, as a tool's schemas are:
+  `nrpc::<service>::output_schema`, `::input_schema`, `::codec`. In the parts
+  format each is an existing `meta` entry, so no new entry kind was needed.
+- **Why split them.** A receiver skips an entry larger than it can hold: an
+  ESP32 leaf holds 16 KiB. With the schema inside the service entry, such a
+  leaf would lose the service itself. Apart, it skips the schema and still
+  learns the service and its contract.
+- **The cost of the split** is that a service and its schemas can arrive at
+  different moments. `AnnouncedService::fingerprint_matches` tells a reader
+  whether what it holds is whole.
+- **Limits.** A schema is at most 64 KiB of JSON text and must parse as a
+  JSON Schema (an object or a boolean). A contract is 1–64 of `a-z`, `0-9`,
+  `.`, `_`, `-`. Anything else is refused when declared.
+- **Fingerprint.** 128 bits of BLAKE3 over the canonical JSON of the declared
+  schemas and codec, so whitespace and key order in the schema text do not
+  move it. The contract is not part of it.
+- **Proved.** An undeclared service's entry bytes are unchanged; a receiver
+  from before the fields ignores them and still derives `nrpc:<service>`; the
+  set-to-entries-to-set round trip is the identity for described services.
+- **Code.** `src/adapter/net/behavior/service_descriptor.rs`,
+  `src/adapter/net/behavior/capability_entry.rs`. Shared vectors:
+  `tests/cross_lang_capability/service_descriptor.json`.
 
 ### 2. Core
 
 - Let the local service registry (`LocalServiceRegistry`, held as
   `rpc_local_services` in `src/adapter/net/mesh.rs`) hold a descriptor per
   service.
-- Emit it on both announcement paths, and for org-scoped (private) services,
-  which announce `service` entries only.
+- Emit it on both announcement paths, for public services.
+- **Org-scoped (private) services are not described in this plan.** Found
+  while building phase 1: a member accepts an org-scoped `service` entry only
+  when its body is exactly `{}` (`src/adapter/net/capability_parts_org.rs`),
+  so a described private service would disappear for every member on a
+  current release. Describing them needs its own change to the scoped record,
+  with a version step. Until then a private service is announced exactly as
+  today, and a descriptor declared for one is not sent.
 - Rebuild it on receive: `union_of` (`capability_entry.rs:964`) restores the
   tag today and would restore the metadata keys too, so both formats read the
   same.
@@ -199,8 +215,8 @@ Needs phases 1 and 4.
 - An oversized schema is refused at serve time, not dropped silently.
 - Providers of one service that disagree on the schema are reported as they
   are, per provider, never merged.
-- An org-scoped service's schema reaches only the audience that can already
-  see the service.
+- A descriptor declared for an org-scoped service is never sent, in the clear
+  or otherwise.
 - Type generation: generated code for a described service passes the same
   `tsc` and `mypy` checks the tool output does.
 - Validation: each of the four switches is exercised alone; with the feature
@@ -239,10 +255,13 @@ Needs phases 1 and 4.
 ## Not in this plan
 
 - Deciding whether two different schemas are compatible.
+- Descriptors for org-scoped (private) services (see phase 2).
 - Validation for codecs other than JSON.
 - Rust type generation. Rust callers share types at compile time.
 
 ## Status
 
 - Design decisions 1–7: agreed 2026-12-18.
-- Phases 1–9: not started. Each still opens on its own sign-off.
+- The owner asked for all nine phases to be built on 2026-12-18.
+- Phase 1: landed.
+- Phases 2–9: in progress, in order.

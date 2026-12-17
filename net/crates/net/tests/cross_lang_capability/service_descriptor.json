@@ -1,0 +1,136 @@
+{
+  "cases": [
+    {
+      "descriptor": {},
+      "fingerprint": null,
+      "metadata": {},
+      "name": "nothing declared",
+      "service": "summarize",
+      "service_entry_body": "{}",
+      "tags": [
+        "nrpc:summarize"
+      ]
+    },
+    {
+      "descriptor": {
+        "output_schema": "{\"properties\":{\"summary\":{\"type\":\"string\"}},\"type\":\"object\"}"
+      },
+      "fingerprint": "de508cfb02116370061ce97e4af3ea54",
+      "metadata": {
+        "nrpc::summarize::output_schema": "{\"properties\":{\"summary\":{\"type\":\"string\"}},\"type\":\"object\"}"
+      },
+      "name": "return type only",
+      "service": "summarize",
+      "service_entry_body": "{\"fingerprint\":\"de508cfb02116370061ce97e4af3ea54\"}",
+      "tags": [
+        "nrpc-schema:summarize=de508cfb02116370061ce97e4af3ea54",
+        "nrpc:summarize"
+      ]
+    },
+    {
+      "descriptor": {
+        "codec": "json",
+        "input_schema": "{\"type\":\"string\"}",
+        "output_schema": "{\"items\":{\"type\":\"string\"},\"type\":\"array\"}"
+      },
+      "fingerprint": "377604c0d9e7d0813202b0de2de5d43d",
+      "metadata": {
+        "nrpc::acme.search.v1::codec": "json",
+        "nrpc::acme.search.v1::input_schema": "{\"type\":\"string\"}",
+        "nrpc::acme.search.v1::output_schema": "{\"items\":{\"type\":\"string\"},\"type\":\"array\"}"
+      },
+      "name": "request and return, json",
+      "service": "acme.search.v1",
+      "service_entry_body": "{\"fingerprint\":\"377604c0d9e7d0813202b0de2de5d43d\"}",
+      "tags": [
+        "nrpc-schema:acme.search.v1=377604c0d9e7d0813202b0de2de5d43d",
+        "nrpc:acme.search.v1"
+      ]
+    },
+    {
+      "descriptor": {
+        "contract": "2"
+      },
+      "fingerprint": null,
+      "metadata": {},
+      "name": "contract only",
+      "service": "summarize",
+      "service_entry_body": "{\"contract\":\"2\"}",
+      "tags": [
+        "nrpc-contract:summarize=2",
+        "nrpc:summarize"
+      ]
+    },
+    {
+      "descriptor": {
+        "codec": "postcard",
+        "contract": "2026-12.rc1",
+        "input_schema": "{\"type\":\"string\"}",
+        "output_schema": "{\"type\":\"object\"}"
+      },
+      "fingerprint": "e71484da6ba5ee78482f6201d22f9b92",
+      "metadata": {
+        "nrpc::acme/search::codec": "postcard",
+        "nrpc::acme/search::input_schema": "{\"type\":\"string\"}",
+        "nrpc::acme/search::output_schema": "{\"type\":\"object\"}"
+      },
+      "name": "everything",
+      "service": "acme/search",
+      "service_entry_body": "{\"contract\":\"2026-12.rc1\",\"fingerprint\":\"e71484da6ba5ee78482f6201d22f9b92\"}",
+      "tags": [
+        "nrpc-contract:acme/search=2026-12.rc1",
+        "nrpc-schema:acme/search=e71484da6ba5ee78482f6201d22f9b92",
+        "nrpc:acme/search"
+      ]
+    },
+    {
+      "descriptor": {
+        "output_schema": "{ \"type\" : \"object\",\n  \"properties\" : { \"summary\" : { \"type\" : \"string\" } } }"
+      },
+      "fingerprint": "de508cfb02116370061ce97e4af3ea54",
+      "metadata": {
+        "nrpc::summarize::output_schema": "{ \"type\" : \"object\",\n  \"properties\" : { \"summary\" : { \"type\" : \"string\" } } }"
+      },
+      "name": "schema text that is not canonical",
+      "service": "summarize",
+      "service_entry_body": "{\"fingerprint\":\"de508cfb02116370061ce97e4af3ea54\"}",
+      "tags": [
+        "nrpc-schema:summarize=de508cfb02116370061ce97e4af3ea54",
+        "nrpc:summarize"
+      ]
+    },
+    {
+      "descriptor": {
+        "codec": "raw"
+      },
+      "fingerprint": "61189256a95201be2aa34739a5c3f66b",
+      "metadata": {
+        "nrpc::raw.bytes::codec": "raw"
+      },
+      "name": "codec only",
+      "service": "raw.bytes",
+      "service_entry_body": "{\"fingerprint\":\"61189256a95201be2aa34739a5c3f66b\"}",
+      "tags": [
+        "nrpc-schema:raw.bytes=61189256a95201be2aa34739a5c3f66b",
+        "nrpc:raw.bytes"
+      ]
+    },
+    {
+      "descriptor": {
+        "output_schema": "true"
+      },
+      "fingerprint": "db6559e0f311ea2567b70802b9c3af16",
+      "metadata": {
+        "nrpc::anything::output_schema": "true"
+      },
+      "name": "boolean schema",
+      "service": "anything",
+      "service_entry_body": "{\"fingerprint\":\"db6559e0f311ea2567b70802b9c3af16\"}",
+      "tags": [
+        "nrpc-schema:anything=db6559e0f311ea2567b70802b9c3af16",
+        "nrpc:anything"
+      ]
+    }
+  ],
+  "description": "What a ServiceDescriptor announces for an nRPC service (docs/internal/plans/NRPC_SERVICE_RETURN_TYPES_PLAN.md). `descriptor` is what the provider declares; absent fields are undeclared. `fingerprint` is the lowercase hex of the first 16 bytes of BLAKE3 derive_key(\"net-mesh nrpc service schema fingerprint v1\", canonical JSON of {codec, input_schema, output_schema} with each schema parsed as JSON and undeclared fields omitted); null when no schema and no codec is declared. `tags` is the full sorted tag set of a capability set holding only this service. `metadata` is its metadata. `service_entry_body` is the canonical JSON body of the service's entry in the parts format."
+}

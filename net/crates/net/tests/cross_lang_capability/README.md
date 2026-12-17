@@ -141,3 +141,15 @@ The Rust reference test loads each fixture entry and:
 - For `capability_set_diff.json`: parses `prev` + `curr`, computes `curr.diff(prev)`, normalizes, compares.
 
 Failing the Rust test means either (a) the wire format drifted (loud signal — fix the implementation or update the fixture in the same commit), or (b) the fixture is stale (regenerate).
+
+### `service_descriptor.json`
+
+Pins what an nRPC service's `ServiceDescriptor` announces (`behavior::service_descriptor`, `docs/internal/plans/NRPC_SERVICE_RETURN_TYPES_PLAN.md`):
+
+- `descriptor` is what the provider declares; an absent field is undeclared.
+- `fingerprint` is the schema fingerprint, or `null` when neither a schema nor a codec is declared. The fixture's `description` gives the exact construction.
+- `tags` is the full sorted tag set of a capability set holding only this service: `nrpc:<service>` and its selector tags.
+- `metadata` is the set's metadata: the schemas and the codec name.
+- `service_entry_body` is the canonical JSON body of the service's entry in the parts format. It is `{}` when nothing selectable is declared, which is what every service's body was before descriptors existed.
+
+The case "schema text that is not canonical" has the same fingerprint as "return type only": the fingerprint is of the schema, not of its text. The Rust consumer is `the_service_descriptor_vectors_hold` in `src/adapter/net/behavior/capability_entry_tests.rs`. The values are printed by the ignored `print_service_descriptor_vectors` test beside it and committed by hand.

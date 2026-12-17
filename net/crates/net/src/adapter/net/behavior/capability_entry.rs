@@ -57,6 +57,7 @@ use super::fold::{
     ApplyOutcome, CapabilityFold, EnvelopeMeta, Fold, FoldKind, NodeId, SignedAnnouncement,
     MAX_CAPABILITY_TAGS, MAX_CAPABILITY_TAG_LEN,
 };
+use super::service_descriptor::{selector_of, Selector, ServiceDescriptor};
 use super::tag::{Tag, TaxonomyAxis};
 use super::tag_codec::{models_from_tags, models_to_tags, tools_from_tags, tools_to_tags};
 
@@ -216,10 +217,39 @@ pub struct MetaBody {
     pub value: String,
 }
 
-/// The body of a `service` entry: an object reserved for per-service
-/// fields; today it is `{}`, and unknown fields are ignored.
+/// The body of a `service` entry: the two selectors a service may declare
+/// (`behavior::service_descriptor`). A service that declares neither has
+/// the body `{}`, as every service did before the fields existed, and
+/// unknown fields are ignored.
+///
+/// A service's schemas are not here. They ride `meta` entries of their own,
+/// so a receiver too small to hold a schema still holds this entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServiceBody {}
+pub struct ServiceBody {
+    /// The contract version; the receiver derives
+    /// `nrpc-contract:<name>=<contract>` from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
+    /// The schema fingerprint; the receiver derives
+    /// `nrpc-schema:<name>=<fingerprint>` from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+impl ServiceBody {
+    /// The selector tags a service named `name` derives from this body.
+    fn selector_tags(&self, name: &str) -> impl Iterator<Item = String> {
+        let contract = self
+            .contract
+            .as_deref()
+            .map(|contract| ServiceDescriptor::contract_tag(name, contract));
+        let schema = self
+            .fingerprint
+            .as_deref()
+            .map(|fingerprint| ServiceDescriptor::schema_tag(name, fingerprint));
+        contract.into_iter().chain(schema)
+    }
+}
 
 /// An entry's decoded body, one variant per kind.
 #[derive(Debug, Clone, PartialEq)]
@@ -316,7 +346,16 @@ impl CapabilityEntry {
         Self {
             kind: EntryKind::SERVICE,
             id: name.into(),
-            body: EntryBody::Service(ServiceBody {}),
+            body: EntryBody::Service(ServiceBody::default()),
+        }
+    }
+
+    /// A `service` entry that declares selectors.
+    pub fn described_service(name: impl Into<String>, body: ServiceBody) -> Self {
+        Self {
+            kind: EntryKind::SERVICE,
+            id: name.into(),
+            body: EntryBody::Service(body),
         }
     }
 
@@ -461,7 +500,7 @@ impl CapabilityEntry {
                     }
                 }
             }
-            EntryBody::Service(_) => {
+            EntryBody::Service(service) => {
                 if self.id.is_empty() {
                     return Err(EntryError::BadId(self.id.clone()));
                 }
@@ -470,6 +509,26 @@ impl CapabilityEntry {
                         len: self.id.len(),
                         max: MAX_SERVICE_ID_LEN,
                     });
+                }
+                // Each derived tag must be the selector it claims to be,
+                // for this service: anything else would put a tag in the
+                // union that the set-to-entries mapping gives another home.
+                for (selector, value) in [
+                    (Selector::Contract, &service.contract),
+                    (Selector::Schema, &service.fingerprint),
+                ] {
+                    let Some(value) = value else { continue };
+                    let tag = match selector {
+                        Selector::Contract => ServiceDescriptor::contract_tag(&self.id, value),
+                        Selector::Schema => ServiceDescriptor::schema_tag(&self.id, value),
+                    };
+                    check_tag(&tag)?;
+                    if selector_of(&tag) != Some((selector, self.id.as_str(), value.as_str())) {
+                        return Err(EntryError::BadTag {
+                            tag,
+                            reason: "not a well-formed selector of this service",
+                        });
+                    }
                 }
             }
             EntryBody::Tool(tool) => {
@@ -527,7 +586,7 @@ impl CapabilityEntry {
     pub fn tag_count(&self) -> usize {
         match &self.body {
             EntryBody::Node(node) => node.tags.len(),
-            EntryBody::Service(_) => 1,
+            EntryBody::Service(service) => 1 + service.selector_tags(&self.id).count(),
             EntryBody::Tool(tool) => {
                 tools_to_tags(std::slice::from_ref(&tool.tool)).len() + usize::from(tool.ai_tool)
             }
@@ -700,7 +759,8 @@ pub fn entries_from_announcement(
 ///   `ai-tool:<id>` becomes the tool's `ai_tool` flag. A positional group
 ///   that does not decode to exactly one well-formed tool or model (and
 ///   re-encode to the same tags) is carried verbatim in `tags`/`software`.
-/// - `nrpc:<name>` becomes a `service` entry.
+/// - `nrpc:<name>` becomes a `service` entry, with the service's selector
+///   tags (`nrpc-contract:<name>=…`, `nrpc-schema:<name>=…`) in its body.
 /// - The node's own tags ([`NODE_NAMESPACES`], [`NODE_TAGS`]) go into the
 ///   `node` entry with `node`'s other fields; every other tag goes into a
 ///   `tags` entry keyed by its namespace ([`USER_NAMESPACE`] for untyped
@@ -722,6 +782,8 @@ pub fn entries_from_set(
     let mut node_tags: BTreeSet<String> = BTreeSet::new();
     let mut by_namespace: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut services: BTreeSet<String> = BTreeSet::new();
+    // Selector tags, by the service they name: `(selector, value, tag)`.
+    let mut selectors: BTreeMap<String, Vec<(Selector, String, String)>> = BTreeMap::new();
     let mut ai_tool_ids: BTreeSet<String> = BTreeSet::new();
     let mut tool_groups: BTreeMap<u32, Vec<(&Tag, String)>> = BTreeMap::new();
     let mut model_groups: BTreeMap<u32, Vec<(&Tag, String)>> = BTreeMap::new();
@@ -748,6 +810,14 @@ pub fn entries_from_set(
                 continue;
             }
         }
+        if let Some((selector, name, value)) = selector_of(&rendered) {
+            selectors.entry(name.to_owned()).or_default().push((
+                selector,
+                value.to_owned(),
+                rendered.clone(),
+            ));
+            continue;
+        }
         match classify(&rendered) {
             Home::Node => {
                 node_tags.insert(rendered);
@@ -760,6 +830,46 @@ pub fn entries_from_set(
                     .entry(ns.to_owned())
                     .or_default()
                     .insert(rendered);
+            }
+        }
+    }
+
+    // A selector rides its service's entry when the set announces that
+    // service and names exactly one value for the selector. Any other
+    // selector tag (an unannounced service, or two values for one
+    // selector) is carried verbatim in the `tags` entry of its namespace,
+    // so the union is still the set.
+    let mut service_bodies: BTreeMap<String, ServiceBody> = services
+        .into_iter()
+        .map(|name| (name, ServiceBody::default()))
+        .collect();
+    for (name, tags) in selectors {
+        for selector in [Selector::Contract, Selector::Schema] {
+            let mut of_kind = tags.iter().filter(|(found, _, _)| *found == selector);
+            let field = match (
+                service_bodies.get_mut(&name),
+                of_kind.next(),
+                of_kind.next(),
+            ) {
+                (Some(body), Some((_, value, _)), None) => Some((body, value)),
+                _ => None,
+            };
+            match field {
+                Some((body, value)) => {
+                    let slot = match selector {
+                        Selector::Contract => &mut body.contract,
+                        Selector::Schema => &mut body.fingerprint,
+                    };
+                    *slot = Some(value.clone());
+                }
+                None => {
+                    for (_, _, rendered) in tags.iter().filter(|(found, _, _)| *found == selector) {
+                        by_namespace
+                            .entry(namespace(rendered).to_owned())
+                            .or_default()
+                            .insert(rendered.clone());
+                    }
+                }
             }
         }
     }
@@ -861,7 +971,11 @@ pub fn entries_from_set(
         tags: node_tags.into_iter().collect(),
         ..node
     }));
-    out.extend(services.into_iter().map(CapabilityEntry::service));
+    out.extend(
+        service_bodies
+            .into_iter()
+            .map(|(name, body)| CapabilityEntry::described_service(name, body)),
+    );
     out.extend(tools.into_values().map(CapabilityEntry::tool));
     out.extend(models.into_values().map(CapabilityEntry::model));
     out.extend(
@@ -954,7 +1068,7 @@ pub struct UnionView {
 }
 
 /// The union of `entries` (§9 of the plan): every entry's tags and
-/// metadata, `nrpc:<name>` for each service, and for the tools and models
+/// metadata, `nrpc:<name>` and its selector tags for each service, and for the tools and models
 /// sorted by id the `software.tool.<i>.*` / `software.model.<i>.*` tags,
 /// the schemas and `tool::<id>::*` metadata and the `ai-tool:<id>` tags.
 /// The inverse of [`entries_from_set`].
@@ -979,7 +1093,12 @@ pub fn union_of<'a>(entries: impl IntoIterator<Item = &'a CapabilityEntry>) -> U
                 }
                 node = Some((**body).clone());
             }
-            EntryBody::Service(_) => insert_tag(&mut caps, &format!("nrpc:{}", entry.id)),
+            EntryBody::Service(body) => {
+                insert_tag(&mut caps, &format!("nrpc:{}", entry.id));
+                for tag in body.selector_tags(&entry.id) {
+                    insert_tag(&mut caps, &tag);
+                }
+            }
             EntryBody::Tool(body) => {
                 tools.insert(entry.id.as_str(), body);
             }

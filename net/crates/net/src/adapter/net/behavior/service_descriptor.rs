@@ -1,0 +1,686 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! What an nRPC service says about itself beyond its name
+//! (`docs/internal/plans/NRPC_SERVICE_RETURN_TYPES_PLAN.md`).
+//!
+//! A service announces `nrpc:<service>` and nothing else unless it
+//! declares a [`ServiceDescriptor`]. A descriptor is the provider's claim:
+//! nothing here checks it against the handler.
+//!
+//! # On the wire
+//!
+//! Small, selectable facts are tags, so the existing tag index and filters
+//! match them exactly:
+//!
+//! - `nrpc-contract:<service>=<contract>`, the version the provider chose;
+//! - `nrpc-schema:<service>=<fingerprint>`, derived from what is declared
+//!   ([`ServiceDescriptor::fingerprint`]).
+//!
+//! In the parts format both ride the service's own entry
+//! (`ServiceBody` in [`super::capability_entry`]), and the receiver derives
+//! the tags.
+//!
+//! Schemas and the codec name are metadata, as a tool's schemas are:
+//! `nrpc::<service>::output_schema`, `::input_schema`, `::codec`. In the
+//! parts format each is a `meta` entry of its own. A receiver with a small
+//! entry budget (an embedded leaf holds 16 KiB) can therefore skip a schema
+//! and still learn that the service exists and which contract it is on.
+//!
+//! A service that declares nothing announces exactly what it did before
+//! this module existed.
+
+use serde_json::Value;
+
+use super::capability::CapabilitySet;
+use super::capability_entry::{canonical_json, MAX_SERVICE_ID_LEN};
+use super::fold::MAX_CAPABILITY_TAG_LEN;
+use super::tag::Tag;
+
+/// The longest schema a service may declare, in bytes of JSON text. A
+/// `meta` entry this size fits every receiver profile that holds metadata
+/// at all (a browser leaf takes entries up to 256 KiB).
+pub const MAX_SERVICE_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// The longest contract version.
+pub const MAX_SERVICE_CONTRACT_LEN: usize = 64;
+
+/// The longest codec name.
+pub const MAX_SERVICE_CODEC_LEN: usize = 32;
+
+/// Hex digits in a schema fingerprint (128 bits).
+pub const SERVICE_FINGERPRINT_HEX_LEN: usize = 32;
+
+/// `nrpc-contract:<service>=<contract>`.
+pub const CONTRACT_TAG_PREFIX: &str = "nrpc-contract:";
+
+/// `nrpc-schema:<service>=<fingerprint>`.
+pub const SCHEMA_TAG_PREFIX: &str = "nrpc-schema:";
+
+/// The BLAKE3 `derive_key` context of [`ServiceDescriptor::fingerprint`].
+const FINGERPRINT_CONTEXT: &str = "net-mesh nrpc service schema fingerprint v1";
+
+/// What a service declares about itself. Every field is optional.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceDescriptor {
+    /// JSON Schema (draft 2020-12) of the request body, as text.
+    pub input_schema: Option<String>,
+    /// JSON Schema (draft 2020-12) of the response body, as text. For a
+    /// streaming service it describes one item, not the stream.
+    pub output_schema: Option<String>,
+    /// The codec the bodies travel in (`json`, `postcard`, `raw`, …). A
+    /// JSON Schema describes the JSON form of a value, so a caller needs
+    /// this to know whether the schema is what it will see on the wire.
+    pub codec: Option<String>,
+    /// A version of the service's contract, chosen by the provider. The
+    /// selector to use when providers are written in more than one
+    /// language: their derived schemas, and so their fingerprints, differ
+    /// even when their types agree.
+    pub contract: Option<String>,
+}
+
+/// Why a [`ServiceDescriptor`] cannot be announced.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServiceDescriptorError {
+    /// The service name cannot carry a descriptor.
+    #[error("service name {0:?} cannot be described: it must be 1 to {MAX_SERVICE_ID_LEN} bytes and hold no '='")]
+    BadService(String),
+    /// A schema over [`MAX_SERVICE_SCHEMA_BYTES`].
+    #[error("the {which} schema is {len} bytes; at most {max}")]
+    SchemaTooLarge {
+        /// `input` or `output`.
+        which: &'static str,
+        /// Its length.
+        len: usize,
+        /// The bound.
+        max: usize,
+    },
+    /// A schema that is not JSON, or not a JSON Schema's shape (an object
+    /// or a boolean).
+    #[error("the {which} schema is not a JSON Schema: {reason}")]
+    SchemaNotJson {
+        /// `input` or `output`.
+        which: &'static str,
+        /// Why.
+        reason: String,
+    },
+    /// A contract that is empty, over [`MAX_SERVICE_CONTRACT_LEN`], or
+    /// holds a character other than `a-z`, `0-9`, `.`, `_` and `-`.
+    #[error("contract {0:?} is not valid: 1 to {MAX_SERVICE_CONTRACT_LEN} of a-z, 0-9, '.', '_' and '-'")]
+    BadContract(String),
+    /// A codec name that is empty, over [`MAX_SERVICE_CODEC_LEN`], or holds
+    /// a character other than `a-z`, `0-9`, `.`, `_`, `+` and `-`.
+    #[error(
+        "codec {0:?} is not valid: 1 to {MAX_SERVICE_CODEC_LEN} of a-z, 0-9, '.', '_', '+' and '-'"
+    )]
+    BadCodec(String),
+    /// A selector tag that would not fit a capability tag.
+    #[error("service name {service:?} is too long to carry a {what}: its tag would be {len} bytes; at most {max}")]
+    TagTooLong {
+        /// The service.
+        service: String,
+        /// `contract` or `schema fingerprint`.
+        what: &'static str,
+        /// The tag's length.
+        len: usize,
+        /// The bound.
+        max: usize,
+    },
+}
+
+impl ServiceDescriptor {
+    /// An empty descriptor.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Declare the request schema.
+    pub fn with_input_schema(mut self, schema: impl Into<String>) -> Self {
+        self.input_schema = Some(schema.into());
+        self
+    }
+
+    /// Declare the response schema.
+    pub fn with_output_schema(mut self, schema: impl Into<String>) -> Self {
+        self.output_schema = Some(schema.into());
+        self
+    }
+
+    /// Declare the codec.
+    pub fn with_codec(mut self, codec: impl Into<String>) -> Self {
+        self.codec = Some(codec.into());
+        self
+    }
+
+    /// Declare the contract version.
+    pub fn with_contract(mut self, contract: impl Into<String>) -> Self {
+        self.contract = Some(contract.into());
+        self
+    }
+
+    /// `true` when nothing is declared.
+    pub fn is_empty(&self) -> bool {
+        self.input_schema.is_none()
+            && self.output_schema.is_none()
+            && self.codec.is_none()
+            && self.contract.is_none()
+    }
+
+    /// The metadata key of `service`'s request schema.
+    pub fn input_schema_metadata_key(service: &str) -> String {
+        format!("nrpc::{service}::input_schema")
+    }
+
+    /// The metadata key of `service`'s response schema.
+    pub fn output_schema_metadata_key(service: &str) -> String {
+        format!("nrpc::{service}::output_schema")
+    }
+
+    /// The metadata key of `service`'s codec name.
+    pub fn codec_metadata_key(service: &str) -> String {
+        format!("nrpc::{service}::codec")
+    }
+
+    /// The tag a provider of `service` on `contract` carries.
+    pub fn contract_tag(service: &str, contract: &str) -> String {
+        format!("{CONTRACT_TAG_PREFIX}{service}={contract}")
+    }
+
+    /// The tag a provider of `service` with schema `fingerprint` carries.
+    pub fn schema_tag(service: &str, fingerprint: &str) -> String {
+        format!("{SCHEMA_TAG_PREFIX}{service}={fingerprint}")
+    }
+
+    /// Check that `service` can announce this descriptor: each field is
+    /// well formed and in bounds, and the selector tags fit.
+    pub fn validate(&self, service: &str) -> Result<(), ServiceDescriptorError> {
+        if !is_describable_service(service) {
+            return Err(ServiceDescriptorError::BadService(service.to_owned()));
+        }
+        for (which, schema) in [
+            ("input", &self.input_schema),
+            ("output", &self.output_schema),
+        ] {
+            if let Some(schema) = schema {
+                parse_schema(which, schema)?;
+            }
+        }
+        if let Some(codec) = &self.codec {
+            if !is_valid_codec(codec) {
+                return Err(ServiceDescriptorError::BadCodec(codec.clone()));
+            }
+        }
+        let mut tags = Vec::new();
+        if let Some(contract) = &self.contract {
+            if !is_valid_contract(contract) {
+                return Err(ServiceDescriptorError::BadContract(contract.clone()));
+            }
+            tags.push(("contract", Self::contract_tag(service, contract)));
+        }
+        if let Some(fingerprint) = self.fingerprint() {
+            tags.push((
+                "schema fingerprint",
+                Self::schema_tag(service, &fingerprint),
+            ));
+        }
+        for (what, tag) in tags {
+            if tag.len() > MAX_CAPABILITY_TAG_LEN {
+                return Err(ServiceDescriptorError::TagTooLong {
+                    service: service.to_owned(),
+                    what,
+                    len: tag.len(),
+                    max: MAX_CAPABILITY_TAG_LEN,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The fingerprint of what this descriptor says about the bodies: its
+    /// schemas and its codec. `None` when it declares none of them (the
+    /// contract is not part of it: it is a label, selected on its own).
+    ///
+    /// Taken over a canonical form, so two descriptors that differ only in
+    /// the whitespace or key order of their schema text agree. A schema
+    /// that is not JSON is hashed as the text it is; [`Self::validate`]
+    /// refuses to announce one.
+    pub fn fingerprint(&self) -> Option<String> {
+        if self.input_schema.is_none() && self.output_schema.is_none() && self.codec.is_none() {
+            return None;
+        }
+        let as_value = |text: &String| {
+            serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()))
+        };
+        let mut form = serde_json::Map::new();
+        if let Some(codec) = &self.codec {
+            form.insert("codec".into(), Value::String(codec.clone()));
+        }
+        if let Some(schema) = &self.input_schema {
+            form.insert("input_schema".into(), as_value(schema));
+        }
+        if let Some(schema) = &self.output_schema {
+            form.insert("output_schema".into(), as_value(schema));
+        }
+        let canonical = canonical_json(&Value::Object(form));
+        let digest = blake3::derive_key(FINGERPRINT_CONTEXT, canonical.as_bytes());
+        Some(hex::encode(&digest[..SERVICE_FINGERPRINT_HEX_LEN / 2]))
+    }
+
+    /// `caps` with `service` described: its schemas and codec as metadata,
+    /// its contract and fingerprint as tags. Writes over whatever `caps`
+    /// already said about `service`, so a registration is authoritative
+    /// over anything left in a caller's baseline.
+    ///
+    /// The descriptor must have passed [`Self::validate`].
+    pub fn apply(&self, service: &str, mut caps: CapabilitySet) -> CapabilitySet {
+        caps = clear(service, caps);
+        for (key, value) in [
+            (Self::input_schema_metadata_key(service), &self.input_schema),
+            (
+                Self::output_schema_metadata_key(service),
+                &self.output_schema,
+            ),
+            (Self::codec_metadata_key(service), &self.codec),
+        ] {
+            if let Some(value) = value {
+                caps.metadata.insert(key, value.clone());
+            }
+        }
+        if let Some(contract) = &self.contract {
+            caps = caps.add_tag(Self::contract_tag(service, contract));
+        }
+        if let Some(fingerprint) = self.fingerprint() {
+            caps = caps.add_tag(Self::schema_tag(service, &fingerprint));
+        }
+        caps
+    }
+}
+
+/// `caps` with everything it says about `service`'s descriptor removed.
+fn clear(service: &str, mut caps: CapabilitySet) -> CapabilitySet {
+    for key in [
+        ServiceDescriptor::input_schema_metadata_key(service),
+        ServiceDescriptor::output_schema_metadata_key(service),
+        ServiceDescriptor::codec_metadata_key(service),
+    ] {
+        caps.metadata.remove(&key);
+    }
+    caps.tags.retain(|tag| {
+        let Tag::Legacy(rendered) = tag else {
+            return true;
+        };
+        selector_of(rendered).is_none_or(|(_, named, _)| named != service)
+    });
+    caps
+}
+
+/// Which selector a tag is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Selector {
+    /// `nrpc-contract:`.
+    Contract,
+    /// `nrpc-schema:`.
+    Schema,
+}
+
+/// `(selector, service, value)` when `rendered` is a well-formed selector
+/// tag: a describable service name, and a value valid for its selector.
+pub(crate) fn selector_of(rendered: &str) -> Option<(Selector, &str, &str)> {
+    let (selector, rest) = if let Some(rest) = rendered.strip_prefix(CONTRACT_TAG_PREFIX) {
+        (Selector::Contract, rest)
+    } else {
+        (Selector::Schema, rendered.strip_prefix(SCHEMA_TAG_PREFIX)?)
+    };
+    let (service, value) = rest.split_once('=')?;
+    let valid = match selector {
+        Selector::Contract => is_valid_contract(value),
+        Selector::Schema => is_valid_fingerprint(value),
+    };
+    (is_describable_service(service) && valid).then_some((selector, service, value))
+}
+
+/// A service name a selector tag can name: not empty, within the entry
+/// format's bound, and with no `=`, which ends the name in the tag.
+fn is_describable_service(service: &str) -> bool {
+    !service.is_empty() && service.len() <= MAX_SERVICE_ID_LEN && !service.contains('=')
+}
+
+/// Whether `contract` is a valid contract version.
+pub fn is_valid_contract(contract: &str) -> bool {
+    !contract.is_empty()
+        && contract.len() <= MAX_SERVICE_CONTRACT_LEN
+        && contract
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+/// Whether `fingerprint` has the shape [`ServiceDescriptor::fingerprint`]
+/// produces.
+pub fn is_valid_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.len() == SERVICE_FINGERPRINT_HEX_LEN
+        && fingerprint
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_codec(codec: &str) -> bool {
+    !codec.is_empty()
+        && codec.len() <= MAX_SERVICE_CODEC_LEN
+        && codec
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'+' | b'-'))
+}
+
+fn parse_schema(which: &'static str, schema: &str) -> Result<Value, ServiceDescriptorError> {
+    if schema.len() > MAX_SERVICE_SCHEMA_BYTES {
+        return Err(ServiceDescriptorError::SchemaTooLarge {
+            which,
+            len: schema.len(),
+            max: MAX_SERVICE_SCHEMA_BYTES,
+        });
+    }
+    let value: Value =
+        serde_json::from_str(schema).map_err(|e| ServiceDescriptorError::SchemaNotJson {
+            which,
+            reason: e.to_string(),
+        })?;
+    if !matches!(value, Value::Object(_) | Value::Bool(_)) {
+        return Err(ServiceDescriptorError::SchemaNotJson {
+            which,
+            reason: "a JSON Schema is an object or a boolean".into(),
+        });
+    }
+    Ok(value)
+}
+
+/// What a provider announced about one of its services, read back from its
+/// capability set. A claim: the fields are as the provider sent them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnnouncedService {
+    /// The request schema.
+    pub input_schema: Option<String>,
+    /// The response schema.
+    pub output_schema: Option<String>,
+    /// The codec name.
+    pub codec: Option<String>,
+    /// The contract version.
+    pub contract: Option<String>,
+    /// The schema fingerprint the provider announced.
+    pub fingerprint: Option<String>,
+}
+
+impl AnnouncedService {
+    /// What `caps` says about `service`, or `None` when it does not
+    /// announce the service at all. A service announced with no descriptor
+    /// reads back as the default value.
+    pub fn read(service: &str, caps: &CapabilitySet) -> Option<Self> {
+        if !caps.has_tag(&format!("nrpc:{service}")) {
+            return None;
+        }
+        let meta = |key: String| caps.metadata.get(&key).cloned();
+        let mut out = Self {
+            input_schema: meta(ServiceDescriptor::input_schema_metadata_key(service)),
+            output_schema: meta(ServiceDescriptor::output_schema_metadata_key(service)),
+            codec: meta(ServiceDescriptor::codec_metadata_key(service)),
+            contract: None,
+            fingerprint: None,
+        };
+        // A provider that announces two values for one selector has not
+        // said which it means; the smaller is taken so every reader agrees.
+        let mut selectors: Vec<(Selector, &str)> = caps
+            .tags
+            .iter()
+            .filter_map(|tag| match tag {
+                Tag::Legacy(rendered) => selector_of(rendered),
+                _ => None,
+            })
+            .filter(|(_, named, _)| *named == service)
+            .map(|(selector, _, value)| (selector, value))
+            .collect();
+        selectors.sort_unstable_by(|a, b| b.1.cmp(a.1));
+        for (selector, value) in selectors {
+            match selector {
+                Selector::Contract => out.contract = Some(value.to_owned()),
+                Selector::Schema => out.fingerprint = Some(value.to_owned()),
+            }
+        }
+        Some(out)
+    }
+
+    /// `true` when the provider declared nothing beyond the service's name.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the announced fingerprint is the one the announced schemas
+    /// and codec produce. `false` means the provider's announcement is
+    /// inconsistent, or only part of it has arrived (schemas travel apart
+    /// from the service's own entry).
+    pub fn fingerprint_matches(&self) -> bool {
+        let declared = ServiceDescriptor {
+            input_schema: self.input_schema.clone(),
+            output_schema: self.output_schema.clone(),
+            codec: self.codec.clone(),
+            contract: None,
+        };
+        declared.fingerprint() == self.fingerprint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REPLY: &str = r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#;
+
+    fn described() -> ServiceDescriptor {
+        ServiceDescriptor::new()
+            .with_output_schema(REPLY)
+            .with_input_schema(r#"{"type":"string"}"#)
+            .with_codec("json")
+            .with_contract("2")
+    }
+
+    /// Opt-in means opt-in: a service that declares nothing adds nothing.
+    #[test]
+    fn an_empty_descriptor_changes_nothing() {
+        let caps = CapabilitySet::new().add_tag("nrpc:summarize");
+        let descriptor = ServiceDescriptor::new();
+        assert!(descriptor.is_empty());
+        assert_eq!(descriptor.fingerprint(), None);
+        descriptor.validate("summarize").expect("valid");
+        assert_eq!(descriptor.apply("summarize", caps.clone()), caps);
+        assert_eq!(
+            AnnouncedService::read("summarize", &caps),
+            Some(AnnouncedService::default())
+        );
+    }
+
+    #[test]
+    fn a_descriptor_reads_back_as_announced() {
+        let descriptor = described();
+        descriptor.validate("summarize").expect("valid");
+        let caps = descriptor.apply("summarize", CapabilitySet::new().add_tag("nrpc:summarize"));
+        let read = AnnouncedService::read("summarize", &caps).expect("announced");
+        assert_eq!(read.output_schema.as_deref(), Some(REPLY));
+        assert_eq!(read.codec.as_deref(), Some("json"));
+        assert_eq!(read.contract.as_deref(), Some("2"));
+        assert_eq!(read.fingerprint, descriptor.fingerprint());
+        assert!(read.fingerprint_matches());
+        assert!(caps.has_tag("nrpc-contract:summarize=2"));
+    }
+
+    /// A service the set does not announce has no descriptor, whatever
+    /// metadata is lying around.
+    #[test]
+    fn an_unannounced_service_reads_as_absent() {
+        let caps = described().apply("summarize", CapabilitySet::new());
+        assert_eq!(AnnouncedService::read("summarize", &caps), None);
+    }
+
+    /// One service's descriptor is not another's: `summarize` must not read
+    /// `summarize.v2`'s, though one name is a prefix of the other.
+    #[test]
+    fn a_descriptor_belongs_to_exactly_its_service() {
+        let caps = CapabilitySet::new()
+            .add_tag("nrpc:summarize")
+            .add_tag("nrpc:summarize.v2");
+        let caps = described().apply("summarize.v2", caps);
+        assert_eq!(
+            AnnouncedService::read("summarize", &caps),
+            Some(AnnouncedService::default())
+        );
+        assert!(!AnnouncedService::read("summarize.v2", &caps)
+            .expect("announced")
+            .is_empty());
+    }
+
+    /// Re-describing replaces: nothing of the old declaration survives.
+    #[test]
+    fn applying_again_replaces_the_previous_declaration() {
+        let caps = described().apply("summarize", CapabilitySet::new().add_tag("nrpc:summarize"));
+        let next = ServiceDescriptor::new().with_contract("3");
+        let caps = next.apply("summarize", caps);
+        let read = AnnouncedService::read("summarize", &caps).expect("announced");
+        assert_eq!(
+            read,
+            AnnouncedService {
+                contract: Some("3".into()),
+                ..AnnouncedService::default()
+            }
+        );
+        assert!(!caps.has_tag("nrpc-contract:summarize=2"));
+    }
+
+    /// The fingerprint is of the schema, not of its text: whitespace and
+    /// key order do not move it, and a real difference does.
+    #[test]
+    fn the_fingerprint_follows_the_schema_not_its_text() {
+        let a = ServiceDescriptor::new().with_output_schema(r#"{"type":"object","title":"R"}"#);
+        let b = ServiceDescriptor::new()
+            .with_output_schema("{ \"title\" : \"R\",\n  \"type\" : \"object\" }");
+        let c = ServiceDescriptor::new().with_output_schema(r#"{"type":"array","title":"R"}"#);
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_ne!(a.fingerprint(), c.fingerprint());
+        // Which body a schema describes matters, and so does the codec.
+        let as_input =
+            ServiceDescriptor::new().with_input_schema(r#"{"type":"object","title":"R"}"#);
+        assert_ne!(a.fingerprint(), as_input.fingerprint());
+        assert_ne!(a.fingerprint(), a.clone().with_codec("json").fingerprint());
+        // The contract is a label, not part of the schema.
+        assert_eq!(a.fingerprint(), a.clone().with_contract("9").fingerprint());
+        assert!(is_valid_fingerprint(&a.fingerprint().expect("declared")));
+    }
+
+    /// Pinned: every binding reaches this through the core, and a caller
+    /// may hold a fingerprint across releases.
+    #[test]
+    fn the_fingerprint_is_stable() {
+        assert_eq!(
+            described().fingerprint().as_deref(),
+            Some("89ae0c161751acf0b92b5fd71733e419")
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_announced_is_refused() {
+        let service = "summarize";
+        let big = format!(
+            r#"{{"description":"{}"}}"#,
+            "x".repeat(MAX_SERVICE_SCHEMA_BYTES)
+        );
+        assert!(matches!(
+            ServiceDescriptor::new()
+                .with_output_schema(big)
+                .validate(service),
+            Err(ServiceDescriptorError::SchemaTooLarge {
+                which: "output",
+                ..
+            })
+        ));
+        for not_a_schema in ["{", "[1]", "\"string\"", "7"] {
+            assert!(
+                matches!(
+                    ServiceDescriptor::new()
+                        .with_input_schema(not_a_schema)
+                        .validate(service),
+                    Err(ServiceDescriptorError::SchemaNotJson { which: "input", .. })
+                ),
+                "{not_a_schema}"
+            );
+        }
+        // `true` and `false` are JSON Schemas.
+        ServiceDescriptor::new()
+            .with_output_schema("true")
+            .validate(service)
+            .expect("a boolean schema");
+        for contract in [
+            "",
+            "V2",
+            "a b",
+            "a=b",
+            &"x".repeat(MAX_SERVICE_CONTRACT_LEN + 1),
+        ] {
+            assert_eq!(
+                ServiceDescriptor::new()
+                    .with_contract(contract)
+                    .validate(service),
+                Err(ServiceDescriptorError::BadContract(contract.to_owned())),
+            );
+        }
+        assert_eq!(
+            ServiceDescriptor::new()
+                .with_codec("JSON")
+                .validate(service),
+            Err(ServiceDescriptorError::BadCodec("JSON".into()))
+        );
+        assert_eq!(
+            described().validate(""),
+            Err(ServiceDescriptorError::BadService(String::new()))
+        );
+    }
+
+    /// A name can be a valid service and still too long to carry a
+    /// selector: refused when declared, not dropped when announced.
+    #[test]
+    fn a_selector_that_would_not_fit_a_tag_is_refused() {
+        let long = "s".repeat(MAX_SERVICE_ID_LEN);
+        assert!(ServiceDescriptor::new().validate(&long).is_ok());
+        assert!(matches!(
+            ServiceDescriptor::new().with_contract("2").validate(&long),
+            Err(ServiceDescriptorError::TagTooLong {
+                what: "contract",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ServiceDescriptor::new().with_codec("json").validate(&long),
+            Err(ServiceDescriptorError::TagTooLong {
+                what: "schema fingerprint",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn selector_tags_parse_only_when_well_formed() {
+        let fingerprint = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            selector_of("nrpc-contract:svc.v1=2"),
+            Some((Selector::Contract, "svc.v1", "2"))
+        );
+        assert_eq!(
+            selector_of(&format!("nrpc-schema:svc={fingerprint}")),
+            Some((Selector::Schema, "svc", fingerprint))
+        );
+        for tag in [
+            "nrpc:svc",
+            "nrpc-contract:svc",
+            "nrpc-contract:=2",
+            "nrpc-contract:svc=",
+            "nrpc-contract:svc=TWO",
+            "nrpc-schema:svc=abc",
+            "nrpc-schema:svc=0123456789ABCDEF0123456789ABCDEF",
+        ] {
+            assert_eq!(selector_of(tag), None, "{tag}");
+        }
+    }
+}
