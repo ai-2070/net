@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 use net::adapter::net::{PacketFlags, ReliabilityMode, ReliableStream, RetransmitDescriptor};
 
 fn descriptor(seq: u64) -> Arc<RetransmitDescriptor> {
@@ -118,6 +118,23 @@ fn bench_on_ack_ranges(c: &mut Criterion) {
     });
 }
 
+/// What every reliable publish pays to ask whether anything is in timeout
+/// backoff, with nothing that is: the whole window is walked each time. A
+/// default stream window tracks at most 128 packets.
+fn bench_take_backed_off_none(c: &mut Criterion) {
+    let mut group = c.benchmark_group("reliability/take_backed_off_none");
+    for pending in [0u64, 32, 128, 1024] {
+        let mut s = ReliableStream::with_settings(Duration::from_millis(50), 16_384, 3);
+        for seq in 0..pending {
+            s.on_send(descriptor(seq));
+        }
+        group.bench_function(BenchmarkId::from_parameter(pending), |b| {
+            b.iter(|| std::hint::black_box(s.take_backed_off()))
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_on_receive_in_order,
@@ -125,5 +142,6 @@ criterion_group!(
     bench_on_receive_out_of_order_merge,
     bench_on_ack_cumulative,
     bench_on_ack_ranges,
+    bench_take_backed_off_none,
 );
 criterion_main!(benches);
