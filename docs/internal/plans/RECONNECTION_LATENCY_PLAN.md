@@ -3,8 +3,8 @@
 ## Status
 
 **In progress** (2026-12-17, revision 2). No target release assigned. Branch
-`zero-drop-reconnection`. Slices 0–6 are done (5 and 6 in part); slice 0's section
-has the measured baseline.
+`zero-drop-reconnection`. Slices 0–7 are done (5, 6 and 7 in part); slice 0's
+section has the measured baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
   node's capabilities are advertised and can be executed by its peers*, and the
@@ -670,15 +670,30 @@ pieces of design 5 are deferred.
   unhealthy.
 - RTT-scaled handshake attempt timeouts.
 
-### Slice 7: bindings and docs
+### Slice 7: bindings and docs — done in part (2026-12-17)
 
-- Node, Python and Go forward the keep-attached API and `PeerRestarted`, with
-  the ABI headers in the same commit (AGENTS.md "Single cdylib rule").
-- Update TRANSPORT.md (failure detection, recovery, handshake payload),
-  BEHAVIOR.md and the handshake section of SUBPROTOCOLS.md, and write release
-  notes.
-- **Proof:** each binding's test reconnects after a peer restart, and the
-  `abi_stability_*` tests pass.
+**Landed:**
+- **Bindings.** The Node (`bindings/node`) and Python (`bindings/python`)
+  mesh objects forward `keep_attached`, `keep_attached_via`,
+  `release_attached` and `attached_peers`, and take a `peer_store` option.
+  Node uses camelCase and BigInt ids. This mirrors the SDK surface from
+  slice 2.
+- **Docs.** TRANSPORT.md gains a "Reconnection" section: recovery revival,
+  keep-attached redial, the peer store, the restart proof, born-authenticated
+  sessions and the announce burst.
+
+**Proof:** `cargo check` and `cargo clippy -D warnings` pass for `net-node`
+and `net-python`. The binding test suites (vitest, pytest) were not run here,
+because they need the napi and maturin builds.
+
+**Deferred:**
+- **The Go binding.** The C-ABI shim in an ffi crate, `net.h`, the Go wrapper
+  and the `abi_stability_*` tests have to move together in one change.
+- **`PeerRestarted` as a typed error (decision 5), and the retryable
+  not-serving status (slice 5).** Both are wire or error-classifier changes
+  mirrored in every binding.
+- **SUBPROTOCOLS.md's handshake section.** The msg1 and msg2 trailers are
+  documented in TRANSPORT.md and `handshake_payload.rs`.
 
 ## Risks
 
