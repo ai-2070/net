@@ -403,6 +403,36 @@ pub struct CapabilityPartStats {
     pub org_refloods: u64,
     /// Bytes the org part cache holds now.
     pub org_cache_bytes: u64,
+    /// This node's own held owner-stream parts re-signed at its keep-alives
+    /// (decision 1A; also counted in `org_parts_signed`).
+    pub org_parts_renewed: u64,
+    /// This node's own parts envelopes sealed again because a keep-alive
+    /// renewed their part: an envelope carries its part verbatim, so the old
+    /// one would hand out an expired part.
+    pub org_envelopes_resealed: u64,
+    /// Of `org_envelopes_sent`, those sent unicast in repair-answer frames: a
+    /// renewed part's re-seal, given to a peer that lacked the era, which
+    /// never enters a relay gate.
+    pub org_envelopes_unicast: u64,
+    /// Cached parts envelopes not served because their part's signed expiry
+    /// had passed.
+    pub org_cache_parts_expired: u64,
+    /// Sealed `Want`s this node sent for unexpired copies of cached org parts
+    /// that had expired.
+    pub org_cache_pulls_sent: u64,
+    /// Cached parts envelopes replaced by a copy whose part expires later.
+    pub org_cache_parts_renewed: u64,
+    /// Unexpired copies passed on to the members waiting for them (each
+    /// waits 5 s from its sealed `Want`).
+    pub org_renewed_parts_passed_on: u64,
+    /// Parts envelopes this node's scoped relay gate admitted by evicting
+    /// the oldest identity of their provider's full share.
+    pub org_relay_parts_evicted: u64,
+    /// Fresh parts envelopes this node's scoped relay gate refused (not
+    /// forwarded, not opened): a deliverer or the gate over its parts budget,
+    /// a provider over its admissions, no slot for a new share, or an
+    /// identity older than its full share holds.
+    pub org_relay_parts_refused: u64,
 }
 
 /// The per-part dedup key (§3). A refresh carries `part_number` 0, which
@@ -1985,6 +2015,23 @@ impl RepairClient {
         wanted: usize,
         now_ms: u64,
     ) -> Option<(u64, usize)> {
+        let source = *self.pull_sources(key, waiter, has_session, &[]).first()?;
+        let room = self.take_ask_room(source, wanted, now_ms);
+        (room > 0).then_some((source, room))
+    }
+
+    /// Every source a cache may ask for unexpired copies of revision `key`'s
+    /// expired parts, in [`Self::plan`]'s order: the peers that delivered
+    /// parts of the revision, then of its era, then `extra_sources` (slice
+    /// 11: session peers known to be members), then the origin if it is a
+    /// session peer; never `waiter`.
+    pub(super) fn pull_sources(
+        &self,
+        key: RevisionKey,
+        waiter: u64,
+        has_session: &dyn Fn(u64) -> bool,
+        extra_sources: &[u64],
+    ) -> Vec<u64> {
         let (stream, era, _) = key;
         let mut sources: Vec<u64> = Vec::new();
         let mut push = |peer: u64| {
@@ -2004,16 +2051,21 @@ impl RepairClient {
         for (_, peers) in era_peers {
             peers.iter().copied().for_each(&mut push);
         }
+        extra_sources.iter().copied().for_each(&mut push);
         if has_session(stream.origin) {
             push(stream.origin);
         }
-        let source = *sources.first()?;
-        let bucket = self
-            .ask_buckets
+        sources
+    }
+
+    /// Take up to `wanted` parts of `source`'s ask budget (this node's mirror
+    /// of the serve budget it answers under), returning how many it may be
+    /// asked for now.
+    pub(super) fn take_ask_room(&mut self, source: u64, wanted: usize, now_ms: u64) -> usize {
+        self.ask_buckets
             .entry(source)
-            .or_insert_with(|| TokenBucket::full(REPAIR_SERVE_BUDGET_PER_SEC, now_ms));
-        let room = bucket.take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now_ms, wanted);
-        (room > 0).then_some((source, room))
+            .or_insert_with(|| TokenBucket::full(REPAIR_SERVE_BUDGET_PER_SEC, now_ms))
+            .take_up_to(REPAIR_SERVE_BUDGET_PER_SEC, now_ms, wanted)
     }
 
     /// The repair client (§7): which `Want`s to send now, to whom, for the
@@ -2782,7 +2834,11 @@ impl MeshNode {
     /// The capability-part plane's counters (slice 4 of
     /// `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
     pub fn capability_part_stats(&self) -> CapabilityPartStats {
-        self.capability_parts.stats()
+        let mut stats = self.capability_parts.stats();
+        let gate = self.scoped_relay_gate.counters();
+        stats.org_relay_parts_evicted = gate.parts_evicted;
+        stats.org_relay_parts_refused = gate.parts_refused;
+        stats
     }
 
     /// How many org-scoped (owner audience) capability entries this node

@@ -2,7 +2,7 @@
 
 ## Status
 
-**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases. Slice 11 designed and implemented 2026-12-16 (section "Slice 11: org-scoped announcements on parts"); the owner took decisions S11-1..S11-6 as recommended the same day.** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
+**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases. Slice 11 designed and implemented 2026-12-16 (section "Slice 11: org-scoped announcements on parts"); the owner took decisions S11-1..S11-6 as recommended the same day. Decision 1A (parts renewed at each keep-alive) landed for the public plane in #1622 and for the org plane, with the relay gate's in-share eviction, on `parts-org-renewal` 2026-12-17 (section "Decision 1A on the org plane, and eviction inside a full share").** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
 
 - **The problem.** DISC-01 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) was resolved the same day by refusing an announcement that does not fit one packet (`83e995dc7`, `a66f3b887`). The audit's repair direction offered "implement end-to-end announcement fragmentation" as the alternative. This note designs that alternative.
 - **History.** The first draft of this note (`1e08ff586`) compared three designs and recommended B, a signed head with a content-addressed body. The owner chose C, independently signed partitions, with the ten refinements below. They are requirements. This revision designs refined C. It keeps A and B as alternatives considered, with the reason each was not taken.
@@ -1089,6 +1089,7 @@ A set that fits one packet is still carried by the whole-set `0x0C00` copy. A se
 - **Sealing.** The org origin seals at sync time and keys its sealed envelopes without the data parts' expiry (`OrgEmitter::sealed`, `SealKey`). It must therefore re-seal the renewed parts whenever `parts_renewed` moves; otherwise `own_for` and sealed `Want` answers keep the old envelopes.
 - **The member cache.** `OrgCache` needs the same rule: keep each part's signed expiry, never serve or replay an expired copy, fetch an unexpired one over the sealed repair, and pass it on. `Inner::pull`'s source order and once-a-second bound carry over.
 - **The re-flood.** S11-3's re-flood can then re-flood the current, renewed era, or keep the fresh-era deviation of `803c96304`. Either is correct; the renewed era moves less.
+- **Done 2026-12-17** on `parts-org-renewal`: see "Decision 1A on the org plane, and eviction inside a full share" at the end of slice 11.
 
 **Witnesses.** Each was RED before its fix part and GREEN after. Every RED was confirmed by the mutation named, then reverted. All were run in this worktree's own target directory.
 
@@ -1226,7 +1227,7 @@ Slice 11 is therefore about the **owner audience**. Granted envelopes stay as th
   - Nodes do not replay other origins' org envelopes. A late member that hears a refresh repairs by sealed `Want`.
 - **Anti-entropy.**
   - Consider a member whose every path to the origin runs through non-members, and which has no session to the origin. It has no one to repair from, because non-members cannot answer.
-  - The origin therefore re-floods its whole current org era every fourth keep-alive (about 10 minutes with the defaults). The re-flood is freshly sealed, so its new identities pass the relay gates. As landed after the review of PR #1619, the re-flood is a new era of the same set, freshly signed: the current era's parts expire one TTL after it started, before the re-flood is due.
+  - The origin therefore re-floods its whole current org era every fourth keep-alive (about 10 minutes with the defaults). The re-flood is freshly sealed, so its new identities pass the relay gates. As landed after the review of PR #1619, the re-flood was a new era of the same set, freshly signed: the current era's parts expired one TTL after it started, before the re-flood was due. Since decision 1A (2026-12-17) the re-flood is the current era as the keep-alive that brings it renewed it, re-sealed under fresh identities (see "Decision 1A on the org plane").
   - An owner set of 300 services is about 11 parts, so a re-flood costs about 19 KB per link.
   - This is decision S11-3.
 
@@ -1515,7 +1516,7 @@ Mutations run by the review, each turning its witness RED and then reverted:
 
 **Open items, decided by the owner on 2026-12-16:**
 
-1. **Late attachers and repair between one TTL and the next new era** (Medium; shared with the public plane). **Decided A: re-sign the era's parts with a fresh expiry at each keep-alive. Pending the shared mechanism; not implemented on this branch yet.** The rejected alternative was a re-flood once per TTL. The same expiry applies outside the re-flood. From 300 s after an era starts, nothing sent from that era can be used:
+1. **Late attachers and repair between one TTL and the next new era** (Medium; shared with the public plane). **Decided A: re-sign the era's parts with a fresh expiry at each keep-alive.** Public plane: #1622. Org plane: `parts-org-renewal`, 2026-12-17 ("Decision 1A on the org plane, and eviction inside a full share"). The rejected alternative was a re-flood once per TTL. The same expiry applies outside the re-flood. From 300 s after an era starts, nothing sent from that era can be used:
    - the origin's session push to a new peer (`own_for`);
    - a sealed `Want` answered by the origin or from a member's cache;
    - in the public plane (slice 5), a late attacher's catch-up and relay-cache replay.
@@ -1579,6 +1580,96 @@ Limits:
 - A session peer can still fill its own link's parts budget with minted providers (64 × 256). That stops parts from other providers arriving over that link only; legacy and granted envelopes on it, and every other link, are unaffected. This is the per-link fail-closed property the gate already had, now confined to the parts side.
 - Relays that predate 2B still charge one slot per parts envelope, so the capacity gain needs upgraded relays on the path, like slice 11 itself.
 - The parts side's worst-case memory is about 8 MiB per relay (from about 1 MiB), and reaching it needs eight session peers each flooding their full budget.
+
+#### Decision 1A on the org plane, and eviction inside a full share (2026-12-17)
+
+**Status: implemented on `parts-org-renewal` against `a49b58e3a` (master, after #1622 and #1619).** The owner's decision 1A (2026-12-16) — parts are re-signed with a fresh expiry at each keep-alive, so they stay obtainable past their 300 s TTL — landed for the public plane in #1622 ("Review after v0.48" above). This round adopts it on the org plane, as that review's "How slice 11 adopts it" asked, and fixes the relay gate's refusal of a full share's newest identities, which the owner approved fixing.
+
+**What the org plane lacked.** The shared emitter already renewed an org era's parts at each keep-alive (`renew_part` keeps `scope`). But:
+
+- **The origin never re-sealed.** `OrgEmitter::sealed` was keyed `(era, revision, part, refresh expiry)`, without a data part's expiry, and a part was sealed once. A renewed part found its old seal and kept it, so `own_for` (a new session's catch-up) and the origin's sealed `Want` answers handed out envelopes whose parts expired one TTL into the era. Every member refuses such a part before anything else.
+- **The org part cache served whatever it held.** `OrgCache` kept the first copy of each envelope and answered sealed `Want`s with it, expired or not, and never fetched a renewed copy.
+
+So from one TTL into an era until the re-flood (about 10 minutes later), a member attaching to the origin, a member asking a member relay, and every org repair, got nothing usable.
+
+**The fix, origin side.**
+
+1. **Re-seal what a keep-alive renews.** The seals are keyed by part, and each records the signed expiry of the part it seals (`Sealed { expiry, envelope, flood }`). `sync_own` re-seals a part whose held expiry moved; an envelope whose part expiry is not the held part's is never handed out. Counters: `org_parts_renewed` (the emitter's), `org_envelopes_resealed`.
+2. **A re-seal is unicast, not a new flooded identity.** Each seal is a new envelope with a new relay identity. A re-seal exists to give a peer that lacks the era an unexpired copy; every other node already holds the part. So `own_for` returns `OrgSend::Flood` for a copy sealed when its part was signed (an era, a revision, a keep-alive's refresh) or re-flooded, sent in a hop-0 relay frame as before, and `OrgSend::Unicast` for a renewed re-seal, sent in a repair-answer frame (`0x0C04` frame version 2): taken by the peer it is sent to, never forwarded, never charged to a relay gate. `org_envelopes_unicast` counts them. A sealed `Want` is answered from the current seals, in repair-answer frames, as before.
+
+**The fix, member side** (the public relay cache's rule, review after v0.48, on the org plane).
+
+1. **The cache keeps each part's signed expiry** (`CachedOrgStream::parts` holds `(expiry, envelope)`). `OrgCache::insert` replaces a held copy with one whose part expires later and says whether it took the part.
+2. **Never serve an expired copy.** `OrgCache::lookup` returns the unexpired envelopes and the numbers of the expired ones. A sealed `Want` that finds none unexpired is answered `NotHeld`, so the asker moves to its next source. `org_cache_parts_expired` counts what was withheld.
+3. **Fetch an unexpired copy over the sealed repair** (`OrgInner::pull`). The cache asks its own source for every expired part of the revision with a sealed `Want` (`0x0C06` type `0x03`), sealed under its own certificate, at most once per second per revision, under the per-source ask budget (`org_cache_pulls_sent`). Sources are the repair client's: the revision's deliverers, then the era's, then session peers known to be members, then the origin if it is a session peer, never the asker. Unlike the public plane, a deliverer may be a non-member relay, which can never answer a sealed `Want`, so each fetch of a revision asks the next source in turn (`RepairClient::pull_sources` and `take_ask_room`, split out of `pull_source`; the public plane's choice is unchanged).
+4. **Pass it on.** The renewed copy arrives as a repair answer; the org receiver calls it a duplicate, the cache takes it (`org_cache_parts_renewed`), and it is passed on to each member that wanted the revision in the last 5 s (at most 16), in a repair-answer frame, under that member's serve budget (`org_renewed_parts_passed_on`). The waiters are members whose sealed `Want` this node opened and checked; nothing goes to anyone else.
+5. **No replay.** S11 §3 has no org replay ("nodes do not replay other origins' org envelopes"), and this round adds none: a member attaching to a member relay hears the provider's next keep-alive through it and asks it, as before.
+
+**The re-flood (S11-3): the current, renewed era.** Decision taken (the owner left the choice open): the fourth keep-alive re-floods the current era as that keep-alive just renewed it, re-sealed as flooding copies under fresh relay identities, and drops the peer marks so the next broadcast sends it whole. It no longer starts a new era (the deviation of `803c96304`). Reasons:
+
+- **It is correct now.** `803c96304` had to start a new era because the era's parts carried the expiry they were first signed with, long past by the fourth keep-alive. A renewed era carries the keep-alive's own expiry, so a member that missed parts can take them (the existing witness `a_reflood_carries_parts_a_member_that_missed_the_era_can_still_take` still checks exactly that).
+- **It moves less.** On the links it is the same: one envelope per part, under fresh identities. At members it is not: a member holding the era sees duplicates, so there is no era change, no era sweep and no reset of its org cache or repair state; the new era instead fenced every member's partials, reset every member's cache to empty and re-signed every part once more at the origin.
+- **It refreshes member caches.** Every member that opens a re-flooded envelope takes the renewed copy into its cache (a later expiry), so members fetch less afterwards.
+
+**The relay gate: a full share evicts its own oldest identity.** `ScopedAnnRelayGate::admit_part` refused every new identity of a provider whose share held 256, so the newest envelopes (the latest revision, the keep-alive refreshes) were lost and superseded ones kept, and members behind that relay saw stale state for up to the 600 s horizon. Now:
+
+- **A full share admits a newer identity by evicting its own oldest generation.** An identity no newer than everything the full share holds is refused.
+- **Why eviction is safe inside one share,** when the gate's global rule forbids it ("an evicted key's duplicates would be re-admitted and re-flooded"). The argument is in the code comment on `admit_part`:
+  1. *Only the provider can evict from its share.* The share key is the provider, grant and handle under its outer signature; minting providers opens new shares, each paying a gate slot, and never evicts another provider's identity.
+  2. *An evicted identity is not re-admitted while the share is full.* It was the share's oldest, and while the share stays full each admission replaces the oldest with something newer, so the share's oldest only moves forward: a late duplicate is no newer than everything held and is refused, not re-forwarded. Once the share drains, re-admitting it is the same as re-admitting any identity past its horizon, which the gate always allowed.
+  3. *The flood budget is unchanged.* An evicted identity stays charged to its deliverer's parts budget (16,384 per peer) and to the parts total (131,072) until its own horizon. Eviction frees room in the share, never admission budget, so a link still forwards at most its parts budget per horizon, fail-closed past it.
+  4. *One provider cannot spend its link's budget alone.* A share admits at most `MAX_PART_ADMISSIONS_PER_PROVIDER` = 1,024 identities per horizon (held and evicted together), fail-closed past it. Without this, a provider evicting its own share could spend its ingress peer's whole parts budget and starve every other provider on that link, undoing the property decision 2B gave each share ("a provider past its bound is refused alone"). 1,024 is about nine times the busiest honest emitter measured below, so it binds only a provider flooding several times faster than any emitter does.
+- **The global and per-peer caps stay fail-closed and never evict**, for slots and for parts identities alike.
+- **Stats.** `ScopedAnnRelayGate::counters()` (`RelayGateCounters`: `parts_evicted`, `parts_refused`, `refused` for legacy slots), surfaced as `CapabilityPartStats::org_relay_parts_evicted` and `org_relay_parts_refused`, so a provider over its share is visible.
+
+**Re-measured identities per provider per 600 s** (the real emitter, 1,024 services of 43-byte names, 52 parts):
+
+| Scenario | Flooded identities | Source |
+|---|---|---|
+| Steady set: the era, four keep-alives 150 s apart, the fourth re-flooding the renewed era, a new peer attaching after every keep-alive | **108** (2 × 52 + 4) | `a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope` |
+| The same, had the renewed re-seals new peers get been flooded | 264 (108 + 3 × 52): over the 256 share | the same witness |
+| The busiest honest set: changing at every announce of the default 10 s interval (60 one-part revisions, no pure keep-alive and so no re-flood) | **115** | `the_busiest_honest_owner_set_floods_well_inside_a_shares_admissions` |
+
+The 107 of decision 2B was the fresh-era re-flood (two eras and three keep-alives; the fourth keep-alive's refresh was replaced by the new era). Renewal itself adds nothing to the gates, because re-seals are unicast; the cap stays 256 and is not re-sized.
+
+**Against the design's rules.**
+
+- **Wire.** No new format, frame, flag or message. Repair-answer frames already existed; the origin now also sends them unasked to a new session (a pre-change member takes them: `handle_org_part_answer` never required a request), and a member relay passes on fetched copies in them.
+- **Signing and sealing (§3, S11 §1).** A re-sealed envelope is a fresh provider seal of a freshly signed part, under a random nonce; the part-to-envelope binding is unchanged. No member ever re-seals.
+- **Generations (§4).** The re-flood keeps the era; diffs and tombstones keep their order.
+- **Confidentiality (S11-5).** Non-members see no new traffic: re-seals and pass-ons are unicast between members and never relayed; a non-member that is a new session peer of the provider receives the re-seals and opens none (it counts them `org_open_refused`), as it received the era's flooding copies before.
+- **Budgets.** A pass-on is charged to the waiter's serve budget; a fetch to the source's ask budget; the provider's re-seals cost N AEAD seals and outer signatures per keep-alive (52 for the largest set) on top of the N part signatures renewal already costs.
+
+**Limits.**
+
+- A member behind a non-member relay that attaches after the era's first renewal is not reached by the origin's catch-up (a re-seal is unicast to the session peer, which cannot forward it). It hears the next keep-alive and has no member to ask, so it waits for the re-flood, as before this round: past the TTL that path was dead anyway, and within the TTL the flooding copies still go out whole.
+- A provider flooding more than 1,024 identities per horizon is refused its newest at each relay past that, as every provider past 256 was before. No emitter does.
+- The pass-on window is 5 s, and a member floored within it can still be passed an envelope it asked for; it holds the audience key until the owner audience rotates anyway.
+
+**Witnesses and mutations.** Each mutation was applied, the named witnesses failed, and it was reverted. All were run in this worktree's own target directory, unit witnesses on CI's unit feature set, integration witnesses on the `cargo t` graph.
+
+| Mutation | Witnesses RED |
+|---|---|
+| **O1** The origin does not re-seal on renewal (a held seal is kept whatever its part's expiry; an envelope of a stale expiry may be handed out: the code before this round) | unit `mesh::capability_parts::org::tests::a_keep_alive_reseals_the_renewed_parts_so_a_late_peer_gets_them_unexpired`, `…::the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive`, `…::a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope`; integration `capability_org_parts::a_member_attaching_to_the_provider_past_the_part_ttl_gets_the_org_set` (C holds 0 of 300: its ingest refused 84 expired envelopes) and `…::a_member_attaching_through_a_member_relay_past_the_part_ttl_gets_the_org_set` (R's fetch returns expired envelopes; C holds 0) |
+| **O2** `OrgCache::lookup` serves an expired copy (every cached part treated as unexpired) | unit `…::the_org_cache_withholds_an_expired_part_fetches_an_unexpired_one_and_passes_it_on`, `…::an_org_fetch_moves_to_the_next_source_and_never_asks_the_waiter`; integration `…::a_member_attaching_through_a_member_relay_past_the_part_ttl_gets_the_org_set` (C holds 0 of 300) |
+| **O3** "`OrgCache` replays an expired copy": the org cache has no replay path (S11 §3, kept), so the mutation was applied to its other resend path — the cache keeps its first copy instead of the later-expiring one, so it neither passes the renewal on nor serves it | unit `…::the_org_cache_withholds_an_expired_part_fetches_an_unexpired_one_and_passes_it_on` |
+| **O4** No fetch (`serve` never calls `pull`) | unit `…::the_org_cache_withholds_…`, `…::an_org_fetch_moves_to_the_next_source_…`; integration `…::a_member_attaching_through_a_member_relay_…` (C holds 0 of 300) |
+| **O5** No pass-on (`pass_on` hands nobody anything) | unit `…::the_org_cache_withholds_…`; integration `…::a_member_attaching_through_a_member_relay_…` (R passed nothing on; C completed only at its next round, 10.9 s in) |
+| **G1** The gate refuses the newest identity of a full share (the gate before this round) | `behavior::org_scoped_relay::tests::a_full_share_evicts_its_oldest_identity_for_a_newer_one`, `…::an_eviction_stays_inside_the_full_share`, `…::one_provider_over_its_share_is_bounded_without_affecting_others`, `…::an_evicted_identity_stays_charged_to_its_deliverer_until_its_horizon` |
+| **G2** Eviction across shares: a full share evicts the gate's oldest parts identity, whichever share holds it | `…::an_eviction_stays_inside_the_full_share` (B's generation 1 evicted, then re-admitted), `…::a_full_share_evicts_its_oldest_identity_for_a_newer_one` |
+| **G2'** Eviction globally when the parts total is full | not applied separately: the total and per-peer checks run before any eviction, and `…::parts_identities_are_bounded_per_peer_and_in_total` (unchanged) fails if a fresh peer's part is admitted at the full total |
+| **G3** An evicted identity's charge returned to its deliverer at eviction | `…::an_evicted_identity_stays_charged_to_its_deliverer_until_its_horizon`, `…::one_provider_over_its_share_is_bounded_without_affecting_others` |
+| **G4** The per-provider admission bound removed | `…::one_provider_over_its_share_is_bounded_without_affecting_others` |
+
+The new `the_busiest_honest_owner_set_floods_well_inside_a_shares_admissions` is a measurement, not a mutation witness.
+
+**CI.** The `Org-scoped capability parts` step's `--min` rises 7 → 9, and the two new integration witnesses are pinned by name. The new unit witnesses live under `mesh::capability_parts::org::` and `behavior::org_scoped_relay::`, which already have `retries = 0` overrides in `.config/nextest.toml` (`mesh::capability_parts::` and the slice-11 override); no `ci.yml` floor covers those modules.
+
+Run on this host, in this worktree's own target directory:
+
+- unit families on CI's unit feature set (`cargo tl`): `mesh::capability_parts::` (including `org::`), `behavior::org_scoped*` and `mesh::scoped*` — 189 tests;
+- integration on the `cargo t` graph: `tests/capability_org_parts.rs` (9), `tests/capability_entry_parts.rs` (23) and the soak smoke;
+- the AGENTS.md pre-push checklist. The leaf and `net-mesh-wire` are untouched (no shared emitter code changed), so the leaf suite and leaf clippy were not needed.
 
 ## Decisions taken
 

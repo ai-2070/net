@@ -14,7 +14,11 @@
 //! - one lost part costs one sealed `Want`;
 //! - the legacy and parts forms of one set never count twice, and a node that
 //!   predates parts still discovers a small set;
-//! - a revocation floor retracts the provider at once.
+//! - a revocation floor retracts the provider at once;
+//! - past the part TTL (decision 1A), a member attaching to the provider, or
+//!   to a member relay, still gets the whole set: the provider re-seals the
+//!   parts its keep-alives renew, and a member's cache fetches renewed copies
+//!   instead of serving expired ones.
 //!
 //! Pinned by name in `.github/workflows/ci.yml` and given `retries = 0` in
 //! `.config/nextest.toml`: these assert exact counts and refusals, which a
@@ -575,7 +579,13 @@ async fn a_lost_org_part_is_repaired_by_one_sealed_want() {
         ps.org_parts_served, 1,
         "exactly the lost envelope is served"
     );
-    assert_eq!(cs.org_repair_answers_received, 1);
+    // Repair-answer frames: the one envelope served, and any re-sealed copies
+    // of renewed parts P's session push sent unicast (decision 1A).
+    assert_eq!(
+        cs.org_repair_answers_received,
+        1 + ps.org_envelopes_unicast,
+        "{cs:?} / {ps:?}"
+    );
     assert_eq!(ps.org_wants_refused, 0);
 }
 
@@ -681,4 +691,212 @@ async fn revocation_retracts_an_org_set() {
     }
     assert!(!resolves(&c, &p, &service(0)));
     assert_eq!(c.org_capability_entry_count(p.node_id()), 0);
+}
+
+// =========================================================================
+// Past the part TTL (decision 1A on the org plane)
+// =========================================================================
+
+/// The TTL P's first org era is signed with. Its keep-alives (every
+/// [`KEEP_ALIVE`]) stamp twice their cadence, so they renew the era's parts
+/// past it.
+const PART_TTL: Duration = Duration::from_secs(4);
+
+/// P's keep-alive cadence. Its ticks run from P's start, [`SETTLE`] before the
+/// era: so at about 2, 6, 10 and 14 s into the era, the fourth — the re-flood
+/// (S11-3) — after every witness below has its answer.
+const KEEP_ALIVE: Duration = Duration::from_secs(4);
+
+/// How long P runs, its owner set registered but no owner certificate in its
+/// announcements (so no org era), before the era starts: every `serve_rpc`
+/// auto re-announce (300 s TTL) has gone out by then, and none can sign the
+/// era with a long expiry.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// When a witness acts: past [`PART_TTL`], with a keep-alive's renewal behind
+/// it, and the re-flood far ahead.
+const ACT_AT: Duration = Duration::from_millis(4_500);
+
+/// By when a witness must have its answer: well before the re-flood, which
+/// would otherwise deliver the set by another path.
+const ANSWER_BY: Duration = Duration::from_secs(12);
+
+async fn short_ttl_node(seed: u8) -> Arc<MeshNode> {
+    Arc::new(
+        MeshNode::new(
+            EntityKeypair::from_bytes([seed; 32]),
+            test_config().with_capability_reannounce_interval(KEEP_ALIVE),
+        )
+        .await
+        .expect("MeshNode::new"),
+    )
+}
+
+/// P serves `n` owner-scoped services with owner-cert emission still OFF: its
+/// announcements carry no certificate, so it has no org era yet.
+fn serve_owner_set_dark(
+    p: &Arc<MeshNode>,
+    n: usize,
+) -> Vec<net::adapter::net::mesh_rpc::ServeHandle> {
+    (0..n)
+        .map(|i| {
+            p.serve_rpc_owner_scoped(&service(i), Arc::new(TrivialHandler), Arc::new(|_| true))
+                .expect("owner-scoped serve")
+        })
+        .collect()
+}
+
+/// After [`SETTLE`], P turns owner-cert emission on and announces with
+/// [`PART_TTL`]: its first org era is signed then, expiring one TTL on.
+/// Returns when.
+async fn start_the_org_era_with_a_short_ttl(p: &MeshNode) -> Instant {
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(
+        p.capability_part_stats().org_eras_started,
+        0,
+        "no org era before owner-cert emission"
+    );
+    p.set_owner_cert_emission(true).expect("emission");
+    let started = Instant::now();
+    p.announce_capabilities_with(CapabilitySet::new(), PART_TTL, true)
+        .await
+        .expect("announce");
+    assert_eq!(p.capability_part_stats().org_eras_started, 1);
+    started
+}
+
+/// Wait until [`ACT_AT`] after `started`, and check that P is still in its
+/// first org era, a keep-alive renewed the era's parts (so they were signed
+/// with the short TTL), and no re-flood has gone out.
+async fn past_the_part_ttl(p: &MeshNode, started: Instant) {
+    tokio::time::sleep(ACT_AT.saturating_sub(started.elapsed())).await;
+    let stats = p.capability_part_stats();
+    assert_eq!(
+        stats.org_eras_started, 1,
+        "still the first org era: {stats:?}"
+    );
+    assert!(
+        stats.org_parts_renewed > 0,
+        "a keep-alive renewed the era's parts: {stats:?}"
+    );
+    assert_eq!(stats.org_refloods, 0, "no re-flood yet: {stats:?}");
+}
+
+/// Decision 1A, the provider's half: a member that attaches to P more than
+/// one part TTL into P's org era gets the whole owner set from the session
+/// push. P's keep-alives renew the era's parts, and P re-seals each renewed
+/// part: its envelopes carry the part verbatim, and were sealed once, so the
+/// push handed out the envelopes sealed when the era started, whose parts the
+/// member refused as expired, and a sealed `Want` got the same — until the
+/// re-flood. The re-sealed copies go to the member unicast, never through a
+/// relay gate.
+///
+/// Red-witness: P keeping its first seals (no re-seal on renewal) leaves the
+/// member without a single service until the re-flood.
+#[tokio::test]
+async fn a_member_attaching_to_the_provider_past_the_part_ttl_gets_the_org_set() {
+    const N: usize = 300;
+    let org = Org::new(0xAB, "ttl-direct");
+    let p = short_ttl_node(0x71).await;
+    let c = node(0x72).await;
+    org.adopt(&p, "p");
+    org.adopt(&c, "c");
+    let _serves = serve_owner_set_dark(&p, N);
+    p.start();
+    let started = start_the_org_era_with_a_short_ttl(&p).await;
+    past_the_part_ttl(&p, started).await;
+
+    // The running node dials (a started node does not `accept`).
+    connect_no_start(&p, &c).await;
+    c.start();
+    let landed = wait_until(ANSWER_BY.saturating_sub(started.elapsed()), || {
+        c.org_capability_entry_count(p.node_id()) == N
+            && resolves(&c, &p, &service(0))
+            && resolves(&c, &p, &service(N - 1))
+    })
+    .await;
+    eprintln!("the member answered {:?} into the era", started.elapsed());
+    let (ps, cs) = (p.capability_part_stats(), c.capability_part_stats());
+    assert!(
+        landed,
+        "the member attaching past the TTL holds {} of {N}: P {ps:?} / C {cs:?}",
+        c.org_capability_entry_count(p.node_id())
+    );
+    assert_eq!(ps.org_refloods, 0, "not by the re-flood: {ps:?}");
+    assert!(
+        ps.org_envelopes_resealed > 0 && ps.org_envelopes_unicast > 0,
+        "P re-sealed the renewed parts and sent them unicast: {ps:?}"
+    );
+    assert_eq!(
+        cs.org_wants_sent, 0,
+        "the session push carried the whole set unexpired: {cs:?}"
+    );
+}
+
+/// Decision 1A, a member's cache: P — R from the start, R a member. A member
+/// C attaches to R only, past the part TTL. R does not replay org envelopes
+/// (S11 §3); C hears P's next keep-alive through R and asks R by sealed
+/// `Want`. R's cached copies are the ones it was flooded, expired by now: it
+/// answers `NotHeld` rather than serve them, fetches renewed copies from P
+/// over the sealed repair, and passes them on to C, which completes.
+///
+/// Red-witnesses: R serving its expired copies, or never fetching, leaves C
+/// without the set until the re-flood; P keeping its first seals makes R's
+/// fetch return expired parts too.
+#[tokio::test]
+async fn a_member_attaching_through_a_member_relay_past_the_part_ttl_gets_the_org_set() {
+    const N: usize = 300;
+    let org = Org::new(0xAC, "ttl-relay");
+    let p = short_ttl_node(0x73).await;
+    let r = node(0x74).await;
+    let c = node(0x75).await;
+    org.adopt(&p, "p");
+    org.adopt(&r, "r");
+    org.adopt(&c, "c");
+    let _serves = serve_owner_set_dark(&p, N);
+    connect_no_start(&p, &r).await;
+    p.start();
+    r.start();
+    let started = start_the_org_era_with_a_short_ttl(&p).await;
+    assert!(
+        wait_until(PART_TTL.saturating_sub(started.elapsed()), || {
+            r.org_capability_entry_count(p.node_id()) == N
+        })
+        .await,
+        "R holds P's set within the TTL"
+    );
+    past_the_part_ttl(&p, started).await;
+
+    connect_no_start(&r, &c).await;
+    c.start();
+    let landed = wait_until(ANSWER_BY.saturating_sub(started.elapsed()), || {
+        c.org_capability_entry_count(p.node_id()) == N
+            && resolves(&c, &p, &service(0))
+            && resolves(&c, &p, &service(N - 1))
+    })
+    .await;
+    eprintln!(
+        "the member behind R answered {:?} into the era",
+        started.elapsed()
+    );
+    let (ps, rs, cs) = (
+        p.capability_part_stats(),
+        r.capability_part_stats(),
+        c.capability_part_stats(),
+    );
+    assert!(
+        landed,
+        "the member behind R holds {} of {N}: R {rs:?} / C {cs:?}",
+        c.org_capability_entry_count(p.node_id())
+    );
+    assert_eq!(ps.org_refloods, 0, "not by the re-flood: {ps:?}");
+    assert!(
+        rs.org_cache_parts_expired > 0 && rs.org_cache_pulls_sent > 0,
+        "R withheld its expired copies and fetched renewed ones: {rs:?}"
+    );
+    assert!(
+        rs.org_cache_parts_renewed > 0 && rs.org_renewed_parts_passed_on > 0,
+        "R took the renewed copies and passed them on to C: {rs:?}"
+    );
+    assert!(cs.org_wants_sent >= 1, "{cs:?}");
 }

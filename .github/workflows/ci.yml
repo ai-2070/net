@@ -1779,9 +1779,13 @@ jobs:
       # could only turn from a defect into green. The named witnesses carry
       # the security properties: a non-member relay learns nothing, a
       # non-member obtains nothing by `Want`, a spliced or replayed part is
-      # refused, and a revocation floor retracts at once. `--min` counts
-      # every case. The `--test` target is spelled literally for the pin
-      # guard.
+      # refused, and a revocation floor retracts at once. Two more carry
+      # decision 1A on the org plane: past the part TTL a member attaching
+      # to the provider, or through a member relay, still gets the whole
+      # owner set (the provider re-seals renewed parts; a member's cache
+      # fetches renewed copies instead of serving expired ones). `--min`
+      # counts every case: the 7 slice-11 witnesses plus those 2. The
+      # `--test` target is spelled literally for the pin guard.
       - name: Org-scoped capability parts
         if: ${{ !cancelled() }}
         run: |
@@ -1797,11 +1801,13 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_org_parts \
-            --min 7 \
+            --min 9 \
             a_non_member_relay_forwards_but_never_learns_entries \
             a_non_member_cannot_obtain_an_org_part_by_want \
             a_spliced_or_replayed_org_part_is_refused \
-            revocation_retracts_an_org_set
+            revocation_retracts_an_org_set \
+            a_member_attaching_to_the_provider_past_the_part_ttl_gets_the_org_set \
+            a_member_attaching_through_a_member_relay_past_the_part_ttl_gets_the_org_set
 
       # === Sensing (SENSING_INTEREST_COALESCING_PLAN) =====================
       # The SI-* sensing-interest suite. Reuses the CortEX crate build:
