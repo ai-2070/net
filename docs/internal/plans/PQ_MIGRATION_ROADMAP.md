@@ -2,7 +2,8 @@
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
 Written at `master` `05c59f127` (2026-12-04); re-read and updated at
-`b26285528` (v0.48.0) on 2026-12-16. The update is summarized in §9.
+`b26285528` (v0.48.0) on 2026-12-16. The update is summarized in §9, and
+the 2026-12-17 follow-up after #1619 and #1622 in §10.
 
 This is the index for seven plans. It sequences them and lists shared
 allocations and decisions. Each plan opens on its own sign-off. Where this
@@ -15,8 +16,9 @@ roadmap and a plan disagree, the plan wins and the roadmap is out of date.
 Net uses only classical public-key cryptography today:
 
 - X25519 in the Noise handshakes (mesh and enrollment);
-- Ed25519 for every identity and every signed format (29 families: the first
-  draft's 28, plus v0.48's capability parts);
+- Ed25519 for every identity and every signed format (30 families: the first
+  draft's 28, v0.48's capability parts, and the sealed org repair of
+  capability-parts slice 11, #1619);
 - no post-quantum code anywhere.
 
 Two developments made this a near-term problem:
@@ -172,8 +174,8 @@ anywhere else in the tree. (They disagree elsewhere: see §3 item 4.)
 | R1 | ML-KEM **and** ML-DSA crates (handshake D1 + signatures HD1) | A1, EQ1, HS1, I0 | One vendor for both. Pure Rust, wasm32-clean (the wire crate runs in the browser leaf; `aws-lc-rs` is excluded), and since v0.48 buildable for ESP32 (ESP-IDF), where its flash and heap cost must be measured; constant-time, FIPS 203/204 KATs. RustCrypto vs libcrux, judged on current audit/verification status. |
 | R2 | One cryptography review engagement | A1, EQ1, HS1, I3 | External if possible. Covers: the handshake combiner vs `NKpsk0+psk2` (D2); the enrollment `NKpsk2` (EQ-D1); the composite signature construction and deterministic ML-DSA (HD2/HD5); fingerprint grinding for composite ids (ID1); seed derivation (HD4/ID3); the credential-cache invariants (CC D8). |
 | R3 | Target dates for Milestones K and S | rollout defaults in A4, EQ4, CA4, HS6, I5 | Owner to set. K is reachable in the next few releases. S is bounded by the dual-accept window, I2/HS4, and the breaking release that carries parts slice 10. |
-| R4 | How a composite signature fits a capability part (CA-D1) | CA1, HS4 | Per-part composite signatures with the part size set by `sig_alg` (keeps the parts design's rules 1–3), unless CA0 measures that as unacceptable. The alternative, a signed root per revision, needs the owner to amend rules 2 and 3, and could share the sensing plan's tree construction (SB-D9). |
-| R5 | Size-blocked carriers no other plan covers (HD10) | HS4 | Raised 2026-12-16: the `0x0C02` sensing interest credentials (~10.6 KB composite against a 4 KiB cap), subnet admission `Present` with a `OneHop` set, and the enrollment invite / receipt / request caps. See the signatures plan's HD10 for the proposed handling. |
+| R4 | How a composite signature fits a capability part (CA-D1) | CA1, HS4 | Per-part composite signatures with the part size set by `sig_alg` (keeps the parts design's rules 1–3), unless CA0 measures that as unacceptable. The alternative, a signed root per revision, needs the owner to amend rules 2 and 3, and could share the sensing plan's tree construction (SB-D9). *New input 2026-12-17 (#1622):* origins now re-sign every held part at each 150 s keep-alive. That is one composite signature per held part per keep-alive under per-part signatures (~0.22–0.58 s for an 8 MiB set), against one per held revision under a signed root; see the announcement plan's "New input to CA-D1". |
+| R5 | Size-blocked carriers no other plan covers (HD10) | HS4 | Raised 2026-12-16: the `0x0C02` sensing interest credentials (~10.6 KB composite against a 4 KiB cap), subnet admission `Present` with a `OneHop` set, and the enrollment invite / receipt / request caps. See the signatures plan's HD10 for the proposed handling. *Added 2026-12-17 (#1619):* the `0x0C04` scoped-announcement envelope, both versions. Slice 11 kept its 156 B certificate and 64 B outer signature, so a composite envelope has ~7,000 B of fixed overhead against a 6,144 B cap, and no composite part fits in it. CA-D9's 5,630 B bound holds only for an Ed25519 envelope. Options are listed under HD10, none chosen. |
 | R6 | Datagram size above the IPv6 minimum MTU (handshake D9, CA-D1, SB-D10) | A2, CA1, SB2 | v0.48's capability parts chose 1,232-byte datagrams to avoid IP fragmentation. Every v3 msg1, a composite part under CA-D1 (a), and a hybrid sensing root all exceed it. Decide once, for all three: accept IP fragmentation for these, measured over a 1,280-MTU path and on Linux batched ingress (`IP_PMTUDISC_DO`, `linux.rs:537-538`). |
 
 **Per-plan decisions** are in each plan's own table: handshake D1–D10,
@@ -210,6 +212,9 @@ Earlier estimates, superseded by findings in the plans:
 - **Capability parts:** a composite signature (~3,373 B) is about three times
   a whole part (1,144 B), so announcements are size-blocked at the part level
   (CA-D1, R4).
+- **Capability-part signing rate (2026-12-17, #1622):** not only per change.
+  Every held part is re-signed at each 150 s keep-alive, so the composite
+  signing rate under CA-D1 (a) scales with the set size (R4).
 - **ML-DSA public keys:** about 2 KB on the wire but about 30 KB expanded in
   memory, so the cache keeps raw records (estimate).
 - **ML-DSA signing is randomized by default.** The code uses signature bytes as
@@ -257,3 +262,29 @@ commits after the first draft's base. What changed across the plan set:
   parts, so CA2/CA3 ship with I2.
 - **Line numbers, CI floors and paths** were refreshed in every plan.
   `SUBPROTOCOLS.md` is at `net/crates/net/docs/`.
+
+## 10. Updated 2026-12-17 (after #1619 and #1621–#1624)
+
+Re-read at `a49b58e3a`; code references were refreshed wherever they moved.
+
+- **#1622, capability parts after their TTL.** Origins re-sign every held part
+  at each keep-alive, and relay caches pull unexpired copies instead of
+  serving expired ones. There is no wire change. This is new input to CA-D1
+  (R4): composite signing per held part per keep-alive under (a), per held
+  revision under (b).
+- **#1619, slice 11 (org-scoped parts).**
+  - It is as CA-D9 recorded it: 1,687-byte version-2 `0x0C04` envelopes, one
+    part each, and parts of at most 5,630 bytes.
+  - Two new findings. (1) The envelope keeps an Ed25519 outer signature and a
+    156-byte certificate, so a composite envelope leaves no room for a
+    composite part, and no plan covers it (R5, HD10). (2) The sealed org repair (`0x0C06` type
+    `0x03`) is a 30th signed family. It fits one event as a composite
+    version.
+  - Its org-plane follow-up is still pending and is not merged: org re-seal
+    on renewal, an `OrgCache` expiry rule, and evict-oldest in the relay
+    gate.
+- **#1621:** v0.48.0 shipped on 2026-12-16; the C ABI baseline is `v0.48.0`.
+  No plan text depended on the release state.
+- **#1623, #1624:** a unary nRPC timeout's `elapsed_ms`, a `LowestLatency`
+  test, the blind relay's tunnel count and the parts-soak harness. No effect
+  on these plans beyond line numbers.

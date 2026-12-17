@@ -37,6 +37,16 @@ draft was), and wrote that choice into the parts design's rules 1–3. So:
 The filename is kept so the cross-references in the other seven plans stay
 valid.
 
+**Updated 2026-12-17 — two merges since the rework.**
+
+- **#1622 (`e117db6cf`): parts stay obtainable after their TTL.** The origin
+  now re-signs every held part at each keep-alive, so under CA-D1 (a) the
+  composite signing rate is per held part per keep-alive, not per change. See
+  "New input to CA-D1 (2026-12-17)" below. The wire format is unchanged.
+- **#1619 (`a49b58e3a`): slice 11, org-scoped parts.** The 5,630-byte bound
+  recorded under CA-D9 is as merged, but it holds only while the `0x0C04`
+  envelope itself stays Ed25519. See "Interaction with slice 11".
+
 ---
 
 ## Findings
@@ -72,7 +82,23 @@ Paths are relative to `net/crates/net/`. `mesh.rs` is
   origin's Ed25519 key, and the origin's node id is derived from it. Repair
   messages (`Want` / `NotHeld`) are unsigned; they ride an authenticated
   session, and the parts they draw are the origin's signed parts, resent
-  verbatim.
+  verbatim. Slice 11's sealed org repair (`0x0C06` type `0x03`, #1619) is
+  the exception: the asker signs it under `net.cap.org-repair.v1`
+  (`src/adapter/net/behavior/org_scoped_parts.rs:169`).
+- **Renewal at each keep-alive (#1622, added 2026-12-17).** A part carries
+  the expiry it was signed with, and a receiver refuses an expired part
+  before it looks at anything else. So at every keep-alive
+  (`capability_reannounce_interval`, 150 s by default, `mesh.rs:4182`; the
+  parts are signed for twice that, 300 s) the origin's `make_refresh`
+  re-signs every held part of every held revision with the refresh's expiry
+  (`PartEmitter::renew`, `wire/src/cap_part/emit.rs:379`, `:408`, through
+  `renew_part`, `wire/src/cap_part/header.rs:435`). Only the expiry (offset
+  53) and the signature change. Holders drop a renewed copy as a duplicate
+  before verifying it, and nothing renewed is broadcast. A relay cache never
+  serves a part past its own expiry: it answers `NotHeld` and pulls an
+  unexpired copy from its own source, verifying it, because the dedup keys
+  of the parts it asks for are forgotten first. A peer that delivered only a
+  refresh now counts as a repair source.
 
 **F2 — What the 2026-12-04 draft wanted, and what master now does.**
 
@@ -81,8 +107,8 @@ Paths are relative to `net/crates/net/`. `mesh.rs` is
 | CA0: make an oversize announcement loud instead of silently dropped (the draft's F4) | **Done.** DISC-01 refuses an over-one-packet announcement at announce time and at service registration; v0.48 makes the refusal typed (`AdapterError::AnnounceRefused(AnnounceRefusal::OverOnePacket { .. })`, `src/error.rs:93`) and Go/C `NET_ERR_CAPABILITY_REFUSED` (-138). With parts on (the default) such a set is announced as parts. Slice 0 also stopped the leaf and `net-mesh cap announce` from producing what no peer could receive. |
 | Announcements larger than one packet | **Done, as parts.** No size limit on the set beyond the receivers' budgets (1 MiB per entry, 8 MiB per origin, natively). |
 | Verify over the received bytes; forward them verbatim with `hop_count` patched | **Done for parts** (`hop_count` is outside the signature). `0x0C00` still re-serializes until slice 10. |
-| Replay to late joiners from stored bytes | **Done for parts**: a 64 MiB relay cache of each origin's current era, replayed paced. |
-| A refresh with unchanged content costs one small packet (the draft's CA5) | **Done**: a refresh part is 121 B (decision 4 of the parts design). |
+| Replay to late joiners from stored bytes | **Done for parts**: a 64 MiB relay cache of each origin's current era, replayed paced. Since #1622 the cache withholds expired parts and pulls unexpired copies (F1). |
+| A refresh with unchanged content costs one small packet (the draft's CA5) | **Done on the wire**: a refresh part is 121 B (decision 4 of the parts design). Since #1622 the origin also re-signs every held part at each keep-alive, locally (F1, F4). |
 | Don't re-verify an unchanged owner certificate on every refresh | **Done in effect**: the cert rides in the origin's `node` entry, and a refresh part carries no entries, so a keep-alive neither resends nor re-verifies it. |
 | A binary codec in `net-mesh-wire`, shared by core and leaf | **Done for the envelope**: the part header and entry-record framing are binary (`wire/src/cap_part/{header,record}.rs`); the leaf decodes and verifies with the same code (`leaf/src/cap_parts.rs:186-199`). **Entry bodies stay canonical JSON** by the parts design's choice ("Not in scope: a compact codec for entry bodies"). |
 | A versioned domain tag and a signed `sig_alg` | **Half done.** Parts have a domain string (`net.cap.part.v1`) and a signed `format` byte, but no algorithm field, and the signature is a fixed 64 bytes everywhere: `PART_SIGNATURE_SIZE` (`mod.rs:102`), the emitter's `Signer = &dyn Fn(&[u8]) -> [u8; 64]` (`wire/src/cap_part/emit.rs:183`), `Part::signature() -> [u8; 64]` (`header.rs:264`), and the verifiers `EntityId::verify_bytes(&[u8], &[u8; 64])` (core, `capability_parts.rs:2300-2302`, in `handle_capability_part` at `:2230`) and `verify_entity_signature` (leaf, `leaf/src/cap_parts.rs:196`). **This is CA1–CA3.** |
@@ -112,7 +138,11 @@ second per session budget (`PART_VERIFY_BUDGET_PER_SEC`,
 budget is 64 verifications per second, unmeasured on hardware. ML-DSA-65
 verification is several times Ed25519's and signing more so (estimates; the
 signatures plan's HS0 measures them), so a per-part composite signature
-changes both budgets.
+changes both budgets. *Added 2026-12-17:* since #1622 the origin also signs
+every held part once per keep-alive. The parts design puts that at about 200
+signatures, a few ms, every 150 s for the 200-tool set, and about 8,300, or
+0.1–0.2 s under the emitter's lock, for an 8 MiB set ("Review after v0.48:
+part expiry on catch-up and repair").
 
 **F5 — Producers and consumers of parts.**
 
@@ -142,7 +172,12 @@ changes both budgets.
   `a_spliced_or_replayed_part_is_refused` and
   `the_verification_budget_drops_before_verifying`), the
   `Capability entry witnesses` floor (`behavior::capability_entry::`), the
-  wire-suite roster, and the `Capability parts soak (smoke)` step.
+  wire-suite roster, and the `Capability parts soak (smoke)` step. Since
+  #1622 the parts step's `--min` is 23 (four witnesses for parts past their
+  TTL). Since #1619 an `Org-scoped capability parts` step in
+  `integration-cortex` runs `tests/capability_org_parts.rs` (`--retries 0`,
+  `--min 7`, four REQUIRED names, among them
+  `a_spliced_or_replayed_org_part_is_refused`).
 - The legacy vectors `tests/cross_lang_wire/capability_announcement{,_leaf,_rtc}.json`
   are removed by slice 10.
 
@@ -255,6 +290,63 @@ which CA0 can measure, not a change to the trust model. (b) is worth choosing
 only if CA0 shows (a)'s fragmentation loss or bandwidth to be unacceptable, and
 it needs the owner to amend rules 2 and 3 first.
 
+**New input to CA-D1 (2026-12-17, #1622 `e117db6cf`).** Renewal (F1) makes
+the origin sign every held part at every keep-alive (150 s). Under (a) that
+is one composite signature per held part per keep-alive; under (b) it is one
+per held revision per keep-alive, a re-signed root, whatever the set size.
+Estimated with this plan set's figures: composite signing 120–320 µs and
+verifying 90–150 µs per signature (signatures plan §1.6), part counts from
+the table above, one held revision:
+
+| Set | Today: Ed25519 signatures per keep-alive | (a): composite signatures, CPU per keep-alive | (b): composite signatures, CPU per keep-alive |
+|---|---|---|---|
+| Bare node | 2 (part + refresh) | 2, ~0.2–0.6 ms | 1, ~0.1–0.3 ms |
+| 40 MCP-bridge tools | 22 | ~5–6, ~0.6–1.9 ms | 1 |
+| 1,600 tools, no schema | 134 | ~29, ~3.5–9.3 ms | 1 |
+| 200 tools with schemas | 202 | ~36, ~4.3–11.5 ms | 1 |
+| 8 MiB (the native per-origin budget) | ~8,300, 0.1–0.2 s (parts design) | ~1,800 (an 8,104-byte part carries ~4,670 B of records), ~0.22–0.58 s | 1 |
+
+- **CPU.** Under (a) the worst case is about 0.15–0.4 % of a core per
+  origin on average, but it comes as a burst under the emitter's lock every
+  150 s, and ML-DSA's variable signing time makes p99, not p50, the figure
+  to measure. A composite part carries about 4.5 times the records of an
+  Ed25519 part, so (a) signs about a fifth as many parts as today, and its
+  renewal costs roughly 1–6 times today's (0.22–0.58 s against 0.1–0.2 s
+  at 8 MiB). Each further held revision adds its parts under (a) and one
+  signature under (b). An era holds at most 65 revisions before compaction
+  (`COMPACT_AFTER_REVISIONS` = 64, `wire/src/cap_part/emit.rs:57`).
+- **Bytes in steady state: unchanged.** Renewal broadcasts nothing, so a
+  keep-alive is still one refresh per link: ~3.4 KB under (a), ~3.5 KB under
+  (b) (the table above).
+- **Bytes and verifies on demand, after a relay's copies expire (new).**
+  Under (a) a relay that is asked pulls every expired part of the revision
+  from its source and verifies each one: for 200 tools with schemas about
+  280 KB and ~35 composite verifies per relay hop, and for 8 MiB about
+  14.5 MB and ~1,800 verifies (0.16–0.27 s). Under (b), if the expiry lives
+  only in the signed root, data parts never expire in a cache and a relay
+  pulls only the renewed root: ~3.5 KB and one verify per revision.
+- **A design consequence for (b), not a decision.** The data parts must not
+  carry their own expiry. Otherwise each renewal changes every leaf and
+  rebuilds the tree (hashing only, still one signature), and relays must
+  pull data parts as under (a). With several held revisions, (b) also needs
+  either one renewed root per revision or a root that covers the held
+  revisions' roots.
+- **The org plane adds to (a).** Scoped emitters share the renewal
+  (`PartEmitter::for_scope`). In addition the S11-3 re-flood starts a new era
+  every fourth keep-alive (`ORG_REFLOOD_EVERY_REFRESHES` = 4,
+  `src/adapter/net/capability_parts_org.rs:68`; the fresh-era deviation of
+  `803c96304`). It signs every part afresh and seals each into a new
+  envelope with its own outer signature. The org-plane follow-up of #1622 is
+  still pending and **not merged**: re-sealing renewed parts at each
+  keep-alive, an expiry rule for `OrgCache`, and evict-oldest in the relay
+  gate. Once re-sealing lands, every renewal also signs one envelope per
+  part. If that outer signature becomes composite (see "Interaction with
+  slice 11"), (a) doubles its composite signatures per scoped part.
+
+This changes neither option's trust model (rules 2 and 3), only the cost of
+(a) relative to (b). The recommendation above stands until CA0 measures it,
+and CA-D1 stays the owner's.
+
 ### Coexistence of formats `0x01` and `0x02`
 
 - **Receivers** accept both formats from release N (CA2/CA3), with a stream
@@ -315,6 +407,51 @@ about 7,400 bytes, a coordinated wire change. A composite signature on the
 envelope itself would be a new envelope version, outside this plan and
 slice 11.
 
+**Checked against the merged code, 2026-12-17 (#1619, `a49b58e3a`).**
+
+- **The numbers hold.** All are in `src/adapter/net/behavior/org_scoped_ann.rs`:
+  - the envelope cap `MAX_SCOPED_ANN_ENCODED_BYTES` is 8,192 − 2,048 =
+    6,144 B (`:79`);
+  - the fixed overhead is 391 B (`SCOPED_ANN_FIXED_OVERHEAD`, `:86`),
+    including the 156-byte owner certificate and the 64-byte outer signature;
+  - the plaintext cap is 5,737 B (`:93`);
+  - `MAX_ORG_PART_BYTES` is 22 buckets of 256 B less the 2-byte length
+    prefix, so 5,630 B (`:509`);
+  - `ORG_PART_PADDED_BYTES` is 1,280 B (`:505`), so a parts envelope is
+    1,687 B.
+
+  A version-2 envelope is opened without the exact-bucket check
+  (`unpad_descriptor_with(.., false)`), so any whole-bucket size up to the
+  cap is accepted, as S11-6 says.
+- **But the 5,630-byte bound assumes an Ed25519 envelope.** Both envelope
+  versions keep, at fixed offsets, the provider's 64-byte outer signature
+  (`net-org-scoped-ann-v1`) and the 156-byte `OrgMembershipCert`. Relays
+  verify that outer signature before forwarding
+  (`decide_scoped_relay`, `org_scoped_relay.rs:650`).
+  - With both composite (3,373 B for the signature, ~3.5 KB for the
+    certificate), the fixed overhead is about 7,000 B. That is over the
+    6,144-byte cap before any ciphertext. Even an envelope that took a whole
+    8,104-byte event would leave room for a part of about 1,000 B, less than a
+    composite part's ~3,431 B of header and signature.
+  - With a composite outer signature and the certificate kept at 156 B, or
+    carried by digest, the part cap falls to 2,302 B. That is still too small
+    for a composite part under (a). Under (b) it holds a data part with its
+    proof, but not the ~3.5 KB root unit.
+
+  So under either CA-D1 option, a post-quantum scoped stream needs a new
+  `0x0C04` envelope version as well as format `0x02`. Until it has one, the
+  envelope's membership claim stays Ed25519-only even when its part is
+  composite-signed. S11-6 left the envelope out of both plans, so no plan
+  covers it. It is raised as new input to HD10 in
+  [`PQ_HYBRID_SIGNATURES_PLAN.md`](PQ_HYBRID_SIGNATURES_PLAN.md) (2026-12-17).
+  CA-D9 stays decided: its bound is what the code does today.
+- **The sealed org repair** (`0x0C06` type `0x03`) also carries the asker's
+  156-byte certificate and a 64-byte signature at fixed offsets, under its
+  own version byte (`SEALED_ORG_REPAIR_VERSION`). A composite version would
+  be about 7.0 KB, inside one 8,104-byte event, so it fits, with about 1 KB
+  to spare. It wraps a `0x0C06` `Want`, so CA-D3's format key applies to
+  sealed `Want`s too.
+
 ---
 
 ## Phases
@@ -332,6 +469,10 @@ loud", is done on master (F2).*
   `IP_PMTUDISC_DO`, and over RTC: does it send, and what loss does
   fragmentation add at 1 % and 5 % packet loss.
 - The share of part bytes that is entry-body JSON, by set kind (input to CA5).
+- *Added 2026-12-17 (#1622):* renewal under (a) and (b). Measure composite
+  signatures per keep-alive for the soak's sets and an 8 MiB set, p50 and p99
+  of the emitter's lock hold, and the bytes and verifies of a relay's pull
+  after its copies expire.
 
 **CA1 — format `0x02` codec in `net-mesh-wire` (no behaviour change).**
 
@@ -407,7 +548,7 @@ binary body codec, which every SDK would have to read.
 
 | # | Decision | Recommendation |
 |---|---|---|
-| CA-D1 | How a composite signature fits a part | (a) a per-part composite signature with the part size set by `sig_alg` (up to `MAX_EVENT_SIZE`), keeping rules 1–3. (b), a signed root per revision with inclusion proofs, only if CA0 rules out (a), and only after amending rules 2 and 3. |
+| CA-D1 | How a composite signature fits a part | (a) a per-part composite signature with the part size set by `sig_alg` (up to `MAX_EVENT_SIZE`), keeping rules 1–3. (b), a signed root per revision with inclusion proofs, only if CA0 rules out (a), and only after amending rules 2 and 3. *New input 2026-12-17 (#1622):* the origin re-signs every held part at each 150 s keep-alive. That is one composite signature per held part per keep-alive under (a) (~1,800, 0.22–0.58 s, at 8 MiB), against one per held revision under (b), and under (a) an expired relay re-pulls and re-verifies whole eras. See "New input to CA-D1". Still open. |
 | CA-D2 | Format `0x02` layout | A signed `sig_alg` byte after `format`; the signature length implied by `sig_alg`; domain `net.cap.part.v2`; same subprotocol `0x0C05`. |
 | CA-D3 | Two formats from one origin | Receivers key streams, dedup and `Want` by `(origin, scope, format)`; once `0x02` verifies from an origin, its `0x01` parts are ignored until the `0x02` parts expire. |
 | CA-D4 | Support signalling | `net.capability.parts_v2@1` on the `node` entry; origins dual-emit until the floor. |
@@ -415,7 +556,7 @@ binary body codec, which every SDK would have to read.
 | CA-D6 | Verification budgets under composite signatures | Re-set from CA0: the native 2,000/s and the embedded 64/s per session. Under (a), consider a budget in bytes as well as parts. |
 | CA-D7 | CA5 | No, unless CA0 shows body bytes dominate; if yes, per-entry compression before a binary body codec. |
 | CA-D8 | CLI | `cap announce --parts-dir` gains `--part-format`; the legacy JSON document goes with slice 10. |
-| CA-D9 | Slice 11 | **Decided 2026-12-16** (slice 11's S11-6, taken as recommended): scoped parts are bounded at 5,630 bytes by the `0x0C04` envelope, whichever CA-D1 option is chosen; format `0x02` needs no envelope change. See "Interaction with slice 11". |
+| CA-D9 | Slice 11 | **Decided 2026-12-16** (slice 11's S11-6, taken as recommended): scoped parts are bounded at 5,630 bytes by the `0x0C04` envelope, whichever CA-D1 option is chosen; format `0x02` needs no envelope change. See "Interaction with slice 11". *Note 2026-12-17:* checked as merged (#1619). The bound holds only while the envelope's outer signature and embedded certificate stay Ed25519; a composite envelope leaves no room for a composite part, which is raised as input to HD10. |
 
 The 2026-12-04 draft's D1–D8 (chunks under a signed head, the `0x0C05` v2
 frame, the chunk digest and body cap, the `V1 → Dual → V2` defaults, the
@@ -428,7 +569,9 @@ design decided those questions differently (F2).
   Part B B2 row.
 - **`ScopedCapabilityAnnouncement` (`0x0C04`)**, which has its own version
   byte and signed domain, and slice 11, which the parts design owns (CA-D9 is
-  only the size constraint).
+  only the size constraint). Its own migration to composite signatures has
+  no owner plan; it is raised as input to the signatures plan's HD10
+  (2026-12-17).
 - **The composite signature itself, and the identity change.** This plan only
   leaves room for them (`sig_alg`; a fingerprint `entity_id` and the key
   cache).
