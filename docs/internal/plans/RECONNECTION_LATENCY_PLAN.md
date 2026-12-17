@@ -664,10 +664,33 @@ pieces of design 5 are deferred.
 **Deferred:**
 - Probing silent peers at a capped backoff, and reacting to OS
   network-change events, so a heal is noticed before the next heartbeat.
-- The `short_drop` call lands 96 ms after the heal against a 20 ms floor. The
-  cause is not yet traced: the proximity health filter only refreshes on
-  pingwaves, but a one-`session_timeout` outage does not mark the peer
-  unhealthy.
+- **The `short_drop` call lands 96 ms after the heal, against a 20 ms floor.**
+  It was traced 2026-12-17: the cause is head-of-line blocking on the
+  reliable nRPC streams.
+  - **What was ruled out.** These were measured every 10 ms through the
+    outage, and none of them is the cause:
+    - the failure detector stayed `Healthy`;
+    - the proximity entry stayed available;
+    - the candidates and the session did not change.
+  - **What happened.** Reliable packets in flight at the cut left a sequence
+    gap on each stream: the CANCELs and replies of the setup's aborted probe
+    calls. Their timeout resends fell into the outage, and their backoff
+    pushed the next resend past the heal.
+  - **Why it costs about 63 ms.** After the heal, each gap closes only after
+    a NACK round trip (`mesh.rs` NACK handler, `wire/src/reliability.rs`
+    `retransmit_timeout`), and the two streams recover one after the other:
+    first the request stream, then the reply stream. That is about three
+    extra one-way trips each. Being close to one heartbeat interval is a
+    coincidence.
+  - **Confirmed both ways:**
+    - with the link quiet before the cut, the first call takes the 31 ms
+      floor;
+    - with one call made during the outage, the extra delay returns.
+  - **Proposed fix, not applied.** When a new packet goes out on a reliable
+    stream whose unacked packets are already in timeout backoff, resend those
+    packets with it and reset their backoff, at most once per RTO
+    (`try_publish_to_peer_bound` or the `ReliableStream` sender). Expected:
+    about one round trip; not yet measured.
 - RTT-scaled handshake attempt timeouts.
 
 ### Slice 7: bindings and docs — done in part (2026-12-17)
