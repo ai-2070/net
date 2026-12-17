@@ -22,15 +22,41 @@ HTTP/authentication dependencies are gated below, not silently selected here.
 **Draft — G1 proposed 2026-12-16 (§3), awaiting owner approval. Not
 implementation-ready: G2–G5 remain open.**
 
-**Baseline refreshed 2026-12-16** to `master` at
-`524f99349a0868a89ab13d5ce83f029f2a7dc1df`, read in the clean `serverless`
-worktree (`C:/Users/chief/orca/workspaces/net/serverless`). That is 3,464
-commits after the original draft's baseline (`49118b9d4`, read in
-`C:/Users/chief/Desktop/github/net`). Every citation below was re-read at the
-new head; the original draft's line numbers no longer hold. Source was read
-only: no Cargo build, package or cloud test was run for this revision.
+**Baseline: `master` at `a49b58e3a70e1d42f1412c3ac009857f9a160f9a`
+(re-checked 2026-12-17).** The plan was first refreshed on 2026-12-16 to
+`524f99349` (read in the clean `serverless` worktree,
+`C:/Users/chief/orca/workspaces/net/serverless`), 3,464 commits after the
+original draft's baseline (`49118b9d4`, read in
+`C:/Users/chief/Desktop/github/net`); every citation was re-read then. From
+`524f99349` to `a49b58e3a` (PRs #1618–#1629) no file this plan cites changed,
+and the locked HTTP crates are the same versions (axum 0.8.9, hyper 1.13.1,
+rustls 0.23.49, reqwest 0.13.5), so every line reference still holds. The
+2026-12-17 check read `origin/master` directly. Source was read only: no
+Cargo build, package or cloud test was run for either revision.
 
-Changes since the original baseline that bear on this plan:
+Changes from `524f99349` to `a49b58e3a` that bear on this plan:
+
+- **Owner-scoped capability sets now travel as sealed parts** (PR #1619,
+  slice 11 of `docs/internal/plans/CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`).
+  An owner record may now declare 1,024 capabilities; the old real limit was
+  64, and a larger set was refused silently by every member
+  (`src/adapter/net/behavior/org_scoped_store.rs:123`, `:137`). Owner-private
+  discovery and OLB routing have no API change. Granted (cross-org) audiences
+  stay on one legacy envelope per grant. Under the G1 proposal each
+  deployment node publishes through this plane; §3 and Stage 2 record what it
+  means for per-node cost and withdrawal.
+- **Parts stay obtainable after their TTL, in the public plane only** (PR
+  #1622). The org plane has not adopted the renewal yet: the slice 11 design
+  records owner decision 1A as "pending the shared mechanism". Until it does,
+  an org era's parts are refused as expired from one TTL after the era starts
+  until the next re-flood, about every fourth keep-alive
+  (`src/adapter/net/capability_parts_org.rs:68`, `:535–553`). See Stage 2.
+- **A unary timeout now reports the whole call** (`de2736e5b`):
+  `RpcError::Timeout { elapsed_ms }` is measured from call entry, including
+  the first call's reply-subscription round trip. The adapter's deadline
+  accounting (§6) can rely on it.
+
+Changes from the original baseline to `524f99349` that bear on this plan:
 
 - **The WebRTC plan has merged.** Its §Follow-on: serverless capability
   providers and callers, the source of the product contract below, is present
@@ -113,8 +139,9 @@ Serverless caller -> authenticated HTTPS -> adapter -> authorized selection
 
 ## Context — what can be reused, and what cannot be assumed
 
-Paths in this table are relative to `net/crates/net/`; citations refer to the
-refreshed baseline (`524f99349`).
+Paths in this table are relative to `net/crates/net/`; citations were read at
+`524f99349` and hold unchanged at `a49b58e3a`, except the discovery-plane row,
+which was read at `a49b58e3a`.
 
 | Existing surface | Verified source | Implication |
 |---|---|---|
@@ -128,6 +155,7 @@ refreshed baseline (`524f99349`).
 | Verified caller projection | `sdk/src/org/serve.rs:94–124` (`OrgCaller`) | `OrgCaller` carries caller entity, acting org, provider org, provider and capability, all projected from admitted facts; it does not carry the raw proof. Transporting it over HTTPS requires a separately authenticated, request-bound delivery. |
 | Node provisioning and issuance | `sdk/src/org/provision.rs:1–19`; `cli/src/commands/org.rs:54–128` | `net node adopt` writes a node's authority files; `net org issue-cert`, `grant-dispatcher`, `grant-capability`, `remove`, `revoke-grant` and `issue-floors` already cover issuing and revoking everything a deployment identity needs. |
 | Multiple org nodes in one process | `sdk/src/org/tests_live.rs:58` (`bring_up_all`), `:251` (`provisioned_mesh`) | The live org tests already run several provisioned meshes with distinct identities in one process. The capacity of one adapter process is unmeasured. |
+| Per-node discovery state | `src/adapter/net/capability_parts.rs:93` (`RELAY_PART_CACHE_BYTES`, 64 MiB), `:1118–1126`; `src/adapter/net/capability_parts_org.rs:60` (`ORG_PART_CACHE_BYTES`, 16 MiB), `:68` (`ORG_REFLOOD_EVERY_REFRESHES`, 4) | Every mesh node keeps its own capability-parts plane. Each node therefore brings up to 64 MiB of public part cache and 16 MiB of org part cache, its own verify and serve budgets, and its own org era, re-flooded every fourth keep-alive. Under the G1 proposal that cost is per hosted deployment (§3). |
 | Existing TS SDK package | `sdk-ts/package.json:57`, `:60` | It still depends on native `@net-mesh/core`; importing it wholesale does not meet the lightweight serverless boundary. |
 | Delegation chains | `sdk/src/delegation.rs:1–30` | `DelegationChain` is a `TokenChain` for *attribution* on channels. Org admission does not read it, so it cannot carry org invocation authority without a core change. |
 | Credential-forwarding doctrine | `docs/internal/plans/MCP_CREDENTIAL_FORWARDING_PLAN.md` (Preference order) | "Provider-held credentials > Net delegation/identity > forwarded credentials." The G1 proposal sits at the first rung. |
@@ -283,7 +311,14 @@ pair.
 - **One node per deployment.** Every hosted deployment is a separate mesh node
   with its own sessions. Running several org nodes in one process is what the
   live org tests already do (`sdk/src/org/tests_live.rs:58`), but no one has
-  measured beyond a handful. Stage 2 must state a supported ceiling.
+  measured beyond a handful. Each node also keeps its own copy of discovery
+  state: up to 64 MiB of public part cache and 16 MiB of org part cache
+  (Context table), plus its own org era re-flood. Every relay's scoped
+  announcement gate counts each deployment as a separate provider, at about
+  N + 4 identities per 600 s, where N is its parts per era (slice 11
+  decision 2B, `CAPABILITY_ANNOUNCEMENT_FRAGMENTATION_DESIGN.md`). An
+  adapter's ceiling is therefore N deployments times this state, not only N
+  sockets. Stage 2 must state a supported ceiling from a measurement.
 - **One dispatcher grant per credential set.** `OrgCredentials` holds a single
   `OrgDispatcherGrant` (`sdk/src/org/credentials.rs:44–49`). A deployment that
   calls several capabilities needs either `Any` scope or one credential set,
@@ -511,6 +546,36 @@ representation fails explicitly rather than collapsing targets silently. Under
 the G1 proposal, also: a supported number of deployment nodes per adapter
 process, stated from a measurement, not assumed.
 
+**Withdrawal and revocation bounds to build on (read at `a49b58e3a`).** The
+named bounds should be composed from what the org plane already does, not a
+new mechanism:
+
+- **Revocation** (floor raised for a deployment identity): members hide its
+  owner record at once through query-time currentness and forget its org
+  stream at the next housekeeping (witnesses
+  `capability_parts_org_tests.rs:348` and `tests/capability_org_parts.rs:638`).
+- **Withdrawal by un-serving** (the deployment node stays up but serves no
+  owner-scoped service): its org emitter withdraws, and members' records
+  expire with the parts, within one announcement TTL. That TTL is twice the
+  effective re-announce interval (`capability_reannounce_ttl`,
+  `src/adapter/net/mesh.rs:5199`); PR #1622 gives 300 s for the defaults.
+  Until then a caller can still select the deployment, and the provider
+  refuses before execution.
+- **Withdrawal by stopping the node**: protected RPC is direct-session-only,
+  so once a caller's session to the deployment node is gone the node is not
+  selected. The bound is session-loss detection.
+
+**Late attachers.** The org plane has not yet adopted PR #1622's part
+renewal (see Status). A caller that first attaches to a deployment node more
+than one TTL into that node's org era cannot use the era's parts until the
+next re-flood. During the transition, a set that still fits the legacy owner
+envelope also goes out in that form, and a member applies it from a provider
+whose parts it has not verified live
+(`src/adapter/net/capability_parts_org.rs:724–726`). That should cover typical
+small deployment sets, but Stage 2 must witness a late attacher rather than
+assume it. Once the legacy owner envelope is retired, this depends on the org
+plane adopting renewal.
+
 ### Stage 3 — Native caller to serverless provider
 
 Connect protected provider admission to authenticated platform delivery and the
@@ -666,3 +731,12 @@ bounded; do not convert every optional follow-on into a prerequisite.
   implementation surfaces, Stage 0 progress and the gate table to match.
   Source read only; no build, test or hosted evidence is claimed. Unmeasured:
   how many deployment nodes one adapter process can host.
+- 2026-12-17 re-check at `a49b58e3a` after PRs #1618–#1629 merged. No cited
+  file changed and the locked HTTP crate versions are the same, so every line
+  reference holds. Recorded the changes that bear on the plan: owner-scoped
+  sets on sealed parts (#1619, owner records up to 1,024 declarations), part
+  renewal in the public plane only (#1622; org adoption pending), and unary
+  timeouts reported from call entry (`de2736e5b`). Added the per-node
+  discovery state to the cost of one node per deployment, and gave Stage 2
+  the existing withdrawal and revocation bounds plus a late-attacher witness
+  to run. Source read only; no build, test or hosted evidence is claimed.
