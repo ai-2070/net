@@ -87,8 +87,16 @@ Every Net packet carries a `subprotocol_id: u16` identifying how the payload sho
 >   `0x01 ‖ hop_count ‖ envelope`; every node outer-verifies it, deduplicates
 >   it on `(provider, grant_id, audience_handle, generation)`, and forwards it
 >   opaque up to 16 hops. Version 2 is a **repair answer**, `0x02 ‖ envelope`:
->   unicast in answer to a sealed `Want`, never forwarded, and not
->   deduplicated by the relay gate.
+>   unicast, never forwarded, and not deduplicated by the relay gate. It
+>   carries the answer to a sealed `Want`; an unexpired copy a member's cache
+>   fetched and passes on to the members that asked for it; and the
+>   provider's re-sealed copies of parts its keep-alives renewed, sent to a
+>   session peer that lacks its era (decision 1A: they never enter a relay
+>   gate as new flooded identities).
+> - **Relay gate.** A provider's parts envelopes share one gate slot; its
+>   share holds 256 identities and admits at most 1,024 per 600 s horizon. A
+>   full share evicts its own oldest identity for a newer one; the per-peer
+>   and global bounds are fail-closed and never evict.
 > - **Envelope.** The envelope (at most 6,144 bytes) is
 >   `version ‖ provider ‖ owner_org ‖ owner_cert ‖ audience_handle ‖
 >   grant_id ‖ generation ‖ expires_at ‖ nonce ‖ ct_len ‖ ciphertext ‖

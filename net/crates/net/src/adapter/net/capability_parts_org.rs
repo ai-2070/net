@@ -11,10 +11,17 @@
 //!   step with the announcement the send seqlock just validated, and seals each
 //!   new part ONCE, under the authority that seqlock validated, so every peer
 //!   gets the same bytes and relays dedup copies. Each peer is sent what it
-//!   lacks of the era ([`OrgParts::own_for`]); the whole set is re-flooded,
-//!   as a new era freshly signed and sealed, every
-//!   [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive, for members whose every
-//!   path runs through non-members (decision S11-3).
+//!   lacks of the era ([`OrgParts::own_for`]); the current era is re-flooded
+//!   under fresh relay identities every [`ORG_REFLOOD_EVERY_REFRESHES`]th
+//!   keep-alive, for members whose every path runs through non-members
+//!   (decision S11-3).
+//! - **Renewal** (decision 1A, the follow-up to the review after v0.48): the
+//!   emitter re-signs its held parts with each keep-alive's expiry, and the
+//!   origin re-seals each renewed part, so nothing it hands out — to a new
+//!   session, or in a sealed `Want`'s answer — carries an expired part. A
+//!   re-sealed copy goes only to the peer that lacks the era, unicast in a
+//!   repair-answer frame: it never enters a relay gate as a new flooded
+//!   identity ([`OrgSend`]).
 //! - **A member** opens each envelope through the owner ingest authority,
 //!   binds the part to it (`org_scoped_parts::check_org_part`), and feeds it
 //!   to its own [`CapPartReceiver`] — never the public one, so no org entry
@@ -26,6 +33,12 @@
 //!   provider's verbatim parts envelopes in repair-answer frames, by the
 //!   origin or by any member holding them (the org part cache). A non-member
 //!   can neither ask nor answer.
+//! - **The org part cache never sends an expired part.** It keeps each
+//!   part's signed expiry; a `Want` for parts it holds only past their
+//!   expiry is answered `NotHeld`, and the cache fetches unexpired copies
+//!   from its own source over the sealed repair and passes them on to the
+//!   members that wanted them — the public relay cache's rule (review after
+//!   v0.48), on the org plane.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,14 +46,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use net_wire::cap_part::{
     CapPartReceiver, EmitEntry, Emitted, EntryKind, KindInterest, NotHeld, Part, PartEmitter,
-    PartError, PartHeader, PartVerdict, ReceiverProfile, RepairMessage, SentMark, Signer, StreamId,
-    Want, SCOPE_ORG_OWNER,
+    PartError, PartHeader, PartVerdict, ReceiverProfile, RepairMessage, RevisionId, SentMark,
+    Signer, StreamId, Want, SCOPE_ORG_OWNER,
 };
 
 use super::{
-    send_subprotocol_event, unix_ms, CapabilityPartStats, DispatchCtx, MeshNode, Pacer,
-    PeerRecipient, RepairClient, TokenBucket, BUCKET_IDLE_MS, PART_VERIFY_BUDGET_PER_SEC,
-    REPAIR_SERVE_BUDGET_PER_SEC,
+    send_subprotocol_event, unix_ms, wants_for_parts, CapabilityPartStats, DispatchCtx, MeshNode,
+    Pacer, PeerRecipient, RepairClient, RevisionKey, TokenBucket, BUCKET_IDLE_MS, MAX_PULL_WAITERS,
+    PART_VERIFY_BUDGET_PER_SEC, PULL_INTERVAL_MS, PULL_WAIT_MS, REPAIR_SERVE_BUDGET_PER_SEC,
 };
 use crate::adapter::net::behavior::broadcast::SUBPROTOCOL_CAPABILITY_REPAIR;
 use crate::adapter::net::behavior::capability::CapabilitySet;
@@ -62,9 +75,15 @@ pub const ORG_PART_CACHE_BYTES: usize = 16 << 20;
 /// The origin re-floods its whole org set every this many keep-alives
 /// (decision S11-3): about ten minutes with the default 150 s cadence. A
 /// member reachable only through non-members — which cannot answer a sealed
-/// `Want` — repairs from that. The re-flood is a new era, signed and sealed
-/// afresh: the current era's parts expire one TTL after it started, before
-/// the re-flood is due.
+/// `Want` — repairs from that.
+///
+/// The re-flood is the CURRENT era, as renewed by the keep-alive that brings
+/// it, re-sealed under fresh relay identities (decision 1A follow-up). Before
+/// renewal it had to be a new era (`803c96304`): the era's parts carried the
+/// expiry they were first signed with, long past by the fourth keep-alive. A
+/// renewed era carries this keep-alive's expiry, so re-flooding it costs the
+/// same envelopes on the links as a new era did, and members holding the era
+/// see duplicates — no era change, no sweep, no reset of their caches.
 pub const ORG_REFLOOD_EVERY_REFRESHES: u32 = 4;
 
 /// The generation of an owner record built from parts is `BASE | n`: above
@@ -109,6 +128,12 @@ pub(crate) struct OrgCounters {
     pub(crate) repair_answers_received: u64,
     pub(crate) set_over_record_cap: u64,
     pub(crate) refloods: u64,
+    pub(crate) envelopes_resealed: u64,
+    pub(crate) envelopes_unicast: u64,
+    pub(crate) cache_parts_expired: u64,
+    pub(crate) cache_pulls_sent: u64,
+    pub(crate) cache_parts_renewed: u64,
+    pub(crate) renewed_parts_passed_on: u64,
 }
 
 impl OrgCounters {
@@ -133,6 +158,12 @@ impl OrgCounters {
         stats.org_repair_answers_received = self.repair_answers_received;
         stats.org_set_over_record_cap = self.set_over_record_cap;
         stats.org_refloods = self.refloods;
+        stats.org_envelopes_resealed = self.envelopes_resealed;
+        stats.org_envelopes_unicast = self.envelopes_unicast;
+        stats.org_cache_parts_expired = self.cache_parts_expired;
+        stats.org_cache_pulls_sent = self.cache_pulls_sent;
+        stats.org_cache_parts_renewed = self.cache_parts_renewed;
+        stats.org_renewed_parts_passed_on = self.renewed_parts_passed_on;
     }
 }
 
@@ -140,11 +171,13 @@ impl OrgCounters {
 /// relay identity) → envelope`, `None` when the seal failed.
 pub(crate) type Sealer<'a> = &'a dyn Fn(&[u8], u32, u64) -> Option<Bytes>;
 
-/// What identifies one sealed part of the origin's era:
-/// `(era, revision, part_number, refresh expiry)`.
-type SealKey = (u64, u32, u16, Option<u32>);
+/// What identifies one part of the origin's era, whatever expiry it is
+/// signed with: `(era, revision, part_number, refresh expiry)`. A renewed
+/// part (decision 1A) keeps its id and changes its expiry.
+type PartId = (u64, u32, u16, Option<u32>);
 
-fn seal_key_of(part: &[u8]) -> Option<(SealKey, u32)> {
+/// A part's id and its signed expiry.
+fn part_id_of(part: &[u8]) -> Option<(PartId, u32)> {
     let part = Part::decode(part).ok()?;
     let header = part.header;
     let refresh = part.is_refresh();
@@ -159,12 +192,53 @@ fn seal_key_of(part: &[u8]) -> Option<(SealKey, u32)> {
     ))
 }
 
+/// One sealed parts envelope of the origin's era.
+#[derive(Debug, Clone)]
+struct Sealed {
+    /// The signed expiry of the part it seals. A part renewed since is
+    /// re-sealed: an envelope whose part expiry is not the held part's is
+    /// never handed out.
+    expiry: u32,
+    envelope: Bytes,
+    /// Whether this copy floods: sealed when the part was first signed, or
+    /// for the re-flood. A re-seal of a renewed part does not ([`OrgSend`]).
+    flood: bool,
+}
+
+/// One of the origin's own parts envelopes, as a peer is sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OrgSend {
+    /// In a hop-0 relay frame: relays admit it to their gate and forward it.
+    /// Every copy sealed when its part was signed (an era, a revision, a
+    /// keep-alive) and every re-flooded copy: one relay identity, sent to
+    /// every peer, deduplicated mesh-wide.
+    Flood(Bytes),
+    /// In a repair-answer frame: taken by the peer it is sent to, never
+    /// forwarded, never charged to a relay gate. A part renewed by a
+    /// keep-alive and re-sealed: it exists to give a peer that lacks the era
+    /// (a new session) an unexpired copy, and every other node already holds
+    /// the part, so flooding it would only spend relay-gate identities
+    /// (decision 1A follow-up).
+    Unicast(Bytes),
+}
+
+impl OrgSend {
+    /// The envelope, either way.
+    #[cfg(test)]
+    pub(crate) fn envelope(&self) -> &Bytes {
+        match self {
+            Self::Flood(envelope) | Self::Unicast(envelope) => envelope,
+        }
+    }
+}
+
 /// The origin's org emitter and the envelopes it sealed.
 #[derive(Debug)]
 struct OrgEmitter {
     emitter: PartEmitter,
-    /// The sealed parts envelope of each part of the current era.
-    sealed: HashMap<SealKey, Bytes>,
+    /// The sealed parts envelope of each part of the current era, as the
+    /// part is held now (renewed parts re-sealed).
+    sealed: HashMap<PartId, Sealed>,
     /// Keep-alives since the last full (re-)emission.
     refreshes_since_flood: u32,
     /// The last envelope relay identity used.
@@ -183,13 +257,37 @@ impl Default for OrgEmitter {
 }
 
 impl OrgEmitter {
-    /// The sealed envelopes of `parts` (plain parts of the current era), in
-    /// order; a part with no seal (its seal failed) is skipped.
+    /// The seal of `part` (a plain part of the current era, as held now); none
+    /// when it has no seal of its current expiry (its seal failed).
+    fn seal_of(&self, part: &[u8]) -> Option<&Sealed> {
+        let (id, expiry) = part_id_of(part)?;
+        self.sealed
+            .get(&id)
+            .filter(|sealed| sealed.expiry == expiry)
+    }
+
+    /// The sealed envelopes of `parts`, in order.
     fn sealed_for(&self, parts: &[Bytes]) -> Vec<Bytes> {
         parts
             .iter()
-            .filter_map(|part| seal_key_of(part).and_then(|(key, _)| self.sealed.get(&key)))
-            .cloned()
+            .filter_map(|part| self.seal_of(part))
+            .map(|sealed| sealed.envelope.clone())
+            .collect()
+    }
+
+    /// How `parts` go to a peer, in order: flooding copies in relay frames,
+    /// renewed re-seals unicast.
+    fn sends_for(&self, parts: &[Bytes]) -> Vec<OrgSend> {
+        parts
+            .iter()
+            .filter_map(|part| self.seal_of(part))
+            .map(|sealed| {
+                if sealed.flood {
+                    OrgSend::Flood(sealed.envelope.clone())
+                } else {
+                    OrgSend::Unicast(sealed.envelope.clone())
+                }
+            })
             .collect()
     }
 }
@@ -216,7 +314,9 @@ struct OrgView {
 #[derive(Debug)]
 struct CachedOrgStream {
     era: u64,
-    parts: std::collections::BTreeMap<(u32, u16), Bytes>,
+    /// Each part's envelope by `(revision, part_number)`, with the signed
+    /// expiry of the part it seals.
+    parts: std::collections::BTreeMap<(u32, u16), (u32, Bytes)>,
     /// The latest refresh: `(revision, expiry, envelope)`.
     refresh: Option<(u32, u32, Bytes)>,
     bytes: usize,
@@ -224,7 +324,43 @@ struct CachedOrgStream {
     touched: u64,
 }
 
+impl CachedOrgStream {
+    fn new(era: u64) -> Self {
+        Self {
+            era,
+            parts: Default::default(),
+            refresh: None,
+            bytes: 0,
+            expiry: 0,
+            touched: 0,
+        }
+    }
+
+    fn highest_revision(&self) -> u32 {
+        self.parts
+            .keys()
+            .next_back()
+            .map_or(0, |(r, _)| *r)
+            .max(self.refresh.as_ref().map_or(0, |(r, _, _)| *r))
+    }
+}
+
+/// What the org part cache holds of one `Want` ([`OrgCache::lookup`]).
+#[derive(Debug, Default)]
+struct OrgCacheLookup {
+    /// The envelopes held whose part is unexpired, in order.
+    fresh: Vec<Bytes>,
+    /// The numbers of the parts held only past their signed expiry.
+    expired: Vec<u16>,
+}
+
 /// The org part cache: each origin's current-era parts envelopes, verbatim.
+///
+/// It never sends a part past its own signed expiry (the public relay
+/// cache's rule, review after v0.48, on the org plane): every member refuses
+/// such a part before anything else. The origin renews its parts at each
+/// keep-alive, but a member's cached copy is the one it was flooded, so past
+/// one TTL it fetches the renewed copy instead ([`OrgInner::pull`]).
 #[derive(Debug)]
 struct OrgCache {
     streams: HashMap<u64, CachedOrgStream>,
@@ -243,6 +379,11 @@ impl OrgCache {
         }
     }
 
+    /// Keep the envelope of one verified part of `origin`'s current era,
+    /// the stream held until `expiry` (the part's signed expiry, clamped). A
+    /// part already held is replaced by a copy whose signed expiry is later
+    /// (the origin's renewal). Returns whether this data part was taken (new,
+    /// or renewing the held copy).
     fn insert(
         &mut self,
         origin: u64,
@@ -250,31 +391,18 @@ impl OrgCache {
         refresh: bool,
         envelope: &[u8],
         expiry: u32,
-    ) {
+    ) -> bool {
         self.clock += 1;
         let held = self
             .streams
             .entry(origin)
-            .or_insert_with(|| CachedOrgStream {
-                era: header.era,
-                parts: Default::default(),
-                refresh: None,
-                bytes: 0,
-                expiry: 0,
-                touched: 0,
-            });
+            .or_insert_with(|| CachedOrgStream::new(header.era));
         if held.era != header.era {
             self.bytes -= held.bytes;
-            *held = CachedOrgStream {
-                era: header.era,
-                parts: Default::default(),
-                refresh: None,
-                bytes: 0,
-                expiry: 0,
-                touched: 0,
-            };
+            *held = CachedOrgStream::new(header.era);
         }
         let cost = envelope.len() + CACHED_ENVELOPE_OVERHEAD;
+        let mut taken = false;
         if refresh {
             let newer = held
                 .refresh
@@ -294,12 +422,25 @@ impl OrgCache {
                 held.bytes += cost;
                 self.bytes += cost;
             }
-        } else if let std::collections::btree_map::Entry::Vacant(slot) =
-            held.parts.entry((header.revision, header.part_number))
-        {
-            slot.insert(Bytes::copy_from_slice(envelope));
-            held.bytes += cost;
-            self.bytes += cost;
+        } else {
+            match held.parts.entry((header.revision, header.part_number)) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((header.expiry, Bytes::copy_from_slice(envelope)));
+                    held.bytes += cost;
+                    self.bytes += cost;
+                    taken = true;
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot)
+                    if slot.get().0 < header.expiry =>
+                {
+                    let old = slot.get().1.len();
+                    slot.insert((header.expiry, Bytes::copy_from_slice(envelope)));
+                    held.bytes = held.bytes - old + envelope.len();
+                    self.bytes = self.bytes - old + envelope.len();
+                    taken = true;
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
         }
         held.expiry = held.expiry.max(expiry);
         held.touched = self.clock;
@@ -318,37 +459,57 @@ impl OrgCache {
                 break;
             }
         }
+        taken
     }
 
-    fn lookup(&mut self, want: &Want) -> Result<Vec<Bytes>, (u64, u32)> {
+    /// The envelopes of `want` whose part is unexpired at `now_secs`, in
+    /// order, and the numbers of those held only past their part's signed
+    /// expiry (never sent); or what is held instead: `Err((held_era,
+    /// held_revision))`, `(0, 0)` for nothing.
+    fn lookup(&mut self, want: &Want, now_secs: u64) -> Result<OrgCacheLookup, (u64, u32)> {
         self.clock += 1;
         let clock = self.clock;
         let Some(held) = self.streams.get_mut(&want.target.origin) else {
             return Err((0, 0));
         };
-        let highest = held
-            .parts
-            .keys()
-            .next_back()
-            .map_or(0, |(r, _)| *r)
-            .max(held.refresh.as_ref().map_or(0, |(r, _, _)| *r));
+        let held_at = (held.era, held.highest_revision());
         if held.era != want.target.era {
-            return Err((held.era, highest));
+            return Err(held_at);
         }
-        let found: Vec<Bytes> = want
-            .ranges
-            .iter()
-            .flat_map(|range| {
-                held.parts
-                    .range((want.target.revision, range.first)..=(want.target.revision, range.last))
-                    .map(|(_, bytes)| bytes.clone())
-            })
-            .collect();
-        if found.is_empty() {
-            return Err((held.era, highest));
+        let mut found = OrgCacheLookup::default();
+        for range in &want.ranges {
+            for ((_, number), (expiry, bytes)) in held
+                .parts
+                .range((want.target.revision, range.first)..=(want.target.revision, range.last))
+            {
+                if u64::from(*expiry) > now_secs {
+                    found.fresh.push(bytes.clone());
+                } else {
+                    found.expired.push(*number);
+                }
+            }
+        }
+        if found.fresh.is_empty() && found.expired.is_empty() {
+            return Err(held_at);
         }
         held.touched = clock;
         Ok(found)
+    }
+
+    /// The numbers of the parts of `(origin, era, revision)` held only past
+    /// their signed expiry at `now_secs`.
+    fn expired_parts(&self, origin: u64, era: u64, revision: u32, now_secs: u64) -> Vec<u16> {
+        self.streams
+            .get(&origin)
+            .filter(|held| held.era == era)
+            .map(|held| {
+                held.parts
+                    .range((revision, 0)..=(revision, u16::MAX))
+                    .filter(|(_, (expiry, _))| u64::from(*expiry) <= now_secs)
+                    .map(|((_, number), _)| *number)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn remove(&mut self, origin: u64) {
@@ -386,7 +547,137 @@ struct OrgInner {
     known_members: HashMap<u64, u64>,
     /// Origins whose owner record is due to be (re)published.
     dirty: BTreeSet<u64>,
+    /// When this node last asked for unexpired copies of a revision's
+    /// expired cached parts, and how many times it has
+    /// ([`super::PULL_INTERVAL_MS`]; the count rotates the source).
+    pulls: HashMap<RevisionKey, (u64, u32)>,
+    /// The members to pass a revision's unexpired copies on to, each until
+    /// a monotonic millisecond ([`super::PULL_WAIT_MS`]).
+    waiters: HashMap<RevisionKey, Vec<(u64, u64)>>,
     counters: OrgCounters,
+}
+
+impl OrgInner {
+    /// `waiter` (a member whose sealed `Want` this node opened) wanted parts
+    /// of revision `key` that the org part cache holds only past their signed
+    /// expiry: pass it the unexpired copies as they arrive, and — at most
+    /// once per [`PULL_INTERVAL_MS`] — ask this node's own source for every
+    /// expired part of the revision, with a sealed `Want` (the glue seals
+    /// it). The public relay cache's fetch (review after v0.48), on the org
+    /// plane.
+    ///
+    /// Sources are the repair client's: the peers that delivered the
+    /// revision, then its era, then the session peers known to be members
+    /// (`members`), then the origin if it is a session peer — never
+    /// `waiter`, under the same per-source ask budget. Unlike the public
+    /// plane, a deliverer may be a non-member relay, which can never answer
+    /// a sealed `Want`; so each fetch of the revision asks the next source in
+    /// turn rather than always the first. Returns the `Want`s to send.
+    fn pull(
+        &mut self,
+        key: RevisionKey,
+        waiter: u64,
+        now: Now,
+        has_session: &dyn Fn(u64) -> bool,
+        members: &[u64],
+    ) -> Vec<(u64, Want)> {
+        let until = now.mono_ms.saturating_add(PULL_WAIT_MS);
+        let waiters = self.waiters.entry(key).or_default();
+        if let Some(slot) = waiters.iter_mut().find(|(peer, _)| *peer == waiter) {
+            slot.1 = until;
+        } else if waiters.len() < MAX_PULL_WAITERS {
+            waiters.push((waiter, until));
+        }
+        let asked = self.pulls.get(&key).copied();
+        if asked.is_some_and(|(at, _)| now.mono_ms.saturating_sub(at) < PULL_INTERVAL_MS) {
+            return Vec::new();
+        }
+        let (stream, era, revision) = key;
+        let expired = self
+            .cache
+            .expired_parts(stream.origin, era, revision, now.unix_ms / 1_000);
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        let sources = self.repair.pull_sources(key, waiter, has_session, members);
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        let round = asked.map_or(0, |(_, round)| round);
+        let source = sources[round as usize % sources.len()];
+        let room = self
+            .repair
+            .take_ask_room(source, expired.len(), now.mono_ms);
+        if room == 0 {
+            return Vec::new();
+        }
+        self.pulls
+            .insert(key, (now.mono_ms, round.saturating_add(1)));
+        let target = RevisionId {
+            origin: stream.origin,
+            scope: stream.scope,
+            era,
+            revision,
+        };
+        let wants = wants_for_parts(target, &expired[..room]);
+        self.counters.cache_pulls_sent += wants.len() as u64;
+        wants.into_iter().map(|want| (source, want)).collect()
+    }
+
+    /// The copies of a part just taken into the org part cache (`envelope`,
+    /// verbatim) for the members waiting on its revision ([`Self::pull`]),
+    /// never back to `from`, each under that member's serve budget. The glue
+    /// sends them in repair-answer frames.
+    fn pass_on(
+        &mut self,
+        stream: StreamId,
+        header: &PartHeader,
+        envelope: &[u8],
+        from: u64,
+        now: Now,
+    ) -> Vec<(u64, Bytes)> {
+        let Some(waiters) = self.waiters.get(&(stream, header.era, header.revision)) else {
+            return Vec::new();
+        };
+        let rate = REPAIR_SERVE_BUDGET_PER_SEC;
+        let mut out = Vec::new();
+        for &(peer, until) in waiters {
+            if peer == from || until <= now.mono_ms {
+                continue;
+            }
+            let bucket = self
+                .serve_buckets
+                .entry(peer)
+                .or_insert_with(|| TokenBucket::full(rate, now.mono_ms));
+            if bucket.take(rate, now.mono_ms) {
+                out.push((peer, Bytes::copy_from_slice(envelope)));
+            }
+        }
+        self.counters.renewed_parts_passed_on += out.len() as u64;
+        out
+    }
+}
+
+/// The known members that are session peers now, in order: repair and fetch
+/// sources after a revision's deliverers.
+fn session_members(known: &HashMap<u64, u64>, has_session: &dyn Fn(u64) -> bool) -> Vec<u64> {
+    let mut members: Vec<u64> = known
+        .keys()
+        .copied()
+        .filter(|node| has_session(*node))
+        .collect();
+    members.sort_unstable();
+    members
+}
+
+/// What one verified org part did ([`OrgParts::ingest`]).
+#[derive(Debug, Default)]
+pub(crate) struct OrgIngest {
+    /// Whether an owner record is due.
+    pub(crate) due: bool,
+    /// Unexpired copies for the members waiting on them, by member (the glue
+    /// sends each in a repair-answer frame).
+    pub(crate) pass_on: Vec<(u64, Bytes)>,
 }
 
 /// One owner record to publish into the scoped-discovery store.
@@ -458,6 +749,8 @@ impl OrgParts {
                 speaks: HashMap::new(),
                 known_members: HashMap::new(),
                 dirty: BTreeSet::new(),
+                pulls: HashMap::new(),
+                waiters: HashMap::new(),
                 counters: OrgCounters::default(),
             }),
             own: parking_lot::Mutex::new(OrgEmitter::default()),
@@ -475,12 +768,14 @@ impl OrgParts {
         bump(&mut self.inner.lock().counters);
     }
 
-    /// The counters, and the emitter's (parts signed, eras started).
+    /// The counters, and the emitter's (parts signed and renewed, eras
+    /// started).
     pub(crate) fn merge_stats(&self, stats: &mut CapabilityPartStats) {
         let emitted = self.own.lock().emitter.counters();
         let inner = self.inner.lock();
         inner.counters.merge_into(stats);
         stats.org_parts_signed = emitted.parts_signed;
+        stats.org_parts_renewed = emitted.parts_renewed;
         stats.org_eras_started = emitted.eras_started;
         stats.org_cache_bytes = inner.cache.bytes as u64;
     }
@@ -489,12 +784,17 @@ impl OrgParts {
 
     /// Bring the org emitter up to the owner-scoped `services` of the
     /// announcement numbered `version` (the one the send seqlock validated),
-    /// and seal every part of the current era not yet sealed with `seal`
-    /// (`part, part expiry, envelope relay identity → envelope`). `fence` is
-    /// the era fence (owner org ‖ audience handle ‖ certificate). Every
-    /// [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive starts a new era of the
-    /// same set and drops the seals and the peer marks, so the next broadcast
-    /// re-floods the whole set, signed and sealed afresh (decision S11-3).
+    /// and seal every part of the current era not yet sealed AS HELD with
+    /// `seal` (`part, part expiry, envelope relay identity → envelope`).
+    /// `fence` is the era fence (owner org ‖ audience handle ‖ certificate).
+    ///
+    /// A keep-alive renews the held parts (decision 1A): each renewed part is
+    /// re-sealed here, because its old envelope carries the expiry it was
+    /// first signed with, and every member refuses that part once it passes.
+    /// The re-seal is unicast only ([`OrgSend::Unicast`]). Every
+    /// [`ORG_REFLOOD_EVERY_REFRESHES`]th keep-alive instead re-seals the whole
+    /// renewed era as flooding copies and drops the peer marks, so the next
+    /// broadcast re-floods it (decision S11-3).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_own(
         &self,
@@ -524,7 +824,7 @@ impl OrgParts {
             })
             .collect();
         let mut own = self.own.lock();
-        let mut emitted = own.emitter.sync(
+        let emitted = own.emitter.sync(
             entity, origin, version, &entries, fence, expiry, ttl_secs, now_ms, sign,
         )?;
         let mut reflood = false;
@@ -536,19 +836,12 @@ impl OrgParts {
             Emitted::Refresh => {
                 own.refreshes_since_flood += 1;
                 if own.refreshes_since_flood >= ORG_REFLOOD_EVERY_REFRESHES {
-                    // The re-flood is a NEW era of the same set, signed now.
-                    // The current era's parts carry the expiry they were
-                    // signed with — one TTL after the era started, long past
-                    // by the fourth keep-alive — so re-sealing them would
-                    // flood envelopes every member refuses as expired. A
-                    // member holding the era keeps its entries in place as
-                    // the new era's parts land (decision 3); one that missed
-                    // parts takes them (review of PR #1619).
-                    own.sealed.clear();
-                    own.emitter.withdraw();
-                    emitted = own.emitter.sync(
-                        entity, origin, version, &entries, fence, expiry, ttl_secs, now_ms, sign,
-                    )?;
+                    // The re-flood is the current era as this keep-alive just
+                    // renewed it: every part carries the refresh's expiry, so
+                    // a member that missed parts can take them. (Before
+                    // renewal the era's parts kept the expiry they were first
+                    // signed with, long past by now, and the re-flood had to
+                    // be a new era: review of PR #1619, `803c96304`.)
                     own.refreshes_since_flood = 0;
                     reflood = true;
                 }
@@ -556,29 +849,49 @@ impl OrgParts {
             Emitted::Revision { .. } | Emitted::Nothing => {}
         }
         let current = own.emitter.full_era();
-        let mut keep: HashSet<SealKey> = HashSet::with_capacity(current.len());
+        let mut keep: HashSet<PartId> = HashSet::with_capacity(current.len());
+        let mut resealed = 0u64;
         for part in &current {
-            let Some((key, part_expiry)) = seal_key_of(part) else {
+            let Some((id, part_expiry)) = part_id_of(part) else {
                 continue;
             };
-            keep.insert(key);
-            if own.sealed.contains_key(&key) {
-                continue;
-            }
+            keep.insert(id);
+            let flood = match own.sealed.get(&id) {
+                // Sealed as held: nothing to do, unless this is the re-flood.
+                Some(sealed) if sealed.expiry == part_expiry && !reflood => continue,
+                // Renewed by a keep-alive since it was sealed: re-seal it,
+                // unicast-only, unless this is the re-flood.
+                Some(_) => {
+                    resealed += 1;
+                    reflood
+                }
+                // New: an era's, a revision's or a keep-alive's own part.
+                None => true,
+            };
             own.envelope_clock = own
                 .envelope_clock
                 .saturating_add(1)
                 .max(now_ms.saturating_mul(1_024));
             if let Some(envelope) = seal(part, part_expiry, own.envelope_clock) {
-                own.sealed.insert(key, envelope);
+                own.sealed.insert(
+                    id,
+                    Sealed {
+                        expiry: part_expiry,
+                        envelope,
+                        flood,
+                    },
+                );
             }
         }
-        own.sealed.retain(|key, _| keep.contains(key));
+        own.sealed.retain(|id, _| keep.contains(id));
         drop(own);
         if reflood {
             self.own_marks.lock().clear();
-            self.count(|c| c.refloods += 1);
         }
+        self.count(|c| {
+            c.envelopes_resealed += resealed;
+            c.refloods += u64::from(reflood);
+        });
         Ok(emitted)
     }
 
@@ -594,8 +907,10 @@ impl OrgParts {
 
     /// The sealed envelopes of the own org era that session peer `peer` lacks
     /// on session `session`, recorded as given (the public plane's
-    /// `own_parts_for`, for the org stream).
-    pub(crate) fn own_for(&self, peer: u64, session: u64) -> Vec<Bytes> {
+    /// `own_parts_for`, for the org stream), each with how it goes
+    /// ([`OrgSend`]): what is new floods, a renewed part's re-seal is
+    /// unicast.
+    pub(crate) fn own_for(&self, peer: u64, session: u64) -> Vec<OrgSend> {
         let own = self.own.lock();
         let mut marks = self.own_marks.lock();
         let given = marks
@@ -636,7 +951,7 @@ impl OrgParts {
                 _ => parts,
             }
         };
-        own.sealed_for(&parts)
+        own.sends_for(&parts)
     }
 
     /// Forget the own-era marks of every peer `is_peer` no longer names.
@@ -664,7 +979,8 @@ impl OrgParts {
 
     /// Take in one VERIFIED org part of `provider`, opened from `envelope`
     /// (kept verbatim to answer sealed `Want`s), delivered by `from`. Returns
-    /// whether a record is due.
+    /// whether a record is due, and the copies to pass on to members waiting
+    /// for an unexpired one ([`OrgInner::pull`]).
     pub(crate) fn ingest(
         &self,
         from: u64,
@@ -673,7 +989,7 @@ impl OrgParts {
         envelope: &[u8],
         cert: CertInfo,
         now: Now,
-    ) -> bool {
+    ) -> OrgIngest {
         let origin = provider.node_id();
         let header = part.header;
         let refresh = part.is_refresh();
@@ -692,6 +1008,7 @@ impl OrgParts {
         } else {
             inner.counters.parts_refused += 1;
         }
+        let mut pass_on = Vec::new();
         if taken {
             inner.repair.note_taken(stream, &header, from, now.mono_ms);
             let held = inner.speaks.entry(origin).or_insert(0);
@@ -708,17 +1025,31 @@ impl OrgParts {
                     cert,
                 },
             );
-            if inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era) {
-                inner
+            if inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era)
+                && inner
                     .cache
-                    .insert(origin, &header, refresh, envelope, expiry);
+                    .insert(origin, &header, refresh, envelope, expiry)
+            {
+                pass_on = inner.pass_on(stream, &header, envelope, from, now);
             }
+        }
+        // A copy of a part this node holds, expiring later than the one
+        // cached (the origin's renewal, fetched for a member that wanted it):
+        // the receiver has nothing to learn from it, but the cache keeps it
+        // and passes it on.
+        if verdict == PartVerdict::Duplicate
+            && !refresh
+            && inner.receiver.era(stream).map(|(era, _)| era) == Some(header.era)
+            && inner.cache.insert(origin, &header, false, envelope, expiry)
+        {
+            inner.counters.cache_parts_renewed += 1;
+            pass_on = inner.pass_on(stream, &header, envelope, from, now);
         }
         let due = !events.is_empty() || (taken && refresh);
         if due {
             inner.dirty.insert(origin);
         }
-        due
+        OrgIngest { due, pass_on }
     }
 
     /// Whether an org part of `origin` has verified and not yet expired: its
@@ -855,13 +1186,7 @@ impl OrgParts {
         inner
             .known_members
             .retain(|_, seen| mono.saturating_sub(*seen) < KNOWN_MEMBER_TTL_MS);
-        let mut members: Vec<u64> = inner
-            .known_members
-            .keys()
-            .copied()
-            .filter(|node| has_session(*node))
-            .collect();
-        members.sort_unstable();
+        let members = session_members(&inner.known_members, has_session);
         pass.wants = {
             let OrgInner {
                 receiver, repair, ..
@@ -882,6 +1207,17 @@ impl OrgParts {
             .serve_buckets
             .retain(|_, bucket| mono.saturating_sub(bucket.last_ms) < BUCKET_IDLE_MS);
         inner.repair.prune(&inner.receiver, mono);
+        // The org cache's fetches: only for the era the receiver holds, and
+        // only while a waiter may still be passed the copies.
+        let receiver = &inner.receiver;
+        let current = |key: &RevisionKey| receiver.era(key.0).map(|(era, _)| era) == Some(key.1);
+        inner
+            .pulls
+            .retain(|key, (at, _)| current(key) && mono.saturating_sub(*at) < PULL_WAIT_MS);
+        inner.waiters.retain(|key, peers| {
+            peers.retain(|(_, until)| *until > mono);
+            current(key) && !peers.is_empty()
+        });
         pass
     }
 
@@ -894,11 +1230,24 @@ impl OrgParts {
 
     /// Answer an opened sealed `want` from member `from`: the origin's own
     /// envelopes, or this member's cached ones, under the peer's serve
-    /// budget; `NotHeld` when none of it is held.
-    pub(crate) fn serve(&self, from: u64, want: &Want, now: Now) -> OrgServed {
+    /// budget; `NotHeld` when none of it is held unexpired.
+    ///
+    /// A cached envelope whose part is past its signed expiry is never sent
+    /// (every member refuses the part). With none unexpired the answer is
+    /// `NotHeld`, so the asker moves to its next source; and the second value
+    /// asks this node's own source for unexpired copies, sealed by the glue
+    /// ([`OrgInner::pull`]; `has_session` and `members` say who can be
+    /// asked), which are passed on to `from` as they arrive.
+    pub(crate) fn serve(
+        &self,
+        from: u64,
+        want: &Want,
+        now: Now,
+        has_session: &dyn Fn(u64) -> bool,
+    ) -> (OrgServed, Vec<(u64, Want)>) {
         if want.target.scope != SCOPE_ORG_OWNER {
             self.count(|c| c.wants_refused += 1);
-            return OrgServed::Nothing;
+            return (OrgServed::Nothing, Vec::new());
         }
         let own = {
             let own = self.own.lock();
@@ -908,9 +1257,36 @@ impl OrgParts {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         inner.counters.wants_received += 1;
+        let mut pulls = Vec::new();
         let found = match own {
             Some(found) => found,
-            None => inner.cache.lookup(want),
+            None => match inner.cache.lookup(want, now.unix_ms / 1_000) {
+                Ok(found) => {
+                    if !found.expired.is_empty() {
+                        inner.counters.cache_parts_expired += found.expired.len() as u64;
+                        let key = (
+                            StreamId {
+                                origin: want.target.origin,
+                                scope: want.target.scope,
+                            },
+                            want.target.era,
+                            want.target.revision,
+                        );
+                        let members = session_members(&inner.known_members, has_session);
+                        pulls = inner.pull(key, from, now, has_session, &members);
+                    }
+                    if found.fresh.is_empty() {
+                        Err(inner
+                            .cache
+                            .streams
+                            .get(&want.target.origin)
+                            .map_or((0, 0), |held| (held.era, held.highest_revision())))
+                    } else {
+                        Ok(found.fresh)
+                    }
+                }
+                Err(held) => Err(held),
+            },
         };
         let bucket = inner
             .serve_buckets
@@ -925,26 +1301,28 @@ impl OrgParts {
                     }
                 }
                 inner.counters.parts_served += out.len() as u64;
-                if out.is_empty() {
+                let served = if out.is_empty() {
                     OrgServed::Nothing
                 } else {
                     OrgServed::Envelopes(out)
-                }
+                };
+                (served, pulls)
             }
             Ok(_) | Err(_) => {
                 if !bucket.take(REPAIR_SERVE_BUDGET_PER_SEC, now.mono_ms) {
-                    return OrgServed::Nothing;
+                    return (OrgServed::Nothing, pulls);
                 }
                 let (held_era, held_revision) = match found {
                     Err(held) => held,
                     Ok(_) => (0, 0),
                 };
                 inner.counters.not_held_sent += 1;
-                OrgServed::NotHeld(NotHeld {
+                let not_held = OrgServed::NotHeld(NotHeld {
                     target: want.target,
                     held_era,
                     held_revision,
-                })
+                });
+                (not_held, pulls)
             }
         }
     }
@@ -1084,19 +1462,25 @@ impl MeshNode {
     }
 
     /// Send this node's own org parts envelopes to session peer `node_id`,
-    /// each in a hop-0 relay frame, paced like its public parts.
-    pub(crate) async fn send_own_org_parts(&self, node_id: u64, envelopes: &[Bytes]) {
+    /// paced like its public parts: a flooding copy in a hop-0 relay frame, a
+    /// renewed re-seal in a repair-answer frame ([`OrgSend`]).
+    pub(crate) async fn send_own_org_parts(&self, node_id: u64, envelopes: &[OrgSend]) {
         if envelopes.is_empty() {
             return;
         }
         let mut pacer = Pacer::new();
         let mut sent = 0u64;
-        for envelope in envelopes {
+        let mut unicast = 0u64;
+        for send in envelopes {
             pacer.before_send().await;
-            let frame =
-                crate::adapter::net::behavior::org_scoped_relay::ScopedCapabilityRelayFrame::encode(
-                    0, envelope,
-                );
+            let frame = match send {
+                OrgSend::Flood(envelope) => {
+                    crate::adapter::net::behavior::org_scoped_relay::ScopedCapabilityRelayFrame::encode(
+                        0, envelope,
+                    )
+                }
+                OrgSend::Unicast(envelope) => encode_repair_answer_frame(envelope),
+            };
             if self
                 .send_subprotocol_to_node(
                     node_id,
@@ -1107,11 +1491,13 @@ impl MeshNode {
                 .is_ok()
             {
                 sent += 1;
+                unicast += u64::from(matches!(send, OrgSend::Unicast(_)));
             }
         }
-        self.capability_parts
-            .org()
-            .count(|c| c.envelopes_sent += sent);
+        self.capability_parts.org().count(|c| {
+            c.envelopes_sent += sent;
+            c.envelopes_unicast += unicast;
+        });
     }
 
     /// Open, verify and take in one parts envelope already outer-verified
@@ -1199,8 +1585,19 @@ impl MeshNode {
             not_after: envelope.owner_cert().not_after,
         };
         let raw = envelope.to_bytes();
-        if org.ingest(from_node, &provider, &part, &raw, cert, now) {
+        let ingested = org.ingest(from_node, &provider, &part, &raw, cert, now);
+        if ingested.due {
             ctx.capability_parts.wake();
+        }
+        // Unexpired copies for the members that wanted them, each unicast in
+        // a repair-answer frame, as a sealed `Want` is answered.
+        for (peer, envelope) in ingested.pass_on {
+            Self::send_capability_events(
+                ctx,
+                peer,
+                super::super::SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
+                vec![Bytes::from(encode_repair_answer_frame(&envelope))],
+            );
         }
         ScopedIngestDisposition::Final
     }
@@ -1301,41 +1698,75 @@ impl MeshNode {
             }
         };
         match RepairMessage::decode(&opened.message) {
-            Ok(RepairMessage::Want(want)) => match org.serve(from_node, &want, now) {
-                OrgServed::Envelopes(envelopes) => {
-                    let frames = envelopes
-                        .iter()
-                        .map(|e| Bytes::from(encode_repair_answer_frame(e)))
-                        .collect();
-                    Self::send_capability_events(
-                        ctx,
-                        from_node,
-                        super::super::SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
-                        frames,
-                    );
-                }
-                OrgServed::NotHeld(not_held) => {
+            Ok(RepairMessage::Want(want)) => {
+                let has_session = |node: u64| ctx.peers.contains_key(&node);
+                let (served, pulls) = org.serve(from_node, &want, now, &has_session);
+                // The fetches of unexpired copies go first, sealed under this
+                // node's own certificate; their answers are passed on to
+                // `from_node` as they arrive.
+                for (source, pull) in pulls {
                     if let Some(sealed) = Self::seal_org_repair_message(
                         ctx,
                         &authority,
                         now_secs,
-                        &RepairMessage::NotHeld(not_held),
+                        &RepairMessage::Want(pull),
                     ) {
                         Self::send_capability_events(
                             ctx,
-                            from_node,
+                            source,
                             SUBPROTOCOL_CAPABILITY_REPAIR,
                             vec![sealed],
                         );
                     }
                 }
-                OrgServed::Nothing => {}
-            },
+                Self::answer_org_want(ctx, &authority, from_node, now_secs, served);
+            }
             Ok(RepairMessage::NotHeld(not_held)) => {
                 org.note_not_held(from_node, &not_held, now);
                 ctx.capability_parts.wake();
             }
             Err(_) => refuse(),
+        }
+    }
+
+    /// Send member `from_node` what [`OrgParts::serve`] answered its sealed
+    /// `Want` with: envelopes in repair-answer frames, or a sealed `NotHeld`.
+    fn answer_org_want(
+        ctx: &DispatchCtx,
+        authority: &crate::adapter::net::behavior::org_authority::NodeAuthority,
+        from_node: u64,
+        now_secs: u64,
+        served: OrgServed,
+    ) {
+        match served {
+            OrgServed::Envelopes(envelopes) => {
+                let frames = envelopes
+                    .iter()
+                    .map(|e| Bytes::from(encode_repair_answer_frame(e)))
+                    .collect();
+                Self::send_capability_events(
+                    ctx,
+                    from_node,
+                    super::super::SUBPROTOCOL_SCOPED_CAPABILITY_ANN,
+                    frames,
+                );
+            }
+            OrgServed::NotHeld(not_held) => {
+                if let Some(sealed) = Self::seal_org_repair_message(
+                    ctx,
+                    authority,
+                    now_secs,
+                    &RepairMessage::NotHeld(not_held),
+                ) {
+                    Self::send_capability_events(
+                        ctx,
+                        from_node,
+                        SUBPROTOCOL_CAPABILITY_REPAIR,
+                        vec![sealed],
+                    );
+                }
+            }
+            OrgServed::Nothing => {}
         }
     }
 

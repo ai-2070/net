@@ -52137,7 +52137,7 @@ impl MeshNode {
         node_id: u64,
         emission: &SendEmission,
         parts: &[Bytes],
-        org_parts: &[Bytes],
+        org_parts: &[capability_parts::org::OrgSend],
     ) {
         // The peer's send address, for the log lines below only. The
         // sends themselves are node-keyed: an announcement is how a
@@ -52201,7 +52201,7 @@ impl MeshNode {
         // current session, else the revisions and refresh since what it
         // was last given ([`capability_parts::CapabilityParts::own_parts_for`]).
         #[allow(clippy::type_complexity)]
-        let sends: Vec<(u64, Vec<Bytes>, Vec<Bytes>)> = if self.config.capability_parts {
+        let sends: Vec<(u64, Vec<Bytes>, Vec<_>)> = if self.config.capability_parts {
             let live: std::collections::HashSet<u64> =
                 peers.iter().map(|(node_id, _)| *node_id).collect();
             self.capability_parts
