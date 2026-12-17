@@ -795,6 +795,48 @@ fn every_peer_and_every_new_session_gets_the_whole_era() {
     );
 }
 
+/// Slice 11: a bare part of the org scope is ignored BEFORE verification —
+/// no budget token, no signature check, no refusal, no event, nothing
+/// stored. Its signature here is garbage: had it been checked, the part
+/// would have been refused (`CapabilityPartRefused`) instead.
+#[test]
+fn a_bare_org_scope_part_is_ignored_before_verifying() {
+    let (mut relay, mut leaf) = pair();
+    let now_s = clock::now_unix_secs() as u32;
+    let part = encode_refresh_part(&PartHeader {
+        hop_count: 1,
+        entity_id: [0xCD; 32],
+        scope: net_wire::cap_part::SCOPE_ORG_OWNER,
+        era: clock::now_unix_nanos() / 1_000_000,
+        revision: 0,
+        part_number: 0,
+        part_count: 1,
+        expiry: now_s + 300,
+    })
+    .expect("encode")
+    .with_signature([0x5A; 64]);
+    relay
+        .send_capability_part(leaf.node_id(), &part)
+        .expect("send");
+    pump(&mut relay, &mut leaf);
+    assert_eq!(leaf.capability_parts().counters().scopes_ignored, 1);
+    assert_eq!(
+        leaf.counters().drops(DropReason::CapabilityPartRefused),
+        0,
+        "never verified, so never refused"
+    );
+    assert_eq!(
+        leaf.counters().drops(DropReason::CapabilityPartOverBudget),
+        0
+    );
+    assert!(
+        leaf.drain_events()
+            .iter()
+            .all(|e| !matches!(e, LeafEvent::Dropped { .. })),
+        "no event"
+    );
+}
+
 /// Wall-clock `secs_ago` seconds before now, in unix nanoseconds.
 fn ns_ago(secs_ago: u64) -> u64 {
     clock::now_unix_nanos() - secs_ago * 1_000_000_000

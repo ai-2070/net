@@ -36,6 +36,35 @@
 //! wire and could be dropped to narrow this — not done, because the ingest
 //! selector keys on it and the change would be a wire break for a metadata
 //! reduction, not an exposure fix.)
+//!
+//! # Parts envelopes: one gate slot per provider (slice 11, decision 2B)
+//!
+//! A version-2 (parts) envelope carries one capability part, so one provider's
+//! owner set is tens of envelopes per era, each with its own relay identity.
+//! Charged one gate slot each, about 22 providers of 1,024 services filled an
+//! ingress link's share, and the fail-closed refusal then dropped every scoped
+//! envelope on that link, legacy and granted included (review of PR #1619,
+//! open item 2). The owner chose a per-provider share over larger caps.
+//!
+//! Every parts identity is still deduplicated globally, exactly like a legacy
+//! one, but its cost is accounted differently:
+//!
+//! * a provider's parts envelopes share ONE slot of the gate (charged, like a
+//!   legacy identity, to the ingress peer and the global cap), keyed by the
+//!   cleartext `(provider, grant_id, audience_handle)` this module already
+//!   documents above — the version byte says which envelopes are parts, and
+//!   nothing else is read;
+//! * within that share, a provider holds at most
+//!   [`ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER`] identities;
+//! * all parts identities together are bounded per ingress peer and in total
+//!   ([`ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PEER`],
+//!   [`ScopedAnnRelayGate::MAX_PART_IDENTITIES`]), so the memory a relay spends
+//!   on them stays bounded whatever the senders do.
+//!
+//! So parts traffic costs a link one slot per provider rather than one per
+//! envelope, a provider that overruns its share is refused alone, and a peer
+//! minting providers still runs into the same per-peer and global slot caps as
+//! a peer minting legacy identities, fail-closed as before.
 
 use std::collections::BTreeMap;
 
@@ -135,7 +164,9 @@ pub struct RelayDedupKey {
 ///   evicted key would restart the flood loop;
 /// * occupancy is accounted PER INGRESS PEER and capped, so no single peer can
 ///   consume the whole gate and turn that fail-closed refusal into a mesh-wide
-///   outage (§7 — see `MAX_ENTRIES_PER_PEER`).
+///   outage (§7 — see `MAX_ENTRIES_PER_PEER`);
+/// * a provider's parts envelopes (slice 11) share one slot, with their own
+///   per-provider, per-peer and global identity bounds (see the module docs).
 #[derive(Default)]
 pub struct ScopedAnnRelayGate {
     inner: Mutex<RelayGateInner>,
@@ -186,6 +217,50 @@ struct SeenEntry {
     min_hop: u8,
 }
 
+impl SeenEntry {
+    /// The decision for a re-delivery of this remembered identity at
+    /// `hop_count` (§8; see [`ScopedAnnRelayGate::admit`]).
+    fn redelivered(&mut self, hop_count: u8) -> RelayAdmission {
+        if hop_count < self.min_hop {
+            self.min_hop = hop_count;
+            return RelayAdmission::ShorterPath;
+        }
+        RelayAdmission::Drop // duplicate at an equal-or-worse hop
+    }
+}
+
+/// The cleartext key of one provider's parts share: a relay identity without
+/// its generation. Every field is signature-covered framing a relay already
+/// sees (module docs, §23).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct PartsShareKey {
+    provider: EntityId,
+    grant_id: [u8; 32],
+    audience_handle: [u8; 32],
+}
+
+impl PartsShareKey {
+    fn of(key: &RelayDedupKey) -> Self {
+        Self {
+            provider: key.provider.clone(),
+            grant_id: key.grant_id,
+            audience_handle: key.audience_handle,
+        }
+    }
+}
+
+/// One provider's parts envelopes in the gate: a single gate slot, and the
+/// identities it holds, each remembered for the retention horizon.
+#[derive(Debug)]
+struct PartsShare {
+    /// The ingress peer charged the share's one gate slot (the peer that
+    /// delivered its first identity). Each identity is charged separately to
+    /// its own deliverer's parts budget.
+    admitted_by: u64,
+    /// The remembered identities, by generation.
+    seen: BTreeMap<u64, SeenEntry>,
+}
+
 #[derive(Default)]
 struct RelayGateInner {
     /// GLOBAL dedup — one identity is relayed at most once per node no matter
@@ -197,25 +272,69 @@ struct RelayGateInner {
     /// Live occupancy per ingress peer, derived from `seen` and kept in step
     /// with it by every mutation. A peer with no live entries is removed, so
     /// this never grows past the number of peers actually holding slots.
+    ///
+    /// A parts share counts here as ONE entry of the peer that opened it.
     per_peer: BTreeMap<u64, usize>,
+    /// Parts envelopes (slice 11), one share per provider. Each share takes
+    /// one slot of `per_peer` and of the global cap.
+    parts: BTreeMap<PartsShareKey, PartsShare>,
+    /// Parts identities held across every share.
+    parts_len: usize,
+    /// Parts identities held per ingress peer (the identity's deliverer).
+    parts_per_peer: BTreeMap<u64, usize>,
+    /// The last second swept. Deadlines are whole seconds, so a second sweep
+    /// within the same second (or at an earlier one) removes nothing.
+    swept_at: Option<u64>,
+}
+
+/// Take one from `peer`'s count, removing the peer at zero.
+fn uncharge(counts: &mut BTreeMap<u64, usize>, peer: u64) {
+    if let Some(count) = counts.get_mut(&peer) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(&peer);
+        }
+    }
 }
 
 impl RelayGateInner {
+    /// Gate slots in use: legacy identities plus one per parts share.
+    fn occupancy(&self) -> usize {
+        self.seen.len() + self.parts.len()
+    }
+
     /// Drop horizon-passed entries, returning each slot to its admitting peer's
     /// budget. A horizon-passed key is fully forgotten and admissible again.
+    /// A parts share whose last identity passed its horizon returns its slot.
     fn sweep(&mut self, now_secs: u64) {
+        if self.swept_at.is_some_and(|at| now_secs <= at) {
+            return;
+        }
+        self.swept_at = Some(now_secs);
         let per_peer = &mut self.per_peer;
         self.seen.retain(|_, entry| {
             if now_secs < entry.deadline {
                 return true;
             }
-            if let Some(count) = per_peer.get_mut(&entry.admitted_by) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    per_peer.remove(&entry.admitted_by);
-                }
-            }
+            uncharge(per_peer, entry.admitted_by);
             false
+        });
+        let parts_per_peer = &mut self.parts_per_peer;
+        let parts_len = &mut self.parts_len;
+        self.parts.retain(|_, share| {
+            share.seen.retain(|_, entry| {
+                if now_secs < entry.deadline {
+                    return true;
+                }
+                uncharge(parts_per_peer, entry.admitted_by);
+                *parts_len = parts_len.saturating_sub(1);
+                false
+            });
+            if share.seen.is_empty() {
+                uncharge(per_peer, share.admitted_by);
+                return false;
+            }
+            true
         });
     }
 }
@@ -251,6 +370,27 @@ impl ScopedAnnRelayGate {
     /// envelope's `expires_at`). Long enough to absorb a flood's settling +
     /// ordinary re-announce cadence; short enough that the bounded map drains.
     const RETENTION_SECS: u64 = 600;
+    /// The most parts identities one provider's share holds at once (slice
+    /// 11, decision 2B).
+    ///
+    /// Sized from the owner record's bound (S11-2: 1,024 services) at one part
+    /// per envelope (S11-1): with 43-byte service names such a set is 52
+    /// parts, and within one retention horizon a provider sends at most about
+    /// two eras of it (its re-flood, S11-3, comes every ~600 s) plus a
+    /// refresh per keep-alive — 107 identities, measured from the emitter.
+    /// 256 leaves room for revisions and longer names. A provider past it is
+    /// refused alone; members repair what it lost.
+    pub const MAX_PART_IDENTITIES_PER_PROVIDER: usize = 256;
+    /// The most parts identities the gate holds across every share: the
+    /// memory bound of the parts side (about 8 MiB at the cap, by generous
+    /// per-entry accounting), independent of how many providers are minted.
+    pub const MAX_PART_IDENTITIES: usize = 131_072;
+    /// The most parts identities delivered by ONE ingress peer that the gate
+    /// holds at once: an eighth, as for the per-peer slot cap (1,024 of
+    /// 8,192), so one peer cannot exhaust the parts side for everyone else.
+    /// About 150 providers of 1,024 services per ingress link; with smaller
+    /// sets the per-peer slot cap (one slot per provider) binds first.
+    pub const MAX_PART_IDENTITIES_PER_PEER: usize = Self::MAX_PART_IDENTITIES / 8;
 
     /// A fresh, empty gate.
     pub fn new() -> Self {
@@ -293,18 +433,14 @@ impl ScopedAnnRelayGate {
             // the honest shorter-path copy repairs the subtree. The dedup
             // identity is NOT re-admitted for local ingest — the store already
             // holds it — so this cannot be used to replay AEAD work.
-            if hop_count < existing.min_hop {
-                existing.min_hop = hop_count;
-                return RelayAdmission::ShorterPath;
-            }
-            return RelayAdmission::Drop; // duplicate at an equal-or-worse hop
+            return existing.redelivered(hop_count);
         }
         // Per-peer budget FIRST, so a flooding peer exhausts its own share
         // before it can apply any pressure to the global cap.
         if inner.per_peer.get(&from_node).copied().unwrap_or(0) >= Self::MAX_ENTRIES_PER_PEER {
             return RelayAdmission::Drop;
         }
-        if inner.seen.len() >= Self::MAX_ENTRIES {
+        if inner.occupancy() >= Self::MAX_ENTRIES {
             // FAIL-CLOSED at capacity: never evict an active seen-key to make
             // room, or a re-flooded duplicate for that key would be admitted
             // again and reflood. The horizon sweep above is the only reclaim.
@@ -320,6 +456,105 @@ impl ScopedAnnRelayGate {
         );
         *inner.per_peer.entry(from_node).or_insert(0) += 1;
         RelayAdmission::Fresh
+    }
+
+    /// [`Self::admit`] for a PARTS envelope (slice 11): the same global dedup
+    /// and §8 hop rule, charged to its provider's share instead of a slot of
+    /// its own (module docs, decision 2B).
+    ///
+    /// A fresh identity is admitted iff its deliverer `from_node` is under
+    /// [`Self::MAX_PART_IDENTITIES_PER_PEER`], the gate is under
+    /// [`Self::MAX_PART_IDENTITIES`], and either the provider's share exists
+    /// and is under [`Self::MAX_PART_IDENTITIES_PER_PROVIDER`], or it does
+    /// not and a gate slot is free for it under the per-peer and global caps
+    /// legacy identities use. Every refusal is fail-closed, as in `admit`.
+    pub fn admit_part(
+        &self,
+        from_node: u64,
+        key: RelayDedupKey,
+        hop_count: u8,
+        now_secs: u64,
+    ) -> RelayAdmission {
+        let mut inner = self.inner.lock();
+        inner.sweep(now_secs);
+        let share_key = PartsShareKey::of(&key);
+        let share_len = match inner.parts.get_mut(&share_key) {
+            Some(share) => {
+                if let Some(existing) = share.seen.get_mut(&key.generation) {
+                    return existing.redelivered(hop_count);
+                }
+                Some(share.seen.len())
+            }
+            None => None,
+        };
+        // The deliverer's parts budget first, as `admit` checks the per-peer
+        // budget before the global cap.
+        if inner.parts_per_peer.get(&from_node).copied().unwrap_or(0)
+            >= Self::MAX_PART_IDENTITIES_PER_PEER
+        {
+            return RelayAdmission::Drop;
+        }
+        if inner.parts_len >= Self::MAX_PART_IDENTITIES {
+            return RelayAdmission::Drop;
+        }
+        match share_len {
+            Some(len) => {
+                if len >= Self::MAX_PART_IDENTITIES_PER_PROVIDER {
+                    return RelayAdmission::Drop;
+                }
+            }
+            None => {
+                // A new share takes one gate slot, exactly like a legacy
+                // identity: a peer minting providers spends its own slots.
+                if inner.per_peer.get(&from_node).copied().unwrap_or(0)
+                    >= Self::MAX_ENTRIES_PER_PEER
+                {
+                    return RelayAdmission::Drop;
+                }
+                if inner.occupancy() >= Self::MAX_ENTRIES {
+                    return RelayAdmission::Drop;
+                }
+                *inner.per_peer.entry(from_node).or_insert(0) += 1;
+            }
+        }
+        let share = inner.parts.entry(share_key).or_insert_with(|| PartsShare {
+            admitted_by: from_node,
+            seen: BTreeMap::new(),
+        });
+        share.seen.insert(
+            key.generation,
+            SeenEntry {
+                deadline: now_secs.saturating_add(Self::RETENTION_SECS),
+                admitted_by: from_node,
+                min_hop: hop_count,
+            },
+        );
+        inner.parts_len += 1;
+        *inner.parts_per_peer.entry(from_node).or_insert(0) += 1;
+        RelayAdmission::Fresh
+    }
+
+    /// [`Self::release`] for an identity admitted by [`Self::admit_part`]:
+    /// returns the identity to its deliverer's parts budget, and the share's
+    /// slot when it was the share's last identity.
+    pub fn release_part(&self, key: &RelayDedupKey) {
+        let mut inner = self.inner.lock();
+        let share_key = PartsShareKey::of(key);
+        let Some(share) = inner.parts.get_mut(&share_key) else {
+            return;
+        };
+        let Some(entry) = share.seen.remove(&key.generation) else {
+            return;
+        };
+        let emptied = share.seen.is_empty().then_some(share.admitted_by);
+        if emptied.is_some() {
+            inner.parts.remove(&share_key);
+        }
+        inner.parts_len = inner.parts_len.saturating_sub(1);
+        uncharge(&mut inner.parts_per_peer, entry.admitted_by);
+        if let Some(opener) = emptied {
+            uncharge(&mut inner.per_peer, opener);
+        }
     }
 
     /// Release an identity admitted by [`Self::admit`] whose LOCAL ingest was
@@ -340,19 +575,24 @@ impl ScopedAnnRelayGate {
     pub fn release(&self, key: &RelayDedupKey) {
         let mut inner = self.inner.lock();
         if let Some(entry) = inner.seen.remove(key) {
-            if let Some(count) = inner.per_peer.get_mut(&entry.admitted_by) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    inner.per_peer.remove(&entry.admitted_by);
-                }
-            }
+            uncharge(&mut inner.per_peer, entry.admitted_by);
         }
     }
-    /// Number of tracked (currently-remembered) relay identities. Used by the
-    /// module unit tests and the live relay witness's `_for_test` seam to
-    /// confirm a relay ADMITTED (and thus forwarded) an envelope it can't store.
+    /// Number of tracked (currently-remembered) relay identities, legacy and
+    /// parts. Used by the module unit tests and the live relay witnesses'
+    /// `_for_test` seam to confirm a relay ADMITTED (and thus forwarded) an
+    /// envelope it can't store.
     pub(crate) fn len(&self) -> usize {
-        self.inner.lock().seen.len()
+        let inner = self.inner.lock();
+        inner.seen.len() + inner.parts_len
+    }
+
+    /// `(legacy identities, parts shares, parts identities)`, for witnesses
+    /// that must tell which side of the gate an admission was charged to.
+    #[cfg(test)]
+    pub(crate) fn occupancy_for_test(&self) -> (usize, usize, usize) {
+        let inner = self.inner.lock();
+        (inner.seen.len(), inner.parts.len(), inner.parts_len)
     }
 
     /// Test shim preserving the pre-§8 boolean shape: admit at hop 0 and report
@@ -375,7 +615,9 @@ pub struct ScopedRelayAdmit {
     /// at the hop boundary (the frame has reached its forwarding depth).
     pub forward: Option<Vec<u8>>,
     /// The dedup identity this admission occupies, so the caller can RELEASE
-    /// it if the local ingest turns out to be retryable (§24).
+    /// it if the local ingest turns out to be retryable (§24): with
+    /// [`ScopedAnnRelayGate::release_part`] for a parts envelope, else
+    /// [`ScopedAnnRelayGate::release`].
     pub dedup_key: RelayDedupKey,
     /// Whether to also run the LOCAL audience open/store step.
     ///
@@ -399,7 +641,8 @@ pub struct ScopedRelayAdmit {
 ///    the envelope signature identifies the provider;
 /// 5. drops an already-expired envelope (coarse, local-skew bound);
 /// 6. dedups on the OUTER identity through `gate` — a re-flood is dropped before
-///    any forward or AEAD work, and the gate is fail-closed when full.
+///    any forward or AEAD work, and the gate is fail-closed when full. A parts
+///    envelope is charged to its provider's share ([`ScopedAnnRelayGate::admit_part`]).
 ///
 /// Returns the verified envelope plus the frame to forward (present iff below the
 /// hop cap) when ADMITTED; `None` when the frame is dropped. The caller performs
@@ -436,7 +679,13 @@ pub fn decide_scoped_relay(
         generation: envelope.generation(),
     };
     let key_for_result = key.clone();
-    let admission = gate.admit(from_node, key, frame.hop_count, now_secs);
+    // Slice 11: a parts envelope (version 2, read from the cleartext framing)
+    // is charged to its provider's share, not a slot of its own.
+    let admission = if envelope.is_parts() {
+        gate.admit_part(from_node, key, frame.hop_count, now_secs)
+    } else {
+        gate.admit(from_node, key, frame.hop_count, now_secs)
+    };
     if !admission.forwards() {
         return None;
     }
@@ -911,6 +1160,339 @@ mod tests {
             decide_scoped_relay(&frame, 0xABCD, &gate, 1_000).is_none(),
             "a duplicate frame does not re-forward"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Slice 11, decision 2B — parts envelopes share one slot per provider.
+    // ------------------------------------------------------------------
+
+    /// Parts identities of one owner set across a retention horizon, as the
+    /// org emitter produces them for 1,024 services with 43-byte names: two
+    /// eras of 52 parts plus three keep-alives. Measured from the real
+    /// emitter in
+    /// `mesh::capability_parts::org::tests::a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope`.
+    const FULL_SET_IDENTITIES: u64 = 107;
+
+    /// A granted (non-owner) relay identity: a real grant id.
+    fn granted_key(index: u64, generation: u64) -> RelayDedupKey {
+        RelayDedupKey {
+            grant_id: [0x22; 32],
+            ..key_n(index, generation)
+        }
+    }
+
+    /// Offer `count` parts identities of provider `provider` from `peer`,
+    /// returning how many were admitted fresh.
+    fn offer_parts(gate: &ScopedAnnRelayGate, peer: u64, provider: u64, count: u64) -> u64 {
+        (0..count)
+            .filter(|generation| {
+                gate.admit_part(peer, key_n(provider, 1_000 + generation), 1, 1_000)
+                    == RelayAdmission::Fresh
+            })
+            .count() as u64
+    }
+
+    /// Heavy parts traffic on a link must not starve that link's legacy and
+    /// granted envelopes. Before decision 2B every parts envelope took a slot
+    /// of the link's 1,024, so a few dozen full owner sets filled it and the
+    /// fail-closed refusal then dropped every scoped envelope on the link.
+    ///
+    /// Red-witness: charging a gate slot per parts identity (the code before
+    /// 2B) refuses the parts flood past 1,024 and then every legacy envelope.
+    #[test]
+    fn legacy_and_granted_envelopes_pass_while_parts_traffic_is_heavy() {
+        let gate = ScopedAnnRelayGate::new();
+        const LINK: u64 = 0x11;
+        const OTHER: u64 = 0x22;
+        // As many full owner sets as one link's parts budget holds.
+        let providers =
+            ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PEER as u64 / FULL_SET_IDENTITIES;
+        for provider in 0..providers {
+            assert_eq!(
+                offer_parts(&gate, LINK, provider, FULL_SET_IDENTITIES),
+                FULL_SET_IDENTITIES,
+                "provider {provider}'s whole set must be forwarded",
+            );
+        }
+        let (legacy, shares, parts) = gate.occupancy_for_test();
+        assert_eq!((legacy, shares), (0, providers as usize));
+        assert_eq!(parts as u64, providers * FULL_SET_IDENTITIES);
+
+        // The link's remaining slots all take legacy and granted envelopes.
+        let room = ScopedAnnRelayGate::MAX_ENTRIES_PER_PEER as u64 - providers;
+        for index in 0..room {
+            let key = if index % 2 == 0 {
+                key_n(1_000_000 + index, 1)
+            } else {
+                granted_key(1_000_000 + index, 1)
+            };
+            assert_eq!(
+                gate.admit(LINK, key, 0, 1_000),
+                RelayAdmission::Fresh,
+                "legacy/granted envelope {index} on the busy link was refused",
+            );
+        }
+        // And another link is untouched.
+        assert!(gate.admit_fresh(OTHER, granted_key(u64::MAX, 1), 1_000));
+    }
+
+    /// A provider that sends more parts envelopes than its share holds is
+    /// refused alone: other providers on the same link keep their whole sets.
+    ///
+    /// Red-witness: removing the per-provider bound lets the greedy provider
+    /// take the link's whole parts budget, and the honest sets are refused.
+    #[test]
+    fn one_provider_over_its_share_is_bounded_without_affecting_others() {
+        let gate = ScopedAnnRelayGate::new();
+        const LINK: u64 = 0x33;
+        const GREEDY: u64 = 0xBAD;
+        let flood = 2 * ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PEER as u64;
+        assert_eq!(
+            offer_parts(&gate, LINK, GREEDY, flood),
+            ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER as u64,
+            "one provider is capped at its share",
+        );
+        for provider in 0..100 {
+            assert_eq!(
+                offer_parts(&gate, LINK, provider, FULL_SET_IDENTITIES),
+                FULL_SET_IDENTITIES,
+                "provider {provider} must not pay for the greedy one",
+            );
+        }
+        assert!(gate.admit_fresh(LINK, key_n(u64::MAX, 1), 1_000));
+        // Its share still deduplicates: a copy of an admitted identity drops.
+        assert_eq!(
+            gate.admit_part(LINK, key_n(GREEDY, 1_000), 1, 1_000),
+            RelayAdmission::Drop,
+        );
+    }
+
+    /// An org insider (or anyone with a session) minting providers spends one
+    /// gate slot per provider, so it still runs into the per-peer and global
+    /// slot caps, fail-closed as before: its own link's legacy envelopes are
+    /// refused once it has filled its share, and nothing is evicted.
+    ///
+    /// Red-witness: opening a share without charging a gate slot lets the
+    /// minter hold every provider it offers.
+    #[test]
+    fn an_insider_minting_providers_still_hits_the_gates_overall_caps() {
+        let gate = ScopedAnnRelayGate::new();
+        const MINTER: u64 = 0xBAD;
+        const HONEST: u64 = 0x600D;
+        let per_peer = ScopedAnnRelayGate::MAX_ENTRIES_PER_PEER as u64;
+
+        // One peer: capped at its own slot share.
+        let admitted: u64 = (0..2 * per_peer)
+            .map(|provider| offer_parts(&gate, MINTER, provider, 1))
+            .sum();
+        assert_eq!(admitted, per_peer, "a minting peer is capped at its slots");
+        assert!(
+            !gate.admit_fresh(MINTER, key_n(u64::MAX, 1), 1_000),
+            "and its legacy envelopes are refused, fail-closed, as before",
+        );
+        assert!(
+            gate.admit_fresh(HONEST, key_n(u64::MAX, 1), 1_000),
+            "another peer is not",
+        );
+
+        // Every peer minting: the global slot cap holds, fail-closed.
+        let gate = ScopedAnnRelayGate::new();
+        let peers = (ScopedAnnRelayGate::MAX_ENTRIES as u64).div_ceil(per_peer);
+        for peer in 0..peers {
+            let admitted: u64 = (0..per_peer)
+                .map(|n| offer_parts(&gate, 0x1000 + peer, peer * per_peer + n, 1))
+                .sum();
+            assert_eq!(admitted, per_peer);
+        }
+        let (legacy, shares, _) = gate.occupancy_for_test();
+        assert_eq!(legacy + shares, ScopedAnnRelayGate::MAX_ENTRIES);
+        assert_eq!(
+            offer_parts(&gate, HONEST, u64::MAX, 1),
+            0,
+            "a new provider is refused when the gate is full",
+        );
+        assert!(!gate.admit_fresh(HONEST, key_n(u64::MAX - 1, 1), 1_000));
+        assert_eq!(
+            gate.admit_part(0x1000, key_n(0, 1_000), 1, 1_000),
+            RelayAdmission::Drop,
+            "an admitted identity was not evicted to make room",
+        );
+    }
+
+    /// The parts side has its own memory bound: identities per ingress peer
+    /// and in total, however few slots their shares take. A peer's parts flood
+    /// is refused at its eighth, and every peer's at the total.
+    ///
+    /// Red-witness: removing the per-peer parts bound lets one peer's minted
+    /// providers fill the total; removing the total bound lets the gate grow
+    /// past it.
+    #[test]
+    fn parts_identities_are_bounded_per_peer_and_in_total() {
+        let gate = ScopedAnnRelayGate::new();
+        let share = ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER as u64;
+        let peer_cap = ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PEER as u64;
+        let providers_per_peer = peer_cap / share;
+        let peers = ScopedAnnRelayGate::MAX_PART_IDENTITIES as u64 / peer_cap;
+        for peer in 0..peers {
+            let base = peer * (providers_per_peer + 1);
+            for n in 0..providers_per_peer {
+                assert_eq!(offer_parts(&gate, 0x1000 + peer, base + n, share), share);
+            }
+            assert_eq!(
+                offer_parts(&gate, 0x1000 + peer, base + providers_per_peer, 1),
+                0,
+                "peer {peer} is refused past its parts budget",
+            );
+            assert!(
+                gate.admit_fresh(0x1000 + peer, key_n(u64::MAX - peer, 1), 1_000),
+                "its legacy slots are untouched by its parts",
+            );
+        }
+        let (_, _, parts) = gate.occupancy_for_test();
+        assert_eq!(parts, ScopedAnnRelayGate::MAX_PART_IDENTITIES);
+        assert_eq!(
+            offer_parts(&gate, 0x9999, u64::MAX, 1),
+            0,
+            "the parts side is full: a fresh peer's part is refused",
+        );
+        assert!(
+            gate.admit_fresh(0x9999, key_n(u64::MAX - 0x9999, 1), 1_000),
+            "and legacy envelopes still pass",
+        );
+    }
+
+    /// A share's identities age out on the local horizon like legacy ones,
+    /// and its slot returns with its last identity, by sweep or by release.
+    ///
+    /// Red-witness: the sweep keeping an emptied share's slot leaves the
+    /// minter's link full after the horizon.
+    #[test]
+    fn a_shares_slot_and_identities_return_at_the_horizon_and_on_release() {
+        let gate = ScopedAnnRelayGate::new();
+        const LINK: u64 = 0x44;
+        let per_peer = ScopedAnnRelayGate::MAX_ENTRIES_PER_PEER as u64;
+        for provider in 0..per_peer {
+            assert_eq!(offer_parts(&gate, LINK, provider, 2), 2);
+        }
+        assert!(!gate.admit_fresh(LINK, key_n(u64::MAX, 1), 1_000));
+
+        // Release: an identity, then the share's last, returning its slot.
+        gate.release_part(&key_n(0, 1_000));
+        assert!(!gate.admit_fresh(LINK, key_n(u64::MAX, 1), 1_000));
+        gate.release_part(&key_n(0, 1_001));
+        assert_eq!(
+            gate.occupancy_for_test(),
+            (0, per_peer as usize - 1, 2 * per_peer as usize - 2)
+        );
+        assert!(gate.admit_fresh(LINK, key_n(u64::MAX, 1), 1_000));
+        // Releasing what the gate does not hold is harmless.
+        gate.release_part(&key_n(0, 1_000));
+        gate.release_part(&key_n(u64::MAX - 1, 1));
+
+        // The horizon: every share and its slot are reclaimed, so the link
+        // has its whole slot share again.
+        let later = 1_000 + ScopedAnnRelayGate::RETENTION_SECS;
+        for index in 0..per_peer {
+            assert!(
+                gate.admit_fresh(LINK, key_n(2_000_000 + index, 1), later),
+                "slot {index} of the link was not returned at the horizon",
+            );
+        }
+        assert_eq!(gate.occupancy_for_test(), (per_peer as usize, 0, 0));
+        assert_eq!(
+            gate.admit_part(LINK + 1, key_n(1, 1_000), 1, later),
+            RelayAdmission::Fresh,
+            "a forgotten identity is admissible again",
+        );
+    }
+
+    /// §8 holds for parts identities: a strictly shorter path re-forwards
+    /// without re-ingesting, and dedup is global across ingress peers.
+    #[test]
+    fn a_parts_identity_dedups_globally_and_keeps_the_shorter_path_rule() {
+        let gate = ScopedAnnRelayGate::new();
+        let key = key_n(5, 1_000);
+        assert_eq!(
+            gate.admit_part(1, key.clone(), 4, 1_000),
+            RelayAdmission::Fresh
+        );
+        assert_eq!(
+            gate.admit_part(2, key.clone(), 4, 1_000),
+            RelayAdmission::Drop
+        );
+        assert_eq!(
+            gate.admit_part(2, key.clone(), 2, 1_000),
+            RelayAdmission::ShorterPath
+        );
+        assert_eq!(
+            gate.admit_part(1, key.clone(), 2, 1_000),
+            RelayAdmission::Drop
+        );
+        assert_eq!(gate.len(), 1);
+    }
+
+    /// Build a valid owner-scoped PARTS envelope (version 2) relay frame,
+    /// sealed to `credential` (one org's owner audience).
+    fn build_parts_frame(
+        credential: &crate::adapter::net::behavior::org_authority::OwnerAudienceCredential,
+        hop: u8,
+        provider_seed: u8,
+        generation: u64,
+    ) -> Vec<u8> {
+        use crate::adapter::net::behavior::org::{OrgKeypair, OrgMembershipCert};
+        use crate::adapter::net::identity::EntityKeypair;
+
+        let provider = EntityKeypair::from_bytes([provider_seed; 32]);
+        let org = OrgKeypair::from_bytes([1u8; 32]);
+        let cert = OrgMembershipCert::issue_at(
+            &org,
+            provider.entity_id().clone(),
+            5,
+            0,
+            1_000_000,
+            0x1234,
+        );
+        let envelope = ScopedCapabilityAnnouncement::build_owner_part(
+            &provider,
+            org.org_id(),
+            cert,
+            credential.audience_handle,
+            credential.discovery_key(),
+            generation,
+            1_000_000,
+            b"an opaque part",
+            1_280,
+        )
+        .expect("build parts envelope");
+        assert!(envelope.is_parts());
+        ScopedCapabilityRelayFrame::encode(hop, &envelope.to_bytes())
+    }
+
+    /// `decide_scoped_relay` reads the version from the cleartext framing and
+    /// charges a parts envelope to its provider's share; a descriptor envelope
+    /// keeps a slot of its own.
+    ///
+    /// Red-witness: routing every envelope through `admit` charges each parts
+    /// envelope a slot.
+    #[test]
+    fn decide_relay_charges_a_parts_envelope_to_its_providers_share() {
+        use crate::adapter::net::behavior::org::OrgKeypair;
+        use crate::adapter::net::behavior::org_authority::OwnerAudienceCredential;
+        let credential =
+            OwnerAudienceCredential::generate(OrgKeypair::from_bytes([1u8; 32]).org_id());
+        let gate = ScopedAnnRelayGate::new();
+        for generation in 1..=3 {
+            let frame = build_parts_frame(&credential, 1, 0x30, generation);
+            let admit = decide_scoped_relay(&frame, 0xABCD, &gate, 1_000).expect("admitted");
+            assert!(admit.forward.is_some() && admit.ingest_locally);
+        }
+        assert_eq!(gate.occupancy_for_test(), (0, 1, 3));
+        let (frame, _) = build_owner_frame(1, 0x31, 1, 1_000_000);
+        assert!(decide_scoped_relay(&frame, 0xABCD, &gate, 1_000).is_some());
+        assert_eq!(gate.occupancy_for_test(), (1, 1, 3));
+        // A re-delivered parts envelope is a duplicate.
+        let frame = build_parts_frame(&credential, 1, 0x30, 2);
+        assert!(decide_scoped_relay(&frame, 0xABCD, &gate, 1_000).is_none());
     }
 
     #[test]

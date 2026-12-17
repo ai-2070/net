@@ -543,7 +543,7 @@ fn the_repair_client_backs_off_to_the_window_then_retries_slowly() {
         .housekeeping(at(61_000), &fold, &no_session, false)
         .wants
         .is_empty());
-    assert!(parts.inner.lock().repairs.is_empty());
+    assert!(parts.inner.lock().repair.repairs.is_empty());
 }
 
 fn era_of(parts: &CapabilityParts, origin: u64) -> u64 {
@@ -767,7 +767,7 @@ fn the_repair_client_builds_wants_only_for_revisions_that_are_due() {
         feed(&parts, 7, &refresh_part(&kp, &junk), at(0)).expect("admitted");
         origins.push(kp.entity_id().node_id());
     }
-    let built = |parts: &CapabilityParts| parts.inner.lock().revisions_wanted;
+    let built = |parts: &CapabilityParts| parts.inner.lock().repair.revisions_wanted;
 
     // Quiet: nothing is due.
     let pass = parts.housekeeping(at(100), &fold, &no_session, false);
@@ -1166,6 +1166,43 @@ fn the_tail_of_a_revision_whose_flow_stopped_is_asked_for_by_the_window() {
         "the tail asked for at {tail_at} ms, the window after the last arrival is {}",
         1_760 + window
     );
+}
+
+/// Slice 11: cleartext repair never touches another scope. A `Want` naming
+/// the org scope is answered with nothing at all — not even `NotHeld` — so
+/// the answer is the same whether or not such a stream exists; the same
+/// `Want` for an unknown public stream is a `NotHeld` (the control).
+#[test]
+fn a_cleartext_want_for_an_org_scope_is_never_answered() {
+    let parts = CapabilityParts::new();
+    let target = RevisionId {
+        origin: 42,
+        scope: net_wire::cap_part::SCOPE_ORG_OWNER,
+        era: era(),
+        revision: 0,
+    };
+    let want = Want::new(target, vec![PartRange::new(0, 63)]).expect("want");
+    let (served, pulls) = parts.serve(9, &want, at(1), &|_| true, &|_| true);
+    assert!(
+        matches!(served, Served::Nothing),
+        "an org-scope Want gets nothing"
+    );
+    assert!(pulls.is_empty(), "nor a fetch from any source");
+    let public = Want::new(
+        RevisionId {
+            scope: net_wire::cap_part::SCOPE_PUBLIC,
+            ..target
+        },
+        vec![PartRange::new(0, 63)],
+    )
+    .expect("want");
+    assert!(matches!(
+        parts.serve(9, &public, at(2), &|_| true, &no_session).0,
+        Served::NotHeld(_)
+    ));
+    let stats = parts.stats();
+    assert_eq!(stats.not_held_sent, 1, "only the public Want is NotHeld");
+    assert_eq!(stats.wants_received, 2);
 }
 
 /// Review after v0.48: a relay never sends a cached part past its own

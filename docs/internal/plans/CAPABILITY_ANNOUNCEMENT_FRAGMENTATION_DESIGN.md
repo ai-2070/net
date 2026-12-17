@@ -2,7 +2,7 @@
 
 ## Status
 
-**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases.** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
+**Design: refined option C, per owner direction 2026-12-14. Decisions taken 2026-12-14 (all as recommended). Slices 0–9 implemented 2026-12-14 (the transition release: parts on by default); slices 10 and 11 are later releases. Slice 11 designed and implemented 2026-12-16 (section "Slice 11: org-scoped announcements on parts"); the owner took decisions S11-1..S11-6 as recommended the same day.** Written 2026-12-14 against `ba881b936` (master). No code has changed yet. Implementation follows "The slices", in order, and each slice is marked done there as it lands.
 
 - **The problem.** DISC-01 of [`../misc/BUG_AUDIT_2026_11_14.md`](../misc/BUG_AUDIT_2026_11_14.md) was resolved the same day by refusing an announcement that does not fit one packet (`83e995dc7`, `a66f3b887`). The audit's repair direction offered "implement end-to-end announcement fragmentation" as the alternative. This note designs that alternative.
 - **History.** The first draft of this note (`1e08ff586`) compared three designs and recommended B, a signed head with a content-addressed body. The owner chose C, independently signed partitions, with the ten refinements below. They are requirements. This revision designs refined C. It keeps A and B as alternatives considered, with the reason each was not taken.
@@ -1122,12 +1122,467 @@ The mutations:
   - remove `0x0C00` emission and ingest;
   - remove the three legacy golden vectors;
   - remove `check_announcement_fits`, the `MAX_BLOB_HEAT_TAG_BYTES` trim, `relay_announcements` and `capability_parts`, which then has no "off".
-- **Slice 11 (decision 10):** org-scoped entries as scope ≠ 0 parts inside `0x0C04` envelopes. This removes the 6,144-byte `DescriptorTooLarge` drop (gap 3).
+- **Slice 11 (decision 10):** org-scoped entries as scope ≠ 0 parts inside `0x0C04` envelopes, removing the 6,144-byte `DescriptorTooLarge` drop (gap 3). Designed 2026-12-16: see "Slice 11: org-scoped announcements on parts" below.
 - **Unscheduled:** per-entry body compression, if slice 8 shows prose-heavy sets dominating.
+
+### Slice 11: org-scoped announcements on parts (decision 10)
+
+**Status: designed 2026-12-16 against `b26285528` (master, v0.48.0); implemented the same day on `announce-parts-org` (see "Done 2026-12-16" at the end of this section). The owner took decisions S11-1 to S11-6 as recommended on 2026-12-16, and the code implements them.** This section answers the questions slice 11 was left with: scope ids, packing, forwarding and caches, repair, the fold and ownership, the transition, the leaf, and the SDK surface. "Decisions taken (S11)" at the end records each choice and the alternatives not chosen. Line numbers below are at `d13b0ec3b` (the branch after the review of PR #1619).
+
+#### What is org-scoped today
+
+- **Two audiences, one subprotocol.** `0x0C04` (`SUBPROTOCOL_SCOPED_CAPABILITY_ANN`) carries `ScopedCapabilityAnnouncement` envelopes (`behavior/org_scoped_ann.rs`) inside an unsigned relay frame, `version = 1 ‖ hop_count ‖ envelope` (`behavior/org_scoped_relay.rs:54-103`).
+  - The envelope's cleartext framing is signed by the provider: provider, owner org, the provider's 156-byte membership certificate, audience handle, grant id, generation, expiry and nonce.
+  - The descriptor is sealed with XChaCha20-Poly1305 under the audience's discovery key, padded to 256-byte buckets, with the framing as associated data.
+  - **Owner audience:** ONE envelope per emission carries every owner-scoped service as an `nrpc:<svc>` tag (`owner_scoped_envelopes`, `mesh.rs:26064-26109`). It is sealed under the org-wide owner audience key that every adopted node of the org holds, and its grant id is the all-zero sentinel.
+  - **Granted audiences:** one envelope per active provider grant (`granted_envelopes`, `mesh.rs:26135-26237`). Ingest refuses any descriptor that is not exactly one tag naming the grant's capability (`descriptor_binds_grant_capability`, `org_scoped_ingest.rs:691-713`). A granted envelope never grows.
+- **Members store; every node forwards.**
+  - Every node runs `decide_scoped_relay` (`org_scoped_relay.rs:407-459`): the outer signature, the hop-0 binding, a coarse expiry check, and a dedup gate on `(provider, grant_id, handle, generation)`. It then forwards the frame opaque.
+  - A node holding the audience also opens the envelope (`ingest_scoped_announcement`, `mesh.rs:44891-45189`). It checks its own standing, the org, the handle, the provider's certificate and revocation floor, and the expiry clamped to the certificate, then opens the AEAD.
+  - It stores ONE record per `(audience scope, provider)` in the `ScopedDiscoveryState` (`org_scoped_store.rs`), which is structurally separate from the public fold. Owner-plane discovery (`owner_private_capability_providers`, the OLB routing registry) reads only that store.
+- **Gap 3, measured.**
+  - The envelope is capped at 6,144 bytes (`MAX_SCOPED_ANN_ENCODED_BYTES`). The fixed framing (391 bytes) and the AEAD tag (16) leave 5,737 bytes of plaintext, and 5,632 after bucket padding.
+  - A service costs its name plus about six bytes in the postcard descriptor, so the owner envelope stops at roughly 150 services with 30-character names.
+  - Over that, `owner_scoped_envelopes` logs `DescriptorTooLarge` and returns nothing. The whole owner set goes dark at every member, and the provider is not told.
+- **Gap 3b, found while designing, and worse than gap 3.**
+  - `ScopedDiscoveryState::ingest` refuses any record that declares more than `MAX_DECLARATIONS_PER_RECORD` = 64 capabilities (`org_scoped_store.rs:123`, `:1056`). The refusal is counted as `too_many_declarations` and nothing else.
+  - So an owner set of 65 services fits the envelope today. It is sent, forwarded and opened, and then refused by every member. The owner plane's real limit is 64 services, not 150.
+  - Removing gap 3 alone would change nothing observable, so slice 11 has to raise this bound for owner records (decision S11-2).
+
+Slice 11 is therefore about the **owner audience**. Granted envelopes stay as they are: one tag each, never near the cap.
+
+#### 1. Scope ids
+
+- **`scope = 1` is the owner audience** (`SCOPE_ORG_OWNER`, beside `SCOPE_PUBLIC = 0`, in `net_wire::cap_part`). It means the provider's owner audience, in the org its membership certificate names.
+  - It is a constant, so it is stable.
+  - A provider has one owner audience at a time: its certificate names exactly one org, and an org has one owner audience key. So within an origin it cannot collide.
+  - Scopes `2..=0xFFFF` stay reserved. A granted audience would need a scope per grant and a rule mapping grant ids onto scopes; nothing needs that while a granted descriptor is one tag (decision S11-4).
+- **Relays never see the scope.** The whole part is the envelope's sealed plaintext: header, scope, era, revision, part number, records and signature. A relay sees the same envelope framing it sees today, and nothing of the part.
+- **No splicing, and no replay into another scope.** These checks make a scope-1 part usable only as what it was signed for:
+  - **Signed scope:** the part's scope is in its signed bytes (§3: everything but `hop_count`), so it cannot be relabelled 0 or anything else.
+  - **Never bare:** on `0x0C05` a scope ≠ 0 part is refused before verification and never forwarded (native `CapabilityParts::in_bounds`, review of #1615). The leaf moves its own check before verification in this slice. A member that extracts a part it decrypted therefore cannot get it materialized in anyone's public view.
+  - **Bound to its envelope:** inside `0x0C04`, a part is taken only from an envelope that passed the full owner ingest authority above, only if its scope is exactly 1, and only if its `entity_id` is the envelope's provider. A public part wrapped into an envelope is refused by its scope. Another member's part re-wrapped by a provider is refused by its key.
+  - **Immovable:** a part cannot move between envelopes. The provider's outer signature covers the ciphertext, and the AEAD binds the ciphertext to the framing (provider, org, handle, grant id, generation, expiry).
+  - **Two forms that cannot be confused:** the envelope's version byte (2 for parts) is under the outer signature, and a parts envelope's associated data starts with the domain `net.cap.org-part.v1`. One form's ciphertext therefore does not open as the other. Legacy ingest refuses version 2, and the parts path refuses version 1.
+  - **Replays within the scope** are the receiver's business, exactly as for scope 0: per-part duplicates, the era fence and lower-era rule (§4), last-writer-wins by `(era, revision)` (§6), and the part's signed expiry.
+
+#### 2. Packing
+
+- **One part per envelope.**
+  - A parts envelope has the v1 layout with version byte 2. Its plaintext is one signed part, padded to a FIXED 1,280 bytes: five 256-byte buckets, since a part is at most 1,144 bytes (1,146 with the length prefix).
+  - Every parts envelope is therefore 391 + 1,280 + 16 = **1,687 bytes**, or 1,689 with the relay frame. That is well inside the 6,144-byte cap.
+  - The cap no longer limits the set: an owner set is as many envelopes as it has parts.
+- **Why a fixed size.** With bucket padding alone, every relay could tell a refresh (121 bytes, one bucket) from a full part (five buckets). With a fixed size a relay learns only the envelope COUNT, which is about what the legacy bucket count told it, and the timing, which re-announces already showed.
+- **Why not several parts per envelope.** The 5,632-byte plaintext budget holds four 1,146-byte parts, which would save three quarters of the envelope framing and outer signatures. But:
+  - a lost IP fragment would lose four parts;
+  - repair would resend four, because a member can resend only the provider's verbatim envelope and can never re-seal one;
+  - the envelope would still be far over one MTU.
+
+  This is decision S11-1.
+- **Not MTU-sized.**
+  - A 1,689-byte envelope rides IP fragmentation, as every `0x0C04` envelope already does (they reach 6 KB today).
+  - An MTU-sized parts envelope would need inner parts of about 735 bytes. That means an emitter part-size parameter and a second part-size profile.
+  - It is recorded as a later refinement under decision S11-1.
+- **The fixed size is the emitter's policy, not a wire rule.**
+  - On the wire, a parts envelope's plaintext is one part, length-prefixed and padded inside the AEAD to whole 256-byte buckets, up to the envelope's existing plaintext cap (5,632 padded bytes, so a part of at most 5,630 bytes).
+  - A receiver accepts any such size. The origin pads every envelope of a stream to one size: 1,280 bytes for today's format-`0x01` parts.
+  - This keeps a larger part format possible without a new envelope version (next bullet).
+- **Post-quantum part formats (the signature-agility plan, PR #1613, `CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`, CA-D1 and CA-D9).** That plan proposes a part format `0x02` with a signed `sig_alg`. A composite Ed25519 + ML-DSA-65 signature is about 3,373 bytes, and under its recommended CA-D1 (a) a public part grows to `MAX_EVENT_SIZE` (8,104 bytes).
+  - **Such a part cannot ride one envelope.** 8,104 bytes is over the 5,630-byte part cap, and over the whole 8,192-byte packet once the 391-byte framing is added. So a scoped stream's parts must stay at or under 5,630 bytes. A composite part of that size still carries about 2,200 bytes of payload after its ~3,431 bytes of header and signature.
+  - **What slice 11 commits to.** Nothing in its packing or scope binding assumes format `0x01`:
+    - the plaintext size is the emitter's choice within the cap;
+    - the binding checks read `scope` and `entity_id`, which format `0x02` keeps (shifted by one byte);
+    - the envelope's version byte and AAD domain name the envelope kind, not the part format.
+  - **What would change with format `0x02`:**
+    - the scoped emitter takes a part-size bound (5,630 bytes, not 8,104);
+    - the origin pads composite-part envelopes to the full 5,632 bytes;
+    - the receiver's `Part::decode` learns format `0x02`;
+    - the org stream key gains the format, as that plan does for public streams (CA-D3).
+  - **The envelope itself** carries its own Ed25519 outer signature and the provider's 156-byte certificate. Moving it to a composite signature is a new envelope version, which that plan leaves out of its scope.
+  - **Under CA-D1 (b)** (a signed root per revision), data parts stay at 1,144 bytes and fit as they do now. The ~3.5 KB root unit fits one envelope's 5,630-byte part budget.
+  - This is decision S11-6.
+
+#### 3. Forwarding, identities and caches
+
+- **Relays forward exactly as today.** `decide_scoped_relay` is unchanged: a parts envelope is outer-verified, hop-0 bound, expiry-filtered and deduplicated like any other, and forwarded opaque.
+- **Each parts envelope has its own relay identity.**
+  - The relay gate keys on `(provider, grant_id, handle, generation)`. For a parts envelope, `generation` is therefore a per-envelope identity: `max(previous + 1, unix_ms × 1,024)`, monotonic across restarts as long as the wall clock is.
+  - An envelope is sealed ONCE per part, and the same bytes go to every peer. Copies of one part then dedup at every relay, as copies of one legacy envelope do.
+  - Sealing once per peer instead would make each copy a fresh identity and multiply the flood by the fan-out.
+- **Old relays do not forward parts envelopes:** their decoder refuses envelope version 2.
+  - Parts cross upgraded relays only, so the v0.48 note's "upgrade relays first" applies.
+  - The legacy envelope still goes out while it fits (§6).
+- **What a non-member holds: nothing it can read, and nothing it can index.**
+  - It holds the relay gate's identities, as today.
+  - It cannot read part numbers, so it cannot cache envelopes by part or answer for them. It never holds plaintext.
+  - The public relay part cache never holds org parts: the org plane has its own receiver and its own cache.
+- **What a member holds:**
+  - the verbatim sealed envelopes it opened, indexed by `(origin, era, revision, part)` for the current era. This is the **org part cache**: 16 MiB, least recently used origin out. Sealed `Want`s are answered from it.
+  - the decrypted entries in its org receiver, which it is entitled to.
+
+  The origin keeps the sealed envelopes of its own current era.
+- **Late attachers.**
+  - The origin sends its whole org era, as verbatim sealed envelopes, to a session peer that has none of it. It keeps one mark per peer, exactly as for its public era (the `catch_up` fix in the review of #1615).
+  - Nodes do not replay other origins' org envelopes. A late member that hears a refresh repairs by sealed `Want`.
+- **Anti-entropy.**
+  - Consider a member whose every path to the origin runs through non-members, and which has no session to the origin. It has no one to repair from, because non-members cannot answer.
+  - The origin therefore re-floods its whole current org era every fourth keep-alive (about 10 minutes with the defaults). The re-flood is freshly sealed, so its new identities pass the relay gates. As landed after the review of PR #1619, the re-flood is a new era of the same set, freshly signed: the current era's parts expire one TTL after it started, before the re-flood is due.
+  - An owner set of 300 services is about 11 parts, so a re-flood costs about 19 KB per link.
+  - This is decision S11-3.
+
+#### 4. Repair for scope ≠ 0
+
+- **Cleartext repair never touches an org scope.** A node never sends a `0x0C06` `Want` or `NotHeld` that names scope ≠ 0. The public serve path answers one with nothing at all — no parts and no `NotHeld` — so the answer is the same whether or not the stream exists.
+- **Sealed repair.** A new `0x0C06` message, type `0x03`:
+
+  ```
+  SealedOrgRepair = 0x03 ‖ version 0x01 ‖ asker entity_id (32) ‖ issued_at (u64, unix s) ‖ nonce (24)
+                    ‖ ct_len (u16) ‖ ciphertext ‖ signature (64)
+  plaintext       = the asker's owner_cert (156) ‖ a Want or NotHeld in the 0x0C06 codec, padded to 256-byte buckets
+  AAD             = "net.cap.org-repair.v1" ‖ asker ‖ issued_at
+  signature       = Ed25519(asker, "net.cap.org-repair.v1" ‖ every byte before the signature)
+  ```
+
+  - It is sealed under the owner audience key.
+  - A non-member sees an opaque message of about 400 bytes from a session peer. It cannot open it, and drops it without answering, which looks the same as a member that holds nothing.
+  - The certificate rides inside the ciphertext, so a non-member cannot read the asker's certificate. It does learn that the asker holds the owner audience key, since only members send this message type (review of PR #1619, open item 3). The owner accepted this on 2026-12-16 as S11-5-class metadata (see S11-5 below).
+- **Who may ask:** a current member — a node holding the owner audience key AND a membership certificate of this org that is valid and not below its revocation floor. The server checks, in order:
+  1. the asker is the session peer (`from_node`): a sealed request is never relayed;
+  2. `issued_at` is within ±60 s;
+  3. the asker's serve budget;
+  4. the signature;
+  5. the AEAD, under the server's owner key;
+  6. the certificate: member = asker, org = the server's own, valid, at or above the floor;
+  7. the server's own standing (§9 of the ingest authority);
+  8. the inner message is a `Want` for scope 1, or a `NotHeld`.
+- **Who may answer:** the origin, from its own sealed era, and any member holding the envelopes, from its org part cache.
+  - The answer is the provider's verbatim sealed envelopes. They are already sealed to the audience and signed by the provider.
+  - They ride a **repair-answer frame** on `0x0C04`: relay frame version 2, `0x02 ‖ envelope`. It is unicast to the asker and never forwarded.
+  - The relay gate does not deduplicate it, because the asker's gate may still hold the identity of a copy whose part was lost afterwards.
+  - A member that holds none of what is asked answers a sealed `NotHeld`, under its own certificate.
+- **Budgets.**
+  - Serving: the public rate, 256 parts a second per asking peer, on a separate bucket. A refused or unanswerable request costs a token too.
+  - Opening answers: the asker opens them under a per-session budget of 2,000 parts a second (decision 12's rate), also on a separate bucket, charged before the outer signature is checked.
+  - At a member each parts envelope costs four checks: the outer signature (which every node, member or not, already checks for every envelope), the certificate's signature, the AEAD open, and the inner part's signature.
+- **The client** is §7's, with the same timing (quiet period, overdue pacing, back-off to the window, slow retry), over the org receiver. Its sources, in order:
+  1. the peers that delivered envelopes of the revision;
+  2. the peers that delivered envelopes of the era;
+  3. **session peers known to be members**: any provider whose owner envelope, legacy or parts, this node verified;
+  4. the origin, if it is a session peer.
+
+  A non-member deliverer stays silent, and the round times out and moves on.
+
+#### 5. The fold, ownership and retraction
+
+- **Org entries never meet the public fold.**
+  - They are received by a second `CapPartReceiver` (native profile, interest limited to `service`).
+  - They never reach the public receiver, `EntryStore`, union or fold, so no unscoped query can reach them. This keeps the scoped store's own design rule (`org_scoped_store.rs:4-26`).
+- **One record per provider, as today.**
+  - When a provider's org entries change, the member writes ONE owner record into the `ScopedDiscoveryState`: the same record a legacy envelope produces.
+  - The record carries scope `Owner { org, handle }`, the provider, the owner org, and the certificate generation of the latest verified envelope.
+  - Its descriptor names `nrpc:<id>` for every `service` entry held.
+  - Its expiry is the latest entry expiry, clamped to the certificate's `not_after`.
+  - It goes through the same publication gate, the same recheck and the same `state.ingest` as legacy ingest. The recheck covers the authority, the floors, and the provider's certificate generation against the current floor. The index, the change streams, the exact-expiry timer and OLB routing therefore see no difference.
+  - A refresh republishes the record with its extended expiry.
+- **Entry shape.**
+  - An org entry is kind `service`, with id = the service name and body exactly `{}`. That is all the owner descriptor carries today.
+  - Any other kind is outside the receiver's interest and skipped. A `service` entry with another body is refused, and drops what it supersedes.
+  - So a provider cannot smuggle other discovery state under the owner audience. This applies the granted plane's canonical-shape rule to owner records.
+- **Generation.**
+  - The record's generation is `2^63 | n`, where `n` is a counter kept by each member.
+  - It is above every legacy generation (an announce counter), so a legacy envelope can never supersede a parts record.
+  - After a provider's parts expire, its tombstone keeps legacy out until the tombstone horizon. Decision 11's rule, ignore the whole-set form while parts are live, falls out of the store's own rollback protection. It is also checked explicitly (§6).
+- **No `node` entry, and no completeness gate.**
+  - The public stream's eligibility floor exists because negated predicates read absent entries as false.
+  - Owner-plane discovery is positive only ("who serves capability X"). A provider whose set is half arrived is a provider with fewer known private services (rule 8), so a record is published as soon as one entry lands.
+  - Membership is proven per envelope by the inline certificate, as today. The public `node` entry and its ownership projection play no part.
+- **Revocation and membership change:**
+  - **A provider floored below its certificate:**
+    - Its new envelopes fail ingest (`MembershipRevoked`).
+    - Its record is hidden at once by the store's query-time currentness and invalidated by `note_floors_raised` (existing).
+    - At the next housekeeping the org plane forgets its stream, entries and cached envelopes (counted `org_streams_retracted`), so nothing is republished.
+  - **This node floored:** ingest refuses everything (`LocalMembershipRevoked`), servers refuse its sealed `Want`s, and it stops answering others'.
+  - **An expired certificate:** every record already expires with it.
+  - **A provider moving orgs:** its new envelopes name another org and are refused (`NotForThisOwner`). The old record expires, or goes at once if the org floors the provider.
+  - **An owner-audience rotation** (a new authority): the origin starts a new org era, because the era fence is owner org ‖ audience handle ‖ certificate. Members without the new key cannot open it, and their entries expire.
+  - **A provider that stops serving every owner-scoped service:** its org emitter withdraws and members' records expire, as with legacy today. (An empty era would have a part count of 0, which the codec allows but nothing has exercised.)
+
+#### 6. Transition (decision 11)
+
+- **Emission.**
+  - Parts on (the default): an owner set goes out as org parts, AND as the legacy v1 envelope while that still seals within the 6,144-byte cap.
+  - Parts go first, so an upgraded member ignores the legacy copy behind them.
+  - Over the cap, no legacy envelope is sent and `org_legacy_suppressed` counts it. The set is carried by parts, so this is no longer a silent drop.
+  - Parts off: legacy only, unchanged.
+- **An upgraded member** does not apply a legacy envelope from a provider whose org parts it has verified, until the latest expiry those parts carried (counted `org_legacy_ignored`). It still forwards it. With the generation rule of §5, the two forms share one record slot and can never both count.
+- **An old member** reads only the legacy envelope:
+  - small sets are seen as today;
+  - sets over the cap stay invisible, as today, so this is no regression;
+  - sets of 65–150 services were already refused by gap 3b.
+
+#### 7. Leaf, browser and ESP32
+
+- Leaves hold no org credentials (no adoption, no owner audience key) and do not implement `0x0C04`; the leaf's dispatch lists it as known and unhandled. They skip org-scoped parts entirely.
+- The one change: a bare scope ≠ 0 part on `0x0C05` is now refused before its signature is checked. Today it is verified, then ignored.
+
+#### 8. SDK, bindings and diagnostics
+
+- **No API change.** Owner-private discovery returns the same rows, now for sets past 64 services. That covers `MeshNode::owner_private_capability_providers`, the SDK and binding surfaces over it, and OLB routing.
+- **`CapabilityPartStats` gains org counters.** No binding exposes the struct, so this is Rust only.
+  - Emission and suppression: `org_parts_signed`, `org_eras_started`, `org_envelopes_sent`, `org_legacy_suppressed`.
+  - Receive: `org_envelopes_received`, `org_parts_accepted`, `org_parts_refused`, `org_open_refused`, `org_over_verify_budget`, `org_legacy_ignored`.
+  - Records and retraction: `org_records_published`, `org_streams_retracted`.
+  - Repair: `org_wants_sent`, `org_wants_received`, `org_wants_refused`, `org_parts_served`, `org_not_held_sent`, `org_not_held_received`.
+  - The cache gauge: `org_cache_bytes`.
+- **`docs/SUBPROTOCOLS.md`** documents `0x0C04` (both envelope versions and both frame versions) and the sealed `0x0C06` message.
+
+#### The steps
+
+1. **Wire** (`net-mesh-wire`): `PartEmitter` takes a scope. The default stays 0, so the core's public emitter and the leaf are unchanged. Add `SCOPE_PUBLIC` and `SCOPE_ORG_OWNER`.
+2. **Envelope and sealed repair** (`org_scoped_ann.rs`, new `org_scoped_parts.rs`): the version-2 parts envelope (fixed padding, domain-separated AAD), the repair-answer frame, and `SealedOrgRepair`.
+3. **Store:** the owner-record declaration bound (decision S11-2), and a crate-only constructor for an owner record derived from parts.
+4. **The org plane** (`capability_parts_org.rs`, a child of `capability_parts`):
+   - the origin's org emitter: sealing at the send boundary under the authority the send seqlock validated, per-peer marks, dual emission and re-flood;
+   - member ingest: the org view, record publication, legacy ignore and retraction;
+   - the sealed repair client and server.
+5. **Leaf:** the bare scope ≠ 0 refusal, before verification.
+6. **Integration binary** `tests/capability_org_parts.rs`: real UDP, P — R — C with a shared owner audience. It is pinned in `ci.yml` with named witnesses and `retries = 0`. `SUBPROTOCOLS.md` is updated in the same step.
+
+#### Witnesses
+
+Named, each confirmed RED by mutation and recorded here when it lands:
+
+- `a_non_member_relay_forwards_but_never_learns_entries`: R forwards every envelope but stores nothing. It holds no org stream, part or cache entry, and no service name appears anywhere in its state.
+- `a_non_member_cannot_obtain_an_org_part_by_want`: a non-member session peer of a member asks twice, once with a cleartext `Want` and once with a sealed one under a foreign key and certificate. It receives nothing at all: no part, no envelope, no `NotHeld`.
+- `a_spliced_or_replayed_org_part_is_refused`: each of these is refused, and nothing is stored:
+  - a public part sealed into an envelope;
+  - another provider's part re-wrapped;
+  - a parts envelope relabelled as legacy, and a legacy one relabelled as parts;
+  - an older era replayed.
+- `an_org_set_over_one_envelope_lands_complete_at_a_member`: 300 owner-scoped services, about twice the legacy cap, reach a member two hops away, and every one is discoverable. The provider counts the legacy copy as suppressed.
+- `a_lost_org_part_is_repaired_by_one_sealed_want`: one envelope is lost on the link. Exactly one sealed `Want` names it, one envelope is served, and the set completes.
+- `legacy_and_parts_forms_of_one_set_do_not_double_count`: a small set is sent both ways. There is one record, the parts one, and the legacy copy is counted as ignored.
+- `revocation_retracts_an_org_set`: a floor is raised for the provider. Discovery returns nothing for it at once, and its org stream is forgotten.
+- **Units:**
+  - the scoped emitter;
+  - the envelope versions and the fixed size;
+  - sealed repair: a non-member, a foreign org, a floored certificate, a relayed request, a stale `issued_at`, tampering;
+  - the declaration bounds;
+  - the public serve path staying silent on scope ≠ 0;
+  - the leaf's refusal.
+
+#### Decisions taken (S11)
+
+The owner took each decision as recommended on 2026-12-16. The implementation on `announce-parts-org` follows them.
+
+- **S11-1. Parts per envelope, and envelope size.**
+  - *Chosen:* one part per envelope. Every envelope of a stream is padded to one size: 1,687 bytes for format-`0x01` parts, IP-fragmented like every `0x0C04` envelope today. The size is the origin's policy within the envelope cap, not a wire rule (see S11-6).
+  - *Not chosen:* four parts per envelope: fewer signatures, but coarser loss and repair.
+  - *Not chosen:* MTU-sized envelopes with inner parts of about 735 bytes. This needs an emitter part-size parameter, and is worth doing if org sets grow large.
+- **S11-2. The owner record's declaration bound.** Today it is 64 for every record (gap 3b).
+  - *Chosen:* 1,024 for owner records, keeping 64 for granted ones (whose descriptor is one tag).
+  - The owner partition holds at most 1,024 rows. The node-wide worst case therefore rises from 524,288 index associations (8,192 rows × 64) to about 1.5 million (1,024 × 1,024 + 7,168 × 64). Only an org insider minting a thousand providers can reach it.
+  - Members refuse a provider with more than 1,024 owner-scoped services whole, as they refuse one with more than 64 today. The provider logs it and counts `org_set_over_record_cap`.
+  - *Not chosen:* a node-wide association budget instead of a per-record bound.
+- **S11-3. Anti-entropy for members behind non-member relays.**
+  - *Chosen:* the origin re-floods its org era every fourth keep-alive (about 10 minutes).
+  - *Not chosen:* nothing. Such a member then stays incomplete until the origin's next era (a compaction or a restart).
+  - *Not chosen:* non-member relays serve envelopes by a deterministic `(era, revision, part)` identity. That exposes the numbering in clear, and puts an org-envelope cache on every relay.
+- **S11-4. Granted audiences stay on legacy envelopes.**
+  - *Chosen:* yes. A granted descriptor is one tag by rule, and scopes `2..` stay reserved.
+  - Revisit only if granted descriptors grow.
+- **S11-5. The metadata relays keep seeing.** Parts envelopes keep the legacy cleartext framing (provider, owner org, certificate, handle, the zero grant sentinel) and add an envelope count per change.
+  - *Chosen:* accept it, as already documented for legacy envelopes (`org_scoped_relay.rs:13-38`).
+  - Hiding the count would need constant-rate cover traffic.
+  - **Also accepted (2026-12-16, open item 3 of the review of PR #1619): a sealed repair shows that its sender is a member.** Only members send `0x0C06` type `0x03`, so a session peer that cannot open one still learns from its type and size that the sender holds the owner audience key. That is metadata of the same class as the framing above: it reveals standing, never content (the certificate, the `Want` and the stream it names stay sealed). It reaches only a direct session peer, because a sealed repair is never relayed. Hiding it would need cover traffic of the same type and size.
+  - *Not chosen:* cover traffic for the sealed repair.
+- **S11-6. Scoped part size under a post-quantum part format** (this is CA-D9 of `CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`, PR #1613).
+  - Slice 11 bounds a scoped part by the envelope: at most 5,630 bytes, padded inside the AEAD to a size the origin chooses per stream.
+  - If CA-D1 (a) is chosen in the post-quantum plans, composite scoped parts are capped at 5,630 bytes rather than the 8,104 bytes public composite parts get, leaving about 2,200 bytes of payload each.
+  - *Chosen:* accept that bound for scoped streams, which are small by nature (gap 3 was about 150 services).
+  - *Not chosen:* shrink `SCOPED_ANN_TRANSPORT_RESERVE` (2,048 bytes today, against about 90 bytes of real header, tag and framing) to admit parts of about 7,400 bytes. That changes the cap old nodes enforce, so it is a coordinated wire change.
+  - Either way, a composite signature on the envelope itself is a new envelope version, outside both plans.
+  - Slice 11 allocates no new subprotocol id. It reuses `0x0C04` and `0x0C06`, and leaves `0x0C07` and `0x0A04` to the plans that propose them.
+
+#### Reconciling the earlier notes with the code
+
+- **Bare scope ≠ 0 parts.** Slice 4 says they are "received and forwarded but are slice 11's". The review of #1615 changed that, and the code agrees with the review:
+  - `CapabilityParts::in_bounds` refuses a part of any scope but 0 before verification and does not forward it (`parts_out_of_bounds`);
+  - so `apply_events`'s scope-0 filter can never see another scope.
+
+  Slice 11 keeps that rule: org parts never travel bare.
+- **The leaf** ignores a scope ≠ 0 part after verifying it (`cap_parts.rs:814`, `scopes_ignored`). Slice 11 moves the check before verification.
+
+#### Done 2026-12-16 (as landed)
+
+Commits on `announce-parts-org`, after the design (`3ae0386dd`, amended for the post-quantum interaction in `07e131f73`):
+
+- `dedb818f8` `feat(discovery): capability parts slice 11 — a part emitter for any scope`
+- `e4ff4f8e0` `feat(discovery): capability parts slice 11 — the parts envelope and sealed org repair`
+- `0bb879970` `feat(discovery): capability parts slice 11 — an owner record may declare up to 1,024 capabilities`
+- `234a5f371` `feat(discovery): capability parts slice 11 — the org plane: owner sets on sealed parts`
+- `fb40354f1` `test(discovery): capability parts slice 11 — org-scoped parts over real UDP, pinned in CI`
+- `1bea1f971` `feat(leaf): capability parts slice 11 — a bare org-scope part is ignored before verification`
+- `7e8fc48c5` `docs(plans): capability parts slice 11 — as landed, with the witnesses' mutations` (this record)
+- `e943632fe` `fix(discovery): capability parts slice 11 — pre-push: a Sealer alias and a resolvable doc link`
+
+As landed, with decisions S11-1 to S11-6 as the owner took them (as recommended, 2026-12-16) and the deviations:
+
+- **Wire.** `PartEmitter::for_scope` signs its scope into every header and derives entry keys under it. `PartEmitter::new` is still the public emitter, so the core's public stream and the leaf are unchanged. `net_wire::cap_part` gains `SCOPE_PUBLIC` and `SCOPE_ORG_OWNER`.
+- **Envelope** (`org_scoped_ann.rs`).
+  - Version 2, `build_owner_part`, `is_parts()`, and `scoped_ann_associated_data_for(version, …)`.
+  - The fixed size is the origin's policy (`ORG_PART_PADDED_BYTES` = 1,280). A receiver accepts any whole-bucket size up to `MAX_ORG_PART_BYTES` (5,630). The bucket-count check of `unpad` is waived for version 2 only; the all-zero tail check stays.
+  - Version-1 encoding and both golden vectors are unchanged.
+  - The one pre-existing witness that used version 2 as its "unknown version" now uses 3.
+- **`behavior::org_scoped_parts`** holds `check_org_part`, the repair-answer frame and `SealedOrgRepair` (parse → `check_binding` → `open`). It is pure, and is unit-witnessed on its own.
+- **Store.** `MAX_OWNER_DECLARATIONS_PER_RECORD` = 1,024 for owner records; grant records keep 64. `VerifiedScopedCapability::owner_record_from_parts` is crate-only.
+- **The org plane** (`src/adapter/net/capability_parts_org.rs`, `mesh::capability_parts::org`).
+  - **Separate state.** `OrgParts` holds its own `CapPartReceiver` (native profile, interest `service` only), `RepairClient`, views, org part cache (16 MiB), verify and serve buckets, `speaks` map and known members. It also holds the origin's `OrgEmitter`, which keeps one sealed envelope per part of the current era, keyed `(era, revision, part, refresh expiry)`, and one mark per peer.
+  - **Repair client reuse.** The public repair client was extracted into `RepairClient` (`note_taken`, `note_not_held`, `prune`, `plan(receiver, now, has_session, extra_sources, forget)`) and is reused unchanged in timing. The public plane passes no extra sources and its dedup's `forget`. The org plane passes the session peers known to be members, and no `forget`: its part numbers are sealed, so there is no pre-open dedup to forget.
+  - **Sealing at the send boundary.** `sync_org_parts` runs beside `sync_own_parts` in `announcement_bytes_for_send_probed`'s validated branch. It seals under `cached.scoped_authority` and `cached.public.owner_cert`, which that seqlock just validated. It withdraws the org era when the emission has no owner-scoped service, authority or certificate; a certificate-invalidating rebuild clears `owner_scoped`.
+  - **What the emission records.** `LocalCapabilityEmission` gains `owner_scoped`, and `scoped_authority` is now set whenever an owner-scoped service is registered under an authority, not only when the legacy envelope sealed. The send-time authority check therefore also covers parts.
+  - **Relay identity:** `max(previous + 1, unix_ms × 1,024)` per sealed envelope.
+- **Send order.** `send_emission_to` sends public parts, then org envelopes, then the whole-set copy, then legacy scoped envelopes.
+  - Broadcast and the session push compute each peer's org envelopes with `OrgParts::own_for` (per-peer marks).
+  - The re-flood (S11-3) drops the seals and the marks every fourth refresh, so the next broadcast re-seals and resends the whole era. (Superseded by the review of PR #1619: the re-flood starts a new era.)
+- **Receive** (`0x0C04` arm).
+  - A repair-answer frame goes to `handle_org_part_answer`: open budget, then `from_bytes`, then ingest, never forwarded.
+  - A relay frame goes through `decide_scoped_relay` as before, then:
+    - a parts envelope goes to `ingest_org_part_envelope`: the owner ingest authority, `check_org_part`, then the org receiver;
+    - a legacy owner envelope from a provider whose org parts verified is counted `org_legacy_ignored` and not applied;
+    - anything else is legacy ingest.
+  - `ingest_scoped_announcement` itself refuses a parts envelope (defence in depth for its test seams; no witness drives it).
+- **Records.** Records are built in the org housekeeping pass (run at the start of every capability-parts tick) from the receiver's held entries: `service` kind, body exactly `{}`. A record with no such entry is published empty, expiring a second later, which retracts its declarations. Each record goes through `publication.commit` after rechecking the authority's org and handle, the provider's floor and this node's own standing.
+- **Repair** (`0x0C06` type `0x03`, `handle_org_repair`). Binding, freshness, then the serve budget, then authority and own standing, then `open`, then serve. Answers are repair-answer frames, or a sealed `NotHeld`. Every refusal is silent.
+- **Deviation: known members come from parts envelopes only.** The design (§4) also named legacy envelopes as a source. The legacy ingest path is a static function shared with its test seams, and adding a side effect there was left out; a member that publishes only legacy envelopes is still reached as a deliverer or as the origin.
+- **Leaf.** A bare scope ≠ 0 part is ignored before the dedup, the budget and the signature (`PartsStore::note_scope_ignored`).
+- **Diagnostics.** `CapabilityPartStats` gains:
+  - emission: `org_parts_signed`, `org_eras_started`, `org_envelopes_sent`, `org_legacy_suppressed`, `org_set_over_record_cap`, `org_refloods`;
+  - receive: `org_envelopes_received`, `org_parts_accepted`, `org_parts_refused`, `org_open_refused`, `org_over_verify_budget`, `org_legacy_ignored`;
+  - records: `org_records_published`, `org_streams_retracted`;
+  - repair: `org_wants_sent`, `org_wants_received`, `org_wants_refused`, `org_parts_served`, `org_not_held_sent`, `org_not_held_received`, `org_repair_answers_received`;
+  - the cache gauge: `org_cache_bytes`.
+
+  `MeshNode` gains `org_capability_entry_count(origin)` and the fixtures seams `holds_org_capability_stream_for_test`, `org_capability_stream_era_for_test`, `drop_org_part_send_for_test(index)` and `ignore_org_capability_parts_for_test`.
+- **Docs.** `SUBPROTOCOLS.md` gains a `0x0C04` row and note: both envelope versions, both frame versions, and the sealed `0x0C06` message.
+- **CI.**
+  - A new step, `Org-scoped capability parts`, on the `cortex tool fixtures` graph: `--retries 0`, `--min 7`, four witnesses pinned by name.
+  - `.config/nextest.toml` gives `retries = 0` to the binary, `behavior::org_scoped_parts::` and `behavior::org_scoped_ann::`.
+  - The leaf native floor rises 531 → 532.
+  - The org plane's units live under `mesh::capability_parts::`, which already has its `retries = 0` override.
+  - No `ci.yml` minimum-count floor covers the modules that gained witnesses here (`capability_entry::` is untouched).
+- **Witnesses, and the mutations that turn them RED.** Each mutation was applied, the named witness failed, and the change was reverted.
+  - **Wire:** `mesh::capability_parts::emit::tests::an_org_scoped_emitter_signs_its_scope_into_every_part` — the signed header's scope back to 0.
+  - **Envelope:** `org_scoped_ann::tests::a_parts_envelope_and_a_descriptor_envelope_cannot_be_confused` — the AAD domain removed; the strict bucket-count unpad applied to parts. `…::every_parts_envelope_of_a_stream_is_the_same_size` — the fixed padding ignored.
+  - **Binding and sealed repair:**
+    - `org_scoped_parts::tests::a_decrypted_part_must_be_its_providers_owner_stream_part` — the scope check removed; the provider check removed.
+    - `…::a_sealed_repair_opens_only_for_a_current_member_asking_directly` — the session binding removed; the floor check removed; the certificate-member check removed.
+  - **Store:** `org_scoped_store::tests::an_owner_record_may_declare_up_to_the_owner_bound_and_a_grant_record_stays_at_64` — the owner bound back to 64.
+  - **Org plane:**
+    - `mesh::capability_parts::tests::a_cleartext_want_for_an_org_scope_is_never_answered` — the public serve path's scope check removed.
+    - `mesh::capability_parts::org::tests::the_org_emitter_seals_each_part_once_and_refloods_every_fourth_keep_alive` — the re-flood off.
+    - `…::a_floored_provider_is_forgotten_at_the_next_housekeeping` — retraction off.
+    - `…::a_member_serves_the_envelopes_it_opened_and_nothing_for_another_scope` — the org serve path's scope check removed.
+  - **Leaf:** `node::parts_tests::a_bare_org_scope_part_is_ignored_before_verifying` — the early refusal removed (the part is then verified and refused instead).
+  - **Integration** (`tests/capability_org_parts.rs`, real UDP):
+    - `legacy_and_parts_forms_of_one_set_do_not_double_count` — legacy-ignore off.
+    - `a_spliced_or_replayed_org_part_is_refused` — the part-to-envelope binding bypassed (the decrypted bytes taken as a part unchecked).
+    - `a_lost_org_part_is_repaired_by_one_sealed_want` — the org repair client off.
+    - `a_non_member_cannot_obtain_an_org_part_by_want` — the public serve path's scope check removed (C then answers the cleartext org `Want` with `NotHeld`).
+    - `revocation_retracts_an_org_set` — retraction off (the record is still hidden by query-time currentness, but the stream is kept).
+    - `an_org_set_over_one_envelope_lands_complete_at_a_member` and `a_non_member_relay_forwards_but_never_learns_entries` — org emission off (with the legacy envelope over its cap, nothing reaches C).
+  - **Not mutated separately:** the relay witness's absence assertions (no entry, view, cached envelope or record at R). No code path writes org state before the owner ingest authority opens an envelope, so no single-line mutation produces such state; the witness guards against one being added. The review of PR #1619 re-checked every writer and found none either (the verify and serve buckets written before an open are keyed by session peer, not origin); the seam now also covers the legacy-ignore mark and the known members.
+- **Not run on this host:** `#[cfg(unix)]` code, the leaf's headless-Chromium wasm runner (the wasm target was clippy-checked), the binding jobs (no binding surface changed), and the full workspace test suite. Run instead: the affected unit families on CI's unit feature set, the integration binary on CI's `cortex tool fixtures` graph, the leaf native suite (532), and the AGENTS.md pre-push checklist.
+
+#### Review of PR #1619 (2026-12-16)
+
+An independent review of the branch at `05c5a37be`. Fixes, one commit each (`fix(discovery): capability parts slice 11 review — …`), each with a witness confirmed RED before the fix:
+
+- **The re-flood carried expired parts** (`803c96304`). S11-3's re-flood re-sealed the current era's parts. A part carries the expiry it was signed with, one TTL (300 s) after the era started, and the fourth keep-alive comes about 600 s in. So every re-flooded data part was already expired: relays dropped the envelopes at their coarse expiry check (`decide_scoped_relay`), and members refused the parts (`CapPartReceiver`'s expiry check, before anything else). A member that missed parts and had no one to repair from, the case S11-3 exists for, never completed. **Deviation:** the fourth keep-alive now starts a new era of the same set, signed and sealed afresh (`OrgParts::sync_own`). A member holding the era keeps its entries in place as the new era's parts land (decision 3); one that missed parts takes them. The cadence and the bytes on the links are unchanged; the origin signs the era's parts again, and `org_eras_started` counts each re-flood. Witness: `mesh::capability_parts::org::tests::a_reflood_carries_parts_a_member_that_missed_the_era_can_still_take`. Mutation: the re-flood re-seals the current era (the code as reviewed); the member then takes 0 of 200 services. The existing re-flood witness now expects an era.
+- **A retracted provider stayed a repair source** (`d13b0ec3b`). Retraction forgot a floored or lapsed provider's stream, view, cache and legacy-ignore mark, but kept it in `known_members`. For up to ten minutes it was still asked sealed `Want`s for other origins whenever it was a session peer. It still holds the audience key until it rotates, so it learned what this member lacked, and it answers nothing (its own standing check), so each round stalled on it until the timeout. Retraction now removes it from the known members. The `holds_origin` seam also covers the legacy-ignore mark and the known members. Witness: `mesh::capability_parts::org::tests::a_floored_provider_is_forgotten_at_the_next_housekeeping`. Mutation: the `known_members` removal dropped.
+- **Docs.** The line references in this section moved to `d13b0ec3b`. `SUBPROTOCOLS.md` says "at or above its floor", as the code checks. §4 no longer claims that a non-member does not learn the asker is a member (open item 3).
+
+Checked and found sound:
+- **No org state before an open.** Every writer runs after `verify_scoped_ingest` and `check_org_part`.
+- **Binding and domains.** The part-to-envelope binding covers scope, provider and origin. The two envelope AAD forms and the repair AAD cannot collide: the v1 and v2 forms differ in length, and the two domain strings are prefix-free.
+- **Sealed repair.** The repair checks match §4.
+- **Public repair client.** It is unchanged. The diff only extracts it; the public plane passes no extra sources and its own `dedup.forget`.
+- **Leaf.** The only change is the check's order and its counter. A bare org part at hop 0 from a peer that is not its origin now counts `scopes_ignored`, not `CapabilityPartRefused`.
+
+Mutations run by the review, each turning its witness RED and then reverted:
+- the sealed repair's `issued_at` window off fails `org_scoped_parts::tests::a_sealed_repair_opens_only_for_a_current_member_asking_directly`;
+- the public serve path's scope check off fails `mesh::capability_parts::tests::a_cleartext_want_for_an_org_scope_is_never_answered`.
+
+**Open items, decided by the owner on 2026-12-16:**
+
+1. **Late attachers and repair between one TTL and the next new era** (Medium; shared with the public plane). **Decided A: re-sign the era's parts with a fresh expiry at each keep-alive. Pending the shared mechanism; not implemented on this branch yet.** The rejected alternative was a re-flood once per TTL. The same expiry applies outside the re-flood. From 300 s after an era starts, nothing sent from that era can be used:
+   - the origin's session push to a new peer (`own_for`);
+   - a sealed `Want` answered by the origin or from a member's cache;
+   - in the public plane (slice 5), a late attacher's catch-up and relay-cache replay.
+
+   Every receiver refuses those parts as expired. This lasts until a new era: in the org plane the next re-flood, at most about 5 minutes later with the fix above; in the public plane the next compaction or restart. Public sets that fit one packet are covered by the whole-set copy. The options both change a decided design:
+   - re-sign the era's parts at each refresh (a wire emitter change, plus re-sealing at the origin);
+   - a re-flood cadence no longer than the TTL (twice S11-3's cost).
+
+   Not fixed: it is pre-existing in the public plane, and each fix changes S11-3 or the wire emitter.
+
+   **Status.** The same expiry bug is being fixed in the public plane on master (branch `parts-expiry-catchup`), which builds the re-sign mechanism in the shared emitter and serve code so that the org plane can adopt it. PR #1619 adopts that mechanism in a later round, after it lands; until then the org plane keeps the behaviour above (the re-flood at most about 5 minutes later is the bound).
+2. **Relay-gate capacity** (Medium). **Decided B: a per-provider share for parts envelopes, implemented in `e9b667928`** (witnesses `f5e1051a2`; see "Parts envelopes in the relay gate: a share per provider" below). The rejected alternative was raising the gate's caps. Every parts envelope is its own identity in `ScopedAnnRelayGate`. The gate holds 8,192 identities, 1,024 per ingress peer, for 600 s, and it is fail-closed: a refused identity is neither forwarded nor ingested locally. A provider costs about N + 4 identities per 600 s, where N is its parts per era (re-flooded every ~600 s) and 4 is its refreshes. Before slice 11 it cost about 4 legacy envelopes.
+   - With 300 services (11 parts) that is about 15 identities; with 1,024 services (about 41 parts), about 45.
+   - So about 68 providers of 300 services, or about 22 of 1,024, behind one ingress link fill that link's share. The same share held about 250 providers before.
+   - Past that, every scoped envelope from that peer is dropped until the horizon: parts, legacy and granted, of any provider.
+
+   Options: raise the gate's caps (about 100 bytes per identity), or give parts envelopes a per-provider share. This is outside S11-1 to S11-6, so it is the owner's call.
+3. **The sealed repair shows that its sender is a member** (Low). **Decided A: accept it**, documented beside S11-5 in "Decisions taken (S11)". Documentation only; no code change. Only members send `0x0C06` type `0x03`. A session peer that cannot open the message still learns from its type and size that the sender holds the owner audience key. Whether to accept this as S11-5-class metadata, or to add cover traffic, was the owner's call.
+
+**Low, noted, not fixed:**
+- `views` is never pruned. It is bounded by the org's membership.
+- A dirty origin is consumed even when `publish_org_record` returns early (a poisoned revocation store). Its record is republished at the next refresh, within one keep-alive.
+- The org server charges one serve token per request plus one per envelope; the client's mirror charges one per part. A round asking for 256 parts therefore gets 255. An owner set never reaches that: it is at most about 41 parts.
+- `org_set_over_record_cap` counts every sync, not every set.
+- Two checks have no witness that fails when they are removed: the server's own-standing check in `handle_org_repair`, and the open budget charged before the outer signature in `handle_org_part_answer`.
+
+#### Parts envelopes in the relay gate: a share per provider (decision 2B, as landed)
+
+The owner's decision on open item 2 of the review of PR #1619 (2026-12-16): give parts envelopes a per-provider share, not larger gate caps. Implemented in `e9b667928` (`behavior::org_scoped_relay`, and the mesh's release dispatch), with a rustdoc fix in `2e35e3981`; witnesses in `f5e1051a2`. No wire change.
+
+- **What stays.** Every parts envelope is still its own relay identity, `(provider, grant_id, handle, generation)`, deduplicated globally across ingress peers, with the §8 shorter-path rule, the local 600 s horizon and the §24 release. Old relays charge it as before.
+- **What changes is the cost.** `decide_scoped_relay` reads the envelope version from the cleartext framing. A version-2 envelope goes to `ScopedAnnRelayGate::admit_part`:
+  - **One gate slot per provider.** A provider's parts identities share one slot of the gate, keyed by `(provider, grant_id, audience_handle)`. The slot is charged like a legacy identity: to the ingress peer that delivered the share's first identity (1,024 per peer) and to the global cap (8,192). It returns when the share's last identity passes its horizon or is released.
+  - **A per-provider bound.** A share holds at most `MAX_PART_IDENTITIES_PER_PROVIDER` = 256 identities. Sizing (S11-2 and S11-1): the largest owner set a record may declare, 1,024 services, is 52 parts at one part per envelope (with the 43-byte names the witnesses use). Within one horizon a provider sends at most about two eras of it (the re-flood comes every ~600 s) and a keep-alive refresh per 150 s: 107 identities, measured from the real emitter by the first witness below. 256 leaves room for revisions. A provider past its bound is refused alone; its members repair by sealed `Want`, or take the next re-flood.
+  - **A memory bound for the parts side.** At most `MAX_PART_IDENTITIES` = 131,072 parts identities in all and `MAX_PART_IDENTITIES_PER_PEER` = 16,384 per delivering peer (an eighth, as for slots). About 8 MiB at the cap by generous per-entry accounting, against about 1 MiB for the slot side.
+- **Only cleartext S11-5 already exposes.** The share key is three fields of the relay identity, and "is parts" is the version byte. A non-member relay needs nothing it could not read before, and nothing new goes on the wire.
+- **Capacity.** One ingress link now carries about 150 providers of 1,024 services (16,384 / 107, the parts budget binding), or up to its 1,024 slots of providers with smaller sets. Before: about 22 and 68. Heavy parts traffic takes one slot per provider, so legacy and granted envelopes keep the rest of the link's share.
+- **What an attacker gets.** The outer signature binds each envelope to its provider, so no one can spend another provider's share. Minting providers, as an outsider or an org insider, costs one slot per provider, so it hits the same per-peer and global caps as minting legacy identities, fail-closed as before. Flooding parts through minted providers fills that peer's parts budget (64 providers of 256) and leaves its legacy slots and every other peer alone. At most 131,072 parts identities are held in all.
+- **The sweep** now runs at most once per second. Deadlines are whole seconds, so a second sweep in the same second removes nothing; this keeps the per-admission cost flat with the larger parts side.
+- **Release.** A retryable refusal of a parts envelope (a poisoned revocation store) releases it from its share (`release_part`); the mesh dispatches on the envelope version.
+
+Witnesses. Each was run against each mutation below, and the named witness failed; each mutation was then reverted.
+
+- `mesh::capability_parts::org::tests::a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope` — the real emitter's identities for 1,024 services across one horizon (an era, three keep-alives, the re-flood's era: 107), for 100 providers on one link: all 10,700 forwarded. Its control runs the same traffic through `admit` (a slot per identity) and forwards fewer. Mutations: `admit_part` delegating to `admit` (the gate before 2B); every parts identity also charged to `per_peer`.
+- `behavior::org_scoped_relay::tests::legacy_and_granted_envelopes_pass_while_parts_traffic_is_heavy` — 153 full sets fill one link's parts budget; the link's other 871 slots still take legacy and granted envelopes. Mutations: the same two.
+- `…::one_provider_over_its_share_is_bounded_without_affecting_others` — a provider offering 32,768 identities holds 256; 100 full sets on the same link pass whole. Mutation: the per-provider bound removed.
+- `…::an_insider_minting_providers_still_hits_the_gates_overall_caps` — one peer minting 2,048 providers holds 1,024 and its legacy envelopes are then refused, as before; eight such peers fill the global 8,192 and a ninth's new provider and legacy envelope are refused, with nothing evicted. Mutation: a new share opened without charging a slot.
+- `…::parts_identities_are_bounded_per_peer_and_in_total` — 64 providers × 256 fill a peer's parts budget (its legacy slots untouched); eight peers fill the total, after which a fresh peer's part is refused and its legacy envelope passes. Mutations: the per-peer parts bound removed; the total parts bound removed.
+- `…::a_shares_slot_and_identities_return_at_the_horizon_and_on_release` — release returns a share's slot with its last identity; at the horizon the link gets its whole slot share back. Mutations: the sweep keeping an emptied share's slot; `release_part` keeping it.
+- `…::decide_relay_charges_a_parts_envelope_to_its_providers_share` — three real version-2 envelopes of one provider take one share; a descriptor envelope takes a slot. Mutation: `decide_scoped_relay` sending every envelope to `admit`.
+- `…::a_parts_identity_dedups_globally_and_keeps_the_shorter_path_rule` — §8 and global dedup for parts identities (not mutated separately: the code path is `SeenEntry::redelivered`, shared with `admit` and covered by the existing §8 witnesses).
+
+The mutations also turned other witnesses RED (for example the gate-before-2B mutation failed six of them); the list names the witness each one was aimed at.
+
+CI: `.config/nextest.toml` adds `behavior::org_scoped_relay::` to the slice-11 `retries = 0` override. No `ci.yml` floor or named pin covers that module or `mesh::capability_parts::org::`, so `ci.yml` is unchanged.
+
+Run on this host: the `behavior::org_scoped*`, `mesh::capability_parts::` and `mesh::scoped*` unit families (179) on CI's unit feature set, `tests/capability_org_parts.rs` (7) on `cortex tool fixtures`, and the AGENTS.md pre-push checklist.
+
+Limits:
+- A provider whose set churns fast can exceed 256 identities in a horizon; relays then drop its excess and members repair (sealed `Want`) or wait for the re-flood. The bound is per relay, local, and can be raised without a wire change.
+- A session peer can still fill its own link's parts budget with minted providers (64 × 256). That stops parts from other providers arriving over that link only; legacy and granted envelopes on it, and every other link, are unaffected. This is the per-link fail-closed property the gate already had, now confined to the parts side.
+- Relays that predate 2B still charge one slot per parts envelope, so the capacity gain needs upgraded relays on the path, like slice 11 itself.
+- The parts side's worst-case memory is about 8 MiB per relay (from about 1 MiB), and reaching it needs eight session peers each flooding their full budget.
 
 ## Decisions taken
 
-The owner took every decision as recommended on 2026-12-14. Before that, on the same day, the owner chose C over B, with entry granularity, per-part signatures, no manifest or part 0, incremental materialization, atomic multi-part entries with timeouts, selective re-request and local leaf budgets (the ten rules).
+The owner took every decision as recommended on 2026-12-14; slice 11's own decisions (S11-1 to S11-6) were likewise taken as recommended on 2026-12-16 and are recorded in that slice's section. Before that, on the same day, the owner chose C over B, with entry granularity, per-part signatures, no manifest or part 0, incremental materialization, atomic multi-part entries with timeouts, selective re-request and local leaf budgets (the ten rules).
 
 1. **What "generation" means in rule 5.** **Chosen: the era, with diffs as revisions within it** (§4, §6). Rule 5 fences partials across eras, and a newer revision of an entry supersedes that entry's partial. *Not chosen:* every diff as a new generation. Any diff would then drop every in-flight partial, and a lost multi-part entry could be recovered only by a full emission.
 2. **Negated predicates on partly known nodes.** **Chosen:**

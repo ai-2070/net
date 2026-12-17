@@ -686,8 +686,10 @@ struct Repair {
 pub struct PartsCounters {
     /// Parts refused because their origin would be past [`MAX_ORIGINS`].
     pub origins_refused: u64,
-    /// Parts of a scope other than the public one (org-scoped parts are
-    /// slice 11's), ignored.
+    /// Bare parts of a scope other than the public one, ignored before
+    /// verification. Org-scoped parts (slice 11) travel only sealed inside
+    /// `0x0C04` envelopes, which a leaf — holding no org credentials — never
+    /// opens.
     pub scopes_ignored: u64,
     /// Entries whose body was not the format, not taken into a view.
     pub entries_undecodable: u64,
@@ -762,6 +764,12 @@ impl PartsStore {
     /// The receiver (its counters, partials, completeness).
     pub fn receiver(&self) -> &CapPartReceiver {
         &self.receiver
+    }
+
+    /// Count a bare part of another scope, ignored before verification
+    /// (slice 11).
+    pub fn note_scope_ignored(&mut self) {
+        self.counters.scopes_ignored += 1;
     }
 
     /// The counters.
