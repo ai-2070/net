@@ -325,6 +325,21 @@ None of these adds or removes a verification on the provider's per-call path.
   delegation chain and a per-invoke envelope signature. It is not the org
   admission path, does not touch `OrgCallProof`, and is out of scope here
   ("Not in this plan").
+- **Org-scoped capability parts, slice 11** (#1619, merged after v0.48;
+  added 2026-12-17). It is off the call path, but it adds two places that
+  verify `OrgMembershipCert`s.
+  - A member verifies the provider's inline owner certificate in every
+    parts envelope it ingests (`verify_provider_membership`,
+    `behavior/org_scoped_ingest.rs:718`, via `is_valid_at_with_skew`). The
+    bytes are the same across all of one provider's envelopes, tens per era.
+  - A provider verifies the asker's certificate sealed in every sealed
+    repair (`SealedOrgRepair::open`, `behavior/org_scoped_parts.rs:265`).
+
+  A node-wide memo keyed on exact bytes would cut the first to one verify
+  per certificate (decision D10). Both carriers embed the 156-byte
+  certificate at a fixed offset. Under composite signatures the `0x0C04`
+  envelope cannot hold it; that is the signatures plan's HD10, which may
+  reuse CC2/CC3-style carriage by digest.
 
 ---
 
@@ -644,7 +659,7 @@ This is an authorization path. Before CC1 and before CC2 merge:
 | D7 | Bounds | Provisional: 16 entries per session, node-wide cap sized after CC0; entries expire at credential `not_after` + skew ceiling |
 | D8 | Review | Independent review against I1–I7 before CC1 and CC2 merge |
 | D9 | *(new 2026-12-16)* Should `org.call` load spreading (§1.8) prefer providers whose session already holds the caller's credentials? | No. Spreading stays credential-blind and keeps its outstanding-call signal. The cost is one inline call per (provider, session), paid once. Revisit only if CC0/CC2 metrics show the inline share stays high |
-| D10 | *(new 2026-12-16)* Does the CC1 memo also serve the sensing org gate (`behavior/sensing/org_gate.rs`, same-org and granted `SENSE` registrations), which verifies the same credential types? | Not in CC1. The memo's API is shared, so the gate can adopt it in a later slice under its own witnesses and the `GATE_MIN` / `MESH_MIN` floors (`ci.yml:700-701`). CC1 stays scoped to RPC admission |
+| D10 | *(new 2026-12-16)* Does the CC1 memo also serve the sensing org gate (`behavior/sensing/org_gate.rs`, same-org and granted `SENSE` registrations), which verifies the same credential types? *Input 2026-12-17 (#1619):* slice 11's parts-envelope ingest and sealed repair are two more such verifiers (§1.8). | Not in CC1. The memo's API is shared, so the gate can adopt it in a later slice under its own witnesses and the `GATE_MIN` / `MESH_MIN` floors (`ci.yml:700-701`). CC1 stays scoped to RPC admission |
 
 ## Not in this plan
 

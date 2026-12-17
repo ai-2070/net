@@ -76,7 +76,8 @@ Composite size, as an estimate: 64 B Ed25519 + 3309 B ML-DSA-65 + 1 B
 | Sensing frame (0x0C03) | `MAX_SENSING_FRAME_BYTES = 4096` (`behavior/sensing/wire.rs:107`) | one 64 B signature per attestation | 3.4 KB signature alone, per attestation | [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md) |
 | Capability **part** (`0x0C05`, format `0x01`; new in 0.48, on by default) | one part ≤ `MAX_PART_BYTES` = 1,144 B (1,232-byte datagram; `wire/src/cap_part/mod.rs:80-84`); fixed overhead 121 B = 57 B header + 64 B signature (`:96-106`) | one 64 B Ed25519 signature per part over `"net.cap.part.v1" ‖ part[1..end−64]` (`:117-119`); the `owner_cert` travels inside the `NODE` entry | a ~3,373 B composite signature is larger than a whole part: **size-blocked at the part level**, however the entries are packed | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) (format-`0x02` parts, CA1–CA4; part size vs signed per-revision root is its decision CA-D1) |
 | Legacy `CapabilityAnnouncement` (JSON, hex) + `owner_cert` on `0x0C00` | one packet, `MAX_PACKET_SIZE = 8192` (`wire/src/protocol.rs:33`); still sent while a set fits one packet; an oversize set is refused with a typed `AnnounceRefusal` (`src/error.rs:93`) with parts off, sent as parts with parts on | ~0.2 KB of signatures | ~13 KB as hex (2 signatures): **can never carry a composite signature** | not migrated: slice 10 removes `0x0C00` (next breaking release), and that removal is a prerequisite of HS6 for announcements (see HS6) |
-| `ScopedCapabilityAnnouncement` (`0x0C04`) | `MAX_SCOPED_ANN_ENCODED_BYTES = MAX_PACKET_SIZE − reserve` (`behavior/org_scoped_ann.rs:79`) | embedded cert 156 B + own signature | ~6.9 KB of signature material before the ciphertext | same as above (org-scoped parts, "slice 11", are not done) |
+| `ScopedCapabilityAnnouncement` (`0x0C04`), both envelope versions: a descriptor (version 1) and, since slice 11 (#1619), one sealed capability part (version 2) | `MAX_SCOPED_ANN_ENCODED_BYTES = MAX_PACKET_SIZE − reserve` = 6,144 B (`behavior/org_scoped_ann.rs:79`); fixed overhead 391 B (`:86`); a sealed part ≤ `MAX_ORG_PART_BYTES` = 5,630 B (`:509`) | embedded cert 156 B + own 64 B signature, at fixed offsets | ~6.9 KB of signature material before the ciphertext: over the 6,144 B cap with nothing sealed, and with a whole 8,104 B event a part of ~1 KB at most, so no composite part fits | **no sibling plan covers it** (decision HD10, added 2026-12-17). Slice 11 landed and kept the cert and outer signature in both versions; the announcement plan covers only the sealed part (its CA-D9 bound of 5,630 B assumes an Ed25519 envelope) |
+| Sealed org repair (`0x0C06` type `0x03`, slice 11, #1619; `behavior/org_scoped_parts.rs:169`) | sealed plaintext ≤ 5,630 B (the same seal as `0x0C04`); the message is one event, ≤ `MAX_EVENT_SIZE` = 8,104 B | the asker's cert 156 B sealed inside + the asker's 64 B signature (`SIGNATURE_LEN`, `:59`); cert and signature at fixed offsets under `SEALED_ORG_REPAIR_VERSION` = `0x01` | ~7.0 KB: fits one event with ~1 KB to spare, as a new message version | nothing size-wise (HS3 candidate); needs a version-`0x02` message |
 | Sensing interest frame (`0x0C02`): `OrgCapabilityRegistration`, `OrgProviderRegistration`, `GrantedProviderRegistration` (`behavior/sensing/frames.rs:165`, `:205`, `:247`) | `MAX_SENSING_FRAME_BYTES = 4096`, both sensing subprotocols (`behavior/sensing/wire.rs:107`); inline constraints up to 1 KiB of it | org variants embed the registering hop's `OrgMembershipCert` (156 B); the granted (SENSE) variant adds the `OrgDispatcherGrant` and `OrgCapabilityGrant`: 659 B of credentials | ~3.5 KB per org variant; ~10.6 KB for the granted variant | **no sibling plan covers it** (decision HD10). Missed at `05c59f127`, where the variants already existed; 0.48 made them user-facing (org sensing leader, SENSE grants) |
 | Subnet admission `Present` (`0x0A02`, `subnet/admission_wire.rs:36`) | credential set ≤ `MAX_SET_BYTES = 4096` (`:38`); the 238 B presentation rides beside it, and the whole message is one unfragmented event, ≤ `MAX_EVENT_SIZE` = 8,104 B (`wire/src/protocol.rs:55`, enforced in `send_subprotocol_to_node`) | presentation 238 B + leaf grant 198 B (+ issuer grant 158 B for `OneHop`) | `Direct`: set ~3.5 KB, message ~7.2 KB, fits, barely; `OneHop`: set ~7 KB, message ~10.7 KB, over both caps | **no sibling plan covers it** (decision HD10) |
 | Revocation relay header | `MAX_RELAY_HEADER_BYTES = 4 KiB`, ≤16 items (`behavior/org_revocation_relay.rs:46`, `:49`) | 16 bundles fit | about one bundle fits | the credential-cache plan (reference by digest) |
@@ -86,8 +87,10 @@ Composite size, as an estimate: 64 B Ed25519 + 3309 B ML-DSA-65 + 1 B
 quorum frames on `0x1200` (`behavior/gang/quorum_wire.rs:27`) ride the
 authenticated session unsigned, but a `Propose` embeds the proposer's fold
 `SignedAnnouncement<ReservationAnnouncement>` (`:45`), a new carrier of an
-existing family (HS4). Capability-part repair (`Want` / `NotHeld` on `0x0C06`)
-is session-authenticated and unsigned (`wire/src/cap_part/repair.rs:10-11`).
+existing family (HS4). Cleartext capability-part repair (`Want` / `NotHeld`
+on `0x0C06`) is session-authenticated and unsigned
+(`wire/src/cap_part/repair.rs:10-11`); slice 11's sealed org repair, type
+`0x03`, is signed (table above, added 2026-12-17).
 The NHS-02 incumbency proof is a BLAKE2s MAC (`net-routed-rotation-v1`,
 `wire/src/crypto.rs:1171`), and its `0x0A03` session probe carries no
 signature. The REPL-07 chain digest is non-cryptographic `xxh3_64`
@@ -136,7 +139,13 @@ their v2 forms need new caps:
   sign at `mesh.rs:43668`. `verify_attestation` (`sensing/wire.rs:505`,
   called at `mesh.rs:43058`) runs per received attestation.
 - **Capability parts.** Every part is verified on arrival, one Ed25519 verify
-  per part, and an origin re-signs the parts of each new revision.
+  per part, and an origin re-signs the parts of each new revision. *Since
+  #1622 (2026-12-17):* the origin also re-signs every held part at each
+  keep-alive (150 s; `PartEmitter::renew`, `wire/src/cap_part/emit.rs:408`),
+  and a relay verifies each unexpired copy it pulls once its cached copies
+  have expired. Under the announcement plan's CA-D1 (a) that is one
+  composite signature per held part per keep-alive; under (b), one per held
+  revision.
 
 ### ABI and other languages
 
@@ -280,6 +289,15 @@ different one. **HS0 audits every place that assumes re-signing is
 byte-stable.** Default: deterministic ML-DSA everywhere, for parity with
 Ed25519 (decision HD5).
 
+*Checked 2026-12-17, input to the audit:* capability-part renewal (#1622)
+re-signs held parts at each keep-alive with a new expiry, so the signed
+bytes change and determinism does not matter there. Holders dedup on
+`(origin, scope, era, revision, part_number)` before verifying, a relay cache
+keeps the copy with the later signed expiry, and the org origin keys its
+sealed envelopes on `(era, revision, part_number, refresh expiry)`
+(`SealKey`, `capability_parts_org.rs:145`). None of them keys on signature
+bytes.
+
 ### 1.5 Rollout model: dual-accept, then require
 
 **Per format:**
@@ -318,7 +336,7 @@ other lifetimes.
 |---|---|---|---|
 | Org-gated RPC (server) | 3–4 verifies per call | +~150–400 µs per call, and doesn't fit in the 1 KB header | credentials verified once per session/cache; per call ≈ one composite verify, +~50–100 µs |
 | Sensing origin | ~2,500–3,300 streams per core at 20 signatures/s | ~150–400 streams per core; ~68 KB/s of signatures per stream | one composite signature per tick per origin, independent of stream count |
-| Capability announcements | one verify per part on arrival (0.48 parts), plus announcement + cert on legacy `0x0C00` | ~2–3× verify CPU per part; a composite signature doesn't fit in a part | format-`0x02` parts (CA plan); signature count per revision depends on CA-D1; certs verified once and cached by digest |
+| Capability announcements | one verify per part on arrival (0.48 parts), plus announcement + cert on legacy `0x0C00`; since #1622 the origin re-signs every held part each keep-alive | ~2–3× verify CPU per part; a composite signature doesn't fit in a part | format-`0x02` parts (CA plan); the signing rate depends on CA-D1: one composite signature per held part per 150 s keep-alive under (a) (~0.22–0.58 s per keep-alive for an 8 MiB set), one per held revision under (b); certs verified once and cached by digest |
 | Connection setup, data path | — | unchanged by this plan | unchanged |
 
 The three size plans pay off today on CPU and bandwidth with Ed25519 alone, and
@@ -350,7 +368,9 @@ merged. Each later wave also requires the relevant sibling plan.
    dedups signature bytes, and whether it assumes deterministic re-signing.
 4. **Per-format size and lifetime audit.** Complete the §0 table for all
    signed families: the 28 counted at `05c59f127` (Part B §B.1), plus
-   capability parts (`net.cap.part.v1`), which landed since, so 29. Part B's
+   capability parts (`net.cap.part.v1`), which landed since, so 29; plus,
+   since 2026-12-17, slice 11's sealed org repair (`net.cap.org-repair.v1`,
+   #1619), so 30. Part B's
    "none are in the wire crate" no longer holds: the part codec and its
    signing message live in `net-mesh-wire`, though the signer is the
    caller's. For each, record:
@@ -452,7 +472,8 @@ have landed, matching the roadmap's wave 3, plus the HD10 carriers below.
 |---|---|
 | `OrgMembershipCert`, `OrgDispatcherGrant`, `OrgCapabilityGrant`, `OrgCallProof` / `OrgStreamCallProof` | [`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md) (credentials once per session, reference by digest; CC3) |
 | `OrgRevocationBundle`, `OrgGrantRevocationBundle` in the relay header | same plan (reference by digest), or a raised relay-header cap |
-| Capability parts (format `0x01` → format-`0x02` parts on `0x0C05`, signed `sig_alg`, domain `net.cap.part.v2`, capability tag `net.capability.parts_v2@1`); `ScopedCapabilityAnnouncement` (`0x0C04`); fold `SignedAnnouncement` (fold wire and the gang `0x1200` `Propose`) | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) CA1–CA4. A composite signature does not fit a 1,144 B part, so CA4 cannot ship before CA-D1 (larger PQ parts vs a signed per-revision root) is decided |
+| Capability parts (format `0x01` → format-`0x02` parts on `0x0C05`, signed `sig_alg`, domain `net.cap.part.v2`, capability tag `net.capability.parts_v2@1`), including the parts sealed in `0x0C04` envelopes (slice 11); fold `SignedAnnouncement` (fold wire and the gang `0x1200` `Propose`) | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) CA1–CA4. A composite signature does not fit a 1,144 B part, so CA4 cannot ship before CA-D1 (larger PQ parts vs a signed per-revision root) is decided |
+| `ScopedCapabilityAnnouncement` (`0x0C04`) envelope, both versions | HD10 (added 2026-12-17): no sibling plan covers it, and a composite envelope leaves no room for a composite part (§0 table) |
 | Legacy `CapabilityAnnouncement` + `owner_cert` on `0x0C00` | never migrated: removed by fragmentation slice 10, a prerequisite of HS6 (below) |
 | `ReadinessAttestation` | [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md) (SB5; the batch frame is provisionally `0x0C07`) |
 | Credentials embedded in the sensing interest frame (`0x0C02`) | HD10 (no sibling plan covers it) |
@@ -557,7 +578,7 @@ commit, with its semantics unchanged.
 | HD7 | Dual-accept window length | Longer than the longest-lived v1 credential in the deployment. At least the 30-day subnet grant cap; set per format in HS0. |
 | HD8 | Long-lived credentials during the window | Dual-issue v1 + v2. |
 | HD9 | Payments signed objects | Include in HS5 (they are Net-signed, unlike chain signatures). |
-| HD10 | *(new 2026-12-16)* Size-blocked carriers no sibling plan covers: credentials embedded in the sensing interest frame (`0x0C02`, 4 KiB cap; ~10.6 KB for a granted registration), the subnet admission `Present` (`0x0A02`, 4 KiB set cap inside one ≤ 8,104 B event; `OneHop` ~10.7 KB), and the enrollment family's local caps (invite 1 KiB, receipt 512 B, redemption request 4 KiB) | Owner to decide. Suggested: carry org credentials in `0x0C02` by digest, reusing the credential-cache plan's CC2/CC3 install, rather than raising the 4 KiB sensing cap; for `Present`, either the same by-reference install for the issuer grant or a multi-message exchange, since a `OneHop` message exceeds one packet; give the v2 enrollment formats new caps sized from HS0, since their caps are local constants, not a transport limit. |
+| HD10 | *(new 2026-12-16)* Size-blocked carriers no sibling plan covers: credentials embedded in the sensing interest frame (`0x0C02`, 4 KiB cap; ~10.6 KB for a granted registration), the subnet admission `Present` (`0x0A02`, 4 KiB set cap inside one ≤ 8,104 B event; `OneHop` ~10.7 KB), and the enrollment family's local caps (invite 1 KiB, receipt 512 B, redemption request 4 KiB). *Added 2026-12-17 (#1619, slice 11):* the `ScopedCapabilityAnnouncement` (`0x0C04`) envelope, both versions. Its 156 B cert and 64 B outer signature give a composite envelope ~7,000 B of fixed overhead against a 6,144 B cap, so no composite part fits inside it (the announcement plan, "Interaction with slice 11"). | Owner to decide. Suggested: carry org credentials in `0x0C02` by digest, reusing the credential-cache plan's CC2/CC3 install, rather than raising the 4 KiB sensing cap; for `Present`, either the same by-reference install for the issuer grant or a multi-message exchange, since a `OneHop` message exceeds one packet; give the v2 enrollment formats new caps sized from HS0, since their caps are local constants, not a transport limit. *Options for `0x0C04` (2026-12-17, none recommended yet):* (i) a new envelope version with the certificate by digest (CC2/CC3-style install) and a larger envelope cap, which S11-6 declined for now as a coordinated wire change; (ii) no outer signature on parts envelopes, since the sealed part is signed by the same provider, at the cost of relays that can no longer authenticate an envelope before forwarding it (`decide_scoped_relay` verifies it today); (iii) CA-D1 (b) for scoped streams, whose unsigned data parts fit a composite-signed envelope with the cert by digest (part cap ~2,302 B) while the root unit does not. The sealed org repair (`0x0C06` type `0x03`) fits one event as a version-2 message (~7.0 KB) and is not blocked. |
 
 ## 5. Not in this plan
 

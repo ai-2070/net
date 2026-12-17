@@ -86,7 +86,12 @@ The verifiers funnel through those six sites:
   `EntityId::verify_bytes` (`capability_parts.rs:2300-2302`), the leaf with
   `verify_entity_signature` (`leaf/src/cap_parts.rs:196`). The whole-set
   `0x0C00` announcement still verifies through `CapabilityAnnouncement::verify`
-  → `EntityId::verify` (`behavior/capability.rs:2956`).
+  → `EntityId::verify` (`behavior/capability.rs:2956`). *Added 2026-12-17:*
+  slice 11's org parts (#1619) use the same funnel. A member checks each
+  sealed part against the envelope's provider with `EntityId::verify_bytes`
+  (`check_org_part`, `behavior/org_scoped_parts.rs:107`), and the sealed org
+  repair verifies its asker the same way (`:277`). The asker must be the
+  session peer, so its key is a pinned live-session key.
 
 There are no Ed25519→X25519 conversions anywhere (`to_montgomery` has no hits).
 
@@ -404,7 +409,12 @@ signature. About 5.5 KB in total, inside `MAX_PAYLOAD_SIZE` (8108 B,
   before verification, `capability_parts.rs:2297`, so the key check must come
   first), the key is fetched, and the part is recovered by `Want` once the
   key arrives. The queue above is for objects with no repair path (tokens,
-  org certs and grants, signed envelopes).
+  org certs and grants, signed envelopes). *Added 2026-12-17:* org-scoped
+  parts (slice 11, #1619) follow the same rule. Their key can come from the
+  forwarder, which verified the envelope's outer signature under the same
+  provider key before forwarding. Their repair is the sealed `Want`, which
+  only a member can answer, or failing that the origin's re-flood every
+  fourth keep-alive (about 10 minutes).
 
 ### 1.6 Persisted secrets carry their kind
 

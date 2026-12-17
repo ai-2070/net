@@ -31,8 +31,9 @@ a session exists.
   prologue tag `net-handshake-v2` (`HANDSHAKE_VERSION_TAG`, `wire/src/crypto.rs:70`).
   Classical only. Since v0.48 (NHS-02) every handshake message carries a
   flags byte, and a routed msg1 can carry a proof of incumbency (A.1).
-- **Signatures.** Ed25519 everywhere (29 signed object families: the 28 of
-  the first draft plus capability parts, which landed in v0.48; inventory in
+- **Signatures.** Ed25519 everywhere (30 signed object families: the 28 of
+  the first draft, capability parts, which landed in v0.48, and the sealed
+  org repair of capability-parts slice 11, merged after it; inventory in
   B.1). No object carries an algorithm identifier. Identities (`EntityId`,
   `OrgId`) *are* raw 32-byte Ed25519 public keys.
 - **Post-quantum code.** None. No `ml-kem`, `ml-dsa`, `pqcrypto` or Kyber crate
@@ -548,8 +549,9 @@ the responder's gate refuses it while the incumbent is live: gate rules 3 and
 
 ## B.1 Findings
 
-29 signed object families: the 28 of the first draft, plus capability parts,
-which landed in v0.48. All use plain Ed25519.
+30 signed object families: the 28 of the first draft, plus capability parts,
+which landed in v0.48, plus the sealed org repair of capability-parts slice 11
+(#1619, merged 2026-12-17, after v0.48). All use plain Ed25519.
 
 The wire crate (`net-mesh-wire`) has no Ed25519 dependency, and nothing in it
 signs or verifies. Since v0.48 it does own one signed *format*: the
@@ -579,6 +581,24 @@ to check are not new signed formats:
 - Capability-part repair messages (`Want` / `NotHeld` on `0x0C06`,
   `wire/src/cap_part/repair.rs`) are unsigned and ride the session.
 
+**Re-checked 2026-12-17 at `a49b58e3a`.**
+
+- **Slice 11 (#1619) adds one signed format, the sealed org repair**
+  (`SealedOrgRepair`, `0x0C06` message type `0x03`): sealed with
+  `seal_org_repair` (`behavior/org_scoped_parts.rs:169`, signed at `:195`),
+  verified at `:277`. The asker signs under `net.cap.org-repair.v1`, over a
+  signed version byte, with a fixed 64-byte signature (`SIGNATURE_LEN`,
+  `:59`).
+- **Not new families:**
+  - the slice-11 parts envelope is version 2 of `ScopedCapabilityAnnouncement`
+    under the same `net-org-scoped-ann-v1` signature, and its version byte is
+    signed;
+  - the part sealed inside is an ordinary `net.cap.part.v1` part, signed at
+    `capability_parts_org.rs:1049` and verified at `org_scoped_parts.rs:107`;
+  - #1622 adds a signing site for the existing part format,
+    `PartEmitter::renew` (`wire/src/cap_part/emit.rs:418`), which re-signs
+    held parts at each keep-alive.
+
 **Most already sign a domain tag or version.** That means "the tag names the
 algorithm" is already possible: a `-v1` tag means Ed25519, and a new algorithm
 arrives under a new tag.
@@ -592,6 +612,7 @@ arrives under a new tag.
 | Enrollment | join/renewal, invite/receipt, redeem, members, org floor/grant-revocation attestations, browser bootstrap credential (`sdk/src/enrollment*`, `bootstrap_credential.rs`) | yes |
 | MeshOS / MCP / payments | `OperatorSignature` (`net.meshos.ice.v1`, `net.meshos.admin.v1`), MCP delegated invoke (`net-mcp-invoke-v2`), payments `SignedEnvelope` objects | yes (domain or `object@1` tag) |
 | Capability parts (new in v0.48) | part signature over `"net.cap.part.v1" ‖ part[1..end−64]` (`wire/src/cap_part/header.rs`, `PART_SIGNING_DOMAIN` at `mod.rs:119`); signed by the core and leaf emitters, verified as listed above | yes (domain + a signed `format` byte, `0x01`); no `sig_alg`, fixed 64-byte signature |
+| Sealed org repair (slice 11, #1619; added 2026-12-17) | `SealedOrgRepair` (`behavior/org_scoped_parts.rs`), `0x0C06` type `0x03`, signed by the asker | yes (`net.cap.org-repair.v1` + a signed version byte, `0x01`); fixed 64-byte signature |
 | **Gaps** | **`PermissionToken` / `TokenChain`** (`identity/token.rs:141`), **legacy `CapabilityAnnouncement`** (JSON on `0x0C00`, `behavior/capability.rs:2394`), **fold `SignedAnnouncement`** (`behavior/fold/wire.rs:78`), **`IdentityEnvelope`** (`identity/envelope.rs:191`; its version byte is outside the signature) | **no** |
 
 **Structural findings:**
@@ -613,6 +634,9 @@ arrives under a new tag.
    - capability parts: `PART_SIGNATURE_SIZE = 64`, the emitter's
      `Signer = &dyn Fn(&[u8]) -> [u8; 64]` (`wire/src/cap_part/emit.rs:183`),
      and the `cross_lang_wire/capability_part_single.json` golden vector;
+     since slice 11 also the sealed org repair's `SIGNATURE_LEN = 64`
+     (`behavior/org_scoped_parts.rs:59`) and the `0x0C04` envelope's fixed
+     156-byte certificate offset, which both envelope versions share;
    - Node, Python and Go org-vector tests that assert a fixed signature offset
      and a 65-byte postcard field;
    - `grant_signature: [u8; 64]` used as a routing-currentness key
@@ -646,7 +670,7 @@ future algorithm ships as a new tag version that also carries an explicit
 `sig_alg` byte inside the signed bytes. Verifiers dispatch on the tag and reject
 unknown versions.
 
-**Recommendation: do not add an explicit algorithm byte to all 29 formats
+**Recommendation: do not add an explicit algorithm byte to all 30 formats
 now** (decision D6). It would change the bytes of every format, including:
 
 - cross-language fixtures;
@@ -761,7 +785,7 @@ Each of the three signs `domain ‖ version ‖ sig_alg ‖ body`. Rollout:
 
 | Format | Notes / hazards to resolve in review |
 |---|---|
-| Capability announcement | **Rewritten 2026-12-16.** v0.48 (PR #1615, on by default) made the announcement two formats. (1) **Legacy `CapabilityAnnouncement` JSON on `0x0C00`**, still sent while a set fits one packet. This is the gap, and it is never versioned: no v2 field can survive old forwarders, which re-encode the parsed struct. Capability-parts slice 10 removes `0x0C00` in the next breaking release. That removal is a prerequisite of the post-quantum milestone, because `0x0C00` can never carry a PQ signature. (2) **Capability parts on `0x0C05`** (`SUBPROTOCOL_CAPABILITY_PART`, `wire/src/cap_part/mod.rs:72`). Each part is at most 1,144 B and independently Ed25519-signed over `"net.cap.part.v1" ‖ part[1..end−64]`, with a signed `format` byte (`0x01`) and no `sig_alg`. Forwarders bump only the unsigned `hop_count` byte, so the re-encode hazard is gone. Repair on `0x0C06` is unsigned. Agility for parts is delivered by [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md): format-`0x02` parts on `0x0C05` with a signed `sig_alg`, domain `net.cap.part.v2` and a signature whose length follows `sig_alg`. Its codec is CA1, and core verification is CA2, which needs B0. A composite signature (about 3,373 B) does not fit a 1,144-byte part, which is that plan's CA-D1. The support tag is `net.capability.parts_v2@1`. That plan's CA phases replace this row; the subprotocol `0x0C05` and domain `net-capability-announcement-v2` that this row first named are superseded. |
+| Capability announcement | **Rewritten 2026-12-16.** v0.48 (PR #1615, on by default) made the announcement two formats. (1) **Legacy `CapabilityAnnouncement` JSON on `0x0C00`**, still sent while a set fits one packet. This is the gap, and it is never versioned: no v2 field can survive old forwarders, which re-encode the parsed struct. Capability-parts slice 10 removes `0x0C00` in the next breaking release. That removal is a prerequisite of the post-quantum milestone, because `0x0C00` can never carry a PQ signature. (2) **Capability parts on `0x0C05`** (`SUBPROTOCOL_CAPABILITY_PART`, `wire/src/cap_part/mod.rs:72`). Each part is at most 1,144 B and independently Ed25519-signed over `"net.cap.part.v1" ‖ part[1..end−64]`, with a signed `format` byte (`0x01`) and no `sig_alg`. Forwarders bump only the unsigned `hop_count` byte, so the re-encode hazard is gone. Cleartext repair on `0x0C06` is unsigned; slice 11's sealed org repair (type `0x03`, #1619) is signed by the asker and is its own family (B.1, added 2026-12-17). Agility for parts is delivered by [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md): format-`0x02` parts on `0x0C05` with a signed `sig_alg`, domain `net.cap.part.v2` and a signature whose length follows `sig_alg`. Its codec is CA1, and core verification is CA2, which needs B0. A composite signature (about 3,373 B) does not fit a 1,144-byte part, which is that plan's CA-D1. The support tag is `net.capability.parts_v2@1`. That plan's CA phases replace this row; the subprotocol `0x0C05` and domain `net-capability-announcement-v2` that this row first named are superseded. |
 | fold `SignedAnnouncement<P>` (postcard) | Postcard isn't self-describing, so an added field breaks old parsers. Version it at the envelope level (or via `kind` space). Since v0.48 the envelope also rides inside gang-quorum `Propose` frames (`0x1200`, postcard behind `QUORUM_WIRE_VERSION = 1`), as the proposer's authority. A v2 envelope therefore needs a quorum wire version bump, or a decoder that accepts both, in the same release. |
 | `PermissionToken` / `TokenChain` (169 B fixed) | Largest change. `subnet/auth.rs:25-31` requires the layout to stay byte-identical, so read why first. The C ABI `net_parse_token` / `net_verify_token` and Go/TS/Python wrappers, the `enroll_exchange.json` fixture, and SDK stores (NMDJ/NMSM/NMCM) all carry it. |
 | `IdentityEnvelope` (209 B) | Sign the version byte and add a domain. Bump to version 2. Old snapshots (`SNAPSHOT_VERSION = 2`) must still open. |
