@@ -282,6 +282,61 @@ fn write_store(path: &Path, lines: &[String]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Announcement pushes this node owes peers that attached to it through a
+/// single-hop routed handshake (RECONNECTION_LATENCY_PLAN slice 4).
+///
+/// The push cannot go with the msg2: it would overtake the initiator's
+/// install of its end and be dropped there. It used to wait a fixed settle
+/// (`REPLAY_SETTLE`, 250 ms) instead, and until it arrived the initiator had
+/// not pinned this node, so this node's first call to it paid for the
+/// subscribe round trips. The initiator's first authenticated packet on the
+/// new session proves its end is installed, so the push goes then; the
+/// settle remains as the fallback for an initiator that sends nothing.
+pub(super) struct FirstInboundPush {
+    /// Peer node id -> the session the push is owed on.
+    pending: dashmap::DashMap<u64, u64>,
+    /// `pending.len()`, readable without a shard lock: the receive path
+    /// asks on every authenticated packet and almost always hears "none".
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl FirstInboundPush {
+    pub(super) fn new() -> Self {
+        Self {
+            pending: dashmap::DashMap::new(),
+            count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// A push is owed to `peer` on `session`.
+    pub(super) fn register(&self, peer: u64, session: u64) {
+        if self.pending.insert(peer, session).is_none() {
+            self.count
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Claim the push owed to `peer` on `session`, if one is: `true`
+    /// exactly once per registration, so the first inbound packet and the
+    /// fallback settle never both push.
+    pub(super) fn take(&self, peer: u64, session: u64) -> bool {
+        if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        if self
+            .pending
+            .remove_if(&peer, |_, owed| *owed == session)
+            .is_some()
+        {
+            self.count
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The boot incarnations this node has accepted in restart proofs
 /// (RECONNECTION_LATENCY_PLAN slice 3), per peer node id, with the entity
 /// that signed them. A restart proof lets a handshake replace a live
@@ -720,6 +775,26 @@ mod tests {
         let second = boot_incarnation_from_store(&store).expect("second boot");
         assert_eq!(first, 1);
         assert_eq!(second, 2);
+    }
+
+    /// Slice 4: the owed push is claimed exactly once, and only for the
+    /// session it was owed on.
+    #[test]
+    fn a_first_inbound_push_is_claimed_once_for_its_session() {
+        let owed = FirstInboundPush::new();
+        assert!(!owed.take(1, 10), "nothing owed");
+        owed.register(1, 10);
+        assert!(!owed.take(1, 11), "another session of the peer");
+        assert!(!owed.take(2, 10), "another peer");
+        assert!(owed.take(1, 10));
+        assert!(
+            !owed.take(1, 10),
+            "claimed once: the fallback finds nothing"
+        );
+        owed.register(1, 12);
+        owed.register(1, 13);
+        assert!(!owed.take(1, 12), "a newer session replaces the debt");
+        assert!(owed.take(1, 13));
     }
 
     #[test]

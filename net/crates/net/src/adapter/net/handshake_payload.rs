@@ -35,6 +35,9 @@ pub(super) const FLAG_PROOF: u8 = 0x02;
 /// A routed msg1 only: a [`RestartProof`] follows the flags and any
 /// incumbency proof.
 pub(super) const FLAG_RESTART: u8 = 0x04;
+/// A routed msg2 only: the responder's [`Msg2Identity`] follows the flags
+/// (RECONNECTION_LATENCY_PLAN slice 4).
+pub(super) const FLAG_IDENTITY: u8 = 0x08;
 
 /// The flags this node sends: it answers incumbency probes.
 pub(super) const LOCAL_FLAGS: u8 = FLAG_ANSWERS_PROBE;
@@ -275,6 +278,71 @@ pub(super) fn encode_flags() -> [u8; 1] {
     [LOCAL_FLAGS]
 }
 
+/// Encoded size of a [`Msg2Identity`].
+pub(super) const MSG2_IDENTITY_SIZE: usize = 32 + 64;
+
+/// Domain separation for the msg2 identity signature.
+const MSG2_IDENTITY_DOMAIN: &[u8] = b"net-mesh/msg2-identity/v1";
+
+/// The responder's entity, signed over the initiator's ephemeral key
+/// (RECONNECTION_LATENCY_PLAN slice 4). The ephemeral is unique to this
+/// handshake and the session keys derive from it, so the signature binds
+/// the responder's entity to this one session: the initiator pins it when
+/// the session is born instead of after an announcement or an identity
+/// proof exchange, and its first call needs no corrective round trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Msg2Identity {
+    pub(super) entity: [u8; 32],
+    pub(super) signature: [u8; 64],
+}
+
+/// What a [`Msg2Identity`] signs: the domain, the initiator's ephemeral
+/// public key, and the responder's node id.
+pub(super) fn msg2_identity_message(
+    initiator_ephemeral: &[u8; 32],
+    responder_node_id: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MSG2_IDENTITY_DOMAIN.len() + 40);
+    out.extend_from_slice(MSG2_IDENTITY_DOMAIN);
+    out.extend_from_slice(initiator_ephemeral);
+    out.extend_from_slice(&responder_node_id.to_le_bytes());
+    out
+}
+
+/// A routed msg2 payload: [`LOCAL_FLAGS`], with [`FLAG_IDENTITY`] and the
+/// identity when there is one. An initiator that predates it reads only the
+/// flags byte.
+pub(super) fn encode_msg2(identity: Option<&Msg2Identity>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + MSG2_IDENTITY_SIZE);
+    match identity {
+        Some(id) => {
+            out.push(LOCAL_FLAGS | FLAG_IDENTITY);
+            out.extend_from_slice(&id.entity);
+            out.extend_from_slice(&id.signature);
+        }
+        None => out.push(LOCAL_FLAGS),
+    }
+    out
+}
+
+/// The flags and, when present and whole, the identity a routed msg2
+/// carried. Not yet verified: the caller checks the signature against its
+/// own ephemeral and the entity against the node id it dialed. A cut-short
+/// identity reads as none — the session stands, only the early pin is lost.
+pub(super) fn decode_msg2(payload: &[u8]) -> (Option<u8>, Option<Msg2Identity>) {
+    let flags = decode_flags(payload);
+    let identity = flags.filter(|f| f & FLAG_IDENTITY != 0).and_then(|_| {
+        let rest = payload.get(1..)?;
+        let (entity, rest) = rest.split_first_chunk::<32>()?;
+        let (signature, _) = rest.split_first_chunk::<64>()?;
+        Some(Msg2Identity {
+            entity: *entity,
+            signature: *signature,
+        })
+    });
+    (flags, identity)
+}
+
 /// The flags a msg2 or direct msg1 carried; `None` from an old peer.
 pub(super) fn decode_flags(payload: &[u8]) -> Option<u8> {
     payload.first().copied()
@@ -412,6 +480,35 @@ mod tests {
         assert_ne!(base, restart_proof_message(&[1; 32], 9, 3));
         assert_ne!(base, restart_proof_message(&[1; 32], 2, 9));
         assert!(base.starts_with(RESTART_PROOF_DOMAIN));
+    }
+
+    /// Slice 4: a msg2 carries the responder's identity after its flags; an
+    /// old initiator still reads the flags; a cut-short identity reads as
+    /// none rather than failing the handshake.
+    #[test]
+    fn a_msg2_round_trips_its_identity_and_stays_readable_by_old_initiators() {
+        let id = Msg2Identity {
+            entity: [0x11; 32],
+            signature: [0x22; 64],
+        };
+        let bytes = encode_msg2(Some(&id));
+        let (flags, identity) = decode_msg2(&bytes);
+        assert!(answers_probe(flags));
+        assert_eq!(identity, Some(id));
+        assert_eq!(decode_flags(&bytes), Some(LOCAL_FLAGS | FLAG_IDENTITY));
+        assert_eq!(decode_msg2(&encode_msg2(None)), (Some(LOCAL_FLAGS), None));
+        for cut in 1..bytes.len() {
+            assert_eq!(decode_msg2(&bytes[..cut]).1, None, "{cut}-byte msg2");
+        }
+        assert_eq!(decode_msg2(&[]), (None, None));
+    }
+
+    #[test]
+    fn the_msg2_identity_binds_the_ephemeral_and_the_node() {
+        let base = msg2_identity_message(&[1; 32], 2);
+        assert_ne!(base, msg2_identity_message(&[3; 32], 2));
+        assert_ne!(base, msg2_identity_message(&[1; 32], 3));
+        assert!(base.starts_with(MSG2_IDENTITY_DOMAIN));
     }
 
     #[test]

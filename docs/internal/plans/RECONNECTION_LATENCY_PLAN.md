@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (2026-12-17, revision 2). No target release assigned. Branch
-`zero-drop-reconnection`. Slices 0–3 are done; slice 0's section has the
+`zero-drop-reconnection`. Slices 0–4 are done; slice 0's section has the
 measured baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
@@ -544,16 +544,60 @@ incarnation, all behind a forward-compatible trailer.
 - **Gate bound.** The gate keeps at most 4,096 node ids. Past that, entries
   without a session go first.
 
-### Slice 4: born-authenticated sessions
+### Slice 4: born-authenticated sessions — done (2026-12-17)
 
-Design 3.
+Design 3: each side pins the other's entity the moment the session is
+installed, plus an event-driven push to a peer that attached through a
+single-hop routed handshake.
 
-- **Proof:**
-  - the first call after a reconnect executes at `R + ε`, with no subscribe
-    round trip and no corrective announcement on the wire;
-  - with an older peer it falls back to today's sequence;
-  - the security-critical suites (`retries = 0` in `.config/nextest.toml`)
-    pass.
+**Landed:**
+
+- **The msg2 identity** (`handshake_payload::Msg2Identity`, flag
+  `FLAG_IDENTITY`). The responder signs its entity over the initiator's
+  ephemeral key and its own node id.
+  - The ephemeral key is unique to the handshake and the session keys derive
+    from it, so the signature binds the entity to this one session.
+  - The initiator verifies it against its own msg1 ephemeral, checks that the
+    entity derives the node id it dialed, and pins it
+    (`pin_announced_entity`) before `connect_via` returns.
+  - An initiator that predates it reads only the flags byte. A cut-short
+    identity reads as none, so the session stands and only the early pin is
+    lost.
+- **The responder pins the initiator** from the restart proof in the msg1
+  that created the session (slice 3), since it is already verified.
+- **The owed push.** A responder's push to a single-hop routed initiator is
+  now paid on the initiator's first authenticated packet on the new session
+  (`FirstInboundPush`, checked through one atomic load per packet). The
+  250 ms settle remains as the fallback for an initiator that sends nothing.
+
+  The push and the replay used to wait out that fixed settle, so they could
+  not overtake the initiator's install of its end.
+
+**Proof:**
+- `a_routed_session_is_born_with_both_pins` (new). Neither node ever
+  announces. The initiator holds the responder's pin when `connect_via`
+  returns, and the responder holds the initiator's 0 ms later. Before, neither
+  had a pin until an announcement or an identity-proof exchange.
+- `a_restarted_node_sees_its_neighbours_capabilities_at_once` (new): the
+  restarted node calls its neighbour's capability 187 ms after it dials.
+  Under the settle the push alone waited 250 ms.
+- Units:
+  - `a_msg2_round_trips_its_identity_and_stays_readable_by_old_initiators`;
+  - `the_msg2_identity_binds_the_ephemeral_and_the_node`;
+  - `a_first_inbound_push_is_claimed_once_for_its_session`.
+
+**Measured, and not closed here.** A first call after a reconnect still costs
+one round trip more than a warm call.
+- The rotation clears the caller's reply subscription with the old session
+  (`reply_cache.on_session_replaced`), and the first call re-subscribes before
+  it sends its request.
+- On this harness a warm call is one round trip (31 ms, the proxy's 10 ms
+  sleeps rounding up on Windows timers).
+- `restart_and_redial`'s first call lands about 2.5 round trips after the
+  dial.
+- Sending the subscribe and the request back to back, which a pinned callee
+  answers without the subscription, is an nRPC change. It is listed under
+  "Not in scope" as a follow-up.
 
 ### Slice 5: serve readiness
 
@@ -620,3 +664,6 @@ Design 5's probing and OS events, and design 6's roaming.
 - First contact with peers that never had a session with B.
 - WebRTC DataChannel endpoints, beyond what their sessions share with UDP.
 - Reconnects in the Redis and JetStream adapters.
+- Pipelining a first call's reply subscription with its request (slice 4's
+  remaining round trip). It changes the nRPC call path, which deserves its own
+  plan and witnesses.

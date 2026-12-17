@@ -3245,6 +3245,9 @@ struct DispatchCtx {
     redial: Arc<redial::Redial>,
     /// The incarnations accepted in restart proofs (slice 3).
     restart_gate: Arc<redial::RestartGate>,
+    /// Pushes owed to single-hop routed initiators, sent on their first
+    /// authenticated packet (slice 4).
+    first_inbound_push: Arc<redial::FirstInboundPush>,
     /// Whether inbound `CapabilityAnnouncement` packets without a
     /// signature are dropped. Validity is not enforced yet.
     require_signed_capabilities: bool,
@@ -4972,7 +4975,16 @@ struct PendingReplacement {
 
 /// A routed initiation's result: keys, session binding, hop count, and the
 /// flags byte msg2 carried (`None` from an older responder; NHS-02).
-type RoutedHandshakeOutcome = Result<(SessionKeys, [u8; 32], u8, Option<u8>), CryptoError>;
+type RoutedHandshakeOutcome = Result<
+    (
+        SessionKeys,
+        [u8; 32],
+        u8,
+        Option<u8>,
+        Option<super::handshake_payload::Msg2Identity>,
+    ),
+    CryptoError,
+>;
 
 /// In-flight initiator handshake. The dispatch loop consumes this when a
 /// routed msg2 arrives for `peer_node_id`: it pulls the Noise state out,
@@ -15011,6 +15023,8 @@ pub struct MeshNode {
     redial: Arc<redial::Redial>,
     /// The incarnations accepted in restart proofs, per peer (slice 3).
     restart_gate: Arc<redial::RestartGate>,
+    /// Pushes owed to single-hop routed initiators (slice 4).
+    first_inbound_push: Arc<redial::FirstInboundPush>,
     /// This node's boot incarnation, signed into every routed msg1 it sends
     /// as a restart proof (slice 3). `None`: no proof, and peers holding an
     /// older session of ours probe it as before.
@@ -17175,6 +17189,7 @@ impl MeshNode {
             capability_parts,
             redial,
             restart_gate: Arc::new(redial::RestartGate::new()),
+            first_inbound_push: Arc::new(redial::FirstInboundPush::new()),
             boot_incarnation,
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
@@ -31149,6 +31164,7 @@ impl MeshNode {
             capability_parts: self.capability_parts.clone(),
             redial: self.redial.clone(),
             restart_gate: self.restart_gate.clone(),
+            first_inbound_push: self.first_inbound_push.clone(),
             require_signed_capabilities: self.config.require_signed_capabilities,
             local_subnet: self.local_subnet,
             local_subnet_policy: self.local_subnet_policy.clone(),
@@ -32896,6 +32912,7 @@ impl MeshNode {
                     .heartbeat_for_incarnation(peer_node_id, source, session_id);
             }
         });
+        Self::pay_owed_push(peer_node_id, session_id, ctx);
     }
 
     /// Dispatch a single received packet.
@@ -33799,8 +33816,8 @@ impl MeshNode {
         if let dashmap::mapref::entry::Entry::Occupied(mut slot) =
             ctx.pending_handshakes.entry(peer_routing_id)
         {
-            let flags = match slot.get_mut().noise.read_message(&parsed.payload) {
-                Ok(payload) => super::handshake_payload::decode_flags(&payload),
+            let (flags, identity) = match slot.get_mut().noise.read_message(&parsed.payload) {
+                Ok(payload) => super::handshake_payload::decode_msg2(&payload),
                 Err(e) => {
                     tracing::debug!(
                         error = %e,
@@ -33812,7 +33829,13 @@ impl MeshNode {
             let PendingHandshake { noise, tx } = slot.remove();
             let result = noise.into_session_keys_with_binding();
             let _ = tx.send(result.map(|(keys, handshake_hash)| {
-                (keys, handshake_hash, routing_header.hop_count, flags)
+                (
+                    keys,
+                    handshake_hash,
+                    routing_header.hop_count,
+                    flags,
+                    identity,
+                )
             }));
             return;
         }
@@ -33880,13 +33903,27 @@ impl MeshNode {
             return;
         }
 
-        let msg2 = match noise.write_message(&super::handshake_payload::encode_flags()) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(error = %e, "routed handshake: write_message failed");
-                return;
-            }
-        };
+        // Slice 4: this node's entity, signed over the initiator's ephemeral,
+        // so the initiator pins us when the session is born.
+        let identity = ctx
+            .signing_identity
+            .try_sign(&super::handshake_payload::msg2_identity_message(
+                &initiator_ephemeral,
+                ctx.local_node_id,
+            ))
+            .ok()
+            .map(|signature| super::handshake_payload::Msg2Identity {
+                entity: *ctx.signing_identity.entity_id().as_bytes(),
+                signature: signature.to_bytes(),
+            });
+        let msg2 =
+            match noise.write_message(&super::handshake_payload::encode_msg2(identity.as_ref())) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(error = %e, "routed handshake: write_message failed");
+                    return;
+                }
+            };
         let (keys, handshake_hash) = match noise.into_session_keys_with_binding() {
             Ok(k) => k,
             Err(e) => {
@@ -34346,6 +34383,10 @@ impl MeshNode {
         // Slice 3: the incarnation this session was accepted under is the
         // floor a later restart proof from the same entity must beat.
         if let Some((entity, incarnation)) = verified_restart {
+            // Slice 4: the proof also names the initiator's entity for THIS
+            // session (it rode the msg1 that created it), so pin it now
+            // rather than after an announcement or an identity proof.
+            let _ = Self::pin_announced_entity(peer_node_id, &entity, ctx);
             ctx.restart_gate
                 .record(peer_node_id, entity, incarnation, |id| {
                     ctx.peers.contains_key(&id)
@@ -34434,7 +34475,16 @@ impl MeshNode {
         // keep-alive (RECONNECTION_LATENCY_PLAN slice 2). The push waits
         // out the settle, as the replay does, because it could otherwise
         // overtake the initiator's install of its end.
-        let this = if matches!(source, PeerAddr::Relayed { .. }) || hop_count == 0 {
+        let blind = matches!(source, PeerAddr::Relayed { .. });
+        // Slice 4: to a peer that attached to us, the push is owed until its
+        // first authenticated packet proves its end installed; the settle
+        // below is only the fallback.
+        let owed_push = hop_count == 0 && !blind;
+        if owed_push {
+            ctx.first_inbound_push
+                .register(peer_node_id, registered_session_id);
+        }
+        let this = if blind || owed_push {
             ctx.self_weak.get().cloned()
         } else {
             None
@@ -34454,7 +34504,11 @@ impl MeshNode {
                     if let Some(node) = this.and_then(|w| w.upgrade()) {
                         // Only schedules (a `Weak`-holding task); the strong
                         // ref drops at the end of this block.
-                        node.spawn_routed_announcement_push(peer_node_id);
+                        if owed_push {
+                            node.spawn_owed_push_fallback(peer_node_id, registered_session_id);
+                        } else {
+                            node.spawn_routed_announcement_push(peer_node_id);
+                        }
                     }
                     // A peer that attached through a routed handshake
                     // (a device reaching its hub) gets the announcements
@@ -34808,6 +34862,7 @@ impl MeshNode {
         ctx.router
             .routing_table()
             .refresh_authenticated_adjacency(peer, LIVENESS_REFRESH_INTERVAL);
+        Self::pay_owed_push(peer, session.session_id(), ctx);
     }
 
     /// Dispatch one decrypted packet: stream accounting, then the
@@ -55550,6 +55605,36 @@ impl MeshNode {
     /// only a `Weak` across the settle, never a strong ref: a node its
     /// owner drops must not outlive that drop (the same contract as the
     /// background loops).
+    /// The fallback for a push owed on the first inbound packet (slice 4):
+    /// after the settle, push unless the first packet already did.
+    fn spawn_owed_push_fallback(&self, peer_node_id: u64, session_id: u64) {
+        let Some(weak) = self.self_weak.get().cloned() else {
+            return;
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(REPLAY_SETTLE[0]).await;
+            if let Some(node) = weak.upgrade() {
+                if node.first_inbound_push.take(peer_node_id, session_id) {
+                    node.push_local_announcement(peer_node_id).await;
+                }
+            }
+        });
+    }
+
+    /// The owed push, on the peer's first authenticated packet on the
+    /// session it was owed on (slice 4). A `Weak`-holding task, like the
+    /// other post-install pushes.
+    fn pay_owed_push(peer: u64, session_id: u64, ctx: &DispatchCtx) {
+        if !ctx.first_inbound_push.take(peer, session_id) {
+            return;
+        }
+        if let Some(node) = ctx.self_weak.get().and_then(std::sync::Weak::upgrade) {
+            tokio::spawn(async move {
+                node.push_local_announcement(peer).await;
+            });
+        }
+    }
+
     fn spawn_routed_announcement_push(&self, peer_node_id: u64) {
         let Some(weak) = self.self_weak.get().cloned() else {
             return;
@@ -56728,7 +56813,7 @@ impl MeshNode {
         relay_addr: PeerAddr,
         dest_pubkey: &[u8; 32],
         dest_node_id: u64,
-    ) -> Result<(SessionKeys, [u8; 32], u8, Option<u8>), AdapterError> {
+    ) -> Result<(SessionKeys, [u8; 32], u8, Option<u8>, Option<EntityId>), AdapterError> {
         // Build msg1. Prologue uses *routing-identity* (32-bit) versions
         // of (self, dest) — that's what a malicious relay could see and
         // rewrite in the routing header, so binding those bits into the
@@ -56839,7 +56924,21 @@ impl MeshNode {
                     return Err(AdapterError::Connection("handshake timeout".into()));
                 }
             };
-        Ok(established)
+        let (keys, handshake_hash, hops, flags, identity) = established;
+        // Slice 4: the responder's entity, if its msg2 signed it over OUR
+        // ephemeral (msg1's first 32 bytes) and it derives the node id we
+        // dialed. Anything else is no identity: the session stands.
+        let ephemeral: Option<[u8; 32]> = msg1.get(..32).and_then(|e| e.try_into().ok());
+        let responder = identity.zip(ephemeral).and_then(|(id, ephemeral)| {
+            let entity = EntityId::from_bytes(id.entity);
+            if entity.node_id() != dest_node_id {
+                return None;
+            }
+            let message = super::handshake_payload::msg2_identity_message(&ephemeral, dest_node_id);
+            entity.verify_bytes(&message, &id.signature).ok()?;
+            Some(entity)
+        });
+        Ok((keys, handshake_hash, hops, flags, responder))
     }
 
     /// Connect to `dest_node_id` via a routed handshake through
@@ -56914,7 +57013,7 @@ impl MeshNode {
         let begun = std::time::Instant::now();
         let window = self.session_rotation_defer_window();
         let mut attempt = 0;
-        let (keys, handshake_hash, hops, peer_flags) = loop {
+        let (keys, handshake_hash, hops, peer_flags, responder_identity) = loop {
             attempt += 1;
             let started = begun.elapsed();
             match self
@@ -56954,6 +57053,11 @@ impl MeshNode {
             return Err(self.install_refused());
         }
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
+        // Slice 4: pin the responder's entity from its msg2 now, so a first
+        // call to it needs no corrective round trips.
+        if let Some(entity) = responder_identity {
+            let _ = Self::pin_announced_entity(dest_node_id, &entity, &self.dispatch_ctx());
+        }
         // An initiator holds the far end's Noise key, so it can redial it
         // through the same relay (RECONNECTION_LATENCY_PLAN slice 2). A
         // blind-relay or RTC endpoint is not a plain address to dial again.
@@ -57093,7 +57197,7 @@ impl MeshNode {
         direct: bool,
     ) -> Result<bool, AdapterError> {
         let mut attempt = 0;
-        let (keys, handshake_hash, hops, peer_flags) = loop {
+        let (keys, handshake_hash, hops, peer_flags, responder_identity) = loop {
             attempt += 1;
             match self
                 .try_connect_via_once(PeerAddr::Udp(target_addr), dest_pubkey, dest_node_id)
@@ -57136,6 +57240,11 @@ impl MeshNode {
             return Ok(false);
         }
         self.note_peer_flags(dest_node_id, session_id, peer_flags);
+        // Slice 4: pin the responder's entity from its msg2 now, so a first
+        // call to it needs no corrective round trips.
+        if let Some(entity) = responder_identity {
+            let _ = Self::pin_announced_entity(dest_node_id, &entity, &self.dispatch_ctx());
+        }
         Ok(true)
     }
 
@@ -65420,7 +65529,7 @@ mod routed_handshake_pending_tests {
         // The genuine reply still finds its initiator and completes.
         let (parsed, header, source) = routed(&msg2, RESPONDER_ID, node.node_id);
         MeshNode::handle_routed_handshake(&parsed, &header, source, &ctx);
-        let (keys, binding, _hops, _flags) = rx
+        let (keys, binding, _hops, _flags, _identity) = rx
             .try_recv()
             .expect("the genuine msg2 resolves the waiter")
             .expect("the genuine msg2 completes the handshake");

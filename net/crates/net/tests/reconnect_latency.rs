@@ -534,6 +534,7 @@ async fn restart_and_redial() {
     let old_session = a.peer_session_id(b.node_id());
     let (b2, dial, call) = crash_and_redial(&a, &b, &b_ident, &link, second_boot).await;
     assert_ne!(a.peer_session_id(b2.node_id()), old_session);
+
     eprintln!(
         "[reconnect] restart_and_redial dial={} call={}",
         ms(Some(dial)),
@@ -942,5 +943,69 @@ async fn legacy_restart_with_a_new_capability() {
     assert!(
         view < Duration::from_millis(600),
         "legacy restart regressed: {view:?}"
+    );
+}
+
+/// Slice 4: a routed session is born authenticated in both directions.
+/// Neither node ever announces anything, which used to leave each without
+/// the other's pin until an announcement or an identity-proof exchange
+/// (and a first call paying the corrective round trips for it). Now the
+/// initiator pins the responder from the identity its msg2 signed over the
+/// initiator's ephemeral, and the responder pins the initiator from the
+/// restart proof in its msg1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_session_is_born_with_both_pins() {
+    let x = build(&Ident::generate(), first_boot).await;
+    let y = build(&Ident::generate(), same).await;
+    let link = Link::new(x.local_addr(), y.local_addr()).await;
+    x.start();
+    y.start();
+    x.connect_via(link.b_as_seen_by_a(), y.public_key(), y.node_id())
+        .await
+        .expect("routed handshake");
+    assert_eq!(
+        x.peer_entity_id(y.node_id()).as_ref(),
+        Some(y.entity_id()),
+        "the initiator pinned the responder when its connect returned"
+    );
+    let pinned = time_until(Duration::from_millis(500), || {
+        y.peer_entity_id(x.node_id()).as_ref() == Some(x.entity_id())
+    })
+    .await;
+    eprintln!("[reconnect] born_pins responder_pin={}", ms(pinned));
+    assert!(
+        pinned.is_some_and(|t| t < Duration::from_millis(50)),
+        "the responder pinned the initiator at install: {pinned:?}"
+    );
+}
+
+/// Slice 4: the restarted node learns its neighbour's capabilities as soon
+/// as its own first packet reaches the neighbour. The neighbour's push to a
+/// peer that attached to it through a single-hop routed handshake used to
+/// wait a fixed settle (250 ms) so it could not overtake the initiator's
+/// install; the initiator's first authenticated packet now proves the
+/// install, and the push goes then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_node_sees_its_neighbours_capabilities_at_once() {
+    let Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    } = adjacent(first_boot).await;
+    serve(&a, "a-echo").await;
+    let (b2, _) = restart(&b, &b_ident, &link, &["echo"], second_boot).await;
+    let t0 = Instant::now();
+    b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
+        .await
+        .expect("redial");
+    let call = time_to_call_service(&b2, "a-echo", Duration::from_secs(5))
+        .await
+        .map(|_| t0.elapsed());
+    eprintln!("[reconnect] restarted_sees_neighbour call={}", ms(call));
+    let call = call.expect("the restarted node calls its neighbour's capability");
+    assert!(
+        call < Duration::from_millis(250),
+        "the neighbour's push waited for the settle again: {call:?}"
     );
 }
