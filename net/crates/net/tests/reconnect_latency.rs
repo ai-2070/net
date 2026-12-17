@@ -875,6 +875,39 @@ async fn a_failed_redial_is_retried_when_its_backoff_ends() {
     );
 }
 
+/// X attaches to A through a single-hop routed handshake, as every redial
+/// does, and then nothing but heartbeats crosses their link. A must go on
+/// relaying to X for as long as X is alive. A's route to X used to be stamped
+/// once, at the attach, and to expire 3 x session_timeout later (90 s at
+/// defaults) with X heartbeating all the while: B's answers then died at A's
+/// route lookup, though A itself could still call X.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_attached_by_a_routed_handshake_stays_relayable() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let x = build(&Ident::generate(), same).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    assert!(
+        time_to_call(&x, b.node_id(), "echo", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "precondition: x can call b through a"
+    );
+
+    let route_age = scaled(Duration::from_secs(30)) * 3;
+    tokio::time::sleep(route_age * 2).await;
+    let call = time_to_call(&x, b.node_id(), "echo", Duration::from_secs(1)).await;
+    eprintln!("[reconnect] stays_relayable call={}", ms(call));
+    assert!(call.is_some(), "a stopped relaying to its live neighbour x");
+}
+
 /// The link drops for less than the failure detector's verdict (3 ×
 /// session_timeout) and comes back. Nothing was torn down, so the floor
 /// is one round trip after the heal. Reliable packets in flight at the cut

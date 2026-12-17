@@ -32906,16 +32906,28 @@ impl MeshNode {
     ) {
         let session_id = session.session_id();
         ctx.peer_transitions.with(peer_node_id, || {
+            // `Some(routed)` while the session is still the installed one.
             let current = ctx
                 .peers
                 .get(&peer_node_id)
-                .is_some_and(|p| p.session.session_id() == session_id);
-            if current {
+                .filter(|p| p.session.session_id() == session_id)
+                .map(|p| !p.transport.is_direct());
+            if let Some(routed) = current {
                 // Stamp the INCARNATION this heartbeat authenticated
                 // under, so a later failure verdict names the session
                 // that actually died.
                 ctx.failure_detector
                     .heartbeat_for_incarnation(peer_node_id, source, session_id);
+                // Its route lives exactly as long as its liveness record:
+                // an idle neighbour sends nothing but heartbeats, and they
+                // are too few to need a rate limit.
+                if routed {
+                    ctx.router.routing_table().refresh_ordinary_neighbour(
+                        peer_node_id,
+                        source,
+                        Duration::ZERO,
+                    );
+                }
             }
         });
         Self::pay_owed_push(peer_node_id, session_id, ctx);
@@ -33494,13 +33506,19 @@ impl MeshNode {
         // straight to the peer (no routing header). That is the peer's NAT
         // mapping or address having moved — acted on below only once the
         // packet authenticates (RECONNECTION_LATENCY_PLAN slice 6).
+        // The fourth: the peer attached through a routed handshake, so its
+        // route is an ordinary one that this packet renews.
         let matched = ctx
             .addr_to_node
             .get(&source)
             .map(|e| *e.value())
             .and_then(|nid| peers.get(&nid))
             .filter(|p| p.session.session_id() == session_id)
-            .map(|p| (p.value().node_id, p.value().session.clone(), false))
+            .map(|p| {
+                let peer = p.value();
+                let routed = !peer.transport.is_direct();
+                (peer.node_id, peer.session.clone(), false, routed)
+            })
             .or_else(|| {
                 peers
                     .iter()
@@ -33508,10 +33526,11 @@ impl MeshNode {
                     .map(|e| {
                         let peer = e.value();
                         let moved = !peer.transport.needs_routing_header() && peer.addr() != source;
-                        (peer.node_id, peer.session.clone(), moved)
+                        let routed = !peer.transport.is_direct();
+                        (peer.node_id, peer.session.clone(), moved, routed)
                     })
             });
-        let (peer_node_id, session, moved) = match matched {
+        let (peer_node_id, session, moved, routed) = match matched {
             Some(x) => x,
             None => return,
         };
@@ -33548,6 +33567,13 @@ impl MeshNode {
 
         if Self::process_local_packet(parsed, peer_node_id, &session, ctx) {
             Self::note_authenticated_liveness(peer_node_id, source, &session, ctx);
+            if routed {
+                ctx.router.routing_table().refresh_ordinary_neighbour(
+                    peer_node_id,
+                    source,
+                    LIVENESS_REFRESH_INTERVAL,
+                );
+            }
             if moved {
                 Self::note_peer_moved(peer_node_id, source, ctx);
             }
