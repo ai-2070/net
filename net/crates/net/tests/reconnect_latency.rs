@@ -784,7 +784,11 @@ async fn a_stale_end_to_end_session_is_replaced_on_the_era_cue() {
 
 /// The link drops for less than the failure detector's verdict (3 ×
 /// session_timeout) and comes back. Nothing was torn down, so the floor
-/// is one round trip after the heal.
+/// is one round trip after the heal. Reliable packets in flight at the cut
+/// (here the setup's aborted probe calls) used to leave a sequence gap per
+/// stream that closed only after a NACK round trip each, request stream
+/// then reply stream (96 ms here); since slice 6 they ride the first fresh
+/// packet on their stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn short_drop() {
     let Adjacent { a, link, .. } = adjacent(same).await;
@@ -795,8 +799,9 @@ async fn short_drop() {
     let call = time_to_call_service(&a, "echo", Duration::from_secs(5)).await;
     eprintln!("[reconnect] short_drop call={}", ms(call));
     let call = call.expect("a short drop recovers");
+    // One round trip (31 ms on this harness), with headroom.
     assert!(
-        call < Duration::from_millis(500),
+        call < Duration::from_millis(75),
         "short drop regressed: {call:?} after heal ({:?} since t0)",
         t0.elapsed()
     );

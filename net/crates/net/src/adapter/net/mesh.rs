@@ -50868,8 +50868,59 @@ impl MeshNode {
         });
 
         drop(builder);
+        // The packets this stream is still waiting out a timeout backoff
+        // on ride with this fresh one, so the receiver can close the gap
+        // they left now rather than a NACK round trip later
+        // (RECONNECTION_LATENCY_PLAN slice 6: a short drop).
+        if reliable && !dropped_for_test {
+            self.resend_backed_off(&session, &route, stream_id).await;
+        }
         session.touch();
         PeerPublishOutcome::Sent
+    }
+
+    /// Resend, to `route`, the packets `stream_id` is waiting out a timeout
+    /// backoff on ([`NetSession::take_backed_off_resends`]): rebuilt with
+    /// fresh counters exactly as the retransmit tick rebuilds them. A no-op
+    /// within one RTO of the last such resend, and for a stream with
+    /// nothing backed off.
+    async fn resend_backed_off(
+        &self,
+        session: &Arc<NetSession>,
+        route: &WireRoute,
+        stream_id: u64,
+    ) {
+        let due = session.take_backed_off_resends(stream_id);
+        if due.is_empty() {
+            return;
+        }
+        let mut packets = Vec::with_capacity(due.len());
+        {
+            let pool = session.thread_local_pool();
+            let mut builder = pool.get();
+            for d in &due {
+                if let Some(f) = d.fragment {
+                    builder.set_fragment(f.fragment_id, f.fragment_offset, f.frag_flags);
+                }
+                builder.set_channel_hash(d.header.map_or(0, |h| h.channel_hash));
+                if let Some(h) = d.header {
+                    builder.set_origin_hash(h.origin_hash);
+                }
+                packets.push(builder.build(d.stream_id, d.seq, &d.events, d.flags));
+            }
+        }
+        for packet in packets {
+            if self
+                .sink
+                .send(&route.frame(&packet), route.addr)
+                .await
+                .is_ok()
+            {
+                self.control_stats
+                    .retransmit_packets_sent
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Encode a [`super::behavior::fold::SignedAnnouncement`] and
