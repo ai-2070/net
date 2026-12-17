@@ -62,9 +62,22 @@
 //!   on them stays bounded whatever the senders do.
 //!
 //! So parts traffic costs a link one slot per provider rather than one per
-//! envelope, a provider that overruns its share is refused alone, and a peer
-//! minting providers still runs into the same per-peer and global slot caps as
-//! a peer minting legacy identities, fail-closed as before.
+//! envelope, and a peer minting providers still runs into the same per-peer
+//! and global slot caps as a peer minting legacy identities, fail-closed as
+//! before.
+//!
+//! # A full share evicts its own oldest identity (decision 1A follow-up)
+//!
+//! A provider whose share is full used to be refused its NEWEST identities —
+//! the latest revision and the keep-alive refreshes — while its superseded
+//! ones were kept, so members behind the relay saw stale state for up to the
+//! retention horizon. A full share now evicts its own oldest-generation
+//! identity to admit a newer one. The global and per-peer bounds stay
+//! fail-closed and never evict. Why eviction is safe here when the gate's
+//! global rule forbids it — "an evicted key's duplicates would be re-admitted
+//! and re-flooded" — is argued at [`ScopedAnnRelayGate::admit_part`]: inside one
+//! provider's share that re-forward cannot loop, and it is paid from the
+//! same per-peer budget as every other admission.
 
 use std::collections::BTreeMap;
 
@@ -167,6 +180,9 @@ pub struct RelayDedupKey {
 ///   outage (§7 — see `MAX_ENTRIES_PER_PEER`);
 /// * a provider's parts envelopes (slice 11) share one slot, with their own
 ///   per-provider, per-peer and global identity bounds (see the module docs).
+///   The per-peer and global ones are fail-closed like the slot caps; a full
+///   provider share evicts its own oldest identity, the one exception, argued
+///   at [`Self::admit_part`].
 #[derive(Default)]
 pub struct ScopedAnnRelayGate {
     inner: Mutex<RelayGateInner>,
@@ -259,6 +275,18 @@ struct PartsShare {
     admitted_by: u64,
     /// The remembered identities, by generation.
     seen: BTreeMap<u64, SeenEntry>,
+    /// Identities this share evicted while full, still charged to their
+    /// deliverer, to the parts total and to this share's admissions until
+    /// their own horizon: `(deadline, deliverer)`. The share (and its slot)
+    /// lasts while it holds or is charged anything.
+    evicted: Vec<(u64, u64)>,
+}
+
+impl PartsShare {
+    /// Identities admitted within the horizon: held, and evicted.
+    fn admissions(&self) -> usize {
+        self.seen.len() + self.evicted.len()
+    }
 }
 
 #[derive(Default)]
@@ -280,11 +308,36 @@ struct RelayGateInner {
     parts: BTreeMap<PartsShareKey, PartsShare>,
     /// Parts identities held across every share.
     parts_len: usize,
-    /// Parts identities held per ingress peer (the identity's deliverer).
+    /// Parts identities charged per ingress peer (the identity's deliverer):
+    /// the ones held, and the ones a full share evicted before their horizon
+    /// (`PartsShare::evicted`). An eviction frees room in the share, never in
+    /// the deliverer's budget.
     parts_per_peer: BTreeMap<u64, usize>,
+    /// Evicted identities still charged, across every share. Bounded by
+    /// [`ScopedAnnRelayGate::MAX_PART_IDENTITIES`] together with `parts_len`.
+    parts_evicted: usize,
     /// The last second swept. Deadlines are whole seconds, so a second sweep
     /// within the same second (or at an earlier one) removes nothing.
     swept_at: Option<u64>,
+    /// Counters (see [`RelayGateCounters`]).
+    counters: RelayGateCounters,
+}
+
+/// What the relay gate refused and evicted, monotonic. A provider over its
+/// parts share shows up in `parts_evicted`; any peer or provider over a
+/// budget, in the refusals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelayGateCounters {
+    /// Parts identities a full share evicted (its oldest) to admit a newer
+    /// identity of the same provider.
+    pub parts_evicted: u64,
+    /// Fresh parts identities refused: the deliverer over its parts budget,
+    /// the parts total full, no gate slot for a new share, or an identity no
+    /// newer than everything its full share holds.
+    pub parts_refused: u64,
+    /// Fresh legacy identities refused: the deliverer over its slot budget,
+    /// or the gate full.
+    pub refused: u64,
 }
 
 /// Take one from `peer`'s count, removing the peer at zero.
@@ -321,6 +374,7 @@ impl RelayGateInner {
         });
         let parts_per_peer = &mut self.parts_per_peer;
         let parts_len = &mut self.parts_len;
+        let parts_evicted = &mut self.parts_evicted;
         self.parts.retain(|_, share| {
             share.seen.retain(|_, entry| {
                 if now_secs < entry.deadline {
@@ -330,12 +384,26 @@ impl RelayGateInner {
                 *parts_len = parts_len.saturating_sub(1);
                 false
             });
-            if share.seen.is_empty() {
+            share.evicted.retain(|&(deadline, deliverer)| {
+                if now_secs < deadline {
+                    return true;
+                }
+                uncharge(parts_per_peer, deliverer);
+                *parts_evicted = parts_evicted.saturating_sub(1);
+                false
+            });
+            if share.admissions() == 0 {
                 uncharge(per_peer, share.admitted_by);
                 return false;
             }
             true
         });
+    }
+
+    /// Parts identities charged to the total: held, and evicted before their
+    /// horizon.
+    fn parts_charged(&self) -> usize {
+        self.parts_len + self.parts_evicted
     }
 }
 
@@ -375,21 +443,35 @@ impl ScopedAnnRelayGate {
     ///
     /// Sized from the owner record's bound (S11-2: 1,024 services) at one part
     /// per envelope (S11-1): with 43-byte service names such a set is 52
-    /// parts, and within one retention horizon a provider sends at most about
-    /// two eras of it (its re-flood, S11-3, comes every ~600 s) plus a
-    /// refresh per keep-alive — 107 identities, measured from the emitter.
-    /// 256 leaves room for revisions and longer names. A provider past it is
-    /// refused alone; members repair what it lost.
+    /// parts, and within one retention horizon a provider floods at most
+    /// about two copies of its era (the era, and its re-flood, S11-3, every
+    /// ~600 s) plus a refresh per keep-alive — 108 identities, measured from
+    /// the emitter with renewal and re-sealing in place (decision 1A: the
+    /// renewed envelopes a keep-alive re-seals answer catch-up and repair
+    /// unicast, and never enter a relay gate). 256 leaves room for revisions
+    /// and longer names. A full share evicts its own oldest identity
+    /// ([`Self::admit_part`]).
     pub const MAX_PART_IDENTITIES_PER_PROVIDER: usize = 256;
-    /// The most parts identities the gate holds across every share: the
-    /// memory bound of the parts side (about 8 MiB at the cap, by generous
-    /// per-entry accounting), independent of how many providers are minted.
+    /// The most parts identities one provider's share admits per retention
+    /// horizon, held and evicted together ([`Self::admit_part`], point 4):
+    /// four shares' worth. The largest owner set floods 108 identities a
+    /// horizon held steady, and 115 changing at every announce of the default
+    /// 10 s interval (measured from the emitter: its era and 60 one-part
+    /// revisions), so this binds only a provider flooding several times faster
+    /// than any emitter does. Past it the provider is refused alone, as
+    /// decision 2B refused it at its share.
+    pub const MAX_PART_ADMISSIONS_PER_PROVIDER: usize = 4 * Self::MAX_PART_IDENTITIES_PER_PROVIDER;
+    /// The most parts identities the gate charges across every share: those
+    /// held and those a full share evicted before their horizon. The memory
+    /// bound of the parts side (about 8 MiB at the cap, by generous per-entry
+    /// accounting), independent of how many providers are minted.
     pub const MAX_PART_IDENTITIES: usize = 131_072;
     /// The most parts identities delivered by ONE ingress peer that the gate
-    /// holds at once: an eighth, as for the per-peer slot cap (1,024 of
-    /// 8,192), so one peer cannot exhaust the parts side for everyone else.
-    /// About 150 providers of 1,024 services per ingress link; with smaller
-    /// sets the per-peer slot cap (one slot per provider) binds first.
+    /// charges at once (held, or evicted before their horizon): an eighth, as
+    /// for the per-peer slot cap (1,024 of 8,192), so one peer cannot exhaust
+    /// the parts side for everyone else. About 150 providers of 1,024
+    /// services per ingress link; with smaller sets the per-peer slot cap
+    /// (one slot per provider) binds first.
     pub const MAX_PART_IDENTITIES_PER_PEER: usize = Self::MAX_PART_IDENTITIES / 8;
 
     /// A fresh, empty gate.
@@ -438,12 +520,14 @@ impl ScopedAnnRelayGate {
         // Per-peer budget FIRST, so a flooding peer exhausts its own share
         // before it can apply any pressure to the global cap.
         if inner.per_peer.get(&from_node).copied().unwrap_or(0) >= Self::MAX_ENTRIES_PER_PEER {
+            inner.counters.refused += 1;
             return RelayAdmission::Drop;
         }
         if inner.occupancy() >= Self::MAX_ENTRIES {
             // FAIL-CLOSED at capacity: never evict an active seen-key to make
             // room, or a re-flooded duplicate for that key would be admitted
             // again and reflood. The horizon sweep above is the only reclaim.
+            inner.counters.refused += 1;
             return RelayAdmission::Drop;
         }
         inner.seen.insert(
@@ -464,10 +548,59 @@ impl ScopedAnnRelayGate {
     ///
     /// A fresh identity is admitted iff its deliverer `from_node` is under
     /// [`Self::MAX_PART_IDENTITIES_PER_PEER`], the gate is under
-    /// [`Self::MAX_PART_IDENTITIES`], and either the provider's share exists
-    /// and is under [`Self::MAX_PART_IDENTITIES_PER_PROVIDER`], or it does
-    /// not and a gate slot is free for it under the per-peer and global caps
-    /// legacy identities use. Every refusal is fail-closed, as in `admit`.
+    /// [`Self::MAX_PART_IDENTITIES`], and either the provider's share exists,
+    /// or it does not and a gate slot is free for it under the per-peer and
+    /// global caps legacy identities use. Each of those refusals is
+    /// fail-closed, as in `admit`: nothing is evicted to make room.
+    ///
+    /// # A full share evicts its own oldest identity
+    ///
+    /// A share already holding [`Self::MAX_PART_IDENTITIES_PER_PROVIDER`]
+    /// identities admits a NEWER one by evicting its own oldest generation
+    /// (a provider's generations are its monotonic per-envelope clock, so the
+    /// oldest is its most superseded envelope). An identity no newer than
+    /// everything the full share holds is refused. Refusing the newest
+    /// instead lost exactly what members need — the latest revision and the
+    /// keep-alive refreshes — and kept what they no longer do.
+    ///
+    /// The gate's global rule is never to evict an active key to make room,
+    /// because the evicted key's duplicates would be re-admitted and
+    /// re-flooded: evicting under pressure, a node forwards every late copy
+    /// of every evicted envelope again, and an attacker minting identities
+    /// decides whose. None of that holds inside one share:
+    ///
+    /// 1. **Only the provider can evict from its share.** The share key is
+    ///    the provider, grant and handle under the provider's outer
+    ///    signature, so only that provider's own envelopes (or replays of
+    ///    them) can fill it. Minting providers opens new shares, each paying
+    ///    a gate slot as before; it never evicts anyone else's identity.
+    /// 2. **An evicted identity is not re-admitted while the share is full.**
+    ///    It was the share's oldest, and while the share stays full every
+    ///    admission replaces the oldest with something newer, so the share's
+    ///    oldest only moves forward: a late duplicate of the evicted identity
+    ///    is no newer than everything held and is refused, not re-forwarded.
+    ///    Once the share drains below its bound (its identities pass the
+    ///    horizon, or are released), re-admitting it is the same as
+    ///    re-admitting any identity whose horizon passed, which the gate has
+    ///    always allowed.
+    /// 3. **The flood budget is unchanged.** An evicted identity stays charged
+    ///    to its deliverer's parts budget and to the parts total until its
+    ///    own horizon. Eviction frees room in the share, never admission
+    ///    budget: one ingress peer still gets at most
+    ///    [`Self::MAX_PART_IDENTITIES_PER_PEER`] parts identities forwarded
+    ///    per horizon however its providers' shares churn, fail-closed past
+    ///    that, and the total stays bounded by [`Self::MAX_PART_IDENTITIES`].
+    ///
+    /// 4. **One provider cannot spend its link's budget alone.** A share
+    ///    admits at most [`Self::MAX_PART_ADMISSIONS_PER_PROVIDER`] identities
+    ///    per horizon, held and evicted together; past that it is refused,
+    ///    fail-closed. Without it, a provider evicting its own share could
+    ///    spend its ingress peer's whole parts budget and starve every other
+    ///    provider on that link — the property decision 2B gave each share.
+    ///
+    /// So the re-forward an eviction allows is bounded by the share (points
+    /// 2 and 4) and paid from the same per-peer budget as any other admission
+    /// (point 3). Evictions and refusals are counted ([`Self::counters`]).
     pub fn admit_part(
         &self,
         from_node: u64,
@@ -475,7 +608,8 @@ impl ScopedAnnRelayGate {
         hop_count: u8,
         now_secs: u64,
     ) -> RelayAdmission {
-        let mut inner = self.inner.lock();
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
         inner.sweep(now_secs);
         let share_key = PartsShareKey::of(&key);
         let share_len = match inner.parts.get_mut(&share_key) {
@@ -488,19 +622,43 @@ impl ScopedAnnRelayGate {
             None => None,
         };
         // The deliverer's parts budget first, as `admit` checks the per-peer
-        // budget before the global cap.
+        // budget before the global cap. Both count evicted identities until
+        // their horizon (point 3 above), and neither ever evicts.
         if inner.parts_per_peer.get(&from_node).copied().unwrap_or(0)
             >= Self::MAX_PART_IDENTITIES_PER_PEER
         {
+            inner.counters.parts_refused += 1;
             return RelayAdmission::Drop;
         }
-        if inner.parts_len >= Self::MAX_PART_IDENTITIES {
+        if inner.parts_charged() >= Self::MAX_PART_IDENTITIES {
+            inner.counters.parts_refused += 1;
             return RelayAdmission::Drop;
         }
         match share_len {
             Some(len) => {
-                if len >= Self::MAX_PART_IDENTITIES_PER_PROVIDER {
+                let Some(share) = inner.parts.get_mut(&share_key) else {
                     return RelayAdmission::Drop;
+                };
+                // A provider's own admission rate (point 4 above), fail-closed.
+                if share.admissions() >= Self::MAX_PART_ADMISSIONS_PER_PROVIDER {
+                    inner.counters.parts_refused += 1;
+                    return RelayAdmission::Drop;
+                }
+                if len >= Self::MAX_PART_IDENTITIES_PER_PROVIDER {
+                    // Full: evict this share's oldest identity, unless the
+                    // newcomer is no newer than it (point 2 above).
+                    let oldest = share.seen.keys().next().copied();
+                    let Some(oldest) = oldest.filter(|oldest| key.generation > *oldest) else {
+                        inner.counters.parts_refused += 1;
+                        return RelayAdmission::Drop;
+                    };
+                    let Some(evicted) = share.seen.remove(&oldest) else {
+                        return RelayAdmission::Drop;
+                    };
+                    share.evicted.push((evicted.deadline, evicted.admitted_by));
+                    inner.parts_len = inner.parts_len.saturating_sub(1);
+                    inner.parts_evicted += 1;
+                    inner.counters.parts_evicted += 1;
                 }
             }
             None => {
@@ -509,9 +667,11 @@ impl ScopedAnnRelayGate {
                 if inner.per_peer.get(&from_node).copied().unwrap_or(0)
                     >= Self::MAX_ENTRIES_PER_PEER
                 {
+                    inner.counters.parts_refused += 1;
                     return RelayAdmission::Drop;
                 }
                 if inner.occupancy() >= Self::MAX_ENTRIES {
+                    inner.counters.parts_refused += 1;
                     return RelayAdmission::Drop;
                 }
                 *inner.per_peer.entry(from_node).or_insert(0) += 1;
@@ -520,6 +680,7 @@ impl ScopedAnnRelayGate {
         let share = inner.parts.entry(share_key).or_insert_with(|| PartsShare {
             admitted_by: from_node,
             seen: BTreeMap::new(),
+            evicted: Vec::new(),
         });
         share.seen.insert(
             key.generation,
@@ -534,6 +695,11 @@ impl ScopedAnnRelayGate {
         RelayAdmission::Fresh
     }
 
+    /// The gate's refusal and eviction counters.
+    pub fn counters(&self) -> RelayGateCounters {
+        self.inner.lock().counters
+    }
+
     /// [`Self::release`] for an identity admitted by [`Self::admit_part`]:
     /// returns the identity to its deliverer's parts budget, and the share's
     /// slot when it was the share's last identity.
@@ -546,7 +712,7 @@ impl ScopedAnnRelayGate {
         let Some(entry) = share.seen.remove(&key.generation) else {
             return;
         };
-        let emptied = share.seen.is_empty().then_some(share.admitted_by);
+        let emptied = (share.admissions() == 0).then_some(share.admitted_by);
         if emptied.is_some() {
             inner.parts.remove(&share_key);
         }
@@ -1167,11 +1333,11 @@ mod tests {
     // ------------------------------------------------------------------
 
     /// Parts identities of one owner set across a retention horizon, as the
-    /// org emitter produces them for 1,024 services with 43-byte names: two
-    /// eras of 52 parts plus three keep-alives. Measured from the real
-    /// emitter in
+    /// org emitter floods them for 1,024 services with 43-byte names: the era
+    /// of 52 parts, its re-flood, and four keep-alives (renewed re-seals are
+    /// unicast and never reach a gate). Measured from the real emitter in
     /// `mesh::capability_parts::org::tests::a_link_carrying_a_hundred_full_owner_sets_forwards_every_parts_envelope`.
-    const FULL_SET_IDENTITIES: u64 = 107;
+    const FULL_SET_IDENTITIES: u64 = 108;
 
     /// A granted (non-owner) relay identity: a real grant id.
     fn granted_key(index: u64, generation: u64) -> RelayDedupKey {
@@ -1236,11 +1402,15 @@ mod tests {
         assert!(gate.admit_fresh(OTHER, granted_key(u64::MAX, 1), 1_000));
     }
 
-    /// A provider that sends more parts envelopes than its share holds is
-    /// refused alone: other providers on the same link keep their whole sets.
+    /// A provider that floods more parts envelopes per horizon than its
+    /// share admits is refused alone: other providers on the same link keep
+    /// their whole sets. Its share holds 256 identities, evicting its oldest
+    /// for newer ones, until it has admitted
+    /// [`ScopedAnnRelayGate::MAX_PART_ADMISSIONS_PER_PROVIDER`].
     ///
-    /// Red-witness: removing the per-provider bound lets the greedy provider
-    /// take the link's whole parts budget, and the honest sets are refused.
+    /// Red-witness: removing the admission bound lets the greedy provider's
+    /// evictions spend the link's whole parts budget, and the honest sets are
+    /// refused; removing the per-provider bound altogether does the same.
     #[test]
     fn one_provider_over_its_share_is_bounded_without_affecting_others() {
         let gate = ScopedAnnRelayGate::new();
@@ -1249,8 +1419,14 @@ mod tests {
         let flood = 2 * ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PEER as u64;
         assert_eq!(
             offer_parts(&gate, LINK, GREEDY, flood),
-            ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER as u64,
-            "one provider is capped at its share",
+            ScopedAnnRelayGate::MAX_PART_ADMISSIONS_PER_PROVIDER as u64,
+            "one provider is capped at its share's admissions",
+        );
+        let (_, shares, held) = gate.occupancy_for_test();
+        assert_eq!(
+            (shares, held),
+            (1, ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER),
+            "and holds one share's worth",
         );
         for provider in 0..100 {
             assert_eq!(
@@ -1260,10 +1436,138 @@ mod tests {
             );
         }
         assert!(gate.admit_fresh(LINK, key_n(u64::MAX, 1), 1_000));
-        // Its share still deduplicates: a copy of an admitted identity drops.
+        // Its share still deduplicates: a copy of an identity it holds drops,
+        // and so does one it evicted.
+        let newest = 1_000 + ScopedAnnRelayGate::MAX_PART_ADMISSIONS_PER_PROVIDER as u64 - 1;
+        assert_eq!(
+            gate.admit_part(LINK, key_n(GREEDY, newest), 1, 1_000),
+            RelayAdmission::Drop,
+        );
         assert_eq!(
             gate.admit_part(LINK, key_n(GREEDY, 1_000), 1, 1_000),
             RelayAdmission::Drop,
+        );
+    }
+
+    /// Decision 1A follow-up: a provider whose share is full is admitted its
+    /// NEWEST identity, and the share evicts its oldest. Refusing the newest
+    /// lost the latest revision and the keep-alive refreshes while keeping
+    /// envelopes they superseded, so members behind the relay saw stale state
+    /// until the horizon. The evicted identity is not re-admitted while the
+    /// share is full: a late copy is no newer than everything held.
+    ///
+    /// Red-witness: refusing the newest identity of a full share (the gate
+    /// before this change) drops generation 1,256.
+    #[test]
+    fn a_full_share_evicts_its_oldest_identity_for_a_newer_one() {
+        let gate = ScopedAnnRelayGate::new();
+        const LINK: u64 = 0x55;
+        const PROVIDER: u64 = 7;
+        let share = ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER as u64;
+        assert_eq!(offer_parts(&gate, LINK, PROVIDER, share), share);
+        let newest = 1_000 + share;
+        assert_eq!(
+            gate.admit_part(LINK, key_n(PROVIDER, newest), 1, 1_000),
+            RelayAdmission::Fresh,
+            "the newest identity of a full share is admitted",
+        );
+        assert_eq!(gate.occupancy_for_test(), (0, 1, share as usize));
+        assert_eq!(gate.counters().parts_evicted, 1);
+        assert_eq!(
+            gate.admit_part(LINK + 1, key_n(PROVIDER, 1_000), 1, 1_000),
+            RelayAdmission::Drop,
+            "the evicted oldest is not re-admitted while the share is full",
+        );
+        assert_eq!(
+            gate.admit_part(LINK, key_n(PROVIDER, 1_001), 0, 1_000),
+            RelayAdmission::ShorterPath,
+            "the next oldest is still held",
+        );
+        assert_eq!(gate.counters().parts_refused, 1);
+        assert_eq!(gate.counters().parts_evicted, 1);
+    }
+
+    /// An eviction stays inside the full share: it takes that provider's own
+    /// oldest identity, never another provider's, however much older that
+    /// one is, and the global and per-peer bounds never evict at all (the
+    /// witnesses above: a fresh peer's part is refused when the total is
+    /// full).
+    ///
+    /// Red-witness: evicting the gate's oldest parts identity across every
+    /// share evicts B's generation 1, which is then re-admitted.
+    #[test]
+    fn an_eviction_stays_inside_the_full_share() {
+        let gate = ScopedAnnRelayGate::new();
+        const LINK: u64 = 0x66;
+        const A: u64 = 1;
+        const B: u64 = 2;
+        for generation in 1..=10 {
+            assert_eq!(
+                gate.admit_part(LINK, key_n(B, generation), 1, 1_000),
+                RelayAdmission::Fresh
+            );
+        }
+        let share = ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER as u64;
+        assert_eq!(offer_parts(&gate, LINK, A, share + 1), share + 1);
+        assert_eq!(gate.counters().parts_evicted, 1);
+        assert_eq!(
+            gate.occupancy_for_test(),
+            (0, 2, share as usize + 10),
+            "A holds its share, B all ten",
+        );
+        for generation in 1..=10 {
+            assert_eq!(
+                gate.admit_part(LINK, key_n(B, generation), 1, 1_000),
+                RelayAdmission::Drop,
+                "B's identity {generation} is still held",
+            );
+        }
+        assert_eq!(
+            gate.admit_part(LINK, key_n(A, 1_000), 1, 1_000),
+            RelayAdmission::Drop,
+            "A's oldest went",
+        );
+    }
+
+    /// An eviction frees room in the share, never in the deliverer's budget:
+    /// the evicted identity stays charged to the peer that delivered it until
+    /// its own horizon. So a link whose providers churn their shares still
+    /// gets at most its parts budget forwarded per horizon, fail-closed, and
+    /// gets it back at the horizon.
+    ///
+    /// Red-witness: returning an evicted identity's charge at eviction lets
+    /// one link forward past its parts budget.
+    #[test]
+    fn an_evicted_identity_stays_charged_to_its_deliverer_until_its_horizon() {
+        let gate = ScopedAnnRelayGate::new();
+        const LINK: u64 = 0x77;
+        let admissions = ScopedAnnRelayGate::MAX_PART_ADMISSIONS_PER_PROVIDER as u64;
+        let budget = ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PEER as u64;
+        let providers = budget / admissions;
+        for provider in 0..providers {
+            assert_eq!(offer_parts(&gate, LINK, provider, admissions), admissions);
+        }
+        let (_, _, held) = gate.occupancy_for_test();
+        assert_eq!(
+            held as u64,
+            providers * ScopedAnnRelayGate::MAX_PART_IDENTITIES_PER_PROVIDER as u64,
+            "the link holds a share per provider",
+        );
+        assert_eq!(
+            offer_parts(&gate, LINK, providers, 1),
+            0,
+            "but has forwarded its whole parts budget: refused, fail-closed",
+        );
+        assert_eq!(
+            offer_parts(&gate, LINK + 1, providers, 1),
+            1,
+            "another link is not"
+        );
+        let later = 1_000 + ScopedAnnRelayGate::RETENTION_SECS;
+        assert_eq!(
+            gate.admit_part(LINK, key_n(providers + 1, 1), 1, later),
+            RelayAdmission::Fresh,
+            "the budget returns at the horizon",
         );
     }
 
