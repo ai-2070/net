@@ -702,16 +702,23 @@ async fn revocation_retracts_an_org_set() {
 /// past it.
 const PART_TTL: Duration = Duration::from_secs(4);
 
-/// P's keep-alive cadence. Its ticks run from P's start, [`SETTLE`] before the
-/// era: so at about 2, 6, 10 and 14 s into the era, the fourth — the re-flood
-/// (S11-3) — after every witness below has its answer.
+/// P's keep-alive cadence. Its ticks run from P's start, not the era's, so
+/// whatever phase the era starts at, the first renews its parts within one
+/// cadence (before [`ACT_AT`]) and the fourth — the re-flood (S11-3) — lands
+/// at least 12 s into the era, after every witness below has its answer.
 const KEEP_ALIVE: Duration = Duration::from_secs(4);
 
-/// How long P runs, its owner set registered but no owner certificate in its
-/// announcements (so no org era), before the era starts: every `serve_rpc`
-/// auto re-announce (300 s TTL) has gone out by then, and none can sign the
-/// era with a long expiry.
+/// How long P runs at least, its owner set registered but no owner
+/// certificate in its announcements (so no org era), before the era starts.
 const SETTLE: Duration = Duration::from_secs(2);
+
+/// How long P's announcements must have been still before the era starts.
+/// Every `serve_rpc` spawns its own re-announce (300 s TTL), so registering
+/// the owner set queues one per service; on a loaded runner they are still
+/// running past [`SETTLE`]. One landing after the era started counted as a
+/// keep-alive (an early re-flood), and the storm could coalesce the era's own
+/// announce away (no era when it returned).
+const QUIET: Duration = Duration::from_millis(500);
 
 /// When a witness acts: past [`PART_TTL`], with a keep-alive's renewal behind
 /// it, and the re-flood far ahead.
@@ -746,11 +753,26 @@ fn serve_owner_set_dark(
         .collect()
 }
 
-/// After [`SETTLE`], P turns owner-cert emission on and announces with
+/// After [`SETTLE`], once P's announcements have gone [`QUIET`], P turns
+/// owner-cert emission on and announces with
 /// [`PART_TTL`]: its first org era is signed then, expiring one TTL on.
 /// Returns when.
 async fn start_the_org_era_with_a_short_ttl(p: &MeshNode) -> Instant {
     tokio::time::sleep(SETTLE).await;
+    // Until no announce has run for QUIET: the version moves on every one,
+    // sent or coalesced.
+    let settled_by = Instant::now() + Duration::from_secs(60);
+    loop {
+        let version = p.capability_announce_version();
+        tokio::time::sleep(QUIET).await;
+        if p.capability_announce_version() == version {
+            break;
+        }
+        assert!(
+            Instant::now() < settled_by,
+            "P's serve re-announces never went quiet"
+        );
+    }
     assert_eq!(
         p.capability_part_stats().org_eras_started,
         0,
@@ -770,6 +792,12 @@ async fn start_the_org_era_with_a_short_ttl(p: &MeshNode) -> Instant {
 /// with the short TTL), and no re-flood has gone out.
 async fn past_the_part_ttl(p: &MeshNode, started: Instant) {
     tokio::time::sleep(ACT_AT.saturating_sub(started.elapsed())).await;
+    // The first keep-alive is due inside ACT_AT; on a loaded runner it can
+    // run a little late.
+    wait_until(KEEP_ALIVE, || {
+        p.capability_part_stats().org_parts_renewed > 0
+    })
+    .await;
     let stats = p.capability_part_stats();
     assert_eq!(
         stats.org_eras_started, 1,

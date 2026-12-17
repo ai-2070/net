@@ -341,20 +341,7 @@ mod tests {
         owner.replace(b"second").unwrap();
         assert_eq!(owner.read().unwrap(), b"second");
         drop(owner);
-        // On Unix the lock is `flock`, owned by the open file description. A
-        // child forked by ANOTHER test thread shares that description until
-        // its exec closes the (CLOEXEC) descriptor, so in this multithreaded
-        // test binary the lock can briefly outlive `drop`. Retry `Busy`
-        // within a bound; any other error, or a lock that never frees, fails.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let reopened = loop {
-            match EnrollmentStorage::open(&dir) {
-                Err(StorageError::Busy) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                other => break other.unwrap(),
-            }
-        };
+        let reopened = reopen_after_drop(&dir);
         assert_eq!(reopened.read().unwrap(), b"second");
         assert!(matches!(
             EnrollmentStorage::create(&dir, b"reset"),
@@ -373,6 +360,24 @@ mod tests {
         std::fs::remove_file(dir.join(SNAPSHOT)).unwrap();
         assert!(EnrollmentStorage::open(&dir).is_err());
         assert!(!dir.join(SNAPSHOT).exists());
+    }
+
+    /// Open `dir` right after its owner was dropped. On Unix the lock is
+    /// `flock`, owned by the open file description. A child forked by
+    /// ANOTHER test thread shares that description until its exec closes the
+    /// (CLOEXEC) descriptor, so in this multithreaded test binary the lock
+    /// can briefly outlive `drop`. Retry `Busy` within a bound; any other
+    /// error, or a lock that never frees, fails.
+    fn reopen_after_drop(dir: &Path) -> EnrollmentStorage {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match EnrollmentStorage::open(dir) {
+                Err(StorageError::Busy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => break other.unwrap(),
+            }
+        }
     }
 
     #[test]
@@ -399,10 +404,7 @@ mod tests {
             Err(StorageError::Uncertain)
         ));
         drop(owner);
-        assert_eq!(
-            EnrollmentStorage::open(&dir).unwrap().read().unwrap(),
-            b"second"
-        );
+        assert_eq!(reopen_after_drop(&dir).read().unwrap(), b"second");
     }
 
     #[test]

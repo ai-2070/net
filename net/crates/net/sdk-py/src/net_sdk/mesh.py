@@ -174,6 +174,7 @@ class MeshNode:
         enable_sensing: Optional[bool] = None,
         sensing_incarnation_path: Optional[str] = None,
         capability_parts: Optional[bool] = None,
+        peer_store: Optional[str] = None,
     ) -> None:
         """Construct a mesh node. Every keyword is forwarded unchanged to
         the native ``NetMesh`` constructor, which validates it.
@@ -206,6 +207,10 @@ class MeshNode:
           entry parts, so a set larger than one packet can be published.
           ``None`` = the native default (on since the transition release;
           ``False`` restores the one-packet announcement).
+        - ``peer_store``: a file recording the peers this node dials (node
+          ids, Noise public keys, addresses — nothing secret). Each is kept
+          attached, and a node started on the same file redials them all.
+          Register handlers before ``start()``.
 
         ``tests/test_sdk_mesh_ctor_parity.py`` (in the binding's test
         suite) fails if this signature drifts from the native one.
@@ -239,6 +244,7 @@ class MeshNode:
             enable_sensing=enable_sensing,
             sensing_incarnation_path=sensing_incarnation_path,
             capability_parts=capability_parts,
+            peer_store=peer_store,
         )
 
     def serve_subnet_exported(
@@ -341,6 +347,28 @@ class MeshNode:
     def peer_count(self) -> int:
         """Number of connected peers."""
         return self._native.peer_count()
+
+    def keep_attached(self, peer_node_id: int) -> bool:
+        """Keep ``peer_node_id`` attached: redial it whenever its session is
+        missing, goes quiet, is suspected, its process was replaced, or its
+        address moved. Uses the address and key this node last dialed it
+        with; ``False`` when it never dialed it (see ``keep_attached_via``).
+        """
+        return self._native.keep_attached(peer_node_id)
+
+    def keep_attached_via(self, peer_node_id: int, via: str, peer_public_key: str) -> None:
+        """``keep_attached``, dialing the peer at ``via`` (the peer itself or
+        a relay toward it) with its hex-encoded Noise public key."""
+        self._native.keep_attached_via(peer_node_id, via, peer_public_key)
+
+    def release_attached(self, peer_node_id: int) -> bool:
+        """Stop keeping ``peer_node_id`` attached; its session stays.
+        Returns whether it was kept."""
+        return self._native.release_attached(peer_node_id)
+
+    def attached_peers(self) -> list[int]:
+        """The peers this node keeps attached, ascending."""
+        return self._native.attached_peers()
 
     # ── Mesh channels (distributed pub/sub) ──────────────────────────
     #

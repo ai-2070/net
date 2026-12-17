@@ -977,6 +977,7 @@ class NetMesh:
         enable_sensing: Optional[bool] = None,
         sensing_incarnation_path: Optional[str] = None,
         capability_parts: Optional[bool] = None,
+        peer_store: Optional[str] = None,
     ) -> None:
         """Construct a new mesh node.
 
@@ -1195,6 +1196,21 @@ class NetMesh:
 
     def add_route(self, dest_node_id: int, next_hop_addr: str) -> None:
         """Add a routing table entry."""
+        ...
+    def keep_attached(self, peer_node_id: int) -> bool:
+        """Keep ``peer_node_id`` attached: redial it whenever its session is
+        missing, quiet, suspected, replaced or moved. ``False`` when this node
+        never dialed it (see ``keep_attached_via``)."""
+        ...
+    def keep_attached_via(self, peer_node_id: int, via: str, peer_public_key: str) -> None:
+        """``keep_attached``, dialing the peer at ``via`` with its hex-encoded
+        Noise public key."""
+        ...
+    def release_attached(self, peer_node_id: int) -> bool:
+        """Stop keeping ``peer_node_id`` attached; its session stays."""
+        ...
+    def attached_peers(self) -> List[int]:
+        """The peers this node keeps attached, ascending."""
         ...
     def peer_count(self) -> int: ...
     def discovered_nodes(self) -> int: ...

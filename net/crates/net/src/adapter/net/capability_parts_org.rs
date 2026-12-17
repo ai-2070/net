@@ -1158,6 +1158,19 @@ impl OrgParts {
                 origin,
                 scope: SCOPE_ORG_OWNER,
             };
+            // Only a refresh (or a beacon) has arrived for this stream: it
+            // says nothing about the provider's services, so it must not
+            // publish over the record this member already holds. An empty
+            // record here replaced the provider's legacy-envelope record and
+            // dropped it from the authorized population until a repair
+            // fetched the era's records part (`sensing_consumer`'s partial
+            // acquisition witness, intermittently). A withdrawn era is
+            // complete, so its empty record still goes out.
+            if !inner.receiver.is_complete(stream)
+                && inner.receiver.entries(stream).next().is_none()
+            {
+                continue;
+            }
             let mut services = Vec::new();
             let mut latest = 0u32;
             for (_, entry) in inner.receiver.entries(stream) {

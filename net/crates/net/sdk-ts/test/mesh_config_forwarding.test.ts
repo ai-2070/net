@@ -51,6 +51,7 @@ const FORWARDED_KEYS: (keyof MeshNodeConfig)[] = [
     'permissiveChannels',
     'enableSensing',
     'sensingIncarnationPath',
+    'peerStore',
 ];
 
 describe('MeshNode.create option forwarding', () => {
