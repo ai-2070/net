@@ -1502,6 +1502,56 @@ impl RoutingTable {
         }
     }
 
+    /// Keep the ORDINARY route to a routed-handshake neighbour fresh: the
+    /// candidate for destination `peer` that sends to `via`, the address an
+    /// authenticated frame from `peer` itself just arrived from.
+    ///
+    /// A peer that attached through a single-hop routed handshake has no
+    /// protected candidate, because its address is not proven its own, and
+    /// its pingwaves are refused for the same reason. So nothing else renews
+    /// this route, and it used to expire at `max_route_age` under a live peer.
+    ///
+    /// The caller must have authenticated the frame under `peer`'s installed
+    /// session and received it WITHOUT a routing header, so that `via` is the
+    /// peer's own end of the link rather than a relay's.
+    ///
+    /// Freshness only, as in [`Self::refresh_authenticated_adjacency`]:
+    /// - it never installs a route, moves one to another address, or revives a
+    ///   deactivated one, so a withdrawn or failed route stays gone and a
+    ///   frame from anywhere else renews nothing;
+    /// - the candidate stays ordinary: it gains no identity, and protected
+    ///   forwarding still cannot resolve it;
+    /// - no transition token is issued, and the protected candidate is not
+    ///   touched.
+    ///
+    /// Written at most once per `min_interval`. Returns whether it refreshed.
+    pub fn refresh_ordinary_neighbour(
+        &self,
+        peer: u64,
+        via: PeerAddr,
+        min_interval: std::time::Duration,
+    ) -> bool {
+        let delivers = |e: &RouteEntry| e.active && e.next_hop == via;
+        let due = self.routes.get(&peer).is_some_and(|d| {
+            d.ordinary
+                .as_ref()
+                .is_some_and(|e| delivers(e) && e.updated_at.elapsed() >= min_interval)
+        });
+        if !due {
+            return false;
+        }
+        match self.routes.get_mut(&peer) {
+            Some(mut d) => match d.ordinary.as_mut() {
+                Some(e) if delivers(e) => {
+                    e.updated_at = Instant::now();
+                    true
+                }
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
     /// Reactivate a destination's candidates
     pub fn activate_route(&self, dest_id: u64) {
         self.mutate(dest_id, |d| {
@@ -2023,6 +2073,80 @@ mod tests {
         // Unknown destination: no entry is created.
         assert!(!table.refresh_authenticated_adjacency(0xDEAD, Duration::ZERO));
         assert!(table.observe(0xDEAD).is_none());
+    }
+
+    /// `refresh_ordinary_neighbour` keeps a routed-handshake neighbour's
+    /// route effective past `max_route_age`, and gives it nothing else: no
+    /// transition, no identity, no protected reachability.
+    #[test]
+    fn refresh_ordinary_neighbour_keeps_the_route_fresh_and_ordinary() {
+        use std::time::Duration;
+        let table = RoutingTable::new(0x1111);
+        let via: PeerAddr = PeerAddr::Udp("127.0.0.1:4000".parse().unwrap());
+        const PEER: u64 = 0xC0;
+        table.add_route(PEER, via);
+        table.set_max_route_age(Duration::from_millis(50));
+        let before = table.observe(PEER).expect("installed").token;
+
+        table.backdate(PEER, Duration::from_millis(200));
+        assert_eq!(table.lookup(PEER), None, "precondition: it ages out");
+        assert!(table.refresh_ordinary_neighbour(PEER, via, Duration::ZERO));
+        assert_eq!(table.lookup(PEER), Some(via), "refreshed: effective again");
+        assert_eq!(
+            table.observe(PEER).expect("present").token,
+            before,
+            "a freshness refresh is not a transition"
+        );
+        assert_eq!(table.ordinary_of(PEER).expect("present").next_hop_id, None);
+        assert!(table.protected_of(PEER).is_none());
+        assert_eq!(
+            table.lookup_authenticated(PEER),
+            None,
+            "protected forwarding still cannot resolve it"
+        );
+
+        // Rate-limited: a fresh entry is not rewritten.
+        assert!(!table.refresh_ordinary_neighbour(PEER, via, Duration::from_secs(60)));
+    }
+
+    /// Only a frame from where the route sends renews it, and only while the
+    /// route stands: no other address, no deactivated or removed route, and
+    /// never the protected candidate.
+    #[test]
+    fn refresh_ordinary_neighbour_renews_only_the_delivering_route() {
+        use std::time::Duration;
+        let table = RoutingTable::new(0x1111);
+        let via: PeerAddr = PeerAddr::Udp("127.0.0.1:4000".parse().unwrap());
+        let elsewhere: PeerAddr = PeerAddr::Udp("127.0.0.1:5000".parse().unwrap());
+        const PEER: u64 = 0xC1;
+
+        table.add_route(PEER, via);
+        table.backdate(PEER, Duration::from_millis(200));
+        let stamp = table.ordinary_of(PEER).expect("present").updated_at;
+        assert!(!table.refresh_ordinary_neighbour(PEER, elsewhere, Duration::ZERO));
+        let e = table.ordinary_of(PEER).expect("present");
+        assert_eq!((e.next_hop, e.updated_at), (via, stamp));
+
+        // Deactivated: neither revived nor stamped.
+        table.deactivate_route(PEER);
+        assert!(!table.refresh_ordinary_neighbour(PEER, via, Duration::ZERO));
+        assert!(!table.ordinary_of(PEER).expect("present").active);
+
+        // Removed (a withdrawal, a failure verdict): not re-created.
+        table.remove_ordinary_route(PEER);
+        assert!(!table.refresh_ordinary_neighbour(PEER, via, Duration::ZERO));
+        assert!(table.observe(PEER).is_none());
+
+        // Only a protected candidate: another writer's to renew.
+        const DIRECT: u64 = 0xC2;
+        table.add_authenticated_route(DIRECT, via, DIRECT);
+        table.backdate(DIRECT, Duration::from_millis(200));
+        let stamp = table.protected_of(DIRECT).expect("present").updated_at;
+        assert!(!table.refresh_ordinary_neighbour(DIRECT, via, Duration::ZERO));
+        assert_eq!(
+            table.protected_of(DIRECT).expect("present").updated_at,
+            stamp
+        );
     }
 
     /// PROVENANCE ISOLATION. An unauthenticated writer must not be

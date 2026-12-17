@@ -177,6 +177,8 @@ mod stream {
 
     pub use super::stream_handle::Stream;
 }
+#[cfg(feature = "cortex")]
+mod single_flight;
 mod stream_handle;
 pub mod subnet;
 pub mod subprotocol;
@@ -184,6 +186,7 @@ mod swarm;
 mod transport;
 #[cfg(feature = "nat-traversal")]
 pub mod traversal;
+mod tx_progress;
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -116,6 +116,12 @@ const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 /// receiver NACK.
 const RETRANSMIT_TICK: Duration = Duration::from_millis(25);
 
+/// How often pending unary calls are checked against their sessions
+/// ([`MeshNode::spawn_rpc_pending_loop`]), so the longest a call without a
+/// deadline outlives the session it was sent on.
+#[cfg(feature = "cortex")]
+const RPC_PENDING_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// How long [`MeshNode::shutdown`] waits for one background task,
 /// first for it to finish and then again for a cancellation to land.
 ///
@@ -285,16 +291,22 @@ const CANDIDACY_WITHDRAW_BACKOFF: Duration = Duration::from_secs(1);
 /// that an ordinary contended acquire still parks rather than spins.
 const ANNOUNCE_LOCK_POLL: Duration = Duration::from_millis(50);
 
-/// Back off, then report whether the committed-prefix flush retry may
+/// First and longest wait between retries of a stream send refused as
+/// backpressure. A grant ends a wait early ([`TxProgress`]), so these only
+/// pace a window nobody is reopening.
+const STREAM_RETRY_BACKOFF: Duration = Duration::from_millis(5);
+const STREAM_RETRY_BACKOFF_CAP: Duration = Duration::from_millis(200);
+
+/// Pause, then report whether the committed-prefix flush retry may
 /// continue. Returns `Err(StreamError::Transport)` once `deadline` has
 /// passed — a receiver that has granted no credit by then is treated as
 /// dead, and a terminal (non-replayable) error is preferable to an
-/// unbounded spin. Otherwise sleeps the current backoff, doubles it
-/// (capped at `cap`), and returns `Ok`. Factored out of
+/// unbounded spin. Otherwise waits for the window to move, at most the
+/// pacer's current backoff, and returns `Ok`. Factored out of
 /// `flush_stream_batch` so the bound is unit-testable under paused time.
 async fn await_credit_or_stall(
-    delay: &mut Duration,
-    cap: Duration,
+    pacer: &mut RetryPacer,
+    watch: impl FnOnce() -> Option<TxProgressWaiter>,
     deadline: tokio::time::Instant,
 ) -> Result<(), StreamError> {
     if tokio::time::Instant::now() >= deadline {
@@ -302,8 +314,7 @@ async fn await_credit_or_stall(
             "stream credit stalled: receiver granted no credit within the send budget".to_string(),
         ));
     }
-    tokio::time::sleep(*delay).await;
-    *delay = (*delay * 2).min(cap);
+    pacer.pause(watch, STREAM_RETRY_BACKOFF_CAP).await;
     Ok(())
 }
 
@@ -1046,6 +1057,8 @@ use super::session::{
     StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
     CONTROL_STREAM_ID,
 };
+#[cfg(feature = "cortex")]
+use super::single_flight::SingleFlight;
 use super::stream::{Stream, StreamConfig, StreamError, StreamStats};
 use super::subnet::{
     route_hop::AuthenticatedNextHop, DropReason, ProtectedRelayStats, SubnetAuthError,
@@ -1064,6 +1077,7 @@ use super::transport::{
     bound_datagram_send, NetSocket, PacketReceiver, ParsedPacket, PeerAddr, PeerSink,
     SocketBufferConfig,
 };
+use super::tx_progress::{RetryPacer, TxProgress, TxProgressWaiter};
 use super::Visibility;
 pub use capability_parts::CapabilityPartStats;
 use tokio::sync::oneshot;
@@ -3020,6 +3034,9 @@ struct DispatchCtx {
     /// drainer/retransmit loops. Dispatch counts NACK-driven
     /// retransmit sends here (STREAM_ACK_BATCHING B-4).
     control_stats: Arc<ControlPlaneStats>,
+    /// Wakes senders waiting out a full stream window; dispatch signals
+    /// it after applying a grant or ack.
+    tx_progress: Arc<TxProgress>,
     /// Settings for sessions we create during inbound dispatch (relayed
     /// handshake responder completes here).
     packet_pool_size: usize,
@@ -3681,6 +3698,8 @@ pub struct MeshNodeConfig {
     /// block is unchanged. All attempts reuse one nonce; the receiver
     /// dedupes on it (see `membership_dedupe`), so a retransmit is
     /// re-acked from the cached verdict instead of being re-authorized.
+    /// With more than one attempt, the first is also repeated early
+    /// (after 200 ms, when the attempts are further apart than that).
     ///
     /// `1` restores the pre-fix single-shot behavior.
     pub membership_max_attempts: u32,
@@ -4828,6 +4847,20 @@ impl PeerTransport {
     }
 }
 
+/// What [`MeshNode::resolve_direct_frame`] found for one frame.
+struct DirectFrameSession {
+    peer_node_id: u64,
+    session: Arc<NetSession>,
+    /// The frame came from an address this node does not send to, on a
+    /// session that sends straight to the peer: the peer's NAT mapping or
+    /// address moved. Acted on only once the packet authenticates
+    /// (RECONNECTION_LATENCY_PLAN slice 6).
+    moved: bool,
+    /// The peer attached through a routed handshake, so its route is an
+    /// ordinary one, which an authenticated frame renews.
+    routed: bool,
+}
+
 /// Peer connection info.
 struct PeerInfo {
     /// Node ID (derived from keypair or assigned)
@@ -5371,6 +5404,69 @@ where
 {
     let _train_slot = train_slot;
     tokio::join!(sender, observer);
+}
+
+/// How long to wait for the ack after each transmission of a membership
+/// request: `attempts` even slices of `budget`, the first one split by an
+/// early repeat.
+///
+/// Even slices alone put the first retransmit 1.7 s out by default, and the
+/// likeliest loss needs far less: a request sent the moment a session is
+/// replaced reaches the peer before the peer has that session. The later
+/// transmissions stay where they were, so a longer outage is still outlived.
+/// One attempt means one transmission.
+fn membership_waits(budget: Duration, attempts: u32) -> impl Iterator<Item = Duration> {
+    const EARLY: Duration = Duration::from_millis(200);
+    let attempts = attempts.max(1);
+    let slice = budget / attempts;
+    let early = (attempts > 1 && slice > EARLY * 2).then_some(EARLY);
+    early
+        .into_iter()
+        .chain(std::iter::once(slice - early.unwrap_or_default()))
+        .chain((1..attempts).map(move |_| slice))
+}
+
+/// Reply-channel subscribes under way, shared by concurrent first calls.
+///
+/// A target refuses a reply subscribe until it has pinned this node's
+/// identity, and throttles a peer for `auth_throttle_duration` after
+/// `max_auth_failures_per_window` refusals. First calls that each
+/// subscribed for themselves turned a burst into that many refusals, and
+/// the burst locked itself out (PERF_AUDIT_2026_12_17 finding 3).
+///
+/// Both are keyed by the session too. A subscribe is a datagram: one sent on
+/// a session that is then replaced, or simply lost, hears nothing until its
+/// retransmit, and calls made since must not wait for that.
+#[cfg(feature = "cortex")]
+pub(super) struct ReplySubscribing {
+    /// Per `(target, session, service)`: one caller subscribes, the rest
+    /// take its outcome. `Err` is the
+    /// [`super::mesh_rpc::RpcError::NoRoute`] reason.
+    pub(super) by_service: SingleFlight<(u64, u64, String), Result<(), String>>,
+    /// Per `(target, session)` nothing is subscribed at yet: the first
+    /// service goes alone, because it is what gets this node pinned there.
+    /// The others wait for it to end, however it ends, and then go together.
+    pub(super) first_contact: SingleFlight<(u64, u64), ()>,
+}
+
+#[cfg(feature = "cortex")]
+impl ReplySubscribing {
+    /// How long the other calls rely on the first subscribe alone before one
+    /// of them sends its own. Covers the refusal, corrective announce and
+    /// retry of a first contact on an ordinary link; where it does not, the
+    /// extra subscribes come one at a time and ever further apart, so they
+    /// stay far below the refusals that throttle a peer.
+    const PATIENCE: Duration = Duration::from_millis(50);
+}
+
+#[cfg(feature = "cortex")]
+impl Default for ReplySubscribing {
+    fn default() -> Self {
+        Self {
+            by_service: SingleFlight::new(Self::PATIENCE),
+            first_contact: SingleFlight::new(Self::PATIENCE),
+        }
+    }
 }
 
 /// RAII single-flight gate over an `AtomicBool`.
@@ -13998,6 +14094,9 @@ pub struct MeshNode {
     /// re-subscribe instead of a correctness bug.
     #[cfg(feature = "cortex")]
     rpc_reply_subscriptions: Arc<dashmap::DashMap<(u64, u64), ReplySubscription>>,
+    /// Reply subscribes under way, so concurrent first calls make one.
+    #[cfg(feature = "cortex")]
+    rpc_reply_subscribing: ReplySubscribing,
     /// Targets we have already fired one corrective re-announce at.
     /// Bounds the amplification described on
     /// `MembershipFailure::warrants_reannounce`; cleared on peer failure
@@ -15612,6 +15711,8 @@ pub struct MeshNode {
     /// retransmit sends. Shared with the drainer, the retransmit
     /// loop, and the dispatch context.
     control_stats: Arc<ControlPlaneStats>,
+    /// Wakes senders waiting out a full stream window ([`TxProgress`]).
+    tx_progress: Arc<TxProgress>,
     /// Per-peer cache for the ack-ranges capability gate (R-5):
     /// `node_id → (supports, checked_at)`. See
     /// [`peer_supports_ack_ranges`].
@@ -16885,6 +16986,8 @@ impl MeshNode {
             #[cfg(feature = "cortex")]
             rpc_corrective_budget,
             #[cfg(feature = "cortex")]
+            rpc_reply_subscribing: ReplySubscribing::default(),
+            #[cfg(feature = "cortex")]
             rpc_peer_failure_gen,
             #[cfg(feature = "cortex")]
             rpc_local_services: Arc::new(LocalServiceRegistry::new(local_caps_changed.clone())),
@@ -17273,6 +17376,7 @@ impl MeshNode {
             pending_stream_grants: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             pending_stream_grants_notify: Arc::new(Notify::new()),
             control_stats: Arc::new(ControlPlaneStats::default()),
+            tx_progress: Arc::new(TxProgress::default()),
             ack_ranges_peer_cache: Arc::new(DashMap::new()),
             started: AtomicBool::new(false),
             self_weak,
@@ -17342,7 +17446,7 @@ impl MeshNode {
     /// stable identifier to admit in a caller-scoped authorization check
     /// (distinct from [`node_id`](Self::node_id)).
     pub fn origin_hash(&self) -> u64 {
-        self.identity.entity_id().origin_hash()
+        self.identity.origin_hash()
     }
 
     /// The per-packet authorization fast path. Writes land here on
@@ -23547,11 +23651,22 @@ impl MeshNode {
     /// table can retain a retired session (notably on shutdown), so identity
     /// alone is insufficient. Advisory inactivity is deliberately not a fence.
     pub(super) fn rpc_session_is_live(&self, node_id: u64, session_id: u64) -> bool {
-        !self.is_shutdown()
-            && self.peers.get(&node_id).is_some_and(|peer| {
-                peer.session.session_id() == session_id
-                    && !peer.session.is_receive_lifetime_retired()
-            })
+        !self.is_shutdown() && Self::holds_live_session(&self.peers, node_id, session_id)
+    }
+
+    /// The peer-table half of [`Self::rpc_session_is_live`].
+    fn holds_live_session(peers: &DashMap<u64, PeerInfo>, node_id: u64, session_id: u64) -> bool {
+        peers.get(&node_id).is_some_and(|peer| {
+            peer.session.session_id() == session_id && !peer.session.is_receive_lifetime_retired()
+        })
+    }
+
+    /// End every unary call whose session is no longer live, or whose caller
+    /// is gone.
+    #[cfg(feature = "cortex")]
+    fn retire_dead_unary_calls(&self) {
+        self.rpc_client_pending
+            .retire_unary(|node, session| self.rpc_session_is_live(node, session));
     }
 
     /// Topology epoch this node evaluates subnet authority against.
@@ -29306,6 +29421,8 @@ impl MeshNode {
         let heartbeat_handle = self.spawn_heartbeat_loop();
         let stream_grant_drainer_handle = self.spawn_stream_grant_drainer_loop();
         let retransmit_handle = self.spawn_retransmit_loop();
+        #[cfg(feature = "cortex")]
+        let rpc_pending_handle = self.spawn_rpc_pending_loop();
         let router_handle = match self.router.start() {
             Some(h) => h,
             None => {
@@ -29443,6 +29560,8 @@ impl MeshNode {
             tasks.push(heartbeat_handle);
             tasks.push(stream_grant_drainer_handle);
             tasks.push(retransmit_handle);
+            #[cfg(feature = "cortex")]
+            tasks.push(rpc_pending_handle);
             tasks.push(router_handle);
             tasks.push(capability_gc_handle);
             tasks.push(capability_parts_handle);
@@ -31126,6 +31245,7 @@ impl MeshNode {
             pending_stream_grants: self.pending_stream_grants.clone(),
             pending_stream_grants_notify: self.pending_stream_grants_notify.clone(),
             control_stats: self.control_stats.clone(),
+            tx_progress: self.tx_progress.clone(),
             packet_pool_size: self.config.packet_pool_size,
             default_reliable: self.config.default_reliable,
             session_timeout: self.config.session_timeout,
@@ -32906,16 +33026,28 @@ impl MeshNode {
     ) {
         let session_id = session.session_id();
         ctx.peer_transitions.with(peer_node_id, || {
+            // `Some(routed)` while the session is still the installed one.
             let current = ctx
                 .peers
                 .get(&peer_node_id)
-                .is_some_and(|p| p.session.session_id() == session_id);
-            if current {
+                .filter(|p| p.session.session_id() == session_id)
+                .map(|p| !p.transport.is_direct());
+            if let Some(routed) = current {
                 // Stamp the INCARNATION this heartbeat authenticated
                 // under, so a later failure verdict names the session
                 // that actually died.
                 ctx.failure_detector
                     .heartbeat_for_incarnation(peer_node_id, source, session_id);
+                // Its route lives exactly as long as its liveness record:
+                // an idle neighbour sends nothing but heartbeats, and they
+                // are too few to need a rate limit.
+                if routed {
+                    ctx.router.routing_table().refresh_ordinary_neighbour(
+                        peer_node_id,
+                        source,
+                        Duration::ZERO,
+                    );
+                }
             }
         });
         Self::pay_owed_push(peer_node_id, session_id, ctx);
@@ -33489,31 +33621,14 @@ impl MeshNode {
         }
 
         let session_id = parsed.header.session_id;
-        // The third value: the session was found by id from a source that is
-        // not where this node sends to that peer, on a session that sends
-        // straight to the peer (no routing header). That is the peer's NAT
-        // mapping or address having moved — acted on below only once the
-        // packet authenticates (RECONNECTION_LATENCY_PLAN slice 6).
-        let matched = ctx
-            .addr_to_node
-            .get(&source)
-            .map(|e| *e.value())
-            .and_then(|nid| peers.get(&nid))
-            .filter(|p| p.session.session_id() == session_id)
-            .map(|p| (p.value().node_id, p.value().session.clone(), false))
-            .or_else(|| {
-                peers
-                    .iter()
-                    .find(|e| e.value().session.session_id() == session_id)
-                    .map(|e| {
-                        let peer = e.value();
-                        let moved = !peer.transport.needs_routing_header() && peer.addr() != source;
-                        (peer.node_id, peer.session.clone(), moved)
-                    })
-            });
-        let (peer_node_id, session, moved) = match matched {
-            Some(x) => x,
-            None => return,
+        let Some(DirectFrameSession {
+            peer_node_id,
+            session,
+            moved,
+            routed,
+        }) = Self::resolve_direct_frame(source, session_id, ctx)
+        else {
+            return;
         };
 
         if parsed.header.flags.is_heartbeat() {
@@ -33548,11 +33663,59 @@ impl MeshNode {
 
         if Self::process_local_packet(parsed, peer_node_id, &session, ctx) {
             Self::note_authenticated_liveness(peer_node_id, source, &session, ctx);
+            if routed {
+                ctx.router.routing_table().refresh_ordinary_neighbour(
+                    peer_node_id,
+                    source,
+                    LIVENESS_REFRESH_INTERVAL,
+                );
+            }
             if moved {
                 Self::note_peer_moved(peer_node_id, source, ctx);
             }
         }
         session.touch();
+    }
+
+    /// The session a frame without a routing header names, for a frame that
+    /// arrived from `source`. Nothing is authenticated yet: this only picks
+    /// the keys to try.
+    ///
+    /// By address first, then through the `session_id_to_node` index, which
+    /// every install and teardown keeps in step with `peers`. The second step
+    /// is the ordinary one for a peer that attached through a routed
+    /// handshake (it owns no address), and the one that finds a peer whose
+    /// address moved. It must not scan `peers`: this runs on the receive
+    /// task, for every such packet and for any datagram that names an unknown
+    /// session, so the scan's cost was an unauthenticated sender's to spend.
+    ///
+    /// The session id is checked against the installed session either way, so
+    /// a stale index entry resolves to nothing.
+    fn resolve_direct_frame(
+        source: PeerAddr,
+        session_id: u64,
+        ctx: &DispatchCtx,
+    ) -> Option<DirectFrameSession> {
+        let peers = &ctx.peers;
+        let found = |peer: &PeerInfo, by_source: bool| DirectFrameSession {
+            peer_node_id: peer.node_id,
+            session: peer.session.clone(),
+            moved: !by_source && !peer.transport.needs_routing_header() && peer.addr() != source,
+            routed: !peer.transport.is_direct(),
+        };
+        ctx.addr_to_node
+            .get(&source)
+            .map(|e| *e.value())
+            .and_then(|nid| peers.get(&nid))
+            .filter(|p| p.session.session_id() == session_id)
+            .map(|p| found(p.value(), true))
+            .or_else(|| {
+                let nid = *ctx.session_id_to_node.get(&session_id)?;
+                peers
+                    .get(&nid)
+                    .filter(|p| p.session.session_id() == session_id)
+                    .map(|p| found(p.value(), false))
+            })
     }
 
     /// Relay one authenticated route-hop envelope (SUBNET_AUTH_PLAN.md
@@ -35239,6 +35402,9 @@ impl MeshNode {
                             // from lingering, timing out, and spuriously
                             // resending (or, post-H-3, spuriously failing).
                             state.with_reliability(|r| r.on_ack(grant.ack_seq));
+                            drop(state);
+                            ctx.tx_progress
+                                .advanced(session.session_id(), grant.stream_id);
                         }
                     }
                     Err(e) => {
@@ -35366,6 +35532,9 @@ impl MeshNode {
                     continue;
                 };
                 state.with_reliability(|r| r.on_ack_ranges(ack.ack_seq, &ack.ranges));
+                drop(state);
+                ctx.tx_progress
+                    .advanced(session.session_id(), ack.stream_id);
             }
             return;
         }
@@ -37283,6 +37452,28 @@ impl MeshNode {
         })
     }
 
+    /// End unary calls whose session has gone, every
+    /// [`RPC_PENDING_CHECK_INTERVAL`]. One pass over the pending calls for
+    /// the node, where each call used to arm a timer of its own.
+    #[cfg(feature = "cortex")]
+    fn spawn_rpc_pending_loop(&self) -> JoinHandle<()> {
+        let pending = self.rpc_client_pending.clone();
+        let peers = self.peers.clone();
+        let shutdown = self.shutdown.clone();
+        let shutdown_notify = self.shutdown_notify.clone();
+        tokio::spawn(async move {
+            while !shutdown.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = tokio::time::sleep(RPC_PENDING_CHECK_INTERVAL) => {}
+                    // `shutdown` makes the last pass itself.
+                    _ = shutdown_notify.notified() => continue,
+                }
+                pending
+                    .retire_unary(|node, session| Self::holds_live_session(&peers, node, session));
+            }
+        })
+    }
+
     /// Timeout-driven retransmit (STREAM_RETRANSMIT D-4). Every
     /// [`RETRANSMIT_TICK`], walk peers' reliable streams for packets whose
     /// RTO has elapsed and resend them (rebuilt with a fresh AEAD counter,
@@ -38989,13 +39180,19 @@ impl MeshNode {
         self.rpc_reply_subscriptions.clone()
     }
 
+    /// Reply subscribes under way ([`ReplySubscribing`]).
+    #[cfg(feature = "cortex")]
+    pub(super) fn rpc_reply_subscribing(&self) -> &ReplySubscribing {
+        &self.rpc_reply_subscribing
+    }
+
     /// This node's `origin_hash` (8-byte BLAKE2s of the entity
     /// public key). Accessor for `mesh_rpc::Mesh::serve_rpc` /
     /// `Mesh::call` to stamp on outgoing REQUEST / RESPONSE meta
     /// headers.
     #[cfg(feature = "cortex")]
     pub(super) fn public_key_origin_hash(&self) -> u64 {
-        self.identity.entity_id().origin_hash()
+        self.identity.origin_hash()
     }
 
     /// Per-service nRPC route lookup with lazy build.
@@ -40518,8 +40715,8 @@ impl MeshNode {
         // back as a hard error, on the control plane whose callers all just
         // retry. So put the request on the wire up to
         // `membership_max_attempts` times, splitting the ONE
-        // `membership_ack_timeout` budget across the attempts rather than
-        // giving each its own: the documented "blocks until the Ack arrives or
+        // `membership_ack_timeout` budget across the attempts
+        // (`membership_waits`) rather than giving each its own: the documented "blocks until the Ack arrives or
         // `membership_ack_timeout` elapses" contract is unchanged, and the
         // caller just gets more than one shot inside it.
         //
@@ -40530,10 +40727,10 @@ impl MeshNode {
         // re-runs an idempotent path. A fresh nonce per attempt would look
         // like N distinct requests and defeat both.
         let attempts = self.config.membership_max_attempts.max(1);
-        let per_attempt = self.config.membership_ack_timeout / attempts;
 
         let mut ack = None;
-        for attempt in 0..attempts {
+        let waits = membership_waits(self.config.membership_ack_timeout, attempts);
+        for (sent, wait) in waits.enumerate() {
             // Node-keyed: the membership request is addressed to a peer we
             // already identified. Round-tripping that id through an address
             // could not reach a peer we hold only a routed session with —
@@ -40549,7 +40746,7 @@ impl MeshNode {
             // for the next attempt — taking `rx` by value would drop the
             // channel and orphan the `Ack` still in flight from an earlier
             // transmission, turning a merely-slow publisher into a failure.
-            match tokio::time::timeout(per_attempt, &mut rx).await {
+            match tokio::time::timeout(wait, &mut rx).await {
                 Ok(Ok(a)) => {
                     ack = Some(a);
                     break;
@@ -40559,18 +40756,13 @@ impl MeshNode {
                         "membership ack channel closed".into(),
                     )));
                 }
-                Err(_) => {
-                    if attempt + 1 < attempts {
-                        tracing::debug!(
-                            nonce,
-                            publisher = publisher_node_id,
-                            channel = %channel,
-                            attempt = attempt + 1,
-                            attempts,
-                            "membership ack not received; retransmitting"
-                        );
-                    }
-                }
+                Err(_) => tracing::debug!(
+                    nonce,
+                    publisher = publisher_node_id,
+                    channel = %channel,
+                    transmissions = sent + 1,
+                    "membership ack not received yet"
+                ),
             }
         }
 
@@ -50715,7 +50907,7 @@ impl MeshNode {
         // `fragment_wait_resumes_after_credit_refund`'s 300 ms bound fails
         // any larger cap.
         const BACKOFF_CAP: Duration = Duration::from_millis(32);
-        let mut credit_backoff = Duration::from_millis(1);
+        let mut pacer = RetryPacer::new(Duration::from_millis(1), BACKOFF_CAP);
         let mut ticket = loop {
             if fragment_session.is_some_and(|expected| {
                 session.session_id() != expected
@@ -50742,8 +50934,12 @@ impl MeshNode {
                     if fragment_session.is_some()
                         && tokio::time::Instant::now() < credit_deadline =>
                 {
-                    tokio::time::sleep(credit_backoff).await;
-                    credit_backoff = (credit_backoff * 2).min(BACKOFF_CAP);
+                    pacer
+                        .pause(
+                            || Some(self.tx_progress.watch(session.session_id(), stream_id)),
+                            BACKOFF_CAP,
+                        )
+                        .await;
                 }
                 TxAdmission::WindowFull
                 | TxAdmission::DescriptorsFull
@@ -50810,7 +51006,7 @@ impl MeshNode {
         // origin_hash; routing-hash collisions in the lower 32
         // bits are benign for the chain-routing use case (the
         // receiver compares full hashes when it matters).
-        builder.set_origin_hash(self.identity.entity_id().origin_hash());
+        builder.set_origin_hash(self.identity.origin_hash());
         // The ticket's flags: the stream's effective mode, and the boundary
         // statement if this sequence holds it.
         let flags = ticket.flags();
@@ -50862,7 +51058,7 @@ impl MeshNode {
                 fragment: None,
                 header: Some(net_wire::reliability::HeaderStamp {
                     channel_hash: channel_hash as u16,
-                    origin_hash: self.identity.entity_id().origin_hash(),
+                    origin_hash: self.identity.origin_hash(),
                 }),
             })
         });
@@ -56477,8 +56673,7 @@ impl MeshNode {
         // Both ends add the same fixed per-packet overhead, so sender and
         // receiver accounting stay symmetric.
         let needed = wire_bytes_for_payload(batch_size);
-        let mut delay = Duration::from_millis(5);
-        let cap = Duration::from_millis(200);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
         // Bound the post-commit internal retry so a stalled (but not
         // closed) receiver that never grants credit can't hang the
         // sender forever (#4 follow-up). Only consulted on the committed
@@ -56514,7 +56709,12 @@ impl MeshNode {
                         // (terminal error, no replay) once the stall
                         // budget is exhausted.
                         StreamError::Backpressure if *committed_any => {
-                            await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                            await_credit_or_stall(
+                                &mut pacer,
+                                || self.watch_stream(stream),
+                                stall_deadline,
+                            )
+                            .await?;
                             continue;
                         }
                         error => return Err(error),
@@ -56544,7 +56744,12 @@ impl MeshNode {
                     // refunds the credit and reclaims the sequence.
                     drop(ticket);
                     if matches!(error, StreamError::Backpressure) && *committed_any {
-                        await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                        await_credit_or_stall(
+                            &mut pacer,
+                            || self.watch_stream(stream),
+                            stall_deadline,
+                        )
+                        .await?;
                         continue;
                     }
                     return Err(error);
@@ -56629,8 +56834,7 @@ impl MeshNode {
                 sum.saturating_add(wire_bytes_for_payload(EventFrame::LEN_SIZE + len))
             });
 
-        let mut delay = Duration::from_millis(5);
-        let cap = Duration::from_millis(200);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
         let stall_deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
         let mut ticket = loop {
             match session.admit_tx(TxRequest {
@@ -56656,7 +56860,12 @@ impl MeshNode {
                     // group exists yet, so the group is whole in
                     // both outcomes (#19).
                     StreamError::Backpressure if *committed_any => {
-                        await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                        await_credit_or_stall(
+                            &mut pacer,
+                            || self.watch_stream(stream),
+                            stall_deadline,
+                        )
+                        .await?;
                     }
                     error => return Err(error),
                 },
@@ -56694,7 +56903,12 @@ impl MeshNode {
                     // sequence is exactly right — and bounded by the
                     // same stall budget every committed flush uses.
                     Err(StreamError::Backpressure) => {
-                        await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                        await_credit_or_stall(
+                            &mut pacer,
+                            || self.watch_stream(stream),
+                            stall_deadline,
+                        )
+                        .await?;
                     }
                     // The group is broken. Like every other exit from
                     // here — the stall above, a cancelled future — the
@@ -56796,33 +57010,67 @@ impl MeshNode {
         StreamError::Transport(format!("send failed: {}", e))
     }
 
-    /// Send `events` on `stream`, retrying on `Backpressure` with
-    /// exponential backoff (5 ms → 200 ms, doubling) up to `max_retries`
-    /// times. Transport failures are returned immediately — they're a
-    /// real error, not a pressure signal, and retrying would just mask
-    /// them. Returns the final `Backpressure` error if the stream stays
-    /// saturated across every attempt.
+    /// Send `events` on `stream`, retrying on `Backpressure` for up to
+    /// `max_retries` exponential backoff steps (5 ms → 200 ms, doubling).
+    /// A grant or acknowledgement from the receiver retries at once rather
+    /// than at the end of the step; such a retry does not use up a step, so
+    /// `max_retries` bounds the total wait whatever the peer sends.
+    /// Transport failures are returned immediately — they're a real error,
+    /// not a pressure signal, and retrying would just mask them. Returns
+    /// the final `Backpressure` error if the stream stays saturated
+    /// throughout.
     pub async fn send_with_retry(
         &self,
         stream: &Stream,
         events: &[Bytes],
         max_retries: usize,
     ) -> Result<(), StreamError> {
-        let mut delay = Duration::from_millis(5);
-        let cap = Duration::from_millis(200);
-        let mut last_backpressure: Option<StreamError> = None;
-        for _ in 0..max_retries.saturating_add(1) {
-            match self.send_on_stream(stream, events).await {
-                Ok(()) => return Ok(()),
-                Err(StreamError::Backpressure) => {
-                    last_backpressure = Some(StreamError::Backpressure);
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(cap);
-                }
-                Err(e) => return Err(e),
-            }
+        match self.send_on_stream(stream, events).await {
+            Err(StreamError::Backpressure) if max_retries > 0 => {}
+            result => return result,
         }
-        Err(last_backpressure.unwrap_or(StreamError::Backpressure))
+        let mut waiter = self
+            .tx_progress
+            .watch(stream.session_id(), stream.stream_id());
+        let mut delay = STREAM_RETRY_BACKOFF;
+        for _ in 0..max_retries {
+            let step_end = tokio::time::Instant::now() + delay;
+            loop {
+                match self.send_on_stream(stream, events).await {
+                    Err(StreamError::Backpressure) => {}
+                    result => return result,
+                }
+                // Both conditions: a competing sender on this stream can
+                // keep the signal ready, which would otherwise stretch the
+                // step past its end.
+                if !waiter.wait_until(step_end).await || tokio::time::Instant::now() >= step_end {
+                    break;
+                }
+            }
+            delay = (delay * 2).min(STREAM_RETRY_BACKOFF_CAP);
+        }
+        self.send_on_stream(stream, events).await
+    }
+
+    /// Watch `stream`'s send window, on the session its handle belongs to.
+    fn watch_stream(&self, stream: &Stream) -> Option<TxProgressWaiter> {
+        Some(
+            self.tx_progress
+                .watch(stream.session_id(), stream.stream_id()),
+        )
+    }
+
+    /// Watch the send window of `stream_id` on the live session with
+    /// `peer_node_id`, for a publish refused as backpressure
+    /// ([`is_publish_backpressure`]). `None` without a session.
+    #[cfg(feature = "cortex")]
+    pub(super) fn watch_peer_stream(
+        &self,
+        peer_node_id: u64,
+        stream_id: u64,
+    ) -> Option<TxProgressWaiter> {
+        let session_id = self.peers.get(&peer_node_id)?.session.session_id();
+        Some(self.tx_progress.watch(session_id, stream_id))
     }
 
     /// Convenience wrapper around [`send_with_retry`](Self::send_with_retry)
@@ -59357,6 +59605,11 @@ impl Adapter for MeshNode {
         // `ServeHandleDropped` — before the task drain.
         #[cfg(feature = "cortex")]
         super::cortex::rpc::org_registry_retire_all(self.protected_call_registry_key);
+        // The flag is up, so no session counts as live any more: every
+        // unary call still waiting ends here. One registered after this pass
+        // sees the flag itself.
+        #[cfg(feature = "cortex")]
+        self.retire_dead_unary_calls();
         self.shutdown_notify.notify_waiters();
         self.router.stop();
 
@@ -62801,6 +63054,72 @@ mod heartbeat_aead_tests {
         );
     }
 
+    /// A frame without a routing header finds its session through the reverse
+    /// index, never by scanning the peers. A peer that attached through a
+    /// routed handshake has no `addr_to_node` entry, so a scan ran for every
+    /// packet it sent, and for every datagram naming a session nobody holds,
+    /// before anything authenticated.
+    #[tokio::test]
+    async fn a_direct_frame_resolves_through_the_index_and_never_a_scan() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x2Au8; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let ctx = node.dispatch_ctx();
+        let resolve = |source, session_id| MeshNode::resolve_direct_frame(source, session_id, &ctx);
+
+        let home: PeerAddr = PeerAddr::Udp("10.2.2.2:9100".parse().unwrap());
+        let elsewhere: PeerAddr = PeerAddr::Udp("10.2.2.2:9200".parse().unwrap());
+        const ROUTED: u64 = 0xFEED_0001;
+        const DIRECT: u64 = 0xFEED_0002;
+
+        // Attached by a single-hop routed handshake: not in `addr_to_node`.
+        let (keys, _) = make_session_keys();
+        let routed_session = keys.session_id;
+        node.install_routed(ROUTED, home, keys, None, None, false);
+        let hit = resolve(home, routed_session).expect("resolves by session id");
+        assert_eq!(hit.peer_node_id, ROUTED);
+        assert_eq!(hit.session.session_id(), routed_session);
+        assert!(hit.routed && !hit.moved);
+        let hit = resolve(elsewhere, routed_session).expect("resolves from a new address");
+        assert!(hit.routed && hit.moved);
+
+        // A direct peer whose address moved resolves the same way.
+        let direct_home: PeerAddr = PeerAddr::Udp("10.3.3.3:9100".parse().unwrap());
+        let (keys, _) = make_session_keys();
+        let direct_session = keys.session_id;
+        node.install_direct(DIRECT, direct_home, keys, None, None);
+        let hit = resolve(direct_home, direct_session).expect("resolves by address");
+        assert!(!hit.routed && !hit.moved);
+        let hit = resolve(elsewhere, direct_session).expect("resolves from a new address");
+        assert_eq!(hit.peer_node_id, DIRECT);
+        assert!(!hit.routed && hit.moved);
+
+        // Two peers behind one address: the session id decides.
+        let hit = resolve(direct_home, routed_session).expect("resolves by session id");
+        assert_eq!(hit.peer_node_id, ROUTED);
+
+        assert!(resolve(home, 0xDEAD_BEEF).is_none(), "nobody's session");
+
+        // A re-handshake: the displaced session id resolves to nothing, even
+        // through a reverse-index entry left pointing at the peer.
+        let (keys, _) = make_session_keys();
+        let replacement = keys.session_id;
+        node.install_routed(ROUTED, home, keys, None, None, false);
+        assert!(resolve(home, routed_session).is_none());
+        node.session_id_to_node.insert(routed_session, ROUTED);
+        assert!(resolve(home, routed_session).is_none());
+        assert!(resolve(home, replacement).is_some());
+
+        // The index is the only way in.
+        node.session_id_to_node.remove(&replacement);
+        assert!(
+            resolve(home, replacement).is_none(),
+            "a frame was resolved by scanning the peers"
+        );
+    }
+
     /// NHS-06: replacing a peer's session retires the displaced
     /// session's receive lifetime in EVERY build. The retiring helper
     /// ran only under `webrtc`, so in a default native build an ingress
@@ -65403,12 +65722,12 @@ mod committed_flush_stall_tests {
     /// the backoff sleeps complete, so this runs instantly.
     #[tokio::test(start_paused = true)]
     async fn committed_flush_retry_is_bounded_by_stall_budget() {
-        let cap = Duration::from_millis(200);
+        let progress = Arc::new(TxProgress::default());
         let deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
-        let mut delay = Duration::from_millis(5);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
         let mut iters = 0u32;
         loop {
-            match await_credit_or_stall(&mut delay, cap, deadline).await {
+            match await_credit_or_stall(&mut pacer, || Some(progress.watch(1, 2)), deadline).await {
                 Ok(()) => {
                     iters += 1;
                     assert!(iters < 100_000, "retry must be bounded, not spin forever");
@@ -65436,14 +65755,20 @@ mod committed_flush_stall_tests {
     /// the backoff toward the cap.
     #[tokio::test(start_paused = true)]
     async fn await_credit_backs_off_while_under_deadline() {
-        let cap = Duration::from_millis(200);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let mut delay = Duration::from_millis(5);
-        match await_credit_or_stall(&mut delay, cap, deadline).await {
-            Ok(()) => {}
-            Err(e) => panic!("under deadline must continue (Ok), got {e}"),
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(60);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
+        for _ in 0..2 {
+            match await_credit_or_stall(&mut pacer, || None, deadline).await {
+                Ok(()) => {}
+                Err(e) => panic!("under deadline must continue (Ok), got {e}"),
+            }
         }
-        assert_eq!(delay, Duration::from_millis(10), "backoff must double");
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(5 + 10),
+            "backoff must double"
+        );
     }
 }
 
@@ -74328,6 +74653,10 @@ mod exported_discovery_pin_coherence_tests {
 #[cfg(all(test, feature = "cortex"))]
 #[path = "mesh_rpc_large_response_tests.rs"]
 mod rpc_large_response_lifecycle_tests;
+
+#[cfg(all(test, feature = "cortex"))]
+#[path = "mesh_rpc_cold_start_tests.rs"]
+mod rpc_cold_start_tests;
 
 #[cfg(test)]
 #[path = "mesh_stream_inbound_tests.rs"]

@@ -22,7 +22,7 @@
 //! (`connect_via`; for an adjacent peer the relay is the peer itself), so the
 //! responder's rotation gate decides it exactly as it decides any other.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,9 +73,12 @@ pub(super) struct Redial {
     dialed: parking_lot::Mutex<HashMap<u64, DialInfo>>,
     /// The peers kept attached.
     kept: parking_lot::Mutex<HashMap<u64, Kept>>,
-    /// Kept peers whose session a cue made suspect, checked at the next
-    /// pass.
-    cued: parking_lot::Mutex<HashSet<u64>>,
+    /// Kept peers a cue made suspect, with the session it cast doubt on. An
+    /// entry counts until that session is replaced or answers a probe: for a
+    /// session across a relay it is the only sign of a dead peer, so losing
+    /// it to a busy peer, a backoff or a failed redial would leave the dead
+    /// session standing.
+    cued: parking_lot::Mutex<HashMap<u64, u64>>,
     /// Kept peers whose authenticated traffic arrives from a new address
     /// (slice 6): redialed there at the next pass.
     moved: parking_lot::Mutex<HashMap<u64, SocketAddr>>,
@@ -98,7 +101,7 @@ impl Redial {
         Self {
             dialed: parking_lot::Mutex::new(dialed),
             kept: parking_lot::Mutex::new(kept),
-            cued: parking_lot::Mutex::new(HashSet::new()),
+            cued: parking_lot::Mutex::new(HashMap::new()),
             moved: parking_lot::Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
             store,
@@ -148,6 +151,7 @@ impl Redial {
         let removed = self.kept.lock().remove(&node_id).is_some();
         if removed {
             self.dialed.lock().remove(&node_id);
+            self.cued.lock().remove(&node_id);
             self.persist();
         }
         removed
@@ -160,13 +164,36 @@ impl Redial {
         peers
     }
 
-    /// Something suggests `node_id`'s session may be stale (a newer
-    /// capability era from it arrived). Checked at once if it is kept.
-    pub(super) fn cue(&self, node_id: u64) {
+    /// Something suggests `session_id`, held with `node_id`, may be stale (a
+    /// newer capability era from the peer arrived). Checked at once if the
+    /// peer is kept, or as soon as a check or backoff already under way ends.
+    pub(super) fn cue(&self, node_id: u64, session_id: u64) {
         if self.kept.lock().contains_key(&node_id) {
-            self.cued.lock().insert(node_id);
+            self.cued.lock().insert(node_id, session_id);
             self.wake.notify_one();
         }
+    }
+
+    /// Take `node_id`'s cue if it is about `session_id`.
+    fn take_cue(&self, node_id: u64, session_id: u64) -> bool {
+        let mut cued = self.cued.lock();
+        let about_it = cued.get(&node_id) == Some(&session_id);
+        if about_it {
+            cued.remove(&node_id);
+        }
+        about_it
+    }
+
+    /// How long until the first backoff of an idle kept peer ends. `None`
+    /// when none is backing off.
+    fn until_next_retry(&self, now: Instant) -> Option<Duration> {
+        self.kept
+            .lock()
+            .values()
+            .filter(|kept| !kept.busy)
+            .filter_map(|kept| kept.not_before)
+            .map(|at| at.saturating_duration_since(now))
+            .min()
     }
 
     /// A kept peer's authenticated traffic arrives from `addr`, which is not
@@ -474,7 +501,12 @@ enum Verdict {
     /// No session at all: dial.
     Missing,
     /// A session that may be dead: probe it, and dial if nothing answers.
-    Suspect { session_id: u64, probes: bool },
+    /// `cued`: a cue said so, and goes back if the redial fails.
+    Suspect {
+        session_id: u64,
+        probes: bool,
+        cued: bool,
+    },
 }
 
 impl MeshNode {
@@ -496,9 +528,14 @@ impl MeshNode {
                 } else {
                     return;
                 }
+                // A backoff that ends before the next tick is not rounded up
+                // to it.
+                let wait = redial
+                    .until_next_retry(Instant::now())
+                    .map_or(tick, |retry| retry.min(tick));
                 tokio::select! {
                     _ = redial.wake.notified() => {}
-                    _ = tokio::time::sleep(tick) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = shutdown_notify.notified() => return,
                 }
             }
@@ -509,7 +546,6 @@ impl MeshNode {
     /// that needs one and is not already being handled or backing off.
     fn redial_pass(self: &Arc<Self>) {
         let now = Instant::now();
-        let cued = std::mem::take(&mut *self.redial.cued.lock());
         let mut moved = std::mem::take(&mut *self.redial.moved.lock());
         let due: Vec<(u64, DialInfo)> = {
             let kept = self.redial.kept.lock();
@@ -536,7 +572,7 @@ impl MeshNode {
                 });
                 continue;
             }
-            let verdict = self.attachment(node_id, cued.contains(&node_id));
+            let verdict = self.attachment(node_id);
             if matches!(verdict, Verdict::Attached) {
                 if let Some(kept) = self.redial.kept.lock().get_mut(&node_id) {
                     kept.failures = 0;
@@ -555,8 +591,10 @@ impl MeshNode {
         }
     }
 
-    /// Is `node_id`'s session live, missing, or suspect?
-    fn attachment(&self, node_id: u64, cued: bool) -> Verdict {
+    /// Is `node_id`'s session live, missing, or suspect? Takes the peer's cue
+    /// if it is about the session held now; one about a session since
+    /// replaced has been answered by the replacement.
+    fn attachment(&self, node_id: u64) -> Verdict {
         let Some((session, heartbeats)) = self.peers.get(&node_id).map(|p| {
             (
                 Arc::clone(&p.session),
@@ -569,6 +607,7 @@ impl MeshNode {
         };
         let session_id = session.session_id();
         let probes = session.peer_answers_probe();
+        let cued = self.redial.take_cue(node_id, session_id);
         let suspect = cued
             || (heartbeats
                 && (matches!(
@@ -580,19 +619,28 @@ impl MeshNode {
                         .saturating_mul(SILENT_HEARTBEATS),
                 )));
         if suspect {
-            Verdict::Suspect { session_id, probes }
+            Verdict::Suspect {
+                session_id,
+                probes,
+                cued,
+            }
         } else {
             Verdict::Attached
         }
     }
 
     async fn handle_kept_peer(self: Arc<Self>, node_id: u64, info: DialInfo, verdict: Verdict) {
-        let dial = match verdict {
-            Verdict::Attached => false,
-            Verdict::Missing => true,
-            Verdict::Suspect { session_id, probes } => {
-                !probes || !self.session_answers_probe(node_id, session_id).await
-            }
+        let (dial, cued_session) = match verdict {
+            Verdict::Attached => (false, None),
+            Verdict::Missing => (true, None),
+            Verdict::Suspect {
+                session_id,
+                probes,
+                cued,
+            } => (
+                !probes || !self.session_answers_probe(node_id, session_id).await,
+                cued.then_some(session_id),
+            ),
         };
         let ok = !dial
             || self
@@ -610,6 +658,11 @@ impl MeshNode {
         let mut kept = self.redial.kept.lock();
         if let Some(entry) = kept.get_mut(&node_id) {
             entry.busy = false;
+            if let (false, Some(session_id)) = (ok, cued_session) {
+                // Still suspect: nothing answered and nothing replaced it. A
+                // cue that arrived meanwhile is at least as recent.
+                self.redial.cued.lock().entry(node_id).or_insert(session_id);
+            }
             if ok {
                 entry.failures = 0;
                 entry.not_before = None;
@@ -619,8 +672,9 @@ impl MeshNode {
             }
         }
         drop(kept);
-        if !ok {
-            // Come back when the backoff ends, not a tick later.
+        if !ok || self.redial.cued.lock().contains_key(&node_id) {
+            // Let the supervisor time its next pass by the backoff just set,
+            // or check the session a cue named while this peer was busy.
             self.redial.wake.notify_one();
         }
     }
@@ -858,10 +912,57 @@ mod tests {
     fn a_cue_marks_only_kept_peers() {
         let redial = Redial::new(None);
         redial.keep_with(0x1111, info(4001));
-        redial.cue(0x1111);
-        redial.cue(0x2222);
+        redial.cue(0x1111, 7);
+        redial.cue(0x2222, 8);
         let cued = redial.cued.lock().clone();
-        assert!(cued.contains(&0x1111));
-        assert!(!cued.contains(&0x2222));
+        assert!(cued.contains_key(&0x1111));
+        assert!(!cued.contains_key(&0x2222));
+        assert!(redial.release(0x1111));
+        assert!(
+            redial.cued.lock().is_empty(),
+            "a released peer's cue goes with it"
+        );
+    }
+
+    /// A cue is about one session: it never makes the session that replaced
+    /// that one suspect, and the check that acts on it takes it once.
+    #[test]
+    fn a_cue_is_taken_once_and_only_for_its_session() {
+        let redial = Redial::new(None);
+        redial.keep_with(0x1111, info(4001));
+        redial.cue(0x1111, 7);
+        assert!(!redial.take_cue(0x1111, 8), "another session of the peer");
+        assert!(redial.take_cue(0x1111, 7));
+        assert!(!redial.take_cue(0x1111, 7), "taken");
+    }
+
+    /// The supervisor sleeps until the earliest backoff ends, counting only
+    /// peers it could act on then.
+    #[test]
+    fn the_next_retry_is_the_earliest_backoff_of_an_idle_peer() {
+        let redial = Redial::new(None);
+        let now = Instant::now();
+        for (node, port) in [(1u64, 4001), (2, 4002), (3, 4003)] {
+            redial.keep_with(node, info(port));
+        }
+        assert_eq!(redial.until_next_retry(now), None, "nobody backs off");
+        let set = |node: u64, ms: u64, busy: bool| {
+            let mut kept = redial.kept.lock();
+            let entry = kept.get_mut(&node).expect("kept");
+            entry.not_before = Some(now + Duration::from_millis(ms));
+            entry.busy = busy;
+        };
+        set(1, 400, false);
+        set(2, 100, false);
+        set(3, 5, true);
+        assert_eq!(
+            redial.until_next_retry(now),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            redial.until_next_retry(now + Duration::from_secs(1)),
+            Some(Duration::ZERO),
+            "a backoff already over is due now"
+        );
     }
 }

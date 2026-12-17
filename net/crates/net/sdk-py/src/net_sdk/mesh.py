@@ -1036,8 +1036,9 @@ class MeshNode:
         events: List[bytes],
         max_retries: int = 8,
     ) -> None:
-        """Send, retrying on :class:`BackpressureError` with 5 ms → 200 ms
-        exponential backoff up to ``max_retries`` times. Transport
+        """Send, retrying on :class:`BackpressureError` for up to
+        ``max_retries`` exponential backoff steps (5 ms → 200 ms). Credit
+        from the receiver retries at once and does not use up a step. Transport
         errors and :class:`NotConnectedError` are raised immediately.
         """
         self._native.send_with_retry(stream._native, events, max_retries)
@@ -1046,8 +1047,8 @@ class MeshNode:
         """Block the calling thread until the send succeeds or a
         transport error occurs.
 
-        Retries :class:`BackpressureError` with 5 ms → 200 ms
-        exponential backoff up to 4096 times (~13 min worst case) —
+        Retries :class:`BackpressureError` as soon as the receiver
+        grants credit, and otherwise with 5 ms → 200 ms exponential backoff up to 4096 times (~13 min worst case) —
         effectively "block until the network lets up" for practical
         workloads, but with a hard upper bound so runaway pressure
         can't hang the caller forever. Use :meth:`send_with_retry`

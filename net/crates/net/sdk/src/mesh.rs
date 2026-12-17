@@ -1547,8 +1547,9 @@ impl Mesh {
             .map_err(SdkError::from)
     }
 
-    /// Send events, retrying on `Backpressure` with exponential backoff
-    /// (5 ms → 200 ms, doubling) up to `max_retries` times. Transport
+    /// Send events, retrying on `Backpressure` for up to `max_retries`
+    /// exponential backoff steps (5 ms → 200 ms, doubling). Credit from the
+    /// receiver retries at once and does not use up a step. Transport
     /// errors and `NotConnected` are returned immediately.
     pub async fn send_with_retry(
         &self,

@@ -2499,8 +2499,10 @@ mod mesh_bindings {
                 .map_err(stream_error_to_napi)
         }
 
-        /// Send events, retrying on `Backpressure` with 5 ms → 200 ms
-        /// exponential backoff up to `maxRetries` times. Transport
+        /// Send events, retrying on `Backpressure` for up to
+        /// `maxRetries` exponential backoff steps (5 ms → 200 ms).
+        /// Credit from the receiver retries at once and does not use
+        /// up a step. Transport
         /// errors are returned immediately (not retried), and so is
         /// an oversize-event rejection — it is the payload, not the
         /// window, so retrying cannot clear it.
@@ -2520,8 +2522,8 @@ mod mesh_bindings {
         }
 
         /// Block the calling JS task until the send succeeds or a
-        /// transport error occurs. Retries `Backpressure` with 5 ms →
-        /// 200 ms exponential backoff up to 4096 times (~13 min worst
+        /// transport error occurs. Retries `Backpressure` as soon as
+        /// the receiver grants credit, and otherwise with 5 ms → 200 ms exponential backoff up to 4096 times (~13 min worst
         /// case) — effectively "block until the network lets up" for
         /// practical workloads, but with a hard upper bound so runaway
         /// pressure can't hang a caller forever. Use `sendWithRetry`

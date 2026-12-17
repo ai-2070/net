@@ -9204,9 +9204,8 @@ pub struct RpcClientPending {
     fragment_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// Cap on entries inspected per [`RpcClientPending::sweep_stranded_unary`].
-/// Registration is per-call work, so the scan must stay O(1)-ish even for a
-/// pathological map; repeated registrations walk the whole map over time.
+/// Cap on entries inspected per [`RpcClientPending::sweep_stranded_unary`],
+/// which runs inside a call's registration.
 const STRANDED_UNARY_SWEEP_MAX: usize = 64;
 
 impl RpcClientPending {
@@ -9224,7 +9223,8 @@ impl RpcClientPending {
     /// node-global budget. Removing it releases both the entry and any
     /// assembly reservation, so no single missed cleanup path can exhaust
     /// `fragment_bytes` for the node's lifetime (review finding 1).
-    /// At most [`STRANDED_UNARY_SWEEP_MAX`] entries are inspected per call.
+    /// At most [`STRANDED_UNARY_SWEEP_MAX`] entries are inspected per call;
+    /// [`Self::retire_unary`] covers the whole map.
     fn sweep_stranded_unary(&self, max: usize) {
         let stranded: Vec<u64> = self
             .senders
@@ -9237,6 +9237,43 @@ impl RpcClientPending {
             .collect();
         for call_id in stranded {
             self.senders.remove(&call_id);
+        }
+    }
+
+    /// End every unary call that can no longer complete: its caller is
+    /// gone, or `is_live(target, session)` says the session it was sent on
+    /// is. The caller sees a closed receiver, exactly as from
+    /// [`Self::cancel`], and any partial reply is released.
+    ///
+    /// One pass for the whole node, run on a timer by the mesh
+    /// (`RPC_PENDING_CHECK_INTERVAL`) and once at shutdown. Each call used
+    /// to carry its own 100 ms timer for this.
+    pub(crate) fn retire_unary(&self, is_live: impl Fn(u64, u64) -> bool) {
+        // Collected first: `is_live` reads the peer table, which must not
+        // happen under a shard lock of this map.
+        let held: Vec<(u64, u64, Option<u64>, bool)> = self
+            .senders
+            .iter()
+            .filter_map(|entry| match entry.value() {
+                (target, PendingEntry::Unary { tx, session, .. }) => {
+                    Some((*entry.key(), *target, *session, tx.is_closed()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (call_id, target, session, closed) in held {
+            if !closed && session.is_none_or(|session| is_live(target, session)) {
+                continue;
+            }
+            // Only the entry that was judged: the id may have been
+            // registered again since.
+            let removed = self.senders.remove_if(&call_id, |_, (_, entry)| {
+                matches!(entry, PendingEntry::Unary { tx, session: now, .. }
+                    if *now == session && tx.is_closed() == closed)
+            });
+            if let Some((_, (_, entry))) = removed {
+                entry.cancel_locally();
+            }
         }
     }
 
@@ -9303,8 +9340,16 @@ impl RpcClientPending {
     ) -> tokio::sync::oneshot::Receiver<RpcResponsePayload> {
         // Heal-before-grow: free any entry whose receiver is gone BEFORE
         // this call can need the fragment budget its late fragments would
-        // otherwise hold.
-        self.sweep_stranded_unary(STRANDED_UNARY_SWEEP_MAX);
+        // otherwise hold. Only while some reply holds budget at all: the
+        // walk takes a lock and an allocation per shard, and on every call
+        // it cost more than any other part of making one.
+        if self
+            .fragment_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            self.sweep_stranded_unary(STRANDED_UNARY_SWEEP_MAX);
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.senders.insert(
             call_id,
@@ -13377,6 +13422,53 @@ mod tests {
             (1, 0),
             "the next registration sweeps the stranded entry and releases its budget"
         );
+    }
+
+    /// PERF_AUDIT_2026_12_17 finding 2 — with no reply holding fragment
+    /// budget, a registration does not walk the map. Pre-fix every call did,
+    /// which was the largest single cost of making one.
+    #[test]
+    fn a_registration_does_not_walk_the_map_for_nothing() {
+        let pending = RpcClientPending::new();
+        drop(pending.register_large(1, 0x42, 7));
+        let _live = pending.register_large(2, 0x42, 7);
+        assert_eq!(
+            pending.pending_count(),
+            2,
+            "the stranded entry is left for the node's own pass"
+        );
+        pending.retire_unary(|_, _| true);
+        assert_eq!(pending.pending_count(), 1);
+    }
+
+    /// The node's pass ends exactly the calls that cannot complete, however
+    /// many are pending: the per-registration sweep looked at 64 entries and
+    /// always the same ones.
+    #[tokio::test]
+    async fn the_node_pass_retires_dead_and_abandoned_calls_only() {
+        const LIVE: u64 = 7;
+        const DEAD: u64 = 8;
+        let pending = RpcClientPending::new();
+        let n = STRANDED_UNARY_SWEEP_MAX as u64 * 4;
+        let live: Vec<_> = (0..n)
+            .map(|i| pending.register_large(i, 0x42, LIVE))
+            .collect();
+        let dead: Vec<_> = (n..2 * n)
+            .map(|i| pending.register_large(i, 0x42, DEAD))
+            .collect();
+        for i in 2 * n..3 * n {
+            drop(pending.register_large(i, 0x42, LIVE));
+        }
+        // A waiter that named no session is not judged by one.
+        let unbound = pending.register(u64::MAX, 0x42);
+
+        pending.retire_unary(|target, session| target == 0x42 && session == LIVE);
+
+        assert_eq!(pending.pending_count(), n as usize + 1);
+        for rx in dead {
+            assert!(rx.await.is_err(), "a dead session's call ends");
+        }
+        drop((live, unbound));
     }
 
     /// S-4 part 2 regression: a RESPONSE whose wire `from_node`

@@ -782,6 +782,132 @@ async fn a_stale_end_to_end_session_is_replaced_on_the_era_cue() {
     );
 }
 
+/// The era cue is the only sign X gets that its end-to-end session with B
+/// is dead: heartbeats do not cross the relay. So the cue has to outlive a
+/// redial that fails. Here the path beyond A is cut right after the cue, long
+/// enough for X's whole redial to fail, and then heals. X used to forget the
+/// cue when it started that one redial, took the dead session for a live one
+/// afterwards, and never tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cued_session_is_redialed_until_it_is_replaced() {
+    // A redial that gives up within about a second, and a verdict (3 x
+    // session_timeout) far beyond the cut: only X's redial is at stake here.
+    let quick: fn(MeshNodeConfig) -> MeshNodeConfig = |cfg| {
+        cfg.with_session_timeout(Duration::from_secs(10))
+            .with_handshake(1, Duration::from_millis(500))
+    };
+    let a = build(&Ident::generate(), quick).await;
+    let b_ident = Ident::generate();
+    let b = build(&b_ident, quick).await;
+    let x = build(&Ident::generate(), quick).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    assert!(x.keep_attached(b.node_id()));
+    assert!(
+        time_to_call(&x, b.node_id(), "echo", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "precondition: x can call b"
+    );
+
+    let (b2, _) = restart(&b, &b_ident, &ab, &["echo"], quick).await;
+    b2.connect_via(ab.a_as_seen_by_b(), a.public_key(), a.node_id())
+        .await
+        .expect("b redials a");
+    // The new era crosses two links (20 ms) and cues X, whose probe window
+    // is 250 ms: the cut lands between the cue and X's redial.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    ab.cut();
+    // X's redial is two 500 ms attempts; outlast them.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    ab.heal();
+    let call = time_to_call(&x, b2.node_id(), "echo", Duration::from_secs(10)).await;
+    eprintln!("[reconnect] cue_outlives_failed_redial call={}", ms(call));
+    assert!(
+        call.is_some(),
+        "x gave up on its stale session after one failed redial"
+    );
+}
+
+/// A failed redial is retried when its backoff ends (100 ms, doubling), not
+/// at the supervisor's next tick. The tick here is 1 s, so a retry that
+/// waits for it is far outside the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_redial_is_retried_when_its_backoff_ends() {
+    let node = build(&Ident::generate(), |cfg| {
+        cfg.with_heartbeat_interval(Duration::from_secs(2))
+            // Also caps how long one redial keeps trying past its attempts.
+            .with_session_timeout(Duration::from_millis(50))
+            .with_handshake(1, Duration::from_millis(60))
+    })
+    .await;
+    node.start();
+    // A peer that hears every msg1 and answers none.
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = build(&Ident::generate(), same).await;
+    node.keep_attached_via(
+        peer.node_id(),
+        silent.local_addr().unwrap(),
+        *peer.public_key(),
+    );
+
+    let mut buf = vec![0u8; 2048];
+    let mut heard = Vec::new();
+    while heard.len() < 3 {
+        tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut buf))
+            .await
+            .expect("the supervisor keeps redialing")
+            .expect("recv");
+        heard.push(Instant::now());
+    }
+    let gaps: Vec<Duration> = heard.windows(2).map(|w| w[1] - w[0]).collect();
+    eprintln!("[reconnect] redial_backoff gaps={gaps:?}");
+    // One 60 ms attempt plus a backoff of at most 100 ms, then 200 ms.
+    assert!(
+        gaps.iter().all(|gap| *gap < Duration::from_millis(600)),
+        "a retry waited for the 1 s tick: {gaps:?}"
+    );
+}
+
+/// X attaches to A through a single-hop routed handshake, as every redial
+/// does, and then nothing but heartbeats crosses their link. A must go on
+/// relaying to X for as long as X is alive. A's route to X used to be stamped
+/// once, at the attach, and to expire 3 x session_timeout later (90 s at
+/// defaults) with X heartbeating all the while: B's answers then died at A's
+/// route lookup, though A itself could still call X.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_attached_by_a_routed_handshake_stays_relayable() {
+    let a = build(&Ident::generate(), same).await;
+    let b = build(&Ident::generate(), same).await;
+    let x = build(&Ident::generate(), same).await;
+    let ab = Link::new(a.local_addr(), b.local_addr()).await;
+    let xa = Link::new(x.local_addr(), a.local_addr()).await;
+    pair(&a, &b, &ab).await;
+    join_running(&x, &a, &xa).await;
+    serve(&b, "echo").await;
+    x.connect_via(xa.b_as_seen_by_a(), b.public_key(), b.node_id())
+        .await
+        .expect("x opens an end-to-end session with b through a");
+    assert!(
+        time_to_call(&x, b.node_id(), "echo", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "precondition: x can call b through a"
+    );
+
+    let route_age = scaled(Duration::from_secs(30)) * 3;
+    tokio::time::sleep(route_age * 2).await;
+    let call = time_to_call(&x, b.node_id(), "echo", Duration::from_secs(1)).await;
+    eprintln!("[reconnect] stays_relayable call={}", ms(call));
+    assert!(call.is_some(), "a stopped relaying to its live neighbour x");
+}
+
 /// The link drops for less than the failure detector's verdict (3 ×
 /// session_timeout) and comes back. Nothing was torn down, so the floor
 /// is one round trip after the heal. Reliable packets in flight at the cut

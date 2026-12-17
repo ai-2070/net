@@ -472,6 +472,37 @@ call):
 - Units in `redial::tests` (5): the backoff bounds, a store round trip, a
   damaged store line, kept versus recorded, and cues.
 
+**Follow-up (2026-12-17), two retry defects found after the merge:**
+- **A cue was forgotten after one redial.** For a session across a relay the era
+  cue is the only sign of a dead peer. A redial that failed, or a cue that
+  arrived while the peer was busy or backing off, left the dead session
+  standing for good. A cue now names the session it doubts and counts until
+  that session is replaced or answers a probe. Witness:
+  `a_cued_session_is_redialed_until_it_is_replaced` (never → 962 ms after the
+  heal).
+- **The backoff was rounded up to the supervisor's tick** (half a heartbeat,
+  2.5 s at defaults). The supervisor now sleeps until the earliest backoff
+  ends. Witness: `a_failed_redial_is_retried_when_its_backoff_ends`
+  (1.07 s → 158 ms).
+
+**Follow-up (2026-12-17): a peer attached by a single-hop routed handshake
+stopped being reachable through its neighbour after 3 × `session_timeout`**
+(90 s at defaults). Every redial attaches this way.
+- **Cause.** The neighbour installs an ordinary route for the peer, and nothing
+  refreshed it. `refresh_authenticated_adjacency` touches only protected
+  routes, and the peer's pingwaves are dropped because its address is not in
+  `addr_to_node`. Calls between the two kept working, while traffic relayed to
+  the peer was dropped at the route lookup.
+- **Fix.** `RoutingTable::refresh_ordinary_neighbour`: an authenticated frame
+  that arrives without a routing header, from the address the route sends to,
+  renews the route. Heartbeats count, since an idle neighbour sends nothing
+  else.
+- **For the security review.** Only freshness moves. The route gains no
+  identity, protected forwarding still cannot resolve it, and a withdrawn,
+  failed or deactivated route is never brought back.
+- **Witness.** `a_peer_attached_by_a_routed_handshake_stays_relayable`, idle for
+  twice the route age (never → served), and two unit witnesses in `route.rs`.
+
 ### Slice 3: restart proof — done (2026-12-17)
 
 Design 1. The incarnation, the proof, and replacement on a strictly newer

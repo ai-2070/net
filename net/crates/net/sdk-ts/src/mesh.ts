@@ -875,9 +875,10 @@ export class MeshNode {
   }
 
   /**
-   * Send events, retrying on {@link BackpressureError} with 5 ms → 200 ms
-   * exponential backoff up to `maxRetries` times. Transport errors and
-   * `NotConnectedError` are re-thrown immediately (they're not a
+   * Send events, retrying on {@link BackpressureError} for up to
+   * `maxRetries` exponential backoff steps (5 ms → 200 ms). Credit from
+   * the receiver retries at once and does not use up a step. Transport
+   * errors and `NotConnectedError` are re-thrown immediately (they're not a
    * pressure signal).
    */
   async sendWithRetry(
@@ -895,7 +896,8 @@ export class MeshNode {
 
   /**
    * Block the calling task until the send succeeds or a transport
-   * error occurs. Retries {@link BackpressureError} with 5 ms → 200 ms
+   * error occurs. Retries {@link BackpressureError} as soon as the
+   * receiver grants credit, and otherwise with 5 ms → 200 ms
    * exponential backoff up to 4096 times (~13 min worst case) —
    * effectively "block until the network lets up" under practical
    * workloads, but with a hard upper bound so runaway pressure can't

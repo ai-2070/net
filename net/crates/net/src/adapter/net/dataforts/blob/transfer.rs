@@ -179,8 +179,8 @@ const DATA_FRAME_BYTES: usize = 8000;
 /// against the then-fixed 32-packet retransmit window, let concurrent
 /// large transfers drop packets past recovery — see
 /// tests/transfer_concurrency.rs.) A multi-MiB chunk refills this window
-/// several times; a refill that finds no credit pays `send_with_retry`'s
-/// backoff, which is negligible on the loopback-latency-bound path.
+/// several times; a refill that finds no credit waits in
+/// `send_with_retry`, which resumes on the receiver's grant.
 const TRANSFER_STREAM_WINDOW_BYTES: u32 =
     crate::adapter::net::ReliableStream::DEFAULT_MAX_PENDING as u32 * DATA_FRAME_BYTES as u32;
 
