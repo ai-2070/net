@@ -310,6 +310,8 @@ A node is *reconnected* at a peer when the peer's capability view holds its curr
 
 **Born-authenticated sessions.** A routed msg2 carries the responder's entity signed over the initiator's ephemeral key (`FLAG_IDENTITY`); the initiator pins it before `connect_via` returns, and the responder pins the initiator from its restart proof. A single-hop routed handshake (the relay is the destination) pushes announcements both ways, the responder's on the initiator's first authenticated packet. Older peers ignore both trailers.
 
+**Handshake resends.** An unanswered routed msg1 is sent again, byte for byte, after 250 ms and then on a doubling wait of at most 1 s, within one `handshake_timeout`. A responder that already answered it says the same msg2 again, to the address the first one went to, so one lost datagram costs a short wait instead of the whole attempt. A copy installs nothing and never reaches the rotation gate.
+
 **Announce burst.** `MeshNodeConfig::announce_burst` (default 4) lets in-window announces go out at once while a token remains, one token per `min_announce_interval`: the window limits sustained churn, not a burst of registrations.
 
 ## Swarm Discovery

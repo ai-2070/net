@@ -727,7 +727,8 @@ pieces of design 5 are deferred.
 **Deferred:**
 - Probing silent peers at a capped backoff, and reacting to OS
   network-change events, so a heal is noticed before the next heartbeat.
-- RTT-scaled handshake attempt timeouts.
+- ~~RTT-scaled handshake attempt timeouts.~~ Slice 8 resends within the attempt
+  instead.
 
 ### Slice 7: bindings and docs — done in part (2026-12-17)
 
@@ -753,6 +754,48 @@ because they need the napi and maturin builds.
   mirrored in every binding.
 - **SUBPROTOCOLS.md's handshake section.** The msg1 and msg2 trailers are
   documented in TRANSPORT.md and `handshake_payload.rs`.
+
+### Slice 8: a lost handshake datagram costs a short resend — done (2026-12-17)
+
+A routed attempt sent its msg1 once and then waited out `handshake_timeout`
+(5 s at defaults). Losing the msg2 cost the same: the responder had installed
+the session, so the rotation gate dropped the next copy as a replay, or probed
+the half-open session for a fresh msg1.
+
+**Landed. No wire change:**
+- **Initiator** (`try_connect_via_once`). It resends the same msg1, byte for
+  byte, after 250 ms, then on a doubling wait of at most 1 s, inside the
+  attempt. No round-trip estimate is needed: whichever reply arrives, however
+  late, completes the handshake, so a wait shorter than the round trip costs a
+  duplicate datagram each way and nothing else.
+- **Responder** (`msg2_copies.rs`). It keeps each msg2 for 10 s and answers
+  another copy of the same msg1 with it, before any Noise work.
+
+**For the security review.** A copy never reaches the rotation gate, which is
+unchanged.
+- It creates no session and derives no keys.
+- The msg2 goes to the address the first one went to, never to the copy's own.
+- It is said at most 8 more times, and not once its session is replaced.
+- At most 1,024 are held.
+
+**Compatibility.** An older responder drops the copies as it did before, so a
+lost msg2 still costs the attempt there. A lost msg1 does not.
+
+**Proof** (`reconnect_latency`, at the default 5 s timeout):
+- `a_lost_handshake_datagram_costs_a_short_resend`: msg1 lost 5.15 s → 303 ms,
+  msg2 lost 5.15 s → 297 ms, one of each 10.4 s → 811 ms.
+- `a_dial_in_flight_completes_soon_after_the_path_heals`: 3.17 s → 806 ms.
+- At 1/50 timers: `a_kept_peers_nat_rebind_is_followed` 1.28 s → 924 ms.
+- Units: `a_second_copy_of_a_msg1_gets_the_same_msg2_and_nothing_else`, and two
+  in `msg2_copies`.
+
+**Not changed:**
+- **The probe window** (1.5 s). On the responder it is what keeps a slow peer's
+  session from being taken over, so shortening it needs its own review.
+- **The busy gate** (three heartbeats, 15 s at defaults). It still holds up a
+  NAT rebind while the session was in use.
+- **The direct handshake** (`connect`). It sends its msg1 once per attempt, and
+  its responder, `accept`, answers only once.
 
 ## Risks
 

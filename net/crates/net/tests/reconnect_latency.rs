@@ -98,6 +98,8 @@ struct LinkState {
     /// Datagrams dropped because they came from an address that is not
     /// (or no longer) the end a face serves.
     foreign: std::sync::atomic::AtomicU64,
+    /// How many of the next datagrams to lose, `[from A, from B]`.
+    lose_next: [std::sync::atomic::AtomicU32; 2],
 }
 
 impl Link {
@@ -110,6 +112,7 @@ impl Link {
             targets: Mutex::new([a_real, b_real]),
             cut: AtomicBool::new(false),
             foreign: std::sync::atomic::AtomicU64::new(0),
+            lose_next: Default::default(),
         });
         let link = Arc::new(Self {
             state: state.clone(),
@@ -145,6 +148,12 @@ impl Link {
                 // on the network any more.
                 if src != state.targets.lock()[from] {
                     state.foreign.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if state.lose_next[from]
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
                     continue;
                 }
                 let datagram = buf[..n].to_vec();
@@ -908,6 +917,69 @@ async fn a_peer_attached_by_a_routed_handshake_stays_relayable() {
     assert!(call.is_some(), "a stopped relaying to its live neighbour x");
 }
 
+/// The default handshake budget: three attempts of 5 s.
+fn default_handshake(cfg: MeshNodeConfig) -> MeshNodeConfig {
+    cfg.with_handshake(3, Duration::from_secs(5))
+}
+
+/// Lose the first `lost` datagrams `[from the dialer, from the responder]`
+/// of a routed dial at the default handshake timeout; return how long the
+/// dial took.
+async fn dial_losing(lost: [u32; 2]) -> Duration {
+    let x = build(&Ident::generate(), default_handshake).await;
+    let a = build(&Ident::generate(), default_handshake).await;
+    a.start();
+    let link = Link::new(x.local_addr(), a.local_addr()).await;
+    for (slot, n) in link.state.lose_next.iter().zip(lost) {
+        slot.store(n, Ordering::Release);
+    }
+    let t0 = Instant::now();
+    join_running(&x, &a, &link).await;
+    t0.elapsed()
+}
+
+/// One lost handshake datagram costs a short resend, not the attempt's whole
+/// timeout (5 s at defaults). A lost msg1 is sent again; a lost msg2 is sent
+/// again by the responder when the msg1 is, instead of the copy being dropped
+/// as a replay and the next attempt having to displace the half-open session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_handshake_datagram_costs_a_short_resend() {
+    let msg1 = dial_losing([1, 0]).await;
+    let msg2 = dial_losing([0, 1]).await;
+    let both = dial_losing([1, 1]).await;
+    eprintln!("[reconnect] lost_datagram msg1={msg1:?} msg2={msg2:?} both={both:?}");
+    assert!(msg1 < Duration::from_millis(1_000), "lost msg1: {msg1:?}");
+    assert!(msg2 < Duration::from_millis(1_000), "lost msg2: {msg2:?}");
+    assert!(both < Duration::from_millis(1_800), "lost both: {both:?}");
+}
+
+/// A dial already running when its path comes back completes within about one
+/// resend interval (1 s at most), not at its next 5 s attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_in_flight_completes_soon_after_the_path_heals() {
+    let x = build(&Ident::generate(), default_handshake).await;
+    let a = build(&Ident::generate(), default_handshake).await;
+    a.start();
+    let link = Link::new(x.local_addr(), a.local_addr()).await;
+    link.cut();
+    let dial = {
+        let (x, a, link) = (x.clone(), a.clone(), link.clone());
+        tokio::spawn(async move {
+            join_running(&x, &a, &link).await;
+            Instant::now()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    link.heal();
+    let healed = Instant::now();
+    let took = dial.await.expect("dial") - healed;
+    eprintln!("[reconnect] dial_across_heal {took:?}");
+    assert!(
+        took < Duration::from_millis(1_700),
+        "{took:?} after the heal"
+    );
+}
+
 /// The link drops for less than the failure detector's verdict (3 ×
 /// session_timeout) and comes back. Nothing was torn down, so the floor
 /// is one round trip after the heal. Reliable packets in flight at the cut
@@ -1008,10 +1080,9 @@ async fn a_kept_peers_nat_rebind_is_followed() {
     let call = call.expect("a follows b to its new address");
     // B's next heartbeat cues the redial at once, but B's session with A
     // was in use moments before the rebind: B's C3 busy gate defers the
-    // rotation until it has been silent for three heartbeats (300 ms here),
-    // and A's first attempt only retries after its handshake timeout (1 s
-    // here, 5 s at defaults). Attempt timeouts scaled to the round trip
-    // would remove most of that term (plan, slice 6).
+    // rotation until it has been silent for three heartbeats (300 ms here,
+    // 15 s at defaults), and the first copy of A's msg1 after that gets in
+    // (slice 8: at most 1 s later).
     assert!(
         call < Duration::from_secs(1)
             + scaled(Duration::from_secs(5)) * 3
