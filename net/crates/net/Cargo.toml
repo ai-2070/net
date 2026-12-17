@@ -647,6 +647,12 @@ name = "fold_scale"
 harness = false
 required-features = ["net", "fixtures"]
 
+# Session lookup per inbound frame, against the peer count.
+[[bench]]
+name = "direct_frame_resolve"
+harness = false
+required-features = ["net", "fixtures"]
+
 # Custom main + counting allocator: footprint, cache outcomes, sweep
 # visit counts, mixed 1M workload.
 [[bench]]
