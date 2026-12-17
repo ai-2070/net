@@ -1543,7 +1543,10 @@ jobs:
       # change as one diff, compaction without flicker, the keep-alive as
       # one refresh part, a restart's higher era, the origin answering
       # `Want`s for its own parts, a direct late attacher's whole era, the
-      # dual emission to a node that predates parts, and parts off).
+      # dual emission to a node that predates parts, and parts off), plus
+      # the 4 witnesses of the review after v0.48 (parts past their TTL: a
+      # peer attaching to the origin, a part repaired from the origin, a
+      # late attacher behind a relay, a `Want` answered by a relay).
       # The `--test` target is spelled literally for the pin guard.
       - name: Capability announcement parts
         if: ${{ !cancelled() }}
@@ -1560,7 +1563,7 @@ jobs:
           python3 "$CHECK" \
             --junit target/nextest/default/junit.xml \
             --suite capability_entry_parts \
-            --min 19 \
+            --min 23 \
             a_spliced_or_replayed_part_is_refused \
             the_verification_budget_drops_before_verifying
 
@@ -5811,14 +5814,14 @@ jobs:
       # moved field offset, ...) and requires each to be reported.
       #
       # It also compares the headers, header by header, with the last
-      # release's (v0.47.0) and with the pinned fixtures in
+      # release's (v0.48.0) and with the pinned fixtures in
       # tests/c_abi/fixtures/. A removed or changed declaration fails unless
       # tests/c_abi/breaks.toml authorizes exactly that change. The checkout
       # is shallow and tagless, so the release tag is fetched first.
       - name: Guard — headers, exports and Rust definitions agree (C1 audit)
         if: runner.os == 'Linux'
         run: |
-          git fetch --no-tags --depth=1 origin +refs/tags/v0.47.0:refs/tags/v0.47.0
+          git fetch --no-tags --depth=1 origin +refs/tags/v0.48.0:refs/tags/v0.48.0
           "$PY" -m pip install --quiet pycparser
           "$PY" .github/scripts/check-c-abi.py --self-test
           "$PY" .github/scripts/check-c-abi.py --bundle "$PROD_BUNDLE"
@@ -7841,9 +7844,11 @@ jobs:
           # review of PR #1617 (+2 `cap_parts::tests`: the repair client's
           # paused-flood witnesses; the measured inventory). 532 since
           # capability-parts slice 11 (+1 `node::parts_tests`: a bare org-scope
-          # part is ignored before verification).
-          if [ "$total" -lt 532 ]; then
-            echo "::error::the leaf's native surface ran $total tests, floor is 532 — \
+          # part is ignored before verification). 534 with the review after
+          # v0.48 merged in (+2 `node::parts_tests`: a peer announced to, and
+          # a `Want` answered, past the part TTL); the measured inventory.
+          if [ "$total" -lt 534 ]; then
+            echo "::error::the leaf's native surface ran $total tests, floor is 534 — \
           lower the floor deliberately or restore the witness"
             exit 1
           fi

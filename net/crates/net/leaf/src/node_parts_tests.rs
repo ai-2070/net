@@ -836,3 +836,103 @@ fn a_bare_org_scope_part_is_ignored_before_verifying() {
         "no event"
     );
 }
+
+/// Wall-clock `secs_ago` seconds before now, in unix nanoseconds.
+fn ns_ago(secs_ago: u64) -> u64 {
+    clock::now_unix_nanos() - secs_ago * 1_000_000_000
+}
+
+/// Review after v0.48: a peer a leaf first announces to more than one
+/// part TTL into its era gets the era unexpired. The era's parts were
+/// signed with an expiry one TTL (300 s) after it started, and
+/// `catch_up` handed them out as signed: the new peer refused every one
+/// as expired, the refreshes notwithstanding. The shared emitter now
+/// renews them at each keep-alive.
+///
+/// Inverse: no renewal in the wire emitter's `make_refresh` — the peer
+/// takes only the refresh and stays incomplete.
+#[test]
+fn a_peer_announced_to_past_the_part_ttl_gets_the_era_unexpired() {
+    let mut a = LeafNode::new(identity(0x91), 1);
+    let mut b = LeafNode::new(identity(0x92), 2);
+    let mut c = LeafNode::new(identity(0x93), 3);
+    link(&mut a, &mut b);
+    link(&mut a, &mut c);
+    let (aid, bid, cid) = (a.node_id(), b.node_id(), c.node_id());
+    let union = union_over_one_packet();
+
+    // The era started 400 s ago; keep-alives 250 s and 100 s ago.
+    let era = a
+        .announce_capabilities_at(bid, &union, ns_ago(400))
+        .expect("era");
+    assert!(matches!(era.emitted, Emitted::Era { .. }), "{era:?}");
+    for secs_ago in [250, 100] {
+        let keep_alive = a
+            .announce_capabilities_at(bid, &union, ns_ago(secs_ago))
+            .expect("keep-alive");
+        assert_eq!(keep_alive.emitted, Emitted::Refresh);
+    }
+    a.take_outbound();
+
+    // C, announced to only now, gets the whole era — unexpired.
+    let report = a.announce_capabilities(cid, &union).expect("to c");
+    assert_eq!(
+        report.parts_sent,
+        era.parts_sent + 1,
+        "the era and its refresh"
+    );
+    pump(&mut a, &mut c);
+    assert!(
+        c.capability_parts().is_complete(aid),
+        "{:?}",
+        c.capability_parts().receiver().counters()
+    );
+    assert_eq!(c.capability_parts().receiver().counters().parts_expired, 0);
+    assert!(a.own_parts_counters().parts_renewed >= 2 * era.parts_sent as u64);
+}
+
+/// Review after v0.48, the leaf's `Want` answer: a peer that lost a
+/// leaf's era and hears its next keep-alive more than one part TTL into
+/// the era asks for the era, and the leaf answers from its emitter with
+/// renewed, unexpired parts.
+///
+/// Inverse: no renewal in the wire emitter — every answered part is
+/// refused as expired.
+#[test]
+fn a_want_past_the_part_ttl_is_answered_with_unexpired_parts() {
+    let (mut a, mut b) = pair();
+    let (aid, bid) = (a.node_id(), b.node_id());
+    let union = union_over_one_packet();
+    let era = a
+        .announce_capabilities_at(bid, &union, ns_ago(400))
+        .expect("era");
+    assert!(era.parts_sent > 1, "{era:?}");
+    a.take_outbound(); // lost: B never hears the era
+
+    let keep_alive = a
+        .announce_capabilities_at(bid, &union, ns_ago(100))
+        .expect("keep-alive");
+    assert_eq!(keep_alive.emitted, Emitted::Refresh);
+    let start = clock::now();
+    pump_at(&mut a, &mut b, start);
+    assert!(
+        !b.capability_parts().is_complete(aid),
+        "B heard the refresh only"
+    );
+    pump(&mut b, &mut a);
+
+    b.tick(start + Duration::from_millis(REPAIR_QUIET_MS + 10));
+    let wants = pump(&mut b, &mut a);
+    assert!(
+        count(&wants, SUBPROTOCOL_CAPABILITY_REPAIR) >= 1,
+        "B asks A"
+    );
+    let answer = pump(&mut a, &mut b);
+    assert_eq!(count(&answer, SUBPROTOCOL_CAPABILITY_PART), era.parts_sent);
+    assert!(
+        b.capability_parts().is_complete(aid),
+        "{:?}",
+        b.capability_parts().receiver().counters()
+    );
+    assert_eq!(b.capability_parts().receiver().counters().parts_expired, 0);
+}

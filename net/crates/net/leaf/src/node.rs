@@ -3430,6 +3430,18 @@ impl LeafNode {
         peer: NodeId,
         capabilities: &[String],
     ) -> Result<AnnounceReport> {
+        self.announce_capabilities_at(peer, capabilities, clock::now_unix_nanos())
+    }
+
+    /// [`Self::announce_capabilities`] as of wall-clock `now_ns` (unix
+    /// nanoseconds): the announcement's timestamp and the parts' expiry.
+    /// The tests' handle on the part TTL; production passes the clock.
+    fn announce_capabilities_at(
+        &mut self,
+        peer: NodeId,
+        capabilities: &[String],
+        now_ns: u64,
+    ) -> Result<AnnounceReport> {
         let tags = announce::announced_tags(capabilities);
         let entries = cap_parts::entries_for_tags(&tags, Some(*self.identity.noise().public_key()));
         cap_parts::check_announceable(&entries)?;
@@ -3437,7 +3449,6 @@ impl LeafNode {
             return Err(LeafError::Session(format!("no session with {peer:#x}")));
         }
         let version = self.announcement_version;
-        let now_ns = clock::now_unix_nanos();
         let ttl = announce::DEFAULT_TTL_SECS;
         let legacy = match announce::build_announcement(
             &self.identity,

@@ -693,9 +693,7 @@ impl OrgParts {
             inner.counters.parts_refused += 1;
         }
         if taken {
-            inner
-                .repair
-                .note_taken(stream, &header, from, refresh, now.mono_ms);
+            inner.repair.note_taken(stream, &header, from, now.mono_ms);
             let held = inner.speaks.entry(origin).or_insert(0);
             *held = (*held).max(expiry);
             if inner.known_members.len() < MAX_KNOWN_MEMBERS

@@ -511,3 +511,113 @@ fn an_org_scoped_emitter_signs_its_scope_into_every_part() {
         "an org emitter never answers for the public scope"
     );
 }
+
+/// Feed `parts` to `receiver` at wall-clock `unix_ms`, verifying each.
+fn deliver_at(receiver: &mut CapPartReceiver, origin: &Origin, parts: &[Bytes], unix_ms: u64) {
+    let now = Now {
+        mono_ms: 1,
+        unix_ms,
+    };
+    for bytes in parts {
+        let part = decode(bytes);
+        assert!(origin
+            .kp
+            .entity_id()
+            .verify_bytes(&part.signing_message(), &part.signature())
+            .is_ok());
+        receiver.receive(origin.id(), origin.id(), &part, now);
+    }
+}
+
+/// Review after v0.48: each keep-alive renews the era's held parts to its
+/// expiry. So one TTL into the era the whole era handed to a new peer
+/// (`catch_up`), and a `Want` answer (`lookup`), are still taken by a
+/// receiver — before, every part carried the expiry it was first signed
+/// with and was refused as expired, the refreshes notwithstanding. A
+/// renewed part keeps its place, so a receiver that holds the era drops
+/// it as a duplicate, and a peer that holds the era is sent only the
+/// refresh. Renewal never runs ahead of the refresh's expiry.
+///
+/// Inverse: no renewal in `make_refresh` — the receiver one TTL in takes
+/// nothing but the refresh.
+#[test]
+fn a_keep_alive_renews_the_held_parts_so_the_era_is_obtainable_past_the_ttl() {
+    let mut o = Origin::new();
+    o.sync(&set(0..300));
+    o.sync(&set(0..301));
+    let (_, early_peer) = o.emitter.catch_up(None);
+    let first = o.emitter.full_era();
+    let first_expiry = decode(&first[0]).header.expiry;
+    assert_eq!(first_expiry, (NOW_MS / 1_000) as u32 + TTL);
+    let mut holder = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    deliver_at(&mut holder, &o, &first, NOW_MS);
+
+    // Two keep-alives, 150 s apart (the default cadence).
+    for step in 1..=2u64 {
+        assert_eq!(
+            o.sync_at(&set(0..301), b"", NOW_MS + step * 150_000),
+            Emitted::Refresh
+        );
+    }
+    let renewed_expiry = ((NOW_MS + 300_000) / 1_000) as u32 + TTL;
+    assert_eq!(
+        o.emitter.counters().parts_renewed,
+        2 * first.len() as u64,
+        "both keep-alives renewed every held part"
+    );
+
+    // One TTL and then some into the era: a new peer gets the era.
+    let (era, _) = o.emitter.catch_up(None);
+    let data: Vec<Bytes> = era
+        .iter()
+        .filter(|bytes| !decode(bytes).is_refresh())
+        .cloned()
+        .collect();
+    assert_eq!(data.len(), first.len());
+    for (old, new) in first.iter().zip(&data) {
+        let (old, new) = (decode(old).header, decode(new).header);
+        assert_eq!(
+            (new.era, new.revision, new.part_number),
+            (old.era, old.revision, old.part_number),
+            "a renewed part keeps its place"
+        );
+        assert_eq!(new.expiry, renewed_expiry, "the latest refresh's expiry");
+    }
+    let late = NOW_MS + 320_000;
+    let mut receiver = CapPartReceiver::new(ReceiverProfile::NATIVE);
+    deliver_at(&mut receiver, &o, &era, late);
+    let stream = StreamId {
+        origin: o.id(),
+        scope: 0,
+    };
+    assert!(receiver.is_complete(stream), "{:?}", receiver.counters());
+    assert_eq!(receiver.counters().parts_expired, 0);
+    assert_eq!(
+        receiver
+            .entries(stream)
+            .filter(|(_, e)| e.kind == EntryKind::TOOL)
+            .count(),
+        301
+    );
+
+    // A `Want` answer is renewed too.
+    let target = RevisionId {
+        origin: o.id(),
+        scope: 0,
+        era: decode(&first[0]).header.era,
+        revision: 0,
+    };
+    let want = Want::new(target, vec![PartRange::single(1)]).expect("want");
+    let answer = o.emitter.lookup(&want).expect("held");
+    assert_eq!(decode(&answer[0]).header.expiry, renewed_expiry);
+
+    // A holder drops every renewed part as a duplicate, unverified; a peer
+    // that holds the era is sent only the refresh.
+    assert!(data.iter().all(|bytes| {
+        let h = decode(bytes).header;
+        holder.holds_part(stream, h.era, h.revision, h.part_number)
+    }));
+    let (to_early, _) = o.emitter.catch_up(early_peer);
+    assert_eq!(to_early.len(), 1);
+    assert!(decode(&to_early[0]).is_refresh());
+}

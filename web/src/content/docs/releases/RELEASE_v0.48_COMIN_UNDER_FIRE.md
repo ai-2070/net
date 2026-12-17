@@ -516,7 +516,7 @@ Then, where it applies:
 
 ---
 
-Released 2026-12-15.
+Released 2026-12-16.
 
 ## License
 

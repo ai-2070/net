@@ -998,6 +998,124 @@ Fixes to slices 0–9 from the code review, one commit each (`fix(discovery): ca
 - **A split round whose rest arrived ends (after merge, master CI).** Slice 8's split-round continuation (change (2) above) asked only past the highest part asked so far, and counted no attempt until the whole revision had been asked. When the rest of the revision arrived meanwhile while a part asked for earlier was still missing (its answer lost, or its slice's partial evicted and the part marked missing again), the continuation asked for nothing on every pass: no attempt, so no back-off, no window and no give-up, and the node stayed incomplete until the origin's next revision. The soak smoke failed on it in CI and in 3 of 12 local runs (one of nine nodes stuck holding all but parts 109–112 of a 301-part revision, its only round split at 256 of 283 parts). The round now ends when nothing is missing past its split point, and the next round asks again. Witness: `mesh::capability_parts::tests::a_split_round_whose_rest_arrived_meanwhile_asks_again_for_what_is_missing`. The leaf's repair client counts every trimmed round as an attempt and has no such state.
 - **A repair round asks for what is overdue, not for a flood still on its way (PR #1617, release CI).** §7's repair client asked for every missing part of a revision 500 ms after its last arrival. When forwarding stalls (in the soak smoke, cut-through forward tasks waited 0.5–2.2 s for a runtime busy verifying), a node 500 ms into a pause asked for the whole tail of the revision (holding parts 0–15 of 301, it asked for 16–300), and the flood then delivered most of it anyway. CI run 49664310431 asked for 2,715 parts and served 1,993 against 367 lost (served 28 % of the parts on the links; the smoke's bound is 20 %). Missing parts are now overdue once the stream has been quiet as long as they would take at the pace the revision has flowed at (`MissingRevision::overdue` in the wire receiver: gaps of `FLOW_PAUSE_MS` = 500 ms or more are pauses, not the pace), held between the 500 ms quiet period and the multipart window. Holes below the highest part that arrived are timed on their own count, so they go first, and the tail goes with them later. Parts no round has asked for that become overdue start a fresh round, so a lost tail is asked for at the window and not after the hole's back-off. The core and the leaf use the same rule. The selective re-request, the budgets and the split-round ending above are unchanged. Smoke, 10 runs: served 1.4–5.7 % of the parts on the links (5 runs before: 14.7–18.8 %), 81–365 parts asked for against 279–342 lost. Witnesses: `mesh::capability_parts::tests::a_revision_whose_flood_paused_is_asked_for_its_holes_not_its_tail` and `…::the_tail_of_a_revision_whose_flow_stopped_is_asked_for_by_the_window`, the same two in the leaf's `cap_parts::tests`, and `cap_part::receiver_tests::a_missing_revision_is_overdue_at_the_pace_it_flowed_holes_first`.
 
+### Review after v0.48: part expiry on catch-up and repair (2026-12-16)
+
+A reviewer of PR #1619 (slice 11) found that a part keeps the expiry it was first signed with, and asked whether the public plane shipped in v0.48 (#1615) has the same problem. It does. Fixed on `parts-expiry-catchup`, against `524f99349` (v0.48.0 is `b26285528`).
+
+**The bug.** Every part of an era carries the expiry it was signed with, one TTL (300 s) after the era started. A diff's parts carry one TTL after the diff. A keep-alive signs only its refresh part. Three paths re-send the held parts as they were signed:
+
+- **The origin's whole era to a new session peer.** `PartEmitter::catch_up` / `full_era`, called from `own_parts_for` in `push_local_announcement` and `broadcast_emission`, and from the leaf's `announce_capabilities`.
+- **The origin's `Want` answers.** `PartEmitter::lookup`, called from `CapabilityParts::serve` and the leaf's `handle_capability_repair`.
+- **Relays.** The relay part cache (`PartCache`) keeps the first copy of each part verbatim. A refresh raises the stream's expiry, so `prune` keeps the stream, and `lookup` and `replay` send the expired copies.
+
+A receiver checks a part's own expiry before anything else. `CapPartReceiver::receive_inner` returns `PartVerdict::Expired` when `header.expiry <= now`, before the era, the bitmap or any refresh is consulted. A refresh only extends entries the receiver already holds (§5). So the keep-alive rescues nothing.
+
+In the core, a refused part is also not forwarded or cached, and its dedup key is recorded, so a later unexpired copy is dropped unverified unless the node asks for it.
+
+One more gap made it worse. The repair client's sources were the peers that delivered *data* parts of the revision or era, plus the origin if it is a session peer. A late attacher behind a relay hears only the refresh usefully, so it had no peer to ask at all.
+
+Result: from one TTL into an era until the origin's next era (compaction, a new owner certificate, a restart), these are dead:
+
+- a node attaching to the origin, or to a relay;
+- a node that missed parts;
+- every repair.
+
+A set that fits one packet is still carried by the whole-set `0x0C00` copy. A set over one packet, the case parts exist for, is not. The leaf has the same emitter, so it has the same bug as an origin.
+
+**Evidence.** Four real-UDP witnesses in `tests/capability_entry_parts.rs`, RED at `524f99349` with only the tests added (`32c4d836d`). The origin has 200 tools (no whole-set copy), a 4 s TTL and a 2 s keep-alive, and the witness acts 6 s into the era:
+
+| Scenario | What happened at `524f99349` |
+|---|---|
+| A peer attaching to the origin | Received 382 parts and verified 380. Took 6 (the refreshes), refused 374 as expired. Sent 10 `Want`s; the origin answered them with the same expired parts. |
+| A part the push loses, repaired from the origin | The same counts. |
+| A late attacher behind a relay | Took the 5 refreshes and refused the 34 replayed data parts. Sent no `Want`: it had no source. |
+| A `Want` to a relay | The node heard only refreshes (8 taken), had no source, and sent no `Want`. |
+
+**The fix.** Three parts, none on the wire.
+
+1. **The origin renews its held parts at each keep-alive** (the owner's decision for #1619 open item 1).
+   - `PartEmitter::make_refresh` now also re-signs every held part whose signed expiry is before the refresh's, with the refresh's expiry (`PartEmitter::renew`).
+   - Re-signing uses a new codec helper, `renew_part`. It sets the expiry and zeroes the signature, keeping every other byte, `hop_count` and `scope` included.
+   - What `catch_up`, `full_era` and `lookup` hand out is therefore unexpired while the origin keeps announcing.
+   - Nothing renewed is broadcast, and no peer's `SentMark` moves.
+   - New counters: `EmitCounters::parts_renewed`, and `CapabilityPartStats::parts_renewed` in the core.
+2. **A relay never sends a cached part past its own expiry, and fetches an unexpired copy instead** (pull-through).
+   - **What it holds.** `PartCache` keeps each part's signed expiry. `lookup` returns the unexpired parts and the numbers of the expired ones. `replay` withholds expired parts, an expired refresh included, and names their revisions.
+   - **The answer.** A `Want` that finds no unexpired copy is answered `NotHeld`, so the asker moves to its next source.
+   - **The fetch.** For an expired revision, the relay asks its own source for every expired part of that revision (`Inner::pull`).
+     - The source is chosen as the repair client chooses one: the revision's deliverers, then the era's, then the origin if it is a session peer. The asker is never chosen.
+     - At most one fetch per revision per second, under the per-source ask budget.
+     - The dedup keys of the parts asked for are forgotten first, as the repair client does.
+   - **The answer to the fetch.** The relay's receiver calls the unexpired copy a `Duplicate`. The cache replaces its copy when the new signed expiry is later (`PartCache::insert` now returns whether it took the part). The copy is passed on to the peers that wanted that revision: each waiter for 5 s (`PULL_WAIT_MS`), at most 16 per revision, under each one's serve budget. It is not forwarded.
+   - **A chain of expired relays.** Each relay does the same in turn, so the copies come down hop by hop.
+   - **A late attacher.** The replay starts the same fetch, with the attacher as waiter, so the attacher is sent the copies without asking. A v0.48 attacher never asks a peer that delivered only a refresh, so this is the path that reaches it.
+   - **New counters:** `cache_parts_expired`, `cache_pulls_sent`, `cache_parts_renewed` and `renewed_parts_passed_on`.
+3. **A refresh's deliverer is a repair source.** `ingest` records the delivering peer for refreshes too. A node that heard only a refresh now asks the peer it came from.
+
+**Against the design's rules.**
+
+- **Dedup (§3, §8).** A renewed part has the same `(origin, scope, era, revision, part_number)`. A holder drops it before verifying, so renewal costs holders nothing. Refreshes are still keyed by their expiry as well.
+- **Signing and replay (§3).**
+  - Each part is still verified on its own (rule 3). A renewed part has a fresh origin signature; no receiver trusts a part on the strength of another.
+  - A renewed part carries the refresh's expiry, so it asserts nothing longer than the refresh already does. An origin that stops announcing stops renewing, and its parts lapse as before.
+  - A replayed old copy is still refused by its own expiry.
+- **Generations (§4).** The era does not change: no sweep, no re-flood. Diffs and tombstones keep their order (last writer wins by `(era, revision)`), because a renewed part keeps its revision.
+- **Keep-alive (§5, decision 4).** The wire cost of a keep-alive is unchanged, 121 B per link. The origin's CPU is not: each keep-alive re-signs the era. That is about 200 signatures, a few ms, for the 200-tool set. The worst case is about 8,300 for an 8 MiB set, roughly 0.1–0.2 s every 150 s, under the emitter's lock.
+- **Selective re-request (§7).** No new message. `NotHeld` keeps its meaning ("not from me now"). The relay cache still holds and serves verbatim origin-signed parts; it just prefers the later-expiring copy.
+- **Verification budgets (decision 12).** Unchanged. A node is sent only parts it lacks: renewed parts go only to new sessions and askers, and a pass-on is charged to the waiter's serve budget. A relay no longer spends an attacher's verifications on parts it must refuse.
+- **Forwarding (§8).** A renewal (`Duplicate`) is not forwarded. Cut-through, split horizon and the hop limit are unchanged.
+
+**Not chosen.**
+
+- **(b) A new era before the TTL.** This is decision 4's option (i): the whole set re-flooded every keep-alive, about 27.6 MB per refresh mesh-wide in §5's example against 18 KB. Every receiver would also run an era sweep each time. The owner rejected the same option for the org plane.
+- **Re-signing on demand, at serve time.** It puts the signing key on the serve path, with CPU proportional to askers: a `Want` flood becomes a signing flood. It also does nothing for relays. Renewal at the keep-alive costs a fixed amount, whoever asks.
+- **A receiver that accepts an expired part when a later refresh covers it.**
+  - v0.48 receivers and every deployed leaf would still refuse, so it fixes nothing for them.
+  - It contradicts §3's "nothing is ever trusted later on the strength of another part".
+  - The replay sends the refresh last, so it would cost a repair round anyway.
+- **A long signed expiry on data parts.** It breaks liveness: a dead origin's entries would be held until that expiry, up to the receiver's one-day clamp.
+- **Relays that keep their caches fresh on their own,** by periodic fetch or re-flood. That is (b) again, per relay.
+
+**Wire compatibility.**
+
+- **Formats.** No new format, flag, subprotocol id or message.
+- **v0.48 receivers.** Renewed parts are well-formed parts with valid signatures, so v0.48 receivers and deployed leaves accept them.
+- **v0.48 askers.** A v0.48 asker of an upgraded relay gets `NotHeld`, then the passed-on copies. Their dedup keys are forgotten, because it asked for them. A v0.48 late attacher of an upgraded relay gets the copies from the replay's fetch.
+- **What stays broken.** A v0.48 relay in the path keeps serving expired copies, and a v0.48 origin, native or leaf, keeps handing them out, until upgraded. That warrants a 0.48.1.
+
+**How slice 11 (#1619) adopts it.** This closes its open item 1 once adopted.
+
+- **Renewal.** It lives in the shared emitter and is scope-agnostic. `renew_part` keeps `scope`, and `PartEmitter::for_scope` emitters renew at their keep-alives once #1619 rebases.
+- **Sealing.** The org origin seals at sync time and keys its sealed envelopes without the data parts' expiry (`OrgEmitter::sealed`, `SealKey`). It must therefore re-seal the renewed parts whenever `parts_renewed` moves; otherwise `own_for` and sealed `Want` answers keep the old envelopes.
+- **The member cache.** `OrgCache` needs the same rule: keep each part's signed expiry, never serve or replay an expired copy, fetch an unexpired one over the sealed repair, and pass it on. `Inner::pull`'s source order and once-a-second bound carry over.
+- **The re-flood.** S11-3's re-flood can then re-flood the current, renewed era, or keep the fresh-era deviation of `803c96304`. Either is correct; the renewed era moves less.
+
+**Witnesses.** Each was RED before its fix part and GREEN after. Every RED was confirmed by the mutation named, then reverted. All were run in this worktree's own target directory.
+
+| Witness | Covers | RED by |
+|---|---|---|
+| `capability_entry_parts::a_peer_attaching_past_the_part_ttl_gets_the_origins_era` | the reproduction; the session-open push | `524f99349`; M1 |
+| `…::a_part_lost_past_the_part_ttl_is_repaired_from_the_origin` | the origin's `Want` answer | `524f99349`; M1; M6 |
+| `…::a_late_attacher_through_a_relay_past_the_part_ttl_gets_the_era` | the relay's replay and fetch | `524f99349`; M1; M3; M4 |
+| `…::a_want_to_a_relay_past_the_part_ttl_is_answered_unexpired` | a `Want` answered by a relay | `524f99349`; M1; M2; M4; M5 |
+| `mesh::capability_parts::emit::tests::a_keep_alive_renews_the_held_parts_so_the_era_is_obtainable_past_the_ttl` | renewal: `catch_up`, `lookup`, holders' dedup | M1 |
+| `mesh::capability_parts::tests::a_relay_withholds_an_expired_cached_part_and_passes_on_an_unexpired_copy` | the cache rule, fetch, renewal, pass-on | M2; M4 |
+| `mesh::capability_parts::tests::the_peer_that_delivered_only_a_refresh_is_asked_for_the_era` | refresh deliverers as sources | M5 |
+| leaf `node::parts_tests::a_peer_announced_to_past_the_part_ttl_gets_the_era_unexpired` | the leaf's `catch_up` | M1 |
+| leaf `node::parts_tests::a_want_past_the_part_ttl_is_answered_with_unexpired_parts` | the leaf's `Want` answer | M1 |
+| `net-mesh-wire` `cap_part::tests::a_renewed_part_differs_only_in_its_expiry_and_signature` | the codec helper | (new function) |
+
+The mutations:
+
+- **M1:** `make_refresh` does not call `renew`.
+- **M2:** `PartCache::lookup` treats every cached part as unexpired, which also means no fetch.
+- **M3:** `PartCache::replay` sends expired parts and names nothing to fetch.
+- **M4:** `PartCache::insert` keeps the first copy.
+- **M5:** deliverers are recorded for data parts only.
+- **M6:** `serve` answers `NotHeld` for this node's own parts.
+
+`the_repair_client_builds_wants_only_for_revisions_that_are_due` changed with part 3. Its junk refreshes now have a source, the peer that delivered them, and the witness now checks that they cost that peer's serve budget (256 parts) and no more.
+
 ### Later, not in this release
 
 - **Slice 10 (next breaking release):**

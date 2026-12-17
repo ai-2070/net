@@ -213,6 +213,69 @@ fn hop_count_is_read_and_set_in_place() {
     assert!(!set_part_hop_count(&mut [], 1));
 }
 
+/// Review after v0.48: renewing a part changes its expiry and nothing
+/// else it signs — so it keeps its place (`era`, `revision`,
+/// `part_number`, the dedup key) and its payload — and leaves it to be
+/// signed again. A records part, a slice part and a refresh all renew;
+/// bytes that do not decode do not.
+#[test]
+fn a_renewed_part_differs_only_in_its_expiry_and_signature() {
+    let mut h = header(0, 3);
+    h.hop_count = 2;
+    let records = [EntryRecord::upsert(EntryKind::SERVICE, "s", b"{}")];
+    let body = big_body(3_000);
+    let big = EntryRecord::upsert(EntryKind::TOOL, "big", &body);
+    let mut parts = vec![encode_records_part(&h, &records)
+        .expect("encode")
+        .with_signature(signature())];
+    for packed in pack_records(0, &[big]).expect("pack").iter().take(1) {
+        parts.push(
+            packed
+                .encode(&PartHeader {
+                    part_number: 1,
+                    ..h
+                })
+                .expect("encode")
+                .with_signature(signature()),
+        );
+    }
+    parts.push(
+        encode_refresh_part(&header(0, 3))
+            .expect("encode")
+            .with_signature(signature()),
+    );
+    for bytes in &parts {
+        let was = Part::decode(bytes).expect("decode");
+        let renewed = renew_part(bytes, was.header.expiry + 600)
+            .expect("renew")
+            .with_signature(signature());
+        let now = Part::decode(&renewed).expect("a renewed part decodes");
+        assert_eq!(
+            now.header,
+            PartHeader {
+                expiry: was.header.expiry + 600,
+                ..was.header
+            }
+        );
+        assert_eq!(now.payload, was.payload);
+        assert_eq!(renewed.len(), bytes.len());
+        let differing: Vec<usize> = (0..bytes.len())
+            .filter(|&i| bytes[i] != renewed[i])
+            .collect();
+        assert!(
+            differing.iter().all(|i| (53..57).contains(i)),
+            "only the expiry changed, the signature restored: {differing:?}"
+        );
+        let unsigned = renew_part(bytes, was.header.expiry + 600).expect("renew");
+        assert_ne!(
+            unsigned.signing_message(),
+            was.signing_message(),
+            "the expiry is signed: the renewed part needs a new signature"
+        );
+    }
+    assert_eq!(renew_part(&[0u8; 10], 1), Err(PartError::Truncated));
+}
+
 // ─────────────────────────── the signed bytes ───────────────────────────
 
 /// A one-byte change in any signed field changes the signed bytes, and

@@ -518,7 +518,9 @@ pub struct RelayStats {
     pub splices_opened: AtomicU64,
     /// Bytes copied by splices (both directions).
     pub splice_bytes: AtomicU64,
-    /// TCP tunnels opened.
+    /// TCP tunnels opened. Counted before the client is acknowledged, so
+    /// a client that has read OK always finds its tunnel counted; one whose
+    /// acknowledgement fails to send is counted in `dropped` as well.
     pub tunnels_opened: AtomicU64,
 }
 
@@ -1098,10 +1100,17 @@ impl Shared {
     /// goes back down the stream. Ends at end of stream, on an error, or after
     /// [`RelayConfig::channel_idle`] without a frame.
     async fn tunnel(&self, mut stream: TcpStream, zero: [u8; 16]) {
-        if zero != [0u8; 16] || stream.write_all(&[splice::OK]).await.is_err() {
+        if zero != [0u8; 16] {
             self.core.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // The tunnel is opened (mapped and counted) BEFORE the client is
+        // told OK: a client that has read OK may look at the relay at once,
+        // and must find the tunnel it was acknowledged. Counted after the
+        // write, `tunnels_opened` lagged the acknowledgement by a
+        // scheduling gap, and a reader that checked it straight after OK
+        // saw 0 (the coverage-only flake of
+        // `cancelling_the_relay_ends_its_accepted_tunnels`).
         let endpoint = tunnel_endpoint(self.next_tunnel.fetch_add(1, Ordering::Relaxed));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(TUNNEL_QUEUE);
         self.tunnels.lock().insert(endpoint, tx);
@@ -1109,6 +1118,13 @@ impl Shared {
             .stats
             .tunnels_opened
             .fetch_add(1, Ordering::Relaxed);
+        if stream.write_all(&[splice::OK]).await.is_err() {
+            // The client went away before its acknowledgement: the tunnel
+            // opened and closed at once.
+            self.tunnels.lock().remove(&endpoint);
+            self.core.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let (mut reader, mut writer) = stream.into_split();
         let write = async {
             while let Some(frame) = rx.recv().await {
