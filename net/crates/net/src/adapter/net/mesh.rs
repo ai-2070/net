@@ -4828,6 +4828,20 @@ impl PeerTransport {
     }
 }
 
+/// What [`MeshNode::resolve_direct_frame`] found for one frame.
+struct DirectFrameSession {
+    peer_node_id: u64,
+    session: Arc<NetSession>,
+    /// The frame came from an address this node does not send to, on a
+    /// session that sends straight to the peer: the peer's NAT mapping or
+    /// address moved. Acted on only once the packet authenticates
+    /// (RECONNECTION_LATENCY_PLAN slice 6).
+    moved: bool,
+    /// The peer attached through a routed handshake, so its route is an
+    /// ordinary one, which an authenticated frame renews.
+    routed: bool,
+}
+
 /// Peer connection info.
 struct PeerInfo {
     /// Node ID (derived from keypair or assigned)
@@ -23148,6 +23162,42 @@ impl MeshNode {
         );
     }
 
+    /// Bench/test helper — install `node_id` at `addr` through the production
+    /// install path, indexes included (which [`Self::test_install_session`]
+    /// leaves out): a direct peer, or with `routed` one attached through a
+    /// single-hop routed handshake.
+    ///
+    /// Gated like the seams above: a live session is security-relevant state.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn test_install_neighbour(
+        &self,
+        node_id: u64,
+        addr: SocketAddr,
+        keys: SessionKeys,
+        routed: bool,
+    ) {
+        let addr = PeerAddr::Udp(addr);
+        if routed {
+            self.install_routed(node_id, addr, keys, None, None, false);
+        } else {
+            self.install_direct(node_id, addr, keys, None, None);
+        }
+    }
+
+    /// Bench/test helper — the receive path's session lookup for a frame
+    /// without a routing header, as `(source, session id) -> node id`. One
+    /// dispatch context serves every call, as it does on the receive task.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn test_direct_frame_resolver(&self) -> impl Fn(SocketAddr, u64) -> Option<u64> {
+        let ctx = self.dispatch_ctx();
+        move |source, session_id| {
+            Self::resolve_direct_frame(PeerAddr::Udp(source), session_id, &ctx)
+                .map(|found| found.peer_node_id)
+        }
+    }
+
     /// Test/debug accessor for the live [`NetSession`] to a peer.
     /// Integration tests use it to drive session-level state (e.g. open
     /// a stream to make a session "busy" for the upgrade C3 gate), and
@@ -33501,38 +33551,14 @@ impl MeshNode {
         }
 
         let session_id = parsed.header.session_id;
-        // The third value: the session was found by id from a source that is
-        // not where this node sends to that peer, on a session that sends
-        // straight to the peer (no routing header). That is the peer's NAT
-        // mapping or address having moved — acted on below only once the
-        // packet authenticates (RECONNECTION_LATENCY_PLAN slice 6).
-        // The fourth: the peer attached through a routed handshake, so its
-        // route is an ordinary one that this packet renews.
-        let matched = ctx
-            .addr_to_node
-            .get(&source)
-            .map(|e| *e.value())
-            .and_then(|nid| peers.get(&nid))
-            .filter(|p| p.session.session_id() == session_id)
-            .map(|p| {
-                let peer = p.value();
-                let routed = !peer.transport.is_direct();
-                (peer.node_id, peer.session.clone(), false, routed)
-            })
-            .or_else(|| {
-                peers
-                    .iter()
-                    .find(|e| e.value().session.session_id() == session_id)
-                    .map(|e| {
-                        let peer = e.value();
-                        let moved = !peer.transport.needs_routing_header() && peer.addr() != source;
-                        let routed = !peer.transport.is_direct();
-                        (peer.node_id, peer.session.clone(), moved, routed)
-                    })
-            });
-        let (peer_node_id, session, moved, routed) = match matched {
-            Some(x) => x,
-            None => return,
+        let Some(DirectFrameSession {
+            peer_node_id,
+            session,
+            moved,
+            routed,
+        }) = Self::resolve_direct_frame(source, session_id, ctx)
+        else {
+            return;
         };
 
         if parsed.header.flags.is_heartbeat() {
@@ -33579,6 +33605,47 @@ impl MeshNode {
             }
         }
         session.touch();
+    }
+
+    /// The session a frame without a routing header names, for a frame that
+    /// arrived from `source`. Nothing is authenticated yet: this only picks
+    /// the keys to try.
+    ///
+    /// By address first, then through the `session_id_to_node` index, which
+    /// every install and teardown keeps in step with `peers`. The second step
+    /// is the ordinary one for a peer that attached through a routed
+    /// handshake (it owns no address), and the one that finds a peer whose
+    /// address moved. It must not scan `peers`: this runs on the receive
+    /// task, for every such packet and for any datagram that names an unknown
+    /// session, so the scan's cost was an unauthenticated sender's to spend.
+    ///
+    /// The session id is checked against the installed session either way, so
+    /// a stale index entry resolves to nothing.
+    fn resolve_direct_frame(
+        source: PeerAddr,
+        session_id: u64,
+        ctx: &DispatchCtx,
+    ) -> Option<DirectFrameSession> {
+        let peers = &ctx.peers;
+        let found = |peer: &PeerInfo, by_source: bool| DirectFrameSession {
+            peer_node_id: peer.node_id,
+            session: peer.session.clone(),
+            moved: !by_source && !peer.transport.needs_routing_header() && peer.addr() != source,
+            routed: !peer.transport.is_direct(),
+        };
+        ctx.addr_to_node
+            .get(&source)
+            .map(|e| *e.value())
+            .and_then(|nid| peers.get(&nid))
+            .filter(|p| p.session.session_id() == session_id)
+            .map(|p| found(p.value(), true))
+            .or_else(|| {
+                let nid = *ctx.session_id_to_node.get(&session_id)?;
+                peers
+                    .get(&nid)
+                    .filter(|p| p.session.session_id() == session_id)
+                    .map(|p| found(p.value(), false))
+            })
     }
 
     /// Relay one authenticated route-hop envelope (SUBNET_AUTH_PLAN.md
@@ -62824,6 +62891,72 @@ mod heartbeat_aead_tests {
             node.session_id_to_node.len(),
             1,
             "exactly one reverse-index entry per live peer session"
+        );
+    }
+
+    /// A frame without a routing header finds its session through the reverse
+    /// index, never by scanning the peers. A peer that attached through a
+    /// routed handshake has no `addr_to_node` entry, so a scan ran for every
+    /// packet it sent, and for every datagram naming a session nobody holds,
+    /// before anything authenticated.
+    #[tokio::test]
+    async fn a_direct_frame_resolves_through_the_index_and_never_a_scan() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = MeshNodeConfig::new(addr, [0x2Au8; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), cfg)
+            .await
+            .expect("MeshNode::new");
+        let ctx = node.dispatch_ctx();
+        let resolve = |source, session_id| MeshNode::resolve_direct_frame(source, session_id, &ctx);
+
+        let home: PeerAddr = PeerAddr::Udp("10.2.2.2:9100".parse().unwrap());
+        let elsewhere: PeerAddr = PeerAddr::Udp("10.2.2.2:9200".parse().unwrap());
+        const ROUTED: u64 = 0xFEED_0001;
+        const DIRECT: u64 = 0xFEED_0002;
+
+        // Attached by a single-hop routed handshake: not in `addr_to_node`.
+        let (keys, _) = make_session_keys();
+        let routed_session = keys.session_id;
+        node.install_routed(ROUTED, home, keys, None, None, false);
+        let hit = resolve(home, routed_session).expect("resolves by session id");
+        assert_eq!(hit.peer_node_id, ROUTED);
+        assert_eq!(hit.session.session_id(), routed_session);
+        assert!(hit.routed && !hit.moved);
+        let hit = resolve(elsewhere, routed_session).expect("resolves from a new address");
+        assert!(hit.routed && hit.moved);
+
+        // A direct peer whose address moved resolves the same way.
+        let direct_home: PeerAddr = PeerAddr::Udp("10.3.3.3:9100".parse().unwrap());
+        let (keys, _) = make_session_keys();
+        let direct_session = keys.session_id;
+        node.install_direct(DIRECT, direct_home, keys, None, None);
+        let hit = resolve(direct_home, direct_session).expect("resolves by address");
+        assert!(!hit.routed && !hit.moved);
+        let hit = resolve(elsewhere, direct_session).expect("resolves from a new address");
+        assert_eq!(hit.peer_node_id, DIRECT);
+        assert!(!hit.routed && hit.moved);
+
+        // Two peers behind one address: the session id decides.
+        let hit = resolve(direct_home, routed_session).expect("resolves by session id");
+        assert_eq!(hit.peer_node_id, ROUTED);
+
+        assert!(resolve(home, 0xDEAD_BEEF).is_none(), "nobody's session");
+
+        // A re-handshake: the displaced session id resolves to nothing, even
+        // through a reverse-index entry left pointing at the peer.
+        let (keys, _) = make_session_keys();
+        let replacement = keys.session_id;
+        node.install_routed(ROUTED, home, keys, None, None, false);
+        assert!(resolve(home, routed_session).is_none());
+        node.session_id_to_node.insert(routed_session, ROUTED);
+        assert!(resolve(home, routed_session).is_none());
+        assert!(resolve(home, replacement).is_some());
+
+        // The index is the only way in.
+        node.session_id_to_node.remove(&replacement);
+        assert!(
+            resolve(home, replacement).is_none(),
+            "a frame was resolved by scanning the peers"
         );
     }
 
