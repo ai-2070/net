@@ -1,7 +1,8 @@
 # nRPC service return types — plan
 
 **Status: design decisions agreed (2026-12-18); no phase is authorized for
-build yet.** Written at `master` `c8b113c08`. Paths are relative to
+build yet.** Phases 7–9 (type generation, optional validation, selecting by
+contract) were added the same day. Written at `master` `c8b113c08`. Paths are relative to
 `net/crates/net/` unless they start with `docs/` or `go/`.
 
 ## The gap
@@ -29,8 +30,10 @@ registry, agent-facing listing).
   that discovers the service can read the declaration.
 - It is opt-in per service. A service that declares nothing announces exactly
   the bytes it announces today.
-- It is a description, not a check. Nothing validates a request or a reply
-  against it at runtime.
+- By default it is a description, not a check: nothing validates a request or
+  a reply against it at runtime. Validation is a separate switch (phase 8).
+- A caller can ask for providers on a given contract, and generate types from
+  what it discovers.
 
 ## What the code already gives us
 
@@ -48,8 +51,14 @@ registry, agent-facing listing).
   the SDK's `tool` feature.
 - **A fallback for large schemas.** `tool.metadata.fetch` serves a full
   descriptor on request, for schemas too large for the announcement.
-- **Consumers.** `net-mesh typegen` already turns tool schemas into TypeScript
-  and Python types (`docs/internal/plans/TYPEGEN_CLI_PLAN.md`).
+- **Type generation.** `net-mesh typegen` already turns tool schemas into
+  TypeScript and Python types (`cli/src/commands/typegen/`,
+  `docs/internal/plans/TYPEGEN_CLI_PLAN.md`).
+- **Selection by tag.** Provider filters (`net-where`, the `Predicate` type in
+  `src/adapter/net/behavior/predicate.rs`) match on tags by presence and exact
+  value. Anything announced as a tag is selectable with no new matching code.
+- **No validator yet.** No JSON Schema validator is a dependency of any crate
+  in the workspace.
 
 ## Decisions
 
@@ -64,6 +73,15 @@ Agreed by the owner on 2026-12-18.
 4. **Codec.** The codec name is announced too. A JSON Schema describes the
    JSON form of a value, so a caller needs to know when the service speaks
    postcard or raw bytes instead.
+5. **Type generation.** `net-mesh typegen` covers described services as well
+   as tools (phase 7).
+6. **Runtime validation is optional and off by default** (phase 8). It sits
+   behind a Cargo feature, applies to the JSON codec only, and is switched on
+   separately for each side and direction.
+7. **Selecting providers is by exact match only** (phase 9). A service may
+   declare a contract version, which is the main selector. A fingerprint of
+   its schemas is announced as well. Working out whether two different
+   schemas are compatible is out of scope.
 
 ## Phases
 
@@ -73,6 +91,16 @@ Each phase opens on its own sign-off.
 
 - Add optional `output_schema`, `input_schema` and `codec` to `ServiceBody`.
   Each is omitted from the encoding when unset.
+- Add the two selector fields now, although phase 9 is what uses them, so the
+  wire format changes once:
+  - `contract`: a version string the provider chooses, such as `2`.
+  - a fingerprint of the declared schemas and codec, computed by the
+    provider.
+- Both selectors must also be readable as tags, since tags are what provider
+  filters match. Settle their tag form, and count them against the per-origin
+  tag budget (`MAX_CAPABILITY_TAGS`), where a service costs one tag today.
+- Define the canonical form the fingerprint is taken over, so two nodes given
+  the same schema text agree on it.
 - Mirror them in the whole-set format as metadata keys:
   `nrpc::<service>::output_schema`, `::input_schema`, `::codec`.
 - Prove two things before anything else is built:
@@ -124,6 +152,44 @@ Each phase opens on its own sign-off.
   `net-event-bus` skill.
 - State plainly that a schema is the provider's claim.
 
+### 7. Type generation
+
+Needs phase 4.
+
+- Feed described services to `net-mesh typegen` beside tools, in the live and
+  snapshot paths, for TypeScript and Python.
+- Generate the call helper for the service's codec, and for streaming
+  services a helper whose item type is the declared schema.
+- Include a service's contract version in the snapshot, so `typegen diff`
+  reports a change of contract.
+
+### 8. Optional runtime validation
+
+Needs phase 3.
+
+- Behind a Cargo feature, so nobody who leaves it off pays for the validator
+  dependency. Choosing that dependency is part of this phase.
+- JSON codec only. Asking for validation on another codec is refused when the
+  service is registered, not ignored.
+- Four independent switches: a provider may check requests and its own
+  replies; a caller may check replies, and its own requests before sending.
+- Compile the schema once per service, not per call.
+- A failure is a typed error that says which side and which direction failed.
+  A provider's reply that fails its own schema is reported as a provider
+  fault, never passed to the caller as a success.
+- The bindings forward to the Rust SDK's validation and do not add
+  validators of their own.
+
+### 9. Selecting providers by contract
+
+Needs phases 1 and 4.
+
+- Let a caller ask for providers of a service on a given contract version, or
+  with a given schema fingerprint, through the existing provider filters.
+- Exact match only.
+- A caller that names no contract selects as it does today.
+- When no provider matches, say so distinctly from "nobody serves this".
+
 ## Tests
 
 - Round-trip through both announcement formats, and through a real two-node
@@ -135,6 +201,13 @@ Each phase opens on its own sign-off.
   are, per provider, never merged.
 - An org-scoped service's schema reaches only the audience that can already
   see the service.
+- Type generation: generated code for a described service passes the same
+  `tsc` and `mypy` checks the tool output does.
+- Validation: each of the four switches is exercised alone; with the feature
+  off, nothing is validated and the validator is not compiled in.
+- Selection: during a simulated rolling upgrade a caller pinned to one
+  contract never reaches a provider on another.
+- The same schema text yields the same fingerprint in all four languages.
 
 ## Risks
 
@@ -153,14 +226,23 @@ Each phase opens on its own sign-off.
   helper in phase 3 avoids that for Rust; hand-written schemas cannot be
   checked.
 
+- **Fingerprints across languages.** Rust and Python derive different schema
+  text for the same type, so their fingerprints differ even when the types
+  agree. The contract version exists for that case, and the docs must say to
+  use it when providers are written in more than one language.
+- **Validation cost.** Checking every call costs CPU on the call path. It has
+  to be measured before it is recommended for a hot service.
+- **A second source of truth.** Typed Rust handlers already reject a request
+  that does not decode. Validation mainly helps dynamic-language handlers and
+  callers that hold no types, and the docs should say so.
+
 ## Not in this plan
 
-- Runtime validation of requests or replies.
-- Selecting providers by schema (`net-where:` predicates on return type).
-- `net-mesh typegen` for described services. It follows naturally once the
-  read side exists, and is its own piece of work.
+- Deciding whether two different schemas are compatible.
+- Validation for codecs other than JSON.
+- Rust type generation. Rust callers share types at compile time.
 
 ## Status
 
-- Design decisions: agreed 2026-12-18.
-- Phases 1–6: not started. Each still opens on its own sign-off.
+- Design decisions 1–7: agreed 2026-12-18.
+- Phases 1–9: not started. Each still opens on its own sign-off.
