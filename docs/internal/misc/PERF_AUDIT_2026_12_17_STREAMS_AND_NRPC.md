@@ -3,9 +3,9 @@
 Written at `master` `90f03babb`. Line numbers refer to that commit. Paths are
 relative to `net/crates/net/` unless they start with `docs/`.
 
-> **Status: findings only.** Nothing here is fixed. The prototypes behind the
-> measured numbers lived in a scratch copy of the source and are not in the
-> repository.
+> **Status (2026-12-17): findings 1, 2 and 3 are fixed** on
+> `LZL0/performance`; see [What was fixed](#what-was-fixed). Findings 4–9 are
+> open. The sections below describe the code as audited, before the fixes.
 
 The June audits (`PERF_AUDIT_2026_06_09_HOT_PATH.md`,
 `PERF_AUDIT_2026_06_10_FULL_CRATE.md`) closed most of what they found.
@@ -18,13 +18,37 @@ what was added after them.
 |---|---|---|---|
 | 1 | Stream senders sleep instead of waking when credit arrives | Measured, prototyped | 10 → 335 MB/s at default settings (8 KB events) |
 | 2 | Three avoidable costs on every unary RPC call | Measured, prototyped | +15% calls/s at 64 independent callers |
-| 3 | Many simultaneous first calls to a service lock the caller out for 30 s | Observed, cause partly inferred | Reliability, not speed |
+| 3 | Many simultaneous first calls to a peer lock the caller out for 30 s | Observed, cause confirmed by test | Reliability, not speed |
 | 4 | Replica catch-up is limited to one 256 KiB chunk per 500 ms | Read | About 512 KiB/s per channel |
 | 5 | The paid-A2A journal rewrites its whole file on every change | Read | Cost per task grows with history |
 | 6 | Work that blocks the single ingress task | Read, one part measured | Stalls every peer's traffic |
 | 7 | Capability-parts housekeeping scans everything every 50 ms | Scans measured | Negligible at 1,000 origins, 30% of a core at 20,000 |
 | 8 | nRPC response, streaming and admission overheads | Read | Not measured |
 | 9 | Storage and payments write costs | Read | Not measured |
+
+## What was fixed
+
+| # | Change | Commit |
+|---|---|---|
+| 1 | A sender waiting on a full window is woken by the grant or SACK-range ack (`src/adapter/net/tx_progress.rs`). The backoff stays as the fallback and still bounds the total wait. The committed-prefix flush, large-response fragments and nRPC's chunk, upload and grant publishes wait the same way. | `352cbce75` |
+| 3 | One caller per `(target, service)` subscribes to the reply channel and the others take its outcome; the first subscribe at a target goes alone (`src/adapter/net/single_flight.rs`). | `f3dddaa9b` |
+| 2 | The stranded-call walk runs only while a reply holds fragment budget. One 100 ms pass per node replaces the per-call timer. The node's own origin hash comes from its keypair. | `55a95c172` |
+
+Measured on the finished branch against `90f03babb`, Linux, six interleaved
+rounds, medians:
+
+| Workload | Before | After |
+|---|---|---|
+| Stream, 8,000 B events, 64 KiB window (default) | 10.4 MB/s | 319 MB/s |
+| Stream, 8,000 B events, 256,000 B window | 105 MB/s | 514 MB/s |
+| Stream, 1,024 B events, 64 KiB window (default) | 129 MB/s | 165 MB/s |
+| Unary RPC, 64 independent callers | 126,900/s | 145,300/s (+14.5%) |
+| Unary RPC, 16 independent callers | 96,500/s | 97,600/s (within noise) |
+| Unary RPC, one call at a time | 7,600/s | 7,700/s (within noise) |
+| Server streaming, 1 KiB chunks | 90,800/s | 97,700/s (+7.6%) |
+
+The server still recomputes the *peer's* origin hash once per request
+(`mesh_rpc.rs`, `authenticated_peer_origin`).
 
 **Evidence labels.** *Measured*: timed in this audit. *Read*: the code was
 checked at the cited lines, but the cost was not timed. Anything inferred is
@@ -154,20 +178,24 @@ exaggerated. `sdk/benches/nrpc_qps.rs` has that same shape.
 
 This is a reliability finding that came out of the benchmark.
 
+> **Confirmed while fixing it.** The refusals are `Unauthorized`, 16 are
+> counted, and 64 first calls to 64 *different* services fail the same way,
+> since the limit is per peer. Nodes with no channel registry are unaffected;
+> the SDK installs one.
+
 **Observed:** on a fresh pair of nodes, 64 tasks each making their first call
 to the same service failed with `NoRoute … membership request rejected:
 RateLimited`. Retrying every 1 ms, they were still failing when the 4 s run
 ended. With 8 tasks nothing failed, and neither did 64 tasks after one warm-up
 call.
 
-**Cause (read, with the first step inferred):**
+**Cause:**
 
 - `ensure_reply_subscription_pass` (`mesh_rpc.rs:9313`) does not combine
   concurrent callers. Each one subscribes to the same reply channel until one
   success is cached.
 - The target refuses those subscribes as `Unauthorized` until it has pinned
-  this node's identity from its announcement. That this is the refusal the 64
-  callers met is inferred; the run only logged the later `RateLimited`.
+  this node's identity from its announcement.
 - Each refusal counts in `record_auth_failure` (`mesh.rs:49488`). The default
   limit is 16 failures in 60 s, followed by a 30 s throttle (`mesh.rs:4265`).
 - `RateLimited` is not retried inside the call.
@@ -333,22 +361,17 @@ by one task:
 
 ## Already planned elsewhere
 
-- **ACK piggybacking** would remove much of the grant traffic above.
-  `docs/internal/plans/NRPC_ACK_PIGGYBACK_PROTOCOL_PLAN.md` is drafted and not
-  started. It changes the wire format.
+- **ACK piggybacking** (`docs/internal/plans/NRPC_ACK_PIGGYBACK_PROTOCOL_PLAN.md`)
+  would remove much of the grant traffic above, but it will not be built
+  (owner decision, 2026-12-17).
 - **Org-protected calls** re-verify every credential signature on each call.
   `docs/internal/plans/ORG_CALL_CREDENTIAL_CACHE_PLAN.md` covers it.
 - **Still open from June:** single-task ingress (§2.11), one send syscall per
   packet by default (§2.1), and a `String` id per delivered event (§2.3).
 
-## Suggested order
+## Suggested order for what is open
 
-1. **Finding 1.** Largest gain, no wire change, reaches every binding.
-2. **Finding 3.** Small, and it is a failure rather than a slowdown.
-3. **Finding 2.** Origin hash first, as it is a direct swap; then the sweep;
-   then the timer.
-4. **Finding 6, first three items.** Each is contained.
-5. **Findings 4 and 5.** Time them first, to confirm the read.
-6. **ACK piggybacking**, as its own wire-format effort.
+1. **Finding 6, first three items.** Each is contained.
+2. **Findings 4 and 5.** Time them first, to confirm the read.
 
 Findings 7–9 can wait for a workload that shows them.
