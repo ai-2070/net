@@ -485,14 +485,23 @@ call):
   ends. Witness: `a_failed_redial_is_retried_when_its_backoff_ends`
   (1.07 s → 158 ms).
 
-**Open: a peer attached by a single-hop routed handshake stops being reachable
-through its neighbour after 3 × `session_timeout` (90 s at defaults).** Every
-redial attaches this way. The neighbour installs an ordinary route for the peer,
-and nothing refreshes it: `refresh_authenticated_adjacency` touches only
-protected routes, and the peer's pingwaves are dropped because its address is
-not in `addr_to_node`. Calls between the two keep working; traffic relayed to
-the peer is dropped at the route lookup. Measured at 1/50 timers with no outage:
-relayed calls worked at 1.59 s and failed from 2.2 s on.
+**Follow-up (2026-12-17): a peer attached by a single-hop routed handshake
+stopped being reachable through its neighbour after 3 × `session_timeout`**
+(90 s at defaults). Every redial attaches this way.
+- **Cause.** The neighbour installs an ordinary route for the peer, and nothing
+  refreshed it. `refresh_authenticated_adjacency` touches only protected
+  routes, and the peer's pingwaves are dropped because its address is not in
+  `addr_to_node`. Calls between the two kept working, while traffic relayed to
+  the peer was dropped at the route lookup.
+- **Fix.** `RoutingTable::refresh_ordinary_neighbour`: an authenticated frame
+  that arrives without a routing header, from the address the route sends to,
+  renews the route. Heartbeats count, since an idle neighbour sends nothing
+  else.
+- **For the security review.** Only freshness moves. The route gains no
+  identity, protected forwarding still cannot resolve it, and a withdrawn,
+  failed or deactivated route is never brought back.
+- **Witness.** `a_peer_attached_by_a_routed_handshake_stays_relayable`, idle for
+  twice the route age (never → served), and two unit witnesses in `route.rs`.
 
 ### Slice 3: restart proof — done (2026-12-17)
 
