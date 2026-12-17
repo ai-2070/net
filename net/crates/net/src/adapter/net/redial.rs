@@ -76,6 +76,9 @@ pub(super) struct Redial {
     /// Kept peers whose session a cue made suspect, checked at the next
     /// pass.
     cued: parking_lot::Mutex<HashSet<u64>>,
+    /// Kept peers whose authenticated traffic arrives from a new address
+    /// (slice 6): redialed there at the next pass.
+    moved: parking_lot::Mutex<HashMap<u64, SocketAddr>>,
     wake: tokio::sync::Notify,
     /// Where dialed peers persist, if anywhere.
     store: Option<PathBuf>,
@@ -96,6 +99,7 @@ impl Redial {
             dialed: parking_lot::Mutex::new(dialed),
             kept: parking_lot::Mutex::new(kept),
             cued: parking_lot::Mutex::new(HashSet::new()),
+            moved: parking_lot::Mutex::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
             store,
         }
@@ -161,6 +165,21 @@ impl Redial {
     pub(super) fn cue(&self, node_id: u64) {
         if self.kept.lock().contains_key(&node_id) {
             self.cued.lock().insert(node_id);
+            self.wake.notify_one();
+        }
+    }
+
+    /// A kept peer's authenticated traffic arrives from `addr`, which is not
+    /// where this node dials it (its NAT mapping moved, slice 6). Redial it
+    /// there at the next pass.
+    pub(super) fn cue_moved(&self, node_id: u64, addr: SocketAddr) {
+        let moved = self
+            .kept
+            .lock()
+            .get(&node_id)
+            .is_some_and(|kept| kept.info.via != addr);
+        if moved {
+            self.moved.lock().insert(node_id, addr);
             self.wake.notify_one();
         }
     }
@@ -491,6 +510,7 @@ impl MeshNode {
     fn redial_pass(self: &Arc<Self>) {
         let now = Instant::now();
         let cued = std::mem::take(&mut *self.redial.cued.lock());
+        let mut moved = std::mem::take(&mut *self.redial.moved.lock());
         let due: Vec<(u64, DialInfo)> = {
             let kept = self.redial.kept.lock();
             kept.iter()
@@ -499,6 +519,23 @@ impl MeshNode {
                 .collect()
         };
         for (node_id, info) in due {
+            // A peer seen at a new address is dialed there at once: the
+            // session is alive one way, but this node's sends are lost.
+            if let Some(addr) = moved.remove(&node_id) {
+                match self.redial.kept.lock().get_mut(&node_id) {
+                    Some(kept) if !kept.busy => kept.busy = true,
+                    _ => continue,
+                }
+                let node = Arc::clone(self);
+                let at = DialInfo {
+                    pubkey: info.pubkey,
+                    via: addr,
+                };
+                tokio::spawn(async move {
+                    node.handle_kept_peer(node_id, at, Verdict::Missing).await;
+                });
+                continue;
+            }
             let verdict = self.attachment(node_id, cued.contains(&node_id));
             if matches!(verdict, Verdict::Attached) {
                 if let Some(kept) = self.redial.kept.lock().get_mut(&node_id) {
@@ -795,6 +832,26 @@ mod tests {
         owed.register(1, 13);
         assert!(!owed.take(1, 12), "a newer session replaces the debt");
         assert!(owed.take(1, 13));
+    }
+
+    /// Slice 6: a kept peer seen at a new address is queued for a redial
+    /// there; its own dial address, or an unkept peer, is not.
+    #[test]
+    fn a_moved_cue_queues_only_kept_peers_at_a_new_address() {
+        let redial = Redial::new(None);
+        redial.keep_with(0x1111, info(4001));
+        redial.cue_moved(0x1111, info(4001).via);
+        assert!(
+            redial.moved.lock().is_empty(),
+            "the address it dials is not a move"
+        );
+        redial.cue_moved(0x2222, info(4002).via);
+        assert!(
+            redial.moved.lock().is_empty(),
+            "an unkept peer is not followed"
+        );
+        redial.cue_moved(0x1111, info(4009).via);
+        assert_eq!(redial.moved.lock().get(&0x1111), Some(&info(4009).via));
     }
 
     #[test]

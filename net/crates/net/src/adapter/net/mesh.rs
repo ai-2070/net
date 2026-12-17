@@ -33489,20 +33489,29 @@ impl MeshNode {
         }
 
         let session_id = parsed.header.session_id;
+        // The third value: the session was found by id from a source that is
+        // not where this node sends to that peer, on a session that sends
+        // straight to the peer (no routing header). That is the peer's NAT
+        // mapping or address having moved — acted on below only once the
+        // packet authenticates (RECONNECTION_LATENCY_PLAN slice 6).
         let matched = ctx
             .addr_to_node
             .get(&source)
             .map(|e| *e.value())
             .and_then(|nid| peers.get(&nid))
             .filter(|p| p.session.session_id() == session_id)
-            .map(|p| (p.value().node_id, p.value().session.clone()))
+            .map(|p| (p.value().node_id, p.value().session.clone(), false))
             .or_else(|| {
                 peers
                     .iter()
                     .find(|e| e.value().session.session_id() == session_id)
-                    .map(|e| (e.value().node_id, e.value().session.clone()))
+                    .map(|e| {
+                        let peer = e.value();
+                        let moved = !peer.transport.needs_routing_header() && peer.addr() != source;
+                        (peer.node_id, peer.session.clone(), moved)
+                    })
             });
-        let (peer_node_id, session) = match matched {
+        let (peer_node_id, session, moved) = match matched {
             Some(x) => x,
             None => return,
         };
@@ -33531,11 +33540,17 @@ impl MeshNode {
                 return;
             }
             Self::publish_heartbeat_liveness(ctx, peer_node_id, source, &session);
+            if moved {
+                Self::note_peer_moved(peer_node_id, source, ctx);
+            }
             return;
         }
 
         if Self::process_local_packet(parsed, peer_node_id, &session, ctx) {
             Self::note_authenticated_liveness(peer_node_id, source, &session, ctx);
+            if moved {
+                Self::note_peer_moved(peer_node_id, source, ctx);
+            }
         }
         session.touch();
     }
@@ -55625,6 +55640,17 @@ impl MeshNode {
                 }
             }
         });
+    }
+
+    /// An authenticated packet from `peer` arrived from `source`, not from
+    /// the address this node sends it to (slice 6). This node's sends are
+    /// going nowhere; if it keeps the peer attached, it redials it at the new
+    /// source. Moving the session there takes a completed handshake with the
+    /// peer's own key, so a forged source address cannot redirect it.
+    fn note_peer_moved(peer: u64, source: PeerAddr, ctx: &DispatchCtx) {
+        if let PeerAddr::Udp(addr) = source {
+            ctx.redial.cue_moved(peer, addr);
+        }
     }
 
     /// The owed push, on the peer's first authenticated packet on the

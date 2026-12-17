@@ -856,21 +856,49 @@ async fn legacy_long_drop() {
     long_drop_with(legacy, "legacy_long_drop").await;
 }
 
-/// B's NAT mapping moves. A sees B's traffic from a new source but keeps
-/// sending to the old one, so the link is one-way and nothing repairs it.
-/// This pins the gap; slice 6 flips it.
+/// B's NAT mapping moves: A sees B's traffic from a new source but keeps
+/// sending to the old one, so the link is one-way. Slice 6: A keeps B
+/// attached, so B's next authenticated packet from the new source cues a
+/// redial there; the handshake completes only with B's own key, so a forged
+/// source could not move the session. Floor: B's next packet (its keep-alive
+/// cadence; the NAT gives B no signal) plus one handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn nat_rebind() {
+async fn a_kept_peers_nat_rebind_is_followed() {
+    let Adjacent { a, b, link, .. } = adjacent(same).await;
+    assert!(a.keep_attached(b.node_id()));
+    link.rebind_b().await;
+    let t0 = Instant::now();
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(3)).await;
+    eprintln!(
+        "[reconnect] nat_rebind_kept call={} ({}ms)",
+        ms(call),
+        t0.elapsed().as_millis()
+    );
+    let call = call.expect("a follows b to its new address");
+    // B's next heartbeat cues the redial at once, but B's session with A
+    // was in use moments before the rebind: B's C3 busy gate defers the
+    // rotation until it has been silent for three heartbeats (300 ms here),
+    // and A's first attempt only retries after its handshake timeout (1 s
+    // here, 5 s at defaults). Attempt timeouts scaled to the round trip
+    // would remove most of that term (plan, slice 6).
+    assert!(
+        call < Duration::from_secs(1)
+            + scaled(Duration::from_secs(5)) * 3
+            + Duration::from_millis(500),
+        "rebind recovery regressed: {call:?}"
+    );
+}
+
+/// An unkept peer's rebind is still not repaired by the node that sees it:
+/// only a peer this node keeps attached (it holds the peer's Noise key) is
+/// redialed at its new address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unkept_peers_nat_rebind_is_not_repaired() {
     let Adjacent { a, link, .. } = adjacent(same).await;
     link.rebind_b().await;
-    let budget = Duration::from_secs(3);
-    let call = time_to_call_service(&a, "echo", budget).await;
-    eprintln!("[reconnect] nat_rebind call={}", ms(call));
-    assert!(
-        call.is_none(),
-        "today a rebind is never repaired; if this now recovers, tighten \
-         the bound (slice 6)"
-    );
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(2)).await;
+    eprintln!("[reconnect] nat_rebind_unkept call={}", ms(call));
+    assert!(call.is_none(), "an unkept peer is not followed");
 }
 
 /// B registers a second capability right after its first broadcast.

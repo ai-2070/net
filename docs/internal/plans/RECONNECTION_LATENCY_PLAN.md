@@ -3,8 +3,8 @@
 ## Status
 
 **In progress** (2026-12-17, revision 2). No target release assigned. Branch
-`zero-drop-reconnection`. Slices 0–5 are done (5 in part); slice 0's section has
-the measured baseline.
+`zero-drop-reconnection`. Slices 0–6 are done (5 and 6 in part); slice 0's section
+has the measured baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
   node's capabilities are advertised and can be executed by its peers*, and the
@@ -627,17 +627,48 @@ restart whose application registers its handlers after `start`.
 - It belongs with slice 7's binding work, or in its own change. Until then,
   the ordering above closes the window for applications that follow it.
 
-### Slice 6: drops and rebinds
+### Slice 6: drops and rebinds — done in part (2026-12-17)
 
-Design 5's probing and OS events, and design 6's roaming.
+Design 6: follow a NAT rebind. It landed through the redial machinery rather
+than by moving a session's address in place, and the probing and OS-event
+pieces of design 5 are deferred.
 
-- **Proof:**
-  - a remote restoration is noticed within the cap plus `d`, and a local
-    interface coming up within `d + ε`;
-  - a rebind recovers within B's next packet plus `d`, and full rate after
-    validation (`R`);
-  - a spoofed-source witness shows that an unvalidated path never gets more than
-    the amplification limit.
+**Landed: rebind by re-handshake.**
+- **The cue.** An authenticated packet arrives on a session that sends
+  straight to its peer (no routing header), from a source other than the
+  address this node sends to. That means the peer's mapping moved and this
+  node's sends are being lost. The dispatch path found the session by id, so
+  it knows which peer it is. After the packet authenticates (heartbeat or
+  data), it cues the redial supervisor (`Redial::cue_moved`).
+- **The redial.** A kept peer is redialed at the observed source at once.
+  The routed handshake completes only if the peer holding its Noise key
+  answers at that address, so a forged source cannot redirect the session.
+  That is the path validation decision 4 asked for, with no new mechanism.
+  On success the dial record moves to the new address.
+- **Not followed: unkept peers.** Only a node holding the peer's Noise key
+  can redial it.
+
+**Proof:**
+- `a_kept_peers_nat_rebind_is_followed` (new, replaces `nat_rebind`):
+  recovered at 1.25 s, where before it never recovered.
+- The trace shows where that time goes. B's C3 busy gate defers the rotation
+  while its session with A is live and holds unacked data from just before
+  the rebind. A's first attempt then retries only after its 1 s handshake
+  timeout (5 s at defaults).
+- The redial itself is one round trip. Attempt timeouts scaled to the round
+  trip, an item in the design's re-handshake section that has not landed yet,
+  would remove the timeout term.
+- `an_unkept_peers_nat_rebind_is_not_repaired` (new) pins the boundary.
+- Unit: `a_moved_cue_queues_only_kept_peers_at_a_new_address`.
+
+**Deferred:**
+- Probing silent peers at a capped backoff, and reacting to OS
+  network-change events, so a heal is noticed before the next heartbeat.
+- The `short_drop` call lands 96 ms after the heal against a 20 ms floor. The
+  cause is not yet traced: the proximity health filter only refreshes on
+  pingwaves, but a one-`session_timeout` outage does not mark the peer
+  unhealthy.
+- RTT-scaled handshake attempt timeouts.
 
 ### Slice 7: bindings and docs
 
