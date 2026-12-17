@@ -7,8 +7,17 @@
 //!
 //! ```text
 //! routed msg1 = node_id (u64 LE) ‖ flags (u8) ‖ [ session_id (u64 LE) ‖ tag (32) ]
+//!                                            ‖ [ entity (32) ‖ incarnation (u64 LE) ‖ signature (64) ]
 //! msg2, direct msg1 = flags (u8)
 //! ```
+//!
+//! The second optional block is a **restart proof**
+//! (`docs/internal/plans/RECONNECTION_LATENCY_PLAN.md`, slice 3): the
+//! initiator's entity signs its persisted, monotonic boot incarnation for
+//! this responder. A responder holding a session from an older incarnation
+//! of the same entity lets the handshake replace it at once, instead of
+//! probing the old session or waiting out its silence. A receiver that
+//! predates it ignores the flag bit and the trailing bytes.
 //!
 //! Every receiver before NHS-02 reads only what it knew (the node id) or
 //! nothing, so the trailer is invisible to an old peer. A message without
@@ -23,6 +32,9 @@ use super::crypto::ROTATION_TAG_SIZE;
 pub(super) const FLAG_ANSWERS_PROBE: u8 = 0x01;
 /// A routed msg1 only: a proof of incumbency follows the flags.
 pub(super) const FLAG_PROOF: u8 = 0x02;
+/// A routed msg1 only: a [`RestartProof`] follows the flags and any
+/// incumbency proof.
+pub(super) const FLAG_RESTART: u8 = 0x04;
 
 /// The flags this node sends: it answers incumbency probes.
 pub(super) const LOCAL_FLAGS: u8 = FLAG_ANSWERS_PROBE;
@@ -80,6 +92,42 @@ pub(super) struct IncumbencyProof {
     pub(super) tag: [u8; ROTATION_TAG_SIZE],
 }
 
+/// Encoded size of a [`RestartProof`].
+pub(super) const RESTART_PROOF_SIZE: usize = 32 + 8 + 64;
+
+/// Domain separation for the restart-proof signature.
+const RESTART_PROOF_DOMAIN: &[u8] = b"net-mesh/restart-proof/v1";
+
+/// The initiator's entity, signing its boot incarnation for one responder
+/// (RECONNECTION_LATENCY_PLAN slice 3). The signature covers
+/// [`restart_proof_message`]; the entity must derive the msg1's node id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RestartProof {
+    /// The initiator's entity id (its ed25519 public key).
+    pub(super) entity: [u8; 32],
+    /// The initiator's persisted, monotonic boot counter.
+    pub(super) incarnation: u64,
+    pub(super) signature: [u8; 64],
+}
+
+/// What a [`RestartProof`] signs: the domain, the responder's Noise static
+/// public key (so a proof given to one responder is worth nothing to any
+/// other), the initiator's node id and its incarnation. Replay toward the
+/// same responder is refused by requiring a strictly newer incarnation than
+/// the one it last accepted.
+pub(super) fn restart_proof_message(
+    responder_static: &[u8; 32],
+    node_id: u64,
+    incarnation: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RESTART_PROOF_DOMAIN.len() + 32 + 16);
+    out.extend_from_slice(RESTART_PROOF_DOMAIN);
+    out.extend_from_slice(responder_static);
+    out.extend_from_slice(&node_id.to_le_bytes());
+    out.extend_from_slice(&incarnation.to_le_bytes());
+    out
+}
+
 /// A decoded routed msg1 payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RoutedMsg1 {
@@ -88,6 +136,8 @@ pub(super) struct RoutedMsg1 {
     /// `None`: an old peer, which sent no flags byte.
     pub(super) flags: Option<u8>,
     pub(super) proof: Option<IncumbencyProof>,
+    /// Not yet verified: the caller checks the signature and the entity.
+    pub(super) restart: Option<RestartProof>,
 }
 
 impl RoutedMsg1 {
@@ -111,6 +161,8 @@ pub(super) enum Msg1PayloadError {
     /// [`FLAG_PROOF`] was set but the proof is cut short. Malformed, not
     /// "no proof": a sender this new never sends it.
     TruncatedProof(usize),
+    /// [`FLAG_RESTART`] was set but the restart proof is cut short.
+    TruncatedRestart(usize),
 }
 
 impl std::fmt::Display for Msg1PayloadError {
@@ -120,22 +172,50 @@ impl std::fmt::Display for Msg1PayloadError {
             Self::TruncatedProof(n) => {
                 write!(f, "{n} bytes; the proof flag needs {}", 9 + PROOF_SIZE)
             }
+            Self::TruncatedRestart(n) => {
+                write!(
+                    f,
+                    "{n} bytes; the restart flag needs {RESTART_PROOF_SIZE} more"
+                )
+            }
         }
     }
 }
 
-/// Encode a routed msg1 payload: the node id, [`LOCAL_FLAGS`], and the
-/// proof when there is one.
+/// A routed msg1 payload without a restart proof. Production sends through
+/// [`encode_routed_msg1_with`]; the witnesses that predate the restart
+/// proof keep this shape.
+#[cfg(test)]
 pub(super) fn encode_routed_msg1(node_id: u64, proof: Option<&IncumbencyProof>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9 + PROOF_SIZE);
+    encode_routed_msg1_with(node_id, proof, None)
+}
+
+/// Encode a routed msg1 payload: the node id, [`LOCAL_FLAGS`] with
+/// [`FLAG_PROOF`] and [`FLAG_RESTART`] as applicable, the incumbency proof
+/// when there is one, then the [`RestartProof`] when there is one.
+pub(super) fn encode_routed_msg1_with(
+    node_id: u64,
+    proof: Option<&IncumbencyProof>,
+    restart: Option<&RestartProof>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + PROOF_SIZE + RESTART_PROOF_SIZE);
     out.extend_from_slice(&node_id.to_le_bytes());
-    match proof {
-        Some(p) => {
-            out.push(LOCAL_FLAGS | FLAG_PROOF);
-            out.extend_from_slice(&p.session_id.to_le_bytes());
-            out.extend_from_slice(&p.tag);
-        }
-        None => out.push(LOCAL_FLAGS),
+    let mut flags = LOCAL_FLAGS;
+    if proof.is_some() {
+        flags |= FLAG_PROOF;
+    }
+    if restart.is_some() {
+        flags |= FLAG_RESTART;
+    }
+    out.push(flags);
+    if let Some(p) = proof {
+        out.extend_from_slice(&p.session_id.to_le_bytes());
+        out.extend_from_slice(&p.tag);
+    }
+    if let Some(r) = restart {
+        out.extend_from_slice(&r.entity);
+        out.extend_from_slice(&r.incarnation.to_le_bytes());
+        out.extend_from_slice(&r.signature);
     }
     out
 }
@@ -151,18 +231,33 @@ pub(super) fn decode_routed_msg1(payload: &[u8]) -> Result<RoutedMsg1, Msg1Paylo
             node_id,
             flags: None,
             proof: None,
+            restart: None,
         });
     };
-    let proof = if flags & FLAG_PROOF != 0 {
+    let (proof, rest) = if flags & FLAG_PROOF != 0 {
         let Some((sid, rest)) = rest.split_first_chunk::<8>() else {
             return Err(Msg1PayloadError::TruncatedProof(payload.len()));
         };
-        let Some((tag, _)) = rest.split_first_chunk::<ROTATION_TAG_SIZE>() else {
+        let Some((tag, rest)) = rest.split_first_chunk::<ROTATION_TAG_SIZE>() else {
             return Err(Msg1PayloadError::TruncatedProof(payload.len()));
         };
-        Some(IncumbencyProof {
+        let proof = IncumbencyProof {
             session_id: u64::from_le_bytes(*sid),
             tag: *tag,
+        };
+        (Some(proof), rest)
+    } else {
+        (None, rest)
+    };
+    let restart = if flags & FLAG_RESTART != 0 {
+        let truncated = || Msg1PayloadError::TruncatedRestart(payload.len());
+        let (entity, rest) = rest.split_first_chunk::<32>().ok_or_else(truncated)?;
+        let (incarnation, rest) = rest.split_first_chunk::<8>().ok_or_else(truncated)?;
+        let (signature, _) = rest.split_first_chunk::<64>().ok_or_else(truncated)?;
+        Some(RestartProof {
+            entity: *entity,
+            incarnation: u64::from_le_bytes(*incarnation),
+            signature: *signature,
         })
     } else {
         None
@@ -171,6 +266,7 @@ pub(super) fn decode_routed_msg1(payload: &[u8]) -> Result<RoutedMsg1, Msg1Paylo
         node_id,
         flags: Some(flags),
         proof,
+        restart,
     })
 }
 
@@ -216,7 +312,8 @@ mod tests {
             RoutedMsg1 {
                 node_id: 0xB0B,
                 flags: None,
-                proof: None
+                proof: None,
+                restart: None,
             }
         );
         assert!(!old.answers_probe());
@@ -248,6 +345,73 @@ mod tests {
         let mut q = encode_routed_msg1(1, None);
         q.push(9);
         assert_eq!(decode_routed_msg1(&q).unwrap().proof, None);
+    }
+
+    fn restart() -> RestartProof {
+        RestartProof {
+            entity: [0x5A; 32],
+            incarnation: 7,
+            signature: [0xC3; 64],
+        }
+    }
+
+    /// RECONNECTION_LATENCY_PLAN slice 3: the restart proof rides after any
+    /// incumbency proof, with or without one.
+    #[test]
+    fn a_routed_msg1_round_trips_with_a_restart_proof() {
+        for incumbency in [None, Some(proof())] {
+            let msg = decode_routed_msg1(&encode_routed_msg1_with(
+                0xA11CE,
+                incumbency.as_ref(),
+                Some(&restart()),
+            ))
+            .unwrap();
+            assert_eq!(msg.proof, incumbency);
+            assert_eq!(msg.restart, Some(restart()));
+            assert!(msg.flags.is_some_and(|f| f & FLAG_RESTART != 0));
+            assert!(msg.answers_probe());
+        }
+        assert_eq!(
+            decode_routed_msg1(&encode_routed_msg1(1, None))
+                .unwrap()
+                .restart,
+            None
+        );
+    }
+
+    #[test]
+    fn a_truncated_restart_proof_is_refused() {
+        let full = encode_routed_msg1_with(1, Some(&proof()), Some(&restart()));
+        let start = 9 + PROOF_SIZE;
+        for cut in start..full.len() {
+            assert_eq!(
+                decode_routed_msg1(&full[..cut]),
+                Err(Msg1PayloadError::TruncatedRestart(cut)),
+                "{cut}-byte payload"
+            );
+        }
+    }
+
+    /// A receiver from before the restart proof reads what it knew and
+    /// ignores the rest: the incumbency proof still decodes at its offset.
+    /// (Simulated by decoding with the restart bit masked off, which is
+    /// exactly the old decoder's view of the flags.)
+    #[test]
+    fn a_receiver_without_restart_proofs_still_reads_the_incumbency_proof() {
+        let mut bytes = encode_routed_msg1_with(1, Some(&proof()), Some(&restart()));
+        bytes[8] &= !FLAG_RESTART;
+        let msg = decode_routed_msg1(&bytes).unwrap();
+        assert_eq!(msg.proof, Some(proof()));
+        assert_eq!(msg.restart, None);
+    }
+
+    #[test]
+    fn the_restart_message_binds_the_responder_node_and_incarnation() {
+        let base = restart_proof_message(&[1; 32], 2, 3);
+        assert_ne!(base, restart_proof_message(&[9; 32], 2, 3));
+        assert_ne!(base, restart_proof_message(&[1; 32], 9, 3));
+        assert_ne!(base, restart_proof_message(&[1; 32], 2, 9));
+        assert!(base.starts_with(RESTART_PROOF_DOMAIN));
     }
 
     #[test]

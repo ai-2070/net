@@ -2201,6 +2201,10 @@ fn session_is_busy(session: &NetSession) -> bool {
 /// replace a live session; an unproven one waits until the session is
 /// silent for `busy_liveness`.
 ///
+/// `restarted`: the msg1 carried a verified restart proof from a strictly
+/// newer incarnation of the entity holding `existing`
+/// (RECONNECTION_LATENCY_PLAN slice 3). Accepted at once.
+///
 /// `new_ephemeral` is the initiator's ephemeral public key from msg1
 /// (first 32 bytes of the NKpsk0 wire payload, in the clear). When the
 /// existing session was built from msg1 with the SAME ephemeral the
@@ -2210,6 +2214,7 @@ fn session_is_busy(session: &NetSession) -> bool {
 fn routed_rotation_outcome(
     existing: &PeerInfo,
     proven: bool,
+    restarted: bool,
     new_ephemeral: &[u8; 32],
     session_timeout: Duration,
     busy_liveness: Duration,
@@ -2238,6 +2243,15 @@ fn routed_rotation_outcome(
         if live && busy {
             return RoutedRotationOutcome::DeferBusy;
         }
+        return RoutedRotationOutcome::AcceptRotation;
+    }
+    // RECONNECTION_LATENCY_PLAN slice 3: a verified restart proof from a
+    // strictly newer incarnation of the entity that holds this session.
+    // The process the session belongs to has been replaced, so nothing it
+    // held can still be answered: neither probing it nor waiting out its
+    // silence can change the verdict, only delay it. Busy state on it is
+    // the dead process's.
+    if restarted {
         return RoutedRotationOutcome::AcceptRotation;
     }
     // Unproven: someone without the session's keys — a stranger, or the
@@ -3229,6 +3243,8 @@ struct DispatchCtx {
     /// Keep-attached redial state: a newer capability era from a kept
     /// peer cues a check of its session (RECONNECTION_LATENCY_PLAN slice 2).
     redial: Arc<redial::Redial>,
+    /// The incarnations accepted in restart proofs (slice 3).
+    restart_gate: Arc<redial::RestartGate>,
     /// Whether inbound `CapabilityAnnouncement` packets without a
     /// signature are dropped. Validity is not enforced yet.
     require_signed_capabilities: bool,
@@ -14993,6 +15009,12 @@ pub struct MeshNode {
     capability_parts: Arc<capability_parts::CapabilityParts>,
     /// Keep-attached redial state (RECONNECTION_LATENCY_PLAN slice 2).
     redial: Arc<redial::Redial>,
+    /// The incarnations accepted in restart proofs, per peer (slice 3).
+    restart_gate: Arc<redial::RestartGate>,
+    /// This node's boot incarnation, signed into every routed msg1 it sends
+    /// as a restart proof (slice 3). `None`: no proof, and peers holding an
+    /// older session of ours probe it as before.
+    boot_incarnation: Option<u64>,
     /// Origin-side announce rate-limit state. Compared against
     /// `config.min_announce_interval` on every `announce_capabilities_with`
     /// call; within-window calls coalesce to a local self-index
@@ -16044,6 +16066,18 @@ impl MeshNode {
         // Slice 2: the keep-attached state, loaded from the peer store if one
         // is configured, shared with the dispatch context for era cues.
         let redial = Arc::new(redial::Redial::new(config.peer_store.clone()));
+        // Slice 3: the boot incarnation behind restart proofs. The sensing
+        // plane's persisted counter when the caller supplied one, else a
+        // counter kept beside the peer store.
+        let boot_incarnation = config
+            .sensing_incarnation
+            .map(|incarnation| incarnation.get())
+            .or_else(|| {
+                config
+                    .peer_store
+                    .as_deref()
+                    .and_then(redial::boot_incarnation_from_store)
+            });
         let capability_parts_failure = capability_parts.clone();
         let capability_parts_recovery = capability_parts.clone();
         let self_weak: Arc<std::sync::OnceLock<std::sync::Weak<MeshNode>>> =
@@ -17140,6 +17174,8 @@ impl MeshNode {
             relay_announcements: Arc::new(DashMap::new()),
             capability_parts,
             redial,
+            restart_gate: Arc::new(redial::RestartGate::new()),
+            boot_incarnation,
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
             chain_holders: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -31112,6 +31148,7 @@ impl MeshNode {
             relay_announcements: self.relay_announcements.clone(),
             capability_parts: self.capability_parts.clone(),
             redial: self.redial.clone(),
+            restart_gate: self.restart_gate.clone(),
             require_signed_capabilities: self.config.require_signed_capabilities,
             local_subnet: self.local_subnet,
             local_subnet_policy: self.local_subnet_policy.clone(),
@@ -33990,6 +34027,34 @@ impl MeshNode {
         // taken here, once.
         #[cfg(feature = "webrtc")]
         let inherited_admission = Self::derived_admission(source, ctx);
+        // RECONNECTION_LATENCY_PLAN slice 3: a restart proof that verifies
+        // (the entity derives the msg1's node id and signed its incarnation
+        // for THIS responder) and proves a strictly newer process than the
+        // one this node accepted last, or than the entity pinned for the
+        // node id when none was accepted yet.
+        let verified_restart = msg1.restart.and_then(|proof| {
+            let entity = super::identity::EntityId::from_bytes(proof.entity);
+            if entity.node_id() != peer_node_id {
+                return None;
+            }
+            let message = super::handshake_payload::restart_proof_message(
+                &ctx.static_keypair.public,
+                peer_node_id,
+                proof.incarnation,
+            );
+            entity.verify_bytes(&message, &proof.signature).ok()?;
+            Some((entity, proof.incarnation))
+        });
+        let restarted = verified_restart
+            .as_ref()
+            .is_some_and(|(entity, incarnation)| {
+                let pinned = ctx
+                    .peer_entity_ids
+                    .get(&peer_node_id)
+                    .map(|e| e.value().clone());
+                ctx.restart_gate
+                    .is_newer(peer_node_id, entity, *incarnation, pinned.as_ref())
+            });
         // Set inside the transition when the gate asks for a probe; acted
         // on after it, outside every guard (NHS-02).
         let mut probe_incumbent: Option<u64> = None;
@@ -34027,6 +34092,7 @@ impl MeshNode {
                                 None => routed_rotation_outcome(
                                     occ.get(),
                                     proven,
+                                    restarted,
                                     &initiator_ephemeral,
                                     ctx.session_timeout,
                                     ctx.busy_liveness,
@@ -34277,6 +34343,14 @@ impl MeshNode {
             }
             return;
         };
+        // Slice 3: the incarnation this session was accepted under is the
+        // floor a later restart proof from the same entity must beat.
+        if let Some((entity, incarnation)) = verified_restart {
+            ctx.restart_gate
+                .record(peer_node_id, entity, incarnation, |id| {
+                    ctx.peers.contains_key(&id)
+                });
+        }
 
         // Pick the next hop for the reply. Prefer the routing table
         // (same path the routed handshake arrived on, symmetrically).
@@ -56678,7 +56752,27 @@ impl MeshNode {
                     session_id: p.session.session_id(),
                     tag: p.session.rotation_tag(self.node_id, dest_node_id),
                 });
-        let payload = super::handshake_payload::encode_routed_msg1(self.node_id, proof.as_ref());
+        // Slice 3: a restart proof, so a responder still holding a session
+        // from an older incarnation of this node replaces it at once rather
+        // than probing it or waiting out its silence.
+        let restart = self.boot_incarnation.and_then(|incarnation| {
+            let message = super::handshake_payload::restart_proof_message(
+                dest_pubkey,
+                self.node_id,
+                incarnation,
+            );
+            let signature = self.identity.try_sign(&message).ok()?.to_bytes();
+            Some(super::handshake_payload::RestartProof {
+                entity: *self.identity.entity_id().as_bytes(),
+                incarnation,
+                signature,
+            })
+        });
+        let payload = super::handshake_payload::encode_routed_msg1_with(
+            self.node_id,
+            proof.as_ref(),
+            restart.as_ref(),
+        );
         let msg1 = noise
             .write_message(&payload)
             .map_err(|e| AdapterError::Connection(format!("write_message failed: {}", e)))?;
@@ -63385,6 +63479,7 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info,
                 true,
+                false,
                 &ephemeral_a,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -63420,6 +63515,7 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info,
                 true,
+                false,
                 &ephemeral_new,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -63455,11 +63551,57 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info,
                 false,
+                false,
                 &new_ephemeral,
                 Duration::from_secs(30),
                 Duration::from_secs(30)
             ),
             RoutedRotationOutcome::RefuseFresh,
+        );
+    }
+
+    /// RECONNECTION_LATENCY_PLAN slice 3: a verified restart proof from a
+    /// strictly newer incarnation lets an unproven handshake replace a live,
+    /// fresh session at once — the same session the test above refuses to
+    /// replace without one. The replay guard still comes first: a msg1 with
+    /// the live session's own ephemeral is dropped, proof or not.
+    #[test]
+    fn routed_rotation_outcome_accepts_a_restarted_incarnation_at_once() {
+        let addr: PeerAddr = PeerAddr::Udp("10.0.0.1:9000".parse().unwrap());
+        let (init_keys, _) = make_session_keys();
+        let session = Arc::new(NetSession::new(init_keys, addr, 4, false));
+        let info = PeerInfo {
+            node_id: 0xBEEF_BEEFu64,
+            transport: PeerTransport::Direct { owned: addr },
+            session,
+            remote_static_pub: [0xAAu8; 32],
+            last_initiator_ephemeral: Some([0xCCu8; 32]),
+            #[cfg(feature = "webrtc")]
+            admission: crate::adapter::net::rtc::PeerAdmission::default(),
+        };
+        let fresh = |restarted: bool, ephemeral: &[u8; 32]| {
+            routed_rotation_outcome(
+                &info,
+                false,
+                restarted,
+                ephemeral,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            )
+        };
+        assert_eq!(
+            fresh(false, &[0xDDu8; 32]),
+            RoutedRotationOutcome::RefuseFresh,
+            "precondition: without the proof the fresh session is kept"
+        );
+        assert_eq!(
+            fresh(true, &[0xDDu8; 32]),
+            RoutedRotationOutcome::AcceptRotation
+        );
+        assert_eq!(
+            fresh(true, &[0xCCu8; 32]),
+            RoutedRotationOutcome::DropReplay,
+            "the replay guard outranks a restart proof"
         );
     }
 
@@ -63491,6 +63633,7 @@ mod heartbeat_aead_tests {
         assert_eq!(
             routed_rotation_outcome(
                 &info,
+                false,
                 false,
                 &new_ephemeral,
                 Duration::from_millis(1),
@@ -63527,6 +63670,7 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info,
                 true,
+                false,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -63562,6 +63706,7 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info(session.clone()),
                 true,
+                false,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -63574,6 +63719,7 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info(session),
                 true,
+                false,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_secs(30)
@@ -63608,6 +63754,7 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info,
                 true,
+                false,
                 &[0xDDu8; 32],
                 Duration::from_secs(30),
                 Duration::from_millis(20),
@@ -63820,6 +63967,7 @@ mod heartbeat_aead_tests {
             routed_rotation_outcome(
                 &info,
                 true,
+                false,
                 &[0xDDu8; 32],
                 Duration::from_millis(1),
                 Duration::from_millis(1)
@@ -65703,6 +65851,7 @@ mod routed_replacement_tests {
                             node_id: 0x5000 + other,
                             flags: None,
                             proof: None,
+                            restart: None,
                         },
                         initiator_ephemeral: [0; 32],
                         keys: SessionKeys {

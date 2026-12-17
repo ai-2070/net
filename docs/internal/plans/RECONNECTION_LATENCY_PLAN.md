@@ -3,7 +3,7 @@
 ## Status
 
 **In progress** (2026-12-17, revision 2). No target release assigned. Branch
-`zero-drop-reconnection`. Slices 0–2 are done; slice 0's section has the
+`zero-drop-reconnection`. Slices 0–3 are done; slice 0's section has the
 measured baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
@@ -472,23 +472,77 @@ call):
 - Units in `redial::tests` (5): the backoff bounds, a store round trip, a
   damaged store line, kept versus recorded, and cues.
 
-### Slice 3: restart proof
+### Slice 3: restart proof — done (2026-12-17)
 
-Design 1, plus incarnation persistence for every node, retirement with
-`PeerRestarted`, and capability-root revalidation. Lands behind a peer flag.
+Design 1. The incarnation, the proof, and replacement on a strictly newer
+incarnation, all behind a forward-compatible trailer.
 
-- **Proof:**
-  - restart: view ready at `d + ε`;
-  - new witnesses:
-    - a replayed msg1 is refused;
-    - an older incarnation is refused;
-    - two handshakes within one incarnation follow the rotation rules;
-    - an older peer falls back to the probe;
-  - the NHS-02 witnesses (`the_incumbents_own_rehandshake_rotates`,
-    `an_unanswered_probe_lets_the_new_handshake_in`,
-    `the_held_handshakes_are_capped`) and the `routed_rotation_outcome_*` units
-    pass unchanged;
-  - golden vectors for the new trailer in `tests/cross_lang_*`.
+**Landed:**
+
+- **Wire** (`handshake_payload.rs`). A routed msg1 may carry, after any
+  incumbency proof, `entity (32) ‖ incarnation (u64 LE) ‖ signature (64)`,
+  announced by a new flag bit, `FLAG_RESTART` (0x04).
+  - The signature covers `restart_proof_message`: a domain tag, the
+    responder's Noise static public key, the initiator's node id and the
+    incarnation.
+  - A receiver that predates the field ignores both the bit and the bytes.
+    The incumbency proof still decodes at its old offset, which a witness
+    pins.
+  - The proof cannot sign the initiator's ephemeral key: snow generates it
+    inside the same `write_message` call that encrypts the payload.
+    Binding to the responder's key makes a proof worthless toward any other
+    node, and the strictly-newer rule makes a replay toward the same one
+    worthless.
+- **Responder** (`install_routed_msg1`). A proof counts as a restart only when
+  all of these hold:
+  - the entity derives the msg1's node id;
+  - the signature verifies for this responder;
+  - `RestartGate::is_newer` holds. That means a strictly higher incarnation
+    than the one last accepted from the same entity, or, with none on
+    record, an entity equal to the one pinned for the node id.
+
+  `routed_rotation_outcome` then takes a new `restarted` input and accepts at
+  once: no probe round and no silence window. Busy state on the old session
+  belongs to the dead process. The replay guard (`DropReplay`) still comes
+  first. Every install records the accepted incarnation.
+- **Initiator.** Every routed msg1 carries a proof when the node has a boot
+  incarnation. That is `MeshNodeConfig::sensing_incarnation` when the caller
+  supplies one (the persisted monotonic counter of the sensing plane, plan
+  §4.6), else `<peer store>.incarnation`. The latter is a counter loaded,
+  incremented and durably stored before use, through the sensing plane's
+  `next_incarnation`. A node with neither sends no proof and is handled as
+  before.
+
+**Proof:**
+- `restart_and_redial`: dial 359 ms → 46 ms, against a 20 ms round trip;
+  first call 424 ms → 108 ms. What remains above the floor in the call is the
+  first call's subscribe round trips, which is slice 4's work.
+- `a_restarted_node_redials_its_peer_store`: session 357 ms → 32 ms, call
+  422 ms → 118 ms. The proof here comes from the store-kept incarnation.
+- `restart_with_a_new_capability`: view 389 ms → 90 ms.
+  `legacy_restart_with_a_new_capability`: 385 ms → 129 ms.
+- `a_repeated_incarnation_falls_back_to_the_probe_round` (new): a process
+  claiming the incarnation already accepted gets no fast path. Its dial takes
+  the probe round (377 ms) and still succeeds.
+- Units:
+  - `routed_rotation_outcome_accepts_a_restarted_incarnation_at_once`, which
+    also covers replay before proof;
+  - four codec witnesses in `handshake_payload`;
+  - `the_restart_gate_wants_a_strictly_newer_incarnation_of_the_same_entity`;
+  - `without_a_record_the_restart_gate_wants_the_pinned_entity`;
+  - `the_boot_incarnation_rises_by_one_per_boot`.
+- The existing NHS-02 and `routed_rotation_outcome_*` units pass unchanged
+  apart from the added argument.
+
+**Open for the security review** (decision 1 asked for one):
+- **No record and no pin.** The restart gate trusts the entity pinned for the
+  node id. With neither, a proof is ignored: a slower path, never a wrong one.
+- **Rolled-back incarnation.** A persisted incarnation that goes backwards
+  (restored backup, cloned identity) falls back to the probe round on every
+  peer that recorded the newer one. That is the same containment the sensing
+  gate relies on.
+- **Gate bound.** The gate keeps at most 4,096 node ids. Past that, entries
+  without a session go first.
 
 ### Slice 4: born-authenticated sessions
 

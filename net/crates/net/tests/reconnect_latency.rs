@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use net::adapter::net::behavior::capability::CapabilitySet;
+use net::adapter::net::behavior::sensing::Incarnation;
 use net::adapter::net::cortex::{
     RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
 };
@@ -487,9 +488,41 @@ fn ms(d: Option<Duration>) -> String {
 // Scenarios
 // ─────────────────────────────────────────────────────────────────────
 
+fn first_boot(cfg: MeshNodeConfig) -> MeshNodeConfig {
+    cfg.with_sensing_incarnation(Incarnation::new(1))
+}
+
+fn second_boot(cfg: MeshNodeConfig) -> MeshNodeConfig {
+    cfg.with_sensing_incarnation(Incarnation::new(2))
+}
+
+/// Crash `b` and redial `a` from a new process built with `boot`; return
+/// (time to the dial's return, time to a's first `call_service` success),
+/// both from the dial.
+async fn crash_and_redial(
+    a: &Arc<MeshNode>,
+    b: &Arc<MeshNode>,
+    b_ident: &Ident,
+    link: &Link,
+    boot: fn(MeshNodeConfig) -> MeshNodeConfig,
+) -> (Arc<MeshNode>, Duration, Option<Duration>) {
+    let (b2, _) = restart(b, b_ident, link, &["echo"], boot).await;
+    let t0 = Instant::now();
+    b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
+        .await
+        .expect("restarted node redials its neighbour");
+    let dial = t0.elapsed();
+    let call = time_to_call_service(a, "echo", Duration::from_secs(10))
+        .await
+        .map(|_| t0.elapsed());
+    (b2, dial, call)
+}
+
 /// B crashes, restarts with the same identity and the same capability,
-/// and redials A (its application calls `connect_via`; core never
-/// redials). Floor: A can call B one round trip after B dials.
+/// and redials A. Slice 3: B's msg1 carries a restart proof — its entity
+/// signing a newer boot incarnation for A — so A replaces the dead
+/// session at once instead of probing it (the 300 ms probe round this
+/// cost before). Floor: A can call B one round trip after B dials.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_and_redial() {
     let Adjacent {
@@ -497,39 +530,57 @@ async fn restart_and_redial() {
         b,
         b_ident,
         link,
-    } = adjacent(same).await;
+    } = adjacent(first_boot).await;
     let old_session = a.peer_session_id(b.node_id());
-    let (b2, startup) = restart(&b, &b_ident, &link, &["echo"], same).await;
-
-    let t0 = Instant::now();
-    b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
-        .await
-        .expect("restarted node redials its neighbour");
-    let dial = t0.elapsed();
-    let session = time_until(Duration::from_secs(5), || {
-        a.peer_session_id(b2.node_id()) != old_session
-    })
-    .await
-    .map(|_| t0.elapsed());
-    let call = time_to_call_service(&a, "echo", Duration::from_secs(10))
-        .await
-        .map(|_| t0.elapsed());
-
+    let (b2, dial, call) = crash_and_redial(&a, &b, &b_ident, &link, second_boot).await;
+    assert_ne!(a.peer_session_id(b2.node_id()), old_session);
     eprintln!(
-        "[reconnect] restart_and_redial startup={} dial={} session={} call={}",
-        ms(Some(startup)),
+        "[reconnect] restart_and_redial dial={} call={}",
         ms(Some(dial)),
-        ms(session),
         ms(call)
     );
     let call = call.expect("a reaches the restarted b");
-    // Today: the routed handshake waits out NHS-02's probe round
-    // (min(1.5 s, 3 heartbeats, handshake_timeout / 2) = 300 ms here).
-    // Floor: 2 × ONE_WAY.
+    // One routed handshake (20 ms) plus the first call's setup; no probe
+    // round. Before slice 3: 359 ms to the dial, 300 ms of it the round.
     assert!(
-        call < Duration::from_secs(3),
+        dial < Duration::from_millis(150),
+        "the restart proof did not skip the probe round: dial {dial:?}"
+    );
+    assert!(
+        call < Duration::from_millis(300),
         "restart-and-redial regressed: {call:?}"
     );
+}
+
+/// A restart proof replaces a live session only for a strictly NEWER
+/// incarnation. A process that comes back under the incarnation A already
+/// accepted (a restored backup, a replayed msg1) gets no fast path: A falls
+/// back to probing the old session, so the redial still succeeds, just a
+/// probe round later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_incarnation_falls_back_to_the_probe_round() {
+    let Adjacent {
+        a,
+        b,
+        b_ident,
+        link,
+    } = adjacent(first_boot).await;
+    // Second boot: incarnation 2, accepted at once (A records it).
+    let (b2, fast, _) = crash_and_redial(&a, &b, &b_ident, &link, second_boot).await;
+    // Third boot claims incarnation 2 again: not newer.
+    let (_b3, slow, call) = crash_and_redial(&a, &b2, &b_ident, &link, second_boot).await;
+    eprintln!(
+        "[reconnect] repeated_incarnation fast={} slow={} call={}",
+        ms(Some(fast)),
+        ms(Some(slow)),
+        ms(call)
+    );
+    assert!(fast < Duration::from_millis(150), "precondition: {fast:?}");
+    assert!(
+        slow >= scaled(Duration::from_secs(5)) * 3 - Duration::from_millis(50),
+        "a repeated incarnation skipped the probe round: {slow:?}"
+    );
+    assert!(call.is_some(), "the redial still succeeds after the probe");
 }
 
 /// B restarts serving a *different* capability. A must learn the new
@@ -541,8 +592,8 @@ async fn restart_with_a_new_capability() {
         b,
         b_ident,
         link,
-    } = adjacent(same).await;
-    let (b2, _) = restart(&b, &b_ident, &link, &["echo-v2"], same).await;
+    } = adjacent(first_boot).await;
+    let (b2, _) = restart(&b, &b_ident, &link, &["echo-v2"], second_boot).await;
 
     let t0 = Instant::now();
     b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
@@ -563,12 +614,12 @@ async fn restart_with_a_new_capability() {
         ms(call)
     );
     let call = call.expect("a learns the restarted b's new capability");
-    // Today: a routed reconnect pushes no announcement, so the new set
-    // arrives with B's next keep-alive part (3 s here, 150 s at
-    // defaults). Floor: one-way delay after the session exists.
+    // Slice 2's push on a single-hop routed install plus slice 3's restart
+    // proof: one handshake, then the parts. Before both, the new set
+    // arrived with B's next keep-alive (3 s here, 150 s at defaults).
     assert!(
-        call < scaled(Duration::from_secs(150)) + Duration::from_secs(1),
-        "restart-with-a-new-capability regressed past the keep-alive: {call:?}"
+        call < Duration::from_millis(600),
+        "restart-with-a-new-capability regressed: {call:?}"
     );
 }
 
@@ -856,6 +907,14 @@ fn legacy(cfg: MeshNodeConfig) -> MeshNodeConfig {
     cfg
 }
 
+fn legacy_first_boot(cfg: MeshNodeConfig) -> MeshNodeConfig {
+    legacy(first_boot(cfg))
+}
+
+fn legacy_second_boot(cfg: MeshNodeConfig) -> MeshNodeConfig {
+    legacy(second_boot(cfg))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_restart_with_a_new_capability() {
     let Adjacent {
@@ -863,8 +922,8 @@ async fn legacy_restart_with_a_new_capability() {
         b,
         b_ident,
         link,
-    } = adjacent(legacy).await;
-    let (b2, _) = restart(&b, &b_ident, &link, &["echo-v2"], legacy).await;
+    } = adjacent(legacy_first_boot).await;
+    let (b2, _) = restart(&b, &b_ident, &link, &["echo-v2"], legacy_second_boot).await;
     let t0 = Instant::now();
     b2.connect_via(link.a_as_seen_by_b(), a.public_key(), a.node_id())
         .await
@@ -878,12 +937,10 @@ async fn legacy_restart_with_a_new_capability() {
         ms(view),
         t0.elapsed().as_millis()
     );
-    // Today: like the parts path, the new set rides the next keep-alive;
-    // B's restarted version counter has not (yet) been refused here
-    // because the keep-alive carries a full set. Floor: one-way delay.
+    // As on the parts path: the session push plus the restart proof.
     let view = view.expect("the legacy path learns the new capability");
     assert!(
-        view < scaled(Duration::from_secs(150)) + Duration::from_secs(1),
-        "legacy restart regressed past the keep-alive: {view:?}"
+        view < Duration::from_millis(600),
+        "legacy restart regressed: {view:?}"
     );
 }

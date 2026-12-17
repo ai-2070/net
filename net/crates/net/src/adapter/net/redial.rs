@@ -282,6 +282,117 @@ fn write_store(path: &Path, lines: &[String]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// The boot incarnations this node has accepted in restart proofs
+/// (RECONNECTION_LATENCY_PLAN slice 3), per peer node id, with the entity
+/// that signed them. A restart proof lets a handshake replace a live
+/// session at once only when its incarnation is strictly newer than the
+/// last one accepted for that entity, so a replayed msg1 (same incarnation)
+/// or an older process's (lower) cannot.
+pub(super) struct RestartGate {
+    accepted: parking_lot::Mutex<HashMap<u64, (crate::adapter::net::identity::EntityId, u64)>>,
+}
+
+/// Bound on [`RestartGate`]'s map. Past it, entries for node ids with no
+/// session are dropped first; an entry is only an optimisation (without
+/// one, a restart proof is checked against the peer's pin instead).
+const RESTART_GATE_CAPACITY: usize = 4096;
+
+impl RestartGate {
+    pub(super) fn new() -> Self {
+        Self {
+            accepted: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Does a verified restart proof from `entity` at `incarnation` prove a
+    /// NEWER process than the one holding `node_id`'s session? With an
+    /// accepted incarnation on record, the entity must be the same and the
+    /// incarnation strictly higher. With none, the entity must be the one
+    /// pinned for the node id (`pinned`): a proof from an entity this node
+    /// cannot tie to the session proves nothing about it.
+    pub(super) fn is_newer(
+        &self,
+        node_id: u64,
+        entity: &crate::adapter::net::identity::EntityId,
+        incarnation: u64,
+        pinned: Option<&crate::adapter::net::identity::EntityId>,
+    ) -> bool {
+        match self.accepted.lock().get(&node_id) {
+            Some((accepted_entity, accepted)) => {
+                accepted_entity == entity && incarnation > *accepted
+            }
+            None => pinned == Some(entity),
+        }
+    }
+
+    /// A session from `entity` at `incarnation` was installed for
+    /// `node_id`. Keeps the highest incarnation per node id; `has_session`
+    /// decides what to drop when the map is full.
+    pub(super) fn record(
+        &self,
+        node_id: u64,
+        entity: crate::adapter::net::identity::EntityId,
+        incarnation: u64,
+        has_session: impl Fn(u64) -> bool,
+    ) {
+        let mut accepted = self.accepted.lock();
+        let keep = match accepted.get(&node_id) {
+            Some((held_entity, held)) => *held_entity != entity || incarnation > *held,
+            None => true,
+        };
+        if keep {
+            accepted.insert(node_id, (entity, incarnation));
+        }
+        if accepted.len() > RESTART_GATE_CAPACITY {
+            accepted.retain(|id, _| *id == node_id || has_session(*id));
+        }
+    }
+}
+
+/// This node's boot incarnation for restart proofs, kept in
+/// `<peer store>.incarnation` when there is no other source: load,
+/// increment, persist durably, and only then use it (the sensing plane's
+/// boot protocol, `next_incarnation`). `None` when the counter cannot be
+/// read or written — the node then sends no restart proof and its peers
+/// fall back to probing, which is slower but never wrong.
+pub(super) fn boot_incarnation_from_store(store: &Path) -> Option<u64> {
+    use crate::adapter::net::behavior::sensing::{
+        next_incarnation, IncarnationPersistence, PersistenceFault,
+    };
+    struct CounterFile(PathBuf);
+    impl IncarnationPersistence for CounterFile {
+        fn load(&mut self) -> Result<Option<u64>, PersistenceFault> {
+            match std::fs::read_to_string(&self.0) {
+                Ok(text) => text.trim().parse().map(Some).map_err(|_| PersistenceFault),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(PersistenceFault),
+            }
+        }
+        fn store(&mut self, value: u64) -> Result<(), PersistenceFault> {
+            use std::io::Write;
+            let tmp = self.0.with_extension("incarnation.tmp");
+            let mut file = std::fs::File::create(&tmp).map_err(|_| PersistenceFault)?;
+            file.write_all(value.to_string().as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|_| PersistenceFault)?;
+            drop(file);
+            std::fs::rename(&tmp, &self.0).map_err(|_| PersistenceFault)
+        }
+    }
+    let mut counter = CounterFile(store.with_extension("incarnation"));
+    match next_incarnation(&mut counter) {
+        Ok(incarnation) => Some(incarnation.get()),
+        Err(e) => {
+            tracing::warn!(
+                store = %store.display(),
+                error = %e,
+                "boot incarnation unavailable; no restart proofs this run"
+            );
+            None
+        }
+    }
+}
+
 /// What a pass concludes about one kept peer.
 enum Verdict {
     /// The session is live: nothing to do.
@@ -553,6 +664,62 @@ mod tests {
         .expect("write");
         let redial = Redial::new(Some(path));
         assert_eq!(redial.kept_peers(), vec![0x1111]);
+    }
+
+    fn entity(byte: u8) -> crate::adapter::net::identity::EntityId {
+        crate::adapter::net::identity::EntityKeypair::from_bytes([byte; 32])
+            .entity_id()
+            .clone()
+    }
+
+    /// Slice 3: only a strictly newer incarnation of the SAME entity counts,
+    /// so a replayed msg1 (same incarnation) or an older process (lower)
+    /// cannot displace a live session.
+    #[test]
+    fn the_restart_gate_wants_a_strictly_newer_incarnation_of_the_same_entity() {
+        let gate = RestartGate::new();
+        let (b, other) = (entity(1), entity(2));
+        let node = b.node_id();
+        gate.record(node, b.clone(), 5, |_| true);
+        assert!(gate.is_newer(node, &b, 6, None));
+        assert!(
+            !gate.is_newer(node, &b, 5, None),
+            "same incarnation: a replay"
+        );
+        assert!(!gate.is_newer(node, &b, 4, None), "an older process");
+        assert!(
+            !gate.is_newer(node, &other, 9, Some(&other)),
+            "another entity"
+        );
+        // Recording an older one never lowers the floor.
+        gate.record(node, b.clone(), 3, |_| true);
+        assert!(!gate.is_newer(node, &b, 5, None));
+    }
+
+    /// With nothing accepted yet, the proof must come from the entity pinned
+    /// for the node id: a proof the node cannot tie to the session proves
+    /// nothing about it.
+    #[test]
+    fn without_a_record_the_restart_gate_wants_the_pinned_entity() {
+        let gate = RestartGate::new();
+        let (b, other) = (entity(1), entity(2));
+        let node = b.node_id();
+        assert!(gate.is_newer(node, &b, 1, Some(&b)));
+        assert!(!gate.is_newer(node, &b, 1, None), "no pin, no record");
+        assert!(
+            !gate.is_newer(node, &b, 1, Some(&other)),
+            "pin names another entity"
+        );
+    }
+
+    #[test]
+    fn the_boot_incarnation_rises_by_one_per_boot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("peers");
+        let first = boot_incarnation_from_store(&store).expect("first boot");
+        let second = boot_incarnation_from_store(&store).expect("second boot");
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
     }
 
     #[test]
