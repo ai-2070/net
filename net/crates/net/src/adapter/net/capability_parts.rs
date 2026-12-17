@@ -463,6 +463,12 @@ impl Dedup {
     fn forget(&mut self, key: &PartKey) {
         self.seen.remove(key);
     }
+
+    /// Forget every part of `origin`, so its next copies verify again (and
+    /// a direct one pins again) instead of dropping as duplicates.
+    fn forget_origin(&mut self, origin: u64) {
+        self.seen.retain(|key, _| key.origin != origin);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -950,6 +956,11 @@ struct Inner {
     /// The verified owner of each origin's `node` entry, for the
     /// post-flush floor recheck.
     owners: HashMap<u64, (EntityId, VerifiedOwner)>,
+    /// Origins whose union the failure detector evicted while its entries
+    /// are still held, waiting for the origin to prove itself alive: its
+    /// session recovering, or a verified direct part from it. Either one
+    /// reinstalls the held union (RECONNECTION_LATENCY_PLAN slice 1).
+    awaiting_revival: HashSet<u64>,
     stats: CapabilityPartStats,
 }
 
@@ -1145,6 +1156,7 @@ impl CapabilityParts {
                 parts_origins: HashMap::new(),
                 direct_origins: HashSet::new(),
                 owners: HashMap::new(),
+                awaiting_revival: HashSet::new(),
                 stats: CapabilityPartStats::default(),
             }),
             wake: tokio::sync::Notify::new(),
@@ -1237,6 +1249,45 @@ impl CapabilityParts {
     /// Forget the own-era marks of every peer `is_peer` no longer names.
     pub(super) fn retain_own_marks(&self, is_peer: impl Fn(u64) -> bool) {
         self.own_marks.lock().retain(|peer, _| is_peer(*peer));
+    }
+
+    /// Forget what `peer` was last given of this node's own era, so the
+    /// next [`Self::own_parts_for`] hands it the whole era again. Used
+    /// when the peer's failure verdict may have discarded what it held.
+    pub(super) fn forget_own_marks(&self, peer: u64) {
+        self.own_marks.lock().remove(&peer);
+    }
+
+    /// The failure detector evicted `origin`'s union from the fold (its
+    /// session went silent past the verdict). Keep the origin's held
+    /// entries, but forget its parts as seen, so its next copies verify
+    /// again and a direct one re-pins it, and wait for it to prove itself
+    /// alive: [`Self::revive_origin`] or a verified direct part reinstalls
+    /// the held union. Without this nothing reinstalls it — an unchanged
+    /// origin sends no part until its entries near expiry, so a recovered
+    /// peer stayed invisible (RECONNECTION_LATENCY_PLAN slice 0, `long_drop`).
+    pub(super) fn on_origin_failed(&self, origin: u64) {
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
+        inner.dedup.forget_origin(origin);
+        if inner.store.note_union_evicted(origin) {
+            inner.awaiting_revival.insert(origin);
+        }
+    }
+
+    /// `origin`'s session recovered: reinstall the union its failure
+    /// evicted, from the entries still held. Returns whether a union was
+    /// waiting.
+    pub(super) fn revive_origin(&self, origin: u64) -> bool {
+        let revived = {
+            let mut guard = self.inner.lock();
+            let inner = &mut *guard;
+            inner.awaiting_revival.remove(&origin) && inner.store.revive(origin)
+        };
+        if revived {
+            self.wake();
+        }
+        revived
     }
 
     /// Count own parts sent on a link.
@@ -1376,6 +1427,16 @@ impl CapabilityParts {
             inner.stats.parts_refused += 1;
         }
         let mut store_changed = false;
+        // A verified part straight from an origin whose union a failure
+        // verdict evicted proves the origin alive on its own session:
+        // reinstall what is held, whether or not this copy adds anything.
+        if header.hop_count == 0
+            && from == origin
+            && inner.awaiting_revival.remove(&origin)
+            && inner.store.revive(origin)
+        {
+            store_changed = true;
+        }
         if taken {
             inner.repair.note_taken(stream, &header, from, now.mono_ms);
             if header.hop_count == 0 && from == origin {

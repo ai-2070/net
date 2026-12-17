@@ -656,38 +656,58 @@ async fn short_drop() {
     );
 }
 
-/// The link drops for longer than the failure verdict. A tears down B's
-/// pin and capability entries, and `on_recovery` restores only the
-/// route. Measured: B's capability does not come back at all — not with
-/// its keep-alive parts (every 3 s here, 150 s at defaults), and once
-/// the session has been Failed for 30 × session_timeout the dead-peer
-/// sweep removes it and nothing redials. This pins that gap; slice 1
-/// makes the recovery push the announcements both ways.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn long_drop() {
-    let Adjacent { a, b, link, .. } = adjacent(same).await;
+/// The link drops for longer than the failure verdict, so both ends tear
+/// down the other's pin and capability entries, then it comes back on the
+/// same session. Slice 1: the recovery reinstalls the recovered peer's held
+/// union and each side resends its announcement whole, which re-pins it.
+/// Before slice 1 the capability never came back (B's keep-alive sends no
+/// part while its set is unchanged) and the dead-peer sweep later dropped
+/// the session.
+async fn long_drop_with(tweak: fn(MeshNodeConfig) -> MeshNodeConfig, label: &str) {
+    let Adjacent { a, b, link, .. } = adjacent(tweak).await;
+    let pinned_before = a.peer_entity_id(b.node_id());
     link.cut();
     // Past 3 × session_timeout plus a heartbeat tick for the sweep.
     tokio::time::sleep(scaled(Duration::from_secs(30)) * 4).await;
     let evicted = !a.find_service_nodes("echo").contains(&b.node_id());
+    let unpinned = a.peer_entity_id(b.node_id()).is_none();
     link.heal();
-    // Two keep-alive intervals: long enough for a refresh to have
-    // restored the entry if refreshes did that.
-    let budget = scaled(Duration::from_secs(150)) * 2;
-    let call = time_to_call_service(&a, "echo", budget).await;
+    let t0 = Instant::now();
+    let call = time_to_call_service(&a, "echo", Duration::from_secs(5)).await;
+    let pin = time_until(Duration::from_secs(2), || {
+        a.peer_entity_id(b.node_id()) == pinned_before
+    })
+    .await
+    .map(|_| t0.elapsed());
     eprintln!(
-        "[reconnect] long_drop evicted_during_outage={evicted} call={}",
-        ms(call)
+        "[reconnect] {label} evicted={evicted} unpinned={unpinned} call={} pin={}",
+        ms(call),
+        ms(pin)
     );
     assert!(
-        evicted,
+        evicted && unpinned,
         "precondition: the outage outlasted the failure verdict"
     );
+    assert!(pin.is_some(), "the recovery re-pins the recovered peer");
+    let call = call.expect("a long drop recovers");
+    // The recovery fires on the first heartbeat after the heal (up to one
+    // heartbeat_interval, 100 ms here), then the union is reinstalled at
+    // the parts plane's next tick. Floor: 2 × ONE_WAY; noticing the heal
+    // without waiting for a heartbeat tick is slice 6.
     assert!(
-        call.is_none(),
-        "today a long drop never restores the capability; if it now does, \
-         tighten the bound (slice 1)"
+        call < scaled(Duration::from_secs(5)) * 4,
+        "long drop regressed: {call:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_drop() {
+    long_drop_with(same, "long_drop").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_long_drop() {
+    long_drop_with(legacy, "legacy_long_drop").await;
 }
 
 /// B's NAT mapping moves. A sees B's traffic from a new source but keeps
@@ -708,8 +728,9 @@ async fn nat_rebind() {
 }
 
 /// B registers a second capability right after its first broadcast.
-/// `min_announce_interval` holds it until the window ends (200 ms here,
-/// 10 s at defaults). Slice 1 replaces the window with a burst budget.
+/// Before slice 1, `min_announce_interval` held it until the window ended
+/// (200 ms here, 10 s at defaults); the burst allowance sends it at once.
+/// Floor: one-way delay plus the receiver's union rebuild.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_registration() {
     let Adjacent { a, b, .. } = adjacent(same).await;
@@ -725,10 +746,10 @@ async fn late_registration() {
         ms(view),
         t0.elapsed().as_millis()
     );
-    let view = view.expect("a late registration is advertised eventually");
+    let view = view.expect("a late registration is advertised");
     assert!(
-        view < scaled(Duration::from_secs(10)) + Duration::from_millis(500),
-        "late registration regressed past the announce window: {view:?}"
+        view < scaled(Duration::from_secs(10)) / 2,
+        "a late registration waited for the announce window again: {view:?}"
     );
 }
 

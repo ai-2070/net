@@ -3,8 +3,8 @@
 ## Status
 
 **In progress** (2026-12-17, revision 2). No target release assigned. Branch
-`zero-drop-reconnection`. Slice 0 is done; see its section for the measured
-baseline.
+`zero-drop-reconnection`. Slices 0 and 1 are done; slice 0's section has the
+measured baseline.
 
 - **Revision 2 (2026-12-17):** the owner set the goal. "Reconnected" means *the
   node's capabilities are advertised and can be executed by its peers*, and the
@@ -343,17 +343,64 @@ itself:**
   fixture with `..` silently cut its own link, and both nodes then correctly
   failed each other. The `Drop` is removed.
 
-### Slice 1: cheap wins (no wire change)
+### Slice 1: cheap wins (no wire change) — done (2026-12-17)
 
-Design 5's re-push on recovery, design 4's token bucket, and design 7's version
-seed.
+Planned as design 5's re-push on recovery, design 4's token bucket, and design
+7's version seed.
 
-- **Proof:**
-  - drop longer than 90 s: `T_ready` falls from about 150 s to `restore + d +
-    ε`;
-  - a late registration is visible at peers within `d + ε` instead of 10 s;
-  - a legacy-path restart is visible at once instead of after 300 s.
-- The org gate/mesh and routing floors in ci.yml keep their counts.
+**Landed:**
+
+- **A recovery restores the recovered peer's own capability state.** The
+  failure path now calls `CapabilityParts::on_origin_failed` next to its
+  `evict_node`. That keeps the origin's held entries (its own signed,
+  unexpired claims), reports them removed to watchers, and forgets the
+  origin's parts as seen.
+  - `on_recovery` revives the held union (`revive_origin`), so the view is
+    back at the parts plane's next tick.
+  - `on_recovery` also resends this node's whole announcement to the
+    recovered peer (`push_after_recovery`, which forgets the per-peer marks
+    first).
+  - Because the dedup was forgotten, that resent copy verifies again on the
+    far side and re-pins this node there.
+  - A verified direct part from a waiting origin also revives it, so it does
+    not matter which side's recovery fires first.
+  - This mirrors the existing rule that a recovery restores the route to the
+    recovered peer itself. Downstream routes and other origins are untouched.
+- **`MeshNodeConfig::announce_burst`** (default 4): an in-window announce goes
+  out at once while a token remains, with one token refilling per
+  `min_announce_interval`. The window still limits sustained churn. The RT-1
+  coalescing witnesses in `capability_broadcast`, `capability_multihop` and
+  `reflex_override` now set `with_announce_burst(0)`, because pure coalescing
+  is what they witness. A new witness,
+  `in_window_announces_within_the_burst_go_out_at_once`, pins the burst.
+
+**Dropped: design 7, the legacy version seed.**
+- `capability_version` also feeds sensing generations and the pingwave
+  capability summary, so reseeding it reaches well beyond announcements.
+- The measured legacy restart is not refused: its view arrives with the
+  keep-alive, the same as the parts path. Slice 2's push on a routed reconnect
+  covers both.
+
+**Proof:**
+- `long_drop`: the call 187 ms after the heal, with the pin back at the same
+  moment. Before, it never recovered.
+- `legacy_long_drop` (new): 172 ms, pin restored.
+- What remains above the 20 ms floor is the wait for the first heartbeat after
+  the heal (`heartbeat_interval`, 100 ms here), which slice 6 removes.
+- `late_registration`: 28 ms, down from 141 ms. Its bound is now half the
+  window.
+- Unit witnesses:
+  - `announce_burst_tests` (3) for the bucket;
+  - `an_evicted_union_is_reinstalled_from_held_entries_on_revive` and
+    `reviving_an_unknown_origin_does_nothing` for the entry store.
+- Integration binaries run green: `reconnect_latency`, `capability_broadcast`,
+  `capability_multihop`, `reflex_override`, `capability_exposure_revocation`,
+  `capability_entry_parts`, `capability_org_parts`, `failure_detector_matrix`,
+  `peer_death_clears_capability_index`, `peer_death_evicts_peer_map`,
+  `integration_nrpc_service_discovery`, `cold_start_smoke` and
+  `integration_tool_announce`.
+- Not yet extended: org-scoped parts (`capability_parts_org`). Their failure
+  path is unchanged, and the recovery push resends the org era too.
 
 ### Slice 2: redial
 

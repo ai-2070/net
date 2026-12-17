@@ -1073,3 +1073,69 @@ fn a_refused_entry_drops_its_old_version_and_keeps_the_origin_incomplete() {
     store.set_complete(ORIGIN, true);
     assert_eq!(store.is_complete(ORIGIN), Some(true));
 }
+
+/// RECONNECTION_LATENCY_PLAN slice 1: a failure verdict evicts an origin's
+/// union from the fold directly. The store keeps the origin's entries,
+/// reports them removed, and reinstalls the union from them on `revive` —
+/// with nothing new from the origin, which is the case a recovered,
+/// unchanged peer is in.
+#[test]
+fn an_evicted_union_is_reinstalled_from_held_entries_on_revive() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    put(&mut store, ORIGIN, vec![node_with(&[]), tool_entry("a")]);
+    store.flush(&fold, at(0));
+    store.take_changes();
+    let installed =
+        |fold: &Fold<CapabilityFold>| fold.with_state(|s| s.get(&(0, ORIGIN)).is_some());
+    assert!(installed(&fold), "precondition: the union is installed");
+
+    // The failure path evicts the node from the fold behind the store.
+    fold.evict_node(ORIGIN, "failure-detector");
+    assert!(
+        store.note_union_evicted(ORIGIN),
+        "the union had been installed"
+    );
+    assert!(!installed(&fold));
+    let removed: Vec<(String, EntryChangeKind)> = store
+        .take_changes()
+        .into_iter()
+        .map(|c| (c.id, c.change))
+        .collect();
+    assert_eq!(
+        removed,
+        vec![
+            (String::new(), EntryChangeKind::Removed),
+            ("a".into(), EntryChangeKind::Removed),
+        ],
+        "watchers learn the entries are gone"
+    );
+    // Nothing is due until the origin is revived: a flush must not undo
+    // the verdict on its own.
+    store.flush(&fold, at(REBUILD_WINDOW_MS));
+    assert!(!installed(&fold), "a flush alone does not reinstall");
+
+    assert!(store.revive(ORIGIN));
+    store.flush(&fold, at(REBUILD_WINDOW_MS * 2));
+    assert!(installed(&fold), "revive reinstalls the held union");
+    let added: Vec<(String, EntryChangeKind)> = store
+        .take_changes()
+        .into_iter()
+        .map(|c| (c.id, c.change))
+        .collect();
+    assert_eq!(
+        added,
+        vec![
+            (String::new(), EntryChangeKind::Added),
+            ("a".into(), EntryChangeKind::Added),
+        ]
+    );
+}
+
+/// Reviving an origin this store holds nothing for is a no-op.
+#[test]
+fn reviving_an_unknown_origin_does_nothing() {
+    let mut store = EntryStore::new();
+    assert!(!store.revive(ORIGIN));
+    assert!(!store.note_union_evicted(ORIGIN));
+}

@@ -644,6 +644,12 @@ impl OrgParts {
         self.own_marks.lock().retain(|peer, _| is_peer(*peer));
     }
 
+    /// Forget what `peer` was last given of this node's own org era, so
+    /// the next [`Self::own_for`] hands it the whole era again.
+    pub(crate) fn forget_own_marks(&self, peer: u64) {
+        self.own_marks.lock().remove(&peer);
+    }
+
     // ---------------------------------------------------------------- member
 
     /// Charge one envelope open to session peer `from`'s budget (decision

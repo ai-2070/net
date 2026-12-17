@@ -3865,7 +3865,20 @@ pub struct MeshNodeConfig {
     /// window end (RT-1; needs [`MeshNode::start`], else the
     /// in-window broadcast is dropped as before). Rate-limits apps
     /// that re-announce in tight loops.
+    ///
+    /// [`Self::announce_burst`] in-window announces go out at once before
+    /// coalescing starts, so the window limits sustained churn rather than
+    /// a burst of registrations.
     pub min_announce_interval: Duration,
+    /// How many announces inside [`Self::min_announce_interval`] go out at
+    /// once instead of coalescing. A token bucket of this capacity,
+    /// refilling one token per window, so the sustained rate stays one
+    /// broadcast per window while a node that registers several
+    /// capabilities in a row (a restart re-registering its handlers, say)
+    /// advertises each within the announce debounce instead of waiting out
+    /// the window (RECONNECTION_LATENCY_PLAN slice 1). `0` restores pure
+    /// coalescing. Default 4.
+    pub announce_burst: u32,
 
     /// Whether the caller EXPLICITLY supplied this node's identity, as opposed
     /// to the runtime generating an ephemeral fallback (OSDK-L N).
@@ -4194,6 +4207,7 @@ impl MeshNodeConfig {
             default_visibility: Visibility::Global,
             unregistered_channels: UnregisteredChannelPolicy::default(),
             min_announce_interval: Duration::from_secs(10),
+            announce_burst: DEFAULT_ANNOUNCE_BURST,
             configured_identity: false,
             announce_debounce: Duration::from_millis(100),
             event_pingwave_min_gap: Duration::from_millis(250),
@@ -4380,6 +4394,13 @@ impl MeshNodeConfig {
     /// announcement broadcasts. See [`Self::min_announce_interval`].
     pub fn with_min_announce_interval(mut self, interval: Duration) -> Self {
         self.min_announce_interval = interval;
+        self
+    }
+
+    /// Set how many in-window announces go out at once before coalescing.
+    /// See [`Self::announce_burst`].
+    pub fn with_announce_burst(mut self, burst: u32) -> Self {
+        self.announce_burst = burst;
         self
     }
 
@@ -6123,6 +6144,41 @@ struct AnnounceGate {
     /// leaves the stale exposure standing for the whole window, and on a
     /// bare-`start` node (no flush task) it would stand until the keep-alive.
     last_broadcast_exposure_generation: u64,
+    /// In-window announces still allowed to go out at once
+    /// ([`MeshNodeConfig::announce_burst`]), as of `burst_at`.
+    burst_tokens: f64,
+    /// When `burst_tokens` was last brought up to date. `None` = never
+    /// spent: the bucket starts full.
+    burst_at: Option<std::time::Instant>,
+}
+
+/// Default [`MeshNodeConfig::announce_burst`].
+const DEFAULT_ANNOUNCE_BURST: u32 = 4;
+
+impl AnnounceGate {
+    /// Spend one in-window burst token if the bucket (capacity `burst`,
+    /// one token per `window`) has one.
+    fn take_burst_token(&mut self, now: std::time::Instant, window: Duration, burst: u32) -> bool {
+        if burst == 0 || window.is_zero() {
+            return false;
+        }
+        let capacity = f64::from(burst);
+        let tokens = match self.burst_at {
+            None => capacity,
+            Some(at) => {
+                let refill = now.saturating_duration_since(at).as_secs_f64() / window.as_secs_f64();
+                (self.burst_tokens + refill).min(capacity)
+            }
+        };
+        self.burst_at = Some(now);
+        if tokens >= 1.0 {
+            self.burst_tokens = tokens - 1.0;
+            true
+        } else {
+            self.burst_tokens = tokens;
+            false
+        }
+    }
 }
 
 /// How one pass of [`MeshNode::announce_attempt`] should treat the origin-side
@@ -15955,6 +16011,17 @@ impl MeshNode {
         let peer_entity_ids_failure = peer_entity_ids.clone();
         let origin_hash_to_node_failure = origin_hash_to_node.clone();
         let capability_fold_failure = capability_fold.clone();
+        // RECONNECTION_LATENCY_PLAN slice 1: the parts plane learns of a
+        // failure verdict (so the evicted union can be revived), and of a
+        // recovery (so it is); the recovery also resends this node's own
+        // announcement through the node, which only exists once `start`
+        // has populated `self_weak`.
+        let capability_parts = Arc::new(capability_parts::CapabilityParts::new());
+        let capability_parts_failure = capability_parts.clone();
+        let capability_parts_recovery = capability_parts.clone();
+        let self_weak: Arc<std::sync::OnceLock<std::sync::Weak<MeshNode>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let self_weak_recovery = self_weak.clone();
         // Identity-proof state, created here for the same reason: the
         // failure closure needs its own handles so a dead peer's
         // outstanding challenges and its entity-pin session record go
@@ -16418,6 +16485,10 @@ impl MeshNode {
                     // failure; the capability fold is now consistent
                     // with them.
                     capability_fold_failure.evict_node(node_id, "failure-detector");
+                    // Keep the parts plane's held entries consistent with the
+                    // fold: the union is gone until the peer proves itself
+                    // alive again, which then reinstalls it (slice 1).
+                    capability_parts_failure.on_origin_failed(node_id);
                     if failure_applies() {
                         subscription_generations_failure.retain(|(nid, _), _| *nid != node_id);
                         evict_failed_peer_channel_state(
@@ -16529,6 +16600,23 @@ impl MeshNode {
                 // Recovery: no session-open race, so no second round.
                 false,
             );
+            // RECONNECTION_LATENCY_PLAN slice 1: a recovery restores what
+            // the failure verdict took from the recovered peer's OWN state,
+            // as the route to it is restored above. Its capability union,
+            // still held as its own signed and unexpired entries, goes back
+            // into the fold now. This node's announcement goes back to it
+            // whole, because the peer's verdict on us discarded what it
+            // held and its dedup no longer hides a resent copy: that copy
+            // re-pins us there and carries any change made in the outage.
+            capability_parts_recovery.revive_origin(node_id);
+            if let (Some(node), Ok(runtime)) = (
+                self_weak_recovery.get().and_then(std::sync::Weak::upgrade),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                runtime.spawn(async move {
+                    node.push_after_recovery(node_id).await;
+                });
+            }
             // SI-6 review P1: a recovery edge is scheduler-relevant
             // (routes and pins return) — bump the unified
             // scheduler-input generation.
@@ -17023,7 +17111,7 @@ impl MeshNode {
             )),
             seen_announcements: Arc::new(DashMap::new()),
             relay_announcements: Arc::new(DashMap::new()),
-            capability_parts: Arc::new(capability_parts::CapabilityParts::new()),
+            capability_parts,
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
             chain_holders: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -17034,6 +17122,8 @@ impl MeshNode {
                 deferral_generation: 0,
                 broadcast_claim_generation: 0,
                 last_broadcast_exposure_generation: 0,
+                burst_tokens: 0.0,
+                burst_at: None,
             })),
             local_emission: Arc::new(ArcSwapOption::empty()),
             user_caps: Arc::new(parking_lot::RwLock::new(None)),
@@ -17100,7 +17190,7 @@ impl MeshNode {
             control_stats: Arc::new(ControlPlaneStats::default()),
             ack_ranges_peer_cache: Arc::new(DashMap::new()),
             started: AtomicBool::new(false),
-            self_weak: Arc::new(std::sync::OnceLock::new()),
+            self_weak,
             accept_in_flight: std::sync::atomic::AtomicUsize::new(0),
             org_relay: Default::default(),
         };
@@ -52057,6 +52147,13 @@ impl MeshNode {
                 let security_priority = matches!(mode, AnnounceMode::SecurityCorrective)
                     || revocation_pending_on_the_wire;
                 let in_window = if security_priority { None } else { elapsed };
+                // A burst token sends an in-window announce at once
+                // (`announce_burst`, RECONNECTION_LATENCY_PLAN slice 1); the
+                // window coalesces only what the bucket cannot cover.
+                let in_window = in_window.filter(|e| {
+                    *e >= min_interval
+                        || !gate.take_burst_token(now, min_interval, self.config.announce_burst)
+                });
                 match in_window {
                     Some(e) if e < min_interval => {
                         // In-window with a flush already pending: that
@@ -55341,6 +55438,18 @@ impl MeshNode {
                 node.push_local_announcement(peer_node_id).await;
             }
         });
+    }
+
+    /// Resend this node's whole announcement to `peer_node_id`, whose
+    /// session the failure detector just recovered (RECONNECTION_LATENCY_PLAN
+    /// slice 1). The peer's own verdict on this node, if it reached one,
+    /// discarded this node's union and pin there, and the per-peer marks
+    /// would otherwise send only what changed since the last broadcast:
+    /// nothing, for an unchanged node, so the peer would stay without us.
+    async fn push_after_recovery(&self, peer_node_id: u64) {
+        self.capability_parts.forget_own_marks(peer_node_id);
+        self.capability_parts.org().forget_own_marks(peer_node_id);
+        self.push_local_announcement(peer_node_id).await;
     }
 
     async fn push_local_announcement(&self, peer_node_id: u64) {
@@ -77189,5 +77298,73 @@ mod routed_batch_tests {
         assert!(
             routed_batch_packets(std::iter::once(Bytes::from(vec![0; largest_direct]))).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod announce_burst_tests {
+    use super::AnnounceGate;
+    use std::time::{Duration, Instant};
+
+    fn gate() -> AnnounceGate {
+        AnnounceGate {
+            last_broadcast_at: None,
+            deferred_scheduled: false,
+            deferral_generation: 0,
+            broadcast_claim_generation: 0,
+            last_broadcast_exposure_generation: 0,
+            burst_tokens: 0.0,
+            burst_at: None,
+        }
+    }
+
+    /// A full bucket sends exactly `burst` in-window announces at once, then
+    /// coalesces: the sustained rate stays bounded.
+    #[test]
+    fn a_full_bucket_covers_exactly_the_burst() {
+        let mut gate = gate();
+        let window = Duration::from_secs(10);
+        let now = Instant::now();
+        for i in 0..4 {
+            assert!(gate.take_burst_token(now, window, 4), "token {i}");
+        }
+        assert!(
+            !gate.take_burst_token(now, window, 4),
+            "the fifth coalesces"
+        );
+    }
+
+    /// One window refills one token, never more than the capacity.
+    #[test]
+    fn a_window_refills_one_token_up_to_the_capacity() {
+        let mut gate = gate();
+        let window = Duration::from_secs(10);
+        let t0 = Instant::now();
+        for _ in 0..2 {
+            assert!(gate.take_burst_token(t0, window, 2));
+        }
+        assert!(!gate.take_burst_token(t0, window, 2));
+        let t1 = t0 + window;
+        assert!(
+            gate.take_burst_token(t1, window, 2),
+            "one window, one token"
+        );
+        assert!(!gate.take_burst_token(t1, window, 2));
+        let t2 = t1 + window * 100;
+        assert!(gate.take_burst_token(t2, window, 2));
+        assert!(gate.take_burst_token(t2, window, 2));
+        assert!(
+            !gate.take_burst_token(t2, window, 2),
+            "an idle stretch refills to the capacity, not past it"
+        );
+    }
+
+    /// `announce_burst = 0`, or no window at all, never sends in-window.
+    #[test]
+    fn no_burst_or_no_window_grants_nothing() {
+        let mut gate = gate();
+        let now = Instant::now();
+        assert!(!gate.take_burst_token(now, Duration::from_secs(10), 0));
+        assert!(!gate.take_burst_token(now, Duration::ZERO, 4));
     }
 }

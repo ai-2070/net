@@ -432,7 +432,11 @@ async fn override_set_clear_is_atomic_with_announce_read() {
 async fn set_reflex_override_resets_rate_limit_for_next_announce() {
     // Build A + B with a tight `min_announce_interval` so we
     // can reliably land two announces inside the window.
-    let cfg_a = test_config().with_min_announce_interval(Duration::from_secs(5));
+    let cfg_a = test_config()
+        .with_min_announce_interval(Duration::from_secs(5))
+        // In-window deferral is what this witnesses: no burst allowance
+        // (RECONNECTION_LATENCY_PLAN slice 1).
+        .with_announce_burst(0);
     let a = Arc::new(
         MeshNode::new(EntityKeypair::generate(), cfg_a)
             .await
@@ -507,7 +511,11 @@ async fn set_reflex_override_resets_rate_limit_for_next_announce() {
 /// peers (pre-RT-1 semantics for the reset path).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limit_reset_cancels_pending_deferred_flush() {
-    let cfg_a = test_config().with_min_announce_interval(Duration::from_secs(3));
+    let cfg_a = test_config()
+        .with_min_announce_interval(Duration::from_secs(3))
+        // In-window deferral is what this witnesses: no burst allowance
+        // (RECONNECTION_LATENCY_PLAN slice 1).
+        .with_announce_burst(0);
     let a = Arc::new(
         MeshNode::new(EntityKeypair::generate(), cfg_a)
             .await
@@ -574,7 +582,11 @@ async fn rate_limit_reset_cancels_pending_deferred_flush() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferral_after_reset_still_flushes_new_content() {
     let window = Duration::from_secs(2);
-    let cfg_a = test_config().with_min_announce_interval(window);
+    let cfg_a = test_config()
+        .with_min_announce_interval(window)
+        // In-window deferral is what this witnesses: no burst allowance
+        // (RECONNECTION_LATENCY_PLAN slice 1).
+        .with_announce_burst(0);
     let a = Arc::new(
         MeshNode::new(EntityKeypair::generate(), cfg_a)
             .await
