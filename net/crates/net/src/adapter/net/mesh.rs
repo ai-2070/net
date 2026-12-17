@@ -285,16 +285,22 @@ const CANDIDACY_WITHDRAW_BACKOFF: Duration = Duration::from_secs(1);
 /// that an ordinary contended acquire still parks rather than spins.
 const ANNOUNCE_LOCK_POLL: Duration = Duration::from_millis(50);
 
-/// Back off, then report whether the committed-prefix flush retry may
+/// First and longest wait between retries of a stream send refused as
+/// backpressure. A grant ends a wait early ([`TxProgress`]), so these only
+/// pace a window nobody is reopening.
+const STREAM_RETRY_BACKOFF: Duration = Duration::from_millis(5);
+const STREAM_RETRY_BACKOFF_CAP: Duration = Duration::from_millis(200);
+
+/// Pause, then report whether the committed-prefix flush retry may
 /// continue. Returns `Err(StreamError::Transport)` once `deadline` has
 /// passed — a receiver that has granted no credit by then is treated as
 /// dead, and a terminal (non-replayable) error is preferable to an
-/// unbounded spin. Otherwise sleeps the current backoff, doubles it
-/// (capped at `cap`), and returns `Ok`. Factored out of
+/// unbounded spin. Otherwise waits for the window to move, at most the
+/// pacer's current backoff, and returns `Ok`. Factored out of
 /// `flush_stream_batch` so the bound is unit-testable under paused time.
 async fn await_credit_or_stall(
-    delay: &mut Duration,
-    cap: Duration,
+    pacer: &mut RetryPacer,
+    watch: impl FnOnce() -> Option<TxProgressWaiter>,
     deadline: tokio::time::Instant,
 ) -> Result<(), StreamError> {
     if tokio::time::Instant::now() >= deadline {
@@ -302,8 +308,7 @@ async fn await_credit_or_stall(
             "stream credit stalled: receiver granted no credit within the send budget".to_string(),
         ));
     }
-    tokio::time::sleep(*delay).await;
-    *delay = (*delay * 2).min(cap);
+    pacer.pause(watch, STREAM_RETRY_BACKOFF_CAP).await;
     Ok(())
 }
 
@@ -1064,6 +1069,7 @@ use super::transport::{
     bound_datagram_send, NetSocket, PacketReceiver, ParsedPacket, PeerAddr, PeerSink,
     SocketBufferConfig,
 };
+use super::tx_progress::{RetryPacer, TxProgress, TxProgressWaiter};
 use super::Visibility;
 pub use capability_parts::CapabilityPartStats;
 use tokio::sync::oneshot;
@@ -3020,6 +3026,9 @@ struct DispatchCtx {
     /// drainer/retransmit loops. Dispatch counts NACK-driven
     /// retransmit sends here (STREAM_ACK_BATCHING B-4).
     control_stats: Arc<ControlPlaneStats>,
+    /// Wakes senders waiting out a full stream window; dispatch signals
+    /// it after applying a grant or ack.
+    tx_progress: Arc<TxProgress>,
     /// Settings for sessions we create during inbound dispatch (relayed
     /// handshake responder completes here).
     packet_pool_size: usize,
@@ -15612,6 +15621,8 @@ pub struct MeshNode {
     /// retransmit sends. Shared with the drainer, the retransmit
     /// loop, and the dispatch context.
     control_stats: Arc<ControlPlaneStats>,
+    /// Wakes senders waiting out a full stream window ([`TxProgress`]).
+    tx_progress: Arc<TxProgress>,
     /// Per-peer cache for the ack-ranges capability gate (R-5):
     /// `node_id → (supports, checked_at)`. See
     /// [`peer_supports_ack_ranges`].
@@ -17273,6 +17284,7 @@ impl MeshNode {
             pending_stream_grants: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             pending_stream_grants_notify: Arc::new(Notify::new()),
             control_stats: Arc::new(ControlPlaneStats::default()),
+            tx_progress: Arc::new(TxProgress::default()),
             ack_ranges_peer_cache: Arc::new(DashMap::new()),
             started: AtomicBool::new(false),
             self_weak,
@@ -31126,6 +31138,7 @@ impl MeshNode {
             pending_stream_grants: self.pending_stream_grants.clone(),
             pending_stream_grants_notify: self.pending_stream_grants_notify.clone(),
             control_stats: self.control_stats.clone(),
+            tx_progress: self.tx_progress.clone(),
             packet_pool_size: self.config.packet_pool_size,
             default_reliable: self.config.default_reliable,
             session_timeout: self.config.session_timeout,
@@ -35239,6 +35252,9 @@ impl MeshNode {
                             // from lingering, timing out, and spuriously
                             // resending (or, post-H-3, spuriously failing).
                             state.with_reliability(|r| r.on_ack(grant.ack_seq));
+                            drop(state);
+                            ctx.tx_progress
+                                .advanced(session.session_id(), grant.stream_id);
                         }
                     }
                     Err(e) => {
@@ -35366,6 +35382,9 @@ impl MeshNode {
                     continue;
                 };
                 state.with_reliability(|r| r.on_ack_ranges(ack.ack_seq, &ack.ranges));
+                drop(state);
+                ctx.tx_progress
+                    .advanced(session.session_id(), ack.stream_id);
             }
             return;
         }
@@ -50715,7 +50734,7 @@ impl MeshNode {
         // `fragment_wait_resumes_after_credit_refund`'s 300 ms bound fails
         // any larger cap.
         const BACKOFF_CAP: Duration = Duration::from_millis(32);
-        let mut credit_backoff = Duration::from_millis(1);
+        let mut pacer = RetryPacer::new(Duration::from_millis(1), BACKOFF_CAP);
         let mut ticket = loop {
             if fragment_session.is_some_and(|expected| {
                 session.session_id() != expected
@@ -50742,8 +50761,12 @@ impl MeshNode {
                     if fragment_session.is_some()
                         && tokio::time::Instant::now() < credit_deadline =>
                 {
-                    tokio::time::sleep(credit_backoff).await;
-                    credit_backoff = (credit_backoff * 2).min(BACKOFF_CAP);
+                    pacer
+                        .pause(
+                            || Some(self.tx_progress.watch(session.session_id(), stream_id)),
+                            BACKOFF_CAP,
+                        )
+                        .await;
                 }
                 TxAdmission::WindowFull
                 | TxAdmission::DescriptorsFull
@@ -56477,8 +56500,7 @@ impl MeshNode {
         // Both ends add the same fixed per-packet overhead, so sender and
         // receiver accounting stay symmetric.
         let needed = wire_bytes_for_payload(batch_size);
-        let mut delay = Duration::from_millis(5);
-        let cap = Duration::from_millis(200);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
         // Bound the post-commit internal retry so a stalled (but not
         // closed) receiver that never grants credit can't hang the
         // sender forever (#4 follow-up). Only consulted on the committed
@@ -56514,7 +56536,12 @@ impl MeshNode {
                         // (terminal error, no replay) once the stall
                         // budget is exhausted.
                         StreamError::Backpressure if *committed_any => {
-                            await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                            await_credit_or_stall(
+                                &mut pacer,
+                                || self.watch_stream(stream),
+                                stall_deadline,
+                            )
+                            .await?;
                             continue;
                         }
                         error => return Err(error),
@@ -56544,7 +56571,12 @@ impl MeshNode {
                     // refunds the credit and reclaims the sequence.
                     drop(ticket);
                     if matches!(error, StreamError::Backpressure) && *committed_any {
-                        await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                        await_credit_or_stall(
+                            &mut pacer,
+                            || self.watch_stream(stream),
+                            stall_deadline,
+                        )
+                        .await?;
                         continue;
                     }
                     return Err(error);
@@ -56629,8 +56661,7 @@ impl MeshNode {
                 sum.saturating_add(wire_bytes_for_payload(EventFrame::LEN_SIZE + len))
             });
 
-        let mut delay = Duration::from_millis(5);
-        let cap = Duration::from_millis(200);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
         let stall_deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
         let mut ticket = loop {
             match session.admit_tx(TxRequest {
@@ -56656,7 +56687,12 @@ impl MeshNode {
                     // group exists yet, so the group is whole in
                     // both outcomes (#19).
                     StreamError::Backpressure if *committed_any => {
-                        await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                        await_credit_or_stall(
+                            &mut pacer,
+                            || self.watch_stream(stream),
+                            stall_deadline,
+                        )
+                        .await?;
                     }
                     error => return Err(error),
                 },
@@ -56694,7 +56730,12 @@ impl MeshNode {
                     // sequence is exactly right — and bounded by the
                     // same stall budget every committed flush uses.
                     Err(StreamError::Backpressure) => {
-                        await_credit_or_stall(&mut delay, cap, stall_deadline).await?;
+                        await_credit_or_stall(
+                            &mut pacer,
+                            || self.watch_stream(stream),
+                            stall_deadline,
+                        )
+                        .await?;
                     }
                     // The group is broken. Like every other exit from
                     // here — the stall above, a cancelled future — the
@@ -56796,33 +56837,67 @@ impl MeshNode {
         StreamError::Transport(format!("send failed: {}", e))
     }
 
-    /// Send `events` on `stream`, retrying on `Backpressure` with
-    /// exponential backoff (5 ms → 200 ms, doubling) up to `max_retries`
-    /// times. Transport failures are returned immediately — they're a
-    /// real error, not a pressure signal, and retrying would just mask
-    /// them. Returns the final `Backpressure` error if the stream stays
-    /// saturated across every attempt.
+    /// Send `events` on `stream`, retrying on `Backpressure` for up to
+    /// `max_retries` exponential backoff steps (5 ms → 200 ms, doubling).
+    /// A grant or acknowledgement from the receiver retries at once rather
+    /// than at the end of the step; such a retry does not use up a step, so
+    /// `max_retries` bounds the total wait whatever the peer sends.
+    /// Transport failures are returned immediately — they're a real error,
+    /// not a pressure signal, and retrying would just mask them. Returns
+    /// the final `Backpressure` error if the stream stays saturated
+    /// throughout.
     pub async fn send_with_retry(
         &self,
         stream: &Stream,
         events: &[Bytes],
         max_retries: usize,
     ) -> Result<(), StreamError> {
-        let mut delay = Duration::from_millis(5);
-        let cap = Duration::from_millis(200);
-        let mut last_backpressure: Option<StreamError> = None;
-        for _ in 0..max_retries.saturating_add(1) {
-            match self.send_on_stream(stream, events).await {
-                Ok(()) => return Ok(()),
-                Err(StreamError::Backpressure) => {
-                    last_backpressure = Some(StreamError::Backpressure);
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(cap);
-                }
-                Err(e) => return Err(e),
-            }
+        match self.send_on_stream(stream, events).await {
+            Err(StreamError::Backpressure) if max_retries > 0 => {}
+            result => return result,
         }
-        Err(last_backpressure.unwrap_or(StreamError::Backpressure))
+        let mut waiter = self
+            .tx_progress
+            .watch(stream.session_id(), stream.stream_id());
+        let mut delay = STREAM_RETRY_BACKOFF;
+        for _ in 0..max_retries {
+            let step_end = tokio::time::Instant::now() + delay;
+            loop {
+                match self.send_on_stream(stream, events).await {
+                    Err(StreamError::Backpressure) => {}
+                    result => return result,
+                }
+                // Both conditions: a competing sender on this stream can
+                // keep the signal ready, which would otherwise stretch the
+                // step past its end.
+                if !waiter.wait_until(step_end).await || tokio::time::Instant::now() >= step_end {
+                    break;
+                }
+            }
+            delay = (delay * 2).min(STREAM_RETRY_BACKOFF_CAP);
+        }
+        self.send_on_stream(stream, events).await
+    }
+
+    /// Watch `stream`'s send window, on the session its handle belongs to.
+    fn watch_stream(&self, stream: &Stream) -> Option<TxProgressWaiter> {
+        Some(
+            self.tx_progress
+                .watch(stream.session_id(), stream.stream_id()),
+        )
+    }
+
+    /// Watch the send window of `stream_id` on the live session with
+    /// `peer_node_id`, for a publish refused as backpressure
+    /// ([`is_publish_backpressure`]). `None` without a session.
+    #[cfg(feature = "cortex")]
+    pub(super) fn watch_peer_stream(
+        &self,
+        peer_node_id: u64,
+        stream_id: u64,
+    ) -> Option<TxProgressWaiter> {
+        let session_id = self.peers.get(&peer_node_id)?.session.session_id();
+        Some(self.tx_progress.watch(session_id, stream_id))
     }
 
     /// Convenience wrapper around [`send_with_retry`](Self::send_with_retry)
@@ -65403,12 +65478,12 @@ mod committed_flush_stall_tests {
     /// the backoff sleeps complete, so this runs instantly.
     #[tokio::test(start_paused = true)]
     async fn committed_flush_retry_is_bounded_by_stall_budget() {
-        let cap = Duration::from_millis(200);
+        let progress = Arc::new(TxProgress::default());
         let deadline = tokio::time::Instant::now() + COMMITTED_FLUSH_STALL_BUDGET;
-        let mut delay = Duration::from_millis(5);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
         let mut iters = 0u32;
         loop {
-            match await_credit_or_stall(&mut delay, cap, deadline).await {
+            match await_credit_or_stall(&mut pacer, || Some(progress.watch(1, 2)), deadline).await {
                 Ok(()) => {
                     iters += 1;
                     assert!(iters < 100_000, "retry must be bounded, not spin forever");
@@ -65436,14 +65511,20 @@ mod committed_flush_stall_tests {
     /// the backoff toward the cap.
     #[tokio::test(start_paused = true)]
     async fn await_credit_backs_off_while_under_deadline() {
-        let cap = Duration::from_millis(200);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let mut delay = Duration::from_millis(5);
-        match await_credit_or_stall(&mut delay, cap, deadline).await {
-            Ok(()) => {}
-            Err(e) => panic!("under deadline must continue (Ok), got {e}"),
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(60);
+        let mut pacer = RetryPacer::new(STREAM_RETRY_BACKOFF, STREAM_RETRY_BACKOFF_CAP);
+        for _ in 0..2 {
+            match await_credit_or_stall(&mut pacer, || None, deadline).await {
+                Ok(()) => {}
+                Err(e) => panic!("under deadline must continue (Ok), got {e}"),
+            }
         }
-        assert_eq!(delay, Duration::from_millis(10), "backoff must double");
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(5 + 10),
+            "backoff must double"
+        );
     }
 }
 

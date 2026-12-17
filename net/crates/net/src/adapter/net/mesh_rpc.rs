@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
+use super::tx_progress::RetryPacer;
 use crate::adapter::net::cancel_registry::CancelLease;
 use crate::adapter::net::cortex::rpc::{
     ProtectedStreamOwners, RequestCallLiveness, StreamSendTerminal, StreamTerminalReason,
@@ -2540,7 +2541,7 @@ fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
         let payload = Bytes::from(buf);
         let pending = grant.mesh.rpc_client_pending_arc();
         let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
-        let mut backoff = std::time::Duration::from_millis(1);
+        let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
         loop {
             match grant
                 .mesh
@@ -2557,12 +2558,12 @@ fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
                 // Sent, or a failure no wait can fix: best-effort as ever.
                 _ => return,
             }
-            let mut nap = backoff;
+            let mut limit = BACKOFF_CAP;
             if let Some(left) = time_to_unix_deadline(grant.deadline_ns) {
                 if left.is_zero() {
                     return;
                 }
-                nap = nap.min(left);
+                limit = limit.min(left);
             }
             let now = tokio::time::Instant::now();
             if now >= give_up {
@@ -2573,13 +2574,21 @@ fn spawn_grant_publish(grant: RpcStreamGrant, amount: u32) {
                 );
                 return;
             }
-            tokio::time::sleep(nap.min(give_up - now)).await;
+            pacer
+                .pause(
+                    || {
+                        grant
+                            .mesh
+                            .watch_peer_stream(grant.target_node_id, grant.request_stream_id)
+                    },
+                    limit.min(give_up - now),
+                )
+                .await;
             // The call ended while the grant waited: it has no one to
             // credit, so nothing is sent.
             if !pending.is_pending(grant.call_id) {
                 return;
             }
-            backoff = (backoff * 2).min(BACKOFF_CAP);
         }
     });
 }
@@ -2806,7 +2815,7 @@ async fn publish_upload_frame(
 ) -> Result<UploadPublish, RpcError> {
     const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
     let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
-    let mut backoff = std::time::Duration::from_millis(1);
+    let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
     loop {
         let refused = match mesh
             .publish_to_peer(
@@ -2825,21 +2834,25 @@ async fn publish_upload_frame(
         if call.terminal.get().is_some() {
             return Ok(UploadPublish::CallEnded);
         }
-        let mut nap = backoff;
+        let mut limit = BACKOFF_CAP;
         if let Some(left) = time_to_unix_deadline(call.deadline_ns) {
             if left.is_zero() {
                 return Err(RpcError::Timeout {
                     elapsed_ms: call.started.elapsed().as_millis() as u64,
                 });
             }
-            nap = nap.min(left);
+            limit = limit.min(left);
         }
         let now = tokio::time::Instant::now();
         if now >= give_up {
             return Err(RpcError::Transport(refused));
         }
-        tokio::time::sleep(nap.min(give_up - now)).await;
-        backoff = (backoff * 2).min(BACKOFF_CAP);
+        pacer
+            .pause(
+                || mesh.watch_peer_stream(target, request_stream_id),
+                limit.min(give_up - now),
+            )
+            .await;
     }
 }
 
@@ -4193,7 +4206,7 @@ impl RefusedRequestGrant {
     async fn wait_out_window(self, prepared: PreparedResponse) {
         const BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(32);
         let give_up = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
-        let mut backoff = std::time::Duration::from_millis(1);
+        let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
         loop {
             let now = tokio::time::Instant::now();
             if now >= give_up {
@@ -4202,7 +4215,15 @@ impl RefusedRequestGrant {
                 )));
                 return;
             }
-            tokio::time::sleep(backoff.min(give_up - now)).await;
+            pacer
+                .pause(
+                    || {
+                        self.mesh
+                            .watch_peer_stream(self.target_hint?, self.reply_stream_id)
+                    },
+                    give_up - now,
+                )
+                .await;
             if !self.call_is_live() {
                 return;
             }
@@ -4211,7 +4232,6 @@ impl RefusedRequestGrant {
                 Ok(()) => return,
                 Err(e) => return self.report_unsent(&e),
             }
-            backoff = (backoff * 2).min(BACKOFF_CAP);
         }
     }
 }
@@ -4628,7 +4648,7 @@ async fn publish_stream_chunk_to_caller(
         fallback,
     )?;
     let deadline = tokio::time::Instant::now() + STREAM_CHUNK_WINDOW_WAIT;
-    let mut backoff = std::time::Duration::from_millis(1);
+    let mut pacer = RetryPacer::new(std::time::Duration::from_millis(1), BACKOFF_CAP);
     loop {
         match send_prepared_response(
             mesh,
@@ -4647,8 +4667,12 @@ async fn publish_stream_chunk_to_caller(
                 if super::mesh::is_publish_backpressure(&e)
                     && tokio::time::Instant::now() < deadline =>
             {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(BACKOFF_CAP);
+                pacer
+                    .pause(
+                        || mesh.watch_peer_stream(target_hint?, reply_stream_id),
+                        BACKOFF_CAP,
+                    )
+                    .await;
             }
             result => return result,
         }

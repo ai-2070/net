@@ -265,3 +265,160 @@ async fn rpc06_reliable_publishes_are_refused_not_evicted() {
         "and every one of them is still owned"
     );
 }
+
+/// The stream handle `a` sends `stream_id` on.
+fn reliable_stream(a: &MeshNode, b: &MeshNode, stream_id: u64, window: u32) -> Stream {
+    a.open_stream(
+        b.node_id(),
+        stream_id,
+        StreamConfig::new()
+            .with_reliability(super::super::stream::Reliability::Reliable)
+            .with_window_bytes(window),
+    )
+    .expect("open_stream")
+}
+
+/// PERF_AUDIT_2026_12_17 §1 — a sender waiting out a full window resumes on
+/// the grant, not on the retry timer.
+///
+/// Pre-fix every refill cost at least one 5 ms sleep, so this transfer had a
+/// hard floor of `refills × 5 ms` however fast the machine. Half of that
+/// floor is far above what a woken sender needs, and unreachable by a
+/// sleeping one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_window_resumes_on_the_grant_not_the_timer() {
+    const STREAM: u64 = 0xC3A1;
+    const EVENT: usize = 8_000;
+    const EVENTS: usize = 2_000;
+    let (a, b, seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    let event = [Bytes::from(vec![7u8; EVENT])];
+
+    let start = Instant::now();
+    for _ in 0..EVENTS {
+        a.send_blocking(&stream, &event).await.expect("send");
+    }
+    let took = start.elapsed();
+
+    let refills = (EVENTS * EVENT) as u32 / DEFAULT_STREAM_WINDOW_BYTES;
+    let sleeping_floor = STREAM_RETRY_BACKOFF * refills;
+    assert!(
+        took < sleeping_floor / 2,
+        "{EVENTS} events took {took:?}; a sender that sleeps between refills needs {sleeping_floor:?}"
+    );
+    for _ in 0..500 {
+        if seen.lock().len() == EVENTS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen.lock().len(), EVENTS, "nothing lost or repeated");
+    assert_eq!(a.tx_progress.watched_streams(), 0, "no watch left behind");
+}
+
+/// A `StreamWindow` grant wakes the stream's waiting senders. No timing: the
+/// only other way out of this wait is its 10 s limit, which fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_wakes_the_streams_waiters() {
+    const STREAM: u64 = 0xC3A2;
+    let (a, b, _seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    let mut waiter = a.watch_stream(&stream).expect("a watch");
+    a.send_on_stream(&stream, &[Bytes::from_static(b"x")])
+        .await
+        .expect("send");
+    assert!(waiter.wait(Duration::from_secs(10)).await);
+}
+
+/// So does a SACK-range ack, which frees retransmit slots without any grant.
+/// Sent by hand, so nothing but that arm can be what woke the waiter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sack_range_ack_wakes_the_streams_waiters() {
+    const STREAM: u64 = 0xC3A3;
+    let (a, b, _seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, DEFAULT_STREAM_WINDOW_BYTES);
+    let mut waiter = a.watch_stream(&stream).expect("a watch");
+
+    let (addr, session) = {
+        let peer = b.peers.get(&a.node_id()).expect("b's session with a");
+        (peer.addr(), peer.session.clone())
+    };
+    let ack = StreamAckRanges {
+        stream_id: STREAM,
+        ack_seq: 0,
+        ranges: vec![(1, 2)],
+    };
+    let packet = session.thread_local_pool().get().build_subprotocol(
+        CONTROL_STREAM_ID,
+        session.next_control_tx_seq(),
+        &[Bytes::from(ack.encode())],
+        PacketFlags::NONE,
+        SUBPROTOCOL_STREAM_ACK,
+    );
+    b.sink.send(&packet, addr).await.expect("send the ack");
+    assert!(waiter.wait(Duration::from_secs(10)).await);
+}
+
+/// `max_retries` still bounds the wait when wakeups keep coming but never
+/// free enough credit. Counting a wakeup as a retry would end it too early;
+/// letting one restart the backoff step would never end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wakeups_neither_use_up_nor_extend_the_retry_budget() {
+    const STREAM: u64 = 0xC3A4;
+    let (a, b, _seen) = pair(STREAM).await;
+    // An event larger than the whole window is refused for ever.
+    let stream = reliable_stream(&a, &b, STREAM, 100);
+    let event = [Bytes::from(vec![7u8; 1_000])];
+
+    let spam = {
+        let (a, session) = (a.clone(), stream.session_id());
+        tokio::spawn(async move {
+            loop {
+                a.tx_progress.advanced(session, STREAM);
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let start = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        a.send_with_retry(&stream, &event, 3),
+    )
+    .await
+    .expect("the budget ends the wait");
+    let took = start.elapsed();
+    spam.abort();
+    assert!(matches!(result, Err(StreamError::Backpressure)));
+    assert!(
+        took >= STREAM_RETRY_BACKOFF * (1 + 2 + 4),
+        "gave up after {took:?}, before its three steps were over"
+    );
+}
+
+/// `max_retries: 0` is one attempt, and a send dropped mid-wait leaves no
+/// watch behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_or_unretried_send_leaves_no_watch() {
+    const STREAM: u64 = 0xC3A5;
+    let (a, b, _seen) = pair(STREAM).await;
+    let stream = reliable_stream(&a, &b, STREAM, 100);
+    let event = [Bytes::from(vec![7u8; 1_000])];
+
+    assert!(matches!(
+        a.send_with_retry(&stream, &event, 0).await,
+        Err(StreamError::Backpressure)
+    ));
+    let refusals = a
+        .stream_stats(b.node_id(), STREAM)
+        .unwrap()
+        .backpressure_events;
+    assert_eq!(refusals, 1, "one attempt");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), a.send_blocking(&stream, &event))
+            .await
+            .is_err(),
+        "still waiting"
+    );
+    assert_eq!(a.tx_progress.watched_streams(), 0);
+}

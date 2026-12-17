@@ -1208,8 +1208,9 @@ func (s *MeshStream) Send(payloads [][]byte) error {
 	return sendErrorFromCode(code, refusedSize, refusedLimit)
 }
 
-// SendWithRetry absorbs ErrBackpressure with exponential backoff up
-// to `maxRetries`. Other errors propagate immediately — including
+// SendWithRetry absorbs ErrBackpressure for up to `maxRetries`
+// exponential backoff steps. Credit from the receiver retries at once
+// and does not use up a step. Other errors propagate immediately — including
 // ErrEventTooLarge, which no amount of retrying can clear.
 func (s *MeshStream) SendWithRetry(payloads [][]byte, maxRetries uint32) error {
 	ptrs, lens, count, release := payloadPtrs(payloads)

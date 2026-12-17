@@ -184,6 +184,7 @@ mod swarm;
 mod transport;
 #[cfg(feature = "nat-traversal")]
 pub mod traversal;
+mod tx_progress;
 
 #[cfg(target_os = "linux")]
 mod linux;

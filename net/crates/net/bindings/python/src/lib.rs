@@ -2587,8 +2587,10 @@ mod mesh_bindings {
             .map_err(stream_error_to_py)
         }
 
-        /// Send events, retrying on `BackpressureError` with 5 ms → 200 ms
-        /// exponential backoff up to `max_retries` times. Transport
+        /// Send events, retrying on `BackpressureError` for up to
+        /// `max_retries` exponential backoff steps (5 ms → 200 ms).
+        /// Credit from the receiver retries at once and does not use
+        /// up a step. Transport
         /// errors and `NotConnectedError` are raised immediately.
         #[pyo3(signature = (stream, events, max_retries=8))]
         fn send_with_retry(
@@ -2611,8 +2613,8 @@ mod mesh_bindings {
         }
 
         /// Block the calling task until the send succeeds or a
-        /// transport error occurs. Retries `BackpressureError` with
-        /// 5 ms → 200 ms exponential backoff up to 4096 times (~13 min
+        /// transport error occurs. Retries `BackpressureError` as
+        /// soon as the receiver grants credit, and otherwise with 5 ms → 200 ms exponential backoff up to 4096 times (~13 min
         /// worst case) — effectively "block until the network lets up"
         /// for practical workloads, but with a hard upper bound so
         /// runaway pressure can't hang the caller forever. Use
