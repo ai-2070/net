@@ -872,7 +872,13 @@ async fn inbound_announcements_do_not_bump_local_caps_generation() {
 #[tokio::test]
 async fn in_window_announce_flushes_at_window_end() {
     let window = Duration::from_secs(3);
-    let a = build_node_with(|cfg| cfg.with_min_announce_interval(window)).await;
+    // Pure coalescing: the burst allowance (RECONNECTION_LATENCY_PLAN
+    // slice 1) would send the in-window announce at once.
+    let a = build_node_with(|cfg| {
+        cfg.with_min_announce_interval(window)
+            .with_announce_burst(0)
+    })
+    .await;
     let b = build_node().await;
     handshake(&a, &b).await;
     // No second start: `handshake` starts both nodes through the one
@@ -921,7 +927,12 @@ async fn in_window_announce_flushes_at_window_end() {
 #[tokio::test]
 async fn in_window_burst_coalesces_to_newest() {
     let window = Duration::from_millis(1200);
-    let a = build_node_with(|cfg| cfg.with_min_announce_interval(window)).await;
+    // Pure coalescing, as above.
+    let a = build_node_with(|cfg| {
+        cfg.with_min_announce_interval(window)
+            .with_announce_burst(0)
+    })
+    .await;
     let b = build_node().await;
     handshake(&a, &b).await;
 
@@ -960,6 +971,65 @@ async fn in_window_burst_coalesces_to_newest() {
     assert!(
         saw_newest,
         "the newest suppressed announcement was never flushed",
+    );
+}
+
+/// RECONNECTION_LATENCY_PLAN slice 1: the window limits sustained churn,
+/// not a burst. With `announce_burst = 2`, the two announces right after
+/// the leading edge go out at once; the third coalesces into the
+/// trailing-edge flush like any in-window announce without a token.
+#[tokio::test]
+async fn in_window_announces_within_the_burst_go_out_at_once() {
+    let window = Duration::from_secs(3);
+    let a = build_node_with(|cfg| {
+        cfg.with_min_announce_interval(window)
+            .with_announce_burst(2)
+    })
+    .await;
+    let b = build_node().await;
+    handshake(&a, &b).await;
+    let a_id = a.node_id();
+
+    a.announce_capabilities(CapabilitySet::new().add_tag("bucket:v1"))
+        .await
+        .expect("leading edge");
+    let v1 = CapabilityFilter::new().require_tag("bucket:v1");
+    assert!(
+        wait_until(&b, |n| n.find_nodes_by_filter(&v1).contains(&a_id)).await,
+        "B never saw the leading-edge announcement",
+    );
+
+    for tag in ["bucket:v2", "bucket:v3"] {
+        a.announce_capabilities(CapabilitySet::new().add_tag(tag))
+            .await
+            .expect("in-window announce with a token");
+        let filter = CapabilityFilter::new().require_tag(tag);
+        assert!(
+            wait_until_for(&b, window / 3, |n| n
+                .find_nodes_by_filter(&filter)
+                .contains(&a_id))
+            .await,
+            "an in-window announce with a burst token waited for the window ({tag})",
+        );
+    }
+
+    // The bucket is empty: the next in-window announce is withheld until
+    // the trailing edge.
+    a.announce_capabilities(CapabilitySet::new().add_tag("bucket:v4"))
+        .await
+        .expect("in-window announce without a token");
+    let v4 = CapabilityFilter::new().require_tag("bucket:v4");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !b.find_nodes_by_filter(&v4).contains(&a_id),
+        "an in-window announce past the burst hit the wire at once",
+    );
+    assert!(
+        wait_until_for(&b, window + Duration::from_secs(2), |n| {
+            n.find_nodes_by_filter(&v4).contains(&a_id)
+        })
+        .await,
+        "the announce past the burst was never flushed",
     );
 }
 

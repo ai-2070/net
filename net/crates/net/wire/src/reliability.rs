@@ -207,6 +207,22 @@ pub trait ReliabilityMode: Send + Sync {
     /// [`Self::on_nack`] for the `Arc`-sharing contract.
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>>;
 
+    /// Called when a fresh packet goes out on this stream: the unacked
+    /// packets already waiting out a timeout backoff, to resend beside it.
+    ///
+    /// A packet lost to an outage has its timeout resends lost too, and
+    /// each one doubles its backoff, so the next resend can land well after
+    /// the path is back. Then the receiver holds everything behind the gap
+    /// until a NACK round trip closes it, once per stream. A fresh send is
+    /// the sender's own evidence that the path is worth trying now, so the
+    /// stalled packets ride with it. Each returned packet's backoff clock
+    /// restarts; its attempt count is kept, so it still never yields an RTT
+    /// sample (Karn). At most once per RTO, so a busy stream cannot turn
+    /// this into a resend storm. Default: nothing.
+    fn take_backed_off(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
+        Vec::new()
+    }
+
     /// Take-and-clear the "stream has given up" flag (H-3): `true` once
     /// after a packet exhausts `max_retries` while still unacked — the
     /// reliable layer can no longer recover that gap, so the caller
@@ -709,6 +725,9 @@ pub struct ReliableStream {
     /// re-halve cwnd, or bump `retries` toward a spurious give-up.
     /// Cleared (`None`) once a cumulative ack advances past `r`.
     recover: Option<u64>,
+    /// When [`ReliabilityMode::take_backed_off`] last returned packets;
+    /// it returns nothing again until one RTO has passed.
+    last_backed_off_resend: Option<Instant>,
     /// Highest cumulative ack this sender has APPLIED, as an
     /// exclusive frontier: `Some(f)` means the peer reported having
     /// contiguously received every sequence below `f`. `None` until
@@ -875,6 +894,7 @@ impl ReliableStream {
             cwnd: Self::INIT_CWND,
             ssthresh: f64::MAX,
             recover: None,
+            last_backed_off_resend: None,
             ack_frontier: None,
             abandoned_seq: None,
             send_abandoned: false,
@@ -1434,6 +1454,29 @@ impl ReliabilityMode for ReliableStream {
         retransmits
     }
 
+    fn take_backed_off(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
+        let now = SystemClock::now();
+        if self
+            .last_backed_off_resend
+            .is_some_and(|at| now.duration_since(at) < self.rto)
+        {
+            return Vec::new();
+        }
+        let max_retries = self.max_retries;
+        let mut out = Vec::new();
+        for unacked in self.pending.iter_mut() {
+            // In backoff: resent at least once, and not yet given up on.
+            if unacked.retries > 0 && unacked.retries < max_retries {
+                unacked.sent_at = now;
+                out.push(Arc::clone(&unacked.descriptor));
+            }
+        }
+        if !out.is_empty() {
+            self.last_backed_off_resend = Some(now);
+        }
+        out
+    }
+
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
         let now = SystemClock::now();
         let rto = self.rto;
@@ -1981,6 +2024,46 @@ mod tests {
             resent.iter().any(|d| d.seq == 0),
             "oldest in-flight packet must still be retransmittable"
         );
+    }
+
+    /// RECONNECTION_LATENCY_PLAN slice 6: a fresh send collects the packets
+    /// already in timeout backoff (resent at least once), never the ones
+    /// still on their first flight, keeps their attempt counts, restarts
+    /// their backoff clocks, and does it at most once per RTO.
+    #[test]
+    fn backed_off_packets_ride_a_fresh_send_once_per_rto() {
+        let rto = Duration::from_millis(20);
+        let mut s = ReliableStream::with_settings(rto, 32, 7);
+        for seq in 0..3u64 {
+            s.on_send(descriptor(seq, Bytes::from_static(b"p")));
+        }
+        assert!(
+            s.take_backed_off().is_empty(),
+            "first-flight packets are not backed off"
+        );
+        // Let 0..3 time out once: they are now in backoff (retries = 1).
+        std::thread::sleep(rto * 2);
+        assert_eq!(s.get_timed_out().len(), 3);
+        // A packet still on its first flight joins the window.
+        s.on_send(descriptor(3, Bytes::from_static(b"p")));
+        let resent: Vec<u64> = s.take_backed_off().iter().map(|d| d.seq).collect();
+        assert_eq!(resent, vec![0, 1, 2], "only the backed-off packets");
+        assert!(
+            s.pending
+                .iter()
+                .filter(|u| u.seq() < 3)
+                .all(|u| u.retries == 1),
+            "the attempt count is kept (Karn: no RTT sample from a resend)"
+        );
+        assert!(
+            s.take_backed_off().is_empty(),
+            "within one RTO of the last resend: nothing"
+        );
+        // The backoff clocks restarted: nothing is due on the timeout path
+        // right after the resend.
+        assert!(s.get_timed_out().is_empty());
+        std::thread::sleep(rto + Duration::from_millis(5));
+        assert_eq!(s.take_backed_off().len(), 3, "one RTO later, again");
     }
 
     #[test]

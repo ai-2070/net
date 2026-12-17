@@ -132,7 +132,12 @@ async fn origin_rate_limit_coalesces_bursts() {
     // rate-limit gate.
 
     let a = {
-        let cfg = test_config().with_min_announce_interval(Duration::from_secs(5));
+        // Pure coalescing: no in-window burst allowance
+        // (RECONNECTION_LATENCY_PLAN slice 1; `capability_broadcast`
+        // witnesses the burst itself).
+        let cfg = test_config()
+            .with_min_announce_interval(Duration::from_secs(5))
+            .with_announce_burst(0);
         let keypair = EntityKeypair::generate();
         Arc::new(MeshNode::new(keypair, cfg).await.expect("MeshNode::new"))
     };

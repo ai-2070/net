@@ -1544,6 +1544,49 @@ impl EntryStore {
         true
     }
 
+    /// Another path removed `origin`'s union from the fold: the failure
+    /// detector's verdict on the origin's session evicts every fold entry
+    /// of the node. Record that the union is no longer installed and report
+    /// its visible entries removed, but keep every entry held: they are the
+    /// origin's own signed, unexpired claims, and [`Self::revive`]
+    /// reinstalls them when the origin proves itself alive again.
+    ///
+    /// Returns whether the union had been installed.
+    pub fn note_union_evicted(&mut self, origin: NodeId) -> bool {
+        let Some(state) = self.origins.get_mut(&origin) else {
+            return false;
+        };
+        let was_installed = state.installed;
+        state.installed = false;
+        let mut removed: Vec<EntryChange> = state
+            .visible
+            .keys()
+            .map(|key| EntryChange {
+                origin,
+                kind: key.0,
+                id: key.1.clone(),
+                change: EntryChangeKind::Removed,
+            })
+            .collect();
+        removed.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+        state.visible.clear();
+        self.changes.extend(removed);
+        was_installed
+    }
+
+    /// Rebuild and reinstall `origin`'s union from what is held, at the
+    /// next [`Self::flush`] its rebuild window allows. Returns whether any
+    /// entry of the origin is held.
+    pub fn revive(&mut self, origin: NodeId) -> bool {
+        match self.origins.get_mut(&origin) {
+            Some(state) if !state.entries.is_empty() => {
+                state.dirty = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Record whether the receiver holds every part of `origin`'s current
     /// era and revisions.
     pub fn set_complete(&mut self, origin: NodeId, complete: bool) {

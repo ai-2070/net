@@ -295,6 +295,23 @@ pub enum NodeStatus {
 
 **Benchmark:** 32.4 ns per heartbeat processing, 362 ns for a full recovery cycle.
 
+## Reconnection
+
+A node is *reconnected* at a peer when the peer's capability view holds its current set and the peer's call to it executes. The aim is the physical floor: one one-way delay for the view, one round trip for a call (`docs/internal/plans/RECONNECTION_LATENCY_PLAN.md`; the measurements are `tests/reconnect_latency.rs`).
+
+**A recovery restores the recovered peer's own state.** A `Failed` verdict evicts the peer's capability union and pin. When the same session recovers, the union goes back from the entries still held (they are the peer's own signed, unexpired claims), and each side resends its whole announcement to the other, which re-pins it. As with the route restored to the recovered peer itself, nothing downstream is restored.
+
+**Keep-attached redial.** A Noise NK handshake can only be started by the side that holds the other's static key, so both halves exist:
+
+- `MeshNodeConfig::peer_store` records every peer this node dials (node id, Noise key, the address dialed), keeps it attached, and redials all of them when a node starts on the same store. Register handlers before `start`: the session push carries what is registered at that moment.
+- `MeshNode::keep_attached` / `keep_attached_via` keep a peer attached. A supervisor redials it when its session is missing; probes it (`0x0A03`) and redials when it is silent for three heartbeats, suspected by the failure detector, or a newer capability era from it arrives (its process was replaced); and redials it at a new address when its authenticated traffic arrives from one (a NAT rebind — the handshake completes only with the peer's own key, so a forged source cannot move the session).
+
+**Restart proof.** A routed msg1 may carry the initiator's entity, its persisted monotonic boot incarnation, and the entity's signature over (domain, responder static key, node id, incarnation) (`FLAG_RESTART`). A responder holding a session from an older incarnation of that entity replaces it at once instead of probing it; a repeated or older incarnation falls back to the probe round. The incarnation is `MeshNodeConfig::sensing_incarnation` when set, else a counter kept beside the peer store.
+
+**Born-authenticated sessions.** A routed msg2 carries the responder's entity signed over the initiator's ephemeral key (`FLAG_IDENTITY`); the initiator pins it before `connect_via` returns, and the responder pins the initiator from its restart proof. A single-hop routed handshake (the relay is the destination) pushes announcements both ways, the responder's on the initiator's first authenticated packet. Older peers ignore both trailers.
+
+**Announce burst.** `MeshNodeConfig::announce_burst` (default 4) lets in-window announces go out at once while a token remains, one token per `min_announce_interval`: the window limits sustained churn, not a burst of registrations.
+
 ## Swarm Discovery
 
 `Pingwave` is a lightweight neighbor discovery protocol. 24-byte packets flood the mesh with TTL-bounded propagation.

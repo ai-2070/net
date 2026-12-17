@@ -1621,7 +1621,10 @@ async fn deferred_flush_after_self_floor_carries_no_owner_cert() {
             .with_heartbeat_interval(Duration::from_millis(200))
             .with_session_timeout(Duration::from_secs(5))
             .with_handshake(3, Duration::from_secs(2))
-            .with_min_announce_interval(Duration::from_millis(400));
+            .with_min_announce_interval(Duration::from_millis(400))
+            // The second announce must defer: no burst allowance
+            // (RECONNECTION_LATENCY_PLAN slice 1).
+            .with_announce_burst(0);
         cfg.socket_buffers = SocketBufferConfig {
             send_buffer_size: TEST_BUFFER_SIZE,
             recv_buffer_size: TEST_BUFFER_SIZE,

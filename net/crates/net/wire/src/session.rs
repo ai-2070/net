@@ -888,13 +888,25 @@ impl NetSession {
         stream
     }
 
+    /// The packets `stream_id` is waiting out a timeout backoff on, to
+    /// resend beside the fresh packet the caller just sent on it (see
+    /// `ReliabilityMode::take_backed_off`). Empty for an unknown or
+    /// unreliable stream, or within one RTO of the last such resend.
+    pub fn take_backed_off_resends(&self, stream_id: u64) -> Vec<Arc<RetransmitDescriptor>> {
+        self.try_stream(stream_id)
+            .map(|stream| stream.with_reliability(|r| r.take_backed_off()))
+            .unwrap_or_default()
+    }
+
     /// Collect retransmit descriptors for every reliable stream whose
     /// oldest unacked packet has exceeded its RTO. Drives the timeout
     /// backstop (STREAM_RETRANSMIT D-4) that recovers tail loss — the
     /// last packets dropped, with no later arrival to trigger a
     /// receiver NACK. Each call advances the per-packet retry clock, so
     /// a descriptor isn't re-emitted until another RTO elapses, and a
-    /// packet past `max_retries` is dropped from the window.
+    /// packet past `max_retries` is dropped from the window. See
+    /// [`Self::take_backed_off_resends`] for the resend that rides a
+    /// fresh packet instead.
     pub fn collect_timed_out_retransmits(&self) -> Vec<Arc<RetransmitDescriptor>> {
         let mut out = Vec::new();
         for entry in self.streams.iter() {
