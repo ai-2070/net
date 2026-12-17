@@ -1,7 +1,8 @@
 # Sensing Attestation Batching — Plan
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
-Written at `master` `05c59f127` (2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16.
+Written at `master` `05c59f127` (2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16; code references
+refreshed at `a49b58e3a` on 2026-12-17.
 
 Part of the post-quantum plan set — umbrella:
 [`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md). Siblings:
@@ -65,9 +66,9 @@ under Ed25519, and make it the gate for turning on hybrid attestations in
 - `CapabilityId` (`identity.rs:160`) has no explicit length cap. It is
   bounded only by the frame.
 - **There are exactly two signers and one verifier.**
-  `sign_attestation` is called from the emitter (`mesh.rs:30599`) and the
-  refusal path (`mesh.rs:43613`); `verify_attestation` only from intake
-  (`mesh.rs:43003`). The v0.48 additions below (org sensing leader,
+  `sign_attestation` is called from the emitter (`mesh.rs:30623`) and the
+  refusal path (`mesh.rs:43668`); `verify_attestation` only from intake
+  (`mesh.rs:43058`). The v0.48 additions below (org sensing leader,
   coalesced watch, granted SENSE) added none.
 
 **Origin emission** (`src/adapter/net/mesh.rs`)
@@ -87,7 +88,7 @@ under Ed25519, and make it the gate for turning on hybrid attestations in
   inserted into the `latest` cache inside the commit section (`:30616`)
   and, after the section, handed to the leader relay
   (`:30677-30703`), whose fan-out re-sends those identical signed bytes
-  (`dispatch_sensing_leader_deliveries`, `mesh.rs:7459`). That is a relay
+  (`dispatch_sensing_leader_deliveries`, `mesh.rs:7467`). That is a relay
   re-send, not a new signer (see "Delivery and intake").
 - **The commit section is one registry-wide mutex.** `begin_commit`
   (`evaluator.rs:710`) takes `acquire_commit()` (`evaluator.rs:499`), then
@@ -95,11 +96,11 @@ under Ed25519, and make it the gate for turning on hybrid attestations in
   under.
 - **A CI-relevant witness pins that signing happens under that guard:**
   `the_production_commit_section_is_held_across_signing_and_publication`
-  (`sdk/tests/sensing_provider.rs:641`, seam at `mesh.rs:30652-30669`).
+  (`sdk/tests/sensing_provider.rs:641`, seam at `mesh.rs:30676-30693`).
   Because the mutex is registry-wide, one guard can cover a whole batch
   without any lock-ordering problem. The frozen lock order inside the
   section is `commit_mu → sensing_local_projection_mu →
-  sensing_interest_table → sensing_observations` (comment at `:30633`),
+  sensing_interest_table → sensing_observations` (comment at `:30657`),
   which a batch commit keeps by taking `commit_mu` once, outermost.
 - **Schedules drift by stream.** `due_at = schedule_after(now, cadence)`
   (`emitter.rs:524`, `:154`). Streams registered at different moments stay
@@ -107,7 +108,7 @@ under Ed25519, and make it the gate for turning on hybrid attestations in
 - **Live streams are capped at 1024 per origin** (`MAX_LIVE_SENSING_STREAMS`,
   `emitter.rs:132`).
 - **Refusal beats are signed inline on the dispatch path**
-  (`send_sensing_refusal_beat`, `mesh.rs:43608-43615`). They are rare by
+  (`send_sensing_refusal_beat`, `mesh.rs:43663-43670`). They are rare by
   construction. The function returns the signed bytes so a co-located
   leader can forward the same refusal verbatim
   (`apply_sensing_leader_refusal`).
@@ -115,39 +116,39 @@ under Ed25519, and make it the gate for turning on hybrid attestations in
 **Delivery and intake**
 
 - **One datagram and one spawned task per (frame, target):**
-  `spawn_sensing_frame_send` (`mesh.rs:10468`), which builds the packet
-  (`build_sensing_frame_datagram`, `mesh.rs:8489`, one event per packet)
+  `spawn_sensing_frame_send` (`mesh.rs:10476`), which builds the packet
+  (`build_sensing_frame_datagram`, `mesh.rs:8497`, one event per packet)
   and spawns the send.
 - **The continuity flag rides the hop-authored stream id:** 0x0C03 means
   bearing, `SENSING_PROVISIONAL_STREAM = 0x0001_0C03` (`wire.rs:101`) means
-  provisional (`mesh.rs:35418-35439`); any other stream id is dropped as
+  provisional (`mesh.rs:35473-35494`); any other stream id is dropped as
   protocol-invalid. Every event in a packet shares that stream id.
-- **Intake path:** `handle_sensing_attestation_frame` (`mesh.rs:42945`,
-  pipeline doc at `:42900`) decodes the frame, drops unsolicited ones
+- **Intake path:** `handle_sensing_attestation_frame` (`mesh.rs:43000`,
+  pipeline doc at `:42955`) decodes the frame, drops unsolicited ones
   *before* verifying, looks up the origin's pinned `EntityId`, verifies
-  (`:43003`), then runs the audience and org-watch admission checks
-  (`org_watch_admits_signer`, `mesh.rs:44651`) and the seq gate.
+  (`:43058`), then runs the audience and org-watch admission checks
+  (`org_watch_admits_signer`, `mesh.rs:44706`) and the seq gate.
 - **Verification happens at every hop**, relays included.
 - **Relays never alter bytes.** They keep a latest-per-key cache
   (`latest: HashMap<ProviderInterestKey, ReadinessAttestation>`,
-  `mesh.rs:7675`), down-sample per downstream, and re-send the cached latest
+  `mesh.rs:7683`), down-sample per downstream, and re-send the cached latest
   on every registration as anti-entropy (SI §4.4, lines 672-710). **So a
   relay must be able to re-send one cached attestation on its own, later,
   without any re-signing.** Three sites re-encode from that cache today:
-  the per-downstream due flush in the sweep (`mesh.rs:37724`), the
+  the per-downstream due flush in the sweep (`mesh.rs:37779`), the
   warm-start re-send to a newly created downstream row
-  (`mesh.rs:42652`, on the provisional stream), and the leader fan-out
-  (`dispatch_sensing_leader_deliveries`, `mesh.rs:7459`, encode at `:7496`).
+  (`mesh.rs:42707`, on the provisional stream), and the leader fan-out
+  (`dispatch_sensing_leader_deliveries`, `mesh.rs:7467`, encode at `:7504`).
 - **The v0.48 org sensing leader is a relay, not a signer.**
-  `MeshNode::register_org_capability_interest` (`mesh.rs:21056`) registers a
+  `MeshNode::register_org_capability_interest` (`mesh.rs:21064`) registers a
   provider-free org interest with the scope's elected leader, which resolves
   providers against its own discovery, senses them and "fans the signed
   proofs back" (release notes). The leader role (`SensingLeader`,
   `behavior/sensing/rendezvous.rs`) is a `SensingRelay` plus candidate
   resolution: the provider remains the only signer, the leader verifies on
   intake like any hop, and its fan-out resolves the identical signed bytes
-  from `latest`, matched on (incarnation, seq) (doc at `mesh.rs:7451-7456`, match at
-  `:7475-7485`). The
+  from `latest`, matched on (incarnation, seq) (doc at `mesh.rs:7459-7464`, match at
+  `:7483-7493`). The
   coalesced watch (`SensingQuery::coalesced`, `sdk/src/sensing/consumer.rs:306`)
   rides that same leader. Granted cross-org sensing (the `SENSE` right) is
   an admission rule on the 0x0C02 registration (variant 5,
@@ -164,14 +165,14 @@ under Ed25519, and make it the gate for turning on hybrid attestations in
 allocated now. `0x0C04` is the scoped announcement
 (`behavior/broadcast.rs:44`); `0x0C05` and `0x0C06` are capability
 announcement *parts* and part *repair* (`SUBPROTOCOL_CAPABILITY_PART` /
-`SUBPROTOCOL_CAPABILITY_REPAIR`, `wire/src/cap_part/mod.rs:60`, `:63`),
+`SUBPROTOCOL_CAPABILITY_REPAIR`, `wire/src/cap_part/mod.rs:72`, `:75`),
 shipped on by default in v0.48 (PR #1615). This draft originally took
 `0x0C06`; that id is gone. **`0x0C07` is the next free id in the `0x0C`
 family, so this plan now takes `0x0C07`** (provisional stream
 `0x0001_0C07`). Verified free: it is absent from
 `CONTROL_SUBPROTOCOL_STREAM_IDS` (`mesh.rs:2174`, which already lists
 `0x0C00`–`0x0C06`), from `net/crates/net/docs/SUBPROTOCOLS.md` (which lists
-`0x0C00`, `0x0C05`, `0x0C06`, and still not `0x0C01`–`0x0C04`), from the leaf
+`0x0C00` and `0x0C04`–`0x0C06`, and still not `0x0C01`–`0x0C03`), from the leaf
 dispatch table, and from the tree. A new id must also join
 `CONTROL_SUBPROTOCOL_STREAM_IDS`, `SUBPROTOCOLS.md`, and the leaf's "must NOT
 have a leaf arm" list.
@@ -212,8 +213,8 @@ relaxes "verified on arrival" there. This plan does not redesign parts.
   (`ci.yml:694`), at `ci.yml:700-701` (values unchanged since 2026-12-04):
   - `GATE_MIN=61` (`sensing::org_gate::tests`)
   - `MESH_MIN=75` (`mesh::sensing_authority_witness_tests`)
-- The `Sensing` step pins 16 integration binaries (`ci.yml:1779-1798`;
-  header comment from `:1766`; same 16 as at `05c59f127`). Many further `Sensing — …` steps
+- The `Sensing` step pins 16 integration binaries (`ci.yml:1819-1838`;
+  header comment from `:1806`; same 16 as at `05c59f127`). Many further `Sensing — …` steps
   (org lease wire, exact projection/composition, coalesced consumer watch,
   …) exist beside it.
 - These run with `retries = 0` (`.config/nextest.toml:111-113`, rationale
@@ -404,7 +405,7 @@ MAX_LIVE_SENSING_STREAMS`, path length equal to ⌈log₂ leaf_count⌉.
 
 - **Split `handle_sensing_attestation_frame` into two parts:**
   - *authenticate:* the single or batch verify;
-  - *admit:* everything after the verify at `mesh.rs:43003` — audience and
+  - *admit:* everything after the verify at `mesh.rs:43058` — audience and
     org-watch checks, tagged-field validation, seq gate, epoch, refusal
     reaction, store.
 - **Both wire forms feed the same admit step.** No org or authority check is
@@ -489,7 +490,7 @@ as `net.stream.fragment_reassembly@1`.
     v0.48);
   - the deadline and alignment defaults.
 - Add the 0x0C07 row to `net/crates/net/docs/SUBPROTOCOLS.md` (there is no
-  root `docs/SUBPROTOCOLS.md`). That table still lacks `0x0C01`–`0x0C04`;
+  root `docs/SUBPROTOCOLS.md`). That table still lacks `0x0C01`–`0x0C03`;
   adding them in the same edit is cheap and keeps the `0x0C` block readable.
 
 **SB2 — wire layer (`sensing::batch`, pure, no I/O)**
@@ -523,7 +524,7 @@ as `net.stream.fragment_reassembly@1`.
 **SB4 — intake and relay**
 
 - Split authenticate/admit, the 0x0C07 dispatch arm (beside the 0x0C03 arm,
-  `mesh.rs:35407`, with the same dark-plane and bearing/provisional
+  `mesh.rs:35462`, with the same dark-plane and bearing/provisional
   stream-id handling), the verified-root cache, leaf+root relay cache across
   all four re-send sites (§3.4), tag-gated forwarding and counters.
 - New witnesses in `mesh::sensing_authority_witness_tests`:
@@ -539,7 +540,7 @@ as `net.stream.fragment_reassembly@1`.
 - Add 0x0C07 to `CONTROL_SUBPROTOCOL_STREAM_IDS` (`mesh.rs:2174`) and to the
   leaf's "must NOT have a leaf arm" list (`leaf/src/dispatch.rs:361`). Like
   0x0C02/0x0C03, it stays out of the receive-side accounting list
-  (`accounts_inbound_subprotocol`, `mesh.rs:36679`): sensing frames are
+  (`accounts_inbound_subprotocol`, `mesh.rs:36734`): sensing frames are
   unacked soft state.
 
 **SB5 — integration and CI**

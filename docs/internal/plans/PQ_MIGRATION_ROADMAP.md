@@ -75,8 +75,9 @@ The symmetric primitives (ChaCha20-Poly1305, BLAKE2s, BLAKE3) need no change.
    ships.
 4. **Documentation drift**, minor:
    - `net/crates/net/docs/SUBPROTOCOLS.md` (there is no root
-     `docs/SUBPROTOCOLS.md`) now lists `0x0C00`, `0x0C05` and `0x0C06`, but
-     still not `0x0C01`–`0x0C04`. It also omits `0x0B01`–`0x0B03` (stream
+     `docs/SUBPROTOCOLS.md`) now lists `0x0C00` and `0x0C04`–`0x0C06`
+     (`0x0C04` since capability-parts slice 11, #1619), but still not
+     `0x0C01`–`0x0C03`. It also omits `0x0B01`–`0x0B03` (stream
      NACK / reset / ACK, `wire/src/stream_window.rs:32-44`), which the leaf
      dispatches (`leaf/src/dispatch.rs:73-77`) and which are not in
      `CONTROL_SUBPROTOCOL_STREAM_IDS` either. Whether that last absence matters

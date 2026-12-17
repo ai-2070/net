@@ -2,7 +2,8 @@
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
 Each phase opens only on its own sign-off. Written at `master` `05c59f127`
-(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16.
+(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16; code references
+refreshed at `a49b58e3a` on 2026-12-17.
 
 This plan moves Net's signed formats from Ed25519 alone to a **composite**
 signature: Ed25519 plus ML-DSA-65, where both must verify.
@@ -54,7 +55,7 @@ exists for that reason.
   `NOISE_STATIC_KEY_CONTEXT = "net-noise-static-key-v1"` (`mesh.rs:3493`),
   `NoiseStaticKey::derive_from_identity` (`mesh.rs:3525-3527`), pinned by a
   golden vector (`a_derived_noise_key_follows_the_identity_seed`,
-  `mesh.rs:63417`). "No second secret to store" is an established pattern here.
+  `mesh.rs:63525`). "No second secret to store" is an established pattern here.
 - **Browser leaf.** The leaf has its own Ed25519 helpers
   (`leaf/src/identity.rs:191` `sign -> [u8; 64]`, `:203`
   `verify_entity_signature`) and its own `ed25519-dalek` dependency
@@ -73,7 +74,7 @@ Composite size, as an estimate: 64 B Ed25519 + 3309 B ML-DSA-65 + 1 B
 |---|---|---|---|---|
 | `OrgCallProof` header | `MAX_ORG_CALL_PROOF_BYTES = 1024` (`behavior/org_call.rs:156`) | cert 156 B + grant 185 B (+ grant 318 B) + call signature | ~10 KB same-org, ~14 KB cross-org | [`ORG_CALL_CREDENTIAL_CACHE_PLAN.md`](ORG_CALL_CREDENTIAL_CACHE_PLAN.md) |
 | Sensing frame (0x0C03) | `MAX_SENSING_FRAME_BYTES = 4096` (`behavior/sensing/wire.rs:107`) | one 64 B signature per attestation | 3.4 KB signature alone, per attestation | [`SENSING_ATTESTATION_BATCHING_PLAN.md`](SENSING_ATTESTATION_BATCHING_PLAN.md) |
-| Capability **part** (`0x0C05`, format `0x01`; new in 0.48, on by default) | one part ≤ `MAX_PART_BYTES` = 1,144 B (1,232-byte datagram; `wire/src/cap_part/mod.rs:68-72`); fixed overhead 121 B = 57 B header + 64 B signature (`:84-94`) | one 64 B Ed25519 signature per part over `"net.cap.part.v1" ‖ part[1..end−64]` (`:105-107`); the `owner_cert` travels inside the `NODE` entry | a ~3,373 B composite signature is larger than a whole part: **size-blocked at the part level**, however the entries are packed | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) (format-`0x02` parts, CA1–CA4; part size vs signed per-revision root is its decision CA-D1) |
+| Capability **part** (`0x0C05`, format `0x01`; new in 0.48, on by default) | one part ≤ `MAX_PART_BYTES` = 1,144 B (1,232-byte datagram; `wire/src/cap_part/mod.rs:80-84`); fixed overhead 121 B = 57 B header + 64 B signature (`:96-106`) | one 64 B Ed25519 signature per part over `"net.cap.part.v1" ‖ part[1..end−64]` (`:117-119`); the `owner_cert` travels inside the `NODE` entry | a ~3,373 B composite signature is larger than a whole part: **size-blocked at the part level**, however the entries are packed | [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md) (format-`0x02` parts, CA1–CA4; part size vs signed per-revision root is its decision CA-D1) |
 | Legacy `CapabilityAnnouncement` (JSON, hex) + `owner_cert` on `0x0C00` | one packet, `MAX_PACKET_SIZE = 8192` (`wire/src/protocol.rs:33`); still sent while a set fits one packet; an oversize set is refused with a typed `AnnounceRefusal` (`src/error.rs:93`) with parts off, sent as parts with parts on | ~0.2 KB of signatures | ~13 KB as hex (2 signatures): **can never carry a composite signature** | not migrated: slice 10 removes `0x0C00` (next breaking release), and that removal is a prerequisite of HS6 for announcements (see HS6) |
 | `ScopedCapabilityAnnouncement` (`0x0C04`) | `MAX_SCOPED_ANN_ENCODED_BYTES = MAX_PACKET_SIZE − reserve` (`behavior/org_scoped_ann.rs:79`) | embedded cert 156 B + own signature | ~6.9 KB of signature material before the ciphertext | same as above (org-scoped parts, "slice 11", are not done) |
 | Sensing interest frame (`0x0C02`): `OrgCapabilityRegistration`, `OrgProviderRegistration`, `GrantedProviderRegistration` (`behavior/sensing/frames.rs:165`, `:205`, `:247`) | `MAX_SENSING_FRAME_BYTES = 4096`, both sensing subprotocols (`behavior/sensing/wire.rs:107`); inline constraints up to 1 KiB of it | org variants embed the registering hop's `OrgMembershipCert` (156 B); the granted (SENSE) variant adds the `OrgDispatcherGrant` and `OrgCapabilityGrant`: 659 B of credentials | ~3.5 KB per org variant; ~10.6 KB for the granted variant | **no sibling plan covers it** (decision HD10). Missed at `05c59f127`, where the variants already existed; 0.48 made them user-facing (org sensing leader, SENSE grants) |
@@ -105,7 +106,7 @@ format version, not a resized field:
 - five subnet credential codecs at `WIRE_SIZE = SIGNED_PAYLOAD_SIZE + 64`
   (`subnet/auth.rs:357`, `:578`, `:764`, `:923`, `:1830`)
 - capability part format `0x01`: `PART_SIGNATURE_SIZE = 64`, the last 64
-  bytes of every part (`wire/src/cap_part/mod.rs:90`). The part carries a
+  bytes of every part (`wire/src/cap_part/mod.rs:102`). The part carries a
   signed `format` byte, so format `0x02` is the new version (CA plan).
 - blind-relay `REGISTER_LEN = 1 + 32 + 16 + 64`
   (`traversal/blind_relay.rs:126`)
@@ -131,9 +132,9 @@ their v2 forms need new caps:
   runs on every call (3 checks same-org, 4 cross-org, uncached). Call-binding
   checks are at `:770`, `:782`.
 - **Sensing.** `sign_attestation` (`behavior/sensing/wire.rs:456`, called at
-  `mesh.rs:30599`) runs once per beat (50 ms floor per stream); refusal beats
-  sign at `mesh.rs:43613`. `verify_attestation` (`sensing/wire.rs:505`,
-  called at `mesh.rs:43003`) runs per received attestation.
+  `mesh.rs:30623`) runs once per beat (50 ms floor per stream); refusal beats
+  sign at `mesh.rs:43668`. `verify_attestation` (`sensing/wire.rs:505`,
+  called at `mesh.rs:43058`) runs per received attestation.
 - **Capability parts.** Every part is verified on arrival, one Ed25519 verify
   per part, and an origin re-signs the parts of each new revision.
 
@@ -398,7 +399,7 @@ merged. Each later wave also requires the relevant sibling plan.
   - malleated ML-DSA is rejected;
   - a wrong `SigAlg` is rejected.
 - wasm: add `composite_signature_round_trip_runs_on_wasm` to the `wasm-wire`
-  job's executed-test list (the `for t in …` loop, `ci.yml:7201`) and the
+  job's executed-test list (the `for t in …` loop, `ci.yml:7241`) and the
   leaf suite.
 
 **HS2 — keys reach verifiers** *(work owned by [`PQ_IDENTITY_PLAN.md`](PQ_IDENTITY_PLAN.md))*
@@ -493,7 +494,7 @@ commit, with its semantics unchanged.
   `tests/cross_lang_wire/capability_part_*.json` belong to the CA plan (CA1).
   Bump the per-language roster counts in `ci.yml` in the same commit as the
   vectors (for example the streaming-opening authority's `== 130 rows` pin,
-  `ci.yml:3375`).
+  `ci.yml:3415`).
 
 **HS6 — end dual-accept (the actual security milestone)**
 

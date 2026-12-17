@@ -2,7 +2,8 @@
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
 Each phase opens only on its own sign-off. Written at `master` `05c59f127`
-(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16.
+(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16; code references
+refreshed at `a49b58e3a` on 2026-12-17.
 
 Part of the post-quantum plan set; the umbrella is
 [`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md). Siblings:
@@ -82,7 +83,7 @@ The verifiers funnel through those six sites:
   (`adapters/mcp/src/wrap/delegation.rs:303`).
 - **Capability parts** (new since this plan was written; v0.48, #1615) verify
   through the same funnel: the core checks each part with
-  `EntityId::verify_bytes` (`capability_parts.rs:1801-1803`), the leaf with
+  `EntityId::verify_bytes` (`capability_parts.rs:2300-2302`), the leaf with
   `verify_entity_signature` (`leaf/src/cap_parts.rs:196`). The whole-set
   `0x0C00` announcement still verifies through `CapabilityAnnouncement::verify`
   → `EntityId::verify` (`behavior/capability.rs:2956`).
@@ -104,26 +105,26 @@ There are no Ed25519→X25519 conversions anywhere (`to_montgomery` has no hits)
   - The whole-set announcement intake rejects
     `ann.entity_id.node_id() != ann.node_id` because "a signed announcement
     could claim any `node_id`, poisoning the capability index"
-    (`mesh.rs:47064-47079`).
+    (`mesh.rs:47124-47139`).
   - **Capability parts carry no `node_id` at all** (v0.48). The part header's
     signed 32-byte `entity_id` (offset 3, `wire/src/cap_part/header.rs:8`,
     `:44`) is the only identity on the wire; the receiver derives the origin
     as `EntityId::from_bytes(header.entity_id).node_id()`
-    (`capability_parts.rs:1765-1768`) and refuses a direct part
+    (`capability_parts.rs:2264-2267`) and refuses a direct part
     (`hop_count == 0`) whose derived origin is not the session peer
-    (`:1776`). The leaf does the same through `node_id_for_entity`
+    (`:2275`). The leaf does the same through `node_id_for_entity`
     (`leaf/src/identity.rs:119`).
-  - ANCHOR-03 (`enrollment_grant_device`, `mesh.rs:45859`) refuses an
+  - ANCHOR-03 (`enrollment_grant_device`, `mesh.rs:45919`) refuses an
     enrollment grant whose subject's `node_id()` is not the session's
-    (`:45871`), and a direct part from a grant-admitted session must name
-    the granted device's 32-byte id (`capability_parts.rs:1788`).
+    (`:45931`), and a direct part from a grant-admitted session must name
+    the granted device's 32-byte id (`capability_parts.rs:2287`).
   - Both announcement forms take the same TOFU pin, `from_node → EntityId` in
-    `peer_entity_ids` (field `mesh.rs:15379`), through one function,
-    `pin_announced_entity` (`mesh.rs:47174`, insert `:47202`), called from the
-    whole-set path (`:47108`) and the part path (`capability_parts.rs:1814`).
+    `peer_entity_ids` (field `mesh.rs:15387`), through one function,
+    `pin_announced_entity` (`mesh.rs:47234`, insert `:47262`), called from the
+    whole-set path (`:47168`) and the part path (`capability_parts.rs:2313`).
     A forwarded statement of either form instead installs a route through
-    `install_announced_route` (`mesh.rs:47262`; called at `:47156` and
-    `capability_parts.rs:1818`). The pin deliberately does **not** establish
+    `install_announced_route` (`mesh.rs:47322`; called at `:47216` and
+    `capability_parts.rs:2317`). The pin deliberately does **not** establish
     identity readiness for token admission; only the identity proof and
     verified subnet admission do (comment in `pin_announced_entity`;
     `net/crates/net/docs/IDENTITY.md` "Readiness versus pinning").
@@ -131,7 +132,7 @@ There are no Ed25519→X25519 conversions anywhere (`to_montgomery` has no hits)
   public key: `blake3::derive_key("net-noise-static-key-v1", seed)`
   (`NOISE_STATIC_KEY_CONTEXT` `mesh.rs:3493`; `derive_from_identity`
   `:3525-3528`). `MeshNode::new` applies it only when `configured_identity`
-  is set and no explicit `static_key` is given (`mesh.rs:15677-15694`).
+  is set and no explicit `static_key` is given (`mesh.rs:15685-15702`).
 - **The leaf's Noise static is not derived.** The leaf holds an independent
   random X25519 scalar beside the entity scalar (`IdentitySecrets`,
   `leaf/src/identity.rs:308-311`; `from_hex` draws a fresh one when the host
@@ -202,12 +203,12 @@ There are no Ed25519→X25519 conversions anywhere (`to_montgomery` has no hits)
   per-session challenge/response that pins `node_id → EntityId`. It carries
   only the 32-byte subject. **It runs lazily**, not at session setup: a
   subject proves itself to a publisher before presenting a credential
-  (`prepare_identity_for_credential`, `mesh.rs:39829`;
-  `prove_identity_to`, `:39681`). **The leaf has no `0x0A01` arm** at all
+  (`prepare_identity_for_credential`, `mesh.rs:39884`;
+  `prove_identity_to`, `:39736`). **The leaf has no `0x0A01` arm** at all
   (`leaf/src/dispatch.rs`, `Subprotocol::from_wire` `:95`).
 - **Signed direct capability statements:** whole-set `0x0C00` announcements
   and, since v0.48, `0x0C05` parts with `hop_count == 0`, both pinned through
-  `pin_announced_entity` (`mesh.rs:47174`; see 0.3). These normally arrive
+  `pin_announced_entity` (`mesh.rs:47234`; see 0.3). These normally arrive
   before any identity proof runs.
 - **Enrollment bundles, invites, org certs and grants.** These carry 32-byte
   ids only (the ANCHOR-03 grant binding in 0.3 compares 32-byte ids).
@@ -400,7 +401,7 @@ signature. About 5.5 KB in total, inside `MAX_PAYLOAD_SIZE` (8108 B,
   (`Want`, `0x0C06`). So, as the announcement plan's "Identity" note states, a
   part whose origin key is not held is dropped without being charged to the
   per-session verification budget (today `parts.admit` charges the budget
-  before verification, `capability_parts.rs:1798`, so the key check must come
+  before verification, `capability_parts.rs:2297`, so the key check must come
   first), the key is fetched, and the part is recovered by `Want` once the
   key arrives. The queue above is for objects with no repair path (tokens,
   org certs and grants, signed envelopes).
@@ -487,7 +488,7 @@ IdentitySuccession v1 = domain "net-identity-succession-v1"
 identity cannot sign either announcement form that exists on master: the
 whole-set `0x0C00` carries a fixed 64-byte `Signature64`
 (`behavior/capability.rs:2418`), and a format-`0x01` part ends in a 64-byte
-Ed25519 signature (`PART_SIGNATURE_SIZE`, `wire/src/cap_part/mod.rs:90`). It
+Ed25519 signature (`PART_SIGNATURE_SIZE`, `wire/src/cap_part/mod.rs:102`). It
 can announce only through **format-`0x02` parts** on `0x0C05` (signed
 `sig_alg`, domain `net.cap.part.v2`, variable-length signature;
 [`CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md`](CAPABILITY_ANNOUNCEMENT_BINARY_ENCODING_PLAN.md)
@@ -562,9 +563,9 @@ switch.
 - Pending-verification queue with timeout, for objects with no repair path.
   Capability parts instead drop-and-`Want` on `KeyUnavailable` (1.5), with
   the key check moved ahead of the verification-budget charge in
-  `handle_capability_part` (`capability_parts.rs:1731`) and the same split in
+  `handle_capability_part` (`capability_parts.rs:2230`) and the same split in
   the leaf (`verify_decoded`, `leaf/src/cap_parts.rs:194`, called from
-  `leaf/src/node.rs:3604` behind the leaf's own token-bucket budget).
+  `leaf/src/node.rs:3623` behind the leaf's own token-bucket budget).
 - Format-`0x02` part receive and verify (announcement plan CA2 core, CA3 leaf)
   ships in this release too (1.9).
 - `KeyRecord` carriage in enrollment bundles, the browser bootstrap credential
@@ -615,8 +616,8 @@ switch.
   - `KeyStore` poisoning refused;
   - `KeyUnavailable` vs `InvalidSignature`.
 - **Leaf mirrors** under the leaf floors (`leaf-wasm` job: the native-surface
-  floor of 531, `ci.yml:7807`; the per-suite wasm floors, `wasm_leaf` 16,
-  `ci.yml:7950`; the wasm lib floor of 13, `ci.yml:7991`). Raise them in the
+  floor of 534, `ci.yml:7850`; the per-suite wasm floors, `wasm_leaf` 16,
+  `ci.yml:7994`; the wasm lib floor of 13, `ci.yml:8035`). Raise them in the
   same commit as the new tests.
 - **New integration file `tests/identity_composite.rs`,** pinned in `ci.yml`
   (the `integration-guard` job, `ci.yml:1111`, requires it). Scenarios:
@@ -630,7 +631,7 @@ switch.
   - `CompositeRequired` refuses legacy.
 - **wasm pinned witness:** fingerprint vector parity, named in the
   `wasm_leaf` witness check (`python3 "$CHECK" --label wasm_leaf --mode fn`,
-  `ci.yml:7935-7936`).
+  `ci.yml:7979-7980`).
 - **Native Ed25519 verifiers in the payments golden-vector tests**
   (Go/TS/Python) stay legacy-only. Their vectors are legacy and remain valid.
 

@@ -2,7 +2,8 @@
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
 Each phase opens only on its own sign-off. Written at `master` `05c59f127`
-(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16.
+(2026-12-04); re-read and updated at `b26285528` (v0.48.0) on 2026-12-16; code references
+refreshed at `a49b58e3a` on 2026-12-17.
 
 Part of the post-quantum plan set; see [`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md).
 This plan resolves decision **D8** of
@@ -240,11 +241,11 @@ and is unaffected. Its `retries = 0` nextest override
   the exported `NOISE_PROTOCOL` and a test-local copy of the private `PROLOGUE`
   (`:478`). A v2 variant needs its own copy of the v2 prologue.
 - `sdk/tests/enrollment_relay.rs` covers the splice path.
-- SDK tests are auto-discovered by the "Rust SDK tests" job (`ci.yml:2640`, run
-  step `:2750`, nextest invocation `:2763-2766`). **None of the redeem tests is
+- SDK tests are auto-discovered by the "Rust SDK tests" job (`ci.yml:2680`, run
+  step `:2790`, nextest invocation `:2803-2806`). **None of the redeem tests is
   pinned by name** (still true at `b26285528`).
 - CLI crash test: `cargo test -p net-cli --features fixtures --test
-  enrollment_crash` (`ci.yml:6682`, step `:6679`; three witnesses pinned by
+  enrollment_crash` (`ci.yml:6722`, step `:6719`; three witnesses pinned by
   name by `grep`).
 
 ---
@@ -474,7 +475,7 @@ under "Not in this plan".
    both sides. It must check that a wrong psk fails at msg2 and an unset psk
    fails with `MissingPsk`. If the spike fails, switch to E-2 (decision EQ-D1).
 2. **Confirm the ML-KEM crate** from Part A's D1 builds in `net-mesh-sdk`
-   under its CI feature set (`ci.yml:2764`).
+   under its CI feature set (`ci.yml:2804`).
 3. **Bundle audit.** For each credential type in the bundle (subnet credential
    set, org membership cert, `TokenChain`), confirm it is subject-bound, so
    disclosure leaks metadata, not authority. Record the result in this plan.
@@ -531,10 +532,10 @@ under "Not in this plan".
   nothing.
 - **Pin by name in the "Rust SDK tests" job**, using the existing
   JUnit-artifact pattern: the SDK sweep preserves its result set as
-  `$RUNNER_TEMP/sdk-suite-junit.xml` (`ci.yml:2750-2777`), and each witness
+  `$RUNNER_TEMP/sdk-suite-junit.xml` (`ci.yml:2790-2817`), and each witness
   step runs `.github/scripts/check-witness-results.py --junit … --suite …
   --min …` with the names (e.g. "Witness floor — org_streaming",
-  `ci.yml:2789-2810`). Add an `enrollment_redeem` step with a floor. There
+  `ci.yml:2829-2850`). Add an `enrollment_redeem` step with a floor. There
   are no redeem pins today:
   - the tampered-`ct` test;
   - the `accept_classical = false` test;

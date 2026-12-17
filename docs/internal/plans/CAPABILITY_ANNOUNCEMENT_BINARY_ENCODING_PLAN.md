@@ -2,7 +2,8 @@
 
 **Status: DRAFT FOR REVIEW (2026-12-04).** Nothing here is authorized for build.
 Each phase opens only on its own sign-off. Written at `master` `05c59f127`
-(2026-12-04); re-read and **reworked** at `b26285528` (v0.48.0) on 2026-12-16.
+(2026-12-04); re-read and **reworked** at `b26285528` (v0.48.0) on 2026-12-16; code references
+refreshed at `a49b58e3a` on 2026-12-17.
 
 Part of the post-quantum plan set; the umbrella is
 [`PQ_MIGRATION_ROADMAP.md`](PQ_MIGRATION_ROADMAP.md). This plan implements the
@@ -52,20 +53,20 @@ Paths are relative to `net/crates/net/`. `mesh.rs` is
   string and no algorithm field. A forwarder re-serializes it. It is capped at
   `MAX_ANNOUNCEMENT_WIRE_BYTES` = `MAX_EVENT_SIZE − 16` = 8,088 B
   (`capability.rs:2617-2629`). In v0.48 a node still sends it beside the parts
-  while the set fits one packet (`check_announcement_fits`, `mesh.rs:51503`),
+  while the set fits one packet (`check_announcement_fits`, `mesh.rs:51563`),
   and still accepts it, except from an origin whose parts it has verified
   (decision 11 of the parts design). **Slice 10** of the parts design removes
   `0x0C00` emission and ingest in the next breaking release.
 - **Capability parts `0x0C05` / repair `0x0C06`.** The codec is
   `net_wire::cap_part` (`wire/src/cap_part/`), shared by the core and the leaf.
   A part is at most `MAX_PART_BYTES` = 1,144 B, in a datagram of at most
-  `MAX_PART_DATAGRAM` = 1,232 B (`wire/src/cap_part/mod.rs:68-72`), with a
+  `MAX_PART_DATAGRAM` = 1,232 B (`wire/src/cap_part/mod.rs:80-84`), with a
   57-byte header and a 64-byte Ed25519 signature (`PART_OVERHEAD` = 121 B,
-  `:84-94`). The signature is over
-  `"net.cap.part.v1" ‖ part[1 .. end−64]` (`PART_SIGNING_DOMAIN`, `:107`):
+  `:96-106`). The signature is over
+  `"net.cap.part.v1" ‖ part[1 .. end−64]` (`PART_SIGNING_DOMAIN`, `:119`):
   every byte but `hop_count` (offset 0, bumped by forwarders) and the
   signature. The header's `format` byte (offset 1) is signed and is
-  `PART_FORMAT_V1` = `0x01` (`:75`); a decoder refuses any other format
+  `PART_FORMAT_V1` = `0x01` (`:87`); a decoder refuses any other format
   (`PartError::UnknownFormat`) and any part over 1,144 B
   (`PartError::PartTooLarge`). The 32-byte `entity_id` in the header is the
   origin's Ed25519 key, and the origin's node id is derived from it. Repair
@@ -84,7 +85,7 @@ Paths are relative to `net/crates/net/`. `mesh.rs` is
 | A refresh with unchanged content costs one small packet (the draft's CA5) | **Done**: a refresh part is 121 B (decision 4 of the parts design). |
 | Don't re-verify an unchanged owner certificate on every refresh | **Done in effect**: the cert rides in the origin's `node` entry, and a refresh part carries no entries, so a keep-alive neither resends nor re-verifies it. |
 | A binary codec in `net-mesh-wire`, shared by core and leaf | **Done for the envelope**: the part header and entry-record framing are binary (`wire/src/cap_part/{header,record}.rs`); the leaf decodes and verifies with the same code (`leaf/src/cap_parts.rs:186-199`). **Entry bodies stay canonical JSON** by the parts design's choice ("Not in scope: a compact codec for entry bodies"). |
-| A versioned domain tag and a signed `sig_alg` | **Half done.** Parts have a domain string (`net.cap.part.v1`) and a signed `format` byte, but no algorithm field, and the signature is a fixed 64 bytes everywhere: `PART_SIGNATURE_SIZE` (`mod.rs:90`), the emitter's `Signer = &dyn Fn(&[u8]) -> [u8; 64]` (`wire/src/cap_part/emit.rs:159`), `Part::signature() -> [u8; 64]` (`header.rs:264`), and the verifiers `EntityId::verify_bytes(&[u8], &[u8; 64])` (core, `capability_parts.rs:1801-1803`, in `handle_capability_part` at `:1731`) and `verify_entity_signature` (leaf, `leaf/src/cap_parts.rs:196`). **This is CA1–CA3.** |
+| A versioned domain tag and a signed `sig_alg` | **Half done.** Parts have a domain string (`net.cap.part.v1`) and a signed `format` byte, but no algorithm field, and the signature is a fixed 64 bytes everywhere: `PART_SIGNATURE_SIZE` (`mod.rs:102`), the emitter's `Signer = &dyn Fn(&[u8]) -> [u8; 64]` (`wire/src/cap_part/emit.rs:183`), `Part::signature() -> [u8; 64]` (`header.rs:264`), and the verifiers `EntityId::verify_bytes(&[u8], &[u8; 64])` (core, `capability_parts.rs:2300-2302`, in `handle_capability_part` at `:2230`) and `verify_entity_signature` (leaf, `leaf/src/cap_parts.rs:196`). **This is CA1–CA3.** |
 | Fit a post-quantum signature | **Not possible in today's part size.** See F3. **This is CA-D1.** |
 
 **F3 — A composite signature does not fit a part.**
@@ -107,7 +108,7 @@ ML-DSA).** The parts soak
 "Signing, verification and the union rebuild") measured 26–69 µs per part to
 build and sign and ~35 µs per part to verify, so the 2,000 verifications per
 second per session budget (`PART_VERIFY_BUDGET_PER_SEC`,
-`capability_parts.rs:81`) costs at most ~7 % of a core. The embedded leaf's
+`capability_parts.rs:87`) costs at most ~7 % of a core. The embedded leaf's
 budget is 64 verifications per second, unmeasured on hardware. ML-DSA-65
 verification is several times Ed25519's and signing more so (estimates; the
 signatures plan's HS0 measures them), so a per-part composite signature
@@ -122,7 +123,7 @@ changes both budgets.
   `src/adapter/net/behavior/capability_entry.rs:897`), which writes one file
   per signed part.
 - **Consumers:** the core's `handle_capability_part` / `handle_capability_repair`
-  (`capability_parts.rs:1731`, `:1859`), the leaf's `cap_parts` module, and
+  (`capability_parts.rs:2230`, `:2367`), the leaf's `cap_parts` module, and
   the shared sans-IO receiver `CapPartReceiver`.
 - **No SDK or binding parses part bytes.** They receive capability snapshots
   (with v0.48's `complete` flag) and fold query results, so the external APIs
