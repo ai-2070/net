@@ -2460,7 +2460,13 @@ impl MeshNode {
         // A newer era from a peer this node keeps attached: its process
         // may have been replaced, so check the session it holds with it.
         if ingest.era_advanced {
-            ctx.redial.cue(origin);
+            // Read the id out first: the cue must not run under a peers
+            // shard guard. With no session there is nothing to doubt, and
+            // the supervisor already dials a kept peer that has none.
+            let held = ctx.peers.get(&origin).map(|p| p.session.session_id());
+            if let Some(session_id) = held {
+                ctx.redial.cue(origin, session_id);
+            }
         }
         // Unexpired copies for the peers that wanted them (review after
         // v0.48), one send task per peer.

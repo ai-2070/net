@@ -472,6 +472,28 @@ call):
 - Units in `redial::tests` (5): the backoff bounds, a store round trip, a
   damaged store line, kept versus recorded, and cues.
 
+**Follow-up (2026-12-17), two retry defects found after the merge:**
+- **A cue was forgotten after one redial.** For a session across a relay the era
+  cue is the only sign of a dead peer. A redial that failed, or a cue that
+  arrived while the peer was busy or backing off, left the dead session
+  standing for good. A cue now names the session it doubts and counts until
+  that session is replaced or answers a probe. Witness:
+  `a_cued_session_is_redialed_until_it_is_replaced` (never → 962 ms after the
+  heal).
+- **The backoff was rounded up to the supervisor's tick** (half a heartbeat,
+  2.5 s at defaults). The supervisor now sleeps until the earliest backoff
+  ends. Witness: `a_failed_redial_is_retried_when_its_backoff_ends`
+  (1.07 s → 158 ms).
+
+**Open: a peer attached by a single-hop routed handshake stops being reachable
+through its neighbour after 3 × `session_timeout` (90 s at defaults).** Every
+redial attaches this way. The neighbour installs an ordinary route for the peer,
+and nothing refreshes it: `refresh_authenticated_adjacency` touches only
+protected routes, and the peer's pingwaves are dropped because its address is
+not in `addr_to_node`. Calls between the two keep working; traffic relayed to
+the peer is dropped at the route lookup. Measured at 1/50 timers with no outage:
+relayed calls worked at 1.59 s and failed from 2.2 s on.
+
 ### Slice 3: restart proof — done (2026-12-17)
 
 Design 1. The incarnation, the proof, and replacement on a strictly newer
