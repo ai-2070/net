@@ -1519,6 +1519,7 @@ mod mesh_bindings {
             enable_sensing=None,
             sensing_incarnation_path=None,
             capability_parts=None,
+            peer_store=None,
         ))]
         #[allow(clippy::too_many_arguments)]
         fn new(
@@ -1597,6 +1598,7 @@ mod mesh_bindings {
             // transition release; False restores the one-packet
             // announcement).
             capability_parts: Option<bool>,
+            peer_store: Option<String>,
         ) -> PyResult<Self> {
             let addr: std::net::SocketAddr = bind_addr
                 .parse()
@@ -1611,6 +1613,9 @@ mod mesh_bindings {
             psk_arr.copy_from_slice(&psk_bytes);
 
             let mut config = MeshNodeConfig::new(addr, psk_arr);
+            if let Some(path) = peer_store {
+                config = config.with_peer_store(path);
+            }
             if let Some(ms) = heartbeat_interval_ms {
                 config = config.with_heartbeat_interval(Duration::from_millis(ms));
             }
@@ -2411,6 +2416,46 @@ mod mesh_bindings {
             node.router()
                 .add_route(dest_node_id, net::adapter::net::PeerAddr::Udp(addr));
             Ok(())
+        }
+
+        /// Keep `peer_node_id` attached: redial it whenever its session is
+        /// missing, goes quiet, is suspected, its process was replaced, or
+        /// its address moved. Uses the session this node last opened to it;
+        /// `False` when this node never dialed it (see `keep_attached_via`).
+        fn keep_attached(&self, peer_node_id: u64) -> PyResult<bool> {
+            Ok(self.get_node()?.keep_attached(peer_node_id))
+        }
+
+        /// `keep_attached`, dialing the peer at `via` (the peer itself or a
+        /// relay toward it) with its hex-encoded Noise public key.
+        fn keep_attached_via(
+            &self,
+            peer_node_id: u64,
+            via: &str,
+            peer_public_key: &str,
+        ) -> PyResult<()> {
+            let addr: std::net::SocketAddr = via
+                .parse()
+                .map_err(|e| PyValueError::new_err(format!("invalid address: {}", e)))?;
+            let bytes = hex::decode(peer_public_key)
+                .map_err(|e| PyValueError::new_err(format!("invalid hex: {}", e)))?;
+            let pubkey: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| PyValueError::new_err("public key must be 32 bytes"))?;
+            self.get_node()?
+                .keep_attached_via(peer_node_id, addr, pubkey);
+            Ok(())
+        }
+
+        /// Stop keeping `peer_node_id` attached; its session stays.
+        /// Returns whether it was kept.
+        fn release_attached(&self, peer_node_id: u64) -> PyResult<bool> {
+            Ok(self.get_node()?.release_attached(peer_node_id))
+        }
+
+        /// The peers this node keeps attached, ascending.
+        fn attached_peers(&self) -> PyResult<Vec<u64>> {
+            Ok(self.get_node()?.attached_peers())
         }
 
         /// Number of connected peers.

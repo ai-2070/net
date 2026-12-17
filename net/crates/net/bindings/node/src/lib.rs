@@ -1354,6 +1354,13 @@ mod mesh_bindings {
         /// Default: 60_000. Shorter values make TTL-driven eviction
         /// more responsive at the cost of extra CPU.
         pub capability_gc_interval_ms: Option<u32>,
+        /// Record the peers this node dials in this file, keep them
+        /// attached, and redial them when a node starts on the same file
+        /// again (reconnection after a restart). Holds node ids, Noise
+        /// public keys and addresses only. Register handlers before
+        /// `start()` so a restarted node never advertises itself before it
+        /// can serve.
+        pub peer_store: Option<String>,
         /// Drop inbound `CapabilityAnnouncement` packets without a
         /// signature. Default: false. Signature *validity* is not
         /// yet enforced; this is presence-only policy today.
@@ -1830,6 +1837,9 @@ mod mesh_bindings {
             if let Some(ms) = options.session_timeout_ms {
                 config = config.with_session_timeout(Duration::from_millis(ms as u64));
             }
+            if let Some(path) = options.peer_store.as_ref() {
+                config = config.with_peer_store(path);
+            }
             if let Some(n) = options.num_shards {
                 let n = u16::try_from(n).map_err(|_| {
                     Error::from_reason(format!("num_shards must be in [0, 65535]; got {}", n))
@@ -2274,6 +2284,61 @@ mod mesh_bindings {
             node.router()
                 .add_route(dest_node_id, net::adapter::net::PeerAddr::Udp(addr));
             Ok(())
+        }
+
+        /// Keep `peerNodeId` attached: redial it whenever its session is
+        /// missing, goes quiet, is suspected, its process was replaced, or
+        /// its address moved. Uses the session this node last opened to it;
+        /// `false` when this node never dialed it (see `keepAttachedVia`).
+        #[napi]
+        pub fn keep_attached(&self, peer_node_id: BigInt) -> Result<bool> {
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            Ok(node.keep_attached(crate::common::bigint_u64(peer_node_id)?))
+        }
+
+        /// `keepAttached`, dialing the peer at `via` (the peer itself or a
+        /// relay toward it) with its hex-encoded Noise public key.
+        #[napi]
+        pub fn keep_attached_via(
+            &self,
+            peer_node_id: BigInt,
+            via: String,
+            peer_public_key: String,
+        ) -> Result<()> {
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            let addr: std::net::SocketAddr = via
+                .parse()
+                .map_err(|e| Error::from_reason(format!("invalid address: {}", e)))?;
+            let bytes = hex::decode(&peer_public_key)
+                .map_err(|e| Error::from_reason(format!("invalid public key hex: {}", e)))?;
+            let pubkey: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| Error::from_reason("public key must be 32 bytes"))?;
+            node.keep_attached_via(crate::common::bigint_u64(peer_node_id)?, addr, pubkey);
+            Ok(())
+        }
+
+        /// Stop keeping `peerNodeId` attached; its session stays. Returns
+        /// whether it was kept.
+        #[napi]
+        pub fn release_attached(&self, peer_node_id: BigInt) -> Result<bool> {
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            Ok(node.release_attached(crate::common::bigint_u64(peer_node_id)?))
+        }
+
+        /// The peers this node keeps attached, ascending.
+        #[napi]
+        pub fn attached_peers(&self) -> Result<Vec<BigInt>> {
+            let guard = self.load_node()?;
+            let node = guard.as_ref().unwrap();
+            Ok(node
+                .attached_peers()
+                .into_iter()
+                .map(BigInt::from)
+                .collect())
         }
 
         /// Number of connected peers.
