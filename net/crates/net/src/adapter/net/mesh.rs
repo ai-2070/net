@@ -1047,6 +1047,8 @@ fn stream_stats_of(state: &StreamState) -> StreamStats {
 }
 #[path = "capability_parts.rs"]
 mod capability_parts;
+#[path = "msg2_copies.rs"]
+mod msg2_copies;
 #[path = "redial.rs"]
 mod redial;
 use super::reroute::ReroutePolicy;
@@ -3265,6 +3267,8 @@ struct DispatchCtx {
     /// Pushes owed to single-hop routed initiators, sent on their first
     /// authenticated packet (slice 4).
     first_inbound_push: Arc<redial::FirstInboundPush>,
+    /// Routed msg2 sent lately, said again to a resent msg1 (slice 8).
+    msg2_copies: Arc<msg2_copies::Msg2Copies>,
     /// Whether inbound `CapabilityAnnouncement` packets without a
     /// signature are dropped. Validity is not enforced yet.
     require_signed_capabilities: bool,
@@ -4983,6 +4987,19 @@ const PROBES_PER_ROUND: u32 = 3;
 /// are probed (NHS-02). Past it an unproven handshake falls back to the
 /// silence rule, so a flood of claims costs bounded memory.
 const MAX_PENDING_PROBE_REPLACEMENTS: usize = 64;
+
+/// First wait before an unanswered routed msg1 is sent again
+/// (RECONNECTION_LATENCY_PLAN slice 8). Doubles per resend up to
+/// [`MSG1_RESEND_CAP`], within one attempt's `handshake_timeout`.
+///
+/// Not an estimate of the round trip, and it need not exceed one: every copy
+/// is the same msg1, so whichever reply arrives, however late, completes the
+/// handshake. A path slower than this costs a duplicate datagram each way.
+const MSG1_RESEND_FIRST: Duration = Duration::from_millis(250);
+
+/// Longest wait between copies of one msg1: how late a dial already in flight
+/// notices that its path came back.
+const MSG1_RESEND_CAP: Duration = Duration::from_secs(1);
 
 /// A verified routed msg1 whose session is not installed yet: the
 /// responder's msg2 and keys, held so the install can run now or after a
@@ -15130,6 +15147,8 @@ pub struct MeshNode {
     restart_gate: Arc<redial::RestartGate>,
     /// Pushes owed to single-hop routed initiators (slice 4).
     first_inbound_push: Arc<redial::FirstInboundPush>,
+    /// Routed msg2 sent lately, said again to a resent msg1 (slice 8).
+    msg2_copies: Arc<msg2_copies::Msg2Copies>,
     /// This node's boot incarnation, signed into every routed msg1 it sends
     /// as a restart proof (slice 3). `None`: no proof, and peers holding an
     /// older session of ours probe it as before.
@@ -17299,6 +17318,7 @@ impl MeshNode {
             redial,
             restart_gate: Arc::new(redial::RestartGate::new()),
             first_inbound_push: Arc::new(redial::FirstInboundPush::new()),
+            msg2_copies: Default::default(),
             boot_incarnation,
             announce_mu: parking_lot::Mutex::new(()),
             baseline_rmw: tokio::sync::Mutex::new(()),
@@ -31327,6 +31347,7 @@ impl MeshNode {
             redial: self.redial.clone(),
             restart_gate: self.restart_gate.clone(),
             first_inbound_push: self.first_inbound_push.clone(),
+            msg2_copies: self.msg2_copies.clone(),
             require_signed_capabilities: self.config.require_signed_capabilities,
             local_subnet: self.local_subnet,
             local_subnet_policy: self.local_subnet_policy.clone(),
@@ -34094,10 +34115,19 @@ impl MeshNode {
         }
         let mut initiator_ephemeral = [0u8; 32];
         initiator_ephemeral.copy_from_slice(&parsed.payload[..32]);
+        // Slice 8: another copy of a msg1 this node has answered. Say the
+        // same msg2 again, before any Noise work.
+        if Self::resend_msg2(&initiator_ephemeral, ctx) {
+            return;
+        }
         let msg1_payload = match noise.read_message(&parsed.payload) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(error = %e, "routed handshake: read_message failed (msg1 tampered or wrong PSK)");
+                tracing::warn!(
+                    error = %e,
+                    "routed handshake: read_message failed (msg1 tampered, wrong PSK, or a \
+                     second copy of a msg2 already used)"
+                );
                 return;
             }
         };
@@ -34656,6 +34686,16 @@ impl MeshNode {
         // leaving the peer/session/route in an unsendable state.
         let sink = ctx.sink.clone();
         let payload = routed.freeze();
+        ctx.msg2_copies.keep(
+            initiator_ephemeral,
+            msg2_copies::Resend {
+                peer_node_id,
+                session_id: registered_session_id,
+                datagram: payload.clone(),
+                next_hop,
+            },
+            std::time::Instant::now(),
+        );
         let guard = PeerRegistrationGuard {
             peer_node_id,
             // Armed from construction: until the send is known to have
@@ -34755,6 +34795,40 @@ impl MeshNode {
                 }
             }
         });
+    }
+
+    /// Say again the msg2 that answered the msg1 with `ephemeral`, if one was
+    /// sent lately and the session it belongs to is still installed. Sent
+    /// where the first one went, never to the copy's own source, which nothing
+    /// has authenticated. Returns whether one was held for a live session.
+    ///
+    /// The ephemeral alone names the handshake: it is in the clear, so anyone
+    /// who saw the msg1 can ask, and all they get is what replaying the whole
+    /// msg1 would give them (see [`msg2_copies`]).
+    fn resend_msg2(ephemeral: &[u8; 32], ctx: &DispatchCtx) -> bool {
+        let Some(again) = ctx
+            .msg2_copies
+            .take_resend(ephemeral, std::time::Instant::now())
+        else {
+            return false;
+        };
+        let installed = ctx
+            .peers
+            .get(&again.peer_node_id)
+            .is_some_and(|p| p.session.session_id() == again.session_id);
+        if !installed {
+            return false;
+        }
+        // Shed rather than queue, like every reply an unauthenticated
+        // datagram can ask for.
+        if let Err(e) = ctx.sink.try_send(&again.datagram, again.next_hop) {
+            tracing::debug!(
+                peer_node_id = again.peer_node_id,
+                reason = %e,
+                "routed handshake: msg2 copy not sent, egress socket not ready"
+            );
+        }
+        true
     }
 
     /// Hold an unproven routed handshake and probe the session it would
@@ -57278,19 +57352,34 @@ impl MeshNode {
         // already taken this attempt's entry, and another `connect_via` to
         // the same peer may own the slot: an unconditional remove deleted
         // that successor's Noise state and closed its result channel.
-        let established =
-            match tokio::time::timeout(self.config.handshake_timeout, &mut pending.rx).await {
-                Ok(Ok(Ok(k))) => k,
-                Ok(Ok(Err(e))) => {
-                    return Err(AdapterError::Fatal(format!("handshake failed: {}", e)));
+        //
+        // Slice 8: until then the same datagram goes out again on a short
+        // backoff, so a lost msg1 or msg2 costs one wait, not the attempt.
+        let answered = tokio::time::timeout(self.config.handshake_timeout, async {
+            let mut wait = MSG1_RESEND_FIRST;
+            loop {
+                tokio::select! {
+                    biased;
+                    answer = &mut pending.rx => return answer,
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                Ok(Err(_)) => {
-                    return Err(AdapterError::Connection("handshake channel dropped".into()));
-                }
-                Err(_) => {
-                    return Err(AdapterError::Connection("handshake timeout".into()));
-                }
-            };
+                // A failed resend is a lost one: the next may get through.
+                let _ = self.sink.send(&routed, relay_addr).await;
+                wait = (wait * 2).min(MSG1_RESEND_CAP);
+            }
+        });
+        let established = match answered.await {
+            Ok(Ok(Ok(k))) => k,
+            Ok(Ok(Err(e))) => {
+                return Err(AdapterError::Fatal(format!("handshake failed: {}", e)));
+            }
+            Ok(Err(_)) => {
+                return Err(AdapterError::Connection("handshake channel dropped".into()));
+            }
+            Err(_) => {
+                return Err(AdapterError::Connection("handshake timeout".into()));
+            }
+        };
         let (keys, handshake_hash, hops, flags, identity) = established;
         // Slice 4: the responder's entity, if its msg2 signed it over OUR
         // ephemeral (msg1's first 32 bytes) and it derives the node id we
@@ -57323,6 +57412,10 @@ impl MeshNode {
     /// via `entry().or_insert(...)` so address-keyed sends resolve
     /// the peer; in a true multi-hop scenario the relay's prior
     /// mapping stays intact.
+    ///
+    /// Within one attempt an unanswered msg1 is sent again after 250 ms, then
+    /// on a doubling wait of at most 1 s, so a lost datagram does not cost the
+    /// attempt's whole [`MeshNodeConfig::handshake_timeout`].
     ///
     /// Retries up to [`MeshNodeConfig::handshake_retries`] (default
     /// 3) — a single UDP drop on msg1 or msg2 should not surface
@@ -66478,6 +66571,67 @@ mod routed_replacement_tests {
         assert_eq!(session_of(&b, a.node_id()), Some(genuine));
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
+    }
+
+    /// Slice 8: another copy of an answered msg1 gets the same msg2, byte for
+    /// byte, at the address the first one went to. It installs nothing, moves
+    /// no session, and gets nothing back at its own address; once the session
+    /// it belongs to is replaced, it gets no answer at all.
+    #[tokio::test]
+    async fn a_second_copy_of_a_msg1_gets_the_same_msg2_and_nothing_else() {
+        let node = responder(None).await;
+        let ctx = node.dispatch_ctx();
+        let home = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let prologue = handshake_prologue(routing_id(PEER), routing_id(node.node_id));
+        let mut noise =
+            NoiseHandshake::initiator_with_prologue(&PSK, &ctx.static_keypair.public, &prologue)
+                .unwrap();
+        let msg1 = noise.write_message(&unproven()).unwrap();
+        let deliver = |from: &tokio::net::UdpSocket| {
+            let source = PeerAddr::Udp(from.local_addr().unwrap());
+            let inner = PacketBuilder::new(&[0u8; 32], 0).build_handshake(&msg1);
+            let parsed = ParsedPacket::parse(inner, source).expect("handshake packet parses");
+            let header = RoutingHeader::new(node.node_id, PEER as u32, DEFAULT_HANDSHAKE_TTL);
+            MeshNode::handle_routed_handshake(&parsed, &header, source, &ctx);
+        };
+        async fn heard(at: &tokio::net::UdpSocket) -> Option<Vec<u8>> {
+            let mut buf = vec![0u8; 2048];
+            let (n, _) = tokio::time::timeout(Duration::from_millis(300), at.recv_from(&mut buf))
+                .await
+                .ok()?
+                .unwrap();
+            buf.truncate(n);
+            Some(buf)
+        }
+
+        deliver(&home);
+        let first = heard(&home).await.expect("the msg2");
+        let session = session_of(&node, PEER).expect("installed");
+
+        deliver(&home);
+        assert_eq!(heard(&home).await.as_ref(), Some(&first), "the same msg2");
+        deliver(&elsewhere);
+        assert_eq!(
+            heard(&home).await.as_ref(),
+            Some(&first),
+            "a copy from anywhere is answered where the first was"
+        );
+        assert!(heard(&elsewhere).await.is_none(), "not at its own source");
+        assert_eq!(session_of(&node, PEER), Some(session), "nothing installed");
+        assert_eq!(node.peers.len(), 1);
+
+        // The session is replaced (its holder re-handshook): the old msg1 is
+        // no longer answered with a msg2 for a session that is gone.
+        let proof = proof_for(&node, PEER);
+        send_msg1(&node, &ctx, PEER, &encode_routed_msg1(PEER, Some(&proof)));
+        let replacement = session_of(&node, PEER).expect("rotated");
+        assert_ne!(replacement, session, "precondition: rotated");
+        while heard(&home).await.is_some() {}
+        deliver(&home);
+        assert!(heard(&home).await.is_none(), "a copy for a dead session");
+        assert_eq!(session_of(&node, PEER), Some(replacement));
     }
 
     /// Review (cubic, PR #1588): a node re-attaching while its responder
