@@ -733,6 +733,12 @@ To build a validator from a description you hold instead, use `ServiceValidator:
 
 In Rust the calls are `serve_rpc_streaming_typed_validated` and `call_streaming_typed_validated`. In TypeScript and Python the same `validate` options work on `serveStreaming` / `serve_streaming` and on the streaming calls. In Go, pass the options to `TypedServeStreamingWithOptions` and call `TypedCallStreamingValidated`. Client-streaming and duplex calls are not integrated; check each item with the validator yourself.
 
+**A check you ask for is run or refused, never skipped.** In TypeScript and Python `validate` is an option on the call, so it can be passed to any call that takes options:
+
+- **Retried and hedged calls run it** (`callWithRetry` / `call_with_retry`, `callWithHedgeTo` / `call_with_hedge_to`). The request is checked once, before the first attempt, and one that fails is not sent or retried. The reply that ends the call is checked before it is returned.
+- **Client-streaming and duplex calls refuse it** (`callClientStream`, `callDuplex`, `call_client_stream`, `call_duplex`, sync and async) with an error, before anything is opened.
+- **Go refuses the serve flags on the same shapes:** `ServeClientStreamWithOptions` and `ServeDuplexWithOptions` return `net.ErrChecksNotSupported` when `CheckRequests` or `CheckReplies` is set, and register nothing.
+
 **How a violation reaches you.** It says which side checked and which body failed:
 
 - **The provider's verdict** is a server error with status `0x8002` or `0x8003` whose message begins `net-schema-violation:request: ` or `net-schema-violation:reply: `. Every caller sees it, whether or not it validates anything itself.

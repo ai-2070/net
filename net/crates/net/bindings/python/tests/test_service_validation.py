@@ -198,6 +198,67 @@ def test_a_caller_checks_its_own_request_and_the_reply_it_gets(mesh_pair) -> Non
         serving.close()
 
 
+def test_validate_is_honored_or_refused_on_every_call_that_takes_options(
+    mesh_pair,
+) -> None:
+    """``validate`` is never accepted and then ignored: a call that checked
+    nothing would look validated to whoever wrote it. Retried and hedged
+    calls run the checks; client-streaming and duplex calls, which do not
+    check bodies, refuse the option before anything is opened."""
+    import asyncio
+
+    from net.mesh_rpc import AsyncTypedMeshRpc, HedgePolicy, RetryPolicy
+
+    peer, provider = mesh_pair
+    provider_rpc = TypedMeshRpc(MeshRpc(provider))
+    peer_rpc = TypedMeshRpc(MeshRpc(peer))
+    runs: list = []
+    serving = provider_rpc.serve("summarize", _summarize(runs))
+    validator = ServiceValidator.compile(
+        "summarize", input_schema=REQUEST, output_schema=REPLY
+    )
+    validate = {
+        "validate": {"validator": validator, "requests": True, "replies": True}
+    }
+    target = provider.node_id
+    retry = RetryPolicy(max_attempts=3, initial_backoff_ms=1)
+    hedge = HedgePolicy(delay_ms=0, hedges=0)
+
+    calls = {
+        "call_with_retry": lambda req: peer_rpc.call_with_retry(
+            target, "summarize", req, retry, validate
+        ),
+        "call_with_hedge_to": lambda req: peer_rpc.call_with_hedge_to(
+            [target], "summarize", req, hedge, validate
+        ),
+    }
+    for name, call in calls.items():
+        before = len(runs)
+        # The request is checked once, and a bad one is not sent or retried.
+        with pytest.raises(RpcCodecError) as own:
+            call({"text": 7})
+        assert schema_violation(own.value)["direction"] == "request", name
+        assert len(runs) == before, name
+        # The reply is checked before it is returned.
+        with pytest.raises(RpcCodecError) as reply:
+            call({"text": "break"})
+        assert schema_violation(reply.value)["direction"] == "reply", name
+        assert call({"text": "net"}) == {"summary": "net"}, name
+
+    for method in ("call_client_stream", "call_duplex"):
+        with pytest.raises(RpcError, match=f"{method} does not check bodies"):
+            getattr(peer_rpc, method)(target, "summarize", validate)
+
+    async def refused_async() -> None:
+        async_rpc = AsyncTypedMeshRpc.from_mesh(peer)
+        for method in ("call_client_stream", "call_duplex"):
+            with pytest.raises(RpcError, match=f"{method} does not check bodies"):
+                await getattr(async_rpc, method)(target, "summarize", validate)
+
+    asyncio.run(refused_async())
+    serving.close()
+
+
 def test_a_validator_is_built_from_a_description_and_refuses_what_it_cannot_check() -> (
     None
 ):

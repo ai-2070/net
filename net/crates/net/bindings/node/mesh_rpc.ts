@@ -146,6 +146,11 @@ export interface ServiceValidator {
  *
  * Asking for a direction the validator has no schema for is refused
  * before anything is sent.
+ *
+ * Honored by `call`, `callService`, `callStreaming`,
+ * `callServiceStreaming`, `callWithRetry` and `callWithHedgeTo`.
+ * `callClientStream` and `callDuplex` do not check bodies, and refuse the
+ * option instead of ignoring it.
  */
 export interface CallValidation {
   validator: ServiceValidator
@@ -851,6 +856,20 @@ function callChecks(opts: CallOptions | undefined): CallChecks {
 }
 
 /**
+ * Refuse `validate` on a call shape that does not run the checks. A call
+ * that accepted the option and checked nothing would look validated to
+ * whoever wrote it.
+ */
+function refuseValidation(opts: CallOptions | undefined, method: string): void {
+  if (opts?.validate) {
+    throw new Error(
+      `nrpc:validate_failed: ${method} does not check bodies against a schema; ` +
+        'remove `validate`, and check each item with the ServiceValidator',
+    )
+  }
+}
+
+/**
  * The schema fingerprint of `descriptor`: what a provider declaring it
  * announces, and what a caller can select providers on. `null` when it
  * declares neither a schema nor a codec. Whitespace and key order in the
@@ -1205,6 +1224,7 @@ export class TypedMeshRpc {
     service: string,
     opts?: CallOptions,
   ): Promise<TypedClientStreamCall<Req, Resp>> {
+    refuseValidation(opts, 'callClientStream')
     const { rawOpts, detach } = wireAbortSignal(this._raw, opts)
     try {
       const rawCall = await this._raw.callClientStream(
@@ -1266,6 +1286,7 @@ export class TypedMeshRpc {
     service: string,
     opts?: CallOptions,
   ): Promise<TypedDuplexCall<Req, Resp>> {
+    refuseValidation(opts, 'callDuplex')
     const { rawOpts, detach } = wireAbortSignal(this._raw, opts)
     try {
       const rawCall = await this._raw.callDuplex(
@@ -1441,9 +1462,21 @@ export class TypedMeshRpc {
     // Encode once and reuse across attempts (matches the Rust
     // SDK's call_typed_with_retry contract).
     const reqBuf = jsonEncode(req)
+    // `opts.validate` applies here as on a plain call. The request is
+    // checked once, before the first attempt: one that fails is not sent,
+    // and is not retried. The reply that ends the retries is checked
+    // before it is returned.
+    const checks = callChecks(opts)
+    checks.request(reqBuf)
     const respBuf = await runRetry(policy, async () => {
-      return await this._raw.call(targetNodeId, service, reqBuf, opts)
+      return await this._raw.call(
+        targetNodeId,
+        service,
+        reqBuf,
+        checks.rawOpts,
+      )
     })
+    checks.reply(respBuf)
     return jsonDecode(respBuf) as Resp
   }
 
@@ -1460,9 +1493,15 @@ export class TypedMeshRpc {
     policy: HedgePolicy,
   ): Promise<Resp> {
     const reqBuf = jsonEncode(req)
+    // `opts.validate` applies here as on a plain call: the request is
+    // checked before any target is called, and the winning reply before
+    // it is returned.
+    const checks = callChecks(opts)
+    checks.request(reqBuf)
     const respBuf = await runHedge(policy, targets, async (targetId) => {
-      return await this._raw.call(targetId, service, reqBuf, opts)
+      return await this._raw.call(targetId, service, reqBuf, checks.rawOpts)
     })
+    checks.reply(respBuf)
     return jsonDecode(respBuf) as Resp
   }
 }

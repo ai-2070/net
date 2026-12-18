@@ -454,6 +454,17 @@ def _serve_checks(check_requests: bool, check_replies: bool) -> Dict[str, bool]:
     return {"check_requests": check_requests, "check_replies": check_replies}
 
 
+def _refuse_validation(opts: Optional[dict], method: str) -> None:
+    """Refuse ``validate`` on a call shape that does not run the checks. A
+    call that accepted the option and checked nothing would look validated
+    to whoever wrote it."""
+    if opts and "validate" in opts:
+        raise RpcError(
+            f"validate failed: {method} does not check bodies against a schema; "
+            "remove `validate`, and check each item with the ServiceValidator"
+        )
+
+
 def _call_checks(
     opts: Optional[dict],
 ) -> Tuple[Optional[dict], Callable[[bytes], None], Callable[[bytes], None]]:
@@ -1189,6 +1200,7 @@ class TypedMeshRpc:
         future emits CANCEL on the wire. ``typed_call.close()``
         remains the explicit-drop surface.
         """
+        _refuse_validation(opts, "call_client_stream")
         raw_call = self._raw.call_client_stream(target_node_id, service, opts)
         return TypedClientStreamCall(raw_call)
 
@@ -1237,6 +1249,7 @@ class TypedMeshRpc:
         semantics as client-streaming. ``typed_call.close()``
         remains the explicit-drop surface.
         """
+        _refuse_validation(opts, "call_duplex")
         raw_call = self._raw.call_duplex(target_node_id, service, opts)
         return TypedDuplexCall(raw_call)
 
@@ -1357,12 +1370,20 @@ class TypedMeshRpc:
     ) -> Any:
         """Direct-addressed typed call with retry. Encodes the
         request once and reuses the bytes across attempts.
+
+        ``opts["validate"]`` applies as on :meth:`call`. The request is
+        checked once, before the first attempt: one that fails is not
+        sent, and is not retried. The reply that ends the retries is
+        checked before it is returned.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         resp_bytes = run_retry(
             policy,
             lambda: self._raw.call(target_node_id, service, req_bytes, opts),
         )
+        check_reply(resp_bytes)
         return _json_decode(resp_bytes)
 
     def call_with_hedge_to(
@@ -1378,11 +1399,17 @@ class TypedMeshRpc:
         primary's (target index 0) for stable diagnostics.
         """
         req_bytes = _json_encode(request)
+        # `opts["validate"]` applies as on `call`: the request is checked
+        # before any target is called, and the winning reply before it is
+        # returned.
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         resp_bytes = run_hedge(
             policy,
             list(targets),
             lambda t: self._raw.call(t, service, req_bytes, opts),
         )
+        check_reply(resp_bytes)
         return _json_decode(resp_bytes)
 
 
@@ -1805,6 +1832,7 @@ class AsyncTypedMeshRpc:
 
         Sync equivalent: :meth:`TypedMeshRpc.call_duplex`.
         """
+        _refuse_validation(opts, "call_duplex")
         raw_call = await self._raw.call_duplex(target_node_id, service, opts)
         return AsyncTypedDuplexCall(raw_call)
 
@@ -1823,6 +1851,7 @@ class AsyncTypedMeshRpc:
 
         Sync equivalent: :meth:`TypedMeshRpc.call_client_stream`.
         """
+        _refuse_validation(opts, "call_client_stream")
         raw_call = await self._raw.call_client_stream(target_node_id, service, opts)
         return AsyncTypedClientStreamCall(raw_call)
 

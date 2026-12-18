@@ -11,6 +11,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { classifyError, RpcCodecError, RpcServerError } from '../errors'
 import {
   compileServiceValidator,
+  HedgePolicy,
+  RetryPolicy,
   schemaViolation,
   TypedMeshRpc,
   type AnnouncedService,
@@ -236,6 +238,61 @@ describe('a caller that checks calls against a description', () => {
       ),
     )
     expect(schemaViolation(routed)?.side).toBe('caller')
+  }, 30_000)
+
+  // `validate` is honored or refused on every call that takes options. It
+  // is never accepted and then ignored: a call that checked nothing would
+  // look validated to whoever wrote it.
+  it('checks retried and hedged calls, and refuses the shapes it cannot check', async () => {
+    const { provider, providerRpc, peerRpc } = await pair()
+    const runs = { count: 0 }
+    providerRpc.serve('summarize', summarize(runs))
+    const validator = compileServiceValidator('summarize', {
+      inputSchema: REQUEST,
+      outputSchema: REPLY,
+    })
+    const validate = { validate: { validator, requests: true, replies: true } }
+    const retry = new RetryPolicy({ maxAttempts: 3, initialBackoffMs: 1 })
+    const hedge = new HedgePolicy({ delayMs: 0, hedges: 0 })
+    const target = provider.nodeId()
+
+    for (const [name, call] of [
+      [
+        'callWithRetry',
+        (req: Req) =>
+          peerRpc.callWithRetry<Req, Resp>(target, 'summarize', req, validate, retry),
+      ],
+      [
+        'callWithHedgeTo',
+        (req: Req) =>
+          peerRpc.callWithHedgeTo<Req, Resp>([target], 'summarize', req, validate, hedge),
+      ],
+    ] as const) {
+      const before = runs.count
+      // The request is checked once, and a bad one is not sent or retried.
+      const own = await failure(() => call({ text: 7 }))
+      expect(schemaViolation(own), name).toMatchObject({
+        side: 'caller',
+        direction: 'request',
+      })
+      expect(runs.count, name).toBe(before)
+      // The reply is checked before it is returned.
+      const reply = await failure(() => call({ text: 'break' }))
+      expect(schemaViolation(reply), name).toMatchObject({
+        side: 'caller',
+        direction: 'reply',
+      })
+      expect(await call({ text: 'net' }), name).toEqual({ summary: 'net' })
+    }
+
+    // Client-streaming and duplex calls do not check bodies: the option is
+    // refused, before anything is opened.
+    await expect(
+      peerRpc.callClientStream(target, 'summarize', validate),
+    ).rejects.toThrow(/nrpc:validate_failed: callClientStream does not check bodies/)
+    await expect(peerRpc.callDuplex(target, 'summarize', validate)).rejects.toThrow(
+      /nrpc:validate_failed: callDuplex does not check bodies/,
+    )
   }, 30_000)
 
   it('builds a validator from a description, and refuses what it cannot check', () => {

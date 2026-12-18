@@ -324,7 +324,12 @@ Risks section anticipated: the schemas do not ride the service's own entry.
 Not done:
 
 - Client-streaming and duplex calls. A caller or handler checks each item
-  with the validator itself.
+  with the validator itself. Asking for a check there is an error, not a
+  no-op: the TypeScript and Python calls refuse `validate`, and Go's
+  `ServeClientStreamWithOptions` / `ServeDuplexWithOptions` return
+  `ErrChecksNotSupported`. Retried and hedged calls in TypeScript and
+  Python run the checks (an earlier version dropped the option silently on
+  all six).
 - A typed helper in TypeScript or Python that derives the schema from a type.
 
 ### 9. Selecting providers by contract — landed

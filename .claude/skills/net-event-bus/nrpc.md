@@ -191,6 +191,7 @@ Rules worth knowing before relying on one:
 - **Provider verdict on the wire:** a server error with status `NRPC_SCHEMA_REQUEST_REJECTED` (`0x8002`, handler did not run) or `NRPC_SCHEMA_REPLY_INVALID` (`0x8003`, reply withheld), whose message begins `net-schema-violation:request: ` / `net-schema-violation:reply: `. The status alone may be an application's own; the helpers require the marker to agree.
 - **Caller's own check:** a codec error (encode for a request, decode for a reply) with the same marker. A bad request is not sent.
 - **Streams:** the response schema describes one item and every item is checked. A checking provider withholds the first bad item and all after it, then ends the stream with `0x8003`; a checking caller gets the violation in place of the first bad item and the stream is cancelled. Client-streaming and duplex are not integrated.
+- **Asked for means run or refused, never skipped:** TS/Python `validate` is honored by retry and hedge (`callWithRetry` / `call_with_retry`, `callWithHedgeTo` / `call_with_hedge_to`: request checked once before the first attempt, final reply checked) and rejected with an error by `callClientStream` / `callDuplex` / `call_client_stream` / `call_duplex`. Go's `ServeClientStreamWithOptions` / `ServeDuplexWithOptions` return `net.ErrChecksNotSupported` when a check flag is set.
 - **Refused, not ignored:** a non-JSON codec, a check with no schema for its direction, a schema with a `$ref` outside itself or a pattern needing backtracking, serving with checks before describing.
 
 ## Cancellation
