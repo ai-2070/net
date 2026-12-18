@@ -92,10 +92,10 @@ impl RpcHandler for ValidatingHandler {
 /// schemas around another handler: the request before the inner handler
 /// runs, and every item before it is queued.
 ///
-/// An item that fails is not sent, and neither is any item after it; the
-/// stream then ends with the reply-invalid status instead of a clean
-/// close, whatever the inner handler returned. Items sent before the
-/// failing one were valid and have already gone out.
+/// An item that fails is not sent, and neither is any item after it. The
+/// stream ends there, with the reply-invalid status instead of a clean
+/// close: the inner handler is cancelled, not waited for. Items sent before
+/// the failing one were valid and have already gone out.
 pub struct ValidatingStreamingHandler {
     inner: Arc<dyn RpcStreamingHandler>,
     validator: Arc<ServiceValidator>,
@@ -137,14 +137,26 @@ impl RpcStreamingHandler for ValidatingStreamingHandler {
                 .check_json(Side::Provider, Direction::Reply, item)
                 .map_err(|violation| violation.to_reply_body())
         });
-        let result = self.inner.call(ctx, sink).await;
+        let withheld = |message: String| RpcHandlerError::Application {
+            code: crate::adapter::net::behavior::service_descriptor::NRPC_SCHEMA_REPLY_INVALID,
+            message,
+        };
+        // The stream ends when an item is refused, not when the handler
+        // next returns. A handler may not look at what its sink told it
+        // (a lossy `send` reports nothing), and one that runs for minutes
+        // would leave the caller waiting for a verdict that is already
+        // known. The handler's future is dropped here, which is how a
+        // handler is cancelled; a binding's handler runs on outside it,
+        // against a sink that takes nothing more.
+        let result = tokio::select! {
+            biased;
+            message = refusal.refused() => return Err(withheld(message)),
+            result = self.inner.call(ctx, sink) => result,
+        };
         match refusal.get() {
-            // An item was withheld: the stream does not close cleanly,
-            // even if the handler carried on and returned `Ok`.
-            Some(message) => Err(RpcHandlerError::Application {
-                code: crate::adapter::net::behavior::service_descriptor::NRPC_SCHEMA_REPLY_INVALID,
-                message,
-            }),
+            // An item was withheld as the handler returned: the stream
+            // does not close cleanly, even if it returned `Ok`.
+            Some(message) => Err(withheld(message)),
             None => result,
         }
     }

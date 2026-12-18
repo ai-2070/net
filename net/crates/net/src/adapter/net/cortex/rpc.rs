@@ -2417,6 +2417,8 @@ type ItemCheckFn = dyn Fn(&[u8]) -> Result<(), String> + Send + Sync;
 struct SinkItemCheck {
     check: Box<ItemCheckFn>,
     refusal: parking_lot::Mutex<Option<String>>,
+    /// Wakes whoever is waiting in [`SinkItemRefusal::refused`].
+    refused: tokio::sync::Notify,
 }
 
 impl SinkItemCheck {
@@ -2432,6 +2434,9 @@ impl SinkItemCheck {
             Ok(()) => true,
             Err(reason) => {
                 *refusal = Some(reason);
+                // One waiter at most (the handler wrapper). `notify_one`
+                // keeps a permit if it is not waiting yet.
+                self.refused.notify_one();
                 false
             }
         }
@@ -2447,6 +2452,22 @@ impl SinkItemRefusal {
     /// The reason the first refused item was refused, if any was.
     pub fn get(&self) -> Option<String> {
         self.0.refusal.lock().clone()
+    }
+
+    /// Resolves once an item has been refused, with the reason. A handler
+    /// wrapper races this against the handler so the stream ends when the
+    /// item is refused, not whenever the handler next returns: a handler
+    /// that ignores its sink's result would otherwise keep a caller
+    /// waiting for an error that is already known.
+    ///
+    /// For one waiter at a time.
+    pub async fn refused(&self) -> String {
+        loop {
+            if let Some(reason) = self.get() {
+                return reason;
+            }
+            self.0.refused.notified().await;
+        }
     }
 }
 
@@ -2469,6 +2490,7 @@ impl RpcResponseSink {
         let check = Arc::new(SinkItemCheck {
             check: Box::new(check),
             refusal: parking_lot::Mutex::new(None),
+            refused: tokio::sync::Notify::new(),
         });
         self.item_check = Some(Arc::clone(&check));
         (self, SinkItemRefusal(check))
@@ -14181,12 +14203,43 @@ mod tests {
         assert!(!sink.try_send(&b"worse"[..]));
         assert_eq!(refusal.get().as_deref(), Some("refused bad"));
 
+        // A waiter that arrives after the refusal still learns of it.
+        assert_eq!(refusal.refused().await, "refused bad");
+
         drop(sink);
         let mut received = Vec::new();
         while let Some(chunk) = rx.recv().await {
             received.push(chunk.body);
         }
         assert_eq!(received, [&b"ok-1"[..], &b"ok-2"[..]]);
+    }
+
+    /// A waiter parked before the refusal is woken by it.
+    #[tokio::test]
+    async fn a_refusal_wakes_whoever_is_waiting_for_it() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ChargedChunk>(8);
+        let sink = RpcResponseSink {
+            inner: tx,
+            metrics: None,
+            byte_charge: None,
+            gate: None,
+            item_check: None,
+        };
+        let (sink, refusal) = sink.with_item_check(|_| Err("no".to_owned()));
+        let waiting = tokio::spawn({
+            let refusal = refusal.clone();
+            async move { refusal.refused().await }
+        });
+        // Let the waiter park first.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        sink.send(&b"item"[..]);
+        let reason = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the waiter is woken")
+            .unwrap();
+        assert_eq!(reason, "no");
     }
 
     /// Regression for M20: the streaming pump's mpsc is bounded

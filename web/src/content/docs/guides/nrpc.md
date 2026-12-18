@@ -728,7 +728,7 @@ To build a validator from a description you hold instead, use `ServiceValidator:
 
 **Streams are checked item by item.** The response schema describes one item, and the same switches apply to a server-streaming call:
 
-- A provider that checks its replies withholds the first item that fails and every item after it, and ends the stream with status `0x8003`. Items before it were valid and have already gone out.
+- A provider that checks its replies withholds the first item that fails and every item after it, and ends the stream there with status `0x8003`. It does not wait for the handler to return: the handler is cancelled, so one that ignores what its sink reports cannot keep a caller waiting. Items before the failing one were valid and have already gone out.
 - A caller that checks replies gets the violation in place of the first item that fails, and the stream is cancelled there. Items before it were valid and have already been yielded.
 
 In Rust the calls are `serve_rpc_streaming_typed_validated` and `call_streaming_typed_validated`. In TypeScript and Python the same `validate` options work on `serveStreaming` / `serve_streaming` and on the streaming calls. In Go, pass the options to `TypedServeStreamingWithOptions` and call `TypedCallStreamingValidated`. Client-streaming and duplex calls are not integrated; check each item with the validator yourself.

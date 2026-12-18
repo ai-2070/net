@@ -703,6 +703,65 @@ async fn a_provider_withholds_a_stream_item_its_schema_rejects() {
     );
 }
 
+/// A refused item ends the stream at once. This handler sends one good
+/// item, one its schema rejects, and then works on for a minute without
+/// ever looking at what its sink reported (`send` reports nothing). The
+/// caller gets the verdict straight away, and the handler is cancelled.
+///
+/// Inverse: await the handler before looking at the refusal in
+/// `ValidatingStreamingHandler` — the caller waits out the minute and
+/// this test times out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_item_ends_the_stream_without_waiting_for_the_handler() {
+    use futures::StreamExt;
+    let (caller, provider) = pair().await;
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler_finished = finished.clone();
+    let _serving = provider
+        .serve_rpc_streaming_typed_validated(
+            "ticks",
+            Codec::Json,
+            ticks(),
+            Checks::REPLIES,
+            move |_request: Value, sink: net_sdk::mesh_rpc::ResponseSinkTyped<Value>| {
+                let finished = handler_finished.clone();
+                async move {
+                    sink.send(&json!({ "seq": 0 }))?;
+                    sink.send(&json!({ "oops": 1 }))?;
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    finished.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .expect("serve");
+
+    let started = std::time::Instant::now();
+    let mut stream = caller
+        .call_streaming_typed::<Value, Value>(
+            provider.inner().node_id(),
+            "ticks",
+            &json!({ "count": 2 }),
+            CallOptionsTyped::default(),
+        )
+        .await
+        .expect("open");
+    assert_eq!(stream.next().await.unwrap().unwrap(), json!({ "seq": 0 }));
+    let verdict = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        .await
+        .expect("the verdict does not wait for the handler")
+        .expect("the stream ends with the verdict")
+        .unwrap_err();
+    let reported = provider_violation("ticks", &verdict).expect("a typed violation");
+    assert_eq!(reported.direction, Direction::Reply);
+    assert!(stream.next().await.is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "the handler was cancelled"
+    );
+}
+
 /// A raw `ticks` handler that also records when the caller cancels: a
 /// typed handler cannot see that, since a public sink keeps accepting
 /// items after the caller has gone.

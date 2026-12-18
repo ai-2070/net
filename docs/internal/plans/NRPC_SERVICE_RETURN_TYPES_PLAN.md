@@ -276,8 +276,9 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   `ServiceValidator` it compiled once.
 - **Unary and server-streaming.** On a stream the response schema describes
   one item and every item is checked. A checking provider withholds the first
-  item that fails and every item after it, and ends the stream with the
-  reply-invalid status. A checking caller gets the violation in place of the
+  item that fails and every item after it, and ends the stream there with
+  the reply-invalid status. It does not wait for the handler: the handler is
+  cancelled, since one that ignores its sink would keep the caller waiting. A checking caller gets the violation in place of the
   first item that fails, and the stream is cancelled there.
 - **One implementation, in the core.** `ValidatingHandler` and
   `ValidatingStreamingHandler` (`cortex::rpc_validation`) wrap any handler and
