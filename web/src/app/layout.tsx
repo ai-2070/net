@@ -50,7 +50,7 @@ const archivo = Archivo({
 
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl()),
-  title: "NET Mesh: encrypted P2P mesh network for AI agents, apps and games",
+  title: "NET Mesh: encrypted P2P mesh network for AI agents and apps",
   description:
     "NET is a latency-first encrypted mesh where every device is an equal node. Nanosecond scheduling, zero-copy forwarding, capability-based routing. Open source.",
   // Defaults for pages without their own; no url here, so a page that
