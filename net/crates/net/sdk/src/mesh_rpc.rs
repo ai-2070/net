@@ -120,6 +120,15 @@ pub enum Codec {
 }
 
 impl Codec {
+    /// The codec's name as a service description announces it
+    /// ([`crate::service_descriptor`]). Both JSON variants are `json`: a
+    /// reader sees the same values either way.
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::Json | Codec::JsonPretty => "json",
+        }
+    }
+
     /// Encode a value to bytes.
     pub fn encode<T: Serialize>(self, value: &T) -> Result<Vec<u8>> {
         let bytes = match self {

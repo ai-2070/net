@@ -149,14 +149,23 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   service's descriptor is removed from the plaintext set, as its `nrpc:` tag
   is.
 
-### 3. Rust SDK
+### 3. Rust SDK — landed
 
-- Add a described form of each typed serve call that takes explicit schema
-  strings. No new dependency.
-- Behind the `tool` feature, add a helper that derives the schemas from
-  `JsonSchema` types, as `metadata_for` does for tools.
-- Per the repo rule, this lands in `net-mesh-sdk` first and the bindings
-  forward to it.
+`sdk/src/service_descriptor.rs`.
+
+- **`Mesh::describe_service`** forwards to the core.
+- **`Mesh::serve_described(service, descriptor, serve)`** describes a service
+  and then serves it with any `serve_rpc*` call, so every serve variant can
+  be described, raw-byte ones included. If serving fails, the description is
+  withdrawn.
+- **`serve_rpc_typed_described`**, and the streaming, client-stream and duplex
+  forms, also set the description's codec to the handler's. A description
+  that names another codec is refused.
+- **`DescribedServeHandle`** stops the service and withdraws the description
+  together; `into_parts` ends them separately.
+- **`service_descriptor_for::<Req, Resp>()`**, behind the `tool` feature,
+  derives both schemas from `JsonSchema` types.
+- No new dependency. Per the repo rule, the bindings forward to this.
 
 ### 4. Read side
 
@@ -273,5 +282,5 @@ Needs phases 1 and 4.
 
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
-- Phases 1–2: landed.
-- Phases 3–9: in progress, in order.
+- Phases 1–3: landed.
+- Phases 4–9: in progress, in order.
