@@ -312,6 +312,24 @@ operations:
       evidence:
       - net/crates/net/examples/c/rpc_callbacks.c
       - .claude/skills/net-event-bus/examples/jobqueue.c
+- operation: nRPC — service descriptions (schemas, codec, contract)
+  bindings:
+    Rust:
+      status: supported
+      anchor: describe_service
+    Node / TS:
+      status: supported
+      anchor: describeService
+    Python:
+      status: supported
+      anchor: describe_service
+    Go:
+      status: supported
+      anchor: DescribeService
+    C:
+      status: partial
+      anchor: net_rpc_describe_service
+      gap: 'Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet.'
 - operation: Gang-claim scheduler
   bindings:
     Rust:

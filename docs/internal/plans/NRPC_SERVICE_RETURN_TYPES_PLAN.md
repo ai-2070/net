@@ -211,11 +211,22 @@ Risks section anticipated: the schemas do not ride the service's own entry.
 - Not done: a declare helper that derives the schema from a type in
   TypeScript or Python. A caller passes the schema text.
 
-### 6. Docs
+### 6. Docs — landed
 
-- Update the capability and nRPC pages under `web/src/content/docs/`, and the
-  `net-event-bus` skill.
-- State plainly that a schema is the provider's claim.
+- **nRPC guide** (`web/src/content/docs/guides/nrpc.md`): a "Describing a
+  service" section with declare and read examples in all four languages, the
+  limits, the fingerprint, and what a description does not do.
+- **Discovery guide**: a pointer from "discover and invoke" to that section.
+- **Reference** (`capability-schema.md`): the two tag prefixes and the three
+  metadata keys.
+- **Crate doc** (`net/crates/net/docs/BEHAVIOR.md`): how a description rides
+  the entry format.
+- **Skill** (`net-event-bus/nrpc.md`): the same surface, per binding, C
+  included.
+- **Capability record**: a new operation row. Rust, TypeScript, Python and Go
+  are `supported`; C is `partial`, because no C program CI runs calls it yet.
+- Every page says a schema is the provider's claim.
+- Phases 7 to 9 add their own paragraphs to these pages as they land.
 
 ### 7. Type generation
 
@@ -312,5 +323,5 @@ Needs phases 1 and 4.
 
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
-- Phases 1–5: landed.
-- Phases 6–9: in progress, in order.
+- Phases 1–6: landed.
+- Phases 7–9: in progress, in order.

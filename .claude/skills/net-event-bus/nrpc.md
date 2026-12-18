@@ -133,6 +133,48 @@ let reply: InferenceReply =
 
 This is the "route this call to a node with these capabilities" primitive — no sidecar, no separate service-discovery layer, no second auth step. Predicate grammar is in `capabilities.md`.
 
+## Describing a service — schemas, codec, contract
+
+A served service announces only its name (`nrpc:<service>`). A peer that discovers it does not learn what it takes or returns unless the provider **describes** it. A description has four optional fields: the JSON Schema of the request, the JSON Schema of the response (of one item, for a streaming service), the codec, and a contract version the provider chooses.
+
+```rust
+use net_sdk::mesh_rpc::Codec;
+use net_sdk::service_descriptor::service_descriptor_for;
+
+// Schemas derived from the handler's types (needs the SDK's `tool` feature
+// and `schemars::JsonSchema` on both). Dropping the handle withdraws both.
+let handle = mesh.serve_rpc_typed_described(
+    "summarize",
+    Codec::Json,
+    service_descriptor_for::<SummarizeReq, SummarizeResp>().with_contract("2"),
+    |req: SummarizeReq| async move { Ok::<_, String>(summarize(req)) },
+)?;
+
+// Any peer, from its own capability index — no call to the provider.
+let announced = mesh.service_descriptor(provider_node_id, "summarize");
+let providers = mesh.service_descriptors("summarize");
+let services = mesh.node_services(provider_node_id);
+```
+
+| | Declare | Read | Fingerprint |
+|---|---|---|---|
+| Rust | `describe_service`, `serve_rpc_*_described` | `service_descriptor`, `service_descriptors`, `node_services` | `ServiceDescriptor::fingerprint` |
+| TypeScript | `rpc.describeService(service, { outputSchema, contract })` | `serviceDescriptor`, `serviceDescriptors`, `nodeServices` | `serviceSchemaFingerprint` |
+| Python | `rpc.describe_service(service, output_schema=..., contract=...)` | `service_descriptor`, `service_descriptors`, `node_services` | `service_schema_fingerprint` |
+| Go | `raw.DescribeService(service, net.ServiceDescriptor{...})` | `ServiceDescriptor`, `ServiceDescriptors`, `NodeServices` | `net.ServiceSchemaFingerprint` |
+| C | `net_rpc_describe_service` (JSON in) | `net_rpc_service_descriptor`, `net_rpc_service_descriptors`, `net_rpc_node_services` (JSON out) | `net_rpc_service_schema_fingerprint` |
+
+Outside Rust the schema is passed as JSON Schema text. Describing and serving are independent: a description is announced while its service is served **and** the description handle is open, and closing the handle leaves the service running by name.
+
+Rules worth knowing before relying on one:
+
+- **It is the provider's claim.** The mesh checks a description's shape and limits, never that a request or reply matches the schema.
+- **Limits:** a schema is at most 64 KiB and must be a JSON object or boolean; a contract is 1–64 of `a-z0-9._-`; a codec is 1–32 of `a-z0-9._+-`. Over a limit, or over the node's announcement budget, the declare call fails and nothing is announced.
+- **Fingerprint:** 32 hex digits over the codec and both schemas, insensitive to whitespace and key order; the contract is not part of it. Schemas derived in different languages differ, so across languages compare the **contract**.
+- **Arrival:** a schema travels apart from the service's own entry, so a reader can briefly see the fingerprint without the schema. `fingerprint_matches()` (Rust) or the `whole` field (elsewhere) says whether what is held is complete.
+- **Private services are not described.** Only a publicly served service announces a description.
+- **Old peers** still see and call the service by name.
+
 ## Cancellation
 
 Cancellation is a substrate primitive, honored uniformly by all four call shapes. Reserve a token from the node handle, pair it with the call via `CallOptions::cancel_token`, and cancel from any thread:

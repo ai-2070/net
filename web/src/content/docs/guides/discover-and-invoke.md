@@ -203,6 +203,15 @@ the `context.Context` in Go. Keep the handle the serve call returns. Rust
 deregisters the service when the handle is dropped, and the other bindings
 deregister when you close it.
 
+### What a service takes and returns
+
+Finding a provider tells you a service exists, not what it accepts or returns. A
+provider can announce that too: the JSON Schema of the request and the response,
+the codec, and a contract version. A caller reads them from its own capability
+index, with `service_descriptor(node, service)` in Rust and the matching call in
+each binding. The description is the provider's claim, not something the mesh
+checks. See [Describing a service](/docs/guides/nrpc#describing-a-service).
+
 ### Protected services are absent, not filtered
 
 An organization-scoped capability is not a public fold entry with the wrong

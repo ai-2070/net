@@ -116,6 +116,8 @@ A handful of prefixes carry specific meaning to the substrate, outside the four 
 | `subprotocol:` | Subprotocols the node handles (added automatically by the registry)   |
 | `nat:`       | NAT classification piggybacked on the signed announcement — one of `nat:open` / `nat:cone` / `nat:symmetric` / `nat:unknown`; stripped and refreshed on every broadcast |
 | `nrpc:`      | Services the node serves over nRPC; added automatically by `serve_rpc` as `nrpc:<service>` |
+| `nrpc-contract:` | The contract version a described service declares, as `nrpc-contract:<service>=<contract>`; added automatically when a service is described |
+| `nrpc-schema:` | The schema fingerprint of a described service, as `nrpc-schema:<service>=<fingerprint>`; added automatically when a service is described |
 
 ## Reserved metadata keys
 
@@ -128,6 +130,11 @@ The substrate also reserves a handful of `metadata` keys for cross-cutting use c
 | `colocate-with-strict`    | RedEX placement      | Hard requirement: only colocate, refuse otherwise      |
 | `region`                  | Subnet assignment    | Logical region label                                   |
 | `tier`                    | Placement scoring    | Operational tier (`production`, `staging`, etc.)       |
+| `nrpc::<service>::input_schema` | nRPC | The JSON Schema of a described service's request body |
+| `nrpc::<service>::output_schema` | nRPC | The JSON Schema of a described service's response body |
+| `nrpc::<service>::codec`  | nRPC                 | The codec a described service's bodies travel in       |
+
+The three `nrpc::` keys are written when a service is [described](/docs/guides/nrpc#describing-a-service). Set them through that call, not by hand: a description is checked against its limits, and its fingerprint is computed from these values.
 
 ## Eternal-rule alignment
 

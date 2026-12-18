@@ -418,6 +418,147 @@ than "wait forever," and a request past the provider's policy is refused at open
 — and no protected call retries underneath. The proof, the lifetime rule, and the
 streaming-only refusals are in [Protected streaming](/docs/guides/protected-streaming).
 
+## Describing a service
+
+A served service announces its name and nothing else. A peer that discovers `summarize` learns that it exists, not that it takes `{ text }` and returns `{ summary }`. Caller and provider agree on the types because they share the code that defines them.
+
+Describe a service to announce more. A description has four fields, and every one is optional:
+
+| Field | What it says |
+|---|---|
+| Input schema | The JSON Schema of the request body |
+| Output schema | The JSON Schema of the response body; for a streaming service, of one item |
+| Codec | The codec the bodies travel in, such as `json` |
+| Contract | A version of the service's contract, chosen by the provider |
+
+In Rust, `service_descriptor_for` derives both schemas from the handler's types, and the `serve_rpc_*_described` calls describe and serve in one step. The other bindings take the schema as text:
+
+```rust
+use net_sdk::mesh_rpc::Codec;
+use net_sdk::service_descriptor::service_descriptor_for;
+use schemars::JsonSchema;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct SummarizeReq { text: String }
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct SummarizeResp { summary: String }
+
+let handle = mesh.serve_rpc_typed_described(
+    "summarize",
+    Codec::Json,
+    service_descriptor_for::<SummarizeReq, SummarizeResp>().with_contract("2"),
+    |req: SummarizeReq| async move {
+        Ok::<_, String>(SummarizeResp { summary: summarize(&req.text) })
+    },
+)?;
+```
+
+```typescript
+const REPLY = JSON.stringify({
+  type: 'object',
+  properties: { summary: { type: 'string' } },
+  required: ['summary'],
+});
+
+const description = rpc.describeService('summarize', {
+  outputSchema: REPLY,
+  contract: '2',
+});
+const handle = rpc.serve<SummarizeReq, SummarizeResp>('summarize', summarize);
+```
+
+```python
+import json
+
+REPLY = json.dumps({
+    "type": "object",
+    "properties": {"summary": {"type": "string"}},
+    "required": ["summary"],
+})
+
+description = rpc.describe_service("summarize", output_schema=REPLY, contract="2")
+handle = rpc.serve("summarize", summarize)
+```
+
+```go
+const reply = `{"type":"object","properties":{"summary":{"type":"string"}},` +
+    `"required":["summary"]}`
+
+description, err := raw.DescribeService("summarize", net.ServiceDescriptor{
+    OutputSchema: reply,
+    Codec:        "json",
+    Contract:     "2",
+})
+if err != nil {
+    return err
+}
+defer description.Close()
+```
+
+`service_descriptor_for` needs the SDK's `tool` feature. Describing and serving are independent, and either may come first: a description is announced while its service is served and the description is held. Closing it (dropping it, in Rust) withdraws the description and leaves the service running, announced by name alone. The TypeScript and Python typed wrappers only speak JSON, so they declare the `json` codec unless you name another; Go declares what you pass.
+
+A peer reads a description from its own capability index, with no call to the provider:
+
+```rust
+if let Some(service) = mesh.service_descriptor(provider_node_id, "summarize") {
+    println!("returns {:?}", service.output_schema);
+    println!("contract {:?}", service.contract);
+}
+let providers = mesh.service_descriptors("summarize"); // one entry per provider
+let services = mesh.node_services(provider_node_id);   // every service of one node
+```
+
+```typescript
+const service = rpc.serviceDescriptor(providerNodeId, 'summarize');
+if (service) {
+  console.log(service.outputSchema, service.contract);
+}
+const providers = rpc.serviceDescriptors('summarize'); // [{ nodeId, service }]
+const services = rpc.nodeServices(providerNodeId);     // [{ name, service }]
+```
+
+```python
+service = rpc.service_descriptor(provider_node_id, "summarize")
+if service is not None:
+    print(service["output_schema"], service["contract"])
+providers = rpc.service_descriptors("summarize")  # [(node_id, service)]
+services = rpc.node_services(provider_node_id)    # [(name, service)]
+```
+
+```go
+service, err := raw.ServiceDescriptor(providerNodeID, "summarize")
+if err == nil && service != nil {
+    fmt.Println(service.OutputSchema, service.Contract)
+}
+providers, err := raw.ServiceDescriptors("summarize") // one entry per provider
+services, err := raw.NodeServices(providerNodeID)     // every service of one node
+```
+
+The lookup returns nothing when the node is not known to serve the service, and a description with every field empty when it serves it without describing it. Providers of one service may describe it differently; `service_descriptors` reports each as it is and never merges them.
+
+**A description is the provider's claim.** The mesh carries it and checks its shape, not its truth: nothing compares a request or a reply against the schema. Treat it as you would any documentation from the peer, and validate what you receive if it matters.
+
+What a description may hold:
+
+- A schema is JSON Schema text of at most 64 KiB, and must parse as a JSON object or a boolean.
+- A contract is 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`.
+- A codec is 1 to 32 characters from the same set plus `+`.
+- A description that breaks a limit is refused when you declare it, and nothing is announced.
+
+Alongside the fields, a provider announces a **schema fingerprint**: 32 hex digits computed from the codec and both schemas. Whitespace and key order in the schema text do not change it, and the contract is not part of it. Two providers with the same fingerprint declared the same schemas. Each binding computes it for a description you hold (`ServiceDescriptor::fingerprint` in Rust, `serviceSchemaFingerprint`, `service_schema_fingerprint`, `net.ServiceSchemaFingerprint`), so a caller can compare what it was built against with what a provider announces.
+
+Schemas derived in different languages differ in text even when the types agree, so their fingerprints differ too. When a service has providers in more than one language, compare the contract instead: it is whatever string the providers agree to announce.
+
+A schema travels apart from the service's own announcement entry, so a peer can briefly hold the fingerprint before the schema arrives. Each binding tells you whether what it holds is complete: `fingerprint_matches()` in Rust, and a `whole` field elsewhere.
+
+Three things a description does not do:
+
+- **Old peers are unaffected.** A peer that predates descriptions still sees the service by name and calls it as before.
+- **Private services are not described.** A service served to an organization keeps its description to itself; only public services announce one.
+- **Schemas count toward the announcement.** A node's announcement has a size budget, and a description that would push it over is refused when you declare it.
+
+On the command line, `net-mesh cap show` and `net-mesh cap nodes` list each service a node announces with its contract and schema fingerprint.
+
 ## Capability-targeted calls
 
 The interesting cases come when you don't just want *any* server — you want a server that matches some capability. nRPC carries a serialized predicate alongside the call. Servers that opt into predicate-pushdown evaluate it against their local capability set; a mismatched server refuses the call without invoking the handler:
