@@ -2,6 +2,7 @@
 name = "net-deck"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "Operator cyberdeck — terminal UI for the Net mesh"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ai-2070/net"

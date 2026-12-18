@@ -2,6 +2,7 @@
 name = "net-mesh-wire"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "Net mesh wire layer: packet protocol, Noise handshake, packet AEAD, reliability, sessions and the routing envelope. tokio-free and wasm32-clean."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ai-2070/net"

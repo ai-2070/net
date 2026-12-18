@@ -4280,6 +4280,22 @@ jobs:
           python3 .github/scripts/check-versions.py
           python3 .github/scripts/check-versions.py --self-test
 
+      # The declared minimum Rust version (`rust-version`, the MSRV) is a
+      # promise that every crate builds with that compiler, and nothing
+      # tests a promise unless CI builds with it. The only compiler CI
+      # builds with is the `rust-toolchain.toml` pin, so the declared
+      # version is held to that pin's minor: lower would claim support
+      # nothing here has compiled, higher and cargo refuses its own pin.
+      # Also fails on a member that does not inherit it, on the leaf crate
+      # (not a member, so it is written out), and on a workflow that
+      # installs a numbered toolchain other than the pin: a second copy a
+      # toolchain bump would miss.
+      - name: Guard — the declared Rust version is the pinned toolchain's
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 .github/scripts/check-rust-version.py
+          python3 .github/scripts/check-rust-version.py --self-test
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -4434,7 +4450,7 @@ jobs:
         run: python3 .github/scripts/check-python-wheel-features.py
 
       # Match `net/crates/net/rust-toolchain.toml` directly so the
-      # pinned 1.100.0 toolchain is installed up-front rather than
+      # pinned toolchain is installed up-front rather than
       # auto-fetched mid-`maturin develop` by rustup (which has flaked
       # — partial download leaves `rustc` absent on the new toolchain).
       - name: Install Rust

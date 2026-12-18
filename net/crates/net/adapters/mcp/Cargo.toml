@@ -2,6 +2,7 @@
 name = "net-mesh-mcp"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "MCP (Model Context Protocol) edge adapter for the Net mesh — net wrap / net mcp serve"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ai-2070/net"

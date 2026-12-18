@@ -2,6 +2,7 @@
 name = "net-aggregator-daemon"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "Long-running daemon that hosts net-mesh AggregatorRegistry + aggregator groups"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ai-2070/net"

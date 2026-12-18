@@ -2,6 +2,7 @@
 name = "net-mesh-sdk"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "Ergonomic Rust SDK for the Net mesh network"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ai-2070/net"
