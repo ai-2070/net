@@ -270,3 +270,6 @@ tick.
    and cache the streaming reply channel.
 5. Capability-parts housekeeping and storage write paths when workloads show
    large origin counts, large Redex logs, or payment state growth.
+
+The combined slice order across all open performance audits is in
+[`../plans/PERF_AUDIT_2026_12_18_REMEDIATION_PLAN.md`](../plans/PERF_AUDIT_2026_12_18_REMEDIATION_PLAN.md).
