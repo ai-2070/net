@@ -23751,7 +23751,13 @@ impl MeshNode {
         service: &str,
         descriptor: ServiceDescriptor,
     ) -> Result<ServiceDescription, DescribeServiceError> {
-        let token = self.service_descriptions.declare(service, descriptor)?;
+        // Reserved, not published: until the check below passes, only this
+        // thread sees the descriptor. Published first, a descriptor that is
+        // about to be refused would be part of this node's announcement for
+        // a moment, and a registration checking its own fit just then would
+        // be refused because of it.
+        let token = self.service_descriptions.reserve(service, descriptor)?;
+        // Dropped on any early return below, which withdraws the reservation.
         let description = ServiceDescription {
             descriptions: Arc::clone(&self.service_descriptions),
             service: service.to_owned(),
@@ -23767,6 +23773,7 @@ impl MeshNode {
                 reason: e.to_string(),
             });
         }
+        self.service_descriptions.publish(service, token);
         Ok(description)
     }
 

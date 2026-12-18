@@ -45,8 +45,25 @@ pub(super) struct ServiceDescriptions {
 
 #[derive(Default)]
 struct Declared {
-    by_service: BTreeMap<String, (u64, ServiceDescriptor)>,
+    by_service: BTreeMap<String, Entry>,
     next_token: u64,
+}
+
+struct Entry {
+    token: u64,
+    descriptor: ServiceDescriptor,
+    /// `Some` while the declaration is still being checked: the descriptor
+    /// holds the name, and is visible to the thread checking it and to
+    /// nobody else. See [`ServiceDescriptions::reserve`].
+    checking: Option<std::thread::ThreadId>,
+}
+
+impl Entry {
+    /// Whether the current thread sees this descriptor.
+    fn visible(&self) -> bool {
+        self.checking
+            .is_none_or(|thread| thread == std::thread::current().id())
+    }
 }
 
 impl ServiceDescriptions {
@@ -57,27 +74,69 @@ impl ServiceDescriptions {
         }
     }
 
-    /// Keep `descriptor` for `service`. The token names this declaration:
-    /// only it can take the descriptor away again.
-    pub(super) fn declare(
+    /// Hold `service`'s name for `descriptor` without publishing it. The
+    /// token names this declaration: only it can publish the descriptor or
+    /// take it away again.
+    ///
+    /// A descriptor has to be checked against what the node would then
+    /// announce before anyone else sees it. Published first and checked
+    /// second, a descriptor that is about to be refused is briefly part of
+    /// the node's announcement: a registration checking its own fit at
+    /// that moment is refused because of it, and the announcer may send
+    /// it. So a reserved descriptor is applied only for the thread that
+    /// reserved it, which is the one running the check, until
+    /// [`Self::publish`]. The announcer is not woken.
+    pub(super) fn reserve(
         &self,
         service: &str,
         descriptor: ServiceDescriptor,
     ) -> Result<u64, DescribeServiceError> {
         descriptor.validate(service)?;
-        let token = {
+        let mut declared = self.declared.lock();
+        if declared.by_service.contains_key(service) {
+            return Err(DescribeServiceError::AlreadyDescribed(service.to_owned()));
+        }
+        declared.next_token += 1;
+        let token = declared.next_token;
+        declared.by_service.insert(
+            service.to_owned(),
+            Entry {
+                token,
+                descriptor,
+                checking: Some(std::thread::current().id()),
+            },
+        );
+        Ok(token)
+    }
+
+    /// Publish a reserved descriptor: every reader sees it from here, and
+    /// the announcer is woken.
+    pub(super) fn publish(&self, service: &str, token: u64) {
+        let published = {
             let mut declared = self.declared.lock();
-            if declared.by_service.contains_key(service) {
-                return Err(DescribeServiceError::AlreadyDescribed(service.to_owned()));
+            match declared.by_service.get_mut(service) {
+                Some(entry) if entry.token == token && entry.checking.is_some() => {
+                    entry.checking = None;
+                    true
+                }
+                _ => false,
             }
-            declared.next_token += 1;
-            let token = declared.next_token;
-            declared
-                .by_service
-                .insert(service.to_owned(), (token, descriptor));
-            token
         };
-        self.signal();
+        if published {
+            self.signal();
+        }
+    }
+
+    /// [`Self::reserve`] and [`Self::publish`] in one step, for a
+    /// descriptor nothing has to check.
+    #[cfg(test)]
+    pub(super) fn declare(
+        &self,
+        service: &str,
+        descriptor: ServiceDescriptor,
+    ) -> Result<u64, DescribeServiceError> {
+        let token = self.reserve(service, descriptor)?;
+        self.publish(service, token);
         Ok(token)
     }
 
@@ -85,17 +144,24 @@ impl ServiceDescriptions {
     /// made it. A stale token (the descriptor was replaced since) does
     /// nothing.
     pub(super) fn withdraw(&self, service: &str, token: u64) -> bool {
+        // `Some(was_published)` when this declaration's descriptor was
+        // removed.
         let withdrawn = {
             let mut declared = self.declared.lock();
             match declared.by_service.get(service) {
-                Some((held, _)) if *held == token => declared.by_service.remove(service).is_some(),
-                _ => false,
+                Some(entry) if entry.token == token => declared
+                    .by_service
+                    .remove(service)
+                    .map(|entry| entry.checking.is_none()),
+                _ => None,
             }
         };
-        if withdrawn {
+        // A descriptor that was never published changed nothing anyone
+        // announced: there is nothing to wake the announcer for.
+        if withdrawn == Some(true) {
             self.signal();
         }
-        withdrawn
+        withdrawn.is_some()
     }
 
     /// What `service` declares, if anything.
@@ -104,7 +170,8 @@ impl ServiceDescriptions {
             .lock()
             .by_service
             .get(service)
-            .map(|(_, descriptor)| descriptor.clone())
+            .filter(|entry| entry.visible())
+            .map(|entry| entry.descriptor.clone())
     }
 
     /// `caps` with the descriptor of every service in `public` that has
@@ -125,8 +192,8 @@ impl ServiceDescriptions {
             return caps;
         }
         for service in public {
-            if let Some((_, descriptor)) = declared.by_service.get(service) {
-                caps = descriptor.apply(service, caps);
+            if let Some(entry) = declared.by_service.get(service).filter(|e| e.visible()) {
+                caps = entry.descriptor.apply(service, caps);
             }
         }
         caps
@@ -273,5 +340,74 @@ mod tests {
         ));
         assert_eq!(descriptions.get("svc"), None);
         assert!(!rx.has_changed().unwrap());
+    }
+
+    /// A descriptor being checked is not part of what the node announces.
+    /// It holds its name, and the thread checking it sees it applied; every
+    /// other thread sees the node as it was, and the announcer is not
+    /// woken. Refused, it leaves without anyone having seen it; published,
+    /// everyone sees it and the announcer is woken once.
+    ///
+    /// Inverse: make `Entry::visible` return `true` — the other thread sees
+    /// the reserved descriptor.
+    #[test]
+    fn a_descriptor_being_checked_is_seen_only_by_its_checker() {
+        let (descriptions, rx) = registry();
+        let descriptions = Arc::new(descriptions);
+        let applied = |descriptions: &ServiceDescriptions| {
+            descriptions
+                .apply(
+                    &names(&["svc"]),
+                    &[],
+                    CapabilitySet::new().add_tag("nrpc:svc"),
+                )
+                .has_tag("nrpc-contract:svc=2")
+        };
+        let elsewhere = |descriptions: &Arc<ServiceDescriptions>| {
+            let descriptions = Arc::clone(descriptions);
+            std::thread::spawn(move || {
+                let applied = descriptions
+                    .apply(
+                        &names(&["svc"]),
+                        &[],
+                        CapabilitySet::new().add_tag("nrpc:svc"),
+                    )
+                    .has_tag("nrpc-contract:svc=2");
+                (applied, descriptions.get("svc").is_some())
+            })
+            .join()
+            .unwrap()
+        };
+        let signalled = |rx: &tokio::sync::watch::Receiver<u64>| *rx.borrow();
+
+        let token = descriptions.reserve("svc", on_contract("2")).unwrap();
+        assert!(
+            applied(&descriptions),
+            "the checker sees what it is checking"
+        );
+        assert_eq!(elsewhere(&descriptions), (false, false));
+        assert_eq!(signalled(&rx), 0, "the announcer is not woken");
+        // The name is held: a second declaration cannot take it.
+        assert!(matches!(
+            descriptions.reserve("svc", on_contract("3")),
+            Err(DescribeServiceError::AlreadyDescribed(_))
+        ));
+
+        // Refused: gone, and nothing was ever announced or signalled.
+        assert!(descriptions.withdraw("svc", token));
+        assert_eq!(elsewhere(&descriptions), (false, false));
+        assert_eq!(signalled(&rx), 0);
+
+        // Accepted: published to everyone, announcer woken once.
+        let token = descriptions.reserve("svc", on_contract("2")).unwrap();
+        descriptions.publish("svc", token);
+        assert_eq!(elsewhere(&descriptions), (true, true));
+        assert_eq!(signalled(&rx), 1);
+        // Publishing twice, or with a stale token, changes nothing.
+        descriptions.publish("svc", token);
+        descriptions.publish("svc", token + 99);
+        assert_eq!(signalled(&rx), 1);
+        assert!(descriptions.withdraw("svc", token));
+        assert_eq!(signalled(&rx), 2);
     }
 }

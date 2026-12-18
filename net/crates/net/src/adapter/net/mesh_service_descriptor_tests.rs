@@ -322,6 +322,55 @@ async fn a_schema_too_large_for_a_whole_set_announcement_is_refused() {
         .expect("fits as parts");
 }
 
+/// A description that is going to be refused is never part of what the
+/// node would announce, not even while it is being checked. One task keeps
+/// declaring a description too large for this node to announce; another
+/// keeps registering an unrelated service, whose own fit is checked against
+/// the node's whole announcement. That registration never fails.
+///
+/// Inverse: publish before checking in `describe_service` (`declare` in
+/// place of `reserve`) — now and then the registration sees the oversized
+/// description and is refused with `CapabilityRefused`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_description_never_refuses_another_registration() {
+    let schema = format!(r#"{{"description":"{}"}}"#, "x".repeat(20_000));
+    let provider = node(false).await;
+    let _serving = serve(&provider, "svc").expect("serve");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let describing = tokio::spawn({
+        let (provider, stop) = (provider.clone(), stop.clone());
+        async move {
+            let mut refusals = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let refused = provider.describe_service(
+                    "svc",
+                    ServiceDescriptor::new().with_output_schema(schema.clone()),
+                );
+                assert!(matches!(
+                    refused,
+                    Err(DescribeServiceError::Unannounceable { .. })
+                ));
+                refusals += 1;
+                tokio::task::yield_now().await;
+            }
+            refusals
+        }
+    });
+
+    for round in 0..400 {
+        let other = serve(&provider, "other").unwrap_or_else(|e| {
+            panic!("round {round}: an unrelated registration was refused: {e}")
+        });
+        drop(other);
+        tokio::task::yield_now().await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let refusals = describing.await.expect("the describing task");
+    assert!(refusals > 0, "the refused description was never attempted");
+    assert_eq!(provider.local_service_descriptor("svc"), None);
+}
+
 // ---------------------------------------------------------------------------
 // Selecting providers by contract or schema fingerprint
 // ---------------------------------------------------------------------------
