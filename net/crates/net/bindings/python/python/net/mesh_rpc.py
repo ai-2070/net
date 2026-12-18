@@ -959,6 +959,66 @@ class TypedMeshRpc:
         """All node ids advertising ``nrpc:<service>``."""
         return list(self._raw.find_service_nodes(service))
 
+    def describe_service(
+        self,
+        service: str,
+        *,
+        input_schema: Optional[str] = None,
+        output_schema: Optional[str] = None,
+        codec: Optional[str] = "json",
+        contract: Optional[str] = None,
+    ) -> Any:
+        """Declare what ``service`` says about itself: its request and
+        response schemas (JSON Schema, as text), its codec and a contract
+        version. A peer that discovers the service can then read them
+        without sharing this provider's types.
+
+        The description is announced while the service is served publicly,
+        until ``close()`` on the returned handle or the mesh's
+        ``shutdown()``. Describing and serving are independent, and either
+        may come first. Handlers registered through :meth:`serve` speak
+        JSON, so ``codec`` defaults to ``"json"`` here; pass ``None`` to
+        leave it undeclared.
+
+        A description is this provider's claim: nothing checks a request
+        or a reply against it. Raises ``RpcError`` when it is malformed,
+        over a limit, a duplicate, or would make this node's announcement
+        unsendable.
+        """
+        return self._raw.describe_service(
+            service,
+            input_schema=input_schema,
+            output_schema=output_schema,
+            codec=codec,
+            contract=contract,
+        )
+
+    def service_descriptor(
+        self, node_id: int, service: str
+    ) -> Optional[dict[str, Any]]:
+        """What ``node_id`` announces about its ``service``, or ``None``
+        when it is not known to announce the service at all.
+
+        The dict holds ``input_schema``, ``output_schema``, ``codec``,
+        ``contract`` and ``fingerprint`` (each ``None`` when undeclared)
+        and ``whole``: whether the announced fingerprint matches the
+        announced schemas, which is ``False`` while part of the
+        description has not arrived yet. A claim, not a guarantee.
+        """
+        return self._raw.service_descriptor(node_id, service)
+
+    def service_descriptors(
+        self, service: str
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """What each provider of ``service`` announces about it, by node
+        id. Providers that disagree are reported as they are."""
+        return list(self._raw.service_descriptors(service))
+
+    def node_services(self, node_id: int) -> list[tuple[str, dict[str, Any]]]:
+        """Every service ``node_id`` announces, by name, with what each
+        declares."""
+        return list(self._raw.node_services(node_id))
+
     # ---- client-streaming (S2-C1) -------------------------------------------
 
     def call_client_stream(
@@ -1473,6 +1533,66 @@ class AsyncTypedMeshRpc:
         :meth:`TypedMeshRpc.find_service_nodes`.
         """
         return self._raw.find_service_nodes(service)
+
+    def describe_service(
+        self,
+        service: str,
+        *,
+        input_schema: Optional[str] = None,
+        output_schema: Optional[str] = None,
+        codec: Optional[str] = "json",
+        contract: Optional[str] = None,
+    ) -> Any:
+        """Declare what ``service`` says about itself: its request and
+        response schemas (JSON Schema, as text), its codec and a contract
+        version. A peer that discovers the service can then read them
+        without sharing this provider's types.
+
+        The description is announced while the service is served publicly,
+        until ``close()`` on the returned handle or the mesh's
+        ``shutdown()``. Describing and serving are independent, and either
+        may come first. Handlers registered through :meth:`serve` speak
+        JSON, so ``codec`` defaults to ``"json"`` here; pass ``None`` to
+        leave it undeclared.
+
+        A description is this provider's claim: nothing checks a request
+        or a reply against it. Raises ``RpcError`` when it is malformed,
+        over a limit, a duplicate, or would make this node's announcement
+        unsendable.
+        """
+        return self._raw.describe_service(
+            service,
+            input_schema=input_schema,
+            output_schema=output_schema,
+            codec=codec,
+            contract=contract,
+        )
+
+    def service_descriptor(
+        self, node_id: int, service: str
+    ) -> Optional[dict[str, Any]]:
+        """What ``node_id`` announces about its ``service``, or ``None``
+        when it is not known to announce the service at all.
+
+        The dict holds ``input_schema``, ``output_schema``, ``codec``,
+        ``contract`` and ``fingerprint`` (each ``None`` when undeclared)
+        and ``whole``: whether the announced fingerprint matches the
+        announced schemas, which is ``False`` while part of the
+        description has not arrived yet. A claim, not a guarantee.
+        """
+        return self._raw.service_descriptor(node_id, service)
+
+    def service_descriptors(
+        self, service: str
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """What each provider of ``service`` announces about it, by node
+        id. Providers that disagree are reported as they are."""
+        return list(self._raw.service_descriptors(service))
+
+    def node_services(self, node_id: int) -> list[tuple[str, dict[str, Any]]]:
+        """Every service ``node_id`` announces, by name, with what each
+        declares."""
+        return list(self._raw.node_services(node_id))
 
     # ---- duplex (call_duplex) ---------------------------------------------
 

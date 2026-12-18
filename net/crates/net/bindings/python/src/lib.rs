@@ -4667,6 +4667,8 @@ fn _net(m: &Bound<'_, PyModule>) -> PyResult<()> {
         // wrapper module on top of these classes.
         m.add_class::<mesh_rpc::PyMeshRpc>()?;
         m.add_class::<mesh_rpc::PyAsyncMeshRpc>()?;
+        m.add_class::<mesh_rpc::PyServiceDescription>()?;
+        m.add_function(wrap_pyfunction!(mesh_rpc::service_schema_fingerprint, m)?)?;
         // The sync streaming handles. `net/mesh_rpc.py` imports these six by
         // name in one `from net._net import (...)`; before they were registered
         // here, that single import failed and the module's `except ImportError`

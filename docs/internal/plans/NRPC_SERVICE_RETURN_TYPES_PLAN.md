@@ -182,13 +182,34 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   are not shown there, because the snapshot those commands read holds tags
   only; phase 7 reads them.
 
-### 5. Bindings
+### 5. Bindings — landed
 
-- Expose declaring and reading in TypeScript, Python and Go.
-- Add shared golden vectors under `tests/cross_lang_*`, so all four languages
-  agree on the bytes.
-- Any change to an `extern "C"` signature updates the headers and the Go ABI
-  tests in the same commit.
+- **TypeScript** (`@net-mesh/core/mesh_rpc`): `describeService`,
+  `serviceDescriptor`, `serviceDescriptors`, `nodeServices` on `TypedMeshRpc`,
+  and `serviceSchemaFingerprint`.
+- **Python** (`net`): `describe_service`, `service_descriptor`,
+  `service_descriptors`, `node_services` on the sync and async `MeshRpc` and
+  their typed wrappers, and `service_schema_fingerprint`.
+- **Go and C**: seven additive `net_rpc_*` functions carrying descriptions as
+  JSON, wrapped in Go as `DescribeService`, `ServiceDescriptor`,
+  `ServiceDescriptors`, `NodeServices` and `ServiceSchemaFingerprint`. No
+  existing signature changed, so `NET_RPC_ABI_VERSION` stays `0x0004`; the
+  header, both export baselines and the C surface record moved in the same
+  commit.
+- Every binding returns what a provider announced with a `whole` flag: whether
+  the announced fingerprint matches the schemas and codec held. It is false
+  while a schema has not arrived yet.
+- In the TypeScript and Python typed wrappers, describing a service declares
+  the `json` codec unless the caller names another, since those wrappers only
+  speak JSON.
+- **Shared vectors**: `tests/cross_lang_capability/service_descriptor.json`
+  is read by the Rust, TypeScript, Python and Go tests, so all four produce
+  the same fingerprints.
+- **Leaf**: the small-device receiver derives the two selector tags from a
+  service entry's body, as the core does, and refuses the bodies the core
+  refuses.
+- Not done: a declare helper that derives the schema from a type in
+  TypeScript or Python. A caller passes the schema text.
 
 ### 6. Docs
 
@@ -291,5 +312,5 @@ Needs phases 1 and 4.
 
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
-- Phases 1–4: landed.
-- Phases 5–9: in progress, in order.
+- Phases 1–5: landed.
+- Phases 6–9: in progress, in order.

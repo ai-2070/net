@@ -493,6 +493,89 @@ int net_rpc_find_service_nodes(
     uint64_t** out_ptr, size_t* out_count,
     char** out_err);
 
+/* =========================================================================
+ * Service descriptions
+ *
+ * A service announces its name and nothing else unless it is described.
+ * A description crosses this boundary as JSON: an object of the declared
+ * fields, an undeclared one absent.
+ *
+ *   {"input_schema": "<JSON Schema text>", "output_schema": "<JSON Schema
+ *    text>", "codec": "json", "contract": "2"}
+ *
+ * What a provider announced comes back the same way, with `fingerprint`
+ * (its schema fingerprint) and `whole` (whether that fingerprint matches
+ * the schemas and codec held; false while part of the description has not
+ * arrived yet) added. It is the provider's claim: nothing checked it.
+ * ========================================================================= */
+
+typedef struct ServiceDescriptionC ServiceDescriptionC;
+
+/* Declare what `service` says about itself. `descriptor_json` is the JSON
+ * object above; NULL or empty declares nothing. On success writes an owned
+ * handle to `*out_description`. The description is announced while the
+ * service is served publicly and the handle is open; describing and
+ * serving are independent, and either may come first.
+ *
+ * Returns NET_RPC_ERR_CALL_FAILED with a message when the description is
+ * malformed or over a limit, the service is already described, or this
+ * node's announcement with it would be refused. */
+int net_rpc_describe_service(
+    MeshRpcHandle* handle,
+    const char* service_ptr, size_t service_len,
+    const char* descriptor_json_ptr, size_t descriptor_json_len,
+    ServiceDescriptionC** out_description,
+    char** out_err);
+
+/* Withdraw the description. The service keeps running, announced by name
+ * alone. Idempotent, and a no-op on NULL. */
+void net_rpc_service_description_close(ServiceDescriptionC* description);
+
+/* Free the handle, withdrawing the description if it is still open.
+ * Idempotent on NULL. */
+void net_rpc_service_description_free(ServiceDescriptionC* description);
+
+/* What `node_id` announces about its `service`, as a JSON object written
+ * to `(*out_ptr, *out_len)`; free it with net_rpc_response_free. Writes
+ * `(NULL, 0)` and returns NET_RPC_OK when the node is not known to
+ * announce the service at all. */
+int net_rpc_service_descriptor(
+    MeshRpcHandle* handle,
+    uint64_t node_id,
+    const char* service_ptr, size_t service_len,
+    uint8_t** out_ptr, size_t* out_len,
+    char** out_err);
+
+/* What each provider of `service` announces about it: a JSON array of
+ * `{"node_id": "<decimal>", "service": {...}}` by node id, written to
+ * `(*out_ptr, *out_len)`; free it with net_rpc_response_free. Providers
+ * that disagree are reported as they are, never merged. The node id is a
+ * string because not every JSON reader holds 64 bits in a number. */
+int net_rpc_service_descriptors(
+    MeshRpcHandle* handle,
+    const char* service_ptr, size_t service_len,
+    uint8_t** out_ptr, size_t* out_len,
+    char** out_err);
+
+/* Every service `node_id` announces: a JSON array of
+ * `{"name": "...", "service": {...}}` by name, written to
+ * `(*out_ptr, *out_len)`; free it with net_rpc_response_free. */
+int net_rpc_node_services(
+    MeshRpcHandle* handle,
+    uint64_t node_id,
+    uint8_t** out_ptr, size_t* out_len,
+    char** out_err);
+
+/* The schema fingerprint of the description in `descriptor_json`: its hex
+ * digits written to `(*out_ptr, *out_len)`, not NUL-terminated; free them
+ * with net_rpc_response_free. Writes `(NULL, 0)` and returns NET_RPC_OK
+ * when the description declares neither a schema nor a codec. Whitespace
+ * and key order in the schema text do not change it. */
+int net_rpc_service_schema_fingerprint(
+    const char* descriptor_json_ptr, size_t descriptor_json_len,
+    uint8_t** out_ptr, size_t* out_len,
+    char** out_err);
+
 /* Forward declarations for the streaming handles. These are used by the
  * function-pointer typedefs below, and without them a translation unit that
  * includes only `net_rpc.h` fails to parse ("unknown type name"): the

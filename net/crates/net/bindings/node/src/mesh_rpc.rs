@@ -43,6 +43,9 @@ use napi::threadsafe_function::{
 };
 use napi_derive::napi;
 
+use ::net::adapter::net::behavior::service_descriptor::{
+    AnnouncedService as InnerAnnouncedService, ServiceDescriptor as InnerServiceDescriptor,
+};
 use ::net::adapter::net::cortex::{
     RequestStream as InnerRequestStream, RpcCallEvent as InnerRpcCallEvent,
     RpcCallStatus as InnerRpcCallStatus, RpcClientStreamingHandler, RpcContext,
@@ -60,6 +63,7 @@ use ::net::adapter::net::mesh_rpc_metrics::{
     RpcMetricsSnapshot as InnerRpcMetricsSnapshot, ServiceMetrics as InnerServiceMetrics,
 };
 use ::net::adapter::net::MeshNode;
+use ::net::adapter::net::ServiceDescription as InnerServiceDescription;
 
 // ============================================================================
 // Stable error prefix — matches the convention in cortex.rs (cortex:,
@@ -810,6 +814,158 @@ impl ServeHandle {
     pub fn is_closed(&self) -> bool {
         let guard = self.inner.lock();
         guard.is_none()
+    }
+}
+
+// ============================================================================
+// Service descriptions (NRPC_SERVICE_RETURN_TYPES_PLAN, phase 5).
+// ============================================================================
+
+/// What a service declares about itself. Every field is optional.
+#[napi(object, js_name = "ServiceDescriptor")]
+#[derive(Default)]
+pub struct ServiceDescriptorJs {
+    /// JSON Schema of the request body, as text.
+    pub input_schema: Option<String>,
+    /// JSON Schema of the response body, as text. For a streaming
+    /// service it describes one item.
+    pub output_schema: Option<String>,
+    /// The codec the bodies travel in (`json`, `raw`, …).
+    pub codec: Option<String>,
+    /// A version of the service's contract, chosen by the provider.
+    pub contract: Option<String>,
+}
+
+impl From<ServiceDescriptorJs> for InnerServiceDescriptor {
+    fn from(js: ServiceDescriptorJs) -> Self {
+        Self {
+            input_schema: js.input_schema,
+            output_schema: js.output_schema,
+            codec: js.codec,
+            contract: js.contract,
+        }
+    }
+}
+
+/// What a provider announced about one of its services. A claim: the
+/// fields are as the provider sent them.
+#[napi(object, js_name = "AnnouncedService")]
+pub struct AnnouncedServiceJs {
+    /// The request schema.
+    pub input_schema: Option<String>,
+    /// The response schema.
+    pub output_schema: Option<String>,
+    /// The codec name.
+    pub codec: Option<String>,
+    /// The contract version.
+    pub contract: Option<String>,
+    /// The schema fingerprint the provider announced.
+    pub fingerprint: Option<String>,
+    /// Whether the announced fingerprint is the one the announced
+    /// schemas and codec produce. `false` means the announcement is
+    /// inconsistent, or that part of it has not arrived yet: schemas
+    /// travel apart from the service's own entry.
+    pub whole: bool,
+}
+
+impl From<InnerAnnouncedService> for AnnouncedServiceJs {
+    fn from(announced: InnerAnnouncedService) -> Self {
+        Self {
+            whole: announced.fingerprint_matches(),
+            input_schema: announced.input_schema,
+            output_schema: announced.output_schema,
+            codec: announced.codec,
+            contract: announced.contract,
+            fingerprint: announced.fingerprint,
+        }
+    }
+}
+
+/// One provider's description of a service.
+#[napi(object, js_name = "ProviderService")]
+pub struct ProviderServiceJs {
+    /// The provider.
+    pub node_id: BigInt,
+    /// What it announces.
+    pub service: AnnouncedServiceJs,
+}
+
+/// One of a node's services.
+#[napi(object, js_name = "NamedService")]
+pub struct NamedServiceJs {
+    /// The service name.
+    pub name: String,
+    /// What the node announces about it.
+    pub service: AnnouncedServiceJs,
+}
+
+/// The schema fingerprint of `descriptor`: what a provider declaring it
+/// announces, and what a caller can select providers on. `null` when it
+/// declares neither a schema nor a codec.
+// napi exports it to JavaScript; nothing in Rust calls it.
+#[allow(dead_code)]
+#[napi]
+pub fn service_schema_fingerprint(descriptor: ServiceDescriptorJs) -> Option<String> {
+    InnerServiceDescriptor::from(descriptor).fingerprint()
+}
+
+fn bigint_node_id(node_id: BigInt) -> Result<u64> {
+    let (negative, value, lossless) = node_id.get_u64();
+    if negative || !lossless {
+        return Err(nrpc_err("invalid_node_id", "node id is not a u64"));
+    }
+    Ok(value)
+}
+
+/// A description with the node it is declared on. The node is held so the
+/// keepalive entry keeps its key alive, as a serve registration's does.
+type HeldDescription = Arc<Mutex<Option<(Arc<MeshNode>, InnerServiceDescription)>>>;
+
+/// A service's description, for as long as it is not closed. The node
+/// holds it, as it holds a serve registration (`keepalive`): it lasts
+/// until `close()` or the mesh's `shutdown()`, whether or not this
+/// handle is kept referenced.
+#[napi]
+pub struct ServiceDescription {
+    inner: HeldDescription,
+    registration: crate::keepalive::Registration,
+    service: String,
+}
+
+impl ServiceDescription {
+    fn held(node: &Arc<MeshNode>, inner: InnerServiceDescription) -> Self {
+        let service = inner.service().to_owned();
+        let inner = Arc::new(Mutex::new(Some((Arc::clone(node), inner))));
+        let registration = crate::keepalive::hold(node, &inner, None);
+        Self {
+            inner,
+            registration,
+            service,
+        }
+    }
+}
+
+#[napi]
+impl ServiceDescription {
+    /// The service described.
+    #[napi(getter)]
+    pub fn service(&self) -> String {
+        self.service.clone()
+    }
+
+    /// Withdraw the description. The service keeps running, announced
+    /// by name alone. Idempotent.
+    #[napi]
+    pub fn close(&self) {
+        let taken = self.inner.lock().take();
+        drop(taken);
+        self.registration.forget();
+    }
+
+    /// `true` once `close()` has been called (or the mesh shut down).
+    #[napi]
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().is_none()
     }
 }
 
@@ -2581,6 +2737,81 @@ impl MeshRpc {
             .find_service_nodes(&service)
             .into_iter()
             .map(BigInt::from)
+            .collect())
+    }
+
+    // ---- service descriptions -------------------------------------------
+
+    /// Declare what `service` says about itself: its request and
+    /// response schemas (JSON Schema, as text), its codec and a
+    /// contract version. Announced with the service for as long as it
+    /// is served publicly, until `close()` on the returned handle or
+    /// the mesh's `shutdown()`. Describing and serving are independent:
+    /// either may come first.
+    ///
+    /// A description is this provider's claim. Nothing checks a request
+    /// or a reply against it.
+    ///
+    /// Throws `nrpc:describe_failed` when the description is malformed
+    /// or over a limit, the service is already described, or this
+    /// node's announcement with it would be refused.
+    #[napi]
+    pub fn describe_service(
+        &self,
+        service: String,
+        descriptor: ServiceDescriptorJs,
+    ) -> Result<ServiceDescription> {
+        let node = self.node()?;
+        let inner = node
+            .describe_service(&service, descriptor.into())
+            .map_err(|e| nrpc_err("describe_failed", e))?;
+        Ok(ServiceDescription::held(&node, inner))
+    }
+
+    /// What `nodeId` announces about its `service`, or `null` when it
+    /// is not known to announce the service at all. A service announced
+    /// with no description has every field unset.
+    #[napi]
+    pub fn service_descriptor(
+        &self,
+        node_id: BigInt,
+        service: String,
+    ) -> Result<Option<AnnouncedServiceJs>> {
+        let node_id = bigint_node_id(node_id)?;
+        Ok(self
+            .node()?
+            .service_descriptor(node_id, &service)
+            .map(Into::into))
+    }
+
+    /// What each provider of `service` announces about it, by node id.
+    /// Providers that disagree are reported as they are, never merged.
+    #[napi]
+    pub fn service_descriptors(&self, service: String) -> Result<Vec<ProviderServiceJs>> {
+        Ok(self
+            .node()?
+            .service_descriptors(&service)
+            .into_iter()
+            .map(|(node_id, announced)| ProviderServiceJs {
+                node_id: BigInt::from(node_id),
+                service: announced.into(),
+            })
+            .collect())
+    }
+
+    /// Every service `nodeId` announces, by name, with what each
+    /// declares.
+    #[napi]
+    pub fn node_services(&self, node_id: BigInt) -> Result<Vec<NamedServiceJs>> {
+        let node_id = bigint_node_id(node_id)?;
+        Ok(self
+            .node()?
+            .node_services(node_id)
+            .into_iter()
+            .map(|(name, announced)| NamedServiceJs {
+                name,
+                service: announced.into(),
+            })
             .collect())
     }
 

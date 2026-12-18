@@ -135,6 +135,80 @@ export interface ServeHandle {
  * `native.MeshRpc` instance both conform to this interface. Used
  * as the `TypedMeshRpc` constructor parameter type.
  */
+/**
+ * What a service declares about itself. Every field is optional; a
+ * service that declares nothing is announced by name alone.
+ *
+ * A description is the provider's claim. Nothing checks a request or a
+ * reply against it.
+ */
+export interface ServiceDescriptor {
+  /** JSON Schema of the request body, as text. */
+  inputSchema?: string
+  /**
+   * JSON Schema of the response body, as text. For a streaming service
+   * it describes one item, not the stream.
+   */
+  outputSchema?: string
+  /**
+   * The codec the bodies travel in (`json`, `raw`, …). A JSON Schema
+   * describes the JSON form of a value, so a caller needs this to know
+   * whether the schema is what it will see on the wire.
+   */
+  codec?: string
+  /**
+   * A version of the service's contract, chosen by the provider: 1 to 64
+   * of `a-z`, `0-9`, `.`, `_`, `-`. The selector to use when providers
+   * are written in more than one language, whose derived schemas (and so
+   * fingerprints) differ even when their types agree.
+   */
+  contract?: string
+}
+
+/** What a provider announced about one of its services. */
+export interface AnnouncedService {
+  inputSchema?: string
+  outputSchema?: string
+  codec?: string
+  contract?: string
+  /** The schema fingerprint the provider announced. */
+  fingerprint?: string
+  /**
+   * Whether the announced fingerprint is the one the announced schemas
+   * and codec produce. `false` means the announcement is inconsistent, or
+   * that part of it has not arrived yet: schemas travel apart from the
+   * service's own entry.
+   */
+  whole: boolean
+}
+
+/** One provider's description of a service. */
+export interface ProviderService {
+  nodeId: bigint
+  service: AnnouncedService
+}
+
+/** One of a node's services. */
+export interface NamedService {
+  name: string
+  service: AnnouncedService
+}
+
+/**
+ * A service's description. It lasts until `close()` or the mesh's
+ * `shutdown()`, whether or not this handle is kept referenced.
+ */
+export interface ServiceDescription {
+  /** The service described. */
+  readonly service: string
+  /**
+   * Withdraw the description. The service keeps running, announced by
+   * name alone. Idempotent.
+   */
+  close(): void
+  isClosed(): boolean
+}
+
 export interface RawMeshRpc {
   serve(service: string, handler: (req: Buffer) => Promise<Buffer>): ServeHandle
   call(
@@ -224,6 +298,21 @@ export interface RawMeshRpc {
     handler: (args: [Buffer, RawResponseSink]) => Promise<Buffer>,
   ): ServeHandle
   findServiceNodes(service: string): bigint[]
+  /**
+   * Declare what `service` says about itself. Optional in the interface
+   * for hand-rolled `RawMeshRpc` test stubs; present on real napi-backed
+   * bindings. See {@link TypedMeshRpc.describeService}.
+   */
+  describeService?(
+    service: string,
+    descriptor: ServiceDescriptor,
+  ): ServiceDescription
+  /** See {@link TypedMeshRpc.serviceDescriptor}. */
+  serviceDescriptor?(nodeId: bigint, service: string): AnnouncedService | null
+  /** See {@link TypedMeshRpc.serviceDescriptors}. */
+  serviceDescriptors?(service: string): ProviderService[]
+  /** See {@link TypedMeshRpc.nodeServices}. */
+  nodeServices?(nodeId: bigint): NamedService[]
   /**
    * Release this handle's reference to the mesh. Idempotent.
    *
@@ -501,6 +590,7 @@ interface NativeBindings {
   MeshRpc: {
     fromMesh(mesh: object): RawMeshRpc
   }
+  serviceSchemaFingerprint(descriptor: ServiceDescriptor): string | null
 }
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -561,6 +651,26 @@ function jsonDecode(buf: Buffer): unknown {
 // Resilience helpers (callWithRetry / callWithHedge / breaker.call)
 // land further down — they're separate so the user can mix-and-match.
 // ============================================================================
+
+/** A method the napi binding has and a hand-rolled test stub may not. */
+function requireRaw<F>(method: F | undefined, name: string): F {
+  if (method === undefined) {
+    throw new Error(`nrpc:unsupported: this MeshRpc does not implement ${name}`)
+  }
+  return method
+}
+
+/**
+ * The schema fingerprint of `descriptor`: what a provider declaring it
+ * announces, and what a caller can select providers on. `null` when it
+ * declares neither a schema nor a codec. Whitespace and key order in the
+ * schema text do not change it.
+ */
+export function serviceSchemaFingerprint(
+  descriptor: ServiceDescriptor,
+): string | null {
+  return native.serviceSchemaFingerprint(descriptor)
+}
 
 /** Handler signature: receives the decoded request and returns a response. */
 export type TypedHandler<Req = unknown, Resp = unknown> = (
@@ -763,6 +873,74 @@ export class TypedMeshRpc {
   /** Pass-through to `MeshRpc.findServiceNodes`. */
   findServiceNodes(service: string): bigint[] {
     return this._raw.findServiceNodes(service)
+  }
+
+  /**
+   * Declare what `service` says about itself: its request and response
+   * schemas, its codec and a contract version. A peer that discovers the
+   * service can then read them without sharing this provider's types.
+   *
+   * The description is announced for as long as the service is served
+   * publicly, until `close()` on the returned handle or the mesh's
+   * `shutdown()`. Describing and serving are independent, and either may
+   * come first. Handlers registered through {@link TypedMeshRpc.serve}
+   * speak JSON, so `codec` defaults to `'json'` here.
+   *
+   * ```ts
+   * const description = rpc.describeService('summarize', {
+   *   outputSchema: JSON.stringify({ type: 'object', properties: { summary: { type: 'string' } } }),
+   *   contract: '2',
+   * })
+   * const serving = rpc.serve('summarize', handler)
+   * ```
+   *
+   * Throws `nrpc:describe_failed` when the description is malformed or
+   * over a limit, the service is already described, or this node's
+   * announcement with it would be refused.
+   */
+  describeService(
+    service: string,
+    descriptor: ServiceDescriptor,
+  ): ServiceDescription {
+    return requireRaw(this._raw.describeService, 'describeService').call(
+      this._raw,
+      service,
+      { codec: 'json', ...descriptor },
+    )
+  }
+
+  /**
+   * What `nodeId` announces about its `service`, or `null` when it is not
+   * known to announce the service at all. A service announced with no
+   * description has every field unset.
+   *
+   * A claim, not a guarantee: validate what a provider actually sends.
+   */
+  serviceDescriptor(nodeId: bigint, service: string): AnnouncedService | null {
+    return requireRaw(this._raw.serviceDescriptor, 'serviceDescriptor').call(
+      this._raw,
+      nodeId,
+      service,
+    )
+  }
+
+  /**
+   * What each provider of `service` announces about it, by node id.
+   * Providers that disagree are reported as they are, never merged.
+   */
+  serviceDescriptors(service: string): ProviderService[] {
+    return requireRaw(this._raw.serviceDescriptors, 'serviceDescriptors').call(
+      this._raw,
+      service,
+    )
+  }
+
+  /** Every service `nodeId` announces, by name, with what each declares. */
+  nodeServices(nodeId: bigint): NamedService[] {
+    return requireRaw(this._raw.nodeServices, 'nodeServices').call(
+      this._raw,
+      nodeId,
+    )
   }
 
   // ---- client-streaming (S2-B1) -------------------------------------------

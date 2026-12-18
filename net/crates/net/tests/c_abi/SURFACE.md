@@ -18,7 +18,7 @@ both.
 | `net_meshdb.h` | 28 | 25 | 25 |
 | `net_meshos.h` | 23 | 22 | 22 |
 | `net_org.h` | 30 | 18 | 22 |
-| `net_rpc.h` | 71 | 10 | 17 |
+| `net_rpc.h` | 78 | 10 | 17 |
 | `net_sensing.h` | 16 | 0 | 0 |
 | `net_subnet.h` | 4 | 3 | 3 |
 | `net_transport.h` | 7 | 7 | 7 |
@@ -652,6 +652,7 @@ both.
 | `net_rpc_client_stream_finish` | – | – | – |
 | `net_rpc_client_stream_free` | – | – | – |
 | `net_rpc_client_stream_send` | – | – | – |
+| `net_rpc_describe_service` | – | – | – |
 | `net_rpc_duplex_call_id` | – | – | – |
 | `net_rpc_duplex_finish_sending` | – | – | – |
 | `net_rpc_duplex_free` | – | – | – |
@@ -673,6 +674,7 @@ both.
 | `net_rpc_list_tools` | – | – | – |
 | `net_rpc_metrics_snapshot` | – | – | – |
 | `net_rpc_new` | rpc_callbacks | – | failover, jobqueue |
+| `net_rpc_node_services` | – | – | – |
 | `net_rpc_observer_dropped_total` | – | – | – |
 | `net_rpc_observer_install` | – | – | – |
 | `net_rpc_request_stream_next` | – | – | – |
@@ -688,6 +690,11 @@ both.
 | `net_rpc_serve_handle_free` | rpc_callbacks | – | failover, jobqueue |
 | `net_rpc_serve_handle_id` | – | – | – |
 | `net_rpc_serve_streaming` | – | – | – |
+| `net_rpc_service_description_close` | – | – | – |
+| `net_rpc_service_description_free` | – | – | – |
+| `net_rpc_service_descriptor` | – | – | – |
+| `net_rpc_service_descriptors` | – | – | – |
+| `net_rpc_service_schema_fingerprint` | – | – | – |
 | `net_rpc_set_callback_free` | rpc_callbacks, rpc_no_free | – | failover, jobqueue |
 | `net_rpc_set_client_streaming_handler_dispatcher` | – | – | – |
 | `net_rpc_set_duplex_handler_dispatcher` | – | – | – |

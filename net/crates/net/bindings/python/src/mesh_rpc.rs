@@ -55,6 +55,9 @@ use pyo3::create_exception;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
 
+use ::net::adapter::net::behavior::service_descriptor::{
+    AnnouncedService as InnerAnnouncedService, ServiceDescriptor as InnerServiceDescriptor,
+};
 use ::net::adapter::net::cortex::{
     RequestStream as InnerRequestStream, RpcCallEvent as InnerRpcCallEvent,
     RpcCallStatus as InnerRpcCallStatus, RpcClientStreamingHandler, RpcContext,
@@ -70,6 +73,7 @@ use ::net::adapter::net::mesh_rpc::{
 };
 use ::net::adapter::net::mesh_rpc_metrics::ServiceMetrics as InnerServiceMetrics;
 use ::net::adapter::net::MeshNode;
+use ::net::adapter::net::ServiceDescription as InnerServiceDescription;
 
 // ============================================================================
 // Typed exception hierarchy. Registered with the `_net` module in
@@ -1029,6 +1033,149 @@ impl PyServeHandle {
         self.close();
         false
     }
+}
+
+// ============================================================================
+// Service descriptions (NRPC_SERVICE_RETURN_TYPES_PLAN, phase 5). Shared by
+// `MeshRpc` and `AsyncMeshRpc`: every operation is a local read or write of
+// the node's own state, so none of them is awaitable.
+// ============================================================================
+
+/// A description with the node it is declared on. The node is held so the
+/// keepalive entry keeps its key alive, as a serve registration's does.
+type HeldDescription = Arc<Mutex<Option<(Arc<MeshNode>, InnerServiceDescription)>>>;
+
+/// A service's description. The node holds it, as it holds a serve
+/// registration (`keepalive`): it lasts until `close()` or the mesh's
+/// `shutdown()`, not until this object's refcount reaches zero.
+#[pyclass(name = "ServiceDescription", module = "_net")]
+pub struct PyServiceDescription {
+    inner: HeldDescription,
+    registration: crate::keepalive::Registration,
+    service: String,
+}
+
+#[pymethods]
+impl PyServiceDescription {
+    /// The service described.
+    #[getter]
+    fn service(&self) -> String {
+        self.service.clone()
+    }
+
+    /// Withdraw the description. The service keeps running, announced by
+    /// name alone. Idempotent.
+    fn close(&self) {
+        let taken = self.inner.lock().take();
+        drop(taken);
+        self.registration.forget();
+    }
+
+    /// `True` once `close()` has been called (or the mesh shut down).
+    fn is_closed(&self) -> bool {
+        self.inner.lock().is_none()
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type, _exc_value, _traceback))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<Bound<'_, PyAny>>,
+        _exc_value: Option<Bound<'_, PyAny>>,
+        _traceback: Option<Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
+}
+
+fn describe_service(
+    node: &Arc<MeshNode>,
+    service: String,
+    descriptor: InnerServiceDescriptor,
+) -> PyResult<PyServiceDescription> {
+    let inner = node
+        .describe_service(&service, descriptor)
+        .map_err(|e| RpcError::new_err(format!("describe failed: {e}")))?;
+    let inner = Arc::new(Mutex::new(Some((Arc::clone(node), inner))));
+    let registration = crate::keepalive::hold(node, &inner, None);
+    Ok(PyServiceDescription {
+        inner,
+        registration,
+        service,
+    })
+}
+
+/// An announced service as a `dict`: the five fields (`None` when the
+/// provider did not declare one) and `whole`.
+fn announced_service_dict<'py>(
+    py: Python<'py>,
+    announced: InnerAnnouncedService,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("whole", announced.fingerprint_matches())?;
+    dict.set_item("input_schema", announced.input_schema)?;
+    dict.set_item("output_schema", announced.output_schema)?;
+    dict.set_item("codec", announced.codec)?;
+    dict.set_item("contract", announced.contract)?;
+    dict.set_item("fingerprint", announced.fingerprint)?;
+    Ok(dict)
+}
+
+fn service_descriptor<'py>(
+    py: Python<'py>,
+    node: &MeshNode,
+    node_id: u64,
+    service: &str,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    node.service_descriptor(node_id, service)
+        .map(|announced| announced_service_dict(py, announced))
+        .transpose()
+}
+
+fn service_descriptors<'py>(
+    py: Python<'py>,
+    node: &MeshNode,
+    service: &str,
+) -> PyResult<Vec<(u64, Bound<'py, PyDict>)>> {
+    node.service_descriptors(service)
+        .into_iter()
+        .map(|(node_id, announced)| Ok((node_id, announced_service_dict(py, announced)?)))
+        .collect()
+}
+
+fn node_services<'py>(
+    py: Python<'py>,
+    node: &MeshNode,
+    node_id: u64,
+) -> PyResult<Vec<(String, Bound<'py, PyDict>)>> {
+    node.node_services(node_id)
+        .into_iter()
+        .map(|(name, announced)| Ok((name, announced_service_dict(py, announced)?)))
+        .collect()
+}
+
+/// The schema fingerprint of a description: what a provider declaring it
+/// announces, and what a caller can select providers on. `None` when it
+/// declares neither a schema nor a codec. Whitespace and key order in the
+/// schema text do not change it.
+#[pyfunction]
+#[pyo3(signature = (*, input_schema=None, output_schema=None, codec=None))]
+pub fn service_schema_fingerprint(
+    input_schema: Option<String>,
+    output_schema: Option<String>,
+    codec: Option<String>,
+) -> Option<String> {
+    InnerServiceDescriptor {
+        input_schema,
+        output_schema,
+        codec,
+        contract: None,
+    }
+    .fingerprint()
 }
 
 // ============================================================================
@@ -3071,6 +3218,75 @@ impl PyMeshRpc {
         py.detach(|| node.find_service_nodes(&service))
     }
 
+    // ---- service descriptions (shared helpers above) ---------------------
+
+    /// Declare what `service` says about itself: its request and
+    /// response schemas (JSON Schema, as text), its codec and a contract
+    /// version. Announced with the service for as long as it is served
+    /// publicly, until `close()` on the returned handle or the mesh's
+    /// `shutdown()`. Describing and serving are independent: either may
+    /// come first.
+    ///
+    /// A description is this provider's claim. Nothing checks a request
+    /// or a reply against it.
+    ///
+    /// Raises `RpcError` when the description is malformed or over a
+    /// limit, the service is already described, or this node's
+    /// announcement with it would be refused.
+    #[pyo3(signature = (service, *, input_schema=None, output_schema=None, codec=None, contract=None))]
+    fn describe_service(
+        &self,
+        service: String,
+        input_schema: Option<String>,
+        output_schema: Option<String>,
+        codec: Option<String>,
+        contract: Option<String>,
+    ) -> PyResult<PyServiceDescription> {
+        describe_service(
+            &self.node,
+            service,
+            InnerServiceDescriptor {
+                input_schema,
+                output_schema,
+                codec,
+                contract,
+            },
+        )
+    }
+
+    /// What `node_id` announces about its `service`, as a `dict`, or
+    /// `None` when it is not known to announce the service at all. A
+    /// service announced with no description has every field `None`.
+    fn service_descriptor<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+        service: String,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        service_descriptor(py, &self.node, node_id, &service)
+    }
+
+    /// What each provider of `service` announces about it: a list of
+    /// `(node_id, dict)` by node id. Providers that disagree are
+    /// reported as they are, never merged.
+    fn service_descriptors<'py>(
+        &self,
+        py: Python<'py>,
+        service: String,
+    ) -> PyResult<Vec<(u64, Bound<'py, PyDict>)>> {
+        service_descriptors(py, &self.node, &service)
+    }
+
+    /// Every service `node_id` announces: a list of `(name, dict)` by
+    /// name.
+    fn node_services<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+    ) -> PyResult<Vec<(String, Bound<'py, PyDict>)>> {
+        node_services(py, &self.node, node_id)
+    }
+
     // ---- observer + metrics (S2-A2) ------------------------------------
 
     /// Install (pass a callable) or clear (pass `None`) the
@@ -3438,6 +3654,75 @@ impl PyAsyncMeshRpc {
     /// `await` needed). Identical to :meth:`MeshRpc.find_service_nodes`.
     fn find_service_nodes(&self, _py: Python<'_>, service: String) -> Vec<u64> {
         self.node.find_service_nodes(&service)
+    }
+
+    // ---- service descriptions (shared helpers above) ---------------------
+
+    /// Declare what `service` says about itself: its request and
+    /// response schemas (JSON Schema, as text), its codec and a contract
+    /// version. Announced with the service for as long as it is served
+    /// publicly, until `close()` on the returned handle or the mesh's
+    /// `shutdown()`. Describing and serving are independent: either may
+    /// come first.
+    ///
+    /// A description is this provider's claim. Nothing checks a request
+    /// or a reply against it.
+    ///
+    /// Raises `RpcError` when the description is malformed or over a
+    /// limit, the service is already described, or this node's
+    /// announcement with it would be refused.
+    #[pyo3(signature = (service, *, input_schema=None, output_schema=None, codec=None, contract=None))]
+    fn describe_service(
+        &self,
+        service: String,
+        input_schema: Option<String>,
+        output_schema: Option<String>,
+        codec: Option<String>,
+        contract: Option<String>,
+    ) -> PyResult<PyServiceDescription> {
+        describe_service(
+            &self.node,
+            service,
+            InnerServiceDescriptor {
+                input_schema,
+                output_schema,
+                codec,
+                contract,
+            },
+        )
+    }
+
+    /// What `node_id` announces about its `service`, as a `dict`, or
+    /// `None` when it is not known to announce the service at all. A
+    /// service announced with no description has every field `None`.
+    fn service_descriptor<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+        service: String,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        service_descriptor(py, &self.node, node_id, &service)
+    }
+
+    /// What each provider of `service` announces about it: a list of
+    /// `(node_id, dict)` by node id. Providers that disagree are
+    /// reported as they are, never merged.
+    fn service_descriptors<'py>(
+        &self,
+        py: Python<'py>,
+        service: String,
+    ) -> PyResult<Vec<(u64, Bound<'py, PyDict>)>> {
+        service_descriptors(py, &self.node, &service)
+    }
+
+    /// Every service `node_id` announces: a list of `(name, dict)` by
+    /// name.
+    fn node_services<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+    ) -> PyResult<Vec<(String, Bound<'py, PyDict>)>> {
+        node_services(py, &self.node, node_id)
     }
 
     /// Open a client-streaming call. Returns an awaitable that

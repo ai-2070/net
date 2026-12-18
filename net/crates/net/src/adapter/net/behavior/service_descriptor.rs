@@ -28,6 +28,7 @@
 //! A service that declares nothing announces exactly what it did before
 //! this module existed.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::capability::CapabilitySet;
@@ -59,21 +60,28 @@ pub const SCHEMA_TAG_PREFIX: &str = "nrpc-schema:";
 const FINGERPRINT_CONTEXT: &str = "net-mesh nrpc service schema fingerprint v1";
 
 /// What a service declares about itself. Every field is optional.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// As JSON (the form the bindings and the shared vectors use) it is an
+/// object of the declared fields; an undeclared field is absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceDescriptor {
     /// JSON Schema (draft 2020-12) of the request body, as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<String>,
     /// JSON Schema (draft 2020-12) of the response body, as text. For a
     /// streaming service it describes one item, not the stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<String>,
     /// The codec the bodies travel in (`json`, `postcard`, `raw`, …). A
     /// JSON Schema describes the JSON form of a value, so a caller needs
     /// this to know whether the schema is what it will see on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
     /// A version of the service's contract, chosen by the provider. The
     /// selector to use when providers are written in more than one
     /// language: their derived schemas, and so their fingerprints, differ
     /// even when their types agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<String>,
 }
 
@@ -397,17 +405,22 @@ fn parse_schema(which: &'static str, schema: &str) -> Result<Value, ServiceDescr
 
 /// What a provider announced about one of its services, read back from its
 /// capability set. A claim: the fields are as the provider sent them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnnouncedService {
     /// The request schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<String>,
     /// The response schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<String>,
     /// The codec name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
     /// The contract version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<String>,
     /// The schema fingerprint the provider announced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
 }
 
