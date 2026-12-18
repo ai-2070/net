@@ -934,3 +934,95 @@ async fn stream_checks_that_cannot_run_are_refused_at_registration() {
         )
         .expect("item checks have a schema");
 }
+
+/// Switching checks on does not change what a call can carry. An integer
+/// beyond 64 bits survives a validated call in both directions, on a unary
+/// call and on a stream, exactly as it does on an unvalidated one: the
+/// bytes checked are the bytes sent, and a reply is decoded from the bytes
+/// that were checked.
+///
+/// Inverse: decode the reply from a `serde_json::Value` in `decode_checked`
+/// — the value comes back as a float and deserializing `u128` fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_do_not_change_what_a_call_can_carry() {
+    use futures::StreamExt;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct Wide {
+        n: u128,
+    }
+    const WIDE: &str =
+        r#"{"type":"object","properties":{"n":{"type":"integer","minimum":0}},"required":["n"]}"#;
+    let descriptor = ServiceDescriptor::new()
+        .with_input_schema(WIDE)
+        .with_output_schema(WIDE);
+    // Past `u64::MAX`, and past what an `f64` holds exactly.
+    let wide = Wide {
+        n: u128::from(u64::MAX) * 1_000 + 7,
+    };
+
+    let (caller, provider) = pair().await;
+    let provider_id = provider.inner().node_id();
+    let _unary = provider
+        .serve_rpc_typed_validated(
+            "wide",
+            Codec::Json,
+            descriptor.clone(),
+            Checks::BOTH,
+            |request: Wide| async move { Ok::<_, String>(request) },
+        )
+        .expect("serve");
+    let _stream = provider
+        .serve_rpc_streaming_typed_validated(
+            "wide-stream",
+            Codec::Json,
+            descriptor.clone(),
+            Checks::BOTH,
+            |request: Wide, sink: net_sdk::mesh_rpc::ResponseSinkTyped<Wide>| async move {
+                sink.send_wait(&request).await
+            },
+        )
+        .expect("serve");
+    let validator = Arc::new(ServiceValidator::compile("wide", &descriptor).expect("compile"));
+
+    let echoed: Wide = caller
+        .call_typed_validated(
+            provider_id,
+            "wide",
+            &wide,
+            CallOptionsTyped::default(),
+            &validator,
+            Checks::BOTH,
+        )
+        .await
+        .expect("a wide integer passes every check");
+    assert_eq!(echoed, wide);
+
+    let mut stream = caller
+        .call_streaming_typed_validated::<Wide, Wide>(
+            provider_id,
+            "wide-stream",
+            &wide,
+            CallOptionsTyped::default(),
+            validator.clone(),
+            Checks::BOTH,
+        )
+        .await
+        .expect("open");
+    assert_eq!(stream.next().await.unwrap().unwrap(), wide);
+    assert!(stream.next().await.is_none());
+
+    // The schema still applies to it: a negative number is refused.
+    let negative = caller
+        .call_typed_validated::<Value, Value>(
+            provider_id,
+            "wide",
+            &json!({ "n": -1 }),
+            CallOptionsTyped::default(),
+            &validator,
+            Checks::REQUESTS,
+        )
+        .await;
+    assert!(matches!(negative, Err(ValidatedCallError::Violation(_))));
+}

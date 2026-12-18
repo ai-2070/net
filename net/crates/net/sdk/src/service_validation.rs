@@ -120,7 +120,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
 
 pub use net::adapter::net::behavior::service_descriptor::{
     NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED, SCHEMA_VIOLATION_MARKER,
@@ -446,16 +445,7 @@ impl<Resp> ValidatedStream<Resp> {
     where
         Resp: DeserializeOwned,
     {
-        let decode_error = |e: &dyn std::fmt::Display| RpcError::Codec {
-            direction: CodecDirection::Decode,
-            message: format!("client decode: {e}"),
-        };
-        if !self.checks.replies {
-            return serde_json::from_slice(bytes).map_err(|e| decode_error(&e).into());
-        }
-        let value: Value = serde_json::from_slice(bytes).map_err(|e| decode_error(&e))?;
-        self.validator.check_reply(Side::Caller, &value)?;
-        serde_json::from_value(value).map_err(|e| decode_error(&e).into())
+        decode_checked(bytes, &self.validator, self.checks)
     }
 }
 
@@ -491,29 +481,28 @@ impl<Resp: DeserializeOwned> futures::Stream for ValidatedStream<Resp> {
     }
 }
 
-/// Encode `request`, checking it first when asked. A check the validator
-/// cannot run fails here, before anything is sent.
+/// Encode `request`, checking it when asked. A check the validator cannot
+/// run fails here, before anything is sent.
+///
+/// The bytes checked are the bytes sent. Checking a `serde_json::Value`
+/// built from the request instead would change what a validated call can
+/// carry: a `Value` holds no integer beyond 64 bits, so a `u128` field that
+/// encodes fine would fail to convert, only when checks are on.
 fn checked_request<Req: Serialize>(
     request: &Req,
     codec: Codec,
     validator: &ServiceValidator,
     checks: Checks,
 ) -> Result<Bytes, ValidatedCallError> {
-    let encode_error = |e: &dyn std::fmt::Display| RpcError::Codec {
+    validator.require(checks)?;
+    let body = codec.encode(request).map_err(|e| RpcError::Codec {
         direction: CodecDirection::Encode,
         message: format!("client encode: {e}"),
-    };
-    validator.require(checks)?;
-    if !checks.requests {
-        return Ok(Bytes::from(
-            codec.encode(request).map_err(|e| encode_error(&e))?,
-        ));
+    })?;
+    if checks.requests {
+        validator.check_json(Side::Caller, Direction::Request, &body)?;
     }
-    let value = serde_json::to_value(request).map_err(|e| encode_error(&e))?;
-    validator.check_request(Side::Caller, &value)?;
-    Ok(Bytes::from(
-        codec.encode(&value).map_err(|e| encode_error(&e))?,
-    ))
+    Ok(Bytes::from(body))
 }
 
 /// Decode a reply, checking it first when asked, and turning a provider's
@@ -524,15 +513,26 @@ fn checked_reply<Resp: DeserializeOwned>(
     validator: &ServiceValidator,
     checks: Checks,
 ) -> Result<Resp, ValidatedCallError> {
-    let decode_error = |e: &dyn std::fmt::Display| RpcError::Codec {
-        direction: CodecDirection::Decode,
-        message: format!("client decode: {e}"),
-    };
     let reply = reply.map_err(|error| call_error(service, error))?;
-    if !checks.replies {
-        return serde_json::from_slice(&reply.body).map_err(|e| decode_error(&e).into());
+    decode_checked(&reply.body, validator, checks)
+}
+
+/// Check a reply body or a stream item when asked, then decode it from the
+/// same bytes: what a validated call returns is exactly what an unvalidated
+/// one would, integers beyond 64 bits included.
+fn decode_checked<Resp: DeserializeOwned>(
+    body: &[u8],
+    validator: &ServiceValidator,
+    checks: Checks,
+) -> Result<Resp, ValidatedCallError> {
+    if checks.replies {
+        validator.check_json(Side::Caller, Direction::Reply, body)?;
     }
-    let value: Value = serde_json::from_slice(&reply.body).map_err(|e| decode_error(&e))?;
-    validator.check_reply(Side::Caller, &value)?;
-    serde_json::from_value(value).map_err(|e| decode_error(&e).into())
+    serde_json::from_slice(body).map_err(|e| {
+        RpcError::Codec {
+            direction: CodecDirection::Decode,
+            message: format!("client decode: {e}"),
+        }
+        .into()
+    })
 }

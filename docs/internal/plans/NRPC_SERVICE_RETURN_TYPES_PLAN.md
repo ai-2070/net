@@ -176,6 +176,10 @@ Risks section anticipated: the schemas do not ride the service's own entry.
 - **`node_services(node)`** lists every service a node announces with what
   each declares.
 - All three are on `MeshNode` and forwarded by the SDK's `Mesh`.
+- **A codec no provider could declare is not reported.** The codec is a
+  metadata value, so a node that skips its own validation can announce any
+  text there. A reader drops it; the fingerprint then no longer matches, so
+  the description reads as not whole and nothing is built from it.
 - **CLI.** `net-mesh cap show` and `cap nodes` gain a `services` list: each
   service with its contract and schema fingerprint. The field is omitted for
   a node that announces no service, so existing output is unchanged. Schemas
@@ -249,6 +253,13 @@ Risks section anticipated: the schemas do not ride the service's own entry.
 - **Diff.** Services are compared by name. A change of contract is reported
   and is not breaking; a change of codec and a service no longer described
   are.
+- **A description is a peer's text on its way into source code.** Two
+  guards, found necessary in review: a record is refused unless its name is
+  printable and its codec, contract and fingerprint are ones a provider could
+  declare; and the renderers keep whatever they are given inside the comment
+  or string literal it was written into. Before this a codec or a service
+  name with a line break in it could put a line of its own into generated
+  TypeScript.
 - A request schema is optional, so a service that describes only its reply
   generates a request type of `unknown` / `Any`.
 - A helper is generated only for a JSON service. For another codec the types
@@ -286,6 +297,9 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   what a body it cannot send or accept already raises and is not retried.
   One helper per language reads a violation back from either form.
 - **A provider's broken reply is withheld**, never passed on as a success.
+- **Checks do not change what a call can carry.** The bytes checked are the
+  bytes sent, and a reply is decoded from the bytes that were checked, so an
+  integer beyond 64 bits survives a validated call as it does a plain one.
 - **Refused, not ignored:** a codec other than JSON, a check in a direction
   with no schema, a partly received announcement, and serving with checks a
   service that is not described.
