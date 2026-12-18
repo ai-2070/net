@@ -273,7 +273,7 @@ func ServiceSchemaFingerprint(descriptor ServiceDescriptor) (string, error) {
 		return "", nil
 	}
 	defer C.net_rpc_response_free(outPtr, outLen)
-	return C.GoStringN((*C.char)(unsafe.Pointer(outPtr)), C.int(outLen)), nil
+	return copyCString(unsafe.Pointer(outPtr), uint64(outLen))
 }
 
 // readServiceJSON runs one of the JSON-returning calls and copies its body
@@ -295,5 +295,5 @@ func (r *MeshRpc) readServiceJSON(call func(h *C.MeshRpcHandle, outPtr **C.uint8
 		return nil, nil
 	}
 	defer C.net_rpc_response_free(outPtr, outLen)
-	return C.GoBytes(unsafe.Pointer(outPtr), C.int(outLen)), nil
+	return copyCBuf(unsafe.Pointer(outPtr), uint64(outLen))
 }
