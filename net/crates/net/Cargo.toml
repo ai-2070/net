@@ -29,11 +29,19 @@ members = [
 # (.github/scripts/check-versions.py) fails CI on any published manifest,
 # internal dependency or package file that disagrees.
 version = "0.48.0"
+# THE minimum supported Rust version (MSRV) of every crate in this workspace
+# (each member inherits it with `rust-version.workspace = true`). It is the
+# minor of the toolchain `rust-toolchain.toml` pins, because that is the only
+# compiler CI builds with: a lower number here would be a claim nothing
+# tests. Moving the pin to a new minor moves this with it;
+# .github/scripts/check-rust-version.py fails CI when the two disagree.
+rust-version = "1.100"
 
 [package]
 name = "net-mesh"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 description = "High-performance, schema-agnostic, backend-agnostic event bus"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ai-2070/net"

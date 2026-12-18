@@ -2,6 +2,7 @@
 name = "net-payments"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 # Benches are registered explicitly with `[[bench]]` (see the bottom of
 # this file). `autobenches = false` keeps Cargo from auto-discovering
 # `benches/*.rs`, so the shared `benches/bench_common/` harness directory

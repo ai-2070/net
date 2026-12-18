@@ -208,7 +208,8 @@ Production code is held at `-D warnings` with `unwrap_used`/`expect_used` denied
 
 ## Toolchain
 
-- Rust pinned to **1.100.0** via `net/crates/net/rust-toolchain.toml` (components: clippy, rustfmt, llvm-tools-preview for cargo-llvm-cov).
+- Rust pinned to **1.100.1** via `net/crates/net/rust-toolchain.toml` (components: clippy, rustfmt, llvm-tools-preview for cargo-llvm-cov).
+- The declared minimum Rust version (`rust-version`) is that pin's minor, **1.100**: `[workspace.package]` in `net/crates/net/Cargo.toml`, inherited by every member with `rust-version.workspace = true` and written out in `leaf/Cargo.toml`. It equals the pin because the pin is the only compiler CI builds with. Moving the pin to a new minor means changing `rust-version`, the leaf's copy, and every `toolchain: "<number>"` in the workflows in the same commit; `.github/scripts/check-rust-version.py` fails CI otherwise.
 - Go 1.26. Web: Node 24, TypeScript 6, Next.js (turbopack dev).
 - `.cargo/config.toml` and `clippy.toml`/`rustfmt.toml` live in `net/crates/net/`.
 

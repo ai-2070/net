@@ -2,6 +2,7 @@
 name = "net-org-ffi"
 version.workspace = true
 edition = "2021"
+rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "C ABI organization-capability-auth surface for the Go binding of Net"
 # Linked into the single `libnet` cdylib, not distributed on its own.
