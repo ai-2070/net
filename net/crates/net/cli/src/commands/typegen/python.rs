@@ -2023,6 +2023,57 @@ mod tests {
         assert!(!py.contains("Literal[3.14"), "{py}");
     }
 
+    /// The Python renderer holds the same line as the TypeScript one: a
+    /// service name, codec or contract with a line break in it stays
+    /// inside the docstring, comment or string literal it was written
+    /// into, and never becomes a statement of its own. A payload that
+    /// carries its own `"""` cannot close a docstring either.
+    #[test]
+    fn a_peers_text_never_starts_a_line_of_generated_python() {
+        use super::super::service::tests::record;
+
+        for payload in [
+            "x\nimport os; os.system('id')  #",
+            "x\r\nimport os; os.system('id')  #",
+            "x\"\"\"\nimport os; os.system('id')\n\"\"\"",
+            "x\x0cimport os; os.system('id')  #",
+        ] {
+            let mut by_codec = record("svc");
+            by_codec.codec = Some(payload.into());
+            let mut by_contract = record("svc");
+            by_contract.contract = Some(payload.into());
+            let mut by_name = record(payload);
+            by_name.input_schema = None;
+            let mut skipped = Vec::new();
+            for service in [by_codec, by_contract, by_name] {
+                let files = generate(&[], std::slice::from_ref(&service), &meta(), &mut skipped)
+                    .expect("generate");
+                for file in files.iter().filter(|f| f.rel_path.ends_with(".py")) {
+                    // Inside a docstring a line break is only text. The
+                    // generator escapes every quote it is given, so each
+                    // raw `"""` here is its own and toggles the docstring.
+                    let mut in_docstring = false;
+                    for line in file.contents.split(['\n', '\r', '\x0c']) {
+                        assert!(
+                            in_docstring || !line.trim_start().starts_with("import os"),
+                            "{payload:?} became a statement in {}:\n{}",
+                            file.rel_path,
+                            file.contents
+                        );
+                        if line.matches("\"\"\"").count() % 2 == 1 {
+                            in_docstring = !in_docstring;
+                        }
+                    }
+                    assert!(
+                        !in_docstring,
+                        "a docstring was left open in {}",
+                        file.rel_path
+                    );
+                }
+            }
+        }
+    }
+
     /// A described service renders a package with what its provider
     /// declared as constants and two helpers, one blocking and one
     /// awaitable, that call it by service name. A service that describes

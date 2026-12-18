@@ -15,6 +15,11 @@
 //!   it returns.
 //! - **A description is a claim.** It is whatever the provider announced;
 //!   nothing here or on the mesh checks a call against it.
+//! - **Everything in a description is a peer's text.** It ends up in
+//!   generated source, so a record is refused unless its name is printable
+//!   and its codec, contract and fingerprint are ones a provider could
+//!   declare ([`unusable`]). The renderers escape what they write as well;
+//!   this is the first of two guards, not the only one.
 //! - **The shape is not announced.** A description does not say whether a
 //!   service is unary or streaming, so the generated helper is the unary
 //!   call. For a streaming service the response type is one item.
@@ -22,7 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use net_sdk::service_descriptor::AnnouncedService;
+use net_sdk::service_descriptor::{
+    is_valid_codec, is_valid_contract, is_valid_fingerprint, AnnouncedService,
+};
 use net_sdk::tool::ToolDescriptor;
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +115,46 @@ impl ServiceRecord {
     }
 }
 
+/// Whether `name` can be written into generated source and printed to a
+/// terminal as it is: not empty, and free of control characters and of the
+/// Unicode line terminators (U+2028, U+2029) that end a `//` comment in
+/// JavaScript. A service name is a peer's text, and the mesh allows any
+/// character in one but `=`.
+fn printable(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+/// Why `record` must not be generated from, when something in it is not
+/// what a provider could announce. A description read from the mesh is
+/// already held to this, except for the service name; a snapshot is a file
+/// anyone may have edited.
+fn unusable(record: &ServiceRecord) -> Option<&'static str> {
+    if !printable(&record.service) {
+        return Some("its name is empty or has a control character in it");
+    }
+    if record.codec.as_deref().is_some_and(|c| !is_valid_codec(c)) {
+        return Some("its codec is not a codec name");
+    }
+    if record
+        .contract
+        .as_deref()
+        .is_some_and(|c| !is_valid_contract(c))
+    {
+        return Some("its contract is not a contract version");
+    }
+    if record
+        .fingerprint
+        .as_deref()
+        .is_some_and(|f| !is_valid_fingerprint(f))
+    {
+        return Some("its fingerprint is not a schema fingerprint");
+    }
+    None
+}
+
 /// Which services a run selects.
 #[derive(Clone, Copy)]
 pub(super) struct Selection<'a> {
@@ -150,6 +197,18 @@ pub(super) fn from_snapshot(
         .into_iter()
         .filter(|r| selection.admits(&r.service))
         .collect();
+    // A snapshot is a file: what it holds is checked like what a peer
+    // announces. `{:?}` so a hostile name is shown escaped, not printed.
+    if let Some((record, reason)) = selected
+        .iter()
+        .find_map(|r| unusable(r).map(|reason| (r, reason)))
+    {
+        return Err(invalid_args(format!(
+            "the snapshot's service {:?} cannot be generated from: {reason}; no output was \
+             written",
+            record.service
+        )));
+    }
     selected.sort_by(|a, b| a.service.cmp(&b.service));
     Ok(selected)
 }
@@ -199,7 +258,13 @@ enum Look {
 /// about a service are an error at once: waiting cannot reconcile them.
 fn settle(observed: &[Observed], selection: Selection<'_>) -> Result<Look, CliError> {
     let mut by_service: BTreeMap<&str, Vec<&Observed>> = BTreeMap::new();
-    for seen in observed.iter().filter(|o| selection.admits(&o.service)) {
+    // A name that is not printable is never selected: it could not be typed
+    // on a command line, and under `--all-services` it is some peer's text
+    // on its way into generated source and this terminal.
+    for seen in observed
+        .iter()
+        .filter(|o| printable(&o.service) && selection.admits(&o.service))
+    {
         by_service.entry(&seen.service).or_default().push(seen);
     }
 
@@ -320,6 +385,16 @@ fn check(
 ) -> Result<Vec<ServiceRecord>, CliError> {
     let mut usable = Vec::with_capacity(records.len());
     for record in records {
+        if let Some(reason) = unusable(&record) {
+            // Not reachable for what `AnnouncedService::read` returned, which
+            // is already held to these rules; kept so nothing that skipped
+            // that path reaches a renderer.
+            return Err(invalid_args(format!(
+                "selected service {:?} cannot be generated from: {reason}; no output was \
+                 written",
+                record.service
+            )));
+        }
         for (kind, source) in [
             ("request", record.input_schema.as_deref()),
             ("response", record.output_schema.as_deref()),
@@ -543,5 +618,53 @@ pub(super) mod tests {
         assert!(service.speaks_json());
         service.codec = Some("postcard".into());
         assert!(!service.speaks_json());
+    }
+
+    /// A description is a peer's text on its way into generated source. A
+    /// service whose name carries a line break, or whose codec, contract or
+    /// fingerprint is not one a provider could declare, is never generated
+    /// from: not selected from the mesh, and refused from a snapshot.
+    ///
+    /// Inverse: drop the `printable` test from `settle` — the hostile
+    /// service settles as a record under `--all-services`.
+    #[test]
+    fn a_description_that_could_inject_into_generated_source_is_refused() {
+        let all = Selection {
+            names: &[],
+            all: true,
+        };
+        let hostile_name = "a\nglobalThis.NAMED = 1;//";
+
+        // From the mesh: an unprintable name is not selected at all.
+        let observed = [
+            seen(2, hostile_name, described(None)),
+            seen(2, "a\u{2028}b", described(None)),
+            seen(2, "honest", described(None)),
+        ];
+        let Look::Settled(records) = settle(&observed, all).unwrap() else {
+            panic!("settled");
+        };
+        let services: Vec<&str> = records.iter().map(|r| r.service.as_str()).collect();
+        assert_eq!(services, ["honest"]);
+
+        // Every field, wherever the record came from.
+        let mut by_name = record("ok");
+        by_name.service = hostile_name.into();
+        let mut by_codec = record("ok");
+        by_codec.codec = Some("x`\nglobalThis.PWNED = 1;//".into());
+        let mut by_contract = record("ok");
+        by_contract.contract = Some("2\n//".into());
+        let mut by_fingerprint = record("ok");
+        by_fingerprint.fingerprint = Some("zz".into());
+        for hostile in [by_name, by_codec, by_contract, by_fingerprint] {
+            assert!(unusable(&hostile).is_some(), "{hostile:?}");
+            let from_file = from_snapshot(vec![hostile.clone()], all).unwrap_err();
+            let message = from_file.to_string();
+            assert!(message.contains("cannot be generated from"), "{message}");
+            // The refusal itself does not print the name raw.
+            assert!(!message.contains('\n'), "{message:?}");
+            assert!(check(vec![hostile], all).is_err());
+        }
+        assert_eq!(unusable(&record("acme/summarize.v1")), None);
     }
 }

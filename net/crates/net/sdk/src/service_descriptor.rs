@@ -39,7 +39,7 @@
 use serde::{de::DeserializeOwned, Serialize};
 
 pub use net::adapter::net::behavior::service_descriptor::{
-    is_valid_contract, is_valid_fingerprint, AnnouncedService, ServiceDescriptor,
+    is_valid_codec, is_valid_contract, is_valid_fingerprint, AnnouncedService, ServiceDescriptor,
     ServiceDescriptorError, MAX_SERVICE_CODEC_LEN, MAX_SERVICE_CONTRACT_LEN,
     MAX_SERVICE_SCHEMA_BYTES, NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED,
     SCHEMA_VIOLATION_MARKER, SERVICE_FINGERPRINT_HEX_LEN,

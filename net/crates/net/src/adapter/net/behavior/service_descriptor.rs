@@ -520,7 +520,9 @@ pub fn is_valid_fingerprint(fingerprint: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_valid_codec(codec: &str) -> bool {
+/// Whether `codec` is a name a service may declare: 1 to
+/// [`MAX_SERVICE_CODEC_LEN`] of `a-z`, `0-9`, `.`, `_`, `+`, `-`.
+pub fn is_valid_codec(codec: &str) -> bool {
     !codec.is_empty()
         && codec.len() <= MAX_SERVICE_CODEC_LEN
         && codec
@@ -583,7 +585,15 @@ impl AnnouncedService {
         let mut out = Self {
             input_schema: meta(ServiceDescriptor::input_schema_metadata_key(service)),
             output_schema: meta(ServiceDescriptor::output_schema_metadata_key(service)),
-            codec: meta(ServiceDescriptor::codec_metadata_key(service)),
+            // The codec is a metadata value, and a provider that does not
+            // go through `ServiceDescriptor::validate` can announce any
+            // string there. One no provider could declare is not reported:
+            // a reader would otherwise hand a peer's arbitrary text to
+            // whatever prints, logs or generates code from it. The
+            // fingerprint then no longer matches, so the description reads
+            // as not whole and nothing is built from it.
+            codec: meta(ServiceDescriptor::codec_metadata_key(service))
+                .filter(|codec| is_valid_codec(codec)),
             contract: None,
             fingerprint: None,
         };
@@ -932,5 +942,53 @@ mod tests {
             ]
         );
         assert!(ServiceSelector::from_headers(&[]).is_empty());
+    }
+
+    /// What a reader reports is what a provider could have declared. A
+    /// codec is a metadata value, so a provider that skips its own
+    /// validation can announce any text there, a line break and code
+    /// included. A reader drops it, and since the fingerprint covered it,
+    /// the description then reads as not whole: nothing is built from it.
+    ///
+    /// Inverse: report the codec unfiltered in `AnnouncedService::read` —
+    /// the hostile text comes back and `fingerprint_matches` is true.
+    #[test]
+    fn a_codec_no_provider_could_declare_is_not_reported() {
+        let hostile = "x`\nglobalThis.PWNED = 1;//";
+        assert!(!is_valid_codec(hostile));
+        assert!(is_valid_codec("json") && is_valid_codec("x-msgpack+v2"));
+
+        // A provider that bypasses `validate` and fingerprints its own
+        // hostile codec, so the fingerprint is the "right" one.
+        let forged = ServiceDescriptor {
+            input_schema: None,
+            output_schema: Some(r#"{"type":"object"}"#.into()),
+            codec: Some(hostile.into()),
+            contract: None,
+        };
+        let fingerprint = forged.fingerprint().expect("a schema is declared");
+        let mut caps = CapabilitySet::new();
+        caps.tags.insert(Tag::Legacy("nrpc:svc".into()));
+        caps.tags.insert(Tag::Legacy(ServiceDescriptor::schema_tag(
+            "svc",
+            &fingerprint,
+        )));
+        caps.metadata.insert(
+            ServiceDescriptor::output_schema_metadata_key("svc"),
+            r#"{"type":"object"}"#.into(),
+        );
+        caps.metadata
+            .insert(ServiceDescriptor::codec_metadata_key("svc"), hostile.into());
+
+        let read = AnnouncedService::read("svc", &caps).expect("the service is announced");
+        assert_eq!(read.codec, None, "the hostile codec is not reported");
+        assert_eq!(read.fingerprint.as_deref(), Some(fingerprint.as_str()));
+        assert!(!read.fingerprint_matches(), "so it is not whole");
+
+        // An honest codec is reported as before.
+        caps.metadata
+            .insert(ServiceDescriptor::codec_metadata_key("svc"), "json".into());
+        let read = AnnouncedService::read("svc", &caps).expect("announced");
+        assert_eq!(read.codec.as_deref(), Some("json"));
     }
 }
