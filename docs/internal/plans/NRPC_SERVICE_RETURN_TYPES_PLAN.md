@@ -258,22 +258,47 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   type is one item. Announcing the call shape would be a new descriptor
   field; it is left for a follow-up.
 
-### 8. Optional runtime validation
+### 8. Optional runtime validation — landed in Rust; bindings deferred
 
-Needs phase 3.
+- **Feature.** Core `service-validation` and SDK `validate`, both off by
+  default and outside `full`. A build that never checks does not carry the
+  validator.
+- **Dependency.** `jsonschema` 0.66 with its default features off. Those
+  defaults are what let a `$ref` be fetched over HTTP or read from a file,
+  and the schemas checked here are announced by other nodes.
+- **Four switches.** `Checks { requests, replies }` on each side. A provider
+  registers them with the service (`serve_rpc_typed_validated`,
+  `serve_rpc_validated`); a caller passes them per call
+  (`call_typed_validated`, `call_service_typed_validated`) with a
+  `ServiceValidator` it compiled once.
+- **Typed error.** Every failure is a `SchemaViolation` that names the side
+  and the direction. A provider answers a bad request with status `0x8002`
+  and a broken reply of its own with `0x8003`, each marked by a
+  `net-schema-violation` header, since applications use that status band
+  too. A validating caller receives either as the same typed error.
+- **A provider's broken reply is withheld**, never passed on as a success.
+- **Refused, not ignored:** a codec other than JSON, a check in a direction
+  with no schema, and a partly received announcement.
+- **Schemas are untrusted input.** One can only refer to itself, and its
+  patterns are matched in linear time; a schema that needs more is refused
+  when it is compiled.
+- **One implementation.** The provider's checks are `ValidatingHandler`, a
+  wrapper around any unary handler that works on the bodies as bytes.
+- **CI.** `service-validation` joins the unit job's feature list, and
+  `validate` joins the SDK's test, lint and doc lists, so the tests run.
+- **Scope: unary calls.** For a streaming service, a caller or handler checks
+  each item with the validator itself.
 
-- Behind a Cargo feature, so nobody who leaves it off pays for the validator
-  dependency. Choosing that dependency is part of this phase.
-- JSON codec only. Asking for validation on another codec is refused when the
-  service is registered, not ignored.
-- Four independent switches: a provider may check requests and its own
-  replies; a caller may check replies, and its own requests before sending.
-- Compile the schema once per service, not per call.
-- A failure is a typed error that says which side and which direction failed.
-  A provider's reply that fails its own schema is reported as a provider
-  fault, never passed to the caller as a success.
-- The bindings forward to the Rust SDK's validation and do not add
-  validators of their own.
+Not done: exposing the checks in TypeScript, Python and Go.
+
+- The plan's rule holds: no binding carries a validator of its own, and
+  `ValidatingHandler` is what each would forward to.
+- Exposing it needs three things this phase did not take on: a new error
+  kind in each binding's error vocabulary, with its cross-language parity
+  tests; a C ABI for Go, where a function cannot depend on a build feature;
+  and a decision on whether shipped bindings turn the dependency on for
+  every user, which the release feature lists would then have to carry.
+- That last one is the owner's call.
 
 ### 9. Selecting providers by contract
 
@@ -343,4 +368,6 @@ Needs phases 1 and 4.
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
 - Phases 1–7: landed.
-- Phases 8–9: in progress, in order.
+- Phase 8: landed in Rust. Exposing validation in the bindings is deferred;
+  see the phase for what it needs.
+- Phase 9: in progress.

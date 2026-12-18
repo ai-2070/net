@@ -56,6 +56,27 @@ pub const CONTRACT_TAG_PREFIX: &str = "nrpc-contract:";
 /// `nrpc-schema:<service>=<fingerprint>`.
 pub const SCHEMA_TAG_PREFIX: &str = "nrpc-schema:";
 
+/// The application status a provider answers with when it checks requests
+/// against its description and one does not match. The handler did not run.
+///
+/// A provider only checks when it was built and registered to
+/// (`service_validation`, off by default). The status is in the
+/// application band, which applications also use, so a provider marks the
+/// reply with [`SCHEMA_VIOLATION_HEADER`] as well.
+pub const NRPC_SCHEMA_REQUEST_REJECTED: u16 = 0x8002;
+
+/// The application status a provider answers with when it checks its own
+/// replies against its description and one does not match. The handler
+/// ran; its reply was withheld. This is the provider's fault, not the
+/// caller's.
+pub const NRPC_SCHEMA_REPLY_INVALID: u16 = 0x8003;
+
+/// The response header a checking provider sets beside
+/// [`NRPC_SCHEMA_REQUEST_REJECTED`] (value `request`) and
+/// [`NRPC_SCHEMA_REPLY_INVALID`] (value `reply`), so a caller can tell a
+/// schema violation from an application's own use of the same status.
+pub const SCHEMA_VIOLATION_HEADER: &str = "net-schema-violation";
+
 /// The BLAKE3 `derive_key` context of [`ServiceDescriptor::fingerprint`].
 const FINGERPRINT_CONTEXT: &str = "net-mesh nrpc service schema fingerprint v1";
 

@@ -175,6 +175,13 @@ Rules worth knowing before relying on one:
 - **Private services are not described.** Only a publicly served service announces a description.
 - **Old peers** still see and call the service by name.
 
+**Optional runtime validation (Rust only, SDK feature `validate`, not in `full`).** Nothing checks a call against a description unless asked. Four independent checks via `Checks { requests, replies }` (`Checks::NONE` / `REQUESTS` / `REPLIES` / `BOTH`):
+
+- Provider: `mesh.serve_rpc_typed_validated(service, codec, descriptor, checks, handler)` (raw form `serve_rpc_validated`). A bad request is answered with `NRPC_SCHEMA_REQUEST_REJECTED` (`0x8002`) and the handler does not run; a handler reply that breaks its own schema is withheld and answered with `NRPC_SCHEMA_REPLY_INVALID` (`0x8003`). Both carry a `net-schema-violation` header (`request` / `reply`).
+- Caller: build `ServiceValidator::from_announced(service, &announced)` (or `ServiceValidator::compile` from a descriptor) **once**, then `call_typed_validated` / `call_service_typed_validated`. A bad request is not sent; a bad reply is an error.
+- Every failure is `ValidatedCallError::Violation(SchemaViolation { side, direction, detail, .. })`. A non-validating caller maps a provider verdict with `provider_violation(service, &rpc_error)`.
+- Refused, not ignored: a non-JSON codec (`ValidatorError::NotJson`), a check with no schema for its direction (`NoSchema`), a schema with a `$ref` outside itself or a pattern needing backtracking (`BadSchema`), and a partly received announcement (`Incomplete`). Unary calls only; for streams check each item with the validator. TypeScript, Python and Go do not expose it yet.
+
 ## Cancellation
 
 Cancellation is a substrate primitive, honored uniformly by all four call shapes. Reserve a token from the node handle, pair it with the call via `CallOptions::cancel_token`, and cancel from any thread:

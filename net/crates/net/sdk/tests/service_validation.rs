@@ -1,0 +1,545 @@
+//! Optional runtime validation of nRPC bodies against a described service
+//! (`docs/internal/plans/NRPC_SERVICE_RETURN_TYPES_PLAN.md`, phase 8).
+//!
+//! Each of the four checks is exercised over a real two-node call: a
+//! provider checking requests and its own replies, a caller checking its
+//! own requests and the replies it gets. The handlers here are deliberately
+//! loose (they take and return any JSON value), so it is the schema, not
+//! the Rust type, that decides.
+
+#![cfg(feature = "validate")]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use net_sdk::mesh::{Mesh, MeshBuilder};
+use net_sdk::mesh_rpc::{CallOptionsTyped, Codec, RpcError};
+use net_sdk::service_descriptor::{DescribedServeError, ServiceDescriptor};
+use net_sdk::service_validation::{
+    provider_violation, Checks, Direction, SchemaViolation, ServiceValidator, Side,
+    ValidatedCallError, ValidatorError, NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED,
+    SCHEMA_VIOLATION_HEADER,
+};
+use serde_json::{json, Value};
+
+const PSK: [u8; 32] = [0x42u8; 32];
+const REQUEST: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#;
+const REPLY: &str =
+    r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}"#;
+
+fn described() -> ServiceDescriptor {
+    ServiceDescriptor::new()
+        .with_input_schema(REQUEST)
+        .with_output_schema(REPLY)
+        .with_contract("2")
+}
+
+async fn mesh() -> Mesh {
+    MeshBuilder::new("127.0.0.1:0", &PSK)
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Two started, handshaken nodes: `(caller, provider)`.
+async fn pair() -> (Mesh, Mesh) {
+    let (caller, provider) = (mesh().await, mesh().await);
+    let addr = provider.inner().local_addr();
+    let key = *provider.inner().public_key();
+    let (provider_id, caller_id) = (provider.inner().node_id(), caller.inner().node_id());
+    let (accepted, connected) = tokio::join!(provider.inner().accept(caller_id), async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        caller.inner().connect(addr, &key, provider_id).await
+    });
+    accepted.expect("accept");
+    connected.expect("connect");
+    caller.start().expect("start");
+    provider.start().expect("start");
+    (caller, provider)
+}
+
+/// A handler that echoes `text` as `summary`, except that the text
+/// `"break"` makes it return a reply its own schema rejects. Counts its
+/// runs, so a test can tell a refused request from one the handler saw.
+fn summarize(runs: Arc<AtomicUsize>) -> impl Fn(Value) -> SummarizeFuture + Send + Sync + 'static {
+    move |request: Value| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(match request["text"].as_str() {
+                Some("break") => json!({ "digest": "not what was declared" }),
+                text => json!({ "summary": text }),
+            })
+        })
+    }
+}
+type SummarizeFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>;
+
+async fn call(caller: &Mesh, provider: &Mesh, request: Value) -> Result<Value, RpcError> {
+    caller
+        .call_typed(
+            provider.inner().node_id(),
+            "summarize",
+            &request,
+            CallOptionsTyped::default(),
+        )
+        .await
+}
+
+fn violation(result: Result<Value, ValidatedCallError>) -> SchemaViolation {
+    match result {
+        Err(ValidatedCallError::Violation(violation)) => violation,
+        other => panic!("expected a schema violation, got {other:?}"),
+    }
+}
+
+/// A provider that checks requests answers a mismatched one itself: the
+/// handler does not run, and the caller gets the reserved status with the
+/// header that marks it, which reads back as a typed violation. A request
+/// that matches is served as usual.
+///
+/// Inverse: drop the `checks.requests` branch from `ValidatingHandler` —
+/// the handler runs on the bad request and `runs` is 1, not 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_refuses_a_request_its_schema_rejects() {
+    let (caller, provider) = pair().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _serving = provider
+        .serve_rpc_typed_validated(
+            "summarize",
+            Codec::Json,
+            described(),
+            Checks::REQUESTS,
+            summarize(runs.clone()),
+        )
+        .expect("serve");
+
+    let refused = call(&caller, &provider, json!({ "text": 7 }))
+        .await
+        .unwrap_err();
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the handler did not run");
+    let RpcError::ServerError {
+        status, headers, ..
+    } = &refused
+    else {
+        panic!("expected a server error, got {refused:?}");
+    };
+    assert_eq!(*status, NRPC_SCHEMA_REQUEST_REJECTED);
+    assert!(headers
+        .iter()
+        .any(|(name, value)| name == SCHEMA_VIOLATION_HEADER && value == b"request"));
+    let reported = provider_violation("summarize", &refused).expect("a typed violation");
+    assert_eq!(
+        (reported.side, reported.direction),
+        (Side::Provider, Direction::Request)
+    );
+    assert!(reported.detail.contains("/text"), "{reported}");
+
+    // A field the schema does not allow is refused too.
+    let extra = call(&caller, &provider, json!({ "text": "t", "mode": "x" })).await;
+    assert!(provider_violation("summarize", &extra.unwrap_err()).is_some());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    let served = call(&caller, &provider, json!({ "text": "net" }))
+        .await
+        .expect("a matching request is served");
+    assert_eq!(served, json!({ "summary": "net" }));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // Replies are not checked here: the handler's broken reply goes out.
+    let unchecked = call(&caller, &provider, json!({ "text": "break" }))
+        .await
+        .expect("reply checks are off");
+    assert_eq!(unchecked, json!({ "digest": "not what was declared" }));
+}
+
+/// A provider that checks its own replies never hands a broken one to the
+/// caller as a success. The handler ran; the reply is withheld and the
+/// caller is told the provider broke its contract.
+///
+/// Inverse: drop the `checks.replies` branch from `ValidatingHandler` —
+/// the broken reply arrives as `Ok` and the first assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_providers_own_broken_reply_is_withheld() {
+    let (caller, provider) = pair().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _serving = provider
+        .serve_rpc_typed_validated(
+            "summarize",
+            Codec::Json,
+            described(),
+            Checks::REPLIES,
+            summarize(runs.clone()),
+        )
+        .expect("serve");
+
+    let withheld = call(&caller, &provider, json!({ "text": "break" }))
+        .await
+        .unwrap_err();
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the handler ran");
+    let RpcError::ServerError { status, .. } = &withheld else {
+        panic!("expected a server error, got {withheld:?}");
+    };
+    assert_eq!(*status, NRPC_SCHEMA_REPLY_INVALID);
+    let reported = provider_violation("summarize", &withheld).expect("a typed violation");
+    assert_eq!(
+        (reported.side, reported.direction),
+        (Side::Provider, Direction::Reply)
+    );
+    assert!(reported.detail.contains("summary"), "{reported}");
+
+    // Requests are not checked here: one the schema rejects reaches the
+    // handler, whose reply still has to match.
+    let served = call(&caller, &provider, json!({ "text": "net", "mode": "x" }))
+        .await
+        .expect("request checks are off");
+    assert_eq!(served, json!({ "summary": "net" }));
+}
+
+/// A caller checks its own request before sending, and the reply before
+/// returning it, against what the provider announced. A request that fails
+/// is never sent; a reply that fails is an error, not a value. The provider
+/// here checks nothing, so every verdict is the caller's.
+///
+/// Inverse: return `Ok` from `checked_request` without checking — the bad
+/// request is sent and `runs` is 1 where 0 is asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_checks_against_what_the_provider_announced() {
+    let (caller, provider) = pair().await;
+    let provider_id = provider.inner().node_id();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _serving = provider
+        .serve_rpc_typed_described(
+            "summarize",
+            Codec::Json,
+            described(),
+            summarize(runs.clone()),
+        )
+        .expect("serve");
+
+    // Build the validator from discovery, once the whole description is
+    // held. Before that it is refused, not built from half.
+    let mut announced = None;
+    for _ in 0..500 {
+        announced = caller.service_descriptor(provider_id, "summarize");
+        if announced
+            .as_ref()
+            .is_some_and(|a| a.fingerprint_matches() && a.input_schema.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let announced = announced.expect("the provider announced the service");
+    let validator = ServiceValidator::from_announced("summarize", &announced).expect("whole");
+
+    let checked = |request: Value, checks: Checks| {
+        let (caller, validator) = (&caller, &validator);
+        async move {
+            caller
+                .call_typed_validated::<Value, Value>(
+                    provider_id,
+                    "summarize",
+                    &request,
+                    CallOptionsTyped::default(),
+                    validator,
+                    checks,
+                )
+                .await
+        }
+    };
+
+    // Its own request: refused locally, nothing sent.
+    let own = violation(checked(json!({ "text": 7 }), Checks::BOTH).await);
+    assert_eq!(
+        (own.side, own.direction),
+        (Side::Caller, Direction::Request)
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "nothing was sent");
+
+    // The reply: the provider answered with something it did not declare.
+    let reply = violation(checked(json!({ "text": "break" }), Checks::BOTH).await);
+    assert_eq!(
+        (reply.side, reply.direction),
+        (Side::Caller, Direction::Reply)
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // A call that matches both ways returns the reply.
+    let ok = checked(json!({ "text": "net" }), Checks::BOTH).await;
+    assert_eq!(ok.expect("matches"), json!({ "summary": "net" }));
+
+    // Each check is its own switch. With only requests checked, the broken
+    // reply is returned; with only replies checked, the bad request is sent.
+    let unchecked_reply = checked(json!({ "text": "break" }), Checks::REQUESTS).await;
+    assert_eq!(
+        unchecked_reply.expect("reply checks are off"),
+        json!({ "digest": "not what was declared" })
+    );
+    let before = runs.load(Ordering::SeqCst);
+    let sent = checked(json!({ "text": "net", "mode": "x" }), Checks::REPLIES).await;
+    assert_eq!(
+        sent.expect("request checks are off"),
+        json!({ "summary": "net" })
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        before + 1,
+        "the request was sent"
+    );
+
+    // The same checks through the routed call.
+    let routed = caller
+        .call_service_typed_validated::<Value, Value>(
+            "summarize",
+            &json!({ "text": 7 }),
+            CallOptionsTyped::default(),
+            &validator,
+            Checks::REQUESTS,
+        )
+        .await;
+    assert_eq!(violation(routed).side, Side::Caller);
+}
+
+/// A caller that validates sees the provider's verdict as the same typed
+/// error, saying it was the provider that checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_providers_verdict_reaches_a_validating_caller_typed() {
+    let (caller, provider) = pair().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _serving = provider
+        .serve_rpc_typed_validated(
+            "summarize",
+            Codec::Json,
+            described(),
+            Checks::BOTH,
+            summarize(runs),
+        )
+        .expect("serve");
+    // The caller checks nothing itself, so the request goes out.
+    let validator = ServiceValidator::compile("summarize", &described()).expect("compile");
+    let call = |request: Value| {
+        let (caller, validator, provider_id) = (&caller, &validator, provider.inner().node_id());
+        async move {
+            caller
+                .call_typed_validated::<Value, Value>(
+                    provider_id,
+                    "summarize",
+                    &request,
+                    CallOptionsTyped::default(),
+                    validator,
+                    Checks::NONE,
+                )
+                .await
+        }
+    };
+    let request = violation(call(json!({ "text": 7 })).await);
+    assert_eq!(
+        (request.side, request.direction),
+        (Side::Provider, Direction::Request)
+    );
+    let reply = violation(call(json!({ "text": "break" })).await);
+    assert_eq!(
+        (reply.side, reply.direction),
+        (Side::Provider, Direction::Reply)
+    );
+}
+
+/// The status alone is not a schema violation: an application may use the
+/// same code for its own ends. Without the header a checking provider
+/// sets, the error stays an ordinary server error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_applications_own_use_of_the_status_is_not_a_violation() {
+    let unmarked = RpcError::ServerError {
+        status: NRPC_SCHEMA_REQUEST_REJECTED,
+        message: "the application's own 0x8002".into(),
+        headers: vec![],
+    };
+    assert_eq!(provider_violation("svc", &unmarked), None);
+
+    // The header on another status is not one either, nor is a header
+    // that names the other direction.
+    for (status, value) in [
+        (0x9000, "request"),
+        (NRPC_SCHEMA_REQUEST_REJECTED, "reply"),
+        (NRPC_SCHEMA_REPLY_INVALID, "request"),
+    ] {
+        let mismatched = RpcError::ServerError {
+            status,
+            message: String::new(),
+            headers: vec![(SCHEMA_VIOLATION_HEADER.into(), value.as_bytes().to_vec())],
+        };
+        assert_eq!(
+            provider_violation("svc", &mismatched),
+            None,
+            "{status:#x} {value}"
+        );
+    }
+    assert_eq!(provider_violation("svc", &RpcError::Cancelled), None);
+}
+
+/// Checks that cannot run are refused when the service is registered, and
+/// nothing is left behind: not the service, not its description.
+#[tokio::test]
+async fn checks_that_cannot_run_are_refused_at_registration() {
+    let mesh = mesh().await;
+    let handler = |request: Value| async move { Ok::<_, String>(request) };
+
+    // No request schema to check requests against.
+    let reply_only = ServiceDescriptor::new().with_output_schema(REPLY);
+    let refused = mesh.serve_rpc_typed_validated(
+        "summarize",
+        Codec::Json,
+        reply_only.clone(),
+        Checks::BOTH,
+        handler,
+    );
+    assert!(matches!(
+        refused,
+        Err(DescribedServeError::Validation(ValidatorError::NoSchema {
+            direction: Direction::Request,
+            ..
+        }))
+    ));
+
+    // A schema that refers outside itself is never compiled, so never
+    // fetched.
+    let remote =
+        ServiceDescriptor::new().with_output_schema(r#"{"$ref":"https://example.com/reply.json"}"#);
+    let refused =
+        mesh.serve_rpc_typed_validated("summarize", Codec::Json, remote, Checks::REPLIES, handler);
+    assert!(matches!(
+        refused,
+        Err(DescribedServeError::Validation(ValidatorError::BadSchema {
+            direction: Direction::Reply,
+            ..
+        }))
+    ));
+
+    assert_eq!(mesh.inner().local_service_descriptor("summarize"), None);
+    // The name is free, and the checks it can run are accepted.
+    let _serving = mesh
+        .serve_rpc_typed_validated(
+            "summarize",
+            Codec::Json,
+            reply_only,
+            Checks::REPLIES,
+            handler,
+        )
+        .expect("reply checks have a schema");
+    assert!(mesh.inner().local_service_descriptor("summarize").is_some());
+}
+
+/// The provider's checks wrap any unary handler, working on the bodies as
+/// bytes: this is what a language binding forwards to. A raw handler that
+/// answers with an error of its own is passed through, since only a
+/// success is a reply in the declared shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_checks_wrap_a_raw_handler() {
+    use net_sdk::mesh_rpc::RpcStatus;
+    use net_sdk::mesh_rpc::{RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload};
+
+    /// Answers `{"summary": …}`, a broken reply for the text `break`, and
+    /// an application error for the text `fail`.
+    struct Raw;
+    #[async_trait::async_trait]
+    impl RpcHandler for Raw {
+        async fn call(&self, ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+            let request: Value = serde_json::from_slice(&ctx.payload.body).unwrap();
+            let body = match request["text"].as_str() {
+                Some("fail") => {
+                    return Err(RpcHandlerError::Application {
+                        code: 0x9000,
+                        message: "the handler's own error".into(),
+                    })
+                }
+                Some("break") => json!([1, 2, 3]),
+                text => json!({ "summary": text }),
+            };
+            Ok(RpcResponsePayload {
+                status: RpcStatus::Ok,
+                headers: vec![],
+                body: serde_json::to_vec(&body).unwrap().into(),
+            })
+        }
+    }
+
+    let (caller, provider) = pair().await;
+    let _serving = provider
+        .serve_rpc_validated(
+            "summarize",
+            described().with_codec("json"),
+            Checks::BOTH,
+            Arc::new(Raw),
+        )
+        .expect("serve");
+
+    let ok = call(&caller, &provider, json!({ "text": "net" })).await;
+    assert_eq!(ok.expect("matches"), json!({ "summary": "net" }));
+
+    let request = call(&caller, &provider, json!({ "text": 7 }))
+        .await
+        .unwrap_err();
+    let reported = provider_violation("summarize", &request).expect("typed");
+    assert_eq!(reported.direction, Direction::Request);
+
+    let reply = call(&caller, &provider, json!({ "text": "break" }))
+        .await
+        .unwrap_err();
+    let reported = provider_violation("summarize", &reply).expect("typed");
+    assert_eq!(reported.direction, Direction::Reply);
+
+    // The handler's own error is not a reply to check: it arrives as it is.
+    let own = call(&caller, &provider, json!({ "text": "fail" }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&own, RpcError::ServerError { status: 0x9000, .. }),
+        "{own:?}"
+    );
+    assert_eq!(provider_violation("summarize", &own), None);
+
+    // A description in another codec cannot be checked at all.
+    let refused = provider.serve_rpc_validated(
+        "binary",
+        described().with_codec("postcard"),
+        Checks::BOTH,
+        Arc::new(Raw),
+    );
+    assert!(matches!(
+        refused,
+        Err(DescribedServeError::Validation(
+            ValidatorError::NotJson { .. }
+        ))
+    ));
+}
+
+/// A caller that asks for a check its validator has no schema for gets an
+/// error before anything is sent, not a call that passes every body.
+#[tokio::test]
+async fn a_caller_check_with_no_schema_is_refused_before_sending() {
+    let mesh = mesh().await;
+    let reply_only = ServiceDescriptor::new().with_output_schema(REPLY);
+    let validator = ServiceValidator::compile("summarize", &reply_only).expect("compile");
+    // No provider exists: a call that was sent would fail with NoRoute.
+    let refused = mesh
+        .call_service_typed_validated::<Value, Value>(
+            "summarize",
+            &json!({}),
+            CallOptionsTyped::default(),
+            &validator,
+            Checks::BOTH,
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ValidatedCallError::Validator(ValidatorError::NoSchema {
+                direction: Direction::Request,
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+}

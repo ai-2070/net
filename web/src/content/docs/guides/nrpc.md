@@ -559,6 +559,66 @@ Three things a description does not do:
 
 On the command line, `net-mesh cap show` and `net-mesh cap nodes` list each service a node announces with its contract and schema fingerprint.
 
+### Checking calls against a description
+
+Nothing checks a call against a description unless you ask. In Rust, with the SDK's `validate` feature, either side can opt in, and each of four checks is switched on its own:
+
+| Who | Checks | A mismatch |
+|---|---|---|
+| Provider | requests | is answered with status `0x8002`; the handler does not run |
+| Provider | its own replies | is answered with status `0x8003`; the reply is withheld |
+| Caller | its own requests | fails before anything is sent |
+| Caller | replies | fails instead of returning the reply |
+
+```rust
+use net_sdk::mesh_rpc::{CallOptionsTyped, Codec};
+use net_sdk::service_validation::{Checks, ServiceValidator, ValidatedCallError};
+
+// Provider: check requests before the handler runs, and its replies after.
+let handle = mesh.serve_rpc_typed_validated(
+    "summarize",
+    Codec::Json,
+    service_descriptor_for::<SummarizeReq, SummarizeResp>(),
+    Checks::BOTH,
+    |req: SummarizeReq| async move {
+        Ok::<_, String>(SummarizeResp { summary: summarize(&req.text) })
+    },
+)?;
+
+// Caller: compile what the provider announced once, then check each call.
+let announced = mesh.service_descriptor(provider_node_id, "summarize").unwrap();
+let validator = ServiceValidator::from_announced("summarize", &announced)?;
+
+let reply: Result<SummarizeResp, _> = mesh
+    .call_typed_validated(
+        provider_node_id,
+        "summarize",
+        &SummarizeReq { text: "…".into() },
+        CallOptionsTyped::default(),
+        &validator,
+        Checks::REPLIES,
+    )
+    .await;
+if let Err(ValidatedCallError::Violation(violation)) = &reply {
+    // Who checked (provider or caller) and which body (request or reply).
+    eprintln!("{} check of the {} failed", violation.side, violation.direction);
+}
+```
+
+Every failure is one typed error, a `SchemaViolation`, that says which side checked and which body failed. A provider's verdict reaches a validating caller as the same error. A caller that validates nothing sees it as a server error with status `0x8002` or `0x8003` and a `net-schema-violation` header; `provider_violation` turns that into the typed error.
+
+What to know before switching it on:
+
+- **It is off by default, twice.** The `validate` feature is not part of `full`, so a build that never checks does not carry the validator. With the feature on, nothing is checked until a call or a service asks.
+- **JSON only.** A JSON Schema describes the JSON form of a value. A description that names another codec cannot be checked, and asking to is refused when the service is registered.
+- **A check needs a schema.** Asking to check a direction the description has no schema for is refused, not ignored.
+- **Schemas are compiled once**, when the service is registered or the validator is built.
+- **A reply that fails the provider's own check is never delivered as a success.** It is the provider's fault, and the caller is told so.
+- **Announced schemas are untrusted.** A schema can only refer to itself: a `$ref` to a URL or a file is not fetched, and the schema is refused. `pattern` is matched in linear time; a pattern that needs lookaround or a backreference is refused.
+- **Unary calls.** For a streaming service, check each item with the `ServiceValidator` yourself.
+
+TypeScript, Python and Go do not expose these checks yet. The provider-side check is one Rust wrapper around any handler, built for those bindings to forward to.
+
 ### Generating types from a description
 
 A caller that does not share the provider's code can generate the types instead. `net-mesh typegen` reads described services and writes TypeScript interfaces or Pydantic models, with a helper that calls the service by name:

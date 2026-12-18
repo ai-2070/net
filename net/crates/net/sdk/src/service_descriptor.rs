@@ -41,7 +41,8 @@ use serde::{de::DeserializeOwned, Serialize};
 pub use net::adapter::net::behavior::service_descriptor::{
     is_valid_contract, is_valid_fingerprint, AnnouncedService, ServiceDescriptor,
     ServiceDescriptorError, MAX_SERVICE_CODEC_LEN, MAX_SERVICE_CONTRACT_LEN,
-    MAX_SERVICE_SCHEMA_BYTES, SERVICE_FINGERPRINT_HEX_LEN,
+    MAX_SERVICE_SCHEMA_BYTES, NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED,
+    SCHEMA_VIOLATION_HEADER, SERVICE_FINGERPRINT_HEX_LEN,
 };
 pub use net::adapter::net::{DescribeServiceError, ServiceDescription};
 
@@ -68,6 +69,12 @@ pub enum DescribedServeError {
     /// The service was refused. The description was withdrawn again.
     #[error(transparent)]
     Serve(#[from] ServeError),
+    /// The checks asked for cannot run against the description: it names
+    /// a codec other than JSON, has no schema for a direction to check, or
+    /// a schema is not one the validator will run. Nothing was registered.
+    #[cfg(feature = "validate")]
+    #[error(transparent)]
+    Validation(#[from] crate::service_validation::ValidatorError),
 }
 
 /// A served service and its description. Dropping it stops the service and
@@ -105,7 +112,7 @@ impl std::fmt::Debug for DescribedServeHandle {
 
 /// `descriptor` with its codec set to the one a typed handler is served
 /// with, or the mismatch if it already names another.
-fn with_serving_codec(
+pub(crate) fn with_serving_codec(
     service: &str,
     mut descriptor: ServiceDescriptor,
     codec: Codec,

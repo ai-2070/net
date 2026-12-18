@@ -1062,6 +1062,24 @@ struct TypedRpcHandler<Req, Resp, F> {
     _resp: std::marker::PhantomData<Resp>,
 }
 
+/// A typed unary handler as the raw handler `serve_rpc` takes, for the
+/// modules that wrap one (`service_validation`).
+#[cfg(feature = "validate")]
+pub(crate) fn typed_rpc_handler<Req, Resp, F, Fut>(codec: Codec, handler: F) -> Arc<dyn RpcHandler>
+where
+    Req: DeserializeOwned + Send + Sync + 'static,
+    Resp: Serialize + Send + Sync + 'static,
+    F: Fn(Req) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::result::Result<Resp, String>> + Send + 'static,
+{
+    Arc::new(TypedRpcHandler {
+        codec,
+        inner: Arc::new(handler),
+        _req: std::marker::PhantomData::<Req>,
+        _resp: std::marker::PhantomData::<Resp>,
+    })
+}
+
 #[async_trait]
 impl<Req, Resp, F, Fut> RpcHandler for TypedRpcHandler<Req, Resp, F>
 where
