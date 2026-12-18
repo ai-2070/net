@@ -228,16 +228,35 @@ Risks section anticipated: the schemas do not ride the service's own entry.
 - Every page says a schema is the provider's claim.
 - Phases 7 to 9 add their own paragraphs to these pages as they land.
 
-### 7. Type generation
+### 7. Type generation — landed
 
-Needs phase 4.
-
-- Feed described services to `net-mesh typegen` beside tools, in the live and
-  snapshot paths, for TypeScript and Python.
-- Generate the call helper for the service's codec, and for streaming
-  services a helper whose item type is the declared schema.
-- Include a service's contract version in the snapshot, so `typegen diff`
-  reports a change of contract.
+- **Selection.** `net-mesh typegen generate` and `snapshot` take
+  `--service <NAME>` (exact, repeatable) and `--all-services`. Services are
+  opt-in: a run that names none writes exactly what it wrote before. Service
+  flags without `--tag` / `--tool` select the services alone; `--all-tools`
+  adds every tool.
+- **Live.** Descriptions are read from the capability index, with no call to
+  the provider. A named service is awaited for up to five seconds and must be
+  whole (its fingerprint matches what is held). Providers that describe one
+  service differently fail the run.
+- **Snapshot.** Services are stored under a `services` key with contract,
+  codec, schemas and fingerprint. The key is absent when none was captured,
+  so the format version stays 1 and older snapshots still read.
+- **Output.** TypeScript: `services/<name>.ts` with the types, a `Meta` const
+  of what the provider declared, and `call<Name>(rpc, request)` over any
+  object with `callService`. Python: a package with Pydantic models, the
+  declared values as constants, and a blocking and an awaitable helper.
+- **Diff.** Services are compared by name. A change of contract is reported
+  and is not breaking; a change of codec and a service no longer described
+  are.
+- A request schema is optional, so a service that describes only its reply
+  generates a request type of `unknown` / `Any`.
+- A helper is generated only for a JSON service. For another codec the types
+  are generated without one.
+- Not done: a streaming helper. A description does not say whether a service
+  is unary or streaming, so the helper is the unary call and the response
+  type is one item. Announcing the call shape would be a new descriptor
+  field; it is left for a follow-up.
 
 ### 8. Optional runtime validation
 
@@ -323,5 +342,5 @@ Needs phases 1 and 4.
 
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
-- Phases 1–6: landed.
-- Phases 7–9: in progress, in order.
+- Phases 1–7: landed.
+- Phases 8–9: in progress, in order.

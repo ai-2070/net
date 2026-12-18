@@ -559,6 +559,31 @@ Three things a description does not do:
 
 On the command line, `net-mesh cap show` and `net-mesh cap nodes` list each service a node announces with its contract and schema fingerprint.
 
+### Generating types from a description
+
+A caller that does not share the provider's code can generate the types instead. `net-mesh typegen` reads described services and writes TypeScript interfaces or Pydantic models, with a helper that calls the service by name:
+
+```sh
+net-mesh typegen generate --language ts --service summarize --out ./generated
+net-mesh typegen snapshot --all-services --out ./services.snapshot
+net-mesh typegen diff --from ./old.snapshot --to ./new.snapshot --exit-code
+```
+
+```typescript
+import { callSummarize, SummarizeMeta } from './generated';
+
+const reply = await callSummarize(rpc, { text: '…' }); // typed from the schema
+console.log(SummarizeMeta.contract);                   // what the provider declared
+```
+
+```python
+from generated.summarize import SummarizeRequest, call_summarize
+
+reply = call_summarize(rpc, SummarizeRequest(text="…"))  # validated into the model
+```
+
+Services are opt-in there: a `typegen` run that names none generates tools only, as before. A snapshot pins the description, so generation is reproducible offline, and `typegen diff` reports a change of contract and flags a reply field that went away. The full flag surface is in the [CLI reference](/docs/reference/cli#net-mesh-typegen).
+
 ## Capability-targeted calls
 
 The interesting cases come when you don't just want *any* server — you want a server that matches some capability. nRPC carries a serialized predicate alongside the call. Servers that opt into predicate-pushdown evaluate it against their local capability set; a mismatched server refuses the call without invoking the handler:

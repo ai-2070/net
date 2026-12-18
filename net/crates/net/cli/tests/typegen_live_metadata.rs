@@ -469,3 +469,139 @@ async fn missing_requested_tool_preserves_snapshot_and_generated_destination() {
         }
     }
 }
+
+/// A described nRPC service is captured from a live mesh by name, with
+/// exactly what its provider declared, and the snapshot then generates
+/// offline after the provider is gone. A service served beside it without a
+/// description is not captured: there is nothing to generate from.
+///
+/// Inverse: drop the descriptor pass from `MeshNode::augment_public_caps` —
+/// the provider announces `summarize` by name alone, the CLI never observes
+/// a description, and the snapshot run times out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_described_service_is_captured_live_and_regenerates_offline() {
+    use net_sdk::mesh_rpc::Codec;
+    use net_sdk::service_descriptor::ServiceDescriptor;
+    const REPLY: &str =
+        r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}"#;
+
+    let mesh = discovery_host().await;
+    let declared = ServiceDescriptor::new()
+        .with_output_schema(REPLY)
+        .with_contract("2");
+    let described = mesh
+        .serve_rpc_typed_described(
+            "summarize",
+            Codec::Json,
+            declared.clone(),
+            |_request: serde_json::Value| async move {
+                Ok::<_, String>(serde_json::json!({ "summary": "" }))
+            },
+        )
+        .unwrap();
+    let plain = mesh
+        .serve_rpc_typed(
+            "plain",
+            Codec::Json,
+            |request: serde_json::Value| async move { Ok::<_, String>(request) },
+        )
+        .unwrap();
+    mesh.start().expect("mesh start");
+
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("snapshot.json");
+    let mut cmd = command(&mesh, dir.path(), "snapshot");
+    let child = cmd
+        .args(["--service", "summarize", "--out"])
+        .arg(&snapshot)
+        .spawn()
+        .unwrap();
+    for _ in 0..8 {
+        mesh.announce_capabilities(CapabilitySet::new())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let result = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(view["service_count"], 1);
+    // Naming only a service captures no tool.
+    assert_eq!(view["tool_count"], 0);
+
+    let captured: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+    assert_eq!(captured["source_query"]["services"][0], "summarize");
+    let services = captured["services"].as_array().expect("services");
+    assert_eq!(services.len(), 1, "the undescribed service is not captured");
+    let service = &services[0];
+    assert_eq!(service["service"], "summarize");
+    assert_eq!(service["contract"], "2");
+    // The typed serve call fills in the codec it was given.
+    assert_eq!(service["codec"], "json");
+    assert_eq!(service["output_schema"], REPLY);
+    assert!(service.get("input_schema").is_none(), "{service}");
+    assert_eq!(
+        service["fingerprint"],
+        declared.with_codec("json").fingerprint().unwrap()
+    );
+    assert_eq!(service["node_count"], 1);
+
+    drop((described, plain));
+    mesh.shutdown().await.unwrap();
+
+    for (language, module, expect) in [
+        (
+            "ts",
+            "services/summarize.ts",
+            "export interface SummarizeResponse {",
+        ),
+        (
+            "python",
+            "summarize/models.py",
+            "class SummarizeResponse(BaseModel):",
+        ),
+    ] {
+        let out = dir.path().join(language);
+        let result = tokio::process::Command::new(assert_cmd::cargo::cargo_bin("net-mesh"))
+            .env_remove("NET_MESH_CONFIG")
+            .env_remove("NET_MESH_PROFILE")
+            .arg("--config")
+            .arg(dir.path().join("config.toml"))
+            .args([
+                "--output",
+                "json",
+                "typegen",
+                "generate",
+                "--language",
+                language,
+                "--all-services",
+                "--from-snapshot",
+            ])
+            .arg(&snapshot)
+            .arg("--out")
+            .arg(&out)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let source = std::fs::read_to_string(out.join(module)).unwrap();
+        assert!(source.contains(expect), "{source}");
+        assert!(
+            source.contains("nRPC service `summarize`, contract 2"),
+            "{source}"
+        );
+    }
+}

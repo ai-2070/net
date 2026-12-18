@@ -286,11 +286,12 @@ Key facts:
 Code generation from live-discovered tool descriptors or a saved snapshot. (The optional codegen path in `nrpc.md` — the wire stays schemaless JSON.)
 
 ```
-net-mesh typegen generate --language <ts|python> [--out <PATH>] [--tag <T>]... [--tool <ID>]... [--from-snapshot <PATH>]
-net-mesh typegen snapshot --out <PATH> [--tag <T>]... [--tool <ID>]...
+net-mesh typegen generate --language <ts|python> [--out <PATH>] [--tag <T>]... [--tool <ID>]... [--service <NAME>]... [--all-services] [--all-tools] [--from-snapshot <PATH>]
+net-mesh typegen snapshot --out <PATH> [--tag <T>]... [--tool <ID>]... [--service <NAME>]... [--all-services] [--all-tools]
 net-mesh typegen diff --from <PATH> --to <PATH> [--exit-code] [--output json|yaml]
 ```
 
+- **Described services are opt-in:** `--service` (exact, repeatable) / `--all-services` select nRPC services whose provider announced a schema (`nrpc.md`). No service flag → tools only, unchanged. Service flags with no `--tag`/`--tool` select services alone; `--all-tools` adds every tool. One name selected as both a tool and a service is refused. Live: named services are awaited up to 5 s (missing → exit 7), read from the capability index with no call to the provider; providers that describe a service differently fail the run.
 - **Selectors:** ANY within `--tag`, ANY within `--tool`, and the two groups **intersect** when both are given. Neither → all observed descriptors are selected, subject to supported schemas. (Public prose once said "union" — wrong.)
 - **Live acquisition:** hydrates missing input schemas from the **exact advertising provider** via `tool.metadata.fetch`, and missing output schemas when that provider advertises the metadata service (output schemas remain optional). Returned ID/version/tags and already-inline schemas must agree with the advertisement; conflicting selected advertisements fail; identical replicas select the lowest node ID, with no fallback or CLI retry. Missing/unusable input or failed hydration refuses **before** writing output. Native peers negotiate responses up to 1 MiB (packet limit stays 8 KiB); older providers may refuse over one packet and return an explicit RPC size error — the handler may have completed and the CLI does not retry.
 - **Discovery:** live discovery waits up to 5 s for every explicit tool ID to pass both filters; missing IDs exit 7 **before** writing output. Tag-only/unfiltered discovery observes the full 5 s window — a bounded observation, **not** a complete mesh inventory; a timeout cannot certify absence. The remaining `--timeout` budget can shorten, not extend, that window.

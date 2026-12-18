@@ -6,11 +6,15 @@
 //! a caller): a tool removed, a required field added, an optional field
 //! made required, a field's type changed, an enum value removed, a nullable
 //! field made non-nullable, an output field removed.
+//!
+//! Described nRPC services are compared the same way, by service name. A
+//! change of contract is reported, and a change of codec is BREAKING: a
+//! caller built for the old one cannot read the bodies.
 
 use serde::Serialize;
 
 use super::schema::{self, Additional, ObjectSchema, Schema};
-use super::TypegenSnapshot;
+use super::{ServiceRecord, TypegenSnapshot};
 use net_sdk::tool::ToolDescriptor;
 
 /// Full comparison result.
@@ -19,7 +23,30 @@ pub(super) struct DiffReport {
     pub added: Vec<ToolRef>,
     pub removed: Vec<ToolRef>,
     pub changed: Vec<ToolChange>,
+    /// Described services only in the newer snapshot. This and the two
+    /// fields below are omitted when empty, so a diff of snapshots that
+    /// hold no service is what it was before services existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services_added: Vec<ServiceRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services_removed: Vec<ServiceRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services_changed: Vec<ServiceChange>,
     pub breaking_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ServiceRef {
+    pub service: String,
+    pub contract: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ServiceChange {
+    pub service: String,
+    pub from_contract: Option<String>,
+    pub to_contract: Option<String>,
+    pub changes: Vec<Change>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,12 +115,19 @@ pub(super) fn diff(from: &TypegenSnapshot, to: &TypegenSnapshot) -> DiffReport {
     removed.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
     changed.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
 
+    let (services_added, services_removed, services_changed) =
+        diff_services(&from.services, &to.services);
+
     // A removed tool breaks every caller that still invokes it, so each
     // removal counts toward the gate alongside surviving tools' changes.
+    // A service that is no longer described counts the same way: what was
+    // generated from it is no longer backed by anything.
     let breaking_count = removed.len() as u64
+        + services_removed.len() as u64
         + changed
             .iter()
             .flat_map(|c| &c.changes)
+            .chain(services_changed.iter().flat_map(|c| &c.changes))
             .filter(|c| c.breaking)
             .count() as u64;
 
@@ -101,8 +135,93 @@ pub(super) fn diff(from: &TypegenSnapshot, to: &TypegenSnapshot) -> DiffReport {
         added,
         removed,
         changed,
+        services_added,
+        services_removed,
+        services_changed,
         breaking_count,
     }
+}
+
+/// Compare two snapshots' described services, by name.
+fn diff_services(
+    from: &[ServiceRecord],
+    to: &[ServiceRecord],
+) -> (Vec<ServiceRef>, Vec<ServiceRef>, Vec<ServiceChange>) {
+    let index = |records: &[ServiceRecord]| -> std::collections::BTreeMap<String, ServiceRecord> {
+        records
+            .iter()
+            .map(|r| (r.service.clone(), r.clone()))
+            .collect()
+    };
+    let reference = |r: &ServiceRecord| ServiceRef {
+        service: r.service.clone(),
+        contract: r.contract.clone(),
+    };
+    let (old, new) = (index(from), index(to));
+
+    // BTreeMap iteration keeps all three lists in name order.
+    let added = new
+        .values()
+        .filter(|r| !old.contains_key(&r.service))
+        .map(reference)
+        .collect();
+    let removed = old
+        .values()
+        .filter(|r| !new.contains_key(&r.service))
+        .map(reference)
+        .collect();
+    let changed = old
+        .values()
+        .filter_map(|old_r| {
+            let new_r = new.get(&old_r.service)?;
+            let changes = service_changes_between(old_r, new_r);
+            (!changes.is_empty()).then(|| ServiceChange {
+                service: old_r.service.clone(),
+                from_contract: old_r.contract.clone(),
+                to_contract: new_r.contract.clone(),
+                changes,
+            })
+        })
+        .collect();
+    (added, removed, changed)
+}
+
+fn service_changes_between(old: &ServiceRecord, new: &ServiceRecord) -> Vec<Change> {
+    let label = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".into());
+    let mut changes = Vec::new();
+
+    // The contract is the provider's own statement that the contract
+    // moved. It is reported, and what actually breaks a caller is found
+    // in the schemas below.
+    if old.contract != new.contract {
+        changes.push(Change {
+            path: "contract".into(),
+            detail: format!("{} → {}", label(&old.contract), label(&new.contract)),
+            breaking: false,
+        });
+    }
+    if old.codec != new.codec {
+        changes.push(Change {
+            path: "codec".into(),
+            detail: format!("{} → {}", label(&old.codec), label(&new.codec)),
+            breaking: true,
+        });
+    }
+    diff_schema_field(
+        "input",
+        &old.input_schema,
+        &new.input_schema,
+        true,
+        &mut changes,
+    );
+    diff_schema_field(
+        "output",
+        &old.output_schema,
+        &new.output_schema,
+        false,
+        &mut changes,
+    );
+    changes
 }
 
 /// Index descriptors by `tool_id` (last wins if a snapshot carries multiple
@@ -533,8 +652,69 @@ pub(super) fn render_text(report: &DiffReport) -> String {
         }
         s.push('\n');
     }
-    if report.added.is_empty() && report.removed.is_empty() && report.changed.is_empty() {
+    let contract = |c: &Option<String>| match c {
+        Some(c) => format!(" contract {c}"),
+        None => String::new(),
+    };
+    if !report.services_added.is_empty() {
+        s.push_str(&format!(
+            "Added services ({}):\n",
+            report.services_added.len()
+        ));
+        for r in &report.services_added {
+            s.push_str(&format!("  - {}{}\n", r.service, contract(&r.contract)));
+        }
+        s.push('\n');
+    }
+    if !report.services_removed.is_empty() {
+        s.push_str(&format!(
+            "Removed services ({}):\n",
+            report.services_removed.len()
+        ));
+        for r in &report.services_removed {
+            s.push_str(&format!(
+                "  - {}{}          [BREAKING]\n",
+                r.service,
+                contract(&r.contract)
+            ));
+        }
+        s.push('\n');
+    }
+    if !report.services_changed.is_empty() {
+        s.push_str(&format!(
+            "Service changes ({}):\n",
+            report.services_changed.len()
+        ));
+        for c in &report.services_changed {
+            s.push_str(&format!("  {}\n", c.service));
+            for ch in &c.changes {
+                let flag = if ch.breaking {
+                    "          [BREAKING]"
+                } else {
+                    ""
+                };
+                s.push_str(&format!("    - {}: {}{flag}\n", ch.path, ch.detail));
+            }
+        }
+        s.push('\n');
+    }
+
+    let services_differ = !report.services_added.is_empty()
+        || !report.services_removed.is_empty()
+        || !report.services_changed.is_empty();
+    if report.added.is_empty()
+        && report.removed.is_empty()
+        && report.changed.is_empty()
+        && !services_differ
+    {
         s.push_str("No differences.\n");
+    } else if services_differ {
+        s.push_str(&format!(
+            "{} changed tool(s), {} changed service(s), {} marked BREAKING.\n",
+            report.changed.len(),
+            report.services_changed.len(),
+            report.breaking_count
+        ));
     } else {
         s.push_str(&format!(
             "{} changed tool(s), {} marked BREAKING.\n",
@@ -555,7 +735,92 @@ mod tests {
             captured_at: "2026-06-04T10:00:00Z".into(),
             source_query: Default::default(),
             descriptors,
+            services: Vec::new(),
         }
+    }
+
+    fn service_snap(services: Vec<ServiceRecord>) -> TypegenSnapshot {
+        TypegenSnapshot {
+            services,
+            ..snap(Vec::new())
+        }
+    }
+
+    /// A service's contract change is reported without being called
+    /// breaking; a removed response field and a changed codec are; a
+    /// service no longer described is; and a diff with no service in it
+    /// reads exactly as it did before services existed.
+    #[test]
+    fn described_services_are_diffed_by_name() {
+        use super::super::service::tests::record;
+
+        let old = record("summarize");
+        let mut new = old.clone();
+        new.contract = Some("3".into());
+        new.output_schema = Some(r#"{"properties":{},"type":"object"}"#.into());
+        let mut recoded = record("recoded");
+        let was_json = recoded.clone();
+        recoded.codec = Some("postcard".into());
+
+        let report = diff(
+            &service_snap(vec![old.clone(), was_json, record("gone")]),
+            &service_snap(vec![new, recoded, record("arrived")]),
+        );
+        let names = |refs: &[ServiceRef]| -> Vec<String> {
+            refs.iter().map(|r| r.service.clone()).collect()
+        };
+        assert_eq!(names(&report.services_added), ["arrived"]);
+        assert_eq!(names(&report.services_removed), ["gone"]);
+
+        let changed: std::collections::BTreeMap<&str, &ServiceChange> = report
+            .services_changed
+            .iter()
+            .map(|c| (c.service.as_str(), c))
+            .collect();
+        let summarize = changed["summarize"];
+        assert_eq!(summarize.from_contract.as_deref(), Some("2"));
+        assert_eq!(summarize.to_contract.as_deref(), Some("3"));
+        let contract = summarize
+            .changes
+            .iter()
+            .find(|c| c.path == "contract")
+            .expect("contract change");
+        assert_eq!(contract.detail, "2 → 3");
+        assert!(!contract.breaking);
+        assert!(
+            summarize
+                .changes
+                .iter()
+                .any(|c| c.path == "output.summary" && c.breaking),
+            "{:?}",
+            summarize.changes
+        );
+        let codec = &changed["recoded"].changes;
+        assert!(codec.iter().any(|c| c.path == "codec" && c.breaking));
+
+        // One removed service, one removed response field, one codec.
+        assert_eq!(report.breaking_count, 3);
+
+        let text = render_text(&report);
+        assert!(text.contains("Added services (1):"), "{text}");
+        assert!(
+            text.contains("  - gone contract 2          [BREAKING]"),
+            "{text}"
+        );
+        assert!(text.contains("    - contract: 2 → 3\n"), "{text}");
+        assert!(
+            text.contains("0 changed tool(s), 2 changed service(s), 3 marked BREAKING."),
+            "{text}"
+        );
+
+        // No service on either side: the report and its JSON are unchanged.
+        let none = diff(&snap(Vec::new()), &snap(Vec::new()));
+        assert_eq!(render_text(&none), "No differences.\n");
+        let json = serde_json::to_string(&none).unwrap();
+        assert!(!json.contains("services"), "{json}");
+        // The same service on both sides is no difference either.
+        let same = diff(&service_snap(vec![old.clone()]), &service_snap(vec![old]));
+        assert_eq!(render_text(&same), "No differences.\n");
     }
 
     fn tool(id: &str, version: &str, input: Option<&str>, output: Option<&str>) -> ToolDescriptor {

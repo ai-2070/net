@@ -377,6 +377,9 @@ net-mesh typegen generate --language <LANG> [--out <PATH>] [SELECTOR]
 | `--out <PATH>` | Output directory (default `./generated`) |
 | `--tag <TAG>` | Repeatable — include a tool if *any* of its tags match (e.g. `--tag weather --tag location`) |
 | `--tool <TOOL_ID>` | Repeatable — include a tool by exact id (e.g. `--tool acme/web-search`) |
+| `--service <SERVICE>` | Repeatable — include a described nRPC service by exact name |
+| `--all-services` | Include every described nRPC service |
+| `--all-tools` | Include every tool as well, when services are selected and no `--tag` / `--tool` is given |
 | `--from-snapshot <PATH>` | Regenerate from a saved snapshot instead of querying the mesh |
 | `--node <ID>` | Local supervisor node label, not remote provider selection |
 
@@ -389,6 +392,31 @@ Output is one module per tool. The tool's JSON Schema lowers to TypeScript inter
 
 TypeScript output includes per-tool `.ts` modules, an index, and `meta.json`; its call helpers use a structural client interface, without importing a runtime SDK package. Python output includes models, `.pyi` stubs, call helpers, package initializers, and `_meta.json`; models require Pydantic v2 and helpers accept a structural client protocol.
 
+#### Described nRPC services
+
+A service is *described* when its provider announced a request or response schema for it ([Describing a service](/docs/guides/nrpc#describing-a-service)). `typegen` can generate from those too. Services are opt-in:
+
+- With no service flag a run selects tools only, and writes exactly what it wrote before services existed.
+- `--service` and `--all-services` select services. Given without `--tag` or `--tool`, they select the services alone; add `--all-tools` to generate every tool beside them.
+- One name selected as both a tool and a service is refused, because the two would export the same names.
+
+A service module goes under `services/` in TypeScript and is a package like a tool's in Python. It holds the request and response types, what the provider declared, and call helpers:
+
+| | TypeScript | Python |
+|---|---|---|
+| Declared values | `…Meta` const: `service`, `contract`, `codec`, `schemaFingerprint` | `SERVICE`, `CONTRACT`, `CODEC`, `SCHEMA_FINGERPRINT` |
+| Call helper | `callAcmeSummarize(rpc, request)` | `call_acme_summarize(rpc, request)` and `call_acme_summarize_async(rpc, request)` |
+| Client it accepts | any object with `callService(service, request)` | any object with `call_service(service, request)`, blocking or awaitable |
+
+Four things differ from a tool:
+
+- **The request schema is optional.** A provider may describe only what it returns; the request type is then `unknown` (`Any` in Python).
+- **Only JSON services get a helper.** For a service that declares another codec the types are generated and the helper is not, since the schemas describe the JSON form of the bodies.
+- **The call shape is not announced.** A description does not say whether a service is unary or streaming, so the helper is the unary call. For a streaming service the response type is the type of one item; pass it to your binding's streaming call.
+- **The types are the provider's claim.** Nothing on the mesh checks a call against a description. The Python helpers validate the reply into the generated model; the TypeScript helper casts.
+
+Live discovery reads descriptions from the capability index and makes no call to the provider. It waits up to five seconds for every named service to be described and complete; a missing one exits 7 before writing output. `--all-services` observes the full five-second window. Providers that describe one service differently (another contract, another schema) fail the run instead of being merged or picked from. A named service that declares no schema is refused; under `--all-services` it is skipped with a warning.
+
 ### `snapshot`
 
 Capture the current matching descriptor set into a versioned snapshot file.
@@ -397,7 +425,7 @@ Capture the current matching descriptor set into a versioned snapshot file.
 net-mesh typegen snapshot --out <PATH> [SELECTOR]
 ```
 
-Selectors (`--tag`, `--tool`) match `generate`. The snapshot is a JSON file with a `format_version`, a `captured_at` timestamp, the `source_query` (which selectors were used), and the captured `descriptors`. Snapshots are stable across substrate releases within the same `format_version`.
+Selectors (`--tag`, `--tool`, `--service`, `--all-services`, `--all-tools`) match `generate`. Captured services are stored under a `services` key with their contract, codec, schemas and fingerprint; the key is absent from a snapshot that captured none, so snapshot v1 is unchanged and older snapshots still read. The snapshot is a JSON file with a `format_version`, a `captured_at` timestamp, the `source_query` (which selectors were used), and the captured `descriptors`. Snapshots are stable across substrate releases within the same `format_version`.
 
 ### `diff`
 
@@ -408,6 +436,8 @@ net-mesh typegen diff --from <PATH> --to <PATH> [--exit-code]
 ```
 
 Output lists added tools, removed tools, version bumps, and schema deltas (added/removed/changed fields on requests and responses), with `[BREAKING]` markers. By default the command exits `0`; pass `--exit-code` to exit `14` when any BREAKING change is detected (for gating CI). The structured report is available under `--output json` / `yaml`.
+
+Described services in the two snapshots are compared the same way, by service name: added, removed, and changed. A change of **contract** is reported and is not itself BREAKING; what breaks a caller is found in the schema deltas. A change of **codec** is BREAKING, and so is a service that is no longer described. When neither snapshot holds a service, the report is what it was before services existed.
 
 ## `net-mesh org`
 
