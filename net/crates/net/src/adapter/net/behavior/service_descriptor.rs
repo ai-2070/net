@@ -449,6 +449,24 @@ impl AnnouncedService {
         Some(out)
     }
 
+    /// Every service `caps` announces, by name, with what it declares.
+    pub fn read_all(caps: &CapabilitySet) -> Vec<(String, Self)> {
+        let mut names: Vec<&str> = caps
+            .tags
+            .iter()
+            .filter_map(|tag| match tag {
+                Tag::Legacy(rendered) => rendered.strip_prefix("nrpc:"),
+                _ => None,
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort_unstable();
+        names
+            .into_iter()
+            .filter_map(|name| Some((name.to_owned(), Self::read(name, caps)?)))
+            .collect()
+    }
+
     /// `true` when the provider declared nothing beyond the service's name.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -510,6 +528,20 @@ mod tests {
         assert_eq!(read.fingerprint, descriptor.fingerprint());
         assert!(read.fingerprint_matches());
         assert!(caps.has_tag("nrpc-contract:summarize=2"));
+    }
+
+    #[test]
+    fn every_announced_service_is_listed_with_what_it_declares() {
+        let caps = CapabilitySet::new()
+            .add_tag("nrpc:plain")
+            .add_tag("nrpc:summarize")
+            .add_tag("hardware.gpu");
+        let caps = described().apply("summarize", caps);
+        let all = AnnouncedService::read_all(&caps);
+        let names: Vec<&str> = all.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["plain", "summarize"]);
+        assert!(all[0].1.is_empty());
+        assert_eq!(all[1].1.contract.as_deref(), Some("2"));
     }
 
     /// A service the set does not announce has no descriptor, whatever

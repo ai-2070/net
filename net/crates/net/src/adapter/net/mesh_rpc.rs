@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::behavior::service_descriptor::AnnouncedService;
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
 use super::single_flight::Turn;
@@ -8318,6 +8319,46 @@ impl MeshNode {
         let tag = format!("nrpc:{service}");
         let filter = CapabilityFilter::default().require_tag(tag);
         capability_bridge::find_nodes_matching(self.capability_fold(), &filter)
+    }
+
+    /// What `node_id` announces about its `service`
+    /// (`behavior::service_descriptor`): its schemas, its codec, its
+    /// contract and its schema fingerprint. `None` when this node holds no
+    /// announcement from `node_id`, or the announcement does not carry the
+    /// service. A service announced with no description reads back as the
+    /// default value.
+    ///
+    /// **A claim, not a guarantee**: the provider wrote it, and nothing
+    /// checked it against the handler. As capability parts a service and
+    /// its schemas arrive separately, so a description can be partial for a
+    /// moment; [`AnnouncedService::fingerprint_matches`] says whether what
+    /// is held is whole.
+    pub fn service_descriptor(&self, node_id: u64, service: &str) -> Option<AnnouncedService> {
+        use crate::adapter::net::behavior::fold::capability_bridge;
+        let caps =
+            capability_bridge::synthesize_capability_set_if_known(self.capability_fold(), node_id)?;
+        AnnouncedService::read(service, &caps)
+    }
+
+    /// What each provider of `service` announces about it, by node id.
+    /// Providers are reported as they are and never merged: two that
+    /// disagree appear as two different descriptions.
+    pub fn service_descriptors(&self, service: &str) -> Vec<(u64, AnnouncedService)> {
+        let mut providers = self.find_service_nodes(service);
+        providers.sort_unstable();
+        providers
+            .into_iter()
+            .filter_map(|node| Some((node, self.service_descriptor(node, service)?)))
+            .collect()
+    }
+
+    /// Every service `node_id` announces, by name, with what each declares.
+    /// Empty when this node holds no announcement from `node_id`.
+    pub fn node_services(&self, node_id: u64) -> Vec<(String, AnnouncedService)> {
+        use crate::adapter::net::behavior::fold::capability_bridge;
+        capability_bridge::synthesize_capability_set_if_known(self.capability_fold(), node_id)
+            .map(|caps| AnnouncedService::read_all(&caps))
+            .unwrap_or_default()
     }
 
     /// Every node publicly advertising `nrpc:<service>` whose announcement

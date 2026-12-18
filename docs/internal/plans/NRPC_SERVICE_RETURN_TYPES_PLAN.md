@@ -167,11 +167,20 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   derives both schemas from `JsonSchema` types.
 - No new dependency. Per the repo rule, the bindings forward to this.
 
-### 4. Read side
+### 4. Read side — landed
 
-- Add a lookup that returns a discovered service's descriptor, for one node
-  and across all providers of the service.
-- Surface it in `net-cli` capability output.
+- **`service_descriptor(node, service)`** returns what one provider announces
+  about a service, or nothing when it does not announce the service.
+- **`service_descriptors(service)`** returns every provider's description, by
+  node id. Providers that disagree are reported as they are, never merged.
+- **`node_services(node)`** lists every service a node announces with what
+  each declares.
+- All three are on `MeshNode` and forwarded by the SDK's `Mesh`.
+- **CLI.** `net-mesh cap show` and `cap nodes` gain a `services` list: each
+  service with its contract and schema fingerprint. The field is omitted for
+  a node that announces no service, so existing output is unchanged. Schemas
+  are not shown there, because the snapshot those commands read holds tags
+  only; phase 7 reads them.
 
 ### 5. Bindings
 
@@ -282,5 +291,5 @@ Needs phases 1 and 4.
 
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
-- Phases 1–3: landed.
-- Phases 4–9: in progress, in order.
+- Phases 1–4: landed.
+- Phases 5–9: in progress, in order.

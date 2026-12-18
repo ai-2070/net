@@ -140,6 +140,29 @@ impl Mesh {
         self.inner().describe_service(service, descriptor)
     }
 
+    /// What `node_id` announces about its `service`, or `None` when it is
+    /// not known to announce the service at all. A service announced with
+    /// no description reads back as the default value.
+    ///
+    /// A claim, not a guarantee: validate what a provider actually sends.
+    /// Schemas can arrive a moment after the service itself;
+    /// [`AnnouncedService::fingerprint_matches`] says whether the
+    /// description held is whole.
+    pub fn service_descriptor(&self, node_id: u64, service: &str) -> Option<AnnouncedService> {
+        self.inner().service_descriptor(node_id, service)
+    }
+
+    /// What each provider of `service` announces about it, by node id.
+    /// Providers that disagree are reported as they are, never merged.
+    pub fn service_descriptors(&self, service: &str) -> Vec<(u64, AnnouncedService)> {
+        self.inner().service_descriptors(service)
+    }
+
+    /// Every service `node_id` announces, by name, with what each declares.
+    pub fn node_services(&self, node_id: u64) -> Vec<(String, AnnouncedService)> {
+        self.inner().node_services(node_id)
+    }
+
     /// Describe `service`, then serve it with `serve`: any of this type's
     /// `serve_rpc*` calls. If serving fails, the description is withdrawn.
     ///

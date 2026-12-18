@@ -191,3 +191,113 @@ async fn schemas_are_derived_from_the_handlers_types() {
         .expect("described");
     assert!(declared.fingerprint().is_some());
 }
+
+// ---------------------------------------------------------------------------
+// Reading a description from a peer
+// ---------------------------------------------------------------------------
+
+async fn connect(caller: &Mesh, provider: &Mesh) {
+    let addr = provider.inner().local_addr();
+    let key = *provider.inner().public_key();
+    let (provider_id, caller_id) = (provider.inner().node_id(), caller.inner().node_id());
+    let (accepted, connected) = tokio::join!(provider.inner().accept(caller_id), async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        caller.inner().connect(addr, &key, provider_id).await
+    });
+    accepted.expect("accept");
+    connected.expect("connect");
+}
+
+/// Poll `read` until it yields a value `want` accepts.
+async fn eventually<T: std::fmt::Debug>(
+    mut read: impl FnMut() -> Option<T>,
+    want: impl Fn(&T) -> bool,
+) -> T {
+    for _ in 0..500 {
+        if let Some(found) = read().filter(|found| want(found)) {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("never held; last read {:?}", read());
+}
+
+/// The point of the feature: a peer that shares no types with the provider
+/// learns what the service returns from discovery alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_reads_what_a_discovered_service_returns() {
+    let (caller, provider) = (mesh().await, mesh().await);
+    connect(&caller, &provider).await;
+    caller.start().expect("start");
+    provider.start().expect("start");
+    let provider_id = provider.inner().node_id();
+
+    let _described = provider
+        .serve_rpc_typed_described("summarize", Codec::Json, described(), summarize)
+        .expect("serve");
+    let _plain = provider
+        .serve_rpc_typed("plain", Codec::Json, summarize)
+        .expect("serve");
+
+    let found = eventually(
+        || caller.service_descriptor(provider_id, "summarize"),
+        |found| found.output_schema.is_some() && found.fingerprint_matches(),
+    )
+    .await;
+    assert_eq!(found.output_schema.as_deref(), Some(REPLY));
+    assert_eq!(found.codec.as_deref(), Some("json"));
+    assert_eq!(found.contract.as_deref(), Some("2"));
+
+    // A service that declares nothing is announced, with nothing declared.
+    let plain = eventually(|| caller.service_descriptor(provider_id, "plain"), |_| true).await;
+    assert!(plain.is_empty());
+    // One the provider does not serve is not announced at all.
+    assert_eq!(caller.service_descriptor(provider_id, "absent"), None);
+
+    let services = caller.node_services(provider_id);
+    let names: Vec<&str> = services.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        names.contains(&"plain") && names.contains(&"summarize"),
+        "{names:?}"
+    );
+    assert_eq!(
+        caller.service_descriptors("summarize"),
+        vec![(provider_id, found)]
+    );
+}
+
+/// Two providers of one service that disagree are two descriptions. Merging
+/// them would describe a provider that does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn providers_that_disagree_are_reported_as_they_are() {
+    let (caller, old, new) = (mesh().await, mesh().await, mesh().await);
+    connect(&caller, &old).await;
+    connect(&caller, &new).await;
+    for mesh in [&caller, &old, &new] {
+        mesh.start().expect("start");
+    }
+    let on_contract = |contract: &str| ServiceDescriptor::new().with_contract(contract);
+    let _old = old
+        .serve_rpc_typed_described("summarize", Codec::Json, on_contract("1"), summarize)
+        .expect("serve");
+    let _new = new
+        .serve_rpc_typed_described("summarize", Codec::Json, on_contract("2"), summarize)
+        .expect("serve");
+
+    let seen = eventually(
+        || Some(caller.service_descriptors("summarize")),
+        |seen| seen.len() == 2 && seen.iter().all(|(_, found)| found.contract.is_some()),
+    )
+    .await;
+    let contract_of = |mesh: &Mesh| {
+        seen.iter()
+            .find(|(node, _)| *node == mesh.inner().node_id())
+            .and_then(|(_, found)| found.contract.clone())
+    };
+    assert_eq!(contract_of(&old).as_deref(), Some("1"));
+    assert_eq!(contract_of(&new).as_deref(), Some("2"));
+    assert!(
+        seen.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "by node id"
+    );
+}
