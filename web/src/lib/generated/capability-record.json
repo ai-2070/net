@@ -913,6 +913,26 @@
       },
       "domain": "payments"
     },
+    "nRPC — select providers by contract or schema fingerprint": {
+      "bindings": {
+        "C": {
+          "status": "not exposed"
+        },
+        "Go": {
+          "status": "not exposed"
+        },
+        "Node / TS": {
+          "status": "supported"
+        },
+        "Python": {
+          "status": "supported"
+        },
+        "Rust": {
+          "status": "supported"
+        }
+      },
+      "domain": "event-bus"
+    },
     "nRPC — service descriptions (schemas, codec, contract)": {
       "bindings": {
         "C": {

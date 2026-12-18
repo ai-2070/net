@@ -341,6 +341,39 @@ def test_where_header_builds_canonical_entry() -> None:
     assert value.decode("utf-8") == predicate_to_rpc_header(pred)
 
 
+def test_contract_and_schema_fingerprint_headers_build_selector_entries() -> None:
+    """The header names and the mismatch prefix are the core's
+    (``behavior::service_descriptor``): routing reads these exact names."""
+    import pytest
+
+    from net_sdk import (
+        RPC_CONTRACT_HEADER,
+        RPC_SCHEMA_HEADER,
+        SELECTOR_MISMATCH_REASON,
+        contract_header,
+        schema_fingerprint_header,
+    )
+
+    assert RPC_CONTRACT_HEADER == "net-service-contract"
+    assert RPC_SCHEMA_HEADER == "net-service-schema"
+    assert SELECTOR_MISMATCH_REASON == "no provider matches the selector"
+
+    assert contract_header("2026-12.rc1") == (RPC_CONTRACT_HEADER, b"2026-12.rc1")
+    fingerprint = "89ae0c161751acf0b92b5fd71733e419"
+    assert schema_fingerprint_header(fingerprint) == (
+        RPC_SCHEMA_HEADER,
+        fingerprint.encode(),
+    )
+
+    # What no provider could announce is refused, not sent.
+    for bad in ["", "Two", "a=b", "x" * 65, "2\n"]:
+        with pytest.raises(ValueError, match="is not a contract version"):
+            contract_header(bad)
+    for bad in ["abc", fingerprint.upper(), fingerprint + "0"]:
+        with pytest.raises(ValueError, match="is not a schema fingerprint"):
+            schema_fingerprint_header(bad)
+
+
 # ---------------------------------------------------------------------------
 # P1-D: semver_compatible 0.0.x exact-only.
 #

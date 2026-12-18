@@ -301,3 +301,116 @@ async fn providers_that_disagree_are_reported_as_they_are() {
         "by node id"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Selecting providers by contract
+// ---------------------------------------------------------------------------
+
+/// During a rolling upgrade two providers serve one service on different
+/// contracts. A caller that names its contract only ever reaches a provider
+/// on it; one that names none reaches both, as before; and a contract
+/// nobody is on fails with a reason that is not "nobody serves this".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_selects_providers_by_contract() {
+    use net_sdk::mesh_rpc::{CallOptionsExt, CallOptionsTyped, RpcError, ServiceSelector};
+    use net_sdk::service_descriptor::SELECTOR_MISMATCH_REASON;
+
+    let (caller, old, new) = (mesh().await, mesh().await, mesh().await);
+    connect(&caller, &old).await;
+    connect(&caller, &new).await;
+    for mesh in [&caller, &old, &new] {
+        mesh.start().expect("start");
+    }
+
+    // Each provider answers with the contract it is on.
+    let serve = |mesh: &Mesh, contract: &'static str| {
+        mesh.serve_rpc_typed_described(
+            "summarize",
+            Codec::Json,
+            ServiceDescriptor::new()
+                .with_output_schema(REPLY)
+                .with_contract(contract),
+            move |_request: Request| async move {
+                Ok::<_, String>(Reply {
+                    summary: contract.to_owned(),
+                })
+            },
+        )
+        .expect("serve")
+    };
+    let _old = serve(&old, "2");
+    let _new = serve(&new, "3");
+    for provider in [&old, &new] {
+        let id = provider.inner().node_id();
+        eventually(
+            || caller.service_descriptor(id, "summarize"),
+            |found| found.contract.is_some() && found.fingerprint_matches(),
+        )
+        .await;
+    }
+
+    let call = |opts: CallOptionsTyped| {
+        let caller = &caller;
+        async move {
+            caller
+                .call_service_typed::<Request, Reply>(
+                    "summarize",
+                    &Request { text: "t".into() },
+                    opts,
+                )
+                .await
+                .map(|reply| reply.summary)
+        }
+    };
+    let on = |contract: &str| CallOptionsTyped::default().with_contract(contract).unwrap();
+
+    for _ in 0..6 {
+        assert_eq!(call(on("3")).await.unwrap(), "3");
+        assert_eq!(call(on("2")).await.unwrap(), "2");
+    }
+    let mut reached = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        reached.insert(call(CallOptionsTyped::default()).await.unwrap());
+    }
+    assert_eq!(reached.into_iter().collect::<Vec<_>>(), ["2", "3"]);
+
+    // The same lookup, without a call.
+    let three = ServiceSelector::contract("3").unwrap();
+    assert_eq!(
+        caller.find_service_nodes_matching("summarize", &[three]),
+        [new.inner().node_id()]
+    );
+
+    // Both providers declare the same schema and codec, so the fingerprint
+    // does not tell them apart: that is what the contract is for.
+    let fingerprint = ServiceDescriptor::new()
+        .with_output_schema(REPLY)
+        .with_codec("json")
+        .fingerprint()
+        .unwrap();
+    let by_schema = CallOptionsTyped::default()
+        .with_schema_fingerprint(fingerprint.clone())
+        .unwrap();
+    assert!(call(by_schema).await.is_ok());
+    let both = ServiceSelector::schema_fingerprint(fingerprint).unwrap();
+    assert_eq!(
+        caller
+            .find_service_nodes_matching("summarize", &[both])
+            .len(),
+        2
+    );
+
+    let Err(RpcError::NoRoute { reason, .. }) = call(on("9")).await else {
+        panic!("nobody is on contract 9");
+    };
+    assert!(reason.starts_with(SELECTOR_MISMATCH_REASON), "{reason}");
+
+    // A contract no provider could declare is refused when the options are
+    // built, before any call.
+    assert!(CallOptionsTyped::default()
+        .with_contract("Not A Contract")
+        .is_err());
+    assert!(CallOptionsTyped::default()
+        .with_schema_fingerprint("abc")
+        .is_err());
+}

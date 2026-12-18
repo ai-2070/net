@@ -491,6 +491,41 @@ describe('p.* fluent predicate builder', () => {
     expect(Buffer.isBuffer(entry.value)).toBe(true);
     expect(entry.value.toString('utf-8')).toBe(predicateToRpcHeader(pred));
   });
+
+  // The header names and the mismatch prefix are the core's
+  // (`behavior::service_descriptor`): routing reads these exact names.
+  it('contractHeader and schemaFingerprintHeader build selector entries', async () => {
+    const {
+      contractHeader,
+      schemaFingerprintHeader,
+      RPC_CONTRACT_HEADER,
+      RPC_SCHEMA_HEADER,
+      SELECTOR_MISMATCH_REASON,
+    } = await import('../src/capability-enhancements');
+    expect(RPC_CONTRACT_HEADER).toBe('net-service-contract');
+    expect(RPC_SCHEMA_HEADER).toBe('net-service-schema');
+    expect(SELECTOR_MISMATCH_REASON).toBe('no provider matches the selector');
+
+    const contract = contractHeader('2026-12.rc1');
+    expect(contract.name).toBe(RPC_CONTRACT_HEADER);
+    expect(Buffer.isBuffer(contract.value)).toBe(true);
+    expect(contract.value.toString('utf-8')).toBe('2026-12.rc1');
+
+    const fingerprint = '89ae0c161751acf0b92b5fd71733e419';
+    const schema = schemaFingerprintHeader(fingerprint);
+    expect(schema.name).toBe(RPC_SCHEMA_HEADER);
+    expect(schema.value.toString('utf-8')).toBe(fingerprint);
+
+    // What no provider could announce is refused, not sent.
+    for (const bad of ['', 'Two', 'a=b', 'x'.repeat(65)]) {
+      expect(() => contractHeader(bad)).toThrow(/is not a contract version/);
+    }
+    for (const bad of ['abc', fingerprint.toUpperCase(), fingerprint + '0']) {
+      expect(() => schemaFingerprintHeader(bad)).toThrow(
+        /is not a schema fingerprint/,
+      );
+    }
+  });
 });
 
 // P2-F: semverCompatible 0.0.x exact-only.

@@ -106,6 +106,40 @@ def test_a_peer_reads_what_a_discovered_service_returns(mesh_pair) -> None:
     plain.close()
 
 
+def test_a_call_is_routed_by_contract(mesh_pair) -> None:
+    """Phase 9: a caller names the contract it wants as a request header,
+    beside ``net-where``, and routing keeps only providers on it."""
+    peer, provider = mesh_pair
+    provider_rpc = TypedMeshRpc(MeshRpc(provider))
+    peer_rpc = TypedMeshRpc(MeshRpc(peer))
+
+    with provider_rpc.describe_service(
+        "summarize", output_schema=REPLY, contract="2"
+    ):
+        serving = provider_rpc.serve(
+            "summarize", lambda req: {"summary": req["text"]}
+        )
+        provider.announce_capabilities({})
+        _eventually(
+            lambda: peer_rpc.service_descriptor(provider.node_id, "summarize"),
+            lambda s: s["contract"] == "2" and s["whole"],
+        )
+
+        def on(contract: str) -> dict:
+            return {"request_headers": [("net-service-contract", contract.encode())]}
+
+        request = {"text": "net"}
+        assert peer_rpc.call_service("summarize", request, on("2")) == {
+            "summary": "net"
+        }
+        # No contract named: routed as before.
+        assert peer_rpc.call_service("summarize", request) == {"summary": "net"}
+        # A provider exists, none on contract 9: said distinctly.
+        with pytest.raises(RpcError, match="no provider matches the selector"):
+            peer_rpc.call_service("summarize", request, on("9"))
+        serving.close()
+
+
 def test_what_cannot_be_announced_is_refused(mesh_pair) -> None:
     _, provider = mesh_pair
     rpc = MeshRpc(provider)

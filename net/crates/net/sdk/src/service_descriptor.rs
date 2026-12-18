@@ -44,6 +44,10 @@ pub use net::adapter::net::behavior::service_descriptor::{
     MAX_SERVICE_SCHEMA_BYTES, NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED,
     SCHEMA_VIOLATION_HEADER, SERVICE_FINGERPRINT_HEX_LEN,
 };
+pub use net::adapter::net::behavior::service_descriptor::{
+    BadServiceSelector, ServiceSelector, RPC_CONTRACT_HEADER, RPC_SCHEMA_HEADER,
+    SELECTOR_MISMATCH_REASON,
+};
 pub use net::adapter::net::{DescribeServiceError, ServiceDescription};
 
 use crate::mesh::Mesh;

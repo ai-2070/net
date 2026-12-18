@@ -134,6 +134,8 @@ The substrate also reserves a handful of `metadata` keys for cross-cutting use c
 | `nrpc::<service>::output_schema` | nRPC | The JSON Schema of a described service's response body |
 | `nrpc::<service>::codec`  | nRPC                 | The codec a described service's bodies travel in       |
 
+A caller selects providers on the two `nrpc-contract:` and `nrpc-schema:` tags by setting a request header on a service-name call: `net-service-contract` or `net-service-schema` ([Calling only providers on one contract](/docs/guides/nrpc#calling-only-providers-on-one-contract)).
+
 The three `nrpc::` keys are written when a service is [described](/docs/guides/nrpc#describing-a-service). Set them through that call, not by hand: a description is checked against its limits, and its fingerprint is computed from these values.
 
 ## Eternal-rule alignment

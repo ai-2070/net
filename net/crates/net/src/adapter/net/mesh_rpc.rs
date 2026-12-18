@@ -33,7 +33,9 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::behavior::service_descriptor::AnnouncedService;
+use super::behavior::service_descriptor::{
+    AnnouncedService, ServiceSelector, SELECTOR_MISMATCH_REASON,
+};
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
 use super::single_flight::Turn;
@@ -8321,6 +8323,30 @@ impl MeshNode {
         capability_bridge::find_nodes_matching(self.capability_fold(), &filter)
     }
 
+    /// The providers of `service` that match every one of `selectors`: on
+    /// the contract version, or with the schema fingerprint, each names.
+    /// With no selector this is [`Self::find_service_nodes`].
+    ///
+    /// This is the lookup a service-name call applies when its request
+    /// carries a selector header ([`ServiceSelector::header`]). A service
+    /// served to an organization announces no description, so it matches
+    /// no selector.
+    pub fn find_service_nodes_matching(
+        &self,
+        service: &str,
+        selectors: &[ServiceSelector],
+    ) -> Vec<u64> {
+        use crate::adapter::net::behavior::capability::CapabilityFilter;
+        use crate::adapter::net::behavior::fold::capability_bridge;
+        // One filter: a provider must carry the service's tag and every
+        // selector's.
+        let filter = selectors.iter().fold(
+            CapabilityFilter::default().require_tag(format!("nrpc:{service}")),
+            |filter, selector| filter.require_tag(selector.tag(service)),
+        );
+        capability_bridge::find_nodes_matching(self.capability_fold(), &filter)
+    }
+
     /// What `node_id` announces about its `service`
     /// (`behavior::service_descriptor`): its schemas, its codec, its
     /// contract and its schema fingerprint. `None` when this node holds no
@@ -8529,6 +8555,31 @@ impl MeshNode {
                      for this service called serve_rpc + announce_capabilities?)"
                 ),
             });
+        }
+
+        // Selection by contract or schema fingerprint
+        // (`ServiceSelector`): keep only the providers that announce what
+        // the caller asked for. It runs before the health and
+        // authorization filters, so a call that finds nobody says why:
+        // providers exist and none matches, which is a different fact
+        // from nobody serving the service at all. A call that names no
+        // selector skips this and is routed exactly as before.
+        let selectors = ServiceSelector::from_headers(&opts.request_headers);
+        if !selectors.is_empty() {
+            let serving = candidates.len();
+            let matching = self.find_service_nodes_matching(service, &selectors);
+            candidates.retain(|node_id| matching.contains(node_id));
+            if candidates.is_empty() {
+                let wanted: Vec<String> = selectors.iter().map(ToString::to_string).collect();
+                return Err(RpcError::NoRoute {
+                    target: 0,
+                    reason: format!(
+                        "{SELECTOR_MISMATCH_REASON}: {serving} node(s) advertise \
+                         `nrpc:{service}`, none with {}",
+                        wanted.join(" and "),
+                    ),
+                });
+            }
         }
 
         // Health filtering. Skip candidates the proximity graph

@@ -687,6 +687,64 @@ export function whereHeader(pred: Predicate): {
   };
 }
 
+/** Request header that selects providers of a service by contract version. */
+export const RPC_CONTRACT_HEADER = 'net-service-contract';
+
+/** Request header that selects providers of a service by schema fingerprint. */
+export const RPC_SCHEMA_HEADER = 'net-service-schema';
+
+/**
+ * How a `no_route` error's reason begins when providers of the service
+ * exist and none matches the selector, as opposed to nobody serving the
+ * service at all.
+ */
+export const SELECTOR_MISMATCH_REASON = 'no provider matches the selector';
+
+/**
+ * Build the request-header entry that routes a `callService` call only to
+ * providers on one contract version of the service: an exact match on the
+ * contract a provider declared when it described the service.
+ *
+ * @example
+ * ```ts
+ * import { contractHeader } from '@net-mesh/sdk';
+ * await rpc.callService('summarize', { text }, {
+ *   requestHeaders: [contractHeader('2')],
+ * });
+ * ```
+ *
+ * A provider that serves the service without describing it is on no
+ * contract and is not selected. Throws when no provider could declare
+ * `contract` (1 to 64 of `a-z`, `0-9`, `.`, `_`, `-`).
+ */
+export function contractHeader(contract: string): {
+  name: string;
+  value: Buffer;
+} {
+  if (!/^[a-z0-9._-]{1,64}$/.test(contract)) {
+    throw new Error(`\`${contract}\` is not a contract version`);
+  }
+  return { name: RPC_CONTRACT_HEADER, value: Buffer.from(contract, 'utf-8') };
+}
+
+/**
+ * Build the request-header entry that routes a `callService` call only to
+ * providers that announce `fingerprint` as the service's schema
+ * fingerprint. An exact match, never a structural comparison; schemas
+ * derived in different languages have different fingerprints, so across
+ * languages select on the contract instead. Throws when `fingerprint` is
+ * not 32 lowercase hex digits.
+ */
+export function schemaFingerprintHeader(fingerprint: string): {
+  name: string;
+  value: Buffer;
+} {
+  if (!/^[0-9a-f]{32}$/.test(fingerprint)) {
+    throw new Error(`\`${fingerprint}\` is not a schema fingerprint`);
+  }
+  return { name: RPC_SCHEMA_HEADER, value: Buffer.from(fingerprint, 'utf-8') };
+}
+
 // ============================================================================
 // CapabilitySet diff — mirrors `CapabilitySet::diff` and the
 // cross-binding `capability_set_diff.json` fixture.

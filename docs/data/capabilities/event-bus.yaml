@@ -330,6 +330,21 @@ operations:
       status: partial
       anchor: net_rpc_describe_service
       gap: 'Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet.'
+- operation: nRPC — select providers by contract or schema fingerprint
+  bindings:
+    Rust:
+      status: supported
+      anchor: find_service_nodes_matching
+    Node / TS:
+      status: supported
+      anchor: contractHeader
+    Python:
+      status: supported
+      anchor: contract_header
+    Go:
+      status: not exposed
+    C:
+      status: not exposed
 - operation: Gang-claim scheduler
   bindings:
     Rust:

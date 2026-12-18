@@ -559,6 +559,53 @@ Three things a description does not do:
 
 On the command line, `net-mesh cap show` and `net-mesh cap nodes` list each service a node announces with its contract and schema fingerprint.
 
+### Calling only providers on one contract
+
+While providers are being upgraded, one service can have providers on two contracts at once. A caller can ask to be routed only to those on the contract it was written for. The request is a header on the call, like `net-where`, and it applies to every call that routes by service name:
+
+```rust
+use net_sdk::mesh_rpc::{CallOptionsExt, CallOptionsTyped};
+
+let opts = CallOptionsTyped::default().with_contract("2")?;
+
+let reply: SummarizeResp = mesh
+    .call_service_typed("summarize", &SummarizeReq { text: "…".into() }, opts)
+    .await?;
+```
+
+```typescript
+import { contractHeader } from '@net-mesh/sdk';
+
+const reply = await rpc.callService<SummarizeReq, SummarizeResp>(
+  'summarize',
+  { text: '…' },
+  { requestHeaders: [contractHeader('2')] },
+);
+```
+
+```python
+from net_sdk import contract_header
+
+reply = rpc.call_service(
+    "summarize",
+    {"text": "…"},
+    {"request_headers": [contract_header("2")]},
+)
+```
+
+The Go typed calls take no request headers, so Go cannot select by contract on a call. `with_schema_fingerprint`, `schemaFingerprintHeader` and `schema_fingerprint_header` select on the schema fingerprint the same way.
+
+How selection behaves:
+
+- **It is an exact match** on what a provider announced. Nothing compares schemas structurally: two providers whose schemas differ by one optional field have different fingerprints.
+- **A call that names nothing is routed as before**, to any provider of the service.
+- **A provider that does not describe the service is on no contract**, so a caller that names one is never routed to it.
+- **No match is its own error.** When providers exist and none matches, the call fails with `RpcError::NoRoute` whose reason begins `no provider matches the selector` and says how many providers there are. A service nobody serves reports `no nodes advertise` instead. The prefix is exported as `SELECTOR_MISMATCH_REASON` in all three SDKs.
+- **A value no provider could announce is refused** when the header is built.
+- **It reflects discovery.** Selection uses what the caller has heard announced, as every routed call does. In Rust, `find_service_nodes_matching` returns the same providers without making a call.
+
+Select on the contract when providers are written in more than one language. Their derived schemas differ in text, so their fingerprints differ even when the types agree.
+
 ### Checking calls against a description
 
 Nothing checks a call against a description unless you ask. In Rust, with the SDK's `validate` feature, either side can opt in, and each of four checks is switched on its own:

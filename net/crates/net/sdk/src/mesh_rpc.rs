@@ -37,6 +37,11 @@ pub use net::adapter::net::mesh_rpc_metrics::{
     RpcMetricsSnapshot, ServiceMetrics, DEFAULT_LATENCY_BUCKETS_SECS,
 };
 
+pub use net::adapter::net::behavior::service_descriptor::{
+    BadServiceSelector, ServiceSelector, RPC_CONTRACT_HEADER, RPC_SCHEMA_HEADER,
+    SELECTOR_MISMATCH_REASON,
+};
+
 use crate::error::{Result, SdkError};
 use crate::mesh::Mesh;
 
@@ -201,6 +206,35 @@ pub trait CallOptionsExt: Sized {
         self,
         pred: &net::adapter::net::behavior::Predicate,
     ) -> std::result::Result<Self, net::adapter::net::behavior::PredicateRpcEncodeError>;
+
+    /// Route a service-name call only to providers that announce
+    /// `contract` for the service: an exact match on the contract version
+    /// a provider declared when it described the service
+    /// (`net_sdk::service_descriptor`). Use it when providers are being
+    /// upgraded and a caller must not reach one on another contract.
+    ///
+    /// When providers exist and none is on `contract`, the call fails with
+    /// `RpcError::NoRoute` whose reason begins with
+    /// `SELECTOR_MISMATCH_REASON`, which is not what a service nobody
+    /// serves reports. A provider that serves the service without
+    /// describing it is on no contract and is not selected.
+    ///
+    /// Returns `Err` when no provider could declare `contract` (1 to 64 of
+    /// `a-z`, `0-9`, `.`, `_`, `-`).
+    fn with_contract(
+        self,
+        contract: impl Into<String>,
+    ) -> std::result::Result<Self, BadServiceSelector>;
+
+    /// Route a service-name call only to providers that announce
+    /// `fingerprint` as the service's schema fingerprint: an exact match,
+    /// never a structural comparison. See [`Self::with_contract`]. Schemas
+    /// derived in different languages have different fingerprints, so
+    /// across languages select on the contract instead.
+    fn with_schema_fingerprint(
+        self,
+        fingerprint: impl Into<String>,
+    ) -> std::result::Result<Self, BadServiceSelector>;
 }
 
 impl CallOptionsExt for CallOptions {
@@ -217,6 +251,24 @@ impl CallOptionsExt for CallOptions {
         self.request_headers.push((name, bytes));
         Ok(self)
     }
+
+    fn with_contract(
+        mut self,
+        contract: impl Into<String>,
+    ) -> std::result::Result<Self, BadServiceSelector> {
+        self.request_headers
+            .push(ServiceSelector::contract(contract)?.header());
+        Ok(self)
+    }
+
+    fn with_schema_fingerprint(
+        mut self,
+        fingerprint: impl Into<String>,
+    ) -> std::result::Result<Self, BadServiceSelector> {
+        self.request_headers
+            .push(ServiceSelector::schema_fingerprint(fingerprint)?.header());
+        Ok(self)
+    }
 }
 
 impl CallOptionsExt for CallOptionsTyped {
@@ -230,6 +282,22 @@ impl CallOptionsExt for CallOptionsTyped {
         pred: &net::adapter::net::behavior::Predicate,
     ) -> std::result::Result<Self, net::adapter::net::behavior::PredicateRpcEncodeError> {
         self.raw = self.raw.with_where(pred)?;
+        Ok(self)
+    }
+
+    fn with_contract(
+        mut self,
+        contract: impl Into<String>,
+    ) -> std::result::Result<Self, BadServiceSelector> {
+        self.raw = self.raw.with_contract(contract)?;
+        Ok(self)
+    }
+
+    fn with_schema_fingerprint(
+        mut self,
+        fingerprint: impl Into<String>,
+    ) -> std::result::Result<Self, BadServiceSelector> {
+        self.raw = self.raw.with_schema_fingerprint(fingerprint)?;
         Ok(self)
     }
 }
@@ -373,6 +441,19 @@ impl Mesh {
     /// caller-side routing logic.
     pub fn find_service_nodes(&self, service: &str) -> Vec<u64> {
         self.node().find_service_nodes(service)
+    }
+
+    /// The providers of `service` that match every one of `selectors`: on
+    /// the contract version, or with the schema fingerprint, each names.
+    /// This is the lookup a service-name call applies when its options
+    /// carry [`CallOptionsExt::with_contract`] or
+    /// [`CallOptionsExt::with_schema_fingerprint`].
+    pub fn find_service_nodes_matching(
+        &self,
+        service: &str,
+        selectors: &[ServiceSelector],
+    ) -> Vec<u64> {
+        self.node().find_service_nodes_matching(service, selectors)
     }
 
     /// Snapshot of caller-side nRPC metrics for this Mesh. Cheap

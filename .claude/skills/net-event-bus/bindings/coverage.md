@@ -96,6 +96,7 @@ A mode is written after the status: `supported · core-only`.
 | Capability discovery | supported | supported | supported | supported | supported |
 | nRPC — typed request/response + streaming | supported | supported | supported | supported | supported |
 | nRPC — service descriptions (schemas, codec, contract) | supported | supported | supported | supported | partial |
+| nRPC — select providers by contract or schema fingerprint | supported | supported | supported | not exposed | not exposed |
 | Gang-claim scheduler | supported | supported | supported | supported | supported |
 | A2A — agent task handoff | supported | supported | supported | not exposed | not exposed |
 | A2A — paid task admission (prepare → purchase → submit) | supported | supported | supported | not exposed | not exposed |
@@ -144,6 +145,7 @@ should not infer one binding's API from another's.
 | Capability discovery | `find_best_node` | `findBestNode` | `find_best_node` | `FindBestNode` | `net_mesh_find_best_node` |
 | nRPC — typed request/response + streaming | `call_typed` | `TypedMeshRpc` | `call_streaming` | `NewTypedMeshRpc` | `net_rpc_call` |
 | nRPC — service descriptions (schemas, codec, contract) | `describe_service` | `describeService` | `describe_service` | `DescribeService` | `net_rpc_describe_service` |
+| nRPC — select providers by contract or schema fingerprint | `find_service_nodes_matching` | `contractHeader` | `contract_header` | — | — |
 | Gang-claim scheduler | `claim_island` | `claimIsland` | `claim_island` | `ClaimIsland` | `net_mesh_claim_island` |
 | A2A — agent task handoff | `serve_a2a` | `serveA2a` | `serve_a2a` | — | — |
 | A2A — paid task admission (prepare → purchase → submit) | `serve_a2a_configured` | `serveA2aConfigured` | `serve_a2a_configured` | — | — |

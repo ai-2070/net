@@ -77,6 +77,21 @@ pub const NRPC_SCHEMA_REPLY_INVALID: u16 = 0x8003;
 /// schema violation from an application's own use of the same status.
 pub const SCHEMA_VIOLATION_HEADER: &str = "net-schema-violation";
 
+/// The request header a caller sets to be routed only to providers of the
+/// service on one contract version ([`ServiceSelector::Contract`]).
+pub const RPC_CONTRACT_HEADER: &str = "net-service-contract";
+
+/// The request header a caller sets to be routed only to providers of the
+/// service with one schema fingerprint
+/// ([`ServiceSelector::SchemaFingerprint`]).
+pub const RPC_SCHEMA_HEADER: &str = "net-service-schema";
+
+/// How a `NoRoute` reason begins when providers of the service exist and
+/// none matches the caller's [`ServiceSelector`]. It tells "nobody on this
+/// contract" from "nobody serves this" in every binding, since the reason
+/// travels in the error's text.
+pub const SELECTOR_MISMATCH_REASON: &str = "no provider matches the selector";
+
 /// The BLAKE3 `derive_key` context of [`ServiceDescriptor::fingerprint`].
 const FINGERPRINT_CONTEXT: &str = "net-mesh nrpc service schema fingerprint v1";
 
@@ -374,6 +389,114 @@ pub(crate) fn selector_of(rendered: &str) -> Option<(Selector, &str, &str)> {
 /// format's bound, and with no `=`, which ends the name in the tag.
 fn is_describable_service(service: &str) -> bool {
     !service.is_empty() && service.len() <= MAX_SERVICE_ID_LEN && !service.contains('=')
+}
+
+/// Which providers of a service a service-name call may be routed to:
+/// those that announce one contract version, or one schema fingerprint.
+///
+/// A selector is an exact match on what a provider announced
+/// ([`ServiceDescriptor::contract_tag`], [`ServiceDescriptor::schema_tag`]).
+/// Nothing is compared structurally: two providers whose schemas differ by
+/// one optional field have different fingerprints.
+///
+/// A caller sets it as a request header ([`Self::header`]), beside
+/// `net-where`. Routing reads it back and keeps only the providers that
+/// match; a call with no selector is routed exactly as before. Like all
+/// discovery it reflects what this node has heard, not a guarantee about
+/// the provider at the moment of the call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ServiceSelector {
+    /// Providers on this contract version.
+    Contract(String),
+    /// Providers that announce this schema fingerprint.
+    SchemaFingerprint(String),
+}
+
+/// A value that cannot be a selector: no provider could announce it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{value}` is not a {what}")]
+pub struct BadServiceSelector {
+    /// What the value was meant to be.
+    pub what: &'static str,
+    /// The value.
+    pub value: String,
+}
+
+impl ServiceSelector {
+    /// Providers on `contract`. Refused when no provider could declare it
+    /// (1 to 64 of `a-z`, `0-9`, `.`, `_`, `-`).
+    pub fn contract(contract: impl Into<String>) -> Result<Self, BadServiceSelector> {
+        let contract = contract.into();
+        if is_valid_contract(&contract) {
+            Ok(Self::Contract(contract))
+        } else {
+            Err(BadServiceSelector {
+                what: "contract version",
+                value: contract,
+            })
+        }
+    }
+
+    /// Providers that announce `fingerprint`. Refused when it is not the
+    /// shape [`ServiceDescriptor::fingerprint`] produces.
+    pub fn schema_fingerprint(fingerprint: impl Into<String>) -> Result<Self, BadServiceSelector> {
+        let fingerprint = fingerprint.into();
+        if is_valid_fingerprint(&fingerprint) {
+            Ok(Self::SchemaFingerprint(fingerprint))
+        } else {
+            Err(BadServiceSelector {
+                what: "schema fingerprint",
+                value: fingerprint,
+            })
+        }
+    }
+
+    /// The tag a provider of `service` that matches carries.
+    pub fn tag(&self, service: &str) -> String {
+        match self {
+            Self::Contract(contract) => ServiceDescriptor::contract_tag(service, contract),
+            Self::SchemaFingerprint(fingerprint) => {
+                ServiceDescriptor::schema_tag(service, fingerprint)
+            }
+        }
+    }
+
+    /// The request header that carries this selector.
+    pub fn header(&self) -> (String, Vec<u8>) {
+        match self {
+            Self::Contract(contract) => (RPC_CONTRACT_HEADER.to_owned(), contract.clone().into()),
+            Self::SchemaFingerprint(fingerprint) => {
+                (RPC_SCHEMA_HEADER.to_owned(), fingerprint.clone().into())
+            }
+        }
+    }
+
+    /// The selectors a request's headers carry. Every one must match.
+    ///
+    /// A value no provider could announce is kept as it is, so it matches
+    /// nobody: a selector that cannot be read is never treated as absent.
+    pub fn from_headers(headers: &[(String, Vec<u8>)]) -> Vec<Self> {
+        headers
+            .iter()
+            .filter_map(|(name, value)| {
+                let value = String::from_utf8_lossy(value).into_owned();
+                match name.as_str() {
+                    RPC_CONTRACT_HEADER => Some(Self::Contract(value)),
+                    RPC_SCHEMA_HEADER => Some(Self::SchemaFingerprint(value)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+impl std::fmt::Display for ServiceSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Contract(contract) => write!(f, "contract `{contract}`"),
+            Self::SchemaFingerprint(fingerprint) => write!(f, "schema fingerprint `{fingerprint}`"),
+        }
+    }
 }
 
 /// Whether `contract` is a valid contract version.
@@ -752,5 +875,59 @@ mod tests {
         ] {
             assert_eq!(selector_of(tag), None, "{tag}");
         }
+    }
+
+    /// A selector is the tag a matching provider carries and the header a
+    /// caller sets; what a caller cannot have meant is refused when built,
+    /// and a header value no provider could announce is kept so it matches
+    /// nobody instead of being dropped.
+    #[test]
+    fn a_selector_is_a_tag_and_a_header() {
+        let contract = ServiceSelector::contract("2").unwrap();
+        assert_eq!(contract.tag("summarize"), "nrpc-contract:summarize=2");
+        assert_eq!(
+            contract.header(),
+            (RPC_CONTRACT_HEADER.to_owned(), b"2".to_vec())
+        );
+        assert_eq!(contract.to_string(), "contract `2`");
+
+        let fingerprint = "89ae0c161751acf0b92b5fd71733e419";
+        let schema = ServiceSelector::schema_fingerprint(fingerprint).unwrap();
+        assert_eq!(
+            schema.tag("summarize"),
+            format!("nrpc-schema:summarize={fingerprint}")
+        );
+        // The tags are the ones a described provider announces.
+        assert_eq!(
+            contract.tag("summarize"),
+            ServiceDescriptor::contract_tag("summarize", "2")
+        );
+        assert_eq!(
+            schema.tag("summarize"),
+            ServiceDescriptor::schema_tag("summarize", fingerprint)
+        );
+
+        assert_eq!(
+            ServiceSelector::contract("Two").unwrap_err().to_string(),
+            "`Two` is not a contract version"
+        );
+        assert!(ServiceSelector::contract("").is_err());
+        assert!(ServiceSelector::schema_fingerprint("abc").is_err());
+
+        let headers = vec![
+            ("net-where".to_owned(), b"{}".to_vec()),
+            contract.header(),
+            schema.header(),
+            (RPC_CONTRACT_HEADER.to_owned(), b"NOT A CONTRACT".to_vec()),
+        ];
+        assert_eq!(
+            ServiceSelector::from_headers(&headers),
+            [
+                contract,
+                schema,
+                ServiceSelector::Contract("NOT A CONTRACT".into()),
+            ]
+        );
+        assert!(ServiceSelector::from_headers(&[]).is_empty());
     }
 }

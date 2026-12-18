@@ -65,6 +65,11 @@ from net_sdk.capability import (
     tag_to_string,
     where_header,
     with_metadata,
+    RPC_CONTRACT_HEADER,
+    RPC_SCHEMA_HEADER,
+    SELECTOR_MISMATCH_REASON,
+    contract_header,
+    schema_fingerprint_header,
 )
 from net_sdk.capability_aggregation import (
     AggregateRow,
@@ -192,6 +197,11 @@ __all__ = [
     "predicate_to_rpc_header",
     "predicate_from_rpc_header",
     "where_header",
+    "RPC_CONTRACT_HEADER",
+    "RPC_SCHEMA_HEADER",
+    "SELECTOR_MISMATCH_REASON",
+    "contract_header",
+    "schema_fingerprint_header",
     "CapabilitySetWire",
     "CapabilitySetDiff",
     "MetadataChange",

@@ -300,15 +300,36 @@ Not done: exposing the checks in TypeScript, Python and Go.
   every user, which the release feature lists would then have to carry.
 - That last one is the owner's call.
 
-### 9. Selecting providers by contract
+### 9. Selecting providers by contract — landed
 
-Needs phases 1 and 4.
-
-- Let a caller ask for providers of a service on a given contract version, or
-  with a given schema fingerprint, through the existing provider filters.
-- Exact match only.
-- A caller that names no contract selects as it does today.
-- When no provider matches, say so distinctly from "nobody serves this".
+- **How a caller asks.** A request header on a service-name call, beside
+  `net-where`: `net-service-contract` or `net-service-schema`. Routing reads
+  it back and keeps only the providers that carry the matching selector tag.
+  One helper feeds every service-name call shape, so they all honor it.
+- **Why a header and not a field.** `CallOptions` is built by struct literal
+  outside the workspace (`guards/org_api_probe` pins it), so a new field is a
+  source break. A header breaks nothing, and TypeScript and Python reach it
+  through the request headers they already accept.
+- **Rust:** `CallOptionsExt::with_contract` and `with_schema_fingerprint`,
+  `ServiceSelector`, and `find_service_nodes_matching` for the lookup alone.
+- **TypeScript and Python:** `contractHeader` / `schemaFingerprintHeader` in
+  `@net-mesh/sdk`, `contract_header` / `schema_fingerprint_header` in
+  `net_sdk`. Go typed calls take no request headers, as with `net-where`.
+- **Exact match only.** Nothing is compared structurally.
+- **A call that names nothing is routed as before.**
+- **A provider that does not describe the service is on no contract** and is
+  never selected by a caller that names one.
+- **No match is said distinctly.** `NoRoute` with a reason beginning
+  `no provider matches the selector` and the number of providers, against
+  `no nodes advertise` when nobody serves the service. The reason is text
+  because it then reaches every binding unchanged; the prefix is a shared
+  constant.
+- **A value no provider could announce** is refused when the header is built.
+  One that arrives anyway matches nobody; it is never treated as absent.
+- Not done: a provider refusing a call that names another contract than its
+  own. Selection reflects what the caller has heard announced, like all
+  discovery, so a provider that changed contract a moment ago can still be
+  reached once.
 
 ## Tests
 
@@ -370,4 +391,4 @@ Needs phases 1 and 4.
 - Phases 1–7: landed.
 - Phase 8: landed in Rust. Exposing validation in the bindings is deferred;
   see the phase for what it needs.
-- Phase 9: in progress.
+- Phase 9: landed.

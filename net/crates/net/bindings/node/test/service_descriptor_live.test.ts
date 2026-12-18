@@ -148,6 +148,41 @@ describe('a described service through the Node binding', () => {
     expect(peerRpc.findServiceNodes('summarize')).toContain(provider.nodeId())
   }, 30_000)
 
+  // Phase 9: a caller names the contract it wants as a request header,
+  // beside `net-where`, and routing keeps only providers on it.
+  it('a call is routed by contract', async () => {
+    const { provider, providerRpc, peerRpc } = await pair()
+    providerRpc.describeService('summarize', { outputSchema: REPLY, contract: '2' })
+    providerRpc.serve('summarize', async (req: { text: string }) => ({
+      summary: req.text,
+    }))
+    await provider.announceCapabilities({})
+    await eventually<AnnouncedService>(
+      () => peerRpc.serviceDescriptor(provider.nodeId(), 'summarize'),
+      (s) => s.contract === '2' && s.whole,
+    )
+
+    const on = (contract: string) => ({
+      requestHeaders: [
+        { name: 'net-service-contract', value: Buffer.from(contract) },
+      ],
+    })
+    const call = (opts?: object) =>
+      peerRpc.callService<{ text: string }, { summary: string }>(
+        'summarize',
+        { text: 'net' },
+        opts,
+      )
+
+    expect(await call(on('2'))).toEqual({ summary: 'net' })
+    // No contract named: routed as before.
+    expect(await call()).toEqual({ summary: 'net' })
+    // A provider exists, none on contract 9: said distinctly.
+    await expect(call(on('9'))).rejects.toThrow(
+      /no provider matches the selector: 1 node\(s\) advertise `nrpc:summarize`, none with contract `9`/,
+    )
+  }, 30_000)
+
   it('refuses what cannot be announced, and a second description', async () => {
     const { providerRpc } = await pair()
     expect(() =>

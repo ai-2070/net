@@ -5,11 +5,13 @@
 use super::*;
 use crate::adapter::net::behavior::fold::capability_bridge::synthesize_capability_set_if_known;
 use crate::adapter::net::behavior::service_descriptor::{
-    AnnouncedService, ServiceDescriptorError, MAX_SERVICE_SCHEMA_BYTES,
+    AnnouncedService, ServiceDescriptorError, ServiceSelector, MAX_SERVICE_SCHEMA_BYTES,
+    SELECTOR_MISMATCH_REASON,
 };
 use crate::adapter::net::cortex::{
     RpcContext, RpcHandler, RpcHandlerError, RpcResponsePayload, RpcStatus,
 };
+use crate::adapter::net::mesh_rpc::{CallOptions, RpcError};
 use crate::adapter::net::mesh_rpc::{ServeError, ServeHandle};
 use crate::adapter::net::org_admission_gate::CapabilityVisibility;
 
@@ -318,4 +320,228 @@ async fn a_schema_too_large_for_a_whole_set_announcement_is_refused() {
     let _description = provider
         .describe_service("svc", descriptor())
         .expect("fits as parts");
+}
+
+// ---------------------------------------------------------------------------
+// Selecting providers by contract or schema fingerprint
+// ---------------------------------------------------------------------------
+
+/// Answers with the contract it was built for, so a test can tell which
+/// provider served a call.
+struct Named(&'static str);
+
+#[async_trait::async_trait]
+impl RpcHandler for Named {
+    async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: vec![],
+            body: bytes::Bytes::from_static(self.0.as_bytes()),
+        })
+    }
+}
+
+/// Connect `peer` to an already started `provider`.
+async fn join(provider: &Arc<MeshNode>, peer: &Arc<MeshNode>) {
+    let accept = {
+        let (provider, peer_id) = (provider.clone(), peer.node_id());
+        tokio::spawn(async move { provider.accept(peer_id).await.unwrap() })
+    };
+    peer.connect(
+        provider.local_addr(),
+        provider.public_key(),
+        provider.node_id(),
+    )
+    .await
+    .unwrap();
+    accept.await.unwrap();
+}
+
+/// A caller and two providers of `summarize`, one on contract `2` and one
+/// on contract `3` with a different schema, in one announcement format.
+/// Returns `(caller, on_two, on_three, handles)`.
+async fn two_contracts(
+    parts: bool,
+) -> (
+    Arc<MeshNode>,
+    Arc<MeshNode>,
+    Arc<MeshNode>,
+    Vec<Box<dyn std::any::Any>>,
+) {
+    let (on_two, caller) = pair(parts).await;
+    let on_three = node(parts).await;
+    join(&on_three, &caller).await;
+    on_three.start();
+
+    let three = ServiceDescriptor::new()
+        .with_output_schema(r#"{"properties":{"digest":{"type":"string"}},"type":"object"}"#)
+        .with_codec("json")
+        .with_contract("3");
+    let mut handles: Vec<Box<dyn std::any::Any>> = Vec::new();
+    for (provider, descriptor, name) in [(&on_two, described(), "2"), (&on_three, three, "3")] {
+        handles.push(Box::new(
+            provider.describe_service("summarize", descriptor).unwrap(),
+        ));
+        handles.push(Box::new(
+            provider
+                .serve_rpc("summarize", Arc::new(Named(name)))
+                .unwrap(),
+        ));
+        announce_until(provider, &caller, "summarize", |s| {
+            s.contract.is_some() && s.fingerprint_matches()
+        })
+        .await;
+    }
+    (caller, on_two, on_three, handles)
+}
+
+async fn routed(caller: &Arc<MeshNode>, selectors: &[ServiceSelector]) -> Result<String, RpcError> {
+    let opts = CallOptions {
+        request_headers: selectors.iter().map(ServiceSelector::header).collect(),
+        ..Default::default()
+    };
+    let reply = caller
+        .call_service("summarize", bytes::Bytes::new(), opts)
+        .await?;
+    Ok(String::from_utf8(reply.body.to_vec()).unwrap())
+}
+
+/// A caller that names a contract is routed only to a provider on it, over
+/// many calls; one that names none reaches both, as before. A selector
+/// nobody matches fails with a reason that says providers exist and none
+/// matches, which a service nobody serves does not.
+///
+/// Inverse: drop the selector block from `routable_service_candidates` —
+/// the calls naming contract `3` are spread over both providers and the
+/// first loop sees a `2`.
+async fn a_call_is_routed_by_contract(parts: bool) {
+    let (caller, on_two, on_three, _handles) = two_contracts(parts).await;
+    let two = ServiceSelector::contract("2").unwrap();
+    let three = ServiceSelector::contract("3").unwrap();
+
+    for _ in 0..8 {
+        assert_eq!(
+            routed(&caller, std::slice::from_ref(&three)).await.unwrap(),
+            "3"
+        );
+        assert_eq!(
+            routed(&caller, std::slice::from_ref(&two)).await.unwrap(),
+            "2"
+        );
+    }
+    assert_eq!(
+        caller.find_service_nodes_matching("summarize", std::slice::from_ref(&three)),
+        [on_three.node_id()]
+    );
+
+    // No selector: both providers are candidates, exactly as before.
+    let mut served = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        served.insert(routed(&caller, &[]).await.unwrap());
+    }
+    assert_eq!(served.into_iter().collect::<Vec<_>>(), ["2", "3"]);
+    let mut everyone = caller.find_service_nodes_matching("summarize", &[]);
+    everyone.sort_unstable();
+    let mut both = vec![on_two.node_id(), on_three.node_id()];
+    both.sort_unstable();
+    assert_eq!(everyone, both);
+
+    // The schema fingerprint selects the same way, and both selectors
+    // together must both match.
+    let fingerprint = ServiceSelector::schema_fingerprint(described().fingerprint().unwrap());
+    let fingerprint = fingerprint.unwrap();
+    assert_eq!(
+        routed(&caller, std::slice::from_ref(&fingerprint))
+            .await
+            .unwrap(),
+        "2"
+    );
+    assert_eq!(
+        routed(&caller, &[two.clone(), fingerprint.clone()])
+            .await
+            .unwrap(),
+        "2"
+    );
+    let crossed = routed(&caller, &[three.clone(), fingerprint]).await;
+    assert!(
+        matches!(crossed, Err(RpcError::NoRoute { .. })),
+        "{crossed:?}"
+    );
+
+    // Providers exist, none on contract 9: said distinctly.
+    let nine = ServiceSelector::contract("9").unwrap();
+    let Err(RpcError::NoRoute { reason, .. }) = routed(&caller, &[nine]).await else {
+        panic!("a contract nobody is on has no route");
+    };
+    assert!(reason.starts_with(SELECTOR_MISMATCH_REASON), "{reason}");
+    assert!(
+        reason.contains("2 node(s) advertise `nrpc:summarize`, none with contract `9`"),
+        "{reason}"
+    );
+    // Nobody serves this at all: a different reason.
+    let opts = CallOptions {
+        request_headers: vec![two.header()],
+        ..Default::default()
+    };
+    let Err(RpcError::NoRoute { reason, .. }) = caller
+        .call_service("absent", bytes::Bytes::new(), opts)
+        .await
+    else {
+        panic!("nobody serves it");
+    };
+    assert!(!reason.starts_with(SELECTOR_MISMATCH_REASON), "{reason}");
+    assert!(
+        reason.contains("no nodes advertise `nrpc:absent`"),
+        "{reason}"
+    );
+
+    // A header value no provider could announce matches nobody. It is not
+    // dropped, which would route the call as if no contract were named.
+    let opts = CallOptions {
+        request_headers: vec![(
+            "net-service-contract".to_owned(),
+            b"NOT A CONTRACT".to_vec(),
+        )],
+        ..Default::default()
+    };
+    let unreadable = caller
+        .call_service("summarize", bytes::Bytes::new(), opts)
+        .await;
+    assert!(
+        matches!(&unreadable, Err(RpcError::NoRoute { reason, .. })
+            if reason.starts_with(SELECTOR_MISMATCH_REASON)),
+        "{unreadable:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_routed_by_contract_as_parts() {
+    a_call_is_routed_by_contract(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_is_routed_by_contract_as_a_whole_set() {
+    a_call_is_routed_by_contract(false).await;
+}
+
+/// A provider that serves the service without describing it is on no
+/// contract: a caller that names one is not routed to it, and a caller
+/// that names none still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undescribed_provider_matches_no_selector() {
+    let (provider, caller) = pair(true).await;
+    let _serving = provider
+        .serve_rpc("summarize", Arc::new(Named("plain")))
+        .unwrap();
+    announce_until(&provider, &caller, "summarize", |_| true).await;
+
+    assert_eq!(routed(&caller, &[]).await.unwrap(), "plain");
+    let two = ServiceSelector::contract("2").unwrap();
+    let Err(RpcError::NoRoute { reason, .. }) = routed(&caller, &[two]).await else {
+        panic!("an undescribed provider is on no contract");
+    };
+    assert!(
+        reason.contains("1 node(s) advertise `nrpc:summarize`, none with contract `2`"),
+        "{reason}"
+    );
 }
