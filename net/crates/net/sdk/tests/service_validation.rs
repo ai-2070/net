@@ -18,7 +18,7 @@ use net_sdk::service_descriptor::{DescribedServeError, ServiceDescriptor};
 use net_sdk::service_validation::{
     provider_violation, Checks, Direction, SchemaViolation, ServiceValidator, Side,
     ValidatedCallError, ValidatorError, NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED,
-    SCHEMA_VIOLATION_HEADER,
+    SCHEMA_VIOLATION_MARKER,
 };
 use serde_json::{json, Value};
 
@@ -96,7 +96,7 @@ fn violation(result: Result<Value, ValidatedCallError>) -> SchemaViolation {
 
 /// A provider that checks requests answers a mismatched one itself: the
 /// handler does not run, and the caller gets the reserved status with the
-/// header that marks it, which reads back as a typed violation. A request
+/// marked body, which reads back as a typed violation. A request
 /// that matches is served as usual.
 ///
 /// Inverse: drop the `checks.requests` branch from `ValidatingHandler` —
@@ -120,15 +120,16 @@ async fn a_provider_refuses_a_request_its_schema_rejects() {
         .unwrap_err();
     assert_eq!(runs.load(Ordering::SeqCst), 0, "the handler did not run");
     let RpcError::ServerError {
-        status, headers, ..
+        status, message, ..
     } = &refused
     else {
         panic!("expected a server error, got {refused:?}");
     };
     assert_eq!(*status, NRPC_SCHEMA_REQUEST_REJECTED);
-    assert!(headers
-        .iter()
-        .any(|(name, value)| name == SCHEMA_VIOLATION_HEADER && value == b"request"));
+    assert!(
+        message.starts_with(&format!("{SCHEMA_VIOLATION_MARKER}request: ")),
+        "{message}"
+    );
     let reported = provider_violation("summarize", &refused).expect("a typed violation");
     assert_eq!(
         (reported.side, reported.direction),
@@ -347,36 +348,42 @@ async fn a_providers_verdict_reaches_a_validating_caller_typed() {
 }
 
 /// The status alone is not a schema violation: an application may use the
-/// same code for its own ends. Without the header a checking provider
-/// sets, the error stays an ordinary server error.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// same code for its own ends. Without the marked body a checking provider
+/// answers with, the error stays an ordinary server error.
+#[tokio::test]
 async fn an_applications_own_use_of_the_status_is_not_a_violation() {
-    let unmarked = RpcError::ServerError {
-        status: NRPC_SCHEMA_REQUEST_REJECTED,
-        message: "the application's own 0x8002".into(),
+    let server_error = |status, message: &str| RpcError::ServerError {
+        status,
+        message: message.into(),
         headers: vec![],
     };
+    let unmarked = server_error(NRPC_SCHEMA_REQUEST_REJECTED, "the application's own 0x8002");
     assert_eq!(provider_violation("svc", &unmarked), None);
 
-    // The header on another status is not one either, nor is a header
+    // The marker on another status is not one either, nor is a marker
     // that names the other direction.
-    for (status, value) in [
-        (0x9000, "request"),
-        (NRPC_SCHEMA_REQUEST_REJECTED, "reply"),
-        (NRPC_SCHEMA_REPLY_INVALID, "request"),
+    for (status, body) in [
+        (0x9000, "net-schema-violation:request: x"),
+        (
+            NRPC_SCHEMA_REQUEST_REJECTED,
+            "net-schema-violation:reply: x",
+        ),
+        (NRPC_SCHEMA_REPLY_INVALID, "net-schema-violation:request: x"),
     ] {
-        let mismatched = RpcError::ServerError {
-            status,
-            message: String::new(),
-            headers: vec![(SCHEMA_VIOLATION_HEADER.into(), value.as_bytes().to_vec())],
-        };
         assert_eq!(
-            provider_violation("svc", &mismatched),
+            provider_violation("svc", &server_error(status, body)),
             None,
-            "{status:#x} {value}"
+            "{status:#x} {body}"
         );
     }
     assert_eq!(provider_violation("svc", &RpcError::Cancelled), None);
+
+    let marked = server_error(NRPC_SCHEMA_REPLY_INVALID, "net-schema-violation:reply: x");
+    let reported = provider_violation("svc", &marked).expect("status and marker agree");
+    assert_eq!(
+        (reported.side, reported.direction, reported.detail.as_str()),
+        (Side::Provider, Direction::Reply, "x")
+    );
 }
 
 /// Checks that cannot run are refused when the service is registered, and
@@ -542,4 +549,388 @@ async fn a_caller_check_with_no_schema_is_refused_before_sending() {
         ),
         "{refused:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Streams: the response schema describes one item, and every item is checked
+// ---------------------------------------------------------------------------
+
+const TICK: &str =
+    r#"{"type":"object","properties":{"seq":{"type":"integer"}},"required":["seq"]}"#;
+const TICK_REQUEST: &str = r#"{"type":"object","properties":{"count":{"type":"integer"},"bad_at":{"type":"integer"}},"required":["count"]}"#;
+
+fn ticks() -> ServiceDescriptor {
+    ServiceDescriptor::new()
+        .with_input_schema(TICK_REQUEST)
+        .with_output_schema(TICK)
+}
+
+/// What a `ticks` handler saw of its own stream.
+#[derive(Default)]
+struct Produced {
+    /// Handler invocations.
+    runs: AtomicUsize,
+    /// Items the sink accepted.
+    queued: AtomicUsize,
+    /// Set when a send reported the sink closed.
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+/// A handler that emits `count` items `{"seq": i}`, except that item
+/// `bad_at` is `{"oops": i}`, which the item schema rejects. It stops at
+/// the first send the sink refuses.
+fn tick_handler(
+    produced: Arc<Produced>,
+) -> impl Fn(Value, net_sdk::mesh_rpc::ResponseSinkTyped<Value>) -> TickFuture + Send + Sync + 'static
+{
+    move |request: Value, sink| {
+        let produced = produced.clone();
+        produced.runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let count = request["count"].as_u64().unwrap_or(0);
+            let bad_at = request["bad_at"].as_u64();
+            for seq in 0..count {
+                let item = if Some(seq) == bad_at {
+                    json!({ "oops": seq })
+                } else {
+                    json!({ "seq": seq })
+                };
+                if sink.send_wait(&item).await.is_err() {
+                    produced.stopped.store(true, Ordering::SeqCst);
+                    break;
+                }
+                produced.queued.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            Ok(())
+        })
+    }
+}
+type TickFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+/// A provider that checks its stream withholds the first item its schema
+/// rejects and every item after it, and ends the stream with the
+/// reply-invalid status instead of a clean close. The items before it were
+/// valid and arrive. The handler sees its sink refuse the item.
+///
+/// Inverse: return `inner.call(ctx, sink)` unchecked from
+/// `ValidatingStreamingHandler` — the broken item arrives as an `Ok` item
+/// and the stream closes cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_withholds_a_stream_item_its_schema_rejects() {
+    use futures::StreamExt;
+    let (caller, provider) = pair().await;
+    let produced = Arc::new(Produced::default());
+    let _serving = provider
+        .serve_rpc_streaming_typed_validated(
+            "ticks",
+            Codec::Json,
+            ticks(),
+            Checks::BOTH,
+            tick_handler(produced.clone()),
+        )
+        .expect("serve");
+    let open = |request: Value| {
+        let (caller, provider_id) = (&caller, provider.inner().node_id());
+        async move {
+            caller
+                .call_streaming_typed::<Value, Value>(
+                    provider_id,
+                    "ticks",
+                    &request,
+                    CallOptionsTyped::default(),
+                )
+                .await
+        }
+    };
+
+    // Item 2 of 6 is broken: 0 and 1 arrive, then the verdict, then nothing.
+    let mut stream = open(json!({ "count": 6, "bad_at": 2 }))
+        .await
+        .expect("open");
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        items.push(item);
+    }
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert_eq!(items[0].as_ref().unwrap(), &json!({ "seq": 0 }));
+    assert_eq!(items[1].as_ref().unwrap(), &json!({ "seq": 1 }));
+    let verdict = items[2].as_ref().unwrap_err();
+    let RpcError::ServerError { status, .. } = verdict else {
+        panic!("expected a server error, got {verdict:?}");
+    };
+    assert_eq!(*status, NRPC_SCHEMA_REPLY_INVALID);
+    let reported = provider_violation("ticks", verdict).expect("a typed violation");
+    assert_eq!(
+        (reported.side, reported.direction),
+        (Side::Provider, Direction::Reply)
+    );
+    assert!(reported.detail.contains("seq"), "{reported}");
+    // The handler was told: its sink refused the item, and it stopped.
+    assert_eq!(produced.queued.load(Ordering::SeqCst), 2);
+    assert!(produced.stopped.load(Ordering::SeqCst));
+
+    // A stream whose items all match closes cleanly.
+    let mut stream = open(json!({ "count": 3 })).await.expect("open");
+    let mut seqs = Vec::new();
+    while let Some(item) = stream.next().await {
+        seqs.push(item.expect("every item matches")["seq"].as_u64().unwrap());
+    }
+    assert_eq!(seqs, [0, 1, 2]);
+
+    // A request the schema rejects never reaches the handler.
+    let runs = produced.runs.load(Ordering::SeqCst);
+    let refused = match open(json!({ "count": "three" })).await {
+        Err(error) => error,
+        Ok(mut stream) => stream
+            .next()
+            .await
+            .expect("a refused request ends the stream with an error")
+            .unwrap_err(),
+    };
+    let reported = provider_violation("ticks", &refused).expect("a typed violation");
+    assert_eq!(reported.direction, Direction::Request);
+    assert_eq!(
+        produced.runs.load(Ordering::SeqCst),
+        runs,
+        "the handler did not run"
+    );
+}
+
+/// A raw `ticks` handler that also records when the caller cancels: a
+/// typed handler cannot see that, since a public sink keeps accepting
+/// items after the caller has gone.
+struct CancelAware {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl net_sdk::mesh_rpc::RpcStreamingHandler for CancelAware {
+    async fn call(
+        &self,
+        ctx: net_sdk::mesh_rpc::RpcContext,
+        sink: net_sdk::mesh_rpc::RpcResponseSink,
+    ) -> Result<(), net_sdk::mesh_rpc::RpcHandlerError> {
+        let request: Value = serde_json::from_slice(&ctx.payload.body).unwrap();
+        let bad_at = request["bad_at"].as_u64();
+        for seq in 0..request["count"].as_u64().unwrap_or(0) {
+            if ctx.cancellation.is_cancelled() {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            let item = if Some(seq) == bad_at {
+                json!({ "oops": seq })
+            } else {
+                json!({ "seq": seq })
+            };
+            sink.send(serde_json::to_vec(&item).unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+}
+
+/// A caller that checks a stream gets the violation in place of the first
+/// item that fails, and the stream is cancelled there: nothing after it is
+/// yielded, and the provider, which checks nothing here, is told to stop.
+/// The items before it were valid and are yielded.
+///
+/// Inverse: skip the check in `ValidatedStream::item` — the broken item is
+/// yielded as `Ok` and every item arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_checks_every_stream_item() {
+    use futures::StreamExt;
+    let (caller, provider) = pair().await;
+    let provider_id = provider.inner().node_id();
+    let produced = Arc::new(Produced::default());
+    let _serving = provider
+        .serve_rpc_streaming_typed_described(
+            "ticks",
+            Codec::Json,
+            ticks(),
+            tick_handler(produced.clone()),
+        )
+        .expect("serve");
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _slow = provider
+        .serve_rpc_streaming(
+            "slow-ticks",
+            Arc::new(CancelAware {
+                cancelled: cancelled.clone(),
+            }),
+        )
+        .expect("serve");
+    let validator = Arc::new(ServiceValidator::compile("ticks", &ticks()).expect("compile"));
+    let open = |request: Value, checks: Checks| {
+        let (caller, validator) = (&caller, validator.clone());
+        async move {
+            caller
+                .call_streaming_typed_validated::<Value, Value>(
+                    provider_id,
+                    "ticks",
+                    &request,
+                    CallOptionsTyped::default(),
+                    validator,
+                    checks,
+                )
+                .await
+        }
+    };
+
+    let mut stream = open(json!({ "count": 200, "bad_at": 2 }), Checks::REPLIES)
+        .await
+        .expect("open");
+    assert!(stream.call_id().is_some());
+    assert_eq!(stream.next().await.unwrap().unwrap(), json!({ "seq": 0 }));
+    assert_eq!(stream.next().await.unwrap().unwrap(), json!({ "seq": 1 }));
+    let broken = match stream.next().await {
+        Some(Err(ValidatedCallError::Violation(violation))) => violation,
+        other => panic!("expected a schema violation, got {other:?}"),
+    };
+    assert_eq!(
+        (broken.side, broken.direction),
+        (Side::Caller, Direction::Reply)
+    );
+    // The first error is the last item, and the stream is gone.
+    assert!(stream.next().await.is_none());
+    assert_eq!(stream.call_id(), None);
+
+    // The violation cancels the call: a provider still producing is told
+    // to stop, long before its 2,000 items (ten seconds) are out.
+    let mut slow = caller
+        .call_streaming_typed_validated::<Value, Value>(
+            provider_id,
+            "slow-ticks",
+            &json!({ "count": 2000, "bad_at": 1 }),
+            CallOptionsTyped::default(),
+            validator.clone(),
+            Checks::REPLIES,
+        )
+        .await
+        .expect("open");
+    assert_eq!(slow.next().await.unwrap().unwrap(), json!({ "seq": 0 }));
+    assert!(matches!(
+        slow.next().await,
+        Some(Err(ValidatedCallError::Violation(_)))
+    ));
+    assert!(slow.next().await.is_none());
+    for _ in 0..300 {
+        if cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "the provider was not told to stop"
+    );
+
+    // With reply checks off the same stream is passed through as it is.
+    let mut stream = open(json!({ "count": 4, "bad_at": 2 }), Checks::NONE)
+        .await
+        .expect("open");
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        items.push(item.expect("unchecked"));
+    }
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[2], json!({ "oops": 2 }));
+
+    // The caller's own request is checked before anything is sent.
+    let runs = produced.runs.load(Ordering::SeqCst);
+    let own = open(json!({ "count": "three" }), Checks::REQUESTS).await;
+    assert!(
+        matches!(&own, Err(ValidatedCallError::Violation(v))
+            if v.side == Side::Caller && v.direction == Direction::Request),
+        "{:?}",
+        own.err()
+    );
+    assert_eq!(
+        produced.runs.load(Ordering::SeqCst),
+        runs,
+        "nothing was sent"
+    );
+
+    // The same checks through the routed call.
+    let routed = caller
+        .call_service_streaming_typed_validated::<Value, Value>(
+            "ticks",
+            &json!({ "count": "three" }),
+            CallOptionsTyped::default(),
+            validator.clone(),
+            Checks::REQUESTS,
+        )
+        .await;
+    assert!(matches!(routed, Err(ValidatedCallError::Violation(_))));
+}
+
+/// A provider's verdict on a stream reaches a validating caller as the
+/// same typed error, saying the provider checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_providers_stream_verdict_reaches_a_validating_caller_typed() {
+    use futures::StreamExt;
+    let (caller, provider) = pair().await;
+    let _serving = provider
+        .serve_rpc_streaming_typed_validated(
+            "ticks",
+            Codec::Json,
+            ticks(),
+            Checks::REPLIES,
+            tick_handler(Arc::new(Produced::default())),
+        )
+        .expect("serve");
+    let validator = Arc::new(ServiceValidator::compile("ticks", &ticks()).expect("compile"));
+    let mut stream = caller
+        .call_streaming_typed_validated::<Value, Value>(
+            provider.inner().node_id(),
+            "ticks",
+            &json!({ "count": 5, "bad_at": 1 }),
+            CallOptionsTyped::default(),
+            validator,
+            Checks::NONE,
+        )
+        .await
+        .expect("open");
+    assert_eq!(stream.next().await.unwrap().unwrap(), json!({ "seq": 0 }));
+    let verdict = match stream.next().await {
+        Some(Err(ValidatedCallError::Violation(violation))) => violation,
+        other => panic!("expected a schema violation, got {other:?}"),
+    };
+    assert_eq!(
+        (verdict.side, verdict.direction),
+        (Side::Provider, Direction::Reply)
+    );
+    assert!(stream.next().await.is_none());
+}
+
+/// Stream checks that cannot run are refused at registration, like the
+/// unary ones.
+#[tokio::test]
+async fn stream_checks_that_cannot_run_are_refused_at_registration() {
+    let mesh = mesh().await;
+    let items_only = ServiceDescriptor::new().with_output_schema(TICK);
+    let refused = mesh.serve_rpc_streaming_typed_validated(
+        "ticks",
+        Codec::Json,
+        items_only.clone(),
+        Checks::BOTH,
+        tick_handler(Arc::new(Produced::default())),
+    );
+    assert!(matches!(
+        refused,
+        Err(DescribedServeError::Validation(ValidatorError::NoSchema {
+            direction: Direction::Request,
+            ..
+        }))
+    ));
+    assert_eq!(mesh.inner().local_service_descriptor("ticks"), None);
+    let _serving = mesh
+        .serve_rpc_streaming_typed_validated(
+            "ticks",
+            Codec::Json,
+            items_only,
+            Checks::REPLIES,
+            tick_handler(Arc::new(Produced::default())),
+        )
+        .expect("item checks have a schema");
 }

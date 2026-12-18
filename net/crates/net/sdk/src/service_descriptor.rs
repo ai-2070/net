@@ -42,7 +42,7 @@ pub use net::adapter::net::behavior::service_descriptor::{
     is_valid_contract, is_valid_fingerprint, AnnouncedService, ServiceDescriptor,
     ServiceDescriptorError, MAX_SERVICE_CODEC_LEN, MAX_SERVICE_CONTRACT_LEN,
     MAX_SERVICE_SCHEMA_BYTES, NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED,
-    SCHEMA_VIOLATION_HEADER, SERVICE_FINGERPRINT_HEX_LEN,
+    SCHEMA_VIOLATION_MARKER, SERVICE_FINGERPRINT_HEX_LEN,
 };
 pub use net::adapter::net::behavior::service_descriptor::{
     BadServiceSelector, ServiceSelector, RPC_CONTRACT_HEADER, RPC_SCHEMA_HEADER,

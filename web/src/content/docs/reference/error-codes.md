@@ -150,14 +150,14 @@ Returned from `call_typed`, `call_streaming_typed`, `call_client_stream_typed`, 
 
 There is no `NoServer` / `NoMatchingServer` / `Panic` variant — a handler that panics or returns a typed application error surfaces as `ServerError { status, message, headers }`, carrying the wire-stable status codes `NRPC_TYPED_BAD_REQUEST` / `NRPC_TYPED_HANDLER_ERROR` (part of the cross-language fixture). The binding-native typed wrappers (TS / Python / Go) re-raise these as idiomatic exceptions.
 
-A provider that checks calls against its service description ([Checking calls against a description](/docs/guides/nrpc#checking-calls-against-a-description)) answers a mismatch with one of two further application statuses, and marks the reply with a `net-schema-violation` header so it cannot be mistaken for an application's own use of the same code:
+A provider that checks calls against its service description ([Checking calls against a description](/docs/guides/nrpc#checking-calls-against-a-description)) answers a mismatch with one of two further application statuses. The message begins with a marker, so the status cannot be mistaken for an application's own use of the same code:
 
-| Status | Constant | Header value | Meaning |
+| Status | Constant | Message begins | Meaning |
 |---|---|---|---|
-| `0x8002` | `NRPC_SCHEMA_REQUEST_REJECTED` | `request` | The request did not match the declared request schema; the handler did not run |
-| `0x8003` | `NRPC_SCHEMA_REPLY_INVALID` | `reply` | The handler's reply did not match the declared response schema and was withheld; the provider's fault |
+| `0x8002` | `NRPC_SCHEMA_REQUEST_REJECTED` | `net-schema-violation:request: ` | The request did not match the declared request schema; the handler did not run |
+| `0x8003` | `NRPC_SCHEMA_REPLY_INVALID` | `net-schema-violation:reply: ` | The handler's reply, or an item of its stream, did not match the declared response schema and was withheld; the provider's fault |
 
-Both only occur when a provider was built with the Rust SDK's `validate` feature and registered the service with checks. A validating Rust caller receives them as a typed `SchemaViolation`.
+Both only occur when a provider registered the service with checks. A caller's own check fails with a codec error instead (encode for a request, decode for a reply) carrying the same marker. `provider_violation` (Rust), `schemaViolation` (TypeScript), `schema_violation` (Python) and `net.SchemaViolationOf` (Go) read either back.
 
 ### Organization errors (the `org:` vocabulary)
 

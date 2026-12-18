@@ -287,6 +287,19 @@ func TypedServe[Req, Resp any](
 	service string,
 	handler TypedHandler[Req, Resp],
 ) (*ServeHandle, error) {
+	return TypedServeWithOptions(t, service, handler, ServeOptions{})
+}
+
+// TypedServeWithOptions is TypedServe with ServeOptions: a handler
+// timeout, and the optional checks of each request and reply against
+// the description this node declared for the service
+// (ServeOptions.CheckRequests, ServeOptions.CheckReplies).
+func TypedServeWithOptions[Req, Resp any](
+	t *TypedMeshRpc,
+	service string,
+	handler TypedHandler[Req, Resp],
+	opts ServeOptions,
+) (*ServeHandle, error) {
 	shim := func(reqBytes []byte) ([]byte, error) {
 		var req Req
 		if err := json.Unmarshal(reqBytes, &req); err != nil {
@@ -302,7 +315,7 @@ func TypedServe[Req, Resp any](
 		}
 		return jsonEncodeTyped(resp)
 	}
-	return t.raw.Serve(service, shim)
+	return t.raw.ServeWithOptions(service, shim, opts)
 }
 
 // mustMarshalBody is a small helper for shim bodies — the JSON
@@ -332,6 +345,9 @@ func mustMarshalBody(v interface{}) []byte {
 type TypedRpcStream[Resp any] struct {
 	raw  *RpcStream
 	done bool
+	// check is the call's reply check (CallValidation.Replies), run on
+	// each item before it is decoded. Nil unless the call asked for it.
+	check func(item []byte) error
 }
 
 // Recv pulls the next decoded response. Returns (zero, false, nil)
@@ -358,6 +374,16 @@ func (s *TypedRpcStream[Resp]) Recv() (Resp, bool, error) {
 	if buf == nil {
 		s.done = true
 		return zero, false, nil
+	}
+	// An item that breaks the declared schema ends the stream the way one
+	// that cannot be decoded does: it is returned as the error in the
+	// item's place, and the stream is closed, which cancels the call.
+	if s.check != nil {
+		if err := s.check(buf); err != nil {
+			s.done = true
+			s.raw.Close()
+			return zero, false, err
+		}
 	}
 	resp, err := jsonDecodeTyped[Resp](buf)
 	if err != nil {
@@ -813,6 +839,19 @@ func TypedServeStreaming[Req, Resp any](
 	service string,
 	handler TypedStreamingHandler[Req, Resp],
 ) (*ServeHandle, error) {
+	return TypedServeStreamingWithOptions(t, service, handler, ServeOptions{})
+}
+
+// TypedServeStreamingWithOptions is TypedServeStreaming with
+// ServeOptions: a handler timeout, and the optional checks of the
+// request and of every item against the description this node declared
+// for the service. The response schema describes one item.
+func TypedServeStreamingWithOptions[Req, Resp any](
+	t *TypedMeshRpc,
+	service string,
+	handler TypedStreamingHandler[Req, Resp],
+	opts ServeOptions,
+) (*ServeHandle, error) {
 	shim := func(rawReq []byte, rawSink *ResponseSinkSend) error {
 		req, err := jsonDecodeTyped[Req](rawReq)
 		if err != nil {
@@ -829,7 +868,7 @@ func TypedServeStreaming[Req, Resp any](
 		typedSink := &TypedResponseSink[Resp]{raw: rawSink}
 		return handler(req, typedSink)
 	}
-	return t.raw.ServeStreaming(service, shim)
+	return t.raw.ServeStreamingWithOptions(service, shim, opts)
 }
 
 // =====================================================================

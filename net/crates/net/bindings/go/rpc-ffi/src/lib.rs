@@ -54,6 +54,8 @@ use tokio::runtime::Runtime;
 
 use futures::StreamExt;
 use net::adapter::net::behavior::service_descriptor::{AnnouncedService, ServiceDescriptor};
+use net::adapter::net::behavior::service_validation::{Checks, Direction, ServiceValidator, Side};
+use net::adapter::net::cortex::rpc_validation::{ValidatingHandler, ValidatingStreamingHandler};
 use net::adapter::net::cortex::{
     RequestStream as InnerRequestStream, RpcCallEvent as InnerRpcCallEvent,
     RpcCallStatus as InnerRpcCallStatus, RpcClientStreamingHandler, RpcContext,
@@ -1448,6 +1450,209 @@ pub extern "C" fn net_rpc_service_schema_fingerprint(
 }
 
 // =========================================================================
+// Optional validation against a described service's schemas. The checks
+// are the core's (`behavior::service_validation`, `cortex::rpc_validation`);
+// nothing here validates on its own.
+// =========================================================================
+
+/// `direction` argument of [`net_rpc_service_validator_check`]: the body is
+/// a request.
+pub const NET_RPC_CHECK_REQUEST: c_int = 0;
+/// `direction` argument of [`net_rpc_service_validator_check`]: the body is
+/// a response, or one item of a stream.
+pub const NET_RPC_CHECK_REPLY: c_int = 1;
+
+/// A service's schemas, compiled once, ready to check JSON bodies.
+pub struct ServiceValidatorC {
+    inner: ServiceValidator,
+}
+
+fn validator_handle(validator: ServiceValidator) -> *mut ServiceValidatorC {
+    Box::into_raw(Box::new(ServiceValidatorC { inner: validator }))
+}
+
+/// Compile the schemas a description declares for `service` into a
+/// validator. `descriptor_json` is the JSON object
+/// [`net_rpc_describe_service`] takes.
+///
+/// On success writes an owned handle to `*out_validator`; free it with
+/// [`net_rpc_service_validator_free`]. Returns `NET_RPC_ERR_CALL_FAILED`
+/// with a message when the description names a codec other than JSON, or
+/// a schema is not one the validator will run: not a JSON Schema, one that
+/// refers outside itself, or one whose pattern needs backtracking.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_rpc_service_validator_compile(
+    service_ptr: *const c_char,
+    service_len: usize,
+    descriptor_json_ptr: *const c_char,
+    descriptor_json_len: usize,
+    out_validator: *mut *mut ServiceValidatorC,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_RPC_ERR_NULL, {
+        if out_validator.is_null() {
+            write_err(out_err, "out_validator is NULL".into());
+            return NET_RPC_ERR_NULL;
+        }
+        let Some(service) = cstr_to_string(service_ptr, service_len) else {
+            write_err(out_err, "service name is NULL or non-UTF-8".into());
+            return NET_RPC_ERR_INVALID_UTF8;
+        };
+        let compiled = descriptor_from_json(descriptor_json_ptr, descriptor_json_len)
+            .and_then(|d| ServiceValidator::compile(&service, &d).map_err(|e| e.to_string()));
+        match compiled {
+            Ok(validator) => {
+                unsafe {
+                    *out_validator = validator_handle(validator);
+                }
+                NET_RPC_OK
+            }
+            Err(message) => {
+                write_err(out_err, format!("validate failed: {message}"));
+                NET_RPC_ERR_CALL_FAILED
+            }
+        }
+    })
+}
+
+/// A validator compiled from what `node_id` announced about its `service`.
+/// Fails with `NET_RPC_ERR_CALL_FAILED` when that node is not known to
+/// announce the service, or when what is held of its description is not
+/// whole yet: checking against half a description would pass bodies the
+/// whole one rejects.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_rpc_service_validator_for(
+    handle: *mut MeshRpcHandle,
+    node_id: u64,
+    service_ptr: *const c_char,
+    service_len: usize,
+    out_validator: *mut *mut ServiceValidatorC,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_RPC_ERR_NULL, {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return NET_RPC_ERR_NULL;
+        };
+        if out_validator.is_null() {
+            write_err(out_err, "out_validator is NULL".into());
+            return NET_RPC_ERR_NULL;
+        }
+        let Some(service) = cstr_to_string(service_ptr, service_len) else {
+            write_err(out_err, "service name is NULL or non-UTF-8".into());
+            return NET_RPC_ERR_INVALID_UTF8;
+        };
+        let compiled = h
+            .node
+            .service_descriptor(node_id, &service)
+            .ok_or_else(|| format!("that node is not known to announce `{service}`"))
+            .and_then(|announced| {
+                ServiceValidator::from_announced(&service, &announced).map_err(|e| e.to_string())
+            });
+        match compiled {
+            Ok(validator) => {
+                unsafe {
+                    *out_validator = validator_handle(validator);
+                }
+                NET_RPC_OK
+            }
+            Err(message) => {
+                write_err(out_err, format!("validate failed: {message}"));
+                NET_RPC_ERR_CALL_FAILED
+            }
+        }
+    })
+}
+
+/// Which directions `validator` holds a schema for: bit 0 set for
+/// requests, bit 1 for replies. `0` for a NULL validator.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_rpc_service_validator_directions(validator: *const ServiceValidatorC) -> u32 {
+    ffi_guard!(0, {
+        let Some(v) = (unsafe { validator.as_ref() }) else {
+            return 0;
+        };
+        u32::from(v.inner.checks_requests()) | (u32::from(v.inner.checks_replies()) << 1)
+    })
+}
+
+/// Check one JSON body against `validator`: a request
+/// (`NET_RPC_CHECK_REQUEST`) or a response or stream item
+/// (`NET_RPC_CHECK_REPLY`). Returns `NET_RPC_OK` when it matches, or when
+/// no schema is held for that direction.
+///
+/// Returns `NET_RPC_ERR_CALL_FAILED` with a message when it does not
+/// match. The message is in the nRPC error shape, as a body this side
+/// cannot send or accept already is: `codec_encode: ` (a request) or
+/// `codec_decode: ` (a reply), then `net-schema-violation:<direction>: `
+/// and the detail.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_rpc_service_validator_check(
+    validator: *const ServiceValidatorC,
+    direction: c_int,
+    body_ptr: *const u8,
+    body_len: usize,
+    out_err: *mut *mut c_char,
+) -> c_int {
+    ffi_guard!(NET_RPC_ERR_NULL, {
+        let Some(v) = (unsafe { validator.as_ref() }) else {
+            return NET_RPC_ERR_NULL;
+        };
+        let (direction, kind) = match direction {
+            NET_RPC_CHECK_REQUEST => (Direction::Request, "codec_encode"),
+            NET_RPC_CHECK_REPLY => (Direction::Reply, "codec_decode"),
+            other => {
+                write_err(out_err, format!("unknown check direction {other}"));
+                return NET_RPC_ERR_CALL_FAILED;
+            }
+        };
+        if body_len > isize::MAX as usize || (body_ptr.is_null() && body_len != 0) {
+            write_err(out_err, "body is NULL or too long".into());
+            return NET_RPC_ERR_NULL;
+        }
+        let body: &[u8] = if body_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(body_ptr, body_len) }
+        };
+        match v.inner.check_json(Side::Caller, direction, body) {
+            Ok(()) => NET_RPC_OK,
+            Err(violation) => {
+                write_err(out_err, format!("{kind}: {}", violation.to_reply_body()));
+                NET_RPC_ERR_CALL_FAILED
+            }
+        }
+    })
+}
+
+/// Free a validator. Idempotent on NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_rpc_service_validator_free(validator: *mut ServiceValidatorC) {
+    ffi_guard!((), {
+        if validator.is_null() {
+            return;
+        }
+        unsafe {
+            drop(Box::from_raw(validator));
+        }
+    })
+}
+
+/// The validator for a service this node has described, requiring a
+/// schema for every direction `checks` asks for.
+fn local_validator(
+    node: &MeshNode,
+    service: &str,
+    checks: Checks,
+) -> Result<ServiceValidator, String> {
+    let descriptor = node.local_service_descriptor(service).ok_or_else(|| {
+        format!("`{service}` is not described; describe it before serving it with checks")
+    })?;
+    let validator = ServiceValidator::compile(service, &descriptor).map_err(|e| e.to_string())?;
+    validator.require(checks).map_err(|e| e.to_string())?;
+    Ok(validator)
+}
+
+// =========================================================================
 // ServeHandle — register a handler.
 // =========================================================================
 
@@ -1560,6 +1765,93 @@ pub extern "C" fn net_rpc_serve(
                 // name; the Go side does prefix matching to surface
                 // a typed `ErrAlreadyServing` for the
                 // `ServeError::AlreadyServing` case.
+                write_err(out_err, format!("serve failed: {e}"));
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// [`net_rpc_serve`] that checks bodies against the description this node
+/// declared for `service` ([`net_rpc_describe_service`], which must come
+/// first): each request before the handler runs when `check_requests` is
+/// nonzero, each reply before it is sent when `check_replies` is.
+///
+/// A request that fails is answered with status `0x8002` and the handler
+/// does not run. A reply that fails is withheld and answered with status
+/// `0x8003`. Both carry a body that begins `net-schema-violation:`.
+///
+/// Returns NULL with `*out_err` set, registering nothing, when the service
+/// is not described, its description names a codec other than JSON, or it
+/// has no schema for a direction asked for; and as [`net_rpc_serve`] does.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_rpc_serve_validated(
+    handle: *mut MeshRpcHandle,
+    service_ptr: *const c_char,
+    service_len: usize,
+    handler_id: u64,
+    handler_timeout_ms: u64,
+    check_requests: c_int,
+    check_replies: c_int,
+    out_err: *mut *mut c_char,
+) -> *mut ServeHandleC {
+    ffi_guard!(std::ptr::null_mut(), {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            write_err(out_err, "MeshRpc handle is NULL".into());
+            return std::ptr::null_mut();
+        };
+        let Some(service) = cstr_to_string(service_ptr, service_len) else {
+            write_err(out_err, "service name is NULL or non-UTF-8".into());
+            return std::ptr::null_mut();
+        };
+        if DISPATCHER.get().is_none() {
+            write_err(
+                out_err,
+                "net_rpc_set_handler_dispatcher must be called before net_rpc_serve_validated"
+                    .into(),
+            );
+            return std::ptr::null_mut();
+        }
+        if handler_id == 0 {
+            write_err(
+                out_err,
+                "handler_id must be non-zero (reserve via net_rpc_reserve_handler_id)".into(),
+            );
+            return std::ptr::null_mut();
+        }
+        let timeout = if handler_timeout_ms == 0 {
+            DEFAULT_HANDLER_TIMEOUT
+        } else {
+            Duration::from_millis(handler_timeout_ms)
+        };
+        let checks = Checks {
+            requests: check_requests != 0,
+            replies: check_replies != 0,
+        };
+        let bridge: Arc<dyn RpcHandler> = Arc::new(GoRpcHandler {
+            handler_id,
+            timeout,
+        });
+        let checked = local_validator(&h.node, &service, checks).and_then(|validator| {
+            ValidatingHandler::new(bridge, validator, checks).map_err(|e| e.to_string())
+        });
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(message) => {
+                write_err(out_err, format!("validate failed: {message}"));
+                return std::ptr::null_mut();
+            }
+        };
+        // See `net_rpc_serve`: registration spawns, cgo threads are not
+        // tokio workers.
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        match h.node.serve_rpc(&service, Arc::new(checked)) {
+            Ok(inner) => Box::into_raw(Box::new(ServeHandleC {
+                inner: Arc::new(Mutex::new(Some(inner))),
+                handler_id,
+            })),
+            Err(e) => {
                 write_err(out_err, format!("serve failed: {e}"));
                 std::ptr::null_mut()
             }
@@ -3752,6 +4044,89 @@ pub extern "C" fn net_rpc_serve_streaming(
         let runtime = runtime();
         let _enter = runtime.enter();
         match h.node.serve_rpc_streaming(&service, rust_handler) {
+            Ok(inner) => Box::into_raw(Box::new(ServeHandleC {
+                inner: Arc::new(Mutex::new(Some(inner))),
+                handler_id,
+            })),
+            Err(e) => {
+                write_err(out_err, format!("serve failed: {e}"));
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// [`net_rpc_serve_streaming`] that checks bodies against the description
+/// this node declared for `service`: the request before the handler runs
+/// when `check_requests` is nonzero, and every item before it is queued
+/// when `check_replies` is. The response schema describes one item.
+///
+/// The first item that fails is withheld with every item after it (the
+/// sink reports it as not sent), and the stream ends with status
+/// `0x8003`. Refused at registration as [`net_rpc_serve_validated`] is.
+#[unsafe(no_mangle)]
+pub extern "C" fn net_rpc_serve_streaming_validated(
+    handle: *mut MeshRpcHandle,
+    service_ptr: *const c_char,
+    service_len: usize,
+    handler_id: u64,
+    handler_timeout_ms: u64,
+    check_requests: c_int,
+    check_replies: c_int,
+    out_err: *mut *mut c_char,
+) -> *mut ServeHandleC {
+    ffi_guard!(std::ptr::null_mut(), {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            write_err(out_err, "MeshRpc handle is NULL".into());
+            return std::ptr::null_mut();
+        };
+        let Some(service) = cstr_to_string(service_ptr, service_len) else {
+            write_err(out_err, "service name is NULL or non-UTF-8".into());
+            return std::ptr::null_mut();
+        };
+        if STREAMING_DISPATCHER.get().is_none() {
+            write_err(
+                out_err,
+                "net_rpc_set_streaming_handler_dispatcher must be called before \
+                 net_rpc_serve_streaming_validated"
+                    .into(),
+            );
+            return std::ptr::null_mut();
+        }
+        if handler_id == 0 {
+            write_err(
+                out_err,
+                "handler_id must be non-zero (reserve via net_rpc_reserve_handler_id)".into(),
+            );
+            return std::ptr::null_mut();
+        }
+        let timeout = if handler_timeout_ms == 0 {
+            DEFAULT_HANDLER_TIMEOUT
+        } else {
+            Duration::from_millis(handler_timeout_ms)
+        };
+        let checks = Checks {
+            requests: check_requests != 0,
+            replies: check_replies != 0,
+        };
+        let bridge: Arc<dyn ::net::adapter::net::cortex::RpcStreamingHandler> =
+            Arc::new(GoStreamingRpcHandler {
+                handler_id,
+                timeout,
+            });
+        let checked = local_validator(&h.node, &service, checks).and_then(|validator| {
+            ValidatingStreamingHandler::new(bridge, validator, checks).map_err(|e| e.to_string())
+        });
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(message) => {
+                write_err(out_err, format!("validate failed: {message}"));
+                return std::ptr::null_mut();
+            }
+        };
+        let runtime = runtime();
+        let _enter = runtime.enter();
+        match h.node.serve_rpc_streaming(&service, Arc::new(checked)) {
             Ok(inner) => Box::into_raw(Box::new(ServeHandleC {
                 inner: Arc::new(Mutex::new(Some(inner))),
                 handler_id,

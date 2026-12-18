@@ -576,6 +576,71 @@ int net_rpc_service_schema_fingerprint(
     uint8_t** out_ptr, size_t* out_len,
     char** out_err);
 
+/* =========================================================================
+ * Optional validation against a described service
+ *
+ * Nothing checks a call against a service description unless asked. A
+ * provider asks when it registers (net_rpc_serve_validated,
+ * net_rpc_serve_streaming_validated); a caller compiles a validator once
+ * and checks the bodies of its own calls with it.
+ *
+ * A violation a provider reports is a server error with status 0x8002 (it
+ * refused the request; the handler did not run) or 0x8003 (its own reply,
+ * or a stream item, broke its schema and was withheld), whose message
+ * begins `net-schema-violation:request: ` or `net-schema-violation:reply: `.
+ * The status alone may be an application's own; the message has to agree.
+ *
+ * Only JSON bodies can be checked. A schema may only refer to itself: a
+ * `$ref` to a URL or a file is never fetched, and such a schema is refused.
+ * ========================================================================= */
+
+typedef struct ServiceValidatorC ServiceValidatorC;
+
+/* `direction` for net_rpc_service_validator_check. */
+#define NET_RPC_CHECK_REQUEST 0
+#define NET_RPC_CHECK_REPLY   1
+
+/* Compile the schemas a description declares for `service`. The JSON is
+ * the object net_rpc_describe_service takes. On success writes an owned
+ * handle to `*out_validator`; free it with net_rpc_service_validator_free.
+ * Returns NET_RPC_ERR_CALL_FAILED with a message when the description
+ * names a codec other than JSON or a schema cannot be used. */
+int net_rpc_service_validator_compile(
+    const char* service_ptr, size_t service_len,
+    const char* descriptor_json_ptr, size_t descriptor_json_len,
+    ServiceValidatorC** out_validator,
+    char** out_err);
+
+/* A validator compiled from what `node_id` announced about its `service`.
+ * Fails with NET_RPC_ERR_CALL_FAILED when that node is not known to
+ * announce the service, or when what is held of its description is not
+ * whole yet. */
+int net_rpc_service_validator_for(
+    MeshRpcHandle* handle,
+    uint64_t node_id,
+    const char* service_ptr, size_t service_len,
+    ServiceValidatorC** out_validator,
+    char** out_err);
+
+/* Which directions `validator` holds a schema for: bit 0 set for requests,
+ * bit 1 for replies. 0 for a NULL validator. */
+uint32_t net_rpc_service_validator_directions(const ServiceValidatorC* validator);
+
+/* Check one JSON body: a request (NET_RPC_CHECK_REQUEST), or a response or
+ * one item of a stream (NET_RPC_CHECK_REPLY). Returns NET_RPC_OK when it
+ * matches, or when no schema is held for that direction. Returns
+ * NET_RPC_ERR_CALL_FAILED with a message when it does not: `codec_encode: `
+ * (a request) or `codec_decode: ` (a reply), then
+ * `net-schema-violation:<direction>: ` and the detail. */
+int net_rpc_service_validator_check(
+    const ServiceValidatorC* validator,
+    int direction,
+    const uint8_t* body_ptr, size_t body_len,
+    char** out_err);
+
+/* Free a validator. Idempotent on NULL. */
+void net_rpc_service_validator_free(ServiceValidatorC* validator);
+
 /* Forward declarations for the streaming handles. These are used by the
  * function-pointer typedefs below, and without them a translation unit that
  * includes only `net_rpc.h` fails to parse ("unknown type name"): the
@@ -610,6 +675,24 @@ ServeHandleC* net_rpc_serve_streaming(
     const char* service_ptr, size_t service_len,
     uint64_t handler_id,
     uint64_t handler_timeout_ms,
+    char** out_err);
+
+/* net_rpc_serve_streaming that checks bodies against the description this
+ * node declared for `service` (net_rpc_describe_service, which must come
+ * first): the request before the handler runs when `check_requests` is
+ * nonzero, and every item before it is queued when `check_replies` is.
+ * The response schema describes one item. The first item that fails is
+ * withheld with every item after it, and the stream ends with status
+ * 0x8003. Returns NULL with *out_err set, registering nothing, when the
+ * service is not described, its description names a codec other than
+ * JSON, or it has no schema for a direction asked for. */
+ServeHandleC* net_rpc_serve_streaming_validated(
+    MeshRpcHandle* handle,
+    const char* service_ptr, size_t service_len,
+    uint64_t handler_id,
+    uint64_t handler_timeout_ms,
+    int check_requests,
+    int check_replies,
     char** out_err);
 
 /* AI-tool discovery — flat list of (tool_id, version) descriptor
@@ -781,6 +864,24 @@ ServeHandleC* net_rpc_serve(
     const char* service_ptr, size_t service_len,
     uint64_t handler_id,
     uint64_t handler_timeout_ms,
+    char** out_err);
+
+/* net_rpc_serve that checks bodies against the description this node
+ * declared for `service` (net_rpc_describe_service, which must come
+ * first): each request before the handler runs when `check_requests` is
+ * nonzero, each reply before it is sent when `check_replies` is. A request
+ * that fails is answered with status 0x8002 and the handler does not run;
+ * a reply that fails is withheld and answered with 0x8003. Returns NULL
+ * with *out_err set, registering nothing, when the service is not
+ * described, its description names a codec other than JSON, or it has no
+ * schema for a direction asked for; and as net_rpc_serve does. */
+ServeHandleC* net_rpc_serve_validated(
+    MeshRpcHandle* handle,
+    const char* service_ptr, size_t service_len,
+    uint64_t handler_id,
+    uint64_t handler_timeout_ms,
+    int check_requests,
+    int check_replies,
     char** out_err);
 
 /* Diagnostic accessor — the handler_id this ServeHandle was

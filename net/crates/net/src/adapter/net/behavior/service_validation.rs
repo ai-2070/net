@@ -38,7 +38,10 @@
 
 use serde_json::Value;
 
-use super::service_descriptor::{AnnouncedService, ServiceDescriptor};
+use super::service_descriptor::{
+    AnnouncedService, ServiceDescriptor, NRPC_SCHEMA_REPLY_INVALID, NRPC_SCHEMA_REQUEST_REJECTED,
+    SCHEMA_VIOLATION_MARKER,
+};
 
 /// The codec name a checked service must declare, when it declares one.
 const JSON_CODEC: &str = "json";
@@ -89,8 +92,8 @@ pub enum Direction {
 }
 
 impl Direction {
-    /// `request` or `reply`: the value of
-    /// [`super::service_descriptor::SCHEMA_VIOLATION_HEADER`].
+    /// `request` or `reply`, as a schema-violation reply names it after
+    /// [`SCHEMA_VIOLATION_MARKER`].
     pub fn as_str(self) -> &'static str {
         match self {
             Direction::Request => "request",
@@ -98,7 +101,7 @@ impl Direction {
         }
     }
 
-    /// The direction a header value names.
+    /// The direction `value` names.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "request" => Some(Direction::Request),
@@ -153,6 +156,42 @@ pub struct SchemaViolation {
     pub direction: Direction,
     /// What did not match, and where in the body.
     pub detail: String,
+}
+
+impl SchemaViolation {
+    /// The status a provider answers with for this violation.
+    pub fn status(&self) -> u16 {
+        match self.direction {
+            Direction::Request => NRPC_SCHEMA_REQUEST_REJECTED,
+            Direction::Reply => NRPC_SCHEMA_REPLY_INVALID,
+        }
+    }
+
+    /// The body a provider answers with for this violation: the marker,
+    /// the direction, and the detail.
+    pub fn to_reply_body(&self) -> String {
+        format!(
+            "{SCHEMA_VIOLATION_MARKER}{}: {}",
+            self.direction, self.detail
+        )
+    }
+
+    /// The violation a provider reported, from the status and body of its
+    /// error reply. `None` unless both say so and agree on the direction:
+    /// the status alone may be an application's own.
+    pub fn from_provider_reply(service: &str, status: u16, body: &str) -> Option<Self> {
+        let (direction, detail) = body
+            .strip_prefix(SCHEMA_VIOLATION_MARKER)?
+            .split_once(": ")?;
+        let direction = Direction::parse(direction)?;
+        let violation = Self {
+            service: service.to_owned(),
+            side: Side::Provider,
+            direction,
+            detail: detail.to_owned(),
+        };
+        (violation.status() == status).then_some(violation)
+    }
 }
 
 /// Why a validator cannot be built, or cannot do what was asked of it.
@@ -601,6 +640,36 @@ mod tests {
             .unwrap_err();
         assert!(violation.detail.chars().count() <= MAX_DETAIL_LEN + 1);
         assert!(violation.detail.ends_with('…'), "{violation}");
+    }
+
+    /// A provider's verdict survives the trip as a status and a body, and
+    /// is read back only when both agree: the status alone, the marker on
+    /// another status, or a marker naming the other direction is not one.
+    #[test]
+    fn a_violation_round_trips_through_a_reply() {
+        let validator = ServiceValidator::compile("summarize", &described()).unwrap();
+        let sent = validator
+            .check_reply(Side::Provider, &json(r#"{"digest":"x"}"#))
+            .unwrap_err();
+        assert_eq!(sent.status(), NRPC_SCHEMA_REPLY_INVALID);
+        let body = sent.to_reply_body();
+        assert!(body.starts_with("net-schema-violation:reply: "), "{body}");
+        assert_eq!(
+            SchemaViolation::from_provider_reply("summarize", sent.status(), &body),
+            Some(sent.clone())
+        );
+
+        let read = |status, body: &str| SchemaViolation::from_provider_reply("svc", status, body);
+        assert_eq!(read(NRPC_SCHEMA_REQUEST_REJECTED, &body), None);
+        assert_eq!(read(0x9000, &body), None);
+        assert_eq!(
+            read(NRPC_SCHEMA_REPLY_INVALID, "an application's own"),
+            None
+        );
+        assert_eq!(
+            read(NRPC_SCHEMA_REPLY_INVALID, "net-schema-violation:both: x"),
+            None
+        );
     }
 
     #[test]

@@ -103,6 +103,83 @@ export interface CallOptions {
    * `@net-mesh/sdk` for predicate-pushdown.
    */
   requestHeaders?: RpcRequestHeader[]
+  /**
+   * Check this call's bodies against a service's schemas: the request
+   * before it is sent, the reply (or each item of a stream) before it is
+   * returned. Recognized by `TypedMeshRpc` only. See
+   * {@link CallValidation}.
+   */
+  validate?: CallValidation
+}
+
+/**
+ * A service's schemas, compiled once, ready to check JSON bodies. Build
+ * one per service and keep it: from a description you hold
+ * ({@link compileServiceValidator}) or from what a provider announced
+ * ({@link TypedMeshRpc.serviceValidator}).
+ *
+ * A body that does not match throws `nrpc:codec_encode:` (a request) or
+ * `nrpc:codec_decode:` (a reply); {@link schemaViolation} reads it back.
+ */
+export interface ServiceValidator {
+  /** The service these schemas belong to. */
+  readonly service: string
+  /** Whether a request schema is held. */
+  readonly checksRequests: boolean
+  /** Whether a response schema is held. */
+  readonly checksReplies: boolean
+  /** Check a request body, as JSON text. */
+  checkRequest(body: Buffer): void
+  /** Check a response body, or one item of a stream, as JSON text. */
+  checkReply(body: Buffer): void
+}
+
+/**
+ * Which of a call's bodies to check, and against what. Each direction is
+ * switched on its own; neither is on unless you say so.
+ *
+ * - `requests`: the request is checked before it is sent. One that fails
+ *   is not sent.
+ * - `replies`: the reply is checked before it is returned. On a stream
+ *   every item is checked; the first that fails is thrown in its place
+ *   and the stream is cancelled.
+ *
+ * Asking for a direction the validator has no schema for is refused
+ * before anything is sent.
+ */
+export interface CallValidation {
+  validator: ServiceValidator
+  requests?: boolean
+  replies?: boolean
+}
+
+/**
+ * Which bodies a provider checks against the description it declared for
+ * the service ({@link TypedMeshRpc.describeService}). Each direction is
+ * switched on its own.
+ */
+export interface ServeValidation {
+  /** Check each request before the handler runs. */
+  requests?: boolean
+  /** Check each reply, or each item of a stream, before it is sent. */
+  replies?: boolean
+}
+
+/** Options for {@link TypedMeshRpc.serve} and `serveStreaming`. */
+export interface ServeOptions {
+  validate?: ServeValidation
+}
+
+/**
+ * A body that did not match the schema declared for it: who checked, and
+ * which body. Read from an error with {@link schemaViolation}.
+ */
+export interface SchemaViolation {
+  /** `provider`: the node serving the call. `caller`: this node. */
+  side: 'provider' | 'caller'
+  direction: 'request' | 'reply'
+  /** What did not match, and where in the body. */
+  detail: string
 }
 
 /**
@@ -298,6 +375,22 @@ export interface RawMeshRpc {
     handler: (args: [Buffer, RawResponseSink]) => Promise<Buffer>,
   ): ServeHandle
   findServiceNodes(service: string): bigint[]
+  /** See {@link TypedMeshRpc.serve} with `validate`. */
+  serveValidated?(
+    service: string,
+    checkRequests: boolean,
+    checkReplies: boolean,
+    handler: (req: Buffer) => Promise<Buffer>,
+  ): ServeHandle
+  /** See {@link TypedMeshRpc.serveStreaming} with `validate`. */
+  serveStreamingValidated?(
+    service: string,
+    checkRequests: boolean,
+    checkReplies: boolean,
+    handler: (args: [Buffer, RawResponseSink]) => Promise<Buffer>,
+  ): ServeHandle
+  /** See {@link TypedMeshRpc.serviceValidator}. */
+  serviceValidator?(nodeId: bigint, service: string): ServiceValidator
   /**
    * Declare what `service` says about itself. Optional in the interface
    * for hand-rolled `RawMeshRpc` test stubs; present on real napi-backed
@@ -591,6 +684,9 @@ interface NativeBindings {
     fromMesh(mesh: object): RawMeshRpc
   }
   serviceSchemaFingerprint(descriptor: ServiceDescriptor): string | null
+  ServiceValidator: {
+    compile(service: string, descriptor: ServiceDescriptor): ServiceValidator
+  }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -661,6 +757,100 @@ function requireRaw<F>(method: F | undefined, name: string): F {
 }
 
 /**
+ * Compile the schemas `descriptor` declares for `service` into a
+ * {@link ServiceValidator}. Throws when it names a codec other than JSON,
+ * or a schema is not one the validator will run: not a JSON Schema, one
+ * that refers outside itself (a `$ref` to a URL or a file is never
+ * fetched), or one whose `pattern` needs backtracking.
+ */
+export function compileServiceValidator(
+  service: string,
+  descriptor: ServiceDescriptor,
+): ServiceValidator {
+  return native.ServiceValidator.compile(service, descriptor)
+}
+
+const VIOLATION_MARKER = 'net-schema-violation:'
+const CALLER_VIOLATION = new RegExp(
+  `nrpc:codec_(encode|decode): ${VIOLATION_MARKER}(request|reply): ([\\s\\S]*)$`,
+)
+const PROVIDER_VIOLATION = new RegExp(
+  `nrpc:server_error: status=0x(8002|8003) message=${VIOLATION_MARKER}(request|reply): ([\\s\\S]*)$`,
+)
+
+/**
+ * The schema violation `err` reports, or `null` when it is some other
+ * failure. It says who checked and which body failed:
+ *
+ * - `provider`: the node serving the call answered with status `0x8002`
+ *   (it refused the request) or `0x8003` (its own reply broke its
+ *   schema and was withheld). This needs no `validate` on the call.
+ * - `caller`: this call's own `validate` found the mismatch.
+ *
+ * The status alone is not a violation: an application may use `0x8002`
+ * for its own ends, so the marked body has to agree.
+ */
+export function schemaViolation(err: unknown): SchemaViolation | null {
+  const message = extractMessage(err) || String(err)
+  const provider = PROVIDER_VIOLATION.exec(message)
+  if (provider) {
+    const direction = provider[2] as 'request' | 'reply'
+    const expected = direction === 'request' ? '8002' : '8003'
+    return provider[1] === expected
+      ? { side: 'provider', direction, detail: provider[3] }
+      : null
+  }
+  const caller = CALLER_VIOLATION.exec(message)
+  if (caller) {
+    const direction = caller[2] as 'request' | 'reply'
+    const expected = direction === 'request' ? 'encode' : 'decode'
+    return caller[1] === expected
+      ? { side: 'caller', direction, detail: caller[3] }
+      : null
+  }
+  return null
+}
+
+/** The checks one call runs, and the options the native call takes. */
+interface CallChecks {
+  rawOpts: CallOptions | undefined
+  request(body: Buffer): void
+  reply(body: Buffer): void
+}
+
+const NO_CHECK = (): void => {}
+
+/**
+ * Split `validate` off a call's options. A check asked for in a direction
+ * the validator has no schema for is refused here, before anything is
+ * sent: passing every body would be the opposite of what was asked for.
+ */
+function callChecks(opts: CallOptions | undefined): CallChecks {
+  const validation = opts?.validate
+  if (!opts || !validation) {
+    return { rawOpts: opts, request: NO_CHECK, reply: NO_CHECK }
+  }
+  const { validator, requests, replies } = validation
+  for (const [wanted, held, direction] of [
+    [requests, validator.checksRequests, 'request'],
+    [replies, validator.checksReplies, 'reply'],
+  ] as const) {
+    if (wanted && !held) {
+      throw new Error(
+        `nrpc:validate_failed: \`${validator.service}\` declares no ${direction} schema to check against`,
+      )
+    }
+  }
+  const rawOpts: CallOptions = { ...opts }
+  delete rawOpts.validate
+  return {
+    rawOpts,
+    request: requests ? (body) => validator.checkRequest(body) : NO_CHECK,
+    reply: replies ? (body) => validator.checkReply(body) : NO_CHECK,
+  }
+}
+
+/**
  * The schema fingerprint of `descriptor`: what a provider declaring it
  * announces, and what a caller can select providers on. `null` when it
  * declares neither a schema nor a codec. Whitespace and key order in the
@@ -707,12 +897,22 @@ export class TypedMeshRpc {
    * encode/decode happens at the binding boundary; encode
    * failure inside the handler surfaces to the caller as
    * `RpcServerError(status=0x0006 Internal)`.
+   *
+   * Pass `opts.validate` to check bodies against the description this
+   * node declared for the service ({@link describeService}, which must
+   * come first): each request before the handler runs, each reply before
+   * it is sent. A request that fails is answered with status `0x8002`
+   * and the handler does not run; a reply that fails is withheld and
+   * answered with `0x8003`. Throws, registering nothing, when the
+   * service is not described, its description names a codec other than
+   * JSON, or it has no schema for a direction asked for.
    */
   serve<Req = unknown, Resp = unknown>(
     service: string,
     handler: TypedHandler<Req, Resp>,
+    opts?: ServeOptions,
   ): ServeHandle {
-    return this._raw.serve(service, async (reqBuf: Buffer): Promise<Buffer> => {
+    const bridge = async (reqBuf: Buffer): Promise<Buffer> => {
       // Decode failures on the request surface to the caller as
       // a canonical typed-bad-request: the Rust binding maps any
       // promise rejection whose message starts with
@@ -734,7 +934,18 @@ export class TypedMeshRpc {
       }
       const resp = await handler(req)
       return jsonEncode(resp)
-    })
+    }
+    const validate = opts?.validate
+    if (validate && (validate.requests || validate.replies)) {
+      return requireRaw(this._raw.serveValidated, 'serveValidated').call(
+        this._raw,
+        service,
+        validate.requests === true,
+        validate.replies === true,
+        bridge,
+      )
+    }
+    return this._raw.serve(service, bridge)
   }
 
   /**
@@ -765,7 +976,9 @@ export class TypedMeshRpc {
     opts?: CallOptions,
   ): Promise<Resp> {
     const reqBuf = jsonEncode(req)
-    const { rawOpts, detach } = wireAbortSignal(this._raw, opts)
+    const checks = callChecks(opts)
+    checks.request(reqBuf)
+    const { rawOpts, detach } = wireAbortSignal(this._raw, checks.rawOpts)
     try {
       const respBuf = await this._raw.call(
         targetNodeId,
@@ -773,6 +986,7 @@ export class TypedMeshRpc {
         reqBuf,
         rawOpts,
       )
+      checks.reply(respBuf)
       return jsonDecode(respBuf) as Resp
     } finally {
       detach()
@@ -791,9 +1005,12 @@ export class TypedMeshRpc {
     opts?: CallOptions,
   ): Promise<Resp> {
     const reqBuf = jsonEncode(req)
-    const { rawOpts, detach } = wireAbortSignal(this._raw, opts)
+    const checks = callChecks(opts)
+    checks.request(reqBuf)
+    const { rawOpts, detach } = wireAbortSignal(this._raw, checks.rawOpts)
     try {
       const respBuf = await this._raw.callService(service, reqBuf, rawOpts)
+      checks.reply(respBuf)
       return jsonDecode(respBuf) as Resp
     } finally {
       detach()
@@ -816,7 +1033,9 @@ export class TypedMeshRpc {
     // raw napi options, which do not know it: no cancel token was
     // reserved and no listener called `cancelCall`, so aborting a
     // server-streaming call did nothing at all.
-    const { rawOpts, detach } = wireAbortSignal(this._raw, opts)
+    const checks = callChecks(opts)
+    checks.request(reqBuf)
+    const { rawOpts, detach } = wireAbortSignal(this._raw, checks.rawOpts)
     try {
       const inner = await this._raw.callStreaming(
         targetNodeId,
@@ -828,7 +1047,7 @@ export class TypedMeshRpc {
       // at EOF/close/error rather than leaking for the life of the
       // signal — a reused `AbortSignal` would otherwise accumulate one
       // handler per call.
-      return new TypedRpcStream<Resp>(inner, detach)
+      return new TypedRpcStream<Resp>(inner, detach, checks.reply)
     } catch (err) {
       detach()
       throw err
@@ -856,14 +1075,16 @@ export class TypedMeshRpc {
       )
     }
     const reqBuf = jsonEncode(req)
-    const { rawOpts, detach } = wireAbortSignal(this._raw, opts)
+    const checks = callChecks(opts)
+    checks.request(reqBuf)
+    const { rawOpts, detach } = wireAbortSignal(this._raw, checks.rawOpts)
     try {
       const inner = await this._raw.callServiceStreaming(
         service,
         reqBuf,
         rawOpts,
       )
-      return new TypedRpcStream<Resp>(inner, detach)
+      return new TypedRpcStream<Resp>(inner, detach, checks.reply)
     } catch (err) {
       detach()
       throw err
@@ -873,6 +1094,24 @@ export class TypedMeshRpc {
   /** Pass-through to `MeshRpc.findServiceNodes`. */
   findServiceNodes(service: string): bigint[] {
     return this._raw.findServiceNodes(service)
+  }
+
+  /**
+   * A {@link ServiceValidator} compiled from what `nodeId` announced
+   * about its `service`, to pass as `validate.validator` on calls to it.
+   * Compile it once and keep it.
+   *
+   * Throws when that node is not known to announce the service, or when
+   * what is held of its description is not whole yet (a schema travels
+   * apart from the service's own entry): checking against half a
+   * description would pass bodies the whole one rejects.
+   */
+  serviceValidator(nodeId: bigint, service: string): ServiceValidator {
+    return requireRaw(this._raw.serviceValidator, 'serviceValidator').call(
+      this._raw,
+      nodeId,
+      service,
+    )
   }
 
   /**
@@ -1064,6 +1303,7 @@ export class TypedMeshRpc {
   serveStreaming<Req = unknown, Resp = unknown>(
     service: string,
     handler: (req: Req, sink: TypedResponseSink<Resp>) => Promise<void>,
+    opts?: ServeOptions,
   ): ServeHandle {
     if (this._raw.serveStreaming === undefined) {
       throw new Error(
@@ -1072,15 +1312,35 @@ export class TypedMeshRpc {
           'addon against a version that supports streaming-serve.',
       )
     }
-    return this._raw.serveStreaming(
-      service,
-      async ([rawReq, rawSink]: [Buffer, RawResponseSink]): Promise<Buffer> => {
-        const req = jsonDecode(rawReq) as Req
-        const typedSink = new TypedResponseSink<Resp>(rawSink)
-        await handler(req, typedSink)
-        return DUPLEX_TERMINAL_SENTINEL
-      },
-    )
+    const bridge = async ([rawReq, rawSink]: [
+      Buffer,
+      RawResponseSink,
+    ]): Promise<Buffer> => {
+      const req = jsonDecode(rawReq) as Req
+      const typedSink = new TypedResponseSink<Resp>(rawSink)
+      await handler(req, typedSink)
+      return DUPLEX_TERMINAL_SENTINEL
+    }
+    // With `opts.validate`, the request is checked before the handler
+    // runs and every item before it is queued, against the description
+    // this node declared (the response schema describes one item). The
+    // first item that fails is withheld with every item after it
+    // (`sink.send` reports `false`), and the stream ends with status
+    // `0x8003`.
+    const validate = opts?.validate
+    if (validate && (validate.requests || validate.replies)) {
+      return requireRaw(
+        this._raw.serveStreamingValidated,
+        'serveStreamingValidated',
+      ).call(
+        this._raw,
+        service,
+        validate.requests === true,
+        validate.replies === true,
+        bridge,
+      )
+    }
+    return this._raw.serveStreaming(service, bridge)
   }
 
   serveDuplex<Req = unknown, Resp = unknown>(
@@ -1221,11 +1481,21 @@ export class TypedRpcStream<Resp = unknown> implements AsyncIterable<Resp> {
    * handler per call.
    */
   private readonly _detach: () => void
+  /**
+   * The call's reply check (`validate.replies`), run on each item before
+   * it is decoded. A no-op unless the call asked for it.
+   */
+  private readonly _check: (item: Buffer) => void
 
-  constructor(rawRpcStream: RawRpcStream, detach: () => void = () => {}) {
+  constructor(
+    rawRpcStream: RawRpcStream,
+    detach: () => void = () => {},
+    check: (item: Buffer) => void = () => {},
+  ) {
     this._raw = rawRpcStream
     this._done = false
     this._detach = detach
+    this._check = check
   }
 
   /** Run the abort-listener teardown exactly once. */
@@ -1256,6 +1526,10 @@ export class TypedRpcStream<Resp = unknown> implements AsyncIterable<Resp> {
       return null
     }
     try {
+      // An item that breaks the declared schema ends the stream the same
+      // way one that cannot be decoded does: it is thrown in the item's
+      // place, and what follows it is not the stream that was declared.
+      this._check(buf)
       return jsonDecode(buf) as Resp
     } catch (e) {
       this._done = true

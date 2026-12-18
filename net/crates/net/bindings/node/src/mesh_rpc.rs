@@ -46,6 +46,11 @@ use napi_derive::napi;
 use ::net::adapter::net::behavior::service_descriptor::{
     AnnouncedService as InnerAnnouncedService, ServiceDescriptor as InnerServiceDescriptor,
 };
+use ::net::adapter::net::behavior::service_validation::{
+    Checks as InnerChecks, Direction as InnerDirection, ServiceValidator as InnerServiceValidator,
+    Side as InnerSide,
+};
+use ::net::adapter::net::cortex::rpc_validation::{ValidatingHandler, ValidatingStreamingHandler};
 use ::net::adapter::net::cortex::{
     RequestStream as InnerRequestStream, RpcCallEvent as InnerRpcCallEvent,
     RpcCallStatus as InnerRpcCallStatus, RpcClientStreamingHandler, RpcContext,
@@ -907,6 +912,102 @@ pub struct NamedServiceJs {
 #[napi]
 pub fn service_schema_fingerprint(descriptor: ServiceDescriptorJs) -> Option<String> {
     InnerServiceDescriptor::from(descriptor).fingerprint()
+}
+
+// ============================================================================
+// Optional validation against a described service's schemas. The checks
+// themselves are the core's (`behavior::service_validation`,
+// `cortex::rpc_validation`); this binding carries no validator of its own.
+// ============================================================================
+
+/// A service's schemas, compiled once, ready to check JSON bodies.
+///
+/// Build one per service and keep it. A caller checks its own request
+/// before sending and the reply it gets; the typed wrapper does both when
+/// a call passes `validate`.
+///
+/// A body that does not match throws an `nrpc:codec_encode:` error (a
+/// request) or an `nrpc:codec_decode:` error (a reply) whose detail
+/// begins `net-schema-violation:`. Those are the kinds a body this side
+/// cannot send or accept already has, and neither is retried.
+#[napi]
+pub struct ServiceValidator {
+    inner: Arc<InnerServiceValidator>,
+}
+
+#[napi]
+impl ServiceValidator {
+    /// Compile the schemas `descriptor` declares for `service`. Throws when
+    /// it names a codec other than JSON, or a schema is not one the
+    /// validator will run: not a JSON Schema, one that refers outside
+    /// itself, or one whose pattern needs backtracking.
+    #[napi(factory)]
+    pub fn compile(service: String, descriptor: ServiceDescriptorJs) -> Result<Self> {
+        InnerServiceValidator::compile(&service, &descriptor.into())
+            .map(|inner| Self {
+                inner: Arc::new(inner),
+            })
+            .map_err(|e| nrpc_err("validate_failed", e))
+    }
+
+    /// The service these schemas belong to.
+    #[napi(getter)]
+    pub fn service(&self) -> String {
+        self.inner.service().to_owned()
+    }
+
+    /// Whether a request schema is held.
+    #[napi(getter)]
+    pub fn checks_requests(&self) -> bool {
+        self.inner.checks_requests()
+    }
+
+    /// Whether a response schema is held.
+    #[napi(getter)]
+    pub fn checks_replies(&self) -> bool {
+        self.inner.checks_replies()
+    }
+
+    /// Check a request body, as JSON text. Throws `nrpc:codec_encode:`
+    /// when it does not match. With no request schema held, every body
+    /// passes.
+    #[napi]
+    pub fn check_request(&self, body: Buffer) -> Result<()> {
+        self.inner
+            .check_json(InnerSide::Caller, InnerDirection::Request, &body)
+            .map_err(|violation| nrpc_err("codec_encode", violation.to_reply_body()))
+    }
+
+    /// Check a response body, or one item of a stream, as JSON text.
+    /// Throws `nrpc:codec_decode:` when it does not match. With no
+    /// response schema held, every body passes.
+    #[napi]
+    pub fn check_reply(&self, body: Buffer) -> Result<()> {
+        self.inner
+            .check_json(InnerSide::Caller, InnerDirection::Reply, &body)
+            .map_err(|violation| nrpc_err("codec_decode", violation.to_reply_body()))
+    }
+}
+
+/// The validator for a service this node has described, requiring a
+/// schema for every direction `checks` asks for.
+fn local_validator(
+    node: &MeshNode,
+    service: &str,
+    checks: InnerChecks,
+) -> Result<InnerServiceValidator> {
+    let descriptor = node.local_service_descriptor(service).ok_or_else(|| {
+        nrpc_err(
+            "validate_failed",
+            format!("`{service}` is not described; describe it before serving it with checks"),
+        )
+    })?;
+    let validator = InnerServiceValidator::compile(service, &descriptor)
+        .map_err(|e| nrpc_err("validate_failed", e))?;
+    validator
+        .require(checks)
+        .map_err(|e| nrpc_err("validate_failed", e))?;
+    Ok(validator)
 }
 
 fn bigint_node_id(node_id: BigInt) -> Result<u64> {
@@ -2722,6 +2823,113 @@ impl MeshRpc {
             inner,
             self.runtime.clone(),
         ))
+    }
+
+    // ---- serve with checks ---------------------------------------------
+
+    /// [`Self::serve`] that checks bodies against the description this
+    /// node declared for `service`: each request before the handler runs
+    /// (`checkRequests`), each reply before it is sent (`checkReplies`).
+    ///
+    /// A request that fails is answered with status `0x8002` and the
+    /// handler does not run. A reply that fails is withheld and answered
+    /// with status `0x8003`. Both carry a body that begins
+    /// `net-schema-violation:`.
+    ///
+    /// Throws, registering nothing, when the service is not described, its
+    /// description names a codec other than JSON, or it has no schema for
+    /// a direction asked for.
+    #[napi]
+    pub fn serve_validated(
+        &self,
+        service: String,
+        check_requests: bool,
+        check_replies: bool,
+        handler: Function<'_, Buffer, Promise<Buffer>>,
+        handler_timeout_ms: Option<u32>,
+    ) -> Result<ServeHandle> {
+        let node = self.node()?;
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
+        let validator = local_validator(&node, &service, checks)?;
+        let tsfn: RpcHandlerTsfn = handler.build_threadsafe_function().build()?;
+        let timeout = match handler_timeout_ms {
+            Some(0) => crate::common::UNCAPPED_WAIT,
+            Some(ms) => Duration::from_millis(ms as u64),
+            None => DEFAULT_HANDLER_TIMEOUT,
+        };
+        let bridge: Arc<dyn RpcHandler> = Arc::new(NodeRpcHandler { tsfn, timeout });
+        let checked = ValidatingHandler::new(bridge, validator, checks)
+            .map_err(|e| nrpc_err("validate_failed", e))?;
+        let _enter = self.runtime.enter();
+        let inner = node
+            .serve_rpc(&service, Arc::new(checked))
+            .map_err(|e| nrpc_err("serve_failed", e))?;
+        Ok(ServeHandle::registered(&node, inner, self.runtime.clone()))
+    }
+
+    /// [`Self::serve_streaming`] that checks bodies against the
+    /// description this node declared for `service`: the request before
+    /// the handler runs, and every item before it is queued. The response
+    /// schema describes one item.
+    ///
+    /// The first item that fails is withheld with every item after it
+    /// (`sink.send` reports `false`), and the stream ends with status
+    /// `0x8003`. Refused at registration as [`Self::serve_validated`] is.
+    #[napi(
+        js_name = "serveStreamingValidated",
+        ts_args_type = "service: string, checkRequests: boolean, checkReplies: boolean, handler: (args: [Buffer, JsResponseSink]) => Promise<Buffer>"
+    )]
+    pub fn serve_streaming_validated(
+        &self,
+        service: String,
+        check_requests: bool,
+        check_replies: bool,
+        handler: Function<'_, StreamingHandlerArgs, Promise<Buffer>>,
+    ) -> Result<ServeHandle> {
+        let node = self.node()?;
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
+        let validator = local_validator(&node, &service, checks)?;
+        let tsfn: StreamingHandlerTsfn = handler.build_threadsafe_function().build()?;
+        let bridge: Arc<dyn RpcStreamingHandler> = Arc::new(NodeStreamingRpcHandler {
+            tsfn,
+            timeout: DEFAULT_HANDLER_TIMEOUT,
+        });
+        let checked = ValidatingStreamingHandler::new(bridge, validator, checks)
+            .map_err(|e| nrpc_err("validate_failed", e))?;
+        let _enter = self.runtime.enter();
+        let inner = node
+            .serve_rpc_streaming(&service, Arc::new(checked))
+            .map_err(|e| nrpc_err("serve_failed", format!("{e}")))?;
+        Ok(ServeHandle::registered(&node, inner, self.runtime.clone()))
+    }
+
+    /// A validator compiled from what `nodeId` announced about its
+    /// `service`. Throws when that node is not known to announce the
+    /// service, or when what is held of its description is not whole yet:
+    /// checking against half a description would pass bodies the whole
+    /// one rejects.
+    #[napi]
+    pub fn service_validator(&self, node_id: BigInt, service: String) -> Result<ServiceValidator> {
+        let announced = self
+            .node()?
+            .service_descriptor(bigint_node_id(node_id)?, &service)
+            .ok_or_else(|| {
+                nrpc_err(
+                    "validate_failed",
+                    format!("that node is not known to announce `{service}`"),
+                )
+            })?;
+        InnerServiceValidator::from_announced(&service, &announced)
+            .map(|inner| ServiceValidator {
+                inner: Arc::new(inner),
+            })
+            .map_err(|e| nrpc_err("validate_failed", e))
     }
 
     // ---- discovery ------------------------------------------------------

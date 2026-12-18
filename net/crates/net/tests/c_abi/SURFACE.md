@@ -18,7 +18,7 @@ both.
 | `net_meshdb.h` | 28 | 25 | 25 |
 | `net_meshos.h` | 23 | 22 | 22 |
 | `net_org.h` | 30 | 18 | 22 |
-| `net_rpc.h` | 78 | 10 | 17 |
+| `net_rpc.h` | 85 | 10 | 17 |
 | `net_sensing.h` | 16 | 0 | 0 |
 | `net_subnet.h` | 4 | 3 | 3 |
 | `net_transport.h` | 7 | 7 | 7 |
@@ -690,11 +690,18 @@ both.
 | `net_rpc_serve_handle_free` | rpc_callbacks | – | failover, jobqueue |
 | `net_rpc_serve_handle_id` | – | – | – |
 | `net_rpc_serve_streaming` | – | – | – |
+| `net_rpc_serve_streaming_validated` | – | – | – |
+| `net_rpc_serve_validated` | – | – | – |
 | `net_rpc_service_description_close` | – | – | – |
 | `net_rpc_service_description_free` | – | – | – |
 | `net_rpc_service_descriptor` | – | – | – |
 | `net_rpc_service_descriptors` | – | – | – |
 | `net_rpc_service_schema_fingerprint` | – | – | – |
+| `net_rpc_service_validator_check` | – | – | – |
+| `net_rpc_service_validator_compile` | – | – | – |
+| `net_rpc_service_validator_directions` | – | – | – |
+| `net_rpc_service_validator_for` | – | – | – |
+| `net_rpc_service_validator_free` | – | – | – |
 | `net_rpc_set_callback_free` | rpc_callbacks, rpc_no_free | – | failover, jobqueue |
 | `net_rpc_set_client_streaming_handler_dispatcher` | – | – | – |
 | `net_rpc_set_duplex_handler_dispatcher` | – | – | – |

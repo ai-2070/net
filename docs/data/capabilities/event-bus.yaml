@@ -330,6 +330,24 @@ operations:
       status: partial
       anchor: net_rpc_describe_service
       gap: 'Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet.'
+- operation: nRPC — optional validation against a service description
+  bindings:
+    Rust:
+      status: supported
+      anchor: serve_rpc_typed_validated
+    Node / TS:
+      status: supported
+      anchor: compileServiceValidator
+    Python:
+      status: supported
+      anchor: schema_violation
+    Go:
+      status: supported
+      anchor: CompileServiceValidator
+    C:
+      status: partial
+      anchor: net_rpc_service_validator_compile
+      gap: 'Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet.'
 - operation: nRPC — select providers by contract or schema fingerprint
   bindings:
     Rust:

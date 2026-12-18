@@ -96,6 +96,7 @@ A mode is written after the status: `supported · core-only`.
 | Capability discovery | supported | supported | supported | supported | supported |
 | nRPC — typed request/response + streaming | supported | supported | supported | supported | supported |
 | nRPC — service descriptions (schemas, codec, contract) | supported | supported | supported | supported | partial |
+| nRPC — optional validation against a service description | supported | supported | supported | supported | partial |
 | nRPC — select providers by contract or schema fingerprint | supported | supported | supported | not exposed | not exposed |
 | Gang-claim scheduler | supported | supported | supported | supported | supported |
 | A2A — agent task handoff | supported | supported | supported | not exposed | not exposed |
@@ -145,6 +146,7 @@ should not infer one binding's API from another's.
 | Capability discovery | `find_best_node` | `findBestNode` | `find_best_node` | `FindBestNode` | `net_mesh_find_best_node` |
 | nRPC — typed request/response + streaming | `call_typed` | `TypedMeshRpc` | `call_streaming` | `NewTypedMeshRpc` | `net_rpc_call` |
 | nRPC — service descriptions (schemas, codec, contract) | `describe_service` | `describeService` | `describe_service` | `DescribeService` | `net_rpc_describe_service` |
+| nRPC — optional validation against a service description | `serve_rpc_typed_validated` | `compileServiceValidator` | `schema_violation` | `CompileServiceValidator` | `net_rpc_service_validator_compile` |
 | nRPC — select providers by contract or schema fingerprint | `find_service_nodes_matching` | `contractHeader` | `contract_header` | — | — |
 | Gang-claim scheduler | `claim_island` | `claimIsland` | `claim_island` | `ClaimIsland` | `net_mesh_claim_island` |
 | A2A — agent task handoff | `serve_a2a` | `serveA2a` | `serve_a2a` | — | — |
@@ -189,6 +191,7 @@ per-function record behind this is `net/crates/net/tests/c_abi/SURFACE.md`.
 | Capability discovery | supported | `registry.c` | — |
 | nRPC — typed request/response + streaming | supported | `rpc_callbacks.c`, `jobqueue.c` | — |
 | nRPC — service descriptions (schemas, codec, contract) | partial | — | Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet. |
+| nRPC — optional validation against a service description | partial | — | Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet. |
 | Gang-claim scheduler | supported | `islands.c` | — |
 | Organization capability auth | supported | `org_call.c` | — |
 | Organization-scoped streaming RPC | supported | `net_org_streaming.c` | — |

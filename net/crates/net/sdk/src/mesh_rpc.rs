@@ -1220,6 +1220,28 @@ struct TypedStreamingRpcHandler<Req, Resp, F> {
     _resp: std::marker::PhantomData<Resp>,
 }
 
+/// A typed server-streaming handler as the raw handler
+/// `serve_rpc_streaming` takes, for the modules that wrap one
+/// (`service_validation`).
+#[cfg(feature = "validate")]
+pub(crate) fn typed_streaming_rpc_handler<Req, Resp, F, Fut>(
+    codec: Codec,
+    handler: F,
+) -> Arc<dyn RpcStreamingHandler>
+where
+    Req: DeserializeOwned + Send + Sync + 'static,
+    Resp: Serialize + Send + Sync + 'static,
+    F: Fn(Req, ResponseSinkTyped<Resp>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::result::Result<(), String>> + Send + 'static,
+{
+    Arc::new(TypedStreamingRpcHandler {
+        codec,
+        inner: Arc::new(handler),
+        _req: std::marker::PhantomData::<Req>,
+        _resp: std::marker::PhantomData::<Resp>,
+    })
+}
+
 #[async_trait]
 impl<Req, Resp, F, Fut> RpcStreamingHandler for TypedStreamingRpcHandler<Req, Resp, F>
 where

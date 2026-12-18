@@ -162,3 +162,80 @@ func TestServiceDescriptionPreambleMatchesTheHeader(t *testing.T) {
 		"net_rpc_response_free",
 	})
 }
+
+// The seven validation functions (phase 8): the validator in
+// service_validation.go, and the two validated serve calls in mesh_rpc.go.
+func TestServiceValidationPreamblesMatchTheHeader(t *testing.T) {
+	requirePreambleMatchesHeader(t, "service_validation.go", []string{
+		"net_rpc_service_validator_compile",
+		"net_rpc_service_validator_for",
+		"net_rpc_service_validator_directions",
+		"net_rpc_service_validator_check",
+		"net_rpc_service_validator_free",
+	})
+	requirePreambleMatchesHeader(t, "mesh_rpc.go", []string{
+		"net_rpc_serve_validated",
+		"net_rpc_serve_streaming_validated",
+		// The unchecked calls they extend, declared beside them.
+		"net_rpc_serve",
+		"net_rpc_serve_streaming",
+	})
+}
+
+// The check directions and the two statuses are numbers three places have
+// to agree on: the header, the Rust consts and this binding.
+func TestServiceValidationConstantsMatchTheHeader(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	root := filepath.Join(filepath.Dir(thisFile), "..", "net", "crates", "net")
+	read := func(parts ...string) string {
+		src, err := os.ReadFile(filepath.Join(append([]string{root}, parts...)...))
+		if err != nil {
+			t.Fatalf("read %v: %v", parts, err)
+		}
+		return string(src)
+	}
+	header := read("include", "net_rpc.h")
+	ffi := read("bindings", "go", "rpc-ffi", "src", "lib.rs")
+	core := read("src", "adapter", "net", "behavior", "service_descriptor.rs")
+
+	for _, c := range []struct {
+		name string
+		got  int
+	}{
+		{"NET_RPC_CHECK_REQUEST", checkRequest},
+		{"NET_RPC_CHECK_REPLY", checkReply},
+	} {
+		define := regexp.MustCompile(`#define\s+` + c.name + `\s+(\d+)`).FindStringSubmatch(header)
+		rust := regexp.MustCompile(`pub const ` + c.name + `: c_int = (\d+);`).FindStringSubmatch(ffi)
+		if define == nil || rust == nil {
+			t.Fatalf("%s: header define found %v, Rust const found %v", c.name, define != nil, rust != nil)
+		}
+		want := strings.TrimSpace(define[1])
+		if rust[1] != want || want != strings.TrimSpace(strings.Split("0 1", " ")[c.got]) {
+			t.Errorf("%s: header %s, Rust %s, Go %d", c.name, want, rust[1], c.got)
+		}
+	}
+
+	for _, c := range []struct {
+		name string
+		got  uint16
+		want string
+	}{
+		{"NRPC_SCHEMA_REQUEST_REJECTED", NrpcSchemaRequestRejected, "0x8002"},
+		{"NRPC_SCHEMA_REPLY_INVALID", NrpcSchemaReplyInvalid, "0x8003"},
+	} {
+		rust := regexp.MustCompile(`pub const ` + c.name + `: u16 = (0x[0-9a-fA-F]+);`).FindStringSubmatch(core)
+		if rust == nil || !strings.EqualFold(rust[1], c.want) {
+			t.Errorf("%s: the core says %v, this test expects %s", c.name, rust, c.want)
+		}
+	}
+	if NrpcSchemaRequestRejected != 0x8002 || NrpcSchemaReplyInvalid != 0x8003 {
+		t.Errorf("Go statuses %#x / %#x, want 0x8002 / 0x8003", NrpcSchemaRequestRejected, NrpcSchemaReplyInvalid)
+	}
+	if !strings.Contains(core, `pub const SCHEMA_VIOLATION_MARKER: &str = "`+schemaViolationMarker+`";`) {
+		t.Errorf("the core's violation marker is not %q", schemaViolationMarker)
+	}
+}

@@ -129,6 +129,15 @@ extern ServeHandleC* net_rpc_serve(
     uint64_t handler_timeout_ms,
     char** out_err
 );
+extern ServeHandleC* net_rpc_serve_validated(
+    MeshRpcHandle* handle,
+    const char* service_ptr, size_t service_len,
+    uint64_t handler_id,
+    uint64_t handler_timeout_ms,
+    int check_requests,
+    int check_replies,
+    char** out_err
+);
 extern uint64_t net_rpc_serve_handle_id(const ServeHandleC* handle);
 extern void net_rpc_serve_handle_close(ServeHandleC* handle);
 extern void net_rpc_serve_handle_free(ServeHandleC* handle);
@@ -334,6 +343,14 @@ extern ServeHandleC* net_rpc_serve_streaming(
     const char* service_ptr, size_t service_len,
     uint64_t handler_id,
     uint64_t handler_timeout_ms,
+    char** out_err);
+extern ServeHandleC* net_rpc_serve_streaming_validated(
+    MeshRpcHandle* handle,
+    const char* service_ptr, size_t service_len,
+    uint64_t handler_id,
+    uint64_t handler_timeout_ms,
+    int check_requests,
+    int check_replies,
     char** out_err);
 // Go-side trampoline registered by registerStreamingDispatcher.
 // Drop `const uint8_t*` to `uint8_t*` for the same reason as the
@@ -1801,6 +1818,31 @@ type ServeOptions struct {
 	// to whole milliseconds, so a sub-millisecond timeout is 1 ms,
 	// never the default.
 	HandlerTimeout time.Duration
+	// CheckRequests checks each request against the description this
+	// node declared for the service (DescribeService, which must come
+	// first) before the handler runs. A request that fails is answered
+	// with status 0x8002 and the handler does not run.
+	//
+	// Honored by Serve and ServeStreaming. Registration fails, leaving
+	// nothing registered, when the service is not described, its
+	// description names a codec other than JSON, or it has no request
+	// schema.
+	CheckRequests bool
+	// CheckReplies checks each reply against the same description
+	// before it is sent. A reply that fails is withheld and answered
+	// with status 0x8003. On a stream every item is checked (the
+	// response schema describes one item): the first that fails is
+	// withheld with every item after it, and the stream ends with
+	// 0x8003.
+	CheckReplies bool
+}
+
+// checkFlag is a bool as the C int the validated serve calls take.
+func checkFlag(on bool) C.int {
+	if on {
+		return 1
+	}
+	return 0
 }
 
 // serveTimeoutMs converts ServeOptions.HandlerTimeout to the native
@@ -1857,6 +1899,18 @@ func (r *MeshRpc) ServeWithOptions(service string, handler Handler, opts ServeOp
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
+		if opts.CheckRequests || opts.CheckReplies {
+			handle = C.net_rpc_serve_validated(
+				h,
+				(*C.char)(cService.ptr), cService.len,
+				C.uint64_t(hID),
+				C.uint64_t(timeoutMs),
+				checkFlag(opts.CheckRequests),
+				checkFlag(opts.CheckReplies),
+				&outErr,
+			)
+			return
+		}
 		handle = C.net_rpc_serve(
 			h,
 			(*C.char)(cService.ptr), cService.len,
@@ -3022,6 +3076,18 @@ func (r *MeshRpc) ServeStreamingWithOptions(service string, handler StreamingHan
 	var outErr *C.char
 	var handle *C.ServeHandleC
 	if err := r.withHandle(func(h *C.MeshRpcHandle) {
+		if opts.CheckRequests || opts.CheckReplies {
+			handle = C.net_rpc_serve_streaming_validated(
+				h,
+				(*C.char)(cService.ptr), cService.len,
+				C.uint64_t(hID),
+				C.uint64_t(timeoutMs),
+				checkFlag(opts.CheckRequests),
+				checkFlag(opts.CheckReplies),
+				&outErr,
+			)
+			return
+		}
 		handle = C.net_rpc_serve_streaming(
 			h,
 			(*C.char)(cService.ptr), cService.len,

@@ -169,6 +169,7 @@ try:
         RpcTransportError,
         ServeHandle,
         ServiceDescription,
+        ServiceValidator,
         service_schema_fingerprint,
     )
 except ImportError:
@@ -177,6 +178,7 @@ else:
     __all__.extend(
         [
             "ServiceDescription",
+            "ServiceValidator",
             "service_schema_fingerprint",
             "AsyncClientStreamCall",
             "AsyncDuplexCall",

@@ -60,22 +60,25 @@ pub const SCHEMA_TAG_PREFIX: &str = "nrpc-schema:";
 /// against its description and one does not match. The handler did not run.
 ///
 /// A provider only checks when it was built and registered to
-/// (`service_validation`, off by default). The status is in the
-/// application band, which applications also use, so a provider marks the
-/// reply with [`SCHEMA_VIOLATION_HEADER`] as well.
+/// (`service_validation`). The status is in the application band, which
+/// applications also use, so the reply's body begins with
+/// [`SCHEMA_VIOLATION_MARKER`] as well.
 pub const NRPC_SCHEMA_REQUEST_REJECTED: u16 = 0x8002;
 
 /// The application status a provider answers with when it checks its own
 /// replies against its description and one does not match. The handler
-/// ran; its reply was withheld. This is the provider's fault, not the
-/// caller's.
+/// ran; its reply was withheld. On a stream, the item was withheld and the
+/// stream ended. This is the provider's fault, not the caller's.
 pub const NRPC_SCHEMA_REPLY_INVALID: u16 = 0x8003;
 
-/// The response header a checking provider sets beside
-/// [`NRPC_SCHEMA_REQUEST_REJECTED`] (value `request`) and
-/// [`NRPC_SCHEMA_REPLY_INVALID`] (value `reply`), so a caller can tell a
-/// schema violation from an application's own use of the same status.
-pub const SCHEMA_VIOLATION_HEADER: &str = "net-schema-violation";
+/// How the body of a schema-violation reply begins, followed by `request`
+/// or `reply`, `": "` and the detail. Together with the status it tells a
+/// schema violation from an application's own use of that status.
+///
+/// It is in the body, not a header, for two reasons: a stream's terminal
+/// frame carries a status and a body and no headers, and the body is the
+/// part of an error every language binding hands its caller.
+pub const SCHEMA_VIOLATION_MARKER: &str = "net-schema-violation:";
 
 /// The request header a caller sets to be routed only to providers of the
 /// service on one contract version ([`ServiceSelector::Contract`]).

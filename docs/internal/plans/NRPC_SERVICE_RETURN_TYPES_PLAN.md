@@ -258,47 +258,56 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   type is one item. Announcing the call shape would be a new descriptor
   field; it is left for a follow-up.
 
-### 8. Optional runtime validation — landed in Rust; bindings deferred
+### 8. Optional runtime validation — landed
 
-- **Feature.** Core `service-validation` and SDK `validate`, both off by
-  default and outside `full`. A build that never checks does not carry the
-  validator.
-- **Dependency.** `jsonschema` 0.66 with its default features off. Those
-  defaults are what let a `$ref` be fetched over HTTP or read from a file,
-  and the schemas checked here are announced by other nodes.
 - **Four switches.** `Checks { requests, replies }` on each side. A provider
-  registers them with the service (`serve_rpc_typed_validated`,
-  `serve_rpc_validated`); a caller passes them per call
-  (`call_typed_validated`, `call_service_typed_validated`) with a
+  registers them with the service; a caller passes them per call with a
   `ServiceValidator` it compiled once.
-- **Typed error.** Every failure is a `SchemaViolation` that names the side
-  and the direction. A provider answers a bad request with status `0x8002`
-  and a broken reply of its own with `0x8003`, each marked by a
-  `net-schema-violation` header, since applications use that status band
-  too. A validating caller receives either as the same typed error.
+- **Unary and server-streaming.** On a stream the response schema describes
+  one item and every item is checked. A checking provider withholds the first
+  item that fails and every item after it, and ends the stream with the
+  reply-invalid status. A checking caller gets the violation in place of the
+  first item that fails, and the stream is cancelled there.
+- **One implementation, in the core.** `ValidatingHandler` and
+  `ValidatingStreamingHandler` (`cortex::rpc_validation`) wrap any handler and
+  work on the bodies as bytes. The response sink gained an item check
+  (`RpcResponseSink::with_item_check`) so a stream can be held to a schema.
+- **Every binding forwards to it.** TypeScript, Python, Go and C expose a
+  native `ServiceValidator` and validated serve calls. None carries a
+  validator of its own.
+- **Typed error.** A provider answers a bad request with status `0x8002` and a
+  broken reply of its own with `0x8003`. The body begins
+  `net-schema-violation:<direction>: `, since applications use that status
+  band too. The marker is in the body and not a header because a stream's
+  final frame carries no headers, and the body is the part of an error every
+  binding hands its caller.
+- **No new error kind in the bindings.** A caller's own check fails with the
+  existing codec kinds (encode for a request, decode for a reply), which is
+  what a body it cannot send or accept already raises and is not retried.
+  One helper per language reads a violation back from either form.
 - **A provider's broken reply is withheld**, never passed on as a success.
 - **Refused, not ignored:** a codec other than JSON, a check in a direction
-  with no schema, and a partly received announcement.
+  with no schema, a partly received announcement, and serving with checks a
+  service that is not described.
 - **Schemas are untrusted input.** One can only refer to itself, and its
   patterns are matched in linear time; a schema that needs more is refused
   when it is compiled.
-- **One implementation.** The provider's checks are `ValidatingHandler`, a
-  wrapper around any unary handler that works on the bodies as bytes.
+- **Dependency.** `jsonschema` 0.66 with its default features off: those are
+  what let a `$ref` be fetched over HTTP or read from a file.
+- **Where it is built in.** In Rust it is behind core `service-validation`
+  and SDK `validate`, off by default and outside `full`. The TypeScript,
+  Python and Go bindings carry it in every build, as the owner decided on
+  2026-12-18: it rides their `cortex` feature (Go: always on), so no build or
+  release feature list changed.
+- **C ABI.** Seven additive functions; `NET_RPC_ABI_VERSION` stays `0x0004`.
 - **CI.** `service-validation` joins the unit job's feature list, and
   `validate` joins the SDK's test, lint and doc lists, so the tests run.
-- **Scope: unary calls.** For a streaming service, a caller or handler checks
-  each item with the validator itself.
 
-Not done: exposing the checks in TypeScript, Python and Go.
+Not done:
 
-- The plan's rule holds: no binding carries a validator of its own, and
-  `ValidatingHandler` is what each would forward to.
-- Exposing it needs three things this phase did not take on: a new error
-  kind in each binding's error vocabulary, with its cross-language parity
-  tests; a C ABI for Go, where a function cannot depend on a build feature;
-  and a decision on whether shipped bindings turn the dependency on for
-  every user, which the release feature lists would then have to carry.
-- That last one is the owner's call.
+- Client-streaming and duplex calls. A caller or handler checks each item
+  with the validator itself.
+- A typed helper in TypeScript or Python that derives the schema from a type.
 
 ### 9. Selecting providers by contract — landed
 
@@ -389,6 +398,6 @@ Not done: exposing the checks in TypeScript, Python and Go.
 - Design decisions 1–7: agreed 2026-12-18.
 - The owner asked for all nine phases to be built on 2026-12-18.
 - Phases 1–7: landed.
-- Phase 8: landed in Rust. Exposing validation in the bindings is deferred;
-  see the phase for what it needs.
+- Phase 8: landed, in Rust and in the TypeScript, Python, Go and C
+  bindings, for unary and server-streaming calls.
 - Phase 9: landed.

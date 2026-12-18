@@ -608,7 +608,7 @@ Select on the contract when providers are written in more than one language. The
 
 ### Checking calls against a description
 
-Nothing checks a call against a description unless you ask. In Rust, with the SDK's `validate` feature, either side can opt in, and each of four checks is switched on its own:
+Nothing checks a call against a description unless you ask. Either side can opt in, and each of four checks is switched on its own:
 
 | Who | Checks | A mismatch |
 |---|---|---|
@@ -617,11 +617,12 @@ Nothing checks a call against a description unless you ask. In Rust, with the SD
 | Caller | its own requests | fails before anything is sent |
 | Caller | replies | fails instead of returning the reply |
 
-```rust
-use net_sdk::mesh_rpc::{CallOptionsTyped, Codec};
-use net_sdk::service_validation::{Checks, ServiceValidator, ValidatedCallError};
+A provider switches its checks on when it serves. The service must be described first; the checks run against that description:
 
-// Provider: check requests before the handler runs, and its replies after.
+```rust
+use net_sdk::service_validation::Checks;
+
+// Describes, serves and checks in one step. Needs the SDK's `validate` feature.
 let handle = mesh.serve_rpc_typed_validated(
     "summarize",
     Codec::Json,
@@ -631,8 +632,32 @@ let handle = mesh.serve_rpc_typed_validated(
         Ok::<_, String>(SummarizeResp { summary: summarize(&req.text) })
     },
 )?;
+```
 
-// Caller: compile what the provider announced once, then check each call.
+```typescript
+rpc.describeService('summarize', { inputSchema: REQUEST, outputSchema: REPLY });
+const handle = rpc.serve<SummarizeReq, SummarizeResp>('summarize', summarize, {
+  validate: { requests: true, replies: true },
+});
+```
+
+```python
+rpc.describe_service("summarize", input_schema=REQUEST, output_schema=REPLY)
+handle = rpc.serve(
+    "summarize", summarize, check_requests=True, check_replies=True
+)
+```
+
+```go
+handle, err := net.TypedServeWithOptions(rpc, "summarize", summarize,
+    net.ServeOptions{CheckRequests: true, CheckReplies: true})
+```
+
+A caller compiles a validator once, from what a provider announced or from a description it holds, and passes it to the calls it wants checked:
+
+```rust
+use net_sdk::service_validation::{Checks, ServiceValidator, ValidatedCallError};
+
 let announced = mesh.service_descriptor(provider_node_id, "summarize").unwrap();
 let validator = ServiceValidator::from_announced("summarize", &announced)?;
 
@@ -652,19 +677,80 @@ if let Err(ValidatedCallError::Violation(violation)) = &reply {
 }
 ```
 
-Every failure is one typed error, a `SchemaViolation`, that says which side checked and which body failed. A provider's verdict reaches a validating caller as the same error. A caller that validates nothing sees it as a server error with status `0x8002` or `0x8003` and a `net-schema-violation` header; `provider_violation` turns that into the typed error.
+```typescript
+import { schemaViolation } from '@net-mesh/core/mesh_rpc';
+
+const validator = rpc.serviceValidator(providerNodeId, 'summarize');
+try {
+  const reply = await rpc.call<SummarizeReq, SummarizeResp>(
+    providerNodeId,
+    'summarize',
+    { text: '…' },
+    { validate: { validator, replies: true } },
+  );
+} catch (err) {
+  const violation = schemaViolation(err); // { side, direction, detail } | null
+}
+```
+
+```python
+from net.mesh_rpc import schema_violation
+
+validator = rpc.service_validator(provider_node_id, "summarize")
+try:
+    reply = rpc.call(
+        provider_node_id,
+        "summarize",
+        {"text": "…"},
+        {"validate": {"validator": validator, "replies": True}},
+    )
+except RpcError as err:
+    violation = schema_violation(err)  # {"side", "direction", "detail"} or None
+```
+
+```go
+validator, err := raw.ServiceValidator(providerNodeID, "summarize")
+if err != nil {
+    return err
+}
+defer validator.Close()
+
+reply, err := net.TypedCallValidated[SummarizeReq, SummarizeResp](
+    ctx, rpc, providerNodeID, "summarize", SummarizeReq{Text: "…"},
+    net.CallValidation{Validator: validator, Replies: true},
+)
+if violation := net.SchemaViolationOf(err); violation != nil {
+    // violation.Provider, violation.Request, violation.Detail
+}
+```
+
+To build a validator from a description you hold instead, use `ServiceValidator::compile`, `compileServiceValidator`, `ServiceValidator.compile` or `net.CompileServiceValidator`.
+
+**Streams are checked item by item.** The response schema describes one item, and the same switches apply to a server-streaming call:
+
+- A provider that checks its replies withholds the first item that fails and every item after it, and ends the stream with status `0x8003`. Items before it were valid and have already gone out.
+- A caller that checks replies gets the violation in place of the first item that fails, and the stream is cancelled there. Items before it were valid and have already been yielded.
+
+In Rust the calls are `serve_rpc_streaming_typed_validated` and `call_streaming_typed_validated`. In TypeScript and Python the same `validate` options work on `serveStreaming` / `serve_streaming` and on the streaming calls. In Go, pass the options to `TypedServeStreamingWithOptions` and call `TypedCallStreamingValidated`. Client-streaming and duplex calls are not integrated; check each item with the validator yourself.
+
+**How a violation reaches you.** It says which side checked and which body failed:
+
+- **The provider's verdict** is a server error with status `0x8002` or `0x8003` whose message begins `net-schema-violation:request: ` or `net-schema-violation:reply: `. Every caller sees it, whether or not it validates anything itself.
+- **The caller's own check** fails the call with the error a body it cannot send or accept already has: a codec error, encode for a request and decode for a reply, carrying the same marker.
+- **One helper reads either back:** `ValidatedCallError::Violation` or `provider_violation` in Rust, `schemaViolation(err)` in TypeScript, `schema_violation(err)` in Python, `net.SchemaViolationOf(err)` in Go.
+
+The status alone is not a violation. An application may use `0x8002` for its own ends, so the helpers require the marked message to agree with it.
 
 What to know before switching it on:
 
-- **It is off by default, twice.** The `validate` feature is not part of `full`, so a build that never checks does not carry the validator. With the feature on, nothing is checked until a call or a service asks.
-- **JSON only.** A JSON Schema describes the JSON form of a value. A description that names another codec cannot be checked, and asking to is refused when the service is registered.
+- **Nothing is checked until a call or a service asks.** In Rust the code is also behind the SDK's `validate` feature, which is not part of `full`. The TypeScript, Python and Go bindings carry it in every build.
+- **No language has a validator of its own.** The checks are one Rust implementation; the bindings forward to it.
+- **JSON only.** A JSON Schema describes the JSON form of a value. A description that names another codec cannot be checked, and asking to is refused when the service is registered or the validator is built.
 - **A check needs a schema.** Asking to check a direction the description has no schema for is refused, not ignored.
 - **Schemas are compiled once**, when the service is registered or the validator is built.
 - **A reply that fails the provider's own check is never delivered as a success.** It is the provider's fault, and the caller is told so.
 - **Announced schemas are untrusted.** A schema can only refer to itself: a `$ref` to a URL or a file is not fetched, and the schema is refused. `pattern` is matched in linear time; a pattern that needs lookaround or a backreference is refused.
-- **Unary calls.** For a streaming service, check each item with the `ServiceValidator` yourself.
-
-TypeScript, Python and Go do not expose these checks yet. The provider-side check is one Rust wrapper around any handler, built for those bindings to forward to.
+- **A caller's validator needs the whole description.** A schema travels apart from the service's own entry, so building one from an announcement is refused until all of it has arrived.
 
 ### Generating types from a description
 

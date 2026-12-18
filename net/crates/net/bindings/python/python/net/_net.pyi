@@ -3797,18 +3797,32 @@ class MeshRpc:
         service: str,
         handler: Callable[[bytes], bytes],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> "ServeHandle":
-        """Register a unary handler callable as ``handler(req) -> bytes``."""
+        """Register a unary handler callable as ``handler(req) -> bytes``.
+
+        ``check_requests`` / ``check_replies`` check bodies against the
+        description this node declared for ``service``
+        (``describe_service``, which must come first): each request before
+        the handler runs, each reply before it is sent."""
         ...
     def serve_streaming(
         self,
         service: str,
         handler: Callable[[bytes, ResponseSinkSend], Any],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> "ServeHandle":
         """Register a server-streaming handler callable as
         ``handler(req, sink)``; emit chunks via ``sink.send(bytes)``. The
-        substrate emits the terminal frame when the handler returns."""
+        substrate emits the terminal frame when the handler returns.
+
+        ``check_requests`` / ``check_replies`` check the request and every
+        item against the description this node declared for ``service``."""
         ...
     def serve_client_stream(
         self,
@@ -3928,6 +3942,10 @@ class MeshRpc:
         Raises ``RpcError`` when the description is malformed, over a
         limit, a duplicate, or would make this node's announcement
         unsendable."""
+        ...
+    def service_validator(self, node_id: int, service: str) -> "ServiceValidator":
+        """A validator compiled from what ``node_id`` announced about its
+        ``service``. Raises when it is not announced, or not whole yet."""
         ...
     def service_descriptor(
         self, node_id: int, service: str
@@ -4095,6 +4113,35 @@ class AsyncDuplexCall:
     def call_id(self) -> int: ...
     def flow_controlled(self) -> bool: ...
 
+class ServiceValidator:
+    """A service's schemas, compiled once, ready to check JSON bodies.
+
+    Build one per service and keep it: from a description you hold
+    (``ServiceValidator.compile``) or from what a provider announced
+    (``MeshRpc.service_validator``).
+
+    A body that does not match raises ``RpcCodecError``: the message is
+    ``nrpc:codec_encode:`` (a request) or ``nrpc:codec_decode:`` (a reply)
+    followed by ``net-schema-violation:``.
+    """
+
+    @staticmethod
+    def compile(
+        service: str,
+        *,
+        input_schema: Optional[str] = None,
+        output_schema: Optional[str] = None,
+        codec: Optional[str] = None,
+    ) -> "ServiceValidator": ...
+    @property
+    def service(self) -> str: ...
+    @property
+    def checks_requests(self) -> bool: ...
+    @property
+    def checks_replies(self) -> bool: ...
+    def check_request(self, body: bytes) -> None: ...
+    def check_reply(self, body: bytes) -> None: ...
+
 class ServiceDescription:
     """What a service declares about itself, for as long as this is open.
 
@@ -4163,6 +4210,9 @@ class AsyncMeshRpc:
         service: str,
         handler: Callable[[bytes], Any],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle: ...
     async def call(
         self,
@@ -4193,6 +4243,10 @@ class AsyncMeshRpc:
         Raises ``RpcError`` when the description is malformed, over a
         limit, a duplicate, or would make this node's announcement
         unsendable."""
+        ...
+    def service_validator(self, node_id: int, service: str) -> "ServiceValidator":
+        """A validator compiled from what ``node_id`` announced about its
+        ``service``. Raises when it is not announced, or not whole yet."""
         ...
     def service_descriptor(
         self, node_id: int, service: str
@@ -4252,6 +4306,9 @@ class AsyncMeshRpc:
         service: str,
         handler: Callable[[bytes, ResponseSinkSend], Any],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle: ...
 
 # ----- T2: cortex -----

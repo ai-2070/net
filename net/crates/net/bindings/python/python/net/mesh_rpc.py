@@ -33,7 +33,8 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Optional, Sequence
+import re
+from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
 
 # Import the native types lazily so this module loads cleanly even
 # when the binding was built without the cortex feature (in which
@@ -387,6 +388,108 @@ def _decode_request_or_app_error(req_bytes: bytes) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Optional validation against a described service's schemas.
+#
+# The checks themselves are the Rust core's: ``ServiceValidator`` is a
+# native object and this module only decides when to call it. A provider
+# checks through ``serve(..., check_requests=..., check_replies=...)``; a
+# caller through ``opts={"validate": {...}}`` on a call.
+# ---------------------------------------------------------------------------
+
+_VIOLATION_MARKER = "net-schema-violation:"
+_CALLER_VIOLATION = re.compile(
+    r"nrpc:codec_(encode|decode): " + _VIOLATION_MARKER + r"(request|reply): (.*)\Z",
+    re.DOTALL,
+)
+_PROVIDER_VIOLATION = re.compile(
+    r"nrpc:server_error: status=0x(8002|8003) message="
+    + _VIOLATION_MARKER
+    + r"(request|reply): (.*)\Z",
+    re.DOTALL,
+)
+
+
+def schema_violation(err: BaseException) -> Optional[Dict[str, str]]:
+    """The schema violation ``err`` reports, or ``None`` when it is some
+    other failure: ``{"side": ..., "direction": ..., "detail": ...}``.
+
+    - ``side == "provider"``: the node serving the call answered with
+      status ``0x8002`` (it refused the request) or ``0x8003`` (its own
+      reply broke its schema and was withheld). This needs no ``validate``
+      on the call.
+    - ``side == "caller"``: this call's own ``validate`` found the
+      mismatch.
+
+    The status alone is not a violation: an application may use
+    ``0x8002`` for its own ends, so the marked body has to agree.
+    """
+    message = str(err)
+    found = _PROVIDER_VIOLATION.search(message)
+    if found is not None:
+        status, direction, detail = found.groups()
+        expected = "8002" if direction == "request" else "8003"
+        if status != expected:
+            return None
+        return {"side": "provider", "direction": direction, "detail": detail}
+    found = _CALLER_VIOLATION.search(message)
+    if found is not None:
+        kind, direction, detail = found.groups()
+        expected = "encode" if direction == "request" else "decode"
+        if kind != expected:
+            return None
+        return {"side": "caller", "direction": direction, "detail": detail}
+    return None
+
+
+def _no_check(_body: bytes) -> None:
+    return None
+
+
+def _serve_checks(check_requests: bool, check_replies: bool) -> Dict[str, bool]:
+    """The keyword arguments the native ``serve`` takes for the checks. Empty
+    when none is asked for, so a binding or a test double that predates
+    them is called exactly as before."""
+    if not (check_requests or check_replies):
+        return {}
+    return {"check_requests": check_requests, "check_replies": check_replies}
+
+
+def _call_checks(
+    opts: Optional[dict],
+) -> Tuple[Optional[dict], Callable[[bytes], None], Callable[[bytes], None]]:
+    """Split ``validate`` off a call's options: the options the native
+    call takes, the request check and the reply check.
+
+    ``opts["validate"]`` is ``{"validator": ServiceValidator, "requests":
+    bool, "replies": bool}``; each direction is switched on its own. A
+    check asked for in a direction the validator has no schema for is
+    refused here, before anything is sent: passing every body would be the
+    opposite of what was asked for.
+    """
+    if not opts or "validate" not in opts:
+        return opts, _no_check, _no_check
+    raw_opts = {k: v for k, v in opts.items() if k != "validate"}
+    validation = opts["validate"]
+    validator = validation["validator"]
+    requests = bool(validation.get("requests", False))
+    replies = bool(validation.get("replies", False))
+    for wanted, held, direction in (
+        (requests, validator.checks_requests, "request"),
+        (replies, validator.checks_replies, "reply"),
+    ):
+        if wanted and not held:
+            raise RpcError(
+                f"validate failed: `{validator.service}` declares no "
+                f"{direction} schema to check against"
+            )
+    return (
+        raw_opts or None,
+        validator.check_request if requests else _no_check,
+        validator.check_reply if replies else _no_check,
+    )
+
+
+# ---------------------------------------------------------------------------
 # TypedRpcStream — typed wrapper around the raw RpcStream iterator.
 #
 # Yields decoded Python objects; raises RpcCodecError on a chunk
@@ -401,9 +504,14 @@ class TypedRpcStream:
     malformed chunk (and closes the underlying stream).
     """
 
-    def __init__(self, raw: _RawRpcStream) -> None:
+    def __init__(
+        self, raw: _RawRpcStream, check: Callable[[bytes], None] = _no_check
+    ) -> None:
         self._raw = raw
         self._done = False
+        # The call's reply check (``validate["replies"]``), run on each
+        # item before it is decoded.
+        self._check = check
 
     def __iter__(self) -> Iterator[Any]:
         return self
@@ -417,6 +525,10 @@ class TypedRpcStream:
             self._done = True
             raise
         try:
+            # An item that breaks the declared schema ends the stream the
+            # way one that cannot be decoded does: it is raised in the
+            # item's place, and the stream is closed.
+            self._check(chunk)
             return _json_decode(chunk)
         except RpcCodecError:
             self._done = True
@@ -871,10 +983,23 @@ class TypedMeshRpc:
         self,
         service: str,
         handler: Callable[[Any], Any],
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle:
         """Register a typed handler. ``handler`` receives a
         decoded request and returns a response (which gets JSON-
         encoded back to the wire).
+
+        ``check_requests`` / ``check_replies`` check bodies against the
+        description this node declared for ``service``
+        (:meth:`describe_service`, which must come first): each request
+        before the handler runs, each reply before it is sent. A request
+        that fails is answered with status ``0x8002`` and the handler does
+        not run; a reply that fails is withheld and answered with
+        ``0x8003``. Raises, registering nothing, when the service is not
+        described, its description names a codec other than JSON, or it
+        has no schema for a direction asked for.
 
         Decode failures on the request surface to the caller as a
         canonical typed-bad-request: status
@@ -894,7 +1019,9 @@ class TypedMeshRpc:
             resp = handler(req)
             return _json_encode(resp)
 
-        return self._raw.serve(service, _wrapped)
+        return self._raw.serve(
+            service, _wrapped, **_serve_checks(check_requests, check_replies)
+        )
 
     # ---- call ---------------------------------------------------------------
 
@@ -909,7 +1036,10 @@ class TypedMeshRpc:
         response; raises an ``RpcError`` subclass on failure.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         resp_bytes = self._raw.call(target_node_id, service, req_bytes, opts)
+        check_reply(resp_bytes)
         return _json_decode(resp_bytes)
 
     def call_service(
@@ -920,7 +1050,10 @@ class TypedMeshRpc:
     ) -> Any:
         """Service-discovery typed call."""
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         resp_bytes = self._raw.call_service(service, req_bytes, opts)
+        check_reply(resp_bytes)
         return _json_decode(resp_bytes)
 
     def call_streaming(
@@ -935,8 +1068,10 @@ class TypedMeshRpc:
         EOF (StopIteration) or a terminal error.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         raw = self._raw.call_streaming(target_node_id, service, req_bytes, opts)
-        return TypedRpcStream(raw)
+        return TypedRpcStream(raw, check_reply)
 
     def call_service_streaming(
         self,
@@ -952,12 +1087,27 @@ class TypedMeshRpc:
         tool invocations.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         raw = self._raw.call_service_streaming(service, req_bytes, opts)
-        return TypedRpcStream(raw)
+        return TypedRpcStream(raw, check_reply)
 
     def find_service_nodes(self, service: str) -> list[int]:
         """All node ids advertising ``nrpc:<service>``."""
         return list(self._raw.find_service_nodes(service))
+
+    def service_validator(self, node_id: int, service: str) -> Any:
+        """A :class:`net.ServiceValidator` compiled from what ``node_id``
+        announced about its ``service``, to pass as
+        ``opts["validate"]["validator"]`` on calls to it. Compile it once
+        and keep it.
+
+        Raises when that node is not known to announce the service, or
+        when what is held of its description is not whole yet: checking
+        against half a description would pass bodies the whole one
+        rejects.
+        """
+        return self._raw.service_validator(node_id, service)
 
     def describe_service(
         self,
@@ -1116,6 +1266,9 @@ class TypedMeshRpc:
         self,
         service: str,
         handler: Callable[[Any, "TypedResponseSink"], None],
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle:
         """Register a typed server-streaming handler. ``handler``
         signature is ``(req: Any, sink: TypedResponseSink) -> None``:
@@ -1129,6 +1282,13 @@ class TypedMeshRpc:
 
         Raise ``RpcAppError(code, body)`` to surface a typed
         Application status.
+
+        ``check_requests`` / ``check_replies`` check the request and
+        every item against the description this node declared for
+        ``service``, as on :meth:`serve`. The response schema describes
+        one item: the first item that fails is withheld with every item
+        after it (``sink.send`` reports ``False``), and the stream ends
+        with status ``0x8003``.
         """
 
         def _wrapped(raw_req: bytes, raw_sink: Any) -> None:
@@ -1136,7 +1296,9 @@ class TypedMeshRpc:
             typed_sink = TypedResponseSink(raw_sink)
             handler(req, typed_sink)
 
-        return self._raw.serve_streaming(service, _wrapped)
+        return self._raw.serve_streaming(
+            service, _wrapped, **_serve_checks(check_requests, check_replies)
+        )
 
     # ---- observer + metrics (S2-C3) -----------------------------------------
 
@@ -1429,6 +1591,9 @@ class AsyncTypedMeshRpc:
         self,
         service: str,
         handler: Callable[[Any], Any],
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle:
         """Register a typed handler. Accepts EITHER a sync
         ``def handler(req) -> resp`` OR an
@@ -1442,8 +1607,12 @@ class AsyncTypedMeshRpc:
         ``{"error": "invalid_request", "detail": ...}`` — same
         canonical-bad-request contract as :meth:`TypedMeshRpc.serve`.
 
+        ``check_requests`` / ``check_replies`` work as on
+        :meth:`TypedMeshRpc.serve`.
+
         Sync equivalent: :meth:`TypedMeshRpc.serve`.
         """
+        checks = _serve_checks(check_requests, check_replies)
         if inspect.iscoroutinefunction(handler):
 
             async def _wrapped(req_bytes: bytes) -> bytes:
@@ -1451,19 +1620,22 @@ class AsyncTypedMeshRpc:
                 resp = await handler(req)
                 return _json_encode(resp)
 
-            return self._raw.serve(service, _wrapped)
+            return self._raw.serve(service, _wrapped, **checks)
 
         def _wrapped_sync(req_bytes: bytes) -> bytes:
             req = _decode_request_or_app_error(req_bytes)
             resp = handler(req)
             return _json_encode(resp)
 
-        return self._raw.serve(service, _wrapped_sync)
+        return self._raw.serve(service, _wrapped_sync, **checks)
 
     def serve_streaming(
         self,
         service: str,
         handler: Callable[[Any, "TypedResponseSink"], Any],
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle:
         """Register a typed server-streaming handler. Accepts EITHER
         a sync ``def handler(req, sink) -> None`` OR an
@@ -1475,8 +1647,12 @@ class AsyncTypedMeshRpc:
         ``RpcAppError(code, body)`` to surface a typed Application
         status.
 
+        ``check_requests`` / ``check_replies`` work as on
+        :meth:`TypedMeshRpc.serve_streaming`.
+
         Sync equivalent: :meth:`TypedMeshRpc.serve_streaming`.
         """
+        checks = _serve_checks(check_requests, check_replies)
         if inspect.iscoroutinefunction(handler):
 
             async def _wrapped_async(raw_req: bytes, raw_sink: Any) -> None:
@@ -1484,14 +1660,14 @@ class AsyncTypedMeshRpc:
                 typed_sink = TypedResponseSink(raw_sink)
                 await handler(req, typed_sink)
 
-            return self._raw.serve_streaming(service, _wrapped_async)
+            return self._raw.serve_streaming(service, _wrapped_async, **checks)
 
         def _wrapped_sync(raw_req: bytes, raw_sink: Any) -> None:
             req = _json_decode(raw_req)
             typed_sink = TypedResponseSink(raw_sink)
             handler(req, typed_sink)
 
-        return self._raw.serve_streaming(service, _wrapped_sync)
+        return self._raw.serve_streaming(service, _wrapped_sync, **checks)
 
     # ---- call ---------------------------------------------------------------
 
@@ -1509,7 +1685,10 @@ class AsyncTypedMeshRpc:
         Sync equivalent: :meth:`TypedMeshRpc.call`.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         resp_bytes = await self._raw.call(target_node_id, service, req_bytes, opts)
+        check_reply(resp_bytes)
         return _json_decode(resp_bytes)
 
     async def call_service(
@@ -1524,7 +1703,10 @@ class AsyncTypedMeshRpc:
         Sync equivalent: :meth:`TypedMeshRpc.call_service`.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         resp_bytes = await self._raw.call_service(service, req_bytes, opts)
+        check_reply(resp_bytes)
         return _json_decode(resp_bytes)
 
     def find_service_nodes(self, service: str) -> list[int]:
@@ -1533,6 +1715,19 @@ class AsyncTypedMeshRpc:
         :meth:`TypedMeshRpc.find_service_nodes`.
         """
         return self._raw.find_service_nodes(service)
+
+    def service_validator(self, node_id: int, service: str) -> Any:
+        """A :class:`net.ServiceValidator` compiled from what ``node_id``
+        announced about its ``service``, to pass as
+        ``opts["validate"]["validator"]`` on calls to it. Compile it once
+        and keep it.
+
+        Raises when that node is not known to announce the service, or
+        when what is held of its description is not whole yet: checking
+        against half a description would pass bodies the whole one
+        rejects.
+        """
+        return self._raw.service_validator(node_id, service)
 
     def describe_service(
         self,
@@ -1649,10 +1844,12 @@ class AsyncTypedMeshRpc:
         Sync equivalent: :meth:`TypedMeshRpc.call_streaming`.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         raw_stream = await self._raw.call_streaming(
             target_node_id, service, req_bytes, opts
         )
-        return AsyncTypedRpcStream(raw_stream)
+        return AsyncTypedRpcStream(raw_stream, check_reply)
 
     async def call_service_streaming(
         self,
@@ -1671,8 +1868,10 @@ class AsyncTypedMeshRpc:
         Sync equivalent: :meth:`TypedMeshRpc.call_service_streaming`.
         """
         req_bytes = _json_encode(request)
+        opts, check_request, check_reply = _call_checks(opts)
+        check_request(req_bytes)
         raw_stream = await self._raw.call_service_streaming(service, req_bytes, opts)
-        return AsyncTypedRpcStream(raw_stream)
+        return AsyncTypedRpcStream(raw_stream, check_reply)
 
 
 class AsyncTypedRpcStream:
@@ -1684,9 +1883,12 @@ class AsyncTypedRpcStream:
     Sync equivalent: :class:`TypedRpcStream`.
     """
 
-    def __init__(self, raw: Any) -> None:
+    def __init__(
+        self, raw: Any, check: Callable[[bytes], None] = _no_check
+    ) -> None:
         self._raw = raw
         self._done = False
+        self._check = check
 
     def __aiter__(self) -> "AsyncTypedRpcStream":
         return self
@@ -1700,6 +1902,7 @@ class AsyncTypedRpcStream:
             self._done = True
             raise
         try:
+            self._check(chunk)
             return _json_decode(chunk)
         except RpcCodecError:
             self._done = True
@@ -2269,6 +2472,7 @@ __all__ = [
     "HedgePolicy",
     "RetryPolicy",
     "TypedMeshRpc",
+    "schema_violation",
     "TypedRpcStream",
     "classify_error",
     "default_breaker_failure",
