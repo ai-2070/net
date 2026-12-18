@@ -1826,7 +1826,9 @@ type ServeOptions struct {
 	// Honored by Serve and ServeStreaming. Registration fails, leaving
 	// nothing registered, when the service is not described, its
 	// description names a codec other than JSON, or it has no request
-	// schema.
+	// schema. ServeClientStream and ServeDuplex do not check bodies:
+	// they refuse CheckRequests and CheckReplies with
+	// ErrChecksNotSupported instead of ignoring them.
 	CheckRequests bool
 	// CheckReplies checks each reply against the same description
 	// before it is sent. A reply that fails is withheld and answered
@@ -1835,6 +1837,22 @@ type ServeOptions struct {
 	// withheld with every item after it, and the stream ends with
 	// 0x8003.
 	CheckReplies bool
+}
+
+// ErrChecksNotSupported is returned when ServeOptions.CheckRequests or
+// CheckReplies is set on a call shape that does not check bodies against
+// a schema: ServeClientStream and ServeDuplex. A registration that took
+// the flags and checked nothing would look validated to whoever wrote it.
+var ErrChecksNotSupported = errors.New(
+	"net: CheckRequests / CheckReplies are not supported on this call shape; " +
+		"clear them, and check each item with a ServiceValidator")
+
+// refuseChecks reports ErrChecksNotSupported when `opts` asks for a check.
+func refuseChecks(opts ServeOptions, shape string) error {
+	if opts.CheckRequests || opts.CheckReplies {
+		return fmt.Errorf("%s: %w", shape, ErrChecksNotSupported)
+	}
+	return nil
 }
 
 // checkFlag is a bool as the C int the validated serve calls take.
@@ -3126,6 +3144,9 @@ func (r *MeshRpc) ServeClientStreamWithOptions(service string, handler ClientStr
 	if handler == nil {
 		return nil, errors.New("net.ServeClientStream: handler must be non-nil")
 	}
+	if err := refuseChecks(opts, "net.ServeClientStream"); err != nil {
+		return nil, err
+	}
 	registerClientStreamingDispatcher()
 	hID := uint64(C.net_rpc_reserve_handler_id())
 	handlerRegistry.Store(hID, handler)
@@ -3169,6 +3190,9 @@ func (r *MeshRpc) ServeDuplex(service string, handler DuplexHandler) (*ServeHand
 func (r *MeshRpc) ServeDuplexWithOptions(service string, handler DuplexHandler, opts ServeOptions) (*ServeHandle, error) {
 	if handler == nil {
 		return nil, errors.New("net.ServeDuplex: handler must be non-nil")
+	}
+	if err := refuseChecks(opts, "net.ServeDuplex"); err != nil {
+		return nil, err
 	}
 	registerDuplexDispatcher()
 	hID := uint64(C.net_rpc_reserve_handler_id())

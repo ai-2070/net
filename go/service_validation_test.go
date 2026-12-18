@@ -155,6 +155,43 @@ func TestServiceValidation_AProviderRefusesChecksItCannotRun(t *testing.T) {
 	serving.Close()
 }
 
+// The check flags are honored or refused on every serve call that takes
+// ServeOptions. Client-streaming and duplex handlers are not checked, so
+// asking is an error and registers nothing: a registration that took the
+// flags and checked nothing would look validated to whoever wrote it.
+func TestServiceValidation_ServeShapesThatCannotCheckRefuseTheFlags(t *testing.T) {
+	_, _, _, providerRpc := typedRpcPair(t)
+	raw := providerRpc.Raw()
+	clientStream := func(_ *RequestStreamRecv) ([]byte, error) { return nil, nil }
+	duplex := func(_ *RequestStreamRecv, _ *ResponseSinkSend) error { return nil }
+
+	for _, opts := range []ServeOptions{
+		{CheckRequests: true},
+		{CheckReplies: true},
+		{CheckRequests: true, CheckReplies: true},
+	} {
+		if _, err := raw.ServeClientStreamWithOptions("upload", clientStream, opts); !errors.Is(err, ErrChecksNotSupported) {
+			t.Fatalf("ServeClientStream %+v: err = %v, want ErrChecksNotSupported", opts, err)
+		}
+		if _, err := raw.ServeDuplexWithOptions("chat", duplex, opts); !errors.Is(err, ErrChecksNotSupported) {
+			t.Fatalf("ServeDuplex %+v: err = %v, want ErrChecksNotSupported", opts, err)
+		}
+	}
+
+	// Nothing was registered by the refusals, and without the flags both
+	// shapes serve as before.
+	upload, err := raw.ServeClientStreamWithOptions("upload", clientStream, ServeOptions{})
+	if err != nil {
+		t.Fatalf("ServeClientStream without checks: %v", err)
+	}
+	upload.Close()
+	chat, err := raw.ServeDuplexWithOptions("chat", duplex, ServeOptions{})
+	if err != nil {
+		t.Fatalf("ServeDuplex without checks: %v", err)
+	}
+	chat.Close()
+}
+
 func TestServiceValidationLive_ACallerChecksItsRequestAndTheReply(t *testing.T) {
 	_, provider, callerRpc, providerRpc := typedRpcPair(t)
 	ctx := context.Background()
