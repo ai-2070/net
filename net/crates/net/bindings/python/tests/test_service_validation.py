@@ -210,7 +210,9 @@ def test_a_validator_is_built_from_a_description_and_refuses_what_it_cannot_chec
     ):
         validator.check_reply(b'{"digest":"d"}')
     # Not JSON matches no schema.
-    with pytest.raises(RpcCodecError, match="net-schema-violation:reply: not JSON"):
+    with pytest.raises(
+        RpcCodecError, match="net-schema-violation:reply: the reply is not JSON"
+    ):
         validator.check_reply(b"not json")
 
     # Only JSON bodies can be checked.

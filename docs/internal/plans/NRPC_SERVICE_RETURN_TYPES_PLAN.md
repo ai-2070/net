@@ -297,6 +297,9 @@ Risks section anticipated: the schemas do not ride the service's own entry.
   what a body it cannot send or accept already raises and is not retried.
   One helper per language reads a violation back from either form.
 - **A provider's broken reply is withheld**, never passed on as a success.
+  What is said about it names the schema rule that failed and quotes nothing
+  from the reply. An earlier version sent the validator's message, which
+  quotes the failing value: up to 256 bytes of the text the check held back.
 - **Checks do not change what a call can carry.** The bytes checked are the
   bytes sent, and a reply is decoded from the bytes that were checked, so an
   integer beyond 64 bits survives a validated call as it does a plain one.

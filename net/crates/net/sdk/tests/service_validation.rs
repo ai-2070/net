@@ -188,7 +188,13 @@ async fn a_providers_own_broken_reply_is_withheld() {
         (reported.side, reported.direction),
         (Side::Provider, Direction::Reply)
     );
-    assert!(reported.detail.contains("summary"), "{reported}");
+    // The verdict names the schema rule that failed and nothing from the
+    // reply the provider withheld.
+    assert_eq!(reported.detail, "the reply does not satisfy `/required`");
+    let RpcError::ServerError { message, .. } = &withheld else {
+        unreachable!()
+    };
+    assert!(!message.contains("not what was declared"), "{message}");
 
     // Requests are not checked here: one the schema rejects reaches the
     // handler, whose reply still has to match.
@@ -665,7 +671,7 @@ async fn a_provider_withholds_a_stream_item_its_schema_rejects() {
         (reported.side, reported.direction),
         (Side::Provider, Direction::Reply)
     );
-    assert!(reported.detail.contains("seq"), "{reported}");
+    assert_eq!(reported.detail, "the reply does not satisfy `/required`");
     // The handler was told: its sink refused the item, and it stopped.
     assert_eq!(produced.queued.load(Ordering::SeqCst), 2);
     assert!(produced.stopped.load(Ordering::SeqCst));

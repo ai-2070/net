@@ -154,8 +154,16 @@ pub struct SchemaViolation {
     pub side: Side,
     /// Which body failed.
     pub direction: Direction,
-    /// What did not match, and where in the body.
+    /// What did not match, and where in the body. From a check run on this
+    /// node it quotes the value that failed, so it is as sensitive as the
+    /// body; see [`Self::rule`] for the part that is not.
     pub detail: String,
+    /// The schema rule that failed, as a JSON pointer into the schema
+    /// (`/properties/summary/type`). It names nothing from the body: only
+    /// keywords and the property names the schema itself declares. Empty
+    /// when the body was not JSON at all, and on a violation read back
+    /// from a provider's reply, whose `detail` is already only this.
+    pub rule: String,
 }
 
 impl SchemaViolation {
@@ -167,13 +175,23 @@ impl SchemaViolation {
         }
     }
 
-    /// The body a provider answers with for this violation: the marker,
-    /// the direction, and the detail.
+    /// The text this violation is reported with outside this node: the
+    /// marker, the direction, and what failed.
+    ///
+    /// For a **request** that is the full detail. It quotes the request,
+    /// and the only reader is the caller that sent it.
+    ///
+    /// For a **reply** it is the schema rule alone, never the detail. A
+    /// reply that fails its check is withheld, and a message that quoted
+    /// the failing value would hand the caller the very text the check
+    /// held back, 256 bytes at a time.
     pub fn to_reply_body(&self) -> String {
-        format!(
-            "{SCHEMA_VIOLATION_MARKER}{}: {}",
-            self.direction, self.detail
-        )
+        let what = match self.direction {
+            Direction::Request => self.detail.clone(),
+            Direction::Reply if self.rule.is_empty() => "the reply is not JSON".to_owned(),
+            Direction::Reply => format!("the reply does not satisfy `{}`", self.rule),
+        };
+        format!("{SCHEMA_VIOLATION_MARKER}{}: {what}", self.direction)
     }
 
     /// The violation a provider reported, from the status and body of its
@@ -189,6 +207,7 @@ impl SchemaViolation {
             side: Side::Provider,
             direction,
             detail: detail.to_owned(),
+            rule: String::new(),
         };
         (violation.status() == status).then_some(violation)
     }
@@ -391,7 +410,8 @@ impl ServiceValidator {
                 } else {
                     place
                 };
-                Err(self.violation(side, direction, format!("{error} (at {place})")))
+                let rule = error.schema_path().to_string();
+                Err(self.violation(side, direction, format!("{error} (at {place})"), rule))
             }
         }
     }
@@ -406,11 +426,19 @@ impl ServiceValidator {
     ) -> Result<(), SchemaViolation> {
         match serde_json::from_slice::<Value>(body) {
             Ok(value) => self.check(side, direction, &value),
-            Err(error) => Err(self.violation(side, direction, format!("not JSON: {error}"))),
+            Err(error) => {
+                Err(self.violation(side, direction, format!("not JSON: {error}"), String::new()))
+            }
         }
     }
 
-    fn violation(&self, side: Side, direction: Direction, mut detail: String) -> SchemaViolation {
+    fn violation(
+        &self,
+        side: Side,
+        direction: Direction,
+        mut detail: String,
+        rule: String,
+    ) -> SchemaViolation {
         if detail.len() > MAX_DETAIL_LEN {
             let mut end = MAX_DETAIL_LEN;
             while !detail.is_char_boundary(end) {
@@ -424,6 +452,7 @@ impl ServiceValidator {
             side,
             direction,
             detail,
+            rule,
         }
     }
 }
@@ -652,16 +681,38 @@ mod tests {
             .check_reply(Side::Provider, &json(r#"{"digest":"x"}"#))
             .unwrap_err();
         assert_eq!(sent.status(), NRPC_SCHEMA_REPLY_INVALID);
+        assert_eq!(sent.rule, "/required");
         let body = sent.to_reply_body();
-        assert!(body.starts_with("net-schema-violation:reply: "), "{body}");
         assert_eq!(
-            SchemaViolation::from_provider_reply("summarize", sent.status(), &body),
-            Some(sent.clone())
+            body,
+            "net-schema-violation:reply: the reply does not satisfy `/required`"
+        );
+        let read = SchemaViolation::from_provider_reply("summarize", sent.status(), &body)
+            .expect("status and marker agree");
+        assert_eq!(
+            (read.side, read.direction),
+            (Side::Provider, Direction::Reply)
+        );
+        assert_eq!(read.detail, "the reply does not satisfy `/required`");
+
+        // A request's verdict carries the detail: it quotes the request,
+        // and its only reader is the caller that sent it.
+        let refused = validator
+            .check_request(Side::Provider, &json(r#"{"text":7}"#))
+            .unwrap_err();
+        assert_eq!(refused.status(), NRPC_SCHEMA_REQUEST_REJECTED);
+        let body = refused.to_reply_body();
+        assert!(
+            body.starts_with("net-schema-violation:request: 7 is not"),
+            "{body}"
         );
 
         let read = |status, body: &str| SchemaViolation::from_provider_reply("svc", status, body);
-        assert_eq!(read(NRPC_SCHEMA_REQUEST_REJECTED, &body), None);
-        assert_eq!(read(0x9000, &body), None);
+        assert_eq!(
+            read(NRPC_SCHEMA_REQUEST_REJECTED, &sent.to_reply_body()),
+            None
+        );
+        assert_eq!(read(0x9000, &sent.to_reply_body()), None);
         assert_eq!(
             read(NRPC_SCHEMA_REPLY_INVALID, "an application's own"),
             None
@@ -670,6 +721,57 @@ mod tests {
             read(NRPC_SCHEMA_REPLY_INVALID, "net-schema-violation:both: x"),
             None
         );
+    }
+
+    /// A reply that fails its check is withheld, and what is said about it
+    /// outside this node names the schema rule and nothing from the reply:
+    /// not the value that failed, not a key the reply added, not where in
+    /// the reply it was. The local detail still has all of that.
+    ///
+    /// Inverse: put `self.detail` in `to_reply_body` for a reply — the
+    /// secret is in the body the caller receives.
+    #[test]
+    fn what_is_said_about_a_withheld_reply_quotes_none_of_it() {
+        let schema = r#"{"type":"object","properties":{"summary":{"type":"string","maxLength":8}},"additionalProperties":false}"#;
+        let validator = ServiceValidator::compile(
+            "summarize",
+            &ServiceDescriptor::new().with_output_schema(schema),
+        )
+        .unwrap();
+        const SECRET: &str = "s3cr3t-token-do-not-leak";
+
+        for reply in [
+            // The value itself fails.
+            format!(r#"{{"summary":"{SECRET}"}}"#),
+            // The wrong type.
+            format!(r#"{{"summary":["{SECRET}"]}}"#),
+            // A key the schema does not allow, whose name is the secret.
+            format!(r#"{{"{SECRET}":1}}"#),
+            // Not JSON at all.
+            format!("{SECRET} not json"),
+        ] {
+            let violation = validator
+                .check_json(Side::Provider, Direction::Reply, reply.as_bytes())
+                .unwrap_err();
+            let said = violation.to_reply_body();
+            assert!(!said.contains(SECRET), "{reply} leaked into {said:?}");
+            assert!(!violation.rule.contains(SECRET), "{:?}", violation.rule);
+            assert!(
+                said.starts_with("net-schema-violation:reply: the reply "),
+                "{said}"
+            );
+        }
+
+        // Locally the detail is whole: it is this node's own data.
+        let violation = validator
+            .check_json(
+                Side::Provider,
+                Direction::Reply,
+                format!(r#"{{"summary":"{SECRET}"}}"#).as_bytes(),
+            )
+            .unwrap_err();
+        assert!(violation.detail.contains(SECRET), "{}", violation.detail);
+        assert_eq!(violation.rule, "/properties/summary/maxLength");
     }
 
     #[test]

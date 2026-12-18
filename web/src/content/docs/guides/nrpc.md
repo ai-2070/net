@@ -749,6 +749,7 @@ What to know before switching it on:
 - **A check needs a schema.** Asking to check a direction the description has no schema for is refused, not ignored.
 - **Schemas are compiled once**, when the service is registered or the validator is built.
 - **A reply that fails the provider's own check is never delivered as a success.** It is the provider's fault, and the caller is told so.
+- **Nothing of a withheld reply is quoted.** The verdict on a reply names the schema rule that failed (`the reply does not satisfy `/properties/summary/type``) and nothing from the reply itself: not the value, not a key it added. A verdict on a request does quote the request, whose only reader is the caller that sent it.
 - **Announced schemas are untrusted.** A schema can only refer to itself: a `$ref` to a URL or a file is not fetched, and the schema is refused. `pattern` is matched in linear time; a pattern that needs lookaround or a backreference is refused.
 - **A caller's validator needs the whole description.** A schema travels apart from the service's own entry, so building one from an announcement is refused until all of it has arrived.
 

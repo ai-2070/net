@@ -248,7 +248,7 @@ describe('a caller that checks calls against a description', () => {
     )
     // Not JSON matches no schema.
     expect(() => validator.checkReply(Buffer.from('not json'))).toThrow(
-      /net-schema-violation:reply: not JSON/,
+      /net-schema-violation:reply: the reply is not JSON/,
     )
 
     // Only JSON bodies can be checked.
