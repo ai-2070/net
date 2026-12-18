@@ -22,7 +22,7 @@ import {
 } from "@/components/athena/AthenaSections";
 
 export const metadata: Metadata = pageMeta({
-  title: "Athena Agents — a home for your AI agents",
+  title: "Athena Agents: open-source desktop app for AI agent teams",
   description:
     "Build teams of AI agents, give each one a job, a model and the tools it needs, and watch them work together on a live map. Runs on your own computer, with no account and no login.",
   path: "/athena-agents",

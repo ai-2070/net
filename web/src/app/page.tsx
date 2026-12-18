@@ -7,7 +7,7 @@ import { getHomeReleases } from "@/lib/repo-info";
 import { jsonLd, pageMeta, SITE_NAME } from "@/lib/page-meta";
 
 export const metadata: Metadata = pageMeta({
-  title: "NET — Network Event Transport. A latency-first encrypted mesh.",
+  title: "NET Mesh: encrypted P2P mesh network for AI agents and apps",
   description:
     "NET is a latency-first encrypted mesh where every device is an equal node. Nanosecond scheduling, zero-copy forwarding, capability-based routing. Open source.",
   path: "/",
