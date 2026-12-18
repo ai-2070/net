@@ -133,6 +133,67 @@ let reply: InferenceReply =
 
 This is the "route this call to a node with these capabilities" primitive — no sidecar, no separate service-discovery layer, no second auth step. Predicate grammar is in `capabilities.md`.
 
+## Describing a service — schemas, codec, contract
+
+A served service announces only its name (`nrpc:<service>`). A peer that discovers it does not learn what it takes or returns unless the provider **describes** it. A description has four optional fields: the JSON Schema of the request, the JSON Schema of the response (of one item, for a streaming service), the codec, and a contract version the provider chooses.
+
+```rust
+use net_sdk::mesh_rpc::Codec;
+use net_sdk::service_descriptor::service_descriptor_for;
+
+// Schemas derived from the handler's types (needs the SDK's `tool` feature
+// and `schemars::JsonSchema` on both). Dropping the handle withdraws both.
+let handle = mesh.serve_rpc_typed_described(
+    "summarize",
+    Codec::Json,
+    service_descriptor_for::<SummarizeReq, SummarizeResp>().with_contract("2"),
+    |req: SummarizeReq| async move { Ok::<_, String>(summarize(req)) },
+)?;
+
+// Any peer, from its own capability index — no call to the provider.
+let announced = mesh.service_descriptor(provider_node_id, "summarize");
+let providers = mesh.service_descriptors("summarize");
+let services = mesh.node_services(provider_node_id);
+```
+
+| | Declare | Read | Fingerprint |
+|---|---|---|---|
+| Rust | `describe_service`, `serve_rpc_*_described` | `service_descriptor`, `service_descriptors`, `node_services` | `ServiceDescriptor::fingerprint` |
+| TypeScript | `rpc.describeService(service, { outputSchema, contract })` | `serviceDescriptor`, `serviceDescriptors`, `nodeServices` | `serviceSchemaFingerprint` |
+| Python | `rpc.describe_service(service, output_schema=..., contract=...)` | `service_descriptor`, `service_descriptors`, `node_services` | `service_schema_fingerprint` |
+| Go | `raw.DescribeService(service, net.ServiceDescriptor{...})` | `ServiceDescriptor`, `ServiceDescriptors`, `NodeServices` | `net.ServiceSchemaFingerprint` |
+| C | `net_rpc_describe_service` (JSON in) | `net_rpc_service_descriptor`, `net_rpc_service_descriptors`, `net_rpc_node_services` (JSON out) | `net_rpc_service_schema_fingerprint` |
+
+Outside Rust the schema is passed as JSON Schema text. Describing and serving are independent: a description is announced while its service is served **and** the description handle is open, and closing the handle leaves the service running by name.
+
+Rules worth knowing before relying on one:
+
+- **It is the provider's claim.** The mesh checks a description's shape and limits, never that a request or reply matches the schema.
+- **Limits:** a schema is at most 64 KiB and must be a JSON object or boolean; a contract is 1–64 of `a-z0-9._-`; a codec is 1–32 of `a-z0-9._+-`. Over a limit, or over the node's announcement budget, the declare call fails and nothing is announced.
+- **Fingerprint:** 32 hex digits over the codec and both schemas, insensitive to whitespace and key order; the contract is not part of it. Schemas derived in different languages differ, so across languages compare the **contract**.
+- **Arrival:** a schema travels apart from the service's own entry, so a reader can briefly see the fingerprint without the schema. `fingerprint_matches()` (Rust) or the `whole` field (elsewhere) says whether what is held is complete.
+- **Private services are not described.** Only a publicly served service announces a description.
+- **Old peers** still see and call the service by name.
+
+**Selecting providers by contract.** A service-name call can be routed only to providers on one contract version (or with one schema fingerprint): an **exact** match on what a provider announced, set as a request header beside `net-where`. Rust: `CallOptionsTyped::default().with_contract("2")?` / `.with_schema_fingerprint(fp)?` (`CallOptionsExt`), and `mesh.find_service_nodes_matching(service, &[ServiceSelector::contract("2")?])` for the lookup alone. TypeScript: `requestHeaders: [contractHeader('2')]` or `schemaFingerprintHeader(fp)` from `@net-mesh/sdk`. Python: `{"request_headers": [contract_header("2")]}` or `schema_fingerprint_header(fp)` from `net_sdk`. Go typed calls take no request headers. The header names are `net-service-contract` / `net-service-schema`. A call naming nothing routes as before; an undescribed provider is on no contract; when providers exist and none matches, the call fails `NoRoute` with a reason starting `no provider matches the selector` (`SELECTOR_MISMATCH_REASON`), distinct from `no nodes advertise`. Across languages select on the contract, not the fingerprint.
+
+**Optional runtime validation.** Nothing checks a call against a description unless asked. Four independent checks: a provider may check requests and its own replies, a caller may check its own requests and the replies it gets. The validator is one Rust implementation; every binding forwards to it.
+
+| | Provider (service must be described first) | Caller | Read a violation |
+|---|---|---|---|
+| Rust (feature `validate`, not in `full`) | `serve_rpc_typed_validated(service, codec, descriptor, Checks::BOTH, handler)`, `serve_rpc_streaming_typed_validated` | `call_typed_validated(.., &validator, checks)`, `call_streaming_typed_validated(.., Arc<validator>, checks)` and the `call_service_*` forms | `ValidatedCallError::Violation`, `provider_violation(service, &err)` |
+| TypeScript | `rpc.serve(service, handler, { validate: { requests, replies } })`, same on `serveStreaming` | `{ validate: { validator, requests, replies } }` on `call` / `callService` / `callStreaming` | `schemaViolation(err)` |
+| Python | `rpc.serve(service, handler, check_requests=True, check_replies=True)`, same on `serve_streaming` | `{"validate": {"validator": v, "requests": True, "replies": True}}` in the call's opts | `schema_violation(err)` |
+| Go | `net.TypedServeWithOptions(rpc, service, handler, net.ServeOptions{CheckRequests: true, CheckReplies: true})`, `TypedServeStreamingWithOptions` | `net.TypedCallValidated(.., net.CallValidation{Validator: v, Replies: true})`, `TypedCallStreamingValidated` | `net.SchemaViolationOf(err)` |
+| C | `net_rpc_serve_validated`, `net_rpc_serve_streaming_validated` | `net_rpc_service_validator_compile` / `_for`, then `net_rpc_service_validator_check` per body | status + message |
+
+- **Build a validator once:** from an announcement (`ServiceValidator::from_announced`, `rpc.serviceValidator(nodeId, service)`, `rpc.service_validator(node_id, service)`, `raw.ServiceValidator(nodeID, service)`; refused until the whole description has arrived) or from a description you hold (`ServiceValidator::compile`, `compileServiceValidator`, `ServiceValidator.compile`, `net.CompileServiceValidator`).
+- **Provider verdict on the wire:** a server error with status `NRPC_SCHEMA_REQUEST_REJECTED` (`0x8002`, handler did not run) or `NRPC_SCHEMA_REPLY_INVALID` (`0x8003`, reply withheld), whose message begins `net-schema-violation:request: ` / `net-schema-violation:reply: `. The status alone may be an application's own; the helpers require the marker to agree.
+- **Caller's own check:** a codec error (encode for a request, decode for a reply) with the same marker. A bad request is not sent.
+- **Streams:** the response schema describes one item and every item is checked. A checking provider withholds the first bad item and all after it, then ends the stream with `0x8003`; a checking caller gets the violation in place of the first bad item and the stream is cancelled. Client-streaming and duplex are not integrated.
+- **Asked for means run or refused, never skipped:** TS/Python `validate` is honored by retry and hedge (`callWithRetry` / `call_with_retry`, `callWithHedgeTo` / `call_with_hedge_to`: request checked once before the first attempt, final reply checked) and rejected with an error by `callClientStream` / `callDuplex` / `call_client_stream` / `call_duplex`. Go's `ServeClientStreamWithOptions` / `ServeDuplexWithOptions` return `net.ErrChecksNotSupported` when a check flag is set.
+- **Refused, not ignored:** a non-JSON codec, a check with no schema for its direction, a schema with a `$ref` outside itself or a pattern needing backtracking, serving with checks before describing.
+
 ## Cancellation
 
 Cancellation is a substrate primitive, honored uniformly by all four call shapes. Reserve a token from the node handle, pair it with the call via `CallOptions::cancel_token`, and cancel from any thread:
@@ -536,6 +597,8 @@ Output is one module per tool: the tool's JSON Schema lowers to TypeScript inter
 | `net-mesh typegen generate --from-snapshot <file> …` | regenerate from a pinned snapshot — no mesh query, hermetic CI |
 | `net-mesh typegen snapshot --tag weather --out <file>` | capture currently-discoverable descriptors into a versioned snapshot |
 | `net-mesh typegen diff --from <a> --to <b> [--exit-code]` | added/removed tools + schema deltas; `--exit-code` exits 14 on a BREAKING change (CI gate) |
+
+**Described nRPC services** (see "Describing a service" above) generate the same way, and are opt-in: `--service <NAME>` (repeatable, exact) or `--all-services`. With no service flag a run is tools-only, exactly as before. Service flags without `--tag`/`--tool` select the services alone; add `--all-tools` for both. A service module lands in a `services` directory (TS) or as a package (Python) with the request/response types, what the provider declared (`…Meta.service` / `contract` / `codec` / `schemaFingerprint`; `SERVICE` / `CONTRACT` / `CODEC` / `SCHEMA_FINGERPRINT`), and a helper over a structural client: for a service named `acme.summarize`, `callAcmeSummarize(rpc, request)` needs `rpc.callService`, and Python emits `call_acme_summarize` (blocking) and `call_acme_summarize_async`. Differences from a tool: the request schema is optional (`unknown` / `Any` when undeclared); only a JSON service gets a helper; the description does not say whether a service streams, so the helper is the unary call and the response type is one item; providers that describe a service differently fail the run. Snapshots store services under a `services` key (absent when none), and `diff` reports a contract change (not BREAKING), a codec change (BREAKING) and schema deltas.
 
 The actual flags are singular-and-repeatable (`--tag`, `--tool`), the two selector groups **intersect** when both are given, and `diff` takes `--from` / `--to`, **not** positional args. Live discovery waits up to 5 s for every explicit `--tool` ID and hydrates missing schemas from the exact advertising provider; missing/unusable input refuses before output. The command ships in the separate **`net-cli` crate** (binary `net-mesh`), not behind a core feature flag. Source: `net/crates/net/cli/src/commands/typegen/`. **Full `generate` / `snapshot` / `diff` flag surface + exit codes: `cli.md`.**
 

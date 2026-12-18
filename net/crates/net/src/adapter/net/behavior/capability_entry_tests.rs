@@ -1139,3 +1139,347 @@ fn reviving_an_unknown_origin_does_nothing() {
     assert!(!store.revive(ORIGIN));
     assert!(!store.note_union_evicted(ORIGIN));
 }
+
+// =============================================================================
+// Described services (`docs/internal/plans/NRPC_SERVICE_RETURN_TYPES_PLAN.md`)
+// =============================================================================
+
+use crate::adapter::net::behavior::service_descriptor::{
+    AnnouncedService, ServiceDescriptor, CONTRACT_TAG_PREFIX,
+};
+
+const REPLY_SCHEMA: &str = r#"{"properties":{"summary":{"type":"string"}},"type":"object"}"#;
+
+fn described_set() -> CapabilitySet {
+    let caps = hardware_caps()
+        .add_tag("nrpc:summarize")
+        .add_tag("nrpc:plain");
+    ServiceDescriptor::new()
+        .with_output_schema(REPLY_SCHEMA)
+        .with_codec("json")
+        .with_contract("2")
+        .apply("summarize", caps)
+}
+
+fn service_body(entries: &[CapabilityEntry], name: &str) -> ServiceBody {
+    entries
+        .iter()
+        .find_map(|entry| match &entry.body {
+            EntryBody::Service(body) if entry.id == name => Some(body.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no service entry {name:?}"))
+}
+
+/// Opt-in means opt-in: a service that declares nothing still has the body
+/// `{}`, so the bytes its origin signs, and every older receiver reads, are
+/// the ones they were before the fields existed.
+#[test]
+fn an_undescribed_service_is_announced_exactly_as_before() {
+    assert_eq!(CapabilityEntry::service("plain").encode_body(), b"{}");
+    let entries = entries_from_set(&described_set(), NodeBody::default()).expect("entries");
+    let plain = entries
+        .iter()
+        .find(|e| e.kind == EntryKind::SERVICE && e.id == "plain")
+        .expect("the plain service");
+    assert_eq!(plain.encode_body(), b"{}");
+    assert_eq!(plain.tag_count(), 1);
+}
+
+/// A described service's selectors ride its own entry and its schema and
+/// codec ride `meta` entries, and the union is the set again.
+#[test]
+fn a_described_service_splits_into_its_entry_and_its_metadata() {
+    let caps = described_set();
+    let entries = entries_from_set(&caps, NodeBody::default()).expect("entries");
+
+    let body = service_body(&entries, "summarize");
+    assert_eq!(body.contract.as_deref(), Some("2"));
+    let fingerprint = body.fingerprint.clone().expect("a fingerprint");
+    let service = CapabilityEntry::described_service("summarize", body);
+    assert_eq!(
+        String::from_utf8(service.encode_body()).unwrap(),
+        format!(r#"{{"contract":"2","fingerprint":"{fingerprint}"}}"#),
+        "canonical: keys sorted, nothing else"
+    );
+    assert_eq!(service.tag_count(), 3, "the service and its two selectors");
+
+    let metas: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::META)
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(
+        metas,
+        ["nrpc::summarize::codec", "nrpc::summarize::output_schema"]
+    );
+    assert!(
+        !entries.iter().any(
+            |e| e.kind == EntryKind::TAGS && (e.id == "nrpc-contract" || e.id == "nrpc-schema")
+        ),
+        "the selectors are not carried a second time as plain tags"
+    );
+
+    let union = union_of(&entries);
+    assert_eq!(union.caps, caps, "the union is the set");
+    let read = AnnouncedService::read("summarize", &union.caps).expect("announced");
+    assert_eq!(read.output_schema.as_deref(), Some(REPLY_SCHEMA));
+    assert!(read.fingerprint_matches());
+    for entry in &entries {
+        let again = CapabilityEntry::decode(entry.kind, &entry.id, &entry.encode_body())
+            .expect("an entry decodes from its own canonical body");
+        assert_eq!(&again, entry);
+    }
+}
+
+/// A receiver from before the fields existed decodes a described service's
+/// body, ignores what it does not know, and still derives `nrpc:<name>`.
+/// `OldServiceBody` is that receiver's type, verbatim.
+#[test]
+fn a_receiver_that_predates_the_fields_still_sees_the_service() {
+    #[derive(Debug, Default, PartialEq, serde::Deserialize)]
+    struct OldServiceBody {}
+
+    let entries = entries_from_set(&described_set(), NodeBody::default()).expect("entries");
+    let described = entries
+        .iter()
+        .find(|e| e.kind == EntryKind::SERVICE && e.id == "summarize")
+        .expect("the described service");
+    let body = described.encode_body();
+    assert_ne!(body, b"{}");
+    assert_eq!(
+        serde_json::from_slice::<OldServiceBody>(&body).expect("decodes"),
+        OldServiceBody {}
+    );
+    // And the other way: this build reads a body with fields it does not
+    // know, so the next addition is as cheap as this one.
+    let future = br#"{"contract":"2","later":{"anything":[1,2]}}"#;
+    let entry = CapabilityEntry::decode(EntryKind::SERVICE, "summarize", future).expect("decodes");
+    assert_eq!(
+        entry,
+        CapabilityEntry::described_service(
+            "summarize",
+            ServiceBody {
+                contract: Some("2".into()),
+                fingerprint: None,
+            }
+        )
+    );
+}
+
+/// A selector tag with no service of its own to ride, or one of two that
+/// disagree, is still a tag of the set: it is carried verbatim, and the
+/// union is the set.
+#[test]
+fn a_selector_without_one_service_to_ride_is_carried_as_a_plain_tag() {
+    let caps = hardware_caps()
+        .add_tag("nrpc:torn")
+        .add_tag("nrpc-contract:torn=1")
+        .add_tag("nrpc-contract:torn=2")
+        .add_tag("nrpc-contract:absent=1");
+    let entries = entries_from_set(&caps, NodeBody::default()).expect("entries");
+    assert_eq!(service_body(&entries, "torn"), ServiceBody::default());
+    let carried = entries
+        .iter()
+        .find(|e| e.kind == EntryKind::TAGS && e.id == "nrpc-contract")
+        .expect("carried verbatim");
+    let EntryBody::Tags(tags) = &carried.body else {
+        panic!("a tags entry")
+    };
+    assert_eq!(
+        tags.tags,
+        [
+            "nrpc-contract:absent=1",
+            "nrpc-contract:torn=1",
+            "nrpc-contract:torn=2"
+        ]
+    );
+    assert_eq!(union_of(&entries).caps, caps);
+    // Readers agree on which of two values a torn announcement means.
+    assert_eq!(
+        AnnouncedService::read("torn", &caps)
+            .expect("announced")
+            .contract
+            .as_deref(),
+        Some("1")
+    );
+}
+
+/// A service body may only derive well-formed selectors of its own
+/// service: a peer cannot use one to plant an arbitrary tag in its union.
+#[test]
+fn a_service_body_cannot_smuggle_a_tag() {
+    let body = |contract: Option<&str>, fingerprint: Option<&str>| ServiceBody {
+        contract: contract.map(str::to_owned),
+        fingerprint: fingerprint.map(str::to_owned),
+    };
+    let good = "0123456789abcdef0123456789abcdef";
+    CapabilityEntry::described_service("svc", body(Some("2"), Some(good)))
+        .validate()
+        .expect("well formed");
+    for bad in [
+        body(Some("2=x"), None),
+        body(Some("scope:tenant:other"), None),
+        body(Some(""), None),
+        body(None, Some("not-a-fingerprint")),
+        body(None, Some(&good.to_uppercase())),
+    ] {
+        let entry = CapabilityEntry::described_service("svc", bad.clone());
+        assert!(
+            matches!(entry.validate(), Err(EntryError::BadTag { .. })),
+            "{bad:?}"
+        );
+        let encoded = entry.encode_body();
+        assert!(
+            CapabilityEntry::decode(EntryKind::SERVICE, "svc", &encoded).is_err(),
+            "refused on receive too: {bad:?}"
+        );
+    }
+    // A name can be a service and still too long to carry a selector.
+    let long = "s".repeat(MAX_SERVICE_ID_LEN);
+    CapabilityEntry::service(long.clone())
+        .validate()
+        .expect("a valid service");
+    assert!(
+        format!("{CONTRACT_TAG_PREFIX}{long}=2").len() > MAX_CAPABILITY_TAG_LEN,
+        "precondition"
+    );
+    assert!(matches!(
+        CapabilityEntry::described_service(long, body(Some("2"), None)).validate(),
+        Err(EntryError::BadTag { .. })
+    ));
+}
+
+/// The store installs a described service like any other entry: the
+/// selectors are tags of the origin's union, so the existing tag index
+/// selects on them, and they are charged to its tag budget.
+#[test]
+fn a_described_service_is_selectable_through_the_fold() {
+    let fold = new_fold();
+    let mut store = EntryStore::new();
+    let entries = entries_from_set(&described_set(), NodeBody::default()).expect("entries");
+    put(&mut store, ORIGIN, entries);
+    store.flush(&fold, at(0));
+    let on_contract = |contract: &str| {
+        find_nodes_matching(
+            &fold,
+            &LegacyFilter::default()
+                .require_tag("nrpc:summarize")
+                .require_tag(ServiceDescriptor::contract_tag("summarize", contract)),
+        )
+    };
+    assert_eq!(on_contract("2"), vec![ORIGIN]);
+    assert!(on_contract("3").is_empty());
+    let caps = synthesize_capability_set_if_known(&fold, ORIGIN).expect("installed");
+    assert_eq!(
+        AnnouncedService::read("summarize", &caps)
+            .expect("announced")
+            .output_schema
+            .as_deref(),
+        Some(REPLY_SCHEMA)
+    );
+}
+
+/// The shared vectors every binding reads: what a descriptor announces.
+#[test]
+fn the_service_descriptor_vectors_hold() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../tests/cross_lang_capability/service_descriptor.json"
+    ))
+    .expect("vector json");
+    let cases = doc["cases"].as_array().expect("cases");
+    assert!(cases.len() >= 5);
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    for case in cases {
+        let name = case["name"].as_str().expect("name");
+        let service = case["service"].as_str().expect("service");
+        let declared = &case["descriptor"];
+        let descriptor = ServiceDescriptor {
+            input_schema: text(&declared["input_schema"]),
+            output_schema: text(&declared["output_schema"]),
+            codec: text(&declared["codec"]),
+            contract: text(&declared["contract"]),
+        };
+        descriptor.validate(service).expect(name);
+        assert_eq!(
+            descriptor.fingerprint(),
+            text(&case["fingerprint"]),
+            "{name}"
+        );
+
+        let caps = descriptor.apply(
+            service,
+            CapabilitySet::new().add_tag(format!("nrpc:{service}")),
+        );
+        let mut tags: Vec<String> = caps.tags.iter().map(|t| t.to_string()).collect();
+        tags.sort();
+        let want_tags: Vec<String> = case["tags"]
+            .as_array()
+            .expect("tags")
+            .iter()
+            .filter_map(text)
+            .collect();
+        assert_eq!(tags, want_tags, "{name}");
+        let want_meta: BTreeMap<String, String> = case["metadata"]
+            .as_object()
+            .expect("metadata")
+            .iter()
+            .map(|(k, v)| (k.clone(), text(v).expect("a string")))
+            .collect();
+        assert_eq!(caps.metadata, want_meta, "{name}");
+
+        let entries = entries_from_set(&caps, NodeBody::default()).expect(name);
+        let entry = CapabilityEntry::described_service(service, service_body(&entries, service));
+        assert_eq!(
+            String::from_utf8(entry.encode_body()).unwrap(),
+            case["service_entry_body"].as_str().expect("body"),
+            "{name}"
+        );
+        assert_eq!(union_of(&entries).caps, caps, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "prints the vector values; run by hand when a vector is added"]
+fn print_service_descriptor_vectors() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../tests/cross_lang_capability/service_descriptor.json"
+    ))
+    .expect("vector json");
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let mut out = doc.clone();
+    for (i, case) in doc["cases"].as_array().expect("cases").iter().enumerate() {
+        let service = case["service"].as_str().expect("service");
+        let declared = &case["descriptor"];
+        let descriptor = ServiceDescriptor {
+            input_schema: text(&declared["input_schema"]),
+            output_schema: text(&declared["output_schema"]),
+            codec: text(&declared["codec"]),
+            contract: text(&declared["contract"]),
+        };
+        descriptor.validate(service).expect("valid");
+        let caps = descriptor.apply(
+            service,
+            CapabilitySet::new().add_tag(format!("nrpc:{service}")),
+        );
+        let mut tags: Vec<String> = caps.tags.iter().map(|t| t.to_string()).collect();
+        tags.sort();
+        let entries = entries_from_set(&caps, NodeBody::default()).expect("entries");
+        let entry = CapabilityEntry::described_service(service, service_body(&entries, service));
+        out["cases"][i]["fingerprint"] = serde_json::json!(descriptor.fingerprint());
+        out["cases"][i]["tags"] = serde_json::json!(tags);
+        out["cases"][i]["metadata"] = serde_json::json!(caps.metadata);
+        out["cases"][i]["service_entry_body"] =
+            serde_json::json!(String::from_utf8(entry.encode_body()).unwrap());
+    }
+    println!("VECTORS {}", serde_json::to_string(&out).unwrap());
+    println!(
+        "STABLE {:?}",
+        ServiceDescriptor::new()
+            .with_output_schema(r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#)
+            .with_input_schema(r#"{"type":"string"}"#)
+            .with_codec("json")
+            .with_contract("2")
+            .fingerprint()
+    );
+}

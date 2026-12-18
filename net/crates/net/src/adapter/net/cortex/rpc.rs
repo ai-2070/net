@@ -2405,9 +2405,97 @@ pub struct RpcResponseSink {
     /// on public calls: their deliberately lossy sink contract is
     /// unchanged (Q3).
     byte_charge: Option<RegistryCallRef>,
+    /// A check every item must pass before it is queued
+    /// ([`Self::with_item_check`]). `None` unless one was installed.
+    item_check: Option<Arc<SinkItemCheck>>,
+}
+
+/// A check of one item's bytes: `Err` with the reason it is refused.
+type ItemCheckFn = dyn Fn(&[u8]) -> Result<(), String> + Send + Sync;
+
+/// The check a sink runs on every item, and the first item it refused.
+struct SinkItemCheck {
+    check: Box<ItemCheckFn>,
+    refusal: parking_lot::Mutex<Option<String>>,
+    /// Wakes whoever is waiting in [`SinkItemRefusal::refused`].
+    refused: tokio::sync::Notify,
+}
+
+impl SinkItemCheck {
+    /// Whether `item` may be queued. Once one item is refused, every later
+    /// one is too: what follows a refused item is not the stream the
+    /// handler meant to send.
+    fn admits(&self, item: &[u8]) -> bool {
+        let mut refusal = self.refusal.lock();
+        if refusal.is_some() {
+            return false;
+        }
+        match (self.check)(item) {
+            Ok(()) => true,
+            Err(reason) => {
+                *refusal = Some(reason);
+                // One waiter at most (the handler wrapper). `notify_one`
+                // keeps a permit if it is not waiting yet.
+                self.refused.notify_one();
+                false
+            }
+        }
+    }
+}
+
+/// Reads whether a checked sink ([`RpcResponseSink::with_item_check`]) has
+/// refused an item.
+#[derive(Clone)]
+pub struct SinkItemRefusal(Arc<SinkItemCheck>);
+
+impl SinkItemRefusal {
+    /// The reason the first refused item was refused, if any was.
+    pub fn get(&self) -> Option<String> {
+        self.0.refusal.lock().clone()
+    }
+
+    /// Resolves once an item has been refused, with the reason. A handler
+    /// wrapper races this against the handler so the stream ends when the
+    /// item is refused, not whenever the handler next returns: a handler
+    /// that ignores its sink's result would otherwise keep a caller
+    /// waiting for an error that is already known.
+    ///
+    /// For one waiter at a time.
+    pub async fn refused(&self) -> String {
+        loop {
+            if let Some(reason) = self.get() {
+                return reason;
+            }
+            self.0.refused.notified().await;
+        }
+    }
 }
 
 impl RpcResponseSink {
+    /// This sink, running `check` on every item before it is queued.
+    ///
+    /// An item `check` refuses is not sent, and neither is any item after
+    /// it: `try_send` reports `false` and `send_wait` reports the sink
+    /// closed, so a handler that watches either stops producing. The
+    /// returned [`SinkItemRefusal`] says afterwards whether an item was
+    /// refused and why, which is how a wrapping handler ends the stream
+    /// with an error instead of a clean close.
+    ///
+    /// A handler wrapper uses this to hold a stream to a schema
+    /// (`rpc_validation`). A second check replaces the first.
+    pub fn with_item_check(
+        mut self,
+        check: impl Fn(&[u8]) -> Result<(), String> + Send + Sync + 'static,
+    ) -> (Self, SinkItemRefusal) {
+        let check = Arc::new(SinkItemCheck {
+            check: Box::new(check),
+            refusal: parking_lot::Mutex::new(None),
+            refused: tokio::sync::Notify::new(),
+        });
+        self.item_check = Some(Arc::clone(&check));
+        (self, SinkItemRefusal(check))
+    }
+
     /// Emit one non-terminal chunk. Cheap (`try_send` on a
     /// [`STREAMING_PUMP_CAPACITY`]-bounded mpsc); never blocks. On
     /// overflow OR receiver-closed, the chunk is dropped and (when
@@ -2432,6 +2520,9 @@ impl RpcResponseSink {
             return false;
         }
         let body = body.into();
+        if self.item_check.as_ref().is_some_and(|c| !c.admits(&body)) {
+            return false;
+        }
         let Some(charge) = self.byte_charge.as_ref() else {
             if self
                 .inner
@@ -2529,6 +2620,9 @@ impl RpcResponseSink {
             return Err(RpcSinkClosed);
         }
         let body = body.into();
+        if self.item_check.as_ref().is_some_and(|c| !c.admits(&body)) {
+            return Err(RpcSinkClosed);
+        }
         let Some(charge) = self.byte_charge.as_ref() else {
             return self
                 .inner
@@ -6223,6 +6317,7 @@ async fn run_stream_call_supervisor(
         metrics: metrics.clone(),
         gate: gate.clone(),
         byte_charge: registration.registry.clone(),
+        item_check: None,
     };
     let pump_emit = emit.clone();
     let pump_metrics = metrics.clone();
@@ -14067,6 +14162,86 @@ mod tests {
         assert!(captured.lock().is_empty(), "no emit for unknown GRANT");
     }
 
+    /// A checked sink runs its check on every item before queueing it.
+    /// The first item it refuses is not sent, and neither is any item
+    /// after it, even one the check would pass: what follows a refused
+    /// item is not the stream the handler meant to send. Both send forms
+    /// report it, and the refusal's reason is kept for the wrapper that
+    /// ends the stream.
+    ///
+    /// Inverse: drop the `item_check` test from `try_send` — the refused
+    /// item is queued and `received` holds three items.
+    #[tokio::test]
+    async fn a_checked_sink_withholds_a_refused_item_and_every_item_after_it() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChargedChunk>(8);
+        let sink = RpcResponseSink {
+            inner: tx,
+            metrics: None,
+            byte_charge: None,
+            gate: None,
+            item_check: None,
+        };
+        let (sink, refusal) = sink.with_item_check(|item| {
+            if item.starts_with(b"ok") {
+                Ok(())
+            } else {
+                Err(format!("refused {}", String::from_utf8_lossy(item)))
+            }
+        });
+        assert_eq!(refusal.get(), None);
+
+        assert!(sink.try_send(&b"ok-1"[..]));
+        assert!(sink.send_wait(&b"ok-2"[..]).await.is_ok());
+        assert_eq!(refusal.get(), None);
+
+        assert!(!sink.try_send(&b"bad"[..]), "a refused item is not queued");
+        assert_eq!(refusal.get().as_deref(), Some("refused bad"));
+        // Latched: an item the check would pass is withheld too, and the
+        // first reason is the one kept.
+        assert!(!sink.try_send(&b"ok-3"[..]));
+        assert_eq!(sink.send_wait(&b"ok-4"[..]).await, Err(RpcSinkClosed));
+        assert!(!sink.try_send(&b"worse"[..]));
+        assert_eq!(refusal.get().as_deref(), Some("refused bad"));
+
+        // A waiter that arrives after the refusal still learns of it.
+        assert_eq!(refusal.refused().await, "refused bad");
+
+        drop(sink);
+        let mut received = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            received.push(chunk.body);
+        }
+        assert_eq!(received, [&b"ok-1"[..], &b"ok-2"[..]]);
+    }
+
+    /// A waiter parked before the refusal is woken by it.
+    #[tokio::test]
+    async fn a_refusal_wakes_whoever_is_waiting_for_it() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ChargedChunk>(8);
+        let sink = RpcResponseSink {
+            inner: tx,
+            metrics: None,
+            byte_charge: None,
+            gate: None,
+            item_check: None,
+        };
+        let (sink, refusal) = sink.with_item_check(|_| Err("no".to_owned()));
+        let waiting = tokio::spawn({
+            let refusal = refusal.clone();
+            async move { refusal.refused().await }
+        });
+        // Let the waiter park first.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        sink.send(&b"item"[..]);
+        let reason = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the waiter is woken")
+            .unwrap();
+        assert_eq!(reason, "no");
+    }
+
     /// Regression for M20: the streaming pump's mpsc is bounded
     /// at `STREAMING_PUMP_CAPACITY`. A handler that produces
     /// chunks faster than the pump drains gets its excess
@@ -14090,6 +14265,7 @@ mod tests {
             metrics: Some(metrics.clone()),
             byte_charge: None,
             gate: None,
+            item_check: None,
         };
         // 5 sends; first 2 buffer, next 3 drop.
         for i in 0..5u8 {

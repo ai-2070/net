@@ -29,6 +29,8 @@ mod needle;
 pub mod rpc;
 #[cfg(feature = "cortex")]
 pub mod rpc_observer;
+#[cfg(feature = "service-validation")]
+pub mod rpc_validation;
 #[cfg(feature = "cortex")]
 mod watermark;
 
@@ -65,7 +67,7 @@ pub use rpc::{
     RpcRequestChunkPayload, RpcRequestGrantEmitter, RpcRequestGrantPayload, RpcRequestPayload,
     RpcResponseEmitter, RpcResponsePayload, RpcResponseSink, RpcServerFold, RpcServerStreamingFold,
     RpcSinkClosed, RpcStatus, RpcStreamingContext, RpcStreamingHandler, RpcStreamingRequestFold,
-    StreamItem, StreamingChunkKind, TraceContext, DISPATCH_RPC_CANCEL,
+    SinkItemRefusal, StreamItem, StreamingChunkKind, TraceContext, DISPATCH_RPC_CANCEL,
     DISPATCH_RPC_DEADLINE_EXCEEDED, DISPATCH_RPC_REQUEST, DISPATCH_RPC_REQUEST_CHUNK,
     DISPATCH_RPC_REQUEST_GRANT, DISPATCH_RPC_RESPONSE, DISPATCH_RPC_STREAM_GRANT,
     FLAG_RPC_CLIENT_STREAMING_REQUEST, FLAG_RPC_PROPAGATE_TRACE, FLAG_RPC_REQUEST_END,

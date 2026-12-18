@@ -629,6 +629,59 @@ def where_header(pred: Predicate) -> Tuple[str, bytes]:
     return (RPC_WHERE_HEADER, predicate_to_rpc_header(pred).encode("utf-8"))
 
 
+RPC_CONTRACT_HEADER = "net-service-contract"
+"""Request header that selects providers of a service by contract version."""
+
+RPC_SCHEMA_HEADER = "net-service-schema"
+"""Request header that selects providers of a service by schema fingerprint."""
+
+SELECTOR_MISMATCH_REASON = "no provider matches the selector"
+"""How a ``no_route`` error's reason begins when providers of the service
+exist and none matches the selector, as opposed to nobody serving the
+service at all."""
+
+_CONTRACT_RE = re.compile(r"[a-z0-9._-]{1,64}")
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def contract_header(contract: str) -> Tuple[str, bytes]:
+    """Build the request-header entry that routes a ``call_service`` call
+    only to providers on one contract version of the service: an exact
+    match on the contract a provider declared when it described the
+    service.
+
+    Example::
+
+        from net_sdk import contract_header
+        reply = rpc.call_service(
+            "summarize",
+            {"text": text},
+            {"request_headers": [contract_header("2")]},
+        )
+
+    A provider that serves the service without describing it is on no
+    contract and is not selected. Raises ``ValueError`` when no provider
+    could declare ``contract`` (1 to 64 of ``a-z``, ``0-9``, ``.``, ``_``,
+    ``-``).
+    """
+    if not _CONTRACT_RE.fullmatch(contract):
+        raise ValueError(f"`{contract}` is not a contract version")
+    return (RPC_CONTRACT_HEADER, contract.encode("utf-8"))
+
+
+def schema_fingerprint_header(fingerprint: str) -> Tuple[str, bytes]:
+    """Build the request-header entry that routes a ``call_service`` call
+    only to providers that announce ``fingerprint`` as the service's schema
+    fingerprint. An exact match, never a structural comparison; schemas
+    derived in different languages have different fingerprints, so across
+    languages select on the contract instead. Raises ``ValueError`` when
+    ``fingerprint`` is not 32 lowercase hex digits.
+    """
+    if not _FINGERPRINT_RE.fullmatch(fingerprint):
+        raise ValueError(f"`{fingerprint}` is not a schema fingerprint")
+    return (RPC_SCHEMA_HEADER, fingerprint.encode("utf-8"))
+
+
 # ============================================================================
 # CapabilitySet diff — wire-format input, sorted output.
 # ============================================================================
@@ -1863,6 +1916,11 @@ __all__ = [
     "predicate_to_rpc_header",
     "predicate_from_rpc_header",
     "where_header",
+    "RPC_CONTRACT_HEADER",
+    "RPC_SCHEMA_HEADER",
+    "SELECTOR_MISMATCH_REASON",
+    "contract_header",
+    "schema_fingerprint_header",
     "CapabilitySetWire",
     "CapabilitySetDiff",
     "MetadataChange",

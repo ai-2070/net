@@ -33,6 +33,9 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::behavior::service_descriptor::{
+    AnnouncedService, ServiceSelector, SELECTOR_MISMATCH_REASON,
+};
 use super::channel::{ChannelHash, ChannelId, ChannelName, ChannelPublisher, PublishConfig};
 use super::mesh_rpc_metrics::{CallMetricsGuard, CallOutcome, ServiceMetricsAtomic};
 use super::single_flight::Turn;
@@ -8320,6 +8323,70 @@ impl MeshNode {
         capability_bridge::find_nodes_matching(self.capability_fold(), &filter)
     }
 
+    /// The providers of `service` that match every one of `selectors`: on
+    /// the contract version, or with the schema fingerprint, each names.
+    /// With no selector this is [`Self::find_service_nodes`].
+    ///
+    /// This is the lookup a service-name call applies when its request
+    /// carries a selector header ([`ServiceSelector::header`]). A service
+    /// served to an organization announces no description, so it matches
+    /// no selector.
+    pub fn find_service_nodes_matching(
+        &self,
+        service: &str,
+        selectors: &[ServiceSelector],
+    ) -> Vec<u64> {
+        use crate::adapter::net::behavior::capability::CapabilityFilter;
+        use crate::adapter::net::behavior::fold::capability_bridge;
+        // One filter: a provider must carry the service's tag and every
+        // selector's.
+        let filter = selectors.iter().fold(
+            CapabilityFilter::default().require_tag(format!("nrpc:{service}")),
+            |filter, selector| filter.require_tag(selector.tag(service)),
+        );
+        capability_bridge::find_nodes_matching(self.capability_fold(), &filter)
+    }
+
+    /// What `node_id` announces about its `service`
+    /// (`behavior::service_descriptor`): its schemas, its codec, its
+    /// contract and its schema fingerprint. `None` when this node holds no
+    /// announcement from `node_id`, or the announcement does not carry the
+    /// service. A service announced with no description reads back as the
+    /// default value.
+    ///
+    /// **A claim, not a guarantee**: the provider wrote it, and nothing
+    /// checked it against the handler. As capability parts a service and
+    /// its schemas arrive separately, so a description can be partial for a
+    /// moment; [`AnnouncedService::fingerprint_matches`] says whether what
+    /// is held is whole.
+    pub fn service_descriptor(&self, node_id: u64, service: &str) -> Option<AnnouncedService> {
+        use crate::adapter::net::behavior::fold::capability_bridge;
+        let caps =
+            capability_bridge::synthesize_capability_set_if_known(self.capability_fold(), node_id)?;
+        AnnouncedService::read(service, &caps)
+    }
+
+    /// What each provider of `service` announces about it, by node id.
+    /// Providers are reported as they are and never merged: two that
+    /// disagree appear as two different descriptions.
+    pub fn service_descriptors(&self, service: &str) -> Vec<(u64, AnnouncedService)> {
+        let mut providers = self.find_service_nodes(service);
+        providers.sort_unstable();
+        providers
+            .into_iter()
+            .filter_map(|node| Some((node, self.service_descriptor(node, service)?)))
+            .collect()
+    }
+
+    /// Every service `node_id` announces, by name, with what each declares.
+    /// Empty when this node holds no announcement from `node_id`.
+    pub fn node_services(&self, node_id: u64) -> Vec<(String, AnnouncedService)> {
+        use crate::adapter::net::behavior::fold::capability_bridge;
+        capability_bridge::synthesize_capability_set_if_known(self.capability_fold(), node_id)
+            .map(|caps| AnnouncedService::read_all(&caps))
+            .unwrap_or_default()
+    }
+
     /// Every node publicly advertising `nrpc:<service>` whose announcement
     /// carries a currently valid verified owner projection, with candidate
     /// and owner sampled from ONE capability-fold snapshot
@@ -8466,6 +8533,54 @@ impl MeshNode {
         self.call_streaming(target, service, payload, opts).await
     }
 
+    /// The providers of `service` a call carrying `request_headers` may be
+    /// routed to, before health and authorization: every node advertising
+    /// `nrpc:<service>`, narrowed to those matching the selectors the
+    /// headers carry ([`ServiceSelector`]), if any. Never empty on `Ok`.
+    ///
+    /// Anything that picks a target for a service-name call starts here,
+    /// so a caller that named a contract cannot reach a provider on
+    /// another through a path that resolved providers on its own. The two
+    /// ways to find nobody are told apart: nobody serves the service, or
+    /// providers exist and none matches (the reason then begins with
+    /// [`SELECTOR_MISMATCH_REASON`]).
+    pub fn service_nodes_for_call(
+        &self,
+        service: &str,
+        request_headers: &[(String, Vec<u8>)],
+    ) -> Result<Vec<u64>, RpcError> {
+        let mut candidates = self.find_service_nodes(service);
+        if candidates.is_empty() {
+            return Err(RpcError::NoRoute {
+                target: 0,
+                reason: format!(
+                    "no nodes advertise `nrpc:{service}` (have any servers \
+                     for this service called serve_rpc + announce_capabilities?)"
+                ),
+            });
+        }
+        // A call that names no selector skips this and is routed exactly
+        // as before.
+        let selectors = ServiceSelector::from_headers(request_headers);
+        if !selectors.is_empty() {
+            let serving = candidates.len();
+            let matching = self.find_service_nodes_matching(service, &selectors);
+            candidates.retain(|node_id| matching.contains(node_id));
+            if candidates.is_empty() {
+                let wanted: Vec<String> = selectors.iter().map(ToString::to_string).collect();
+                return Err(RpcError::NoRoute {
+                    target: 0,
+                    reason: format!(
+                        "{SELECTOR_MISMATCH_REASON}: {serving} node(s) advertise \
+                         `nrpc:{service}`, none with {}",
+                        wanted.join(" and "),
+                    ),
+                });
+            }
+        }
+        Ok(candidates)
+    }
+
     /// The candidate set every service-name call routes over (S2a): the
     /// nodes advertising `nrpc:<service>`, health-filtered, sorted, and
     /// authorized for THIS call: protected → the exact pinned provider the
@@ -8479,16 +8594,7 @@ impl MeshNode {
         service: &str,
         opts: &CallOptions,
     ) -> Result<Vec<u64>, RpcError> {
-        let mut candidates = self.find_service_nodes(service);
-        if candidates.is_empty() {
-            return Err(RpcError::NoRoute {
-                target: 0,
-                reason: format!(
-                    "no nodes advertise `nrpc:{service}` (have any servers \
-                     for this service called serve_rpc + announce_capabilities?)"
-                ),
-            });
-        }
+        let mut candidates = self.service_nodes_for_call(service, &opts.request_headers)?;
 
         // Health filtering. Skip candidates the proximity graph
         // marks unhealthy (`!is_available()`). Candidates with no

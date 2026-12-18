@@ -72,6 +72,6 @@
 [alias]
 bench-native = "bench --release"
 t = "nextest run --no-fail-fast --no-tests=fail --features fixtures,port-mapping,batched-ingress,netdb,cli,tool,regex"
-tl = "nextest run --no-fail-fast --no-tests=fail --lib --features net,redex,redex-disk,cortex,netdb,meshdb,meshos,dataforts,nat-traversal,port-mapping,tool,batched-ingress,cli,regex"
+tl = "nextest run --no-fail-fast --no-tests=fail --lib --features net,redex,redex-disk,cortex,netdb,meshdb,meshos,dataforts,nat-traversal,port-mapping,tool,batched-ingress,cli,regex,service-validation"
 tf = "nextest run --no-tests=fail --status-level fail --failure-output final --features fixtures,port-mapping,batched-ingress,netdb,cli,tool,regex"
-tfl = "nextest run --no-tests=fail --status-level fail --failure-output final --lib --features net,redex,redex-disk,cortex,netdb,meshdb,meshos,dataforts,nat-traversal,port-mapping,tool,batched-ingress,cli,regex"
+tfl = "nextest run --no-tests=fail --status-level fail --failure-output final --lib --features net,redex,redex-disk,cortex,netdb,meshdb,meshos,dataforts,nat-traversal,port-mapping,tool,batched-ingress,cli,regex,service-validation"

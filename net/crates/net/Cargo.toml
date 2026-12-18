@@ -163,6 +163,12 @@ net = [
 # alone is self-contained rather than a silent no-op.
 batched-ingress = ["net"]
 regex = ["dep:regex"]
+# Checking an nRPC request or reply against the JSON Schemas a described
+# service declares (`behavior::service_validation`). Off by default: a
+# description is a claim nothing checks, and a build that never checks one
+# does not carry the validator. Depends on `net` (where service
+# descriptions live) so enabling it alone is self-contained.
+service-validation = ["net", "dep:jsonschema"]
 # AI tool-calling surface — gates the `cortex::tool` module
 # (`ToolDescriptor` discovery shape + `ToolEvent` streaming envelope)
 # and the SDK-side `serve_tool` / `list_tools` / `call_tool` helpers.
@@ -401,6 +407,12 @@ unicode-normalization = { version = "0.1", optional = true }
 # without the feature fail the match closed (existing "invalid
 # pattern → matches nothing" contract).
 regex = { version = "1", optional = true }
+
+# JSON Schema validation for `service-validation`. Default features are
+# off on purpose: they are what lets a schema's `$ref` be fetched over
+# HTTP or read from a file, and the schemas checked here are announced by
+# other nodes. With them off a schema can only refer to itself.
+jsonschema = { version = "0.66", default-features = false, optional = true }
 
 # Semver-range matching for `TagMatcher::VersionRange` (Phase 6c-C).
 # Small (~50KB), no transitive load — pulled in unconditionally so

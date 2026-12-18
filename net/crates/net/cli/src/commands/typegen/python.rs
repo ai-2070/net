@@ -1,7 +1,9 @@
 //! Python renderer: `ToolDescriptor` → a per-tool package with Pydantic v2
 //! models (`models.py`), type stubs (`models.pyi`), a typed call helper
 //! (`call.py`), and a package `__init__.py`, plus a top-level `__init__.py`
-//! re-export and `_meta.json`.
+//! re-export and `_meta.json`. A described nRPC service renders the same
+//! package, with what its provider declared as constants in `call.py` and
+//! helpers that call it by service name.
 //!
 //! Schemas are first lowered into a flat ordered list of [`Decl`]s (classes
 //! and aliases, dependency-ordered children-first). `models.py` and
@@ -12,26 +14,32 @@ use net_sdk::tool::ToolDescriptor;
 
 use super::schema::{self, Additional, ParsedSchema, Primitive, Schema};
 use super::symbols::{DefSymbols, Namespace, Slot};
-use super::{module_basename, pascal_case, GenMeta, GeneratedFile};
+use super::{module_basename, pascal_case, GenMeta, GeneratedFile, ServiceRecord};
 use crate::error::CliError;
 
 /// Render every descriptor into Python package files.
 pub(super) fn generate(
     descriptors: &[ToolDescriptor],
+    services: &[ServiceRecord],
     meta: &GenMeta,
     skipped: &mut Vec<String>,
 ) -> Result<Vec<GeneratedFile>, CliError> {
     let mut files = Vec::new();
     let mut modules: Vec<String> = Vec::new();
+    let mut service_modules: Vec<String> = Vec::new();
+
+    let mut push = |base: &str, unit: ToolFiles| {
+        files.push(file(&format!("{base}/models.py"), unit.models_py));
+        files.push(file(&format!("{base}/models.pyi"), unit.models_pyi));
+        files.push(file(&format!("{base}/call.py"), unit.call_py));
+        files.push(file(&format!("{base}/__init__.py"), unit.init_py));
+    };
 
     for d in descriptors {
         match render_tool(d, meta) {
             Ok(tool) => {
                 let base = py_module_name(&d.tool_id);
-                files.push(file(&format!("{base}/models.py"), tool.models_py));
-                files.push(file(&format!("{base}/models.pyi"), tool.models_pyi));
-                files.push(file(&format!("{base}/call.py"), tool.call_py));
-                files.push(file(&format!("{base}/__init__.py"), tool.init_py));
+                push(&base, tool);
                 modules.push(base);
             }
             Err(reason) => {
@@ -41,8 +49,30 @@ pub(super) fn generate(
         }
     }
 
-    files.push(file("__init__.py", render_root_init(&modules)));
-    files.push(file("_meta.json", render_meta_json(meta, &modules)));
+    // A service is a package beside the tools': one name is never both
+    // (mod.rs refuses that selection).
+    for service in services {
+        let d = service.descriptor();
+        match render_unit(&d, Some(service), meta) {
+            Ok(unit) => {
+                let base = py_module_name(&d.tool_id);
+                push(&base, unit);
+                service_modules.push(base);
+            }
+            Err(reason) => {
+                eprintln!("warning: service `{}` skipped — {reason}", d.tool_id);
+                skipped.push(d.tool_id.clone());
+            }
+        }
+    }
+
+    let mut packages = modules.clone();
+    packages.extend(service_modules.iter().cloned());
+    files.push(file("__init__.py", render_root_init(&packages)));
+    files.push(file(
+        "_meta.json",
+        render_meta_json(meta, &modules, &service_modules),
+    ));
     Ok(files)
 }
 
@@ -495,6 +525,16 @@ fn intersect(a: Schema, b: Schema) -> Schema {
 // ── per-tool rendering ──────────────────────────────────────────────
 
 fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> {
+    render_unit(d, None, meta)
+}
+
+/// Render one package: a tool's, or with `service` a described service's
+/// (`d` is then [`ServiceRecord::descriptor`]).
+fn render_unit(
+    d: &ToolDescriptor,
+    service: Option<&ServiceRecord>,
+    meta: &GenMeta,
+) -> Result<ToolFiles, String> {
     let prefix = pascal_case(&d.tool_id);
     let req_name = format!("{prefix}Request");
     let resp_name = format!("{prefix}Response");
@@ -528,20 +568,35 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
         emit_defs(&mut b, o, Slot::Output);
     }
     b.slot = Slot::Input;
-    b.lower_named(
-        &req_name,
-        &input.root,
-        Some(
-            &input
-                .doc
-                .clone()
-                .unwrap_or_else(|| format!("Request body for `{}`.", d.tool_id)),
-        ),
-    );
-    // Model-ness comes from what the root lowers to, not its variant: a
-    // root `$ref` to an object is an alias of a model class, and an
-    // `allOf` root is a class, both needing dump / validate.
-    let has_request_model = b.lowers_to_model(&input.root, 0);
+    // A service may describe only what it returns: its request is then
+    // any value.
+    let has_request_model = if service.is_some() && d.input_schema.is_none() {
+        b.needs_any = true;
+        b.decls.push(Decl::Alias(AliasDecl {
+            name: req_name.clone(),
+            doc: Some(format!(
+                "Request body for `{}`. The provider declared no request schema.",
+                d.tool_id
+            )),
+            ty: "Any".into(),
+        }));
+        false
+    } else {
+        b.lower_named(
+            &req_name,
+            &input.root,
+            Some(
+                &input
+                    .doc
+                    .clone()
+                    .unwrap_or_else(|| format!("Request body for `{}`.", d.tool_id)),
+            ),
+        );
+        // Model-ness comes from what the root lowers to, not its variant:
+        // a root `$ref` to an object is an alias of a model class, and an
+        // `allOf` root is a class, both needing dump / validate.
+        b.lowers_to_model(&input.root, 0)
+    };
 
     let has_response_model = match &output {
         Some(o) => {
@@ -572,17 +627,34 @@ fn render_tool(d: &ToolDescriptor, meta: &GenMeta) -> Result<ToolFiles, String> 
     };
 
     b.decls = order_decls(std::mem::take(&mut b.decls));
-    let models_py = render_models_py(d, meta, &b);
+    let models_py = render_models_py(d, service, meta, &b);
     let models_pyi = render_models_pyi(&b);
-    let call_py = render_call_py(
-        d,
-        &req_name,
-        &resp_name,
-        has_request_model,
-        has_response_model,
-        output.is_some(),
-    );
-    let init_py = render_tool_init(&req_name, &resp_name, &py_module_name(&d.tool_id));
+    let base = py_module_name(&d.tool_id);
+    let (call_py, init_py) = match service {
+        None => (
+            render_call_py(
+                d,
+                &req_name,
+                &resp_name,
+                has_request_model,
+                has_response_model,
+                output.is_some(),
+            ),
+            render_tool_init(&req_name, &resp_name, &base),
+        ),
+        Some(service) => (
+            render_service_call_py(
+                service,
+                &base,
+                &req_name,
+                &resp_name,
+                has_request_model,
+                has_response_model,
+                output.is_some(),
+            ),
+            render_service_init(service, &req_name, &resp_name, &base),
+        ),
+    };
 
     Ok(ToolFiles {
         models_py,
@@ -694,9 +766,14 @@ fn emit_defs(b: &mut Builder, parsed: &ParsedSchema, slot: Slot) {
     }
 }
 
-fn render_models_py(d: &ToolDescriptor, meta: &GenMeta, b: &Builder) -> String {
+fn render_models_py(
+    d: &ToolDescriptor,
+    service: Option<&ServiceRecord>,
+    meta: &GenMeta,
+    b: &Builder,
+) -> String {
     let mut out = String::new();
-    out.push_str(&docstring_header(d, meta));
+    out.push_str(&docstring_header(d, service, meta));
     out.push_str("from __future__ import annotations\n");
 
     let needs_configdict = b
@@ -982,6 +1059,145 @@ fn render_tool_init(req_name: &str, resp_name: &str, base: &str) -> String {
     )
 }
 
+/// A Python string literal, or `None`.
+fn py_str_or_none(value: &Option<String>) -> String {
+    match value {
+        Some(s) => py_str(s),
+        None => "None".into(),
+    }
+}
+
+/// `call.py` for a described service: what the provider declared as
+/// constants, and for a JSON service a blocking and an awaitable helper.
+fn render_service_call_py(
+    service: &ServiceRecord,
+    base: &str,
+    req_name: &str,
+    resp_name: &str,
+    has_request_model: bool,
+    has_response_model: bool,
+    has_output_schema: bool,
+) -> String {
+    let constants = format!(
+        "SERVICE = {name}\n\
+         CONTRACT = {contract}\n\
+         CODEC = {codec}\n\
+         SCHEMA_FINGERPRINT = {fingerprint}\n",
+        name = py_str(&service.service),
+        contract = py_str_or_none(&service.contract),
+        codec = py_str_or_none(&service.codec),
+        fingerprint = py_str_or_none(&service.fingerprint),
+    );
+    if !service.speaks_json() {
+        return format!(
+            "from __future__ import annotations\n\
+             \n\
+             # No call helper: this service's bodies travel in a codec other than\n\
+             # JSON, and the models describe their JSON form. Encode and decode\n\
+             # with that codec.\n\
+             \n\
+             {constants}"
+        );
+    }
+
+    // The same dump / validate rules as a tool's helper (`render_call_py`).
+    let needs_request_adapter = !has_request_model;
+    let needs_response_adapter = !has_response_model && has_output_schema;
+    let dump = if has_request_model {
+        "request.model_dump(exclude_unset=True, by_alias=True)".to_string()
+    } else {
+        "_REQUEST.dump_python(request, mode=\"json\", by_alias=True, exclude_unset=True)"
+            .to_string()
+    };
+    let body = |call: &str| {
+        if has_response_model {
+            format!("    raw = {call}\n    return {resp_name}.model_validate(raw)\n")
+        } else if needs_response_adapter {
+            format!("    raw = {call}\n    return _RESPONSE.validate_python(raw)\n")
+        } else {
+            format!("    return {call}\n")
+        }
+    };
+    let blocking = body(&format!("rpc.call_service(SERVICE, {dump})"));
+    let awaited = body(&format!("await rpc.call_service(SERVICE, {dump})"));
+
+    let mut adapters = String::new();
+    if needs_request_adapter {
+        adapters.push_str(&format!(
+            "_REQUEST: TypeAdapter[{req_name}] = TypeAdapter({req_name})\n"
+        ));
+    }
+    if needs_response_adapter {
+        adapters.push_str(&format!(
+            "_RESPONSE: TypeAdapter[{resp_name}] = TypeAdapter({resp_name})\n"
+        ));
+    }
+    if !adapters.is_empty() {
+        adapters.push_str("\n\n");
+    }
+    let pydantic_import = if adapters.is_empty() {
+        ""
+    } else {
+        "from pydantic import TypeAdapter\n"
+    };
+    format!(
+        "from __future__ import annotations\n\
+         from typing import Any, Protocol\n\
+         {pydantic_import}\
+         from .models import {req_name}, {resp_name}\n\
+         \n\
+         \n\
+         class _RpcLike(Protocol):\n\
+         \x20   def call_service(self, service: str, request: Any) -> Any: ...\n\
+         \n\
+         \n\
+         class _AsyncRpcLike(Protocol):\n\
+         \x20   async def call_service(self, service: str, request: Any) -> Any: ...\n\
+         \n\
+         \n\
+         {constants}\
+         \n\
+         \n\
+         {adapters}\
+         def call_{base}(rpc: _RpcLike, request: {req_name}) -> {resp_name}:\n\
+         {blocking}\
+         \n\
+         \n\
+         async def call_{base}_async(rpc: _AsyncRpcLike, request: {req_name}) -> {resp_name}:\n\
+         {awaited}"
+    )
+}
+
+fn render_service_init(
+    service: &ServiceRecord,
+    req_name: &str,
+    resp_name: &str,
+    base: &str,
+) -> String {
+    let (helpers_import, helpers_all) = if service.speaks_json() {
+        (
+            format!("call_{base}, call_{base}_async, "),
+            format!("\x20   \"call_{base}\",\n\x20   \"call_{base}_async\",\n"),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    format!(
+        "from .models import {req_name}, {resp_name}\n\
+         from .call import {helpers_import}SERVICE, CONTRACT, CODEC, SCHEMA_FINGERPRINT\n\
+         \n\
+         __all__ = [\n\
+         \x20   \"{req_name}\",\n\
+         \x20   \"{resp_name}\",\n\
+         {helpers_all}\
+         \x20   \"SERVICE\",\n\
+         \x20   \"CONTRACT\",\n\
+         \x20   \"CODEC\",\n\
+         \x20   \"SCHEMA_FINGERPRINT\",\n\
+         ]\n"
+    )
+}
+
 fn render_root_init(modules: &[String]) -> String {
     let mut s = String::from("# Auto-generated by `net-mesh typegen`. Do not edit by hand.\n");
     for m in modules {
@@ -990,18 +1206,40 @@ fn render_root_init(modules: &[String]) -> String {
     s
 }
 
-fn render_meta_json(meta: &GenMeta, modules: &[String]) -> String {
-    let value = serde_json::json!({
+fn render_meta_json(meta: &GenMeta, modules: &[String], service_modules: &[String]) -> String {
+    let mut value = serde_json::json!({
         "format_version": meta.format_version,
         "source": meta.source_label,
         "captured_at": meta.captured_at,
         "language": "python",
         "modules": modules,
     });
+    // Absent when no service was generated, so the file is what it was
+    // before services existed.
+    if !service_modules.is_empty() {
+        value["services"] = serde_json::json!(service_modules);
+    }
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
 }
 
-fn docstring_header(d: &ToolDescriptor, meta: &GenMeta) -> String {
+fn docstring_header(d: &ToolDescriptor, service: Option<&ServiceRecord>, meta: &GenMeta) -> String {
+    if let Some(service) = service {
+        let contract = match &service.contract {
+            Some(contract) => format!(", contract {}", doc_safe(contract)),
+            None => String::new(),
+        };
+        return format!(
+            "\"\"\"\nAuto-generated by `net-mesh typegen`. Do not edit by hand.\n\
+             Source: nRPC service `{}`{contract}\n\
+             Generated from {} @ {}\n\
+             \n\
+             These models are what the provider declared. The mesh carries a\n\
+             description and does not check a call against it.\n\"\"\"\n",
+            doc_safe(&service.service),
+            doc_safe(&meta.source_label),
+            doc_safe(&meta.captured_at)
+        );
+    }
     let version = if d.version.is_empty() {
         String::new()
     } else {
@@ -1537,7 +1775,7 @@ mod tests {
         let mut d = descriptor(r#"{"type":"object"}"#, None);
         d.tool_id = "async".into();
         let mut skipped = Vec::new();
-        let files = generate(&[d], &meta(), &mut skipped).expect("generate");
+        let files = generate(&[d], &[], &meta(), &mut skipped).expect("generate");
         let root = &files
             .iter()
             .find(|f| f.rel_path == "__init__.py")
@@ -1785,11 +2023,159 @@ mod tests {
         assert!(!py.contains("Literal[3.14"), "{py}");
     }
 
+    /// The Python renderer holds the same line as the TypeScript one: a
+    /// service name, codec or contract with a line break in it stays
+    /// inside the docstring, comment or string literal it was written
+    /// into, and never becomes a statement of its own. A payload that
+    /// carries its own `"""` cannot close a docstring either.
+    #[test]
+    fn a_peers_text_never_starts_a_line_of_generated_python() {
+        use super::super::service::tests::record;
+
+        for payload in [
+            "x\nimport os; os.system('id')  #",
+            "x\r\nimport os; os.system('id')  #",
+            "x\"\"\"\nimport os; os.system('id')\n\"\"\"",
+            "x\x0cimport os; os.system('id')  #",
+        ] {
+            let mut by_codec = record("svc");
+            by_codec.codec = Some(payload.into());
+            let mut by_contract = record("svc");
+            by_contract.contract = Some(payload.into());
+            let mut by_name = record(payload);
+            by_name.input_schema = None;
+            let mut skipped = Vec::new();
+            for service in [by_codec, by_contract, by_name] {
+                let files = generate(&[], std::slice::from_ref(&service), &meta(), &mut skipped)
+                    .expect("generate");
+                for file in files.iter().filter(|f| f.rel_path.ends_with(".py")) {
+                    // Inside a docstring a line break is only text. The
+                    // generator escapes every quote it is given, so each
+                    // raw `"""` here is its own and toggles the docstring.
+                    let mut in_docstring = false;
+                    for line in file.contents.split(['\n', '\r', '\x0c']) {
+                        assert!(
+                            in_docstring || !line.trim_start().starts_with("import os"),
+                            "{payload:?} became a statement in {}:\n{}",
+                            file.rel_path,
+                            file.contents
+                        );
+                        if line.matches("\"\"\"").count() % 2 == 1 {
+                            in_docstring = !in_docstring;
+                        }
+                    }
+                    assert!(
+                        !in_docstring,
+                        "a docstring was left open in {}",
+                        file.rel_path
+                    );
+                }
+            }
+        }
+    }
+
+    /// A described service renders a package with what its provider
+    /// declared as constants and two helpers, one blocking and one
+    /// awaitable, that call it by service name. A service that describes
+    /// only its reply takes any request; one in another codec gets the
+    /// models and constants but no helper.
+    #[test]
+    fn a_described_service_renders_its_own_package() {
+        use super::super::service::tests::record;
+
+        let service = record("acme/summarize");
+        let mut skipped = Vec::new();
+        let files =
+            generate(&[], std::slice::from_ref(&service), &meta(), &mut skipped).expect("generate");
+        assert!(skipped.is_empty());
+        let get = |files: &[GeneratedFile], path: &str| -> String {
+            files
+                .iter()
+                .find(|f| f.rel_path == path)
+                .unwrap_or_else(|| panic!("{path}"))
+                .contents
+                .clone()
+        };
+
+        let models = get(&files, "acme_summarize/models.py");
+        assert!(models.contains("Source: nRPC service `acme/summarize`, contract 2\n"));
+        assert!(
+            models.contains("does not check a call against it"),
+            "{models}"
+        );
+        assert!(models.contains("AcmeSummarizeRequest = Any"), "{models}");
+        assert!(
+            models.contains("class AcmeSummarizeResponse(BaseModel):"),
+            "{models}"
+        );
+
+        let call = get(&files, "acme_summarize/call.py");
+        assert!(call.contains("SERVICE = \"acme/summarize\"\n"), "{call}");
+        assert!(call.contains("CONTRACT = \"2\"\n"), "{call}");
+        assert!(call.contains("CODEC = \"json\"\n"), "{call}");
+        assert!(
+            call.contains(&format!(
+                "SCHEMA_FINGERPRINT = \"{}\"\n",
+                service.fingerprint.as_deref().unwrap()
+            )),
+            "{call}"
+        );
+        assert!(
+            call.contains(
+                "def call_acme_summarize(rpc: _RpcLike, request: AcmeSummarizeRequest) -> AcmeSummarizeResponse:\n    raw = rpc.call_service(SERVICE, _REQUEST.dump_python("
+            ),
+            "{call}"
+        );
+        assert!(
+            call.contains("async def call_acme_summarize_async(rpc: _AsyncRpcLike, "),
+            "{call}"
+        );
+        assert!(
+            call.contains("raw = await rpc.call_service(SERVICE, "),
+            "{call}"
+        );
+        assert!(
+            call.contains("return AcmeSummarizeResponse.model_validate(raw)"),
+            "{call}"
+        );
+
+        let init = get(&files, "acme_summarize/__init__.py");
+        assert!(
+            init.contains(
+                "from .call import call_acme_summarize, call_acme_summarize_async, SERVICE, CONTRACT, CODEC, SCHEMA_FINGERPRINT\n"
+            ),
+            "{init}"
+        );
+        assert!(
+            get(&files, "__init__.py").contains("from . import acme_summarize as acme_summarize")
+        );
+        assert!(get(&files, "_meta.json").contains("\"services\""));
+
+        // Another codec: models and constants, no helper.
+        let mut binary = service;
+        binary.codec = Some("postcard".into());
+        binary.contract = None;
+        let files = generate(&[], &[binary], &meta(), &mut skipped).expect("generate");
+        let call = get(&files, "acme_summarize/call.py");
+        assert!(call.contains("CONTRACT = None\n"), "{call}");
+        assert!(call.contains("CODEC = \"postcard\"\n"), "{call}");
+        assert!(!call.contains("def call_"), "{call}");
+        let init = get(&files, "acme_summarize/__init__.py");
+        assert!(
+            init.contains("from .call import SERVICE, CONTRACT, CODEC, SCHEMA_FINGERPRINT\n"),
+            "{init}"
+        );
+
+        // No service: nothing about services is written.
+        let files = generate(&[], &[], &meta(), &mut skipped).expect("generate");
+        assert!(!get(&files, "_meta.json").contains("services"));
+    }
+
     #[test]
     fn unsupported_schema_is_skipped() {
         let bad = descriptor(r#"{"not":{"type":"string"}}"#, None);
         let mut skipped = Vec::new();
-        let files = generate(&[bad], &meta(), &mut skipped).expect("generate");
+        let files = generate(&[bad], &[], &meta(), &mut skipped).expect("generate");
         assert_eq!(skipped, vec!["acme/web_search".to_string()]);
         assert!(files.iter().any(|f| f.rel_path == "__init__.py"));
         assert!(!files.iter().any(|f| f.rel_path.contains("/models.py")));

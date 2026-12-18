@@ -418,6 +418,372 @@ than "wait forever," and a request past the provider's policy is refused at open
 — and no protected call retries underneath. The proof, the lifetime rule, and the
 streaming-only refusals are in [Protected streaming](/docs/guides/protected-streaming).
 
+## Describing a service
+
+A served service announces its name and nothing else. A peer that discovers `summarize` learns that it exists, not that it takes `{ text }` and returns `{ summary }`. Caller and provider agree on the types because they share the code that defines them.
+
+Describe a service to announce more. A description has four fields, and every one is optional:
+
+| Field | What it says |
+|---|---|
+| Input schema | The JSON Schema of the request body |
+| Output schema | The JSON Schema of the response body; for a streaming service, of one item |
+| Codec | The codec the bodies travel in, such as `json` |
+| Contract | A version of the service's contract, chosen by the provider |
+
+In Rust, `service_descriptor_for` derives both schemas from the handler's types, and the `serve_rpc_*_described` calls describe and serve in one step. The other bindings take the schema as text:
+
+```rust
+use net_sdk::mesh_rpc::Codec;
+use net_sdk::service_descriptor::service_descriptor_for;
+use schemars::JsonSchema;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct SummarizeReq { text: String }
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct SummarizeResp { summary: String }
+
+let handle = mesh.serve_rpc_typed_described(
+    "summarize",
+    Codec::Json,
+    service_descriptor_for::<SummarizeReq, SummarizeResp>().with_contract("2"),
+    |req: SummarizeReq| async move {
+        Ok::<_, String>(SummarizeResp { summary: summarize(&req.text) })
+    },
+)?;
+```
+
+```typescript
+const REPLY = JSON.stringify({
+  type: 'object',
+  properties: { summary: { type: 'string' } },
+  required: ['summary'],
+});
+
+const description = rpc.describeService('summarize', {
+  outputSchema: REPLY,
+  contract: '2',
+});
+const handle = rpc.serve<SummarizeReq, SummarizeResp>('summarize', summarize);
+```
+
+```python
+import json
+
+REPLY = json.dumps({
+    "type": "object",
+    "properties": {"summary": {"type": "string"}},
+    "required": ["summary"],
+})
+
+description = rpc.describe_service("summarize", output_schema=REPLY, contract="2")
+handle = rpc.serve("summarize", summarize)
+```
+
+```go
+const reply = `{"type":"object","properties":{"summary":{"type":"string"}},` +
+    `"required":["summary"]}`
+
+description, err := raw.DescribeService("summarize", net.ServiceDescriptor{
+    OutputSchema: reply,
+    Codec:        "json",
+    Contract:     "2",
+})
+if err != nil {
+    return err
+}
+defer description.Close()
+```
+
+`service_descriptor_for` needs the SDK's `tool` feature. Describing and serving are independent, and either may come first: a description is announced while its service is served and the description is held. Closing it (dropping it, in Rust) withdraws the description and leaves the service running, announced by name alone. The TypeScript and Python typed wrappers only speak JSON, so they declare the `json` codec unless you name another; Go declares what you pass.
+
+A peer reads a description from its own capability index, with no call to the provider:
+
+```rust
+if let Some(service) = mesh.service_descriptor(provider_node_id, "summarize") {
+    println!("returns {:?}", service.output_schema);
+    println!("contract {:?}", service.contract);
+}
+let providers = mesh.service_descriptors("summarize"); // one entry per provider
+let services = mesh.node_services(provider_node_id);   // every service of one node
+```
+
+```typescript
+const service = rpc.serviceDescriptor(providerNodeId, 'summarize');
+if (service) {
+  console.log(service.outputSchema, service.contract);
+}
+const providers = rpc.serviceDescriptors('summarize'); // [{ nodeId, service }]
+const services = rpc.nodeServices(providerNodeId);     // [{ name, service }]
+```
+
+```python
+service = rpc.service_descriptor(provider_node_id, "summarize")
+if service is not None:
+    print(service["output_schema"], service["contract"])
+providers = rpc.service_descriptors("summarize")  # [(node_id, service)]
+services = rpc.node_services(provider_node_id)    # [(name, service)]
+```
+
+```go
+service, err := raw.ServiceDescriptor(providerNodeID, "summarize")
+if err == nil && service != nil {
+    fmt.Println(service.OutputSchema, service.Contract)
+}
+providers, err := raw.ServiceDescriptors("summarize") // one entry per provider
+services, err := raw.NodeServices(providerNodeID)     // every service of one node
+```
+
+The lookup returns nothing when the node is not known to serve the service, and a description with every field empty when it serves it without describing it. Providers of one service may describe it differently; `service_descriptors` reports each as it is and never merges them.
+
+**A description is the provider's claim.** The mesh carries it and checks its shape, not its truth: nothing compares a request or a reply against the schema. Treat it as you would any documentation from the peer, and validate what you receive if it matters.
+
+What a description may hold:
+
+- A schema is JSON Schema text of at most 64 KiB, and must parse as a JSON object or a boolean.
+- A contract is 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`.
+- A codec is 1 to 32 characters from the same set plus `+`.
+- A description that breaks a limit is refused when you declare it, and nothing is announced.
+
+Alongside the fields, a provider announces a **schema fingerprint**: 32 hex digits computed from the codec and both schemas. Whitespace and key order in the schema text do not change it, and the contract is not part of it. Two providers with the same fingerprint declared the same schemas. Each binding computes it for a description you hold (`ServiceDescriptor::fingerprint` in Rust, `serviceSchemaFingerprint`, `service_schema_fingerprint`, `net.ServiceSchemaFingerprint`), so a caller can compare what it was built against with what a provider announces.
+
+Schemas derived in different languages differ in text even when the types agree, so their fingerprints differ too. When a service has providers in more than one language, compare the contract instead: it is whatever string the providers agree to announce.
+
+A schema travels apart from the service's own announcement entry, so a peer can briefly hold the fingerprint before the schema arrives. Each binding tells you whether what it holds is complete: `fingerprint_matches()` in Rust, and a `whole` field elsewhere.
+
+Three things a description does not do:
+
+- **Old peers are unaffected.** A peer that predates descriptions still sees the service by name and calls it as before.
+- **Private services are not described.** A service served to an organization keeps its description to itself; only public services announce one.
+- **Schemas count toward the announcement.** A node's announcement has a size budget, and a description that would push it over is refused when you declare it.
+
+On the command line, `net-mesh cap show` and `net-mesh cap nodes` list each service a node announces with its contract and schema fingerprint.
+
+### Calling only providers on one contract
+
+While providers are being upgraded, one service can have providers on two contracts at once. A caller can ask to be routed only to those on the contract it was written for. The request is a header on the call, like `net-where`, and it applies to every call that routes by service name:
+
+```rust
+use net_sdk::mesh_rpc::{CallOptionsExt, CallOptionsTyped};
+
+let opts = CallOptionsTyped::default().with_contract("2")?;
+
+let reply: SummarizeResp = mesh
+    .call_service_typed("summarize", &SummarizeReq { text: "…".into() }, opts)
+    .await?;
+```
+
+```typescript
+import { contractHeader } from '@net-mesh/sdk';
+
+const reply = await rpc.callService<SummarizeReq, SummarizeResp>(
+  'summarize',
+  { text: '…' },
+  { requestHeaders: [contractHeader('2')] },
+);
+```
+
+```python
+from net_sdk import contract_header
+
+reply = rpc.call_service(
+    "summarize",
+    {"text": "…"},
+    {"request_headers": [contract_header("2")]},
+)
+```
+
+The Go typed calls take no request headers, so Go cannot select by contract on a call. `with_schema_fingerprint`, `schemaFingerprintHeader` and `schema_fingerprint_header` select on the schema fingerprint the same way.
+
+How selection behaves:
+
+- **It is an exact match** on what a provider announced. Nothing compares schemas structurally: two providers whose schemas differ by one optional field have different fingerprints.
+- **A call that names nothing is routed as before**, to any provider of the service.
+- **A provider that does not describe the service is on no contract**, so a caller that names one is never routed to it.
+- **No match is its own error.** When providers exist and none matches, the call fails with `RpcError::NoRoute` whose reason begins `no provider matches the selector` and says how many providers there are. A service nobody serves reports `no nodes advertise` instead. The prefix is exported as `SELECTOR_MISMATCH_REASON` in all three SDKs.
+- **A value no provider could announce is refused** when the header is built.
+- **It reflects discovery.** Selection uses what the caller has heard announced, as every routed call does. In Rust, `find_service_nodes_matching` returns the same providers without making a call.
+
+Select on the contract when providers are written in more than one language. Their derived schemas differ in text, so their fingerprints differ even when the types agree.
+
+### Checking calls against a description
+
+Nothing checks a call against a description unless you ask. Either side can opt in, and each of four checks is switched on its own:
+
+| Who | Checks | A mismatch |
+|---|---|---|
+| Provider | requests | is answered with status `0x8002`; the handler does not run |
+| Provider | its own replies | is answered with status `0x8003`; the reply is withheld |
+| Caller | its own requests | fails before anything is sent |
+| Caller | replies | fails instead of returning the reply |
+
+A provider switches its checks on when it serves. The service must be described first; the checks run against that description:
+
+```rust
+use net_sdk::service_validation::Checks;
+
+// Describes, serves and checks in one step. Needs the SDK's `validate` feature.
+let handle = mesh.serve_rpc_typed_validated(
+    "summarize",
+    Codec::Json,
+    service_descriptor_for::<SummarizeReq, SummarizeResp>(),
+    Checks::BOTH,
+    |req: SummarizeReq| async move {
+        Ok::<_, String>(SummarizeResp { summary: summarize(&req.text) })
+    },
+)?;
+```
+
+```typescript
+rpc.describeService('summarize', { inputSchema: REQUEST, outputSchema: REPLY });
+const handle = rpc.serve<SummarizeReq, SummarizeResp>('summarize', summarize, {
+  validate: { requests: true, replies: true },
+});
+```
+
+```python
+rpc.describe_service("summarize", input_schema=REQUEST, output_schema=REPLY)
+handle = rpc.serve(
+    "summarize", summarize, check_requests=True, check_replies=True
+)
+```
+
+```go
+handle, err := net.TypedServeWithOptions(rpc, "summarize", summarize,
+    net.ServeOptions{CheckRequests: true, CheckReplies: true})
+```
+
+A caller compiles a validator once, from what a provider announced or from a description it holds, and passes it to the calls it wants checked:
+
+```rust
+use net_sdk::service_validation::{Checks, ServiceValidator, ValidatedCallError};
+
+let announced = mesh.service_descriptor(provider_node_id, "summarize").unwrap();
+let validator = ServiceValidator::from_announced("summarize", &announced)?;
+
+let reply: Result<SummarizeResp, _> = mesh
+    .call_typed_validated(
+        provider_node_id,
+        "summarize",
+        &SummarizeReq { text: "…".into() },
+        CallOptionsTyped::default(),
+        &validator,
+        Checks::REPLIES,
+    )
+    .await;
+if let Err(ValidatedCallError::Violation(violation)) = &reply {
+    // Who checked (provider or caller) and which body (request or reply).
+    eprintln!("{} check of the {} failed", violation.side, violation.direction);
+}
+```
+
+```typescript
+import { schemaViolation } from '@net-mesh/core/mesh_rpc';
+
+const validator = rpc.serviceValidator(providerNodeId, 'summarize');
+try {
+  const reply = await rpc.call<SummarizeReq, SummarizeResp>(
+    providerNodeId,
+    'summarize',
+    { text: '…' },
+    { validate: { validator, replies: true } },
+  );
+} catch (err) {
+  const violation = schemaViolation(err); // { side, direction, detail } | null
+}
+```
+
+```python
+from net.mesh_rpc import schema_violation
+
+validator = rpc.service_validator(provider_node_id, "summarize")
+try:
+    reply = rpc.call(
+        provider_node_id,
+        "summarize",
+        {"text": "…"},
+        {"validate": {"validator": validator, "replies": True}},
+    )
+except RpcError as err:
+    violation = schema_violation(err)  # {"side", "direction", "detail"} or None
+```
+
+```go
+validator, err := raw.ServiceValidator(providerNodeID, "summarize")
+if err != nil {
+    return err
+}
+defer validator.Close()
+
+reply, err := net.TypedCallValidated[SummarizeReq, SummarizeResp](
+    ctx, rpc, providerNodeID, "summarize", SummarizeReq{Text: "…"},
+    net.CallValidation{Validator: validator, Replies: true},
+)
+if violation := net.SchemaViolationOf(err); violation != nil {
+    // violation.Provider, violation.Request, violation.Detail
+}
+```
+
+To build a validator from a description you hold instead, use `ServiceValidator::compile`, `compileServiceValidator`, `ServiceValidator.compile` or `net.CompileServiceValidator`.
+
+**Streams are checked item by item.** The response schema describes one item, and the same switches apply to a server-streaming call:
+
+- A provider that checks its replies withholds the first item that fails and every item after it, and ends the stream there with status `0x8003`. It does not wait for the handler to return: the handler is cancelled, so one that ignores what its sink reports cannot keep a caller waiting. Items before the failing one were valid and have already gone out.
+- A caller that checks replies gets the violation in place of the first item that fails, and the stream is cancelled there. Items before it were valid and have already been yielded.
+
+In Rust the calls are `serve_rpc_streaming_typed_validated` and `call_streaming_typed_validated`. In TypeScript and Python the same `validate` options work on `serveStreaming` / `serve_streaming` and on the streaming calls. In Go, pass the options to `TypedServeStreamingWithOptions` and call `TypedCallStreamingValidated`. Client-streaming and duplex calls are not integrated; check each item with the validator yourself.
+
+**A check you ask for is run or refused, never skipped.** In TypeScript and Python `validate` is an option on the call, so it can be passed to any call that takes options:
+
+- **Retried and hedged calls run it** (`callWithRetry` / `call_with_retry`, `callWithHedgeTo` / `call_with_hedge_to`). The request is checked once, before the first attempt, and one that fails is not sent or retried. The reply that ends the call is checked before it is returned.
+- **Client-streaming and duplex calls refuse it** (`callClientStream`, `callDuplex`, `call_client_stream`, `call_duplex`, sync and async) with an error, before anything is opened.
+- **Go refuses the serve flags on the same shapes:** `ServeClientStreamWithOptions` and `ServeDuplexWithOptions` return `net.ErrChecksNotSupported` when `CheckRequests` or `CheckReplies` is set, and register nothing.
+
+**How a violation reaches you.** It says which side checked and which body failed:
+
+- **The provider's verdict** is a server error with status `0x8002` or `0x8003` whose message begins `net-schema-violation:request: ` or `net-schema-violation:reply: `. Every caller sees it, whether or not it validates anything itself.
+- **The caller's own check** fails the call with the error a body it cannot send or accept already has: a codec error, encode for a request and decode for a reply, carrying the same marker.
+- **One helper reads either back:** `ValidatedCallError::Violation` or `provider_violation` in Rust, `schemaViolation(err)` in TypeScript, `schema_violation(err)` in Python, `net.SchemaViolationOf(err)` in Go.
+
+The status alone is not a violation. An application may use `0x8002` for its own ends, so the helpers require the marked message to agree with it.
+
+What to know before switching it on:
+
+- **Nothing is checked until a call or a service asks.** In Rust the code is also behind the SDK's `validate` feature, which is not part of `full`. The TypeScript, Python and Go bindings carry it in every build.
+- **No language has a validator of its own.** The checks are one Rust implementation; the bindings forward to it.
+- **JSON only.** A JSON Schema describes the JSON form of a value. A description that names another codec cannot be checked, and asking to is refused when the service is registered or the validator is built.
+- **A check needs a schema.** Asking to check a direction the description has no schema for is refused, not ignored.
+- **Schemas are compiled once**, when the service is registered or the validator is built.
+- **A reply that fails the provider's own check is never delivered as a success.** It is the provider's fault, and the caller is told so.
+- **Nothing of a withheld reply is quoted.** The verdict on a reply names the schema rule that failed (`the reply does not satisfy `/properties/summary/type``) and nothing from the reply itself: not the value, not a key it added. A verdict on a request does quote the request, whose only reader is the caller that sent it.
+- **Announced schemas are untrusted.** A schema can only refer to itself: a `$ref` to a URL or a file is not fetched, and the schema is refused. `pattern` is matched in linear time; a pattern that needs lookaround or a backreference is refused.
+- **A caller's validator needs the whole description.** A schema travels apart from the service's own entry, so building one from an announcement is refused until all of it has arrived.
+
+### Generating types from a description
+
+A caller that does not share the provider's code can generate the types instead. `net-mesh typegen` reads described services and writes TypeScript interfaces or Pydantic models, with a helper that calls the service by name:
+
+```sh
+net-mesh typegen generate --language ts --service summarize --out ./generated
+net-mesh typegen snapshot --all-services --out ./services.snapshot
+net-mesh typegen diff --from ./old.snapshot --to ./new.snapshot --exit-code
+```
+
+```typescript
+import { callSummarize, SummarizeMeta } from './generated';
+
+const reply = await callSummarize(rpc, { text: '…' }); // typed from the schema
+console.log(SummarizeMeta.contract);                   // what the provider declared
+```
+
+```python
+from generated.summarize import SummarizeRequest, call_summarize
+
+reply = call_summarize(rpc, SummarizeRequest(text="…"))  # validated into the model
+```
+
+Services are opt-in there: a `typegen` run that names none generates tools only, as before. A snapshot pins the description, so generation is reproducible offline, and `typegen diff` reports a change of contract and flags a reply field that went away. The full flag surface is in the [CLI reference](/docs/reference/cli#net-mesh-typegen).
+
 ## Capability-targeted calls
 
 The interesting cases come when you don't just want *any* server — you want a server that matches some capability. nRPC carries a serialized predicate alongside the call. Servers that opt into predicate-pushdown evaluate it against their local capability set; a mismatched server refuses the call without invoking the handler:

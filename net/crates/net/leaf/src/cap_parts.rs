@@ -493,7 +493,9 @@ fn contribution(entry: &Entry) -> Option<Contribution> {
             if entry.id.is_empty() || entry.id.len() > MAX_SERVICE_ID_LEN {
                 return None;
             }
-            Some(Contribution::Tags(vec![format!("nrpc:{}", entry.id)]))
+            let mut tags = vec![format!("nrpc:{}", entry.id)];
+            tags.extend(service_selector_tags(&entry.id, &entry.body)?);
+            Some(Contribution::Tags(tags))
         }
         EntryKind::TOOL => {
             let value: Value = serde_json::from_slice(&entry.body).ok()?;
@@ -524,6 +526,58 @@ fn contribution(entry: &Entry) -> Option<Contribution> {
         }
         _ => Some(Contribution::Opaque),
     }
+}
+
+/// The longest contract version a service may declare. The core's
+/// `MAX_SERVICE_CONTRACT_LEN`.
+const MAX_SERVICE_CONTRACT_LEN: usize = 64;
+
+/// The length of a schema fingerprint, in hex digits. The core's
+/// `SERVICE_FINGERPRINT_HEX_LEN`.
+const SERVICE_FINGERPRINT_HEX_LEN: usize = 32;
+
+/// The selector tags a `service` entry's body declares: the core's
+/// `nrpc-contract:<name>=<contract>` and `nrpc-schema:<name>=<fingerprint>`,
+/// in that order. A service that declares neither has the body `{}`, and
+/// unknown fields are ignored. `None` when the body is not the format or a
+/// selector is one a native receiver refuses.
+///
+/// A service's schemas are not here: they ride `meta` entries, which reach
+/// the view's metadata like any other.
+fn service_selector_tags(name: &str, body: &[u8]) -> Option<Vec<String>> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let field = |key: &str| match object.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => Some(Some(s.as_str())),
+        Some(_) => None,
+    };
+    let mut tags = Vec::new();
+    if let Some(contract) = field("contract")? {
+        let well_formed = !contract.is_empty()
+            && contract.len() <= MAX_SERVICE_CONTRACT_LEN
+            && contract
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'));
+        if !well_formed {
+            return None;
+        }
+        tags.push(format!("nrpc-contract:{name}={contract}"));
+    }
+    if let Some(fingerprint) = field("fingerprint")? {
+        let well_formed = fingerprint.len() == SERVICE_FINGERPRINT_HEX_LEN
+            && fingerprint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !well_formed {
+            return None;
+        }
+        tags.push(format!("nrpc-schema:{name}={fingerprint}"));
+    }
+    if tags.iter().any(|tag| tag.len() > MAX_TAG_LEN) {
+        return None;
+    }
+    Some(tags)
 }
 
 /// One origin's view, built from its entries as they land.

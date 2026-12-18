@@ -3797,18 +3797,32 @@ class MeshRpc:
         service: str,
         handler: Callable[[bytes], bytes],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> "ServeHandle":
-        """Register a unary handler callable as ``handler(req) -> bytes``."""
+        """Register a unary handler callable as ``handler(req) -> bytes``.
+
+        ``check_requests`` / ``check_replies`` check bodies against the
+        description this node declared for ``service``
+        (``describe_service``, which must come first): each request before
+        the handler runs, each reply before it is sent."""
         ...
     def serve_streaming(
         self,
         service: str,
         handler: Callable[[bytes, ResponseSinkSend], Any],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> "ServeHandle":
         """Register a server-streaming handler callable as
         ``handler(req, sink)``; emit chunks via ``sink.send(bytes)``. The
-        substrate emits the terminal frame when the handler returns."""
+        substrate emits the terminal frame when the handler returns.
+
+        ``check_requests`` / ``check_replies`` check the request and every
+        item against the description this node declared for ``service``."""
         ...
     def serve_client_stream(
         self,
@@ -3912,6 +3926,42 @@ class MeshRpc:
     def find_service_nodes(self, service: str) -> List[int]:
         """Every node id currently advertising ``nrpc:<service>`` in the
         local capability index."""
+        ...
+    def describe_service(
+        self,
+        service: str,
+        *,
+        input_schema: Optional[str] = None,
+        output_schema: Optional[str] = None,
+        codec: Optional[str] = None,
+        contract: Optional[str] = None,
+    ) -> ServiceDescription:
+        """Declare what ``service`` says about itself: its request and
+        response schemas (JSON Schema, as text), its codec and a contract
+        version. Announced with the service while it is served publicly.
+        Raises ``RpcError`` when the description is malformed, over a
+        limit, a duplicate, or would make this node's announcement
+        unsendable."""
+        ...
+    def service_validator(self, node_id: int, service: str) -> "ServiceValidator":
+        """A validator compiled from what ``node_id`` announced about its
+        ``service``. Raises when it is not announced, or not whole yet."""
+        ...
+    def service_descriptor(
+        self, node_id: int, service: str
+    ) -> Optional[Dict[str, Any]]:
+        """What ``node_id`` announces about its ``service``, or ``None``
+        when it is not known to announce the service at all."""
+        ...
+    def service_descriptors(
+        self, service: str
+    ) -> List[Tuple[int, Dict[str, Any]]]:
+        """What each provider of ``service`` announces about it, by node
+        id. Providers that disagree are reported as they are."""
+        ...
+    def node_services(self, node_id: int) -> List[Tuple[str, Dict[str, Any]]]:
+        """Every service ``node_id`` announces, by name, with what each
+        declares."""
         ...
     def set_observer(
         self, observer: Optional[Callable[[RpcCallEvent], Any]] = None
@@ -4063,6 +4113,73 @@ class AsyncDuplexCall:
     def call_id(self) -> int: ...
     def flow_controlled(self) -> bool: ...
 
+class ServiceValidator:
+    """A service's schemas, compiled once, ready to check JSON bodies.
+
+    Build one per service and keep it: from a description you hold
+    (``ServiceValidator.compile``) or from what a provider announced
+    (``MeshRpc.service_validator``).
+
+    A body that does not match raises ``RpcCodecError``: the message is
+    ``nrpc:codec_encode:`` (a request) or ``nrpc:codec_decode:`` (a reply)
+    followed by ``net-schema-violation:``.
+    """
+
+    @staticmethod
+    def compile(
+        service: str,
+        *,
+        input_schema: Optional[str] = None,
+        output_schema: Optional[str] = None,
+        codec: Optional[str] = None,
+    ) -> "ServiceValidator": ...
+    @property
+    def service(self) -> str: ...
+    @property
+    def checks_requests(self) -> bool: ...
+    @property
+    def checks_replies(self) -> bool: ...
+    def check_request(self, body: bytes) -> None: ...
+    def check_reply(self, body: bytes) -> None: ...
+
+class ServiceDescription:
+    """What a service declares about itself, for as long as this is open.
+
+    Returned by ``MeshRpc.describe_service`` / ``AsyncMeshRpc.describe_service``.
+    ``close()`` withdraws the description; the service keeps running,
+    announced by name alone. ``close`` is idempotent, and leaving the
+    ``with`` block closes for you.
+
+    The mesh owns the description: dropping this handle (``del``, refcount
+    0) does NOT withdraw it. The mesh's ``shutdown()`` does.
+    """
+
+    @property
+    def service(self) -> str: ...
+    def close(self) -> None: ...
+    def is_closed(self) -> bool: ...
+    def __enter__(self) -> "ServiceDescription": ...
+    def __exit__(
+        self,
+        exc_type: Optional[type],
+        exc_value: Optional[BaseException],
+        traceback: Optional[Any],
+    ) -> bool: ...
+
+
+def service_schema_fingerprint(
+    *,
+    input_schema: Optional[str] = None,
+    output_schema: Optional[str] = None,
+    codec: Optional[str] = None,
+) -> Optional[str]:
+    """The schema fingerprint of a description: what a provider declaring
+    it announces, and what a caller can select providers on. ``None`` when
+    it declares neither a schema nor a codec. Whitespace and key order in
+    the schema text do not change it."""
+    ...
+
+
 class ServeHandle:
     """Handle to a registered nRPC service.
 
@@ -4093,6 +4210,9 @@ class AsyncMeshRpc:
         service: str,
         handler: Callable[[bytes], Any],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle: ...
     async def call(
         self,
@@ -4108,6 +4228,42 @@ class AsyncMeshRpc:
         opts: Optional[Dict[str, Any]] = None,
     ) -> bytes: ...
     def find_service_nodes(self, service: str) -> List[int]: ...
+    def describe_service(
+        self,
+        service: str,
+        *,
+        input_schema: Optional[str] = None,
+        output_schema: Optional[str] = None,
+        codec: Optional[str] = None,
+        contract: Optional[str] = None,
+    ) -> ServiceDescription:
+        """Declare what ``service`` says about itself: its request and
+        response schemas (JSON Schema, as text), its codec and a contract
+        version. Announced with the service while it is served publicly.
+        Raises ``RpcError`` when the description is malformed, over a
+        limit, a duplicate, or would make this node's announcement
+        unsendable."""
+        ...
+    def service_validator(self, node_id: int, service: str) -> "ServiceValidator":
+        """A validator compiled from what ``node_id`` announced about its
+        ``service``. Raises when it is not announced, or not whole yet."""
+        ...
+    def service_descriptor(
+        self, node_id: int, service: str
+    ) -> Optional[Dict[str, Any]]:
+        """What ``node_id`` announces about its ``service``, or ``None``
+        when it is not known to announce the service at all."""
+        ...
+    def service_descriptors(
+        self, service: str
+    ) -> List[Tuple[int, Dict[str, Any]]]:
+        """What each provider of ``service`` announces about it, by node
+        id. Providers that disagree are reported as they are."""
+        ...
+    def node_services(self, node_id: int) -> List[Tuple[str, Dict[str, Any]]]:
+        """Every service ``node_id`` announces, by name, with what each
+        declares."""
+        ...
     async def call_streaming(
         self,
         target_node_id: int,
@@ -4150,6 +4306,9 @@ class AsyncMeshRpc:
         service: str,
         handler: Callable[[bytes, ResponseSinkSend], Any],
         handler_timeout_ms: Optional[int] = None,
+        *,
+        check_requests: bool = False,
+        check_replies: bool = False,
     ) -> ServeHandle: ...
 
 # ----- T2: cortex -----

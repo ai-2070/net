@@ -168,12 +168,18 @@ try:
         RpcTimeoutError,
         RpcTransportError,
         ServeHandle,
+        ServiceDescription,
+        ServiceValidator,
+        service_schema_fingerprint,
     )
 except ImportError:
     pass
 else:
     __all__.extend(
         [
+            "ServiceDescription",
+            "ServiceValidator",
+            "service_schema_fingerprint",
             "AsyncClientStreamCall",
             "AsyncDuplexCall",
             "AsyncDuplexSink",

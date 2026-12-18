@@ -401,6 +401,11 @@ impl Mesh {
     /// degrade to whatever's available (no error if `hedges=2` but
     /// only 1 candidate exists — you just get a straight call).
     ///
+    /// A contract or schema fingerprint named on `opts`
+    /// (`with_contract`, `with_schema_fingerprint`) narrows the
+    /// candidates first, as on every service-name call: a hedge never
+    /// races a provider the caller did not ask for.
+    ///
     /// `opts.routing_policy` is ignored (hedge picks its own
     /// candidates from the service registry).
     /// `opts.filter_unhealthy` is also ignored: hedge's whole
@@ -415,7 +420,7 @@ impl Mesh {
         opts: CallOptions,
         policy: &HedgePolicy,
     ) -> std::result::Result<RpcReply, RpcError> {
-        let candidates = self.resolve_hedge_candidates(service)?;
+        let candidates = self.resolve_hedge_candidates(service, &opts)?;
         let total = (1 + policy.hedges as usize).min(candidates.len());
         let chosen = &candidates[..total];
         hedge_race(self, chosen, service, payload, opts, policy.delay).await
@@ -475,14 +480,19 @@ impl Mesh {
         })
     }
 
-    fn resolve_hedge_candidates(&self, service: &str) -> std::result::Result<Vec<u64>, RpcError> {
-        let mut candidates = self.find_service_nodes(service);
-        if candidates.is_empty() {
-            return Err(RpcError::NoRoute {
-                target: 0,
-                reason: format!("no nodes advertise `nrpc:{service}`"),
-            });
-        }
+    /// The providers a hedge races, from the same lookup every
+    /// service-name call starts with: a contract or schema fingerprint the
+    /// caller named on `opts` narrows them here too. Resolving providers
+    /// without it let a hedge answer a caller on contract 2 from a provider
+    /// on contract 1, as a success.
+    fn resolve_hedge_candidates(
+        &self,
+        service: &str,
+        opts: &CallOptions,
+    ) -> std::result::Result<Vec<u64>, RpcError> {
+        let mut candidates = self
+            .node()
+            .service_nodes_for_call(service, &opts.request_headers)?;
         // Sort so the prefix taken by the hedge is deterministic
         // for a stable registry. Composes with caller-side
         // observability (the same call always picks the same

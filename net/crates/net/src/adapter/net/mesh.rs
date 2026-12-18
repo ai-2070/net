@@ -1051,9 +1051,13 @@ mod capability_parts;
 mod msg2_copies;
 #[path = "redial.rs"]
 mod redial;
+#[cfg(feature = "cortex")]
+use super::behavior::service_descriptor::ServiceDescriptor;
 use super::reroute::ReroutePolicy;
 use super::route::{RoutingHeader, ROUTING_HEADER_SIZE, ROUTING_MAGIC};
 use super::router::{NetRouter, RouterConfig};
+#[cfg(feature = "cortex")]
+use super::service_descriptions::{DescribeServiceError, ServiceDescription, ServiceDescriptions};
 use super::session::{
     ControlDebitGuard, CreditMode, NetSession, StreamCloseOutcome, StreamDrainState,
     StreamLifetime, StreamState, StreamTerminalCause, TxAdmission, TxCallReservation, TxRequest,
@@ -14120,6 +14124,10 @@ pub struct MeshNode {
     /// so a genuine reconnect can announce again.
     #[cfg(feature = "cortex")]
     rpc_corrective_announced: Arc<dashmap::DashSet<u64>>,
+    /// What this node's own services declare about themselves
+    /// ([`ServiceDescriptions`]). Emitted for public services only.
+    #[cfg(feature = "cortex")]
+    service_descriptions: Arc<ServiceDescriptions>,
     /// Node-wide cap on how many corrective announces the latch above
     /// may authorize per window. See [`CorrectiveAnnounceBudget`] — the
     /// latch bounds one target, this bounds the mesh-wide total.
@@ -17010,6 +17018,8 @@ impl MeshNode {
             rpc_peer_failure_gen,
             #[cfg(feature = "cortex")]
             rpc_local_services: Arc::new(LocalServiceRegistry::new(local_caps_changed.clone())),
+            #[cfg(feature = "cortex")]
+            service_descriptions: Arc::new(ServiceDescriptions::new(local_caps_changed.clone())),
             #[cfg(feature = "tool")]
             tool_registry: Arc::new(
                 crate::adapter::net::cortex::tool::ToolMetadataRegistry::with_change_signal(
@@ -23715,6 +23725,62 @@ impl MeshNode {
         peers.get(&node_id).is_some_and(|peer| {
             peer.session.session_id() == session_id && !peer.session.is_receive_lifetime_retired()
         })
+    }
+
+    /// Declare what `service` says about itself: its request and response
+    /// schemas, its codec, and a contract version
+    /// (`docs/internal/plans/NRPC_SERVICE_RETURN_TYPES_PLAN.md`).
+    ///
+    /// The descriptor is announced with the service for as long as the
+    /// returned [`ServiceDescription`] is held and the service is served
+    /// **publicly**. Describing and serving are independent: either may
+    /// come first, and a descriptor for a service this node does not serve
+    /// is kept but not sent. A descriptor for an org-scoped or granted
+    /// service is never sent.
+    ///
+    /// It is a description, not a check: nothing validates a request or a
+    /// reply against it here.
+    ///
+    /// Fails, keeping nothing, when the descriptor is malformed or over a
+    /// limit, when the service is already described, or when this node's
+    /// announcement with the descriptor would be refused (too large for a
+    /// node announcing whole sets, say).
+    #[cfg(feature = "cortex")]
+    pub fn describe_service(
+        &self,
+        service: &str,
+        descriptor: ServiceDescriptor,
+    ) -> Result<ServiceDescription, DescribeServiceError> {
+        // Reserved, not published: until the check below passes, only this
+        // thread sees the descriptor. Published first, a descriptor that is
+        // about to be refused would be part of this node's announcement for
+        // a moment, and a registration checking its own fit just then would
+        // be refused because of it.
+        let token = self.service_descriptions.reserve(service, descriptor)?;
+        // Dropped on any early return below, which withdraws the reservation.
+        let description = ServiceDescription {
+            descriptions: Arc::clone(&self.service_descriptions),
+            service: service.to_owned(),
+            token,
+        };
+        // If the service is already served, the next announcement carries
+        // the descriptor. Refuse here what that announcement would refuse.
+        // (Served later, the registration makes the same check and fails.)
+        if let Err(e) = self.check_announceable(&self.user_caps_snapshot()) {
+            drop(description);
+            return Err(DescribeServiceError::Unannounceable {
+                service: service.to_owned(),
+                reason: e.to_string(),
+            });
+        }
+        self.service_descriptions.publish(service, token);
+        Ok(description)
+    }
+
+    /// What this node's `service` declares about itself, if anything.
+    #[cfg(feature = "cortex")]
+    pub fn local_service_descriptor(&self, service: &str) -> Option<ServiceDescriptor> {
+        self.service_descriptions.get(service)
     }
 
     /// End every unary call whose session is no longer live, or whose caller
@@ -51655,7 +51721,10 @@ impl MeshNode {
             for svc in self.rpc_local_services.all_snapshot() {
                 m = m.add_tag(format!("nrpc:{}", svc.as_str()));
             }
-            m
+            // A public service's descriptor is in the self-index from the
+            // moment it serves, as its tag is.
+            self.service_descriptions
+                .apply(&self.rpc_local_services.public_snapshot(), &[], m)
         };
         let version = self.capability_version.fetch_add(1, Ordering::Relaxed) + 1;
         let mut ann = CapabilityAnnouncement::new(
@@ -51917,15 +51986,23 @@ impl MeshNode {
             // What this is NOT: a leak of a service the operator never
             // asked to advertise. Those tags come from the registry, not
             // the baseline, and disappear with the registration.
-            for svc in self
+            let private: Vec<String> = self
                 .rpc_local_services
                 .owner_scoped_snapshot()
                 .into_iter()
                 .chain(self.rpc_local_services.granted_snapshot())
-            {
+                .collect();
+            for svc in &private {
                 merged = merged.remove_tag(&format!("nrpc:{}", svc.as_str()));
             }
-            merged
+            // What the public services declare about themselves, and
+            // nothing about a private one: a descriptor names its service,
+            // so it is held to the same projection as the `nrpc:` tag.
+            self.service_descriptions.apply(
+                &self.rpc_local_services.public_snapshot(),
+                &private,
+                merged,
+            )
         };
 
         // Merge AI-tool registrations on top of the `nrpc:` tags.
@@ -74847,6 +74924,10 @@ mod rpc_large_response_lifecycle_tests;
 #[cfg(all(test, feature = "cortex"))]
 #[path = "mesh_rpc_cold_start_tests.rs"]
 mod rpc_cold_start_tests;
+
+#[cfg(all(test, feature = "cortex"))]
+#[path = "mesh_service_descriptor_tests.rs"]
+mod service_descriptor_tests;
 
 #[cfg(test)]
 #[path = "mesh_stream_inbound_tests.rs"]

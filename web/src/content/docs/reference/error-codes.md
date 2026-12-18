@@ -150,6 +150,15 @@ Returned from `call_typed`, `call_streaming_typed`, `call_client_stream_typed`, 
 
 There is no `NoServer` / `NoMatchingServer` / `Panic` variant — a handler that panics or returns a typed application error surfaces as `ServerError { status, message, headers }`, carrying the wire-stable status codes `NRPC_TYPED_BAD_REQUEST` / `NRPC_TYPED_HANDLER_ERROR` (part of the cross-language fixture). The binding-native typed wrappers (TS / Python / Go) re-raise these as idiomatic exceptions.
 
+A provider that checks calls against its service description ([Checking calls against a description](/docs/guides/nrpc#checking-calls-against-a-description)) answers a mismatch with one of two further application statuses. The message begins with a marker, so the status cannot be mistaken for an application's own use of the same code:
+
+| Status | Constant | Message begins | Meaning |
+|---|---|---|---|
+| `0x8002` | `NRPC_SCHEMA_REQUEST_REJECTED` | `net-schema-violation:request: ` | The request did not match the declared request schema; the handler did not run |
+| `0x8003` | `NRPC_SCHEMA_REPLY_INVALID` | `net-schema-violation:reply: ` | The handler's reply, or an item of its stream, did not match the declared response schema and was withheld; the provider's fault |
+
+Both only occur when a provider registered the service with checks. A caller's own check fails with a codec error instead (encode for a request, decode for a reply) carrying the same marker. `provider_violation` (Rust), `schemaViolation` (TypeScript), `schema_violation` (Python) and `net.SchemaViolationOf` (Go) read either back.
+
 ### Organization errors (the `org:` vocabulary)
 
 Returned from every organization-scoped call shape — `mesh.org(..)?.call`, `call_streaming`, `call_client_stream`, and `call_duplex` — and from the handles the streaming shapes return, so a midstream failure arrives as an `org:` item from the handle (`next` on an `OrgStream` or `OrgStreamRaw`, `send`/`finish` on an `OrgClientStreamCall`, the sink/stream halves of an `OrgDuplexCall`) rather than from the call that opened it. See [Private capabilities](/docs/guides/private-capabilities) and [Protected streaming](/docs/guides/protected-streaming). Unlike every other error on this page, this one is a **string vocabulary rather than a Rust enum**, because it has to survive four FFI boundaries unchanged. It is single-sourced from `OrgSdkError::to_wire`, pinned by `net/crates/net/tests/cross_lang_org/error_vectors.json`, and re-parsed identically by the Node, Python, Go, and C bindings.

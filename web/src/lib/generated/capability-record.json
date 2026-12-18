@@ -913,6 +913,66 @@
       },
       "domain": "payments"
     },
+    "nRPC — optional validation against a service description": {
+      "bindings": {
+        "C": {
+          "status": "partial"
+        },
+        "Go": {
+          "status": "supported"
+        },
+        "Node / TS": {
+          "status": "supported"
+        },
+        "Python": {
+          "status": "supported"
+        },
+        "Rust": {
+          "status": "supported"
+        }
+      },
+      "domain": "event-bus"
+    },
+    "nRPC — select providers by contract or schema fingerprint": {
+      "bindings": {
+        "C": {
+          "status": "not exposed"
+        },
+        "Go": {
+          "status": "not exposed"
+        },
+        "Node / TS": {
+          "status": "supported"
+        },
+        "Python": {
+          "status": "supported"
+        },
+        "Rust": {
+          "status": "supported"
+        }
+      },
+      "domain": "event-bus"
+    },
+    "nRPC — service descriptions (schemas, codec, contract)": {
+      "bindings": {
+        "C": {
+          "status": "partial"
+        },
+        "Go": {
+          "status": "supported"
+        },
+        "Node / TS": {
+          "status": "supported"
+        },
+        "Python": {
+          "status": "supported"
+        },
+        "Rust": {
+          "status": "supported"
+        }
+      },
+      "domain": "event-bus"
+    },
     "nRPC — typed request/response + streaming": {
       "bindings": {
         "C": {

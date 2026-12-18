@@ -1,7 +1,9 @@
 //! TypeScript renderer: `ToolDescriptor` → one `.ts` module per tool
 //! (request / response interfaces, `$defs` interfaces, a `Meta` const, and
 //! a structural call helper) plus an `index.ts` re-export and a
-//! `meta.json`.
+//! `meta.json`. A described nRPC service renders the same way, under
+//! `services/`, with what its provider declared in the `Meta` const and a
+//! helper that calls it by service name.
 //!
 //! Deviation from the plan's `.d.ts` + `.ts` split: a `foo.d.ts` is the
 //! ambient declaration file for `foo.ts` (the *same* module), so a runtime
@@ -13,7 +15,7 @@ use net_sdk::tool::ToolDescriptor;
 
 use super::schema::{self, Additional, ParsedSchema, Primitive, Schema};
 use super::symbols::{DefSymbols, Namespace, Slot};
-use super::{module_basename, pascal_case, GenMeta, GeneratedFile};
+use super::{module_basename, pascal_case, GenMeta, GeneratedFile, ServiceRecord};
 use crate::error::CliError;
 
 /// Render every descriptor. Tools whose schema uses an unsupported
@@ -21,18 +23,22 @@ use crate::error::CliError;
 /// exotic schema doesn't fail the whole run.
 pub(super) fn generate(
     descriptors: &[ToolDescriptor],
+    services: &[ServiceRecord],
     meta: &GenMeta,
     skipped: &mut Vec<String>,
 ) -> Result<Vec<GeneratedFile>, CliError> {
     let mut files = Vec::new();
     let mut modules: Vec<String> = Vec::new();
+    let mut service_modules: Vec<String> = Vec::new();
+    let service_descriptors: Vec<ToolDescriptor> =
+        services.iter().map(ServiceRecord::descriptor).collect();
 
     // `index.ts` re-exports every module with `export *`, so all modules
     // share one namespace. Every tool's fixed exports are bound first;
     // definitions are then allocated around them and each other. (Two
     // tools whose ids give the same prefix are refused before rendering.)
     let mut ns = Namespace::default();
-    for d in descriptors {
+    for d in descriptors.iter().chain(&service_descriptors) {
         let prefix = pascal_case(&d.tool_id);
         for fixed in [
             format!("{prefix}Request"),
@@ -61,22 +67,52 @@ pub(super) fn generate(
         }
     }
 
+    for (service, d) in services.iter().zip(&service_descriptors) {
+        match render_unit(d, Some(service), meta, &mut ns) {
+            Ok(contents) => {
+                let base = module_basename(&d.tool_id);
+                files.push(GeneratedFile {
+                    rel_path: format!("services/{base}.ts"),
+                    contents,
+                });
+                service_modules.push(base);
+            }
+            Err(reason) => {
+                eprintln!("warning: service `{}` skipped — {reason}", d.tool_id);
+                skipped.push(d.tool_id.clone());
+            }
+        }
+    }
+
     files.push(GeneratedFile {
         rel_path: "index.ts".to_string(),
-        contents: render_index(&modules),
+        contents: render_index(&modules, &service_modules),
     });
     files.push(GeneratedFile {
         rel_path: "meta.json".to_string(),
-        contents: render_meta_json(meta, &modules),
+        contents: render_meta_json(meta, &modules, &service_modules),
     });
     Ok(files)
 }
 
 /// Render one tool's `.ts` module, or a human reason it was skipped.
 fn render_module(d: &ToolDescriptor, meta: &GenMeta, ns: &mut Namespace) -> Result<String, String> {
+    render_unit(d, None, meta, ns)
+}
+
+/// Render one module: a tool's, or with `service` a described service's
+/// (`d` is then [`ServiceRecord::descriptor`]).
+fn render_unit(
+    d: &ToolDescriptor,
+    service: Option<&ServiceRecord>,
+    meta: &GenMeta,
+    ns: &mut Namespace,
+) -> Result<String, String> {
     let prefix = pascal_case(&d.tool_id);
 
-    // Input schema is guaranteed present (mod.rs filtered None away).
+    // A tool's input schema is guaranteed present (mod.rs filtered None
+    // away). A service may describe only what it returns: its request is
+    // then any value.
     let input = schema::parse(d.input_schema.as_deref().unwrap_or("{}"))
         .map_err(|e| format!("input schema: {e}"))?;
     let output = match &d.output_schema {
@@ -95,7 +131,7 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta, ns: &mut Namespace) -> Resu
     };
     let mut out = String::new();
 
-    out.push_str(&header(d, meta));
+    out.push_str(&header(d, service, meta));
     out.push('\n');
 
     // $defs first (request/response may reference them).
@@ -106,14 +142,21 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta, ns: &mut Namespace) -> Resu
 
     // Request.
     let req_name = format!("{prefix}Request");
-    out.push_str(&render_named(
-        &req_name,
-        &input.root,
-        input.doc.as_deref().or(Some("Request body")),
-        d,
-        true,
-        &ctx,
-    ));
+    if service.is_some() && d.input_schema.is_none() {
+        out.push_str(&format!(
+            "/** Request body for `{}`. The provider declared no request schema. */\nexport type {req_name} = unknown;\n",
+            block_comment_safe(&d.tool_id)
+        ));
+    } else {
+        out.push_str(&render_named(
+            &req_name,
+            &input.root,
+            input.doc.as_deref().or(Some("Request body")),
+            d,
+            true,
+            &ctx,
+        ));
+    }
     out.push('\n');
 
     // Response.
@@ -132,15 +175,24 @@ fn render_module(d: &ToolDescriptor, meta: &GenMeta, ns: &mut Namespace) -> Resu
         None => {
             out.push_str(&format!(
                 "/** Response body for `{}`. The descriptor carried no output schema. */\nexport type {resp_name} = unknown;\n",
-                d.tool_id
+                block_comment_safe(&d.tool_id)
             ));
         }
     }
     out.push('\n');
 
-    out.push_str(&render_meta_const(&prefix, d));
-    out.push('\n');
-    out.push_str(&render_call_helper(&prefix));
+    match service {
+        None => {
+            out.push_str(&render_meta_const(&prefix, d));
+            out.push('\n');
+            out.push_str(&render_call_helper(&prefix));
+        }
+        Some(service) => {
+            out.push_str(&render_service_meta_const(&prefix, service));
+            out.push('\n');
+            out.push_str(&render_service_call_helper(&prefix, service));
+        }
+    }
 
     Ok(out)
 }
@@ -153,17 +205,67 @@ struct Ctx<'a> {
     slot: Slot,
 }
 
-fn header(d: &ToolDescriptor, meta: &GenMeta) -> String {
+/// Text for a one-line `//` comment. A line comment ends at a line
+/// terminator, so text that carries one would continue as code on the next
+/// line. Every control character and the two Unicode line terminators
+/// JavaScript also honors (U+2028, U+2029) become a space.
+///
+/// What goes through here is what a peer announced: a tool id, a service
+/// name, a version, a contract, a codec. None of it is trusted.
+fn line_comment_safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// A peer's name for a one-line `/** … */` comment: line terminators become
+/// spaces, as in a line comment, and any `*/` is split so it cannot close
+/// the comment early.
+fn block_comment_safe(s: &str) -> String {
+    line_comment_safe(s).replace("*/", "* /")
+}
+
+fn header(d: &ToolDescriptor, service: Option<&ServiceRecord>, meta: &GenMeta) -> String {
+    let (source_label, captured_at) = (
+        line_comment_safe(&meta.source_label),
+        line_comment_safe(&meta.captured_at),
+    );
+    if let Some(service) = service {
+        let contract = match &service.contract {
+            Some(contract) => format!(", contract {}", line_comment_safe(contract)),
+            None => String::new(),
+        };
+        return format!(
+            "// Auto-generated by `net-mesh typegen`. Do not edit by hand.\n\
+             // Source: nRPC service `{}`{contract}\n\
+             // Generated from {} @ {}\n\
+             //\n\
+             // These types are what the provider declared. The mesh carries a\n\
+             // description and does not check a call against it.\n",
+            line_comment_safe(&service.service),
+            source_label,
+            captured_at,
+        );
+    }
     let version = if d.version.is_empty() {
         String::new()
     } else {
-        format!(" v{}", d.version)
+        format!(" v{}", line_comment_safe(&d.version))
     };
     format!(
         "// Auto-generated by `net-mesh typegen`. Do not edit by hand.\n\
          // Source: tool `{}`{}\n\
          // Generated from {} @ {}\n",
-        d.tool_id, version, meta.source_label, meta.captured_at,
+        line_comment_safe(&d.tool_id),
+        version,
+        source_label,
+        captured_at,
     )
 }
 
@@ -399,12 +501,23 @@ fn ts_key(name: &str) -> String {
     }
 }
 
+/// A JSON encoding as TypeScript source. JSON leaves U+2028 and U+2029
+/// unescaped inside a string, and JavaScript counts both as line
+/// terminators; they are escaped so a string literal written here is one
+/// line whatever a peer put in it.
+fn ts_literal<T: serde::Serialize + ?Sized>(value: &T, fallback: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| fallback.into())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn render_meta_const(prefix: &str, d: &ToolDescriptor) -> String {
     let description = match &d.description {
-        Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
+        Some(s) => ts_literal(s, "\"\""),
         None => "null".into(),
     };
-    let tags = serde_json::to_string(&d.tags).unwrap_or_else(|_| "[]".into());
+    let tags = ts_literal(&d.tags, "[]");
     format!(
         "/** Descriptor metadata captured at generation time. */\n\
          export const {prefix}Meta = {{\n\
@@ -416,8 +529,8 @@ fn render_meta_const(prefix: &str, d: &ToolDescriptor) -> String {
          \x20 estimatedTimeMs: {estimated},\n\
          \x20 tags: {tags},\n\
          }} as const;\n",
-        tool_id = serde_json::to_string(&d.tool_id).unwrap_or_else(|_| "\"\"".into()),
-        version = serde_json::to_string(&d.version).unwrap_or_else(|_| "\"\"".into()),
+        tool_id = ts_literal(&d.tool_id, "\"\""),
+        version = ts_literal(&d.version, "\"\""),
         streaming = d.streaming,
         stateless = d.stateless,
         estimated = d.estimated_time_ms,
@@ -437,22 +550,76 @@ fn render_call_helper(prefix: &str) -> String {
     )
 }
 
-fn render_index(modules: &[String]) -> String {
+/// A string literal, or `null`.
+fn json_or_null(value: &Option<String>) -> String {
+    match value {
+        Some(s) => ts_literal(s, "\"\""),
+        None => "null".into(),
+    }
+}
+
+fn render_service_meta_const(prefix: &str, service: &ServiceRecord) -> String {
+    format!(
+        "/** What the provider declared, captured at generation time. */\n\
+         export const {prefix}Meta = {{\n\
+         \x20 service: {name},\n\
+         \x20 contract: {contract},\n\
+         \x20 codec: {codec},\n\
+         \x20 schemaFingerprint: {fingerprint},\n\
+         }} as const;\n",
+        name = ts_literal(&service.service, "\"\""),
+        contract = json_or_null(&service.contract),
+        codec = json_or_null(&service.codec),
+        fingerprint = json_or_null(&service.fingerprint),
+    )
+}
+
+fn render_service_call_helper(prefix: &str, service: &ServiceRecord) -> String {
+    if !service.speaks_json() {
+        return format!(
+            "// No call helper: this service's bodies travel in the `{}` codec, and the\n\
+             // schemas above describe their JSON form. Encode and decode with that codec.\n",
+            line_comment_safe(service.codec.as_deref().unwrap_or_default())
+        );
+    }
+    format!(
+        "// Runtime call helper. The client is kept structural so the generated\n\
+         // code doesn't pin to a specific SDK version: any object with\n\
+         // `callService` fits, such as a `TypedMeshRpc`. For a streaming service,\n\
+         // `{prefix}Response` is the type of one item.\n\
+         export async function call{prefix}(\n\
+         \x20 rpc: {{ callService: (service: string, request: unknown) => Promise<unknown> }},\n\
+         \x20 request: {prefix}Request,\n\
+         ): Promise<{prefix}Response> {{\n\
+         \x20 return (await rpc.callService({prefix}Meta.service, request)) as {prefix}Response;\n\
+         }}\n"
+    )
+}
+
+fn render_index(modules: &[String], service_modules: &[String]) -> String {
     let mut s = String::from("// Auto-generated by `net-mesh typegen`. Do not edit by hand.\n");
     for m in modules {
         s.push_str(&format!("export * from \"./tools/{m}\";\n"));
     }
+    for m in service_modules {
+        s.push_str(&format!("export * from \"./services/{m}\";\n"));
+    }
     s
 }
 
-fn render_meta_json(meta: &GenMeta, modules: &[String]) -> String {
-    let value = serde_json::json!({
+fn render_meta_json(meta: &GenMeta, modules: &[String], service_modules: &[String]) -> String {
+    let mut value = serde_json::json!({
         "format_version": meta.format_version,
         "source": meta.source_label,
         "captured_at": meta.captured_at,
         "language": "ts",
         "modules": modules,
     });
+    // Absent when no service was generated, so the file is what it was
+    // before services existed.
+    if !service_modules.is_empty() {
+        value["services"] = serde_json::json!(service_modules);
+    }
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
 }
 
@@ -622,6 +789,167 @@ mod tests {
         assert_eq!(ts_key("3d"), "\"3d\"");
     }
 
+    /// The renderer is the second guard: even a record that skipped the
+    /// checks in `service.rs` cannot put a peer's text on a line of its
+    /// own. A name, a codec or a version with a line break (or one of the
+    /// Unicode line terminators JavaScript honors) stays inside the
+    /// comment or the string literal it was written into, and a `*/` in a
+    /// name cannot close a doc comment.
+    ///
+    /// Inverse: write `service.codec` raw into the "No call helper"
+    /// comment — a line of the module starts with `globalThis`.
+    #[test]
+    fn a_peers_text_never_starts_a_line_of_generated_source() {
+        use super::super::service::tests::record;
+
+        let payloads = [
+            "x\nglobalThis.PWNED = 1;//",
+            "x\r\nglobalThis.PWNED = 1;//",
+            "x\u{2028}globalThis.PWNED = 1;//",
+            "x\u{2029}globalThis.PWNED = 1;//",
+            "x*/ globalThis.PWNED = 1; /*",
+        ];
+        for payload in payloads {
+            let mut by_codec = record("svc");
+            by_codec.codec = Some(payload.into());
+            let mut by_contract = record("svc");
+            by_contract.contract = Some(payload.into());
+            let mut by_name = record(payload);
+            // No request schema, so the name is written into a doc comment.
+            by_name.input_schema = None;
+            let mut by_tool = descriptor(r#"{"type":"object"}"#, None);
+            by_tool.tool_id = payload.into();
+            by_tool.version = payload.into();
+
+            let mut skipped = Vec::new();
+            let mut outputs = Vec::new();
+            for service in [by_codec, by_contract, by_name] {
+                outputs.extend(
+                    generate(&[], std::slice::from_ref(&service), &meta(), &mut skipped)
+                        .expect("generate"),
+                );
+            }
+            outputs.extend(generate(&[by_tool], &[], &meta(), &mut skipped).expect("generate"));
+
+            for file in outputs.iter().filter(|f| f.rel_path.ends_with(".ts")) {
+                // Split as a JavaScript parser does.
+                for line in file.contents.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                    assert!(
+                        !line.trim_start().starts_with("globalThis"),
+                        "{payload:?} reached a line of its own in {}:\n{}",
+                        file.rel_path,
+                        file.contents
+                    );
+                }
+                // A one-line doc comment is closed once, at its end: a
+                // `*/` in a peer's name was split before it got here.
+                for line in file.contents.lines() {
+                    let line = line.trim();
+                    if line.starts_with("/**") {
+                        assert!(
+                            line.ends_with("*/") && line.matches("*/").count() == 1,
+                            "{payload:?} closed a doc comment early in {}:\n{line}",
+                            file.rel_path
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A described service renders under `services/` with what its
+    /// provider declared and a helper that calls it by service name. A
+    /// service that describes only its reply takes any request, and one in
+    /// another codec gets no JSON helper. With no service, the index and
+    /// metadata files are what they were before services existed.
+    #[test]
+    fn a_described_service_renders_its_own_module() {
+        use super::super::service::tests::record;
+
+        let service = record("acme/summarize");
+        let mut skipped = Vec::new();
+        let files =
+            generate(&[], std::slice::from_ref(&service), &meta(), &mut skipped).expect("generate");
+        assert!(skipped.is_empty());
+        let module = &files
+            .iter()
+            .find(|f| f.rel_path == "services/acme_summarize.ts")
+            .expect("the service module")
+            .contents;
+
+        assert!(module.contains("// Source: nRPC service `acme/summarize`, contract 2\n"));
+        assert!(
+            module.contains("does not check a call against it"),
+            "{module}"
+        );
+        // Only the reply is described: the request is any value.
+        assert!(
+            module.contains("export type AcmeSummarizeRequest = unknown;"),
+            "{module}"
+        );
+        assert!(
+            module.contains("export interface AcmeSummarizeResponse {"),
+            "{module}"
+        );
+        assert!(module.contains("summary?: string;"), "{module}");
+        assert!(
+            module.contains("  service: \"acme/summarize\","),
+            "{module}"
+        );
+        assert!(module.contains("  contract: \"2\","), "{module}");
+        assert!(module.contains("  codec: \"json\","), "{module}");
+        assert!(
+            module.contains(&format!(
+                "  schemaFingerprint: \"{}\",",
+                service.fingerprint.as_deref().unwrap()
+            )),
+            "{module}"
+        );
+        assert!(
+            module.contains(
+                "rpc: { callService: (service: string, request: unknown) => Promise<unknown> },"
+            ),
+            "{module}"
+        );
+        assert!(
+            module.contains("await rpc.callService(AcmeSummarizeMeta.service, request)"),
+            "{module}"
+        );
+
+        let index = &files
+            .iter()
+            .find(|f| f.rel_path == "index.ts")
+            .unwrap()
+            .contents;
+        assert!(index.contains("export * from \"./services/acme_summarize\";"));
+        let meta_json = &files
+            .iter()
+            .find(|f| f.rel_path == "meta.json")
+            .unwrap()
+            .contents;
+        assert!(meta_json.contains("\"services\""), "{meta_json}");
+
+        // Another codec: the types, no JSON helper.
+        let mut binary = service.clone();
+        binary.codec = Some("postcard".into());
+        binary.contract = None;
+        let files = generate(&[], &[binary], &meta(), &mut skipped).expect("generate");
+        let module = &files[0].contents;
+        assert!(module.contains("// Source: nRPC service `acme/summarize`\n"));
+        assert!(module.contains("  contract: null,"), "{module}");
+        assert!(module.contains("// No call helper"), "{module}");
+        assert!(!module.contains("export async function"), "{module}");
+
+        // No service: nothing about services is written.
+        let files = generate(&[], &[], &meta(), &mut skipped).expect("generate");
+        let meta_json = &files
+            .iter()
+            .find(|f| f.rel_path == "meta.json")
+            .unwrap()
+            .contents;
+        assert!(!meta_json.contains("services"), "{meta_json}");
+    }
+
     #[test]
     fn module_emits_request_response_meta_and_helper() {
         let d = descriptor(
@@ -672,7 +1000,7 @@ mod tests {
     fn unsupported_schema_is_skipped_not_fatal() {
         let bad = descriptor(r#"{"not":{"type":"string"}}"#, None);
         let mut skipped = Vec::new();
-        let files = generate(&[bad], &meta(), &mut skipped).expect("generate");
+        let files = generate(&[bad], &[], &meta(), &mut skipped).expect("generate");
         assert_eq!(skipped, vec!["acme/web_search".to_string()]);
         // index.ts + meta.json still emitted; no tool module.
         assert!(files.iter().any(|f| f.rel_path == "index.ts"));

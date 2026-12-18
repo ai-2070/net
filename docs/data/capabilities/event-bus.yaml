@@ -312,6 +312,57 @@ operations:
       evidence:
       - net/crates/net/examples/c/rpc_callbacks.c
       - .claude/skills/net-event-bus/examples/jobqueue.c
+- operation: nRPC — service descriptions (schemas, codec, contract)
+  bindings:
+    Rust:
+      status: supported
+      anchor: describe_service
+    Node / TS:
+      status: supported
+      anchor: describeService
+    Python:
+      status: supported
+      anchor: describe_service
+    Go:
+      status: supported
+      anchor: DescribeService
+    C:
+      status: partial
+      anchor: net_rpc_describe_service
+      gap: 'Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet.'
+- operation: nRPC — optional validation against a service description
+  bindings:
+    Rust:
+      status: supported
+      anchor: serve_rpc_typed_validated
+    Node / TS:
+      status: supported
+      anchor: compileServiceValidator
+    Python:
+      status: supported
+      anchor: schema_violation
+    Go:
+      status: supported
+      anchor: CompileServiceValidator
+    C:
+      status: partial
+      anchor: net_rpc_service_validator_compile
+      gap: 'Declared in net_rpc.h, exported and audited against Rust, and exercised through the Go binding; no C program CI runs calls it yet.'
+- operation: nRPC — select providers by contract or schema fingerprint
+  bindings:
+    Rust:
+      status: supported
+      anchor: find_service_nodes_matching
+    Node / TS:
+      status: supported
+      anchor: contractHeader
+    Python:
+      status: supported
+      anchor: contract_header
+    Go:
+      status: not exposed
+    C:
+      status: not exposed
 - operation: Gang-claim scheduler
   bindings:
     Rust:

@@ -21,6 +21,7 @@ use net_sdk::capabilities::{
     CapabilitySubnetId as SubnetId, CapabilityTagError, Tag, MAX_ALLOW_LIST_LEN,
     MAX_ANNOUNCEMENT_WIRE_BYTES, RESERVED_PREFIXES,
 };
+use net_sdk::service_descriptor::AnnouncedService;
 use serde::Serialize;
 
 use crate::commands::org::{publish_beside, refuse_aliased_paths, SeedArtifact};
@@ -222,6 +223,7 @@ async fn run_show(
         .unwrap_or_default();
     let info = CapShow {
         node: target,
+        services: services_of(&caps),
         capabilities: caps,
     };
     emit_value(OutputFormat::resolve_oneshot(output), &info)
@@ -290,6 +292,7 @@ async fn run_nodes(
         .iter()
         .map(|(id, p)| CapNodesRow {
             node: *id,
+            services: services_of(&p.capability_set),
             capabilities: p.capability_set.iter().cloned().collect(),
         })
         .collect();
@@ -645,6 +648,45 @@ async fn write_announcement_output(
 struct CapShow {
     node: u64,
     capabilities: Vec<String>,
+    /// The node's nRPC services with what each declares. Omitted when it
+    /// announces none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    services: Vec<CapService>,
+}
+
+/// One nRPC service a node announces, with the selectors it declares. A
+/// claim by the provider, not a guarantee.
+///
+/// Schemas are not shown: the snapshot these commands read holds tags, and
+/// a schema is metadata. `net-mesh typegen` reads them.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct CapService {
+    service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_fingerprint: Option<String>,
+}
+
+/// The services a node's tags announce. Only the three `nrpc` tag families
+/// are read, so a reserved-prefix tag elsewhere in the set is not re-parsed.
+fn services_of<'a>(tags: impl IntoIterator<Item = &'a String>) -> Vec<CapService> {
+    let caps = tags
+        .into_iter()
+        .filter(|tag| {
+            ["nrpc:", "nrpc-contract:", "nrpc-schema:"]
+                .iter()
+                .any(|family| tag.starts_with(family))
+        })
+        .fold(CapabilitySet::new(), |caps, tag| caps.add_tag(tag.clone()));
+    AnnouncedService::read_all(&caps)
+        .into_iter()
+        .map(|(service, announced)| CapService {
+            service,
+            contract: announced.contract,
+            schema_fingerprint: announced.fingerprint,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -657,6 +699,64 @@ struct CapQuery {
 struct CapNodesRow {
     node: u64,
     capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    services: Vec<CapService>,
+}
+
+#[cfg(test)]
+mod service_listing_tests {
+    use super::*;
+
+    fn tags(tags: &[&str]) -> Vec<String> {
+        tags.iter().map(|t| (*t).to_owned()).collect()
+    }
+
+    /// A described service shows its contract and fingerprint; an
+    /// undescribed one shows its name alone; a selector for a service the
+    /// node does not announce is not a service.
+    #[test]
+    fn services_are_listed_with_what_they_declare() {
+        let fingerprint = "0123456789abcdef0123456789abcdef";
+        let listed = services_of(&tags(&[
+            "hardware.gpu",
+            "scope:tenant:acme",
+            "nrpc:plain",
+            "nrpc:summarize",
+            "nrpc-contract:summarize=2",
+            &format!("nrpc-schema:summarize={fingerprint}"),
+            "nrpc-contract:absent=9",
+        ]));
+        assert_eq!(
+            listed,
+            [
+                CapService {
+                    service: "plain".into(),
+                    contract: None,
+                    schema_fingerprint: None,
+                },
+                CapService {
+                    service: "summarize".into(),
+                    contract: Some("2".into()),
+                    schema_fingerprint: Some(fingerprint.into()),
+                },
+            ]
+        );
+    }
+
+    /// A node with no services prints what it did before the field existed.
+    #[test]
+    fn a_node_without_services_has_no_services_field() {
+        let capabilities = tags(&["hardware.gpu"]);
+        let shown = CapShow {
+            node: 7,
+            services: services_of(&capabilities),
+            capabilities,
+        };
+        assert_eq!(
+            serde_json::to_string(&shown).unwrap(),
+            r#"{"node":7,"capabilities":["hardware.gpu"]}"#
+        );
+    }
 }
 
 #[cfg(test)]

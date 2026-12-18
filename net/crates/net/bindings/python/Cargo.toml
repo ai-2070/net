@@ -116,7 +116,12 @@ nat-traversal = ["net", "net/nat-traversal"]
 # `try_port_mapping=None` as a `NetMesh.__init__` kwarg. Builds
 # on `nat-traversal`.
 port-mapping = ["nat-traversal", "net/port-mapping"]
-cortex = ["net/netdb", "net/redex-disk", "dep:async-trait"]
+# `net/service-validation` rides with `cortex`: the nRPC surface this
+# feature exposes includes the optional checks of a call against a
+# described service's schemas (`ServiceValidator`, `serve(...,
+# check_requests=...)`). It is here and not a feature of its own so every
+# build list that ships nRPC ships the checks, with no list to keep in step.
+cortex = ["net/netdb", "net/redex-disk", "dep:async-trait", "net/service-validation"]
 # AI tool calling — exposes MeshNode::list_tools() through the
 # pyo3 NetMesh as `mesh.list_tools()`. Includes the substrate's
 # `tool::*` types (ToolDescriptor, ToolEvent, ToolMetadataRegistry,

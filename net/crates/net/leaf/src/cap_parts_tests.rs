@@ -223,6 +223,88 @@ fn the_leaf_places_every_tag_where_the_core_does() {
     }
 }
 
+/// A described service's selectors reach the leaf as the tags a native
+/// receiver derives, so a leaf can tell providers of one contract from
+/// another; a service that declares nothing reads exactly as it always did.
+///
+/// Inverse: ignore the body in `contribution` — only `nrpc:<name>` comes
+/// back and the described cases fail.
+#[test]
+fn a_described_services_selectors_reach_the_leaf() {
+    let service = |id: &str, body: &str| Entry {
+        kind: EntryKind::SERVICE,
+        id: id.into(),
+        body: bytes::Bytes::copy_from_slice(body.as_bytes()),
+        era: 1,
+        revision: 0,
+        expiry: u32::MAX,
+    };
+    let tags = |entry: &Entry| match contribution(entry) {
+        Some(Contribution::Tags(tags)) => Some(tags),
+        Some(other) => panic!("a service contributes tags, not {other:?}"),
+        None => None,
+    };
+
+    // Cases from the shared vectors the core emits: the service, its entry
+    // body, and the tags a native receiver derives from them.
+    for (name, body, want) in [
+        ("summarize", "{}", vec!["nrpc:summarize"]),
+        (
+            "summarize",
+            "{\"contract\":\"2\"}",
+            vec!["nrpc:summarize", "nrpc-contract:summarize=2"],
+        ),
+        (
+            "raw.bytes",
+            "{\"fingerprint\":\"61189256a95201be2aa34739a5c3f66b\"}",
+            vec![
+                "nrpc:raw.bytes",
+                "nrpc-schema:raw.bytes=61189256a95201be2aa34739a5c3f66b",
+            ],
+        ),
+        (
+            "acme/search",
+            "{\"contract\":\"2026-12.rc1\",\"fingerprint\":\"e71484da6ba5ee78482f6201d22f9b92\"}",
+            vec![
+                "nrpc:acme/search",
+                "nrpc-contract:acme/search=2026-12.rc1",
+                "nrpc-schema:acme/search=e71484da6ba5ee78482f6201d22f9b92",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            tags(&service(name, body)).expect("the core's body decodes"),
+            want,
+            "{body}"
+        );
+    }
+
+    // What the fields did not exist for still reads as the service alone,
+    // and a field this build does not know is ignored.
+    for body in ["{}", "{\"later\":1}", "{\"contract\":null}"] {
+        assert_eq!(tags(&service("echo", body)).expect(body), ["nrpc:echo"]);
+    }
+    // What a native receiver refuses is refused here: not the format, a
+    // selector of the wrong type or shape, a derived tag over the limit.
+    let long_name = "s".repeat(MAX_SERVICE_ID_LEN);
+    for (id, body) in [
+        ("echo", "not json"),
+        ("echo", "[]"),
+        ("echo", "{\"contract\":2}"),
+        ("echo", "{\"contract\":\"\"}"),
+        ("echo", "{\"contract\":\"Two\"}"),
+        ("echo", "{\"contract\":\"a=b\"}"),
+        ("echo", "{\"fingerprint\":\"abc\"}"),
+        (
+            "echo",
+            "{\"fingerprint\":\"89AE0C161751ACF0B92B5FD71733E419\"}",
+        ),
+        (long_name.as_str(), "{\"contract\":\"2\"}"),
+    ] {
+        assert_eq!(tags(&service(id, body)), None, "{body}");
+    }
+}
+
 /// The slice-1 golden vector's bodies — the core's canonical shapes for
 /// every kind — decode on the leaf: the `node` entry's tags and Noise
 /// key, the service's `nrpc:` tag, the tool id, the `tags` entry and

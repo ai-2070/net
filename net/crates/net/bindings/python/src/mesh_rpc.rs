@@ -55,6 +55,14 @@ use pyo3::create_exception;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
 
+use ::net::adapter::net::behavior::service_descriptor::{
+    AnnouncedService as InnerAnnouncedService, ServiceDescriptor as InnerServiceDescriptor,
+};
+use ::net::adapter::net::behavior::service_validation::{
+    Checks as InnerChecks, Direction as InnerDirection, ServiceValidator as InnerServiceValidator,
+    Side as InnerSide,
+};
+use ::net::adapter::net::cortex::rpc_validation::{ValidatingHandler, ValidatingStreamingHandler};
 use ::net::adapter::net::cortex::{
     RequestStream as InnerRequestStream, RpcCallEvent as InnerRpcCallEvent,
     RpcCallStatus as InnerRpcCallStatus, RpcClientStreamingHandler, RpcContext,
@@ -70,6 +78,7 @@ use ::net::adapter::net::mesh_rpc::{
 };
 use ::net::adapter::net::mesh_rpc_metrics::ServiceMetrics as InnerServiceMetrics;
 use ::net::adapter::net::MeshNode;
+use ::net::adapter::net::ServiceDescription as InnerServiceDescription;
 
 // ============================================================================
 // Typed exception hierarchy. Registered with the `_net` module in
@@ -1029,6 +1038,306 @@ impl PyServeHandle {
         self.close();
         false
     }
+}
+
+// ============================================================================
+// Service descriptions (NRPC_SERVICE_RETURN_TYPES_PLAN, phase 5). Shared by
+// `MeshRpc` and `AsyncMeshRpc`: every operation is a local read or write of
+// the node's own state, so none of them is awaitable.
+// ============================================================================
+
+/// A description with the node it is declared on. The node is held so the
+/// keepalive entry keeps its key alive, as a serve registration's does.
+type HeldDescription = Arc<Mutex<Option<(Arc<MeshNode>, InnerServiceDescription)>>>;
+
+/// A service's description. The node holds it, as it holds a serve
+/// registration (`keepalive`): it lasts until `close()` or the mesh's
+/// `shutdown()`, not until this object's refcount reaches zero.
+#[pyclass(name = "ServiceDescription", module = "_net")]
+pub struct PyServiceDescription {
+    inner: HeldDescription,
+    registration: crate::keepalive::Registration,
+    service: String,
+}
+
+#[pymethods]
+impl PyServiceDescription {
+    /// The service described.
+    #[getter]
+    fn service(&self) -> String {
+        self.service.clone()
+    }
+
+    /// Withdraw the description. The service keeps running, announced by
+    /// name alone. Idempotent.
+    fn close(&self) {
+        let taken = self.inner.lock().take();
+        drop(taken);
+        self.registration.forget();
+    }
+
+    /// `True` once `close()` has been called (or the mesh shut down).
+    fn is_closed(&self) -> bool {
+        self.inner.lock().is_none()
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type, _exc_value, _traceback))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<Bound<'_, PyAny>>,
+        _exc_value: Option<Bound<'_, PyAny>>,
+        _traceback: Option<Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
+}
+
+// ============================================================================
+// Optional validation against a described service's schemas. The checks
+// themselves are the core's (`behavior::service_validation`,
+// `cortex::rpc_validation`); this binding carries no validator of its own.
+// Shared by `MeshRpc` and `AsyncMeshRpc`.
+// ============================================================================
+
+/// A service's schemas, compiled once, ready to check JSON bodies.
+///
+/// Build one per service and keep it. A caller checks its own request
+/// before sending and the reply it gets; the typed wrapper does both when
+/// a call passes `validate`.
+///
+/// A body that does not match raises `RpcCodecError` whose message is
+/// `nrpc:codec_encode:` (a request) or `nrpc:codec_decode:` (a reply)
+/// followed by `net-schema-violation:`. That is the error a body this side
+/// cannot send or accept already raises, and it is not retried.
+#[pyclass(name = "ServiceValidator", module = "_net", frozen)]
+pub struct PyServiceValidator {
+    inner: Arc<InnerServiceValidator>,
+}
+
+#[pymethods]
+impl PyServiceValidator {
+    /// Compile the schemas a description declares for `service`. Raises
+    /// when it names a codec other than JSON, or a schema is not one the
+    /// validator will run: not a JSON Schema, one that refers outside
+    /// itself, or one whose pattern needs backtracking.
+    #[staticmethod]
+    #[pyo3(signature = (service, *, input_schema=None, output_schema=None, codec=None))]
+    fn compile(
+        service: String,
+        input_schema: Option<String>,
+        output_schema: Option<String>,
+        codec: Option<String>,
+    ) -> PyResult<Self> {
+        let descriptor = InnerServiceDescriptor {
+            input_schema,
+            output_schema,
+            codec,
+            contract: None,
+        };
+        InnerServiceValidator::compile(&service, &descriptor)
+            .map(|inner| Self {
+                inner: Arc::new(inner),
+            })
+            .map_err(|e| RpcError::new_err(format!("validate failed: {e}")))
+    }
+
+    /// The service these schemas belong to.
+    #[getter]
+    fn service(&self) -> String {
+        self.inner.service().to_owned()
+    }
+
+    /// Whether a request schema is held.
+    #[getter]
+    fn checks_requests(&self) -> bool {
+        self.inner.checks_requests()
+    }
+
+    /// Whether a response schema is held.
+    #[getter]
+    fn checks_replies(&self) -> bool {
+        self.inner.checks_replies()
+    }
+
+    /// Check a request body, as JSON text. Raises `RpcCodecError` when it
+    /// does not match. With no request schema held, every body passes.
+    fn check_request(&self, body: &[u8]) -> PyResult<()> {
+        self.inner
+            .check_json(InnerSide::Caller, InnerDirection::Request, body)
+            .map_err(|violation| {
+                RpcCodecError::new_err(format!(
+                    "{ERR_NRPC_PREFIX}codec_encode: {}",
+                    violation.to_reply_body()
+                ))
+            })
+    }
+
+    /// Check a response body, or one item of a stream, as JSON text.
+    /// Raises `RpcCodecError` when it does not match. With no response
+    /// schema held, every body passes.
+    fn check_reply(&self, body: &[u8]) -> PyResult<()> {
+        self.inner
+            .check_json(InnerSide::Caller, InnerDirection::Reply, body)
+            .map_err(|violation| {
+                RpcCodecError::new_err(format!(
+                    "{ERR_NRPC_PREFIX}codec_decode: {}",
+                    violation.to_reply_body()
+                ))
+            })
+    }
+}
+
+/// The validator for a service this node has described, requiring a
+/// schema for every direction `checks` asks for.
+fn local_validator(
+    node: &MeshNode,
+    service: &str,
+    checks: InnerChecks,
+) -> PyResult<InnerServiceValidator> {
+    let refused = |e: &dyn std::fmt::Display| RpcError::new_err(format!("validate failed: {e}"));
+    let descriptor = node.local_service_descriptor(service).ok_or_else(|| {
+        refused(&format!(
+            "`{service}` is not described; describe it before serving it with checks"
+        ))
+    })?;
+    let validator =
+        InnerServiceValidator::compile(service, &descriptor).map_err(|e| refused(&e))?;
+    validator.require(checks).map_err(|e| refused(&e))?;
+    Ok(validator)
+}
+
+/// Serve `bridge` on `service`, checking bodies against the description
+/// this node declared for it as `checks` says.
+fn serve_checked(
+    node: &Arc<MeshNode>,
+    service: &str,
+    bridge: Arc<dyn RpcHandler>,
+    checks: InnerChecks,
+) -> PyResult<InnerServeHandle> {
+    let validator = local_validator(node, service, checks)?;
+    let checked = ValidatingHandler::new(bridge, validator, checks)
+        .map_err(|e| RpcError::new_err(format!("validate failed: {e}")))?;
+    node.serve_rpc(service, Arc::new(checked))
+        .map_err(|e| RpcError::new_err(format!("serve failed: {e}")))
+}
+
+/// The streaming form of [`serve_checked`]: the request is checked before
+/// the handler runs and every item before it is queued.
+fn serve_streaming_checked(
+    node: &Arc<MeshNode>,
+    service: &str,
+    bridge: Arc<dyn RpcStreamingHandler>,
+    checks: InnerChecks,
+) -> PyResult<InnerServeHandle> {
+    let validator = local_validator(node, service, checks)?;
+    let checked = ValidatingStreamingHandler::new(bridge, validator, checks)
+        .map_err(|e| RpcError::new_err(format!("validate failed: {e}")))?;
+    node.serve_rpc_streaming(service, Arc::new(checked))
+        .map_err(|e| RpcError::new_err(format!("serve failed: {e}")))
+}
+
+/// A validator compiled from what `node_id` announced about its `service`.
+fn service_validator(node: &MeshNode, node_id: u64, service: &str) -> PyResult<PyServiceValidator> {
+    let refused = |e: &dyn std::fmt::Display| RpcError::new_err(format!("validate failed: {e}"));
+    let announced = node
+        .service_descriptor(node_id, service)
+        .ok_or_else(|| refused(&format!("that node is not known to announce `{service}`")))?;
+    InnerServiceValidator::from_announced(service, &announced)
+        .map(|inner| PyServiceValidator {
+            inner: Arc::new(inner),
+        })
+        .map_err(|e| refused(&e))
+}
+
+fn describe_service(
+    node: &Arc<MeshNode>,
+    service: String,
+    descriptor: InnerServiceDescriptor,
+) -> PyResult<PyServiceDescription> {
+    let inner = node
+        .describe_service(&service, descriptor)
+        .map_err(|e| RpcError::new_err(format!("describe failed: {e}")))?;
+    let inner = Arc::new(Mutex::new(Some((Arc::clone(node), inner))));
+    let registration = crate::keepalive::hold(node, &inner, None);
+    Ok(PyServiceDescription {
+        inner,
+        registration,
+        service,
+    })
+}
+
+/// An announced service as a `dict`: the five fields (`None` when the
+/// provider did not declare one) and `whole`.
+fn announced_service_dict<'py>(
+    py: Python<'py>,
+    announced: InnerAnnouncedService,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("whole", announced.fingerprint_matches())?;
+    dict.set_item("input_schema", announced.input_schema)?;
+    dict.set_item("output_schema", announced.output_schema)?;
+    dict.set_item("codec", announced.codec)?;
+    dict.set_item("contract", announced.contract)?;
+    dict.set_item("fingerprint", announced.fingerprint)?;
+    Ok(dict)
+}
+
+fn service_descriptor<'py>(
+    py: Python<'py>,
+    node: &MeshNode,
+    node_id: u64,
+    service: &str,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    node.service_descriptor(node_id, service)
+        .map(|announced| announced_service_dict(py, announced))
+        .transpose()
+}
+
+fn service_descriptors<'py>(
+    py: Python<'py>,
+    node: &MeshNode,
+    service: &str,
+) -> PyResult<Vec<(u64, Bound<'py, PyDict>)>> {
+    node.service_descriptors(service)
+        .into_iter()
+        .map(|(node_id, announced)| Ok((node_id, announced_service_dict(py, announced)?)))
+        .collect()
+}
+
+fn node_services<'py>(
+    py: Python<'py>,
+    node: &MeshNode,
+    node_id: u64,
+) -> PyResult<Vec<(String, Bound<'py, PyDict>)>> {
+    node.node_services(node_id)
+        .into_iter()
+        .map(|(name, announced)| Ok((name, announced_service_dict(py, announced)?)))
+        .collect()
+}
+
+/// The schema fingerprint of a description: what a provider declaring it
+/// announces, and what a caller can select providers on. `None` when it
+/// declares neither a schema nor a codec. Whitespace and key order in the
+/// schema text do not change it.
+#[pyfunction]
+#[pyo3(signature = (*, input_schema=None, output_schema=None, codec=None))]
+pub fn service_schema_fingerprint(
+    input_schema: Option<String>,
+    output_schema: Option<String>,
+    codec: Option<String>,
+) -> Option<String> {
+    InnerServiceDescriptor {
+        input_schema,
+        output_schema,
+        codec,
+        contract: None,
+    }
+    .fingerprint()
 }
 
 // ============================================================================
@@ -2608,27 +2917,45 @@ impl PyMeshRpc {
     /// within N ms" so the in-flight slot doesn't leak. Set to
     /// 0 to disable the cap (not recommended — a stuck handler
     /// will hold a runtime worker indefinitely).
-    #[pyo3(signature = (service, handler, handler_timeout_ms=None))]
+    ///
+    /// `check_requests` / `check_replies` check bodies against the
+    /// description this node declared for `service` (`describe_service`,
+    /// which must come first): each request before the handler runs, each
+    /// reply before it is sent. A request that fails is answered with
+    /// status `0x8002` and the handler does not run; a reply that fails is
+    /// withheld and answered with `0x8003`. Raises, registering nothing,
+    /// when the service is not described, its description names a codec
+    /// other than JSON, or it has no schema for a direction asked for.
+    #[pyo3(signature = (service, handler, handler_timeout_ms=None, *, check_requests=false, check_replies=false))]
     fn serve(
         &self,
         service: String,
         handler: Py<PyAny>,
         handler_timeout_ms: Option<u64>,
+        check_requests: bool,
+        check_replies: bool,
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
         let rust_handler = Arc::new(PyRpcHandler {
             callable: handler,
             timeout,
         });
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
         // serve_rpc spawns the bridge task synchronously at register
         // time (see substrate mesh_rpc.rs build_request_grant_emitter +
         // dispatcher spawn). Enter the runtime so Handle::current()
         // resolves; without this we panic with "no reactor running".
         let _enter = self.runtime.enter();
-        let inner = self
-            .node
-            .serve_rpc(&service, rust_handler)
-            .map_err(|e| RpcError::new_err(format!("serve failed: {e}")))?;
+        let inner = if checks == InnerChecks::NONE {
+            self.node
+                .serve_rpc(&service, rust_handler)
+                .map_err(|e| RpcError::new_err(format!("serve failed: {e}")))?
+        } else {
+            serve_checked(&self.node, &service, rust_handler, checks)?
+        };
         Ok(PyServeHandle::registered(
             &self.node,
             inner,
@@ -3033,28 +3360,55 @@ impl PyMeshRpc {
     ///
     /// Used under :func:`net.tool.serve_tool_streaming` to expose
     /// ToolEvent-emitting handlers.
-    #[pyo3(signature = (service, handler, handler_timeout_ms=None))]
+    ///
+    /// `check_requests` / `check_replies` check bodies against the
+    /// description this node declared for ``service``, as on
+    /// :meth:`serve`. The response schema describes one item: the first
+    /// item that fails is withheld with every item after it
+    /// (``sink.send`` reports ``False``), and the stream ends with status
+    /// ``0x8003``.
+    #[pyo3(signature = (service, handler, handler_timeout_ms=None, *, check_requests=false, check_replies=false))]
     fn serve_streaming(
         &self,
         service: String,
         handler: Py<PyAny>,
         handler_timeout_ms: Option<u64>,
+        check_requests: bool,
+        check_replies: bool,
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
         let rust_handler = Arc::new(PyRpcStreamingHandler {
             callable: handler,
             timeout,
         });
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
         let _enter = self.runtime.enter();
-        let inner = self
-            .node
-            .serve_rpc_streaming(&service, rust_handler)
-            .map_err(|e| RpcError::new_err(format!("serve failed: {e}")))?;
+        let inner = if checks == InnerChecks::NONE {
+            self.node
+                .serve_rpc_streaming(&service, rust_handler)
+                .map_err(|e| RpcError::new_err(format!("serve failed: {e}")))?
+        } else {
+            serve_streaming_checked(&self.node, &service, rust_handler, checks)?
+        };
         Ok(PyServeHandle::registered(
             &self.node,
             inner,
             self.runtime.handle().clone(),
         ))
+    }
+
+    /// A :class:`ServiceValidator` compiled from what `node_id` announced
+    /// about its `service`, to check calls to it against. Compile it once
+    /// and keep it.
+    ///
+    /// Raises when that node is not known to announce the service, or when
+    /// what is held of its description is not whole yet: checking against
+    /// half a description would pass bodies the whole one rejects.
+    fn service_validator(&self, node_id: u64, service: String) -> PyResult<PyServiceValidator> {
+        service_validator(&self.node, node_id, &service)
     }
 
     /// All node ids currently advertising `nrpc:<service>` in the
@@ -3069,6 +3423,75 @@ impl PyMeshRpc {
     fn find_service_nodes(&self, py: Python<'_>, service: String) -> Vec<u64> {
         let node = self.node.clone();
         py.detach(|| node.find_service_nodes(&service))
+    }
+
+    // ---- service descriptions (shared helpers above) ---------------------
+
+    /// Declare what `service` says about itself: its request and
+    /// response schemas (JSON Schema, as text), its codec and a contract
+    /// version. Announced with the service for as long as it is served
+    /// publicly, until `close()` on the returned handle or the mesh's
+    /// `shutdown()`. Describing and serving are independent: either may
+    /// come first.
+    ///
+    /// A description is this provider's claim. Nothing checks a request
+    /// or a reply against it.
+    ///
+    /// Raises `RpcError` when the description is malformed or over a
+    /// limit, the service is already described, or this node's
+    /// announcement with it would be refused.
+    #[pyo3(signature = (service, *, input_schema=None, output_schema=None, codec=None, contract=None))]
+    fn describe_service(
+        &self,
+        service: String,
+        input_schema: Option<String>,
+        output_schema: Option<String>,
+        codec: Option<String>,
+        contract: Option<String>,
+    ) -> PyResult<PyServiceDescription> {
+        describe_service(
+            &self.node,
+            service,
+            InnerServiceDescriptor {
+                input_schema,
+                output_schema,
+                codec,
+                contract,
+            },
+        )
+    }
+
+    /// What `node_id` announces about its `service`, as a `dict`, or
+    /// `None` when it is not known to announce the service at all. A
+    /// service announced with no description has every field `None`.
+    fn service_descriptor<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+        service: String,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        service_descriptor(py, &self.node, node_id, &service)
+    }
+
+    /// What each provider of `service` announces about it: a list of
+    /// `(node_id, dict)` by node id. Providers that disagree are
+    /// reported as they are, never merged.
+    fn service_descriptors<'py>(
+        &self,
+        py: Python<'py>,
+        service: String,
+    ) -> PyResult<Vec<(u64, Bound<'py, PyDict>)>> {
+        service_descriptors(py, &self.node, &service)
+    }
+
+    /// Every service `node_id` announces: a list of `(name, dict)` by
+    /// name.
+    fn node_services<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+    ) -> PyResult<Vec<(String, Bound<'py, PyDict>)>> {
+        node_services(py, &self.node, node_id)
     }
 
     // ---- observer + metrics (S2-A2) ------------------------------------
@@ -3195,19 +3618,47 @@ impl PyAsyncMeshRpc {
     /// (same semantics as :meth:`MeshRpc.serve`).
     ///
     /// `handler_timeout_ms` works the same as on the sync class.
-    #[pyo3(signature = (service, handler, handler_timeout_ms=None))]
+    ///
+    /// `check_requests` / `check_replies` work as on the sync class.
+    #[pyo3(signature = (service, handler, handler_timeout_ms=None, *, check_requests=false, check_replies=false))]
     fn serve(
         &self,
         py: Python<'_>,
         service: String,
         handler: Py<PyAny>,
         handler_timeout_ms: Option<u64>,
+        check_requests: bool,
+        check_replies: bool,
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
         // `serve_rpc` is monomorphic in the handler type (Arc<H: Sized>),
         // so we can't unify the two arms into Arc<dyn RpcHandler>.
         // Branch the registration itself instead.
         let _enter = self.runtime.enter();
+        if checks != InnerChecks::NONE {
+            // The checks wrap the handler as a trait object either way.
+            let bridge: Arc<dyn RpcHandler> = if is_coroutine_function(py, &handler) {
+                Arc::new(PyAsyncRpcHandler {
+                    callable: handler,
+                    timeout,
+                })
+            } else {
+                Arc::new(PyRpcHandler {
+                    callable: handler,
+                    timeout,
+                })
+            };
+            let inner = serve_checked(&self.node, &service, bridge, checks)?;
+            return Ok(PyServeHandle::registered(
+                &self.node,
+                inner,
+                self.runtime.handle().clone(),
+            ));
+        }
         let inner = if is_coroutine_function(py, &handler) {
             self.node.serve_rpc(
                 &service,
@@ -3338,16 +3789,43 @@ impl PyAsyncMeshRpc {
     /// resolves.
     ///
     /// Sync equivalent: :meth:`MeshRpc.serve_streaming`.
-    #[pyo3(signature = (service, handler, handler_timeout_ms=None))]
+    ///
+    /// `check_requests` / `check_replies` work as on the sync class.
+    #[pyo3(signature = (service, handler, handler_timeout_ms=None, *, check_requests=false, check_replies=false))]
     fn serve_streaming(
         &self,
         py: Python<'_>,
         service: String,
         handler: Py<PyAny>,
         handler_timeout_ms: Option<u64>,
+        check_requests: bool,
+        check_replies: bool,
     ) -> PyResult<PyServeHandle> {
         let timeout = resolve_handler_timeout(handler_timeout_ms);
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
         let _enter = self.runtime.enter();
+        if checks != InnerChecks::NONE {
+            let bridge: Arc<dyn RpcStreamingHandler> = if is_coroutine_function(py, &handler) {
+                Arc::new(PyAsyncRpcStreamingHandler {
+                    callable: handler,
+                    timeout,
+                })
+            } else {
+                Arc::new(PyRpcStreamingHandler {
+                    callable: handler,
+                    timeout,
+                })
+            };
+            let inner = serve_streaming_checked(&self.node, &service, bridge, checks)?;
+            return Ok(PyServeHandle::registered(
+                &self.node,
+                inner,
+                self.runtime.handle().clone(),
+            ));
+        }
         let inner = if is_coroutine_function(py, &handler) {
             self.node.serve_rpc_streaming(
                 &service,
@@ -3433,11 +3911,91 @@ impl PyAsyncMeshRpc {
         })
     }
 
+    /// A :class:`ServiceValidator` compiled from what `node_id` announced
+    /// about its `service`, to check calls to it against. Compile it once
+    /// and keep it.
+    ///
+    /// Raises when that node is not known to announce the service, or when
+    /// what is held of its description is not whole yet: checking against
+    /// half a description would pass bodies the whole one rejects.
+    fn service_validator(&self, node_id: u64, service: String) -> PyResult<PyServiceValidator> {
+        service_validator(&self.node, node_id, &service)
+    }
+
     /// All node ids advertising `nrpc:<service>` in the local
     /// capability index. Local read — synchronous (no I/O, no
     /// `await` needed). Identical to :meth:`MeshRpc.find_service_nodes`.
     fn find_service_nodes(&self, _py: Python<'_>, service: String) -> Vec<u64> {
         self.node.find_service_nodes(&service)
+    }
+
+    // ---- service descriptions (shared helpers above) ---------------------
+
+    /// Declare what `service` says about itself: its request and
+    /// response schemas (JSON Schema, as text), its codec and a contract
+    /// version. Announced with the service for as long as it is served
+    /// publicly, until `close()` on the returned handle or the mesh's
+    /// `shutdown()`. Describing and serving are independent: either may
+    /// come first.
+    ///
+    /// A description is this provider's claim. Nothing checks a request
+    /// or a reply against it.
+    ///
+    /// Raises `RpcError` when the description is malformed or over a
+    /// limit, the service is already described, or this node's
+    /// announcement with it would be refused.
+    #[pyo3(signature = (service, *, input_schema=None, output_schema=None, codec=None, contract=None))]
+    fn describe_service(
+        &self,
+        service: String,
+        input_schema: Option<String>,
+        output_schema: Option<String>,
+        codec: Option<String>,
+        contract: Option<String>,
+    ) -> PyResult<PyServiceDescription> {
+        describe_service(
+            &self.node,
+            service,
+            InnerServiceDescriptor {
+                input_schema,
+                output_schema,
+                codec,
+                contract,
+            },
+        )
+    }
+
+    /// What `node_id` announces about its `service`, as a `dict`, or
+    /// `None` when it is not known to announce the service at all. A
+    /// service announced with no description has every field `None`.
+    fn service_descriptor<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+        service: String,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        service_descriptor(py, &self.node, node_id, &service)
+    }
+
+    /// What each provider of `service` announces about it: a list of
+    /// `(node_id, dict)` by node id. Providers that disagree are
+    /// reported as they are, never merged.
+    fn service_descriptors<'py>(
+        &self,
+        py: Python<'py>,
+        service: String,
+    ) -> PyResult<Vec<(u64, Bound<'py, PyDict>)>> {
+        service_descriptors(py, &self.node, &service)
+    }
+
+    /// Every service `node_id` announces: a list of `(name, dict)` by
+    /// name.
+    fn node_services<'py>(
+        &self,
+        py: Python<'py>,
+        node_id: u64,
+    ) -> PyResult<Vec<(String, Bound<'py, PyDict>)>> {
+        node_services(py, &self.node, node_id)
     }
 
     /// Open a client-streaming call. Returns an awaitable that

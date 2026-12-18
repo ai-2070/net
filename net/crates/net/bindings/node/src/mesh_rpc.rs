@@ -43,6 +43,14 @@ use napi::threadsafe_function::{
 };
 use napi_derive::napi;
 
+use ::net::adapter::net::behavior::service_descriptor::{
+    AnnouncedService as InnerAnnouncedService, ServiceDescriptor as InnerServiceDescriptor,
+};
+use ::net::adapter::net::behavior::service_validation::{
+    Checks as InnerChecks, Direction as InnerDirection, ServiceValidator as InnerServiceValidator,
+    Side as InnerSide,
+};
+use ::net::adapter::net::cortex::rpc_validation::{ValidatingHandler, ValidatingStreamingHandler};
 use ::net::adapter::net::cortex::{
     RequestStream as InnerRequestStream, RpcCallEvent as InnerRpcCallEvent,
     RpcCallStatus as InnerRpcCallStatus, RpcClientStreamingHandler, RpcContext,
@@ -60,6 +68,7 @@ use ::net::adapter::net::mesh_rpc_metrics::{
     RpcMetricsSnapshot as InnerRpcMetricsSnapshot, ServiceMetrics as InnerServiceMetrics,
 };
 use ::net::adapter::net::MeshNode;
+use ::net::adapter::net::ServiceDescription as InnerServiceDescription;
 
 // ============================================================================
 // Stable error prefix — matches the convention in cortex.rs (cortex:,
@@ -810,6 +819,254 @@ impl ServeHandle {
     pub fn is_closed(&self) -> bool {
         let guard = self.inner.lock();
         guard.is_none()
+    }
+}
+
+// ============================================================================
+// Service descriptions (NRPC_SERVICE_RETURN_TYPES_PLAN, phase 5).
+// ============================================================================
+
+/// What a service declares about itself. Every field is optional.
+#[napi(object, js_name = "ServiceDescriptor")]
+#[derive(Default)]
+pub struct ServiceDescriptorJs {
+    /// JSON Schema of the request body, as text.
+    pub input_schema: Option<String>,
+    /// JSON Schema of the response body, as text. For a streaming
+    /// service it describes one item.
+    pub output_schema: Option<String>,
+    /// The codec the bodies travel in (`json`, `raw`, …).
+    pub codec: Option<String>,
+    /// A version of the service's contract, chosen by the provider.
+    pub contract: Option<String>,
+}
+
+impl From<ServiceDescriptorJs> for InnerServiceDescriptor {
+    fn from(js: ServiceDescriptorJs) -> Self {
+        Self {
+            input_schema: js.input_schema,
+            output_schema: js.output_schema,
+            codec: js.codec,
+            contract: js.contract,
+        }
+    }
+}
+
+/// What a provider announced about one of its services. A claim: the
+/// fields are as the provider sent them.
+#[napi(object, js_name = "AnnouncedService")]
+pub struct AnnouncedServiceJs {
+    /// The request schema.
+    pub input_schema: Option<String>,
+    /// The response schema.
+    pub output_schema: Option<String>,
+    /// The codec name.
+    pub codec: Option<String>,
+    /// The contract version.
+    pub contract: Option<String>,
+    /// The schema fingerprint the provider announced.
+    pub fingerprint: Option<String>,
+    /// Whether the announced fingerprint is the one the announced
+    /// schemas and codec produce. `false` means the announcement is
+    /// inconsistent, or that part of it has not arrived yet: schemas
+    /// travel apart from the service's own entry.
+    pub whole: bool,
+}
+
+impl From<InnerAnnouncedService> for AnnouncedServiceJs {
+    fn from(announced: InnerAnnouncedService) -> Self {
+        Self {
+            whole: announced.fingerprint_matches(),
+            input_schema: announced.input_schema,
+            output_schema: announced.output_schema,
+            codec: announced.codec,
+            contract: announced.contract,
+            fingerprint: announced.fingerprint,
+        }
+    }
+}
+
+/// One provider's description of a service.
+#[napi(object, js_name = "ProviderService")]
+pub struct ProviderServiceJs {
+    /// The provider.
+    pub node_id: BigInt,
+    /// What it announces.
+    pub service: AnnouncedServiceJs,
+}
+
+/// One of a node's services.
+#[napi(object, js_name = "NamedService")]
+pub struct NamedServiceJs {
+    /// The service name.
+    pub name: String,
+    /// What the node announces about it.
+    pub service: AnnouncedServiceJs,
+}
+
+/// The schema fingerprint of `descriptor`: what a provider declaring it
+/// announces, and what a caller can select providers on. `null` when it
+/// declares neither a schema nor a codec.
+// napi exports it to JavaScript; nothing in Rust calls it.
+#[allow(dead_code)]
+#[napi]
+pub fn service_schema_fingerprint(descriptor: ServiceDescriptorJs) -> Option<String> {
+    InnerServiceDescriptor::from(descriptor).fingerprint()
+}
+
+// ============================================================================
+// Optional validation against a described service's schemas. The checks
+// themselves are the core's (`behavior::service_validation`,
+// `cortex::rpc_validation`); this binding carries no validator of its own.
+// ============================================================================
+
+/// A service's schemas, compiled once, ready to check JSON bodies.
+///
+/// Build one per service and keep it. A caller checks its own request
+/// before sending and the reply it gets; the typed wrapper does both when
+/// a call passes `validate`.
+///
+/// A body that does not match throws an `nrpc:codec_encode:` error (a
+/// request) or an `nrpc:codec_decode:` error (a reply) whose detail
+/// begins `net-schema-violation:`. Those are the kinds a body this side
+/// cannot send or accept already has, and neither is retried.
+#[napi]
+pub struct ServiceValidator {
+    inner: Arc<InnerServiceValidator>,
+}
+
+#[napi]
+impl ServiceValidator {
+    /// Compile the schemas `descriptor` declares for `service`. Throws when
+    /// it names a codec other than JSON, or a schema is not one the
+    /// validator will run: not a JSON Schema, one that refers outside
+    /// itself, or one whose pattern needs backtracking.
+    #[napi(factory)]
+    pub fn compile(service: String, descriptor: ServiceDescriptorJs) -> Result<Self> {
+        InnerServiceValidator::compile(&service, &descriptor.into())
+            .map(|inner| Self {
+                inner: Arc::new(inner),
+            })
+            .map_err(|e| nrpc_err("validate_failed", e))
+    }
+
+    /// The service these schemas belong to.
+    #[napi(getter)]
+    pub fn service(&self) -> String {
+        self.inner.service().to_owned()
+    }
+
+    /// Whether a request schema is held.
+    #[napi(getter)]
+    pub fn checks_requests(&self) -> bool {
+        self.inner.checks_requests()
+    }
+
+    /// Whether a response schema is held.
+    #[napi(getter)]
+    pub fn checks_replies(&self) -> bool {
+        self.inner.checks_replies()
+    }
+
+    /// Check a request body, as JSON text. Throws `nrpc:codec_encode:`
+    /// when it does not match. With no request schema held, every body
+    /// passes.
+    #[napi]
+    pub fn check_request(&self, body: Buffer) -> Result<()> {
+        self.inner
+            .check_json(InnerSide::Caller, InnerDirection::Request, &body)
+            .map_err(|violation| nrpc_err("codec_encode", violation.to_reply_body()))
+    }
+
+    /// Check a response body, or one item of a stream, as JSON text.
+    /// Throws `nrpc:codec_decode:` when it does not match. With no
+    /// response schema held, every body passes.
+    #[napi]
+    pub fn check_reply(&self, body: Buffer) -> Result<()> {
+        self.inner
+            .check_json(InnerSide::Caller, InnerDirection::Reply, &body)
+            .map_err(|violation| nrpc_err("codec_decode", violation.to_reply_body()))
+    }
+}
+
+/// The validator for a service this node has described, requiring a
+/// schema for every direction `checks` asks for.
+fn local_validator(
+    node: &MeshNode,
+    service: &str,
+    checks: InnerChecks,
+) -> Result<InnerServiceValidator> {
+    let descriptor = node.local_service_descriptor(service).ok_or_else(|| {
+        nrpc_err(
+            "validate_failed",
+            format!("`{service}` is not described; describe it before serving it with checks"),
+        )
+    })?;
+    let validator = InnerServiceValidator::compile(service, &descriptor)
+        .map_err(|e| nrpc_err("validate_failed", e))?;
+    validator
+        .require(checks)
+        .map_err(|e| nrpc_err("validate_failed", e))?;
+    Ok(validator)
+}
+
+fn bigint_node_id(node_id: BigInt) -> Result<u64> {
+    let (negative, value, lossless) = node_id.get_u64();
+    if negative || !lossless {
+        return Err(nrpc_err("invalid_node_id", "node id is not a u64"));
+    }
+    Ok(value)
+}
+
+/// A description with the node it is declared on. The node is held so the
+/// keepalive entry keeps its key alive, as a serve registration's does.
+type HeldDescription = Arc<Mutex<Option<(Arc<MeshNode>, InnerServiceDescription)>>>;
+
+/// A service's description, for as long as it is not closed. The node
+/// holds it, as it holds a serve registration (`keepalive`): it lasts
+/// until `close()` or the mesh's `shutdown()`, whether or not this
+/// handle is kept referenced.
+#[napi]
+pub struct ServiceDescription {
+    inner: HeldDescription,
+    registration: crate::keepalive::Registration,
+    service: String,
+}
+
+impl ServiceDescription {
+    fn held(node: &Arc<MeshNode>, inner: InnerServiceDescription) -> Self {
+        let service = inner.service().to_owned();
+        let inner = Arc::new(Mutex::new(Some((Arc::clone(node), inner))));
+        let registration = crate::keepalive::hold(node, &inner, None);
+        Self {
+            inner,
+            registration,
+            service,
+        }
+    }
+}
+
+#[napi]
+impl ServiceDescription {
+    /// The service described.
+    #[napi(getter)]
+    pub fn service(&self) -> String {
+        self.service.clone()
+    }
+
+    /// Withdraw the description. The service keeps running, announced
+    /// by name alone. Idempotent.
+    #[napi]
+    pub fn close(&self) {
+        let taken = self.inner.lock().take();
+        drop(taken);
+        self.registration.forget();
+    }
+
+    /// `true` once `close()` has been called (or the mesh shut down).
+    #[napi]
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().is_none()
     }
 }
 
@@ -2568,6 +2825,113 @@ impl MeshRpc {
         ))
     }
 
+    // ---- serve with checks ---------------------------------------------
+
+    /// [`Self::serve`] that checks bodies against the description this
+    /// node declared for `service`: each request before the handler runs
+    /// (`checkRequests`), each reply before it is sent (`checkReplies`).
+    ///
+    /// A request that fails is answered with status `0x8002` and the
+    /// handler does not run. A reply that fails is withheld and answered
+    /// with status `0x8003`. Both carry a body that begins
+    /// `net-schema-violation:`.
+    ///
+    /// Throws, registering nothing, when the service is not described, its
+    /// description names a codec other than JSON, or it has no schema for
+    /// a direction asked for.
+    #[napi]
+    pub fn serve_validated(
+        &self,
+        service: String,
+        check_requests: bool,
+        check_replies: bool,
+        handler: Function<'_, Buffer, Promise<Buffer>>,
+        handler_timeout_ms: Option<u32>,
+    ) -> Result<ServeHandle> {
+        let node = self.node()?;
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
+        let validator = local_validator(&node, &service, checks)?;
+        let tsfn: RpcHandlerTsfn = handler.build_threadsafe_function().build()?;
+        let timeout = match handler_timeout_ms {
+            Some(0) => crate::common::UNCAPPED_WAIT,
+            Some(ms) => Duration::from_millis(ms as u64),
+            None => DEFAULT_HANDLER_TIMEOUT,
+        };
+        let bridge: Arc<dyn RpcHandler> = Arc::new(NodeRpcHandler { tsfn, timeout });
+        let checked = ValidatingHandler::new(bridge, validator, checks)
+            .map_err(|e| nrpc_err("validate_failed", e))?;
+        let _enter = self.runtime.enter();
+        let inner = node
+            .serve_rpc(&service, Arc::new(checked))
+            .map_err(|e| nrpc_err("serve_failed", e))?;
+        Ok(ServeHandle::registered(&node, inner, self.runtime.clone()))
+    }
+
+    /// [`Self::serve_streaming`] that checks bodies against the
+    /// description this node declared for `service`: the request before
+    /// the handler runs, and every item before it is queued. The response
+    /// schema describes one item.
+    ///
+    /// The first item that fails is withheld with every item after it
+    /// (`sink.send` reports `false`), and the stream ends with status
+    /// `0x8003`. Refused at registration as [`Self::serve_validated`] is.
+    #[napi(
+        js_name = "serveStreamingValidated",
+        ts_args_type = "service: string, checkRequests: boolean, checkReplies: boolean, handler: (args: [Buffer, JsResponseSink]) => Promise<Buffer>"
+    )]
+    pub fn serve_streaming_validated(
+        &self,
+        service: String,
+        check_requests: bool,
+        check_replies: bool,
+        handler: Function<'_, StreamingHandlerArgs, Promise<Buffer>>,
+    ) -> Result<ServeHandle> {
+        let node = self.node()?;
+        let checks = InnerChecks {
+            requests: check_requests,
+            replies: check_replies,
+        };
+        let validator = local_validator(&node, &service, checks)?;
+        let tsfn: StreamingHandlerTsfn = handler.build_threadsafe_function().build()?;
+        let bridge: Arc<dyn RpcStreamingHandler> = Arc::new(NodeStreamingRpcHandler {
+            tsfn,
+            timeout: DEFAULT_HANDLER_TIMEOUT,
+        });
+        let checked = ValidatingStreamingHandler::new(bridge, validator, checks)
+            .map_err(|e| nrpc_err("validate_failed", e))?;
+        let _enter = self.runtime.enter();
+        let inner = node
+            .serve_rpc_streaming(&service, Arc::new(checked))
+            .map_err(|e| nrpc_err("serve_failed", format!("{e}")))?;
+        Ok(ServeHandle::registered(&node, inner, self.runtime.clone()))
+    }
+
+    /// A validator compiled from what `nodeId` announced about its
+    /// `service`. Throws when that node is not known to announce the
+    /// service, or when what is held of its description is not whole yet:
+    /// checking against half a description would pass bodies the whole
+    /// one rejects.
+    #[napi]
+    pub fn service_validator(&self, node_id: BigInt, service: String) -> Result<ServiceValidator> {
+        let announced = self
+            .node()?
+            .service_descriptor(bigint_node_id(node_id)?, &service)
+            .ok_or_else(|| {
+                nrpc_err(
+                    "validate_failed",
+                    format!("that node is not known to announce `{service}`"),
+                )
+            })?;
+        InnerServiceValidator::from_announced(&service, &announced)
+            .map(|inner| ServiceValidator {
+                inner: Arc::new(inner),
+            })
+            .map_err(|e| nrpc_err("validate_failed", e))
+    }
+
     // ---- discovery ------------------------------------------------------
 
     /// All node ids currently advertising `nrpc:<service>` in the
@@ -2581,6 +2945,81 @@ impl MeshRpc {
             .find_service_nodes(&service)
             .into_iter()
             .map(BigInt::from)
+            .collect())
+    }
+
+    // ---- service descriptions -------------------------------------------
+
+    /// Declare what `service` says about itself: its request and
+    /// response schemas (JSON Schema, as text), its codec and a
+    /// contract version. Announced with the service for as long as it
+    /// is served publicly, until `close()` on the returned handle or
+    /// the mesh's `shutdown()`. Describing and serving are independent:
+    /// either may come first.
+    ///
+    /// A description is this provider's claim. Nothing checks a request
+    /// or a reply against it.
+    ///
+    /// Throws `nrpc:describe_failed` when the description is malformed
+    /// or over a limit, the service is already described, or this
+    /// node's announcement with it would be refused.
+    #[napi]
+    pub fn describe_service(
+        &self,
+        service: String,
+        descriptor: ServiceDescriptorJs,
+    ) -> Result<ServiceDescription> {
+        let node = self.node()?;
+        let inner = node
+            .describe_service(&service, descriptor.into())
+            .map_err(|e| nrpc_err("describe_failed", e))?;
+        Ok(ServiceDescription::held(&node, inner))
+    }
+
+    /// What `nodeId` announces about its `service`, or `null` when it
+    /// is not known to announce the service at all. A service announced
+    /// with no description has every field unset.
+    #[napi]
+    pub fn service_descriptor(
+        &self,
+        node_id: BigInt,
+        service: String,
+    ) -> Result<Option<AnnouncedServiceJs>> {
+        let node_id = bigint_node_id(node_id)?;
+        Ok(self
+            .node()?
+            .service_descriptor(node_id, &service)
+            .map(Into::into))
+    }
+
+    /// What each provider of `service` announces about it, by node id.
+    /// Providers that disagree are reported as they are, never merged.
+    #[napi]
+    pub fn service_descriptors(&self, service: String) -> Result<Vec<ProviderServiceJs>> {
+        Ok(self
+            .node()?
+            .service_descriptors(&service)
+            .into_iter()
+            .map(|(node_id, announced)| ProviderServiceJs {
+                node_id: BigInt::from(node_id),
+                service: announced.into(),
+            })
+            .collect())
+    }
+
+    /// Every service `nodeId` announces, by name, with what each
+    /// declares.
+    #[napi]
+    pub fn node_services(&self, node_id: BigInt) -> Result<Vec<NamedServiceJs>> {
+        let node_id = bigint_node_id(node_id)?;
+        Ok(self
+            .node()?
+            .node_services(node_id)
+            .into_iter()
+            .map(|(name, announced)| NamedServiceJs {
+                name,
+                service: announced.into(),
+            })
             .collect())
     }
 

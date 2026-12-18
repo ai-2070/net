@@ -72,6 +72,10 @@ pub mod meshdb;
 #[cfg(feature = "meshos")]
 pub mod meshos;
 mod net;
+#[cfg(all(feature = "net", feature = "cortex"))]
+pub mod service_descriptor;
+#[cfg(feature = "validate")]
+pub mod service_validation;
 // Persistent pin store — the machine-shared, lock-protected consent
 // records behind `consent`. See the module docs for the two rules
 // (no model self-approval; cross-process lock on every mutation).

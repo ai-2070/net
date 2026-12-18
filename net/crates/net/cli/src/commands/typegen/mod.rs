@@ -12,6 +12,11 @@
 //!   earlier `typegen snapshot`. Reproducible and offline; the path CI and
 //!   golden tests use.
 //!
+//! A run may also select **described nRPC services** (`--service`,
+//! `--all-services`): services whose provider announced a request or
+//! response schema (`service.rs`). They are opt-in, so a run that names
+//! none generates exactly what it did before services existed.
+//!
 //! Codegen itself is pure: `ToolDescriptor` → source files
 //! (`schema.rs` parses the JSON Schema once into a language-neutral IR;
 //! `ts.rs` / `python.rs` render it). The CLI plumbs source → codegen →
@@ -21,6 +26,7 @@ mod diff;
 mod live;
 mod python;
 mod schema;
+mod service;
 mod symbols;
 mod ts;
 
@@ -36,6 +42,8 @@ use crate::error::{generic, invalid_args, CliError};
 use crate::prelude::{emit_value, OutputFormat};
 
 use net_sdk::tool::ToolDescriptor;
+
+pub use service::ServiceRecord;
 
 /// Snapshot format version. Bump on a non-additive shape change.
 const SNAPSHOT_FORMAT_VERSION: u32 = 1;
@@ -76,6 +84,9 @@ pub struct GenerateArgs {
     #[arg(long = "tool", num_args = 1.., value_name = "TOOL_ID")]
     pub tools: Vec<String>,
 
+    #[command(flatten)]
+    pub services: ServiceArgs,
+
     /// Read descriptors from a snapshot file instead of live discovery.
     #[arg(long, value_name = "PATH")]
     pub from_snapshot: Option<PathBuf>,
@@ -92,6 +103,45 @@ pub struct GenerateArgs {
     pub attach: RemoteAttachArgs,
 }
 
+/// Which described nRPC services a run selects, beside its tools.
+///
+/// Services are opt-in. With no flag here a run selects tools only, as it
+/// always has. Naming services without naming tools (`--tag`, `--tool`,
+/// `--all-tools`) selects the services alone.
+#[derive(Args, Debug, Default, Clone)]
+pub struct ServiceArgs {
+    /// Described nRPC services to include, by name (exact match). A
+    /// service is described when its provider announced a request or
+    /// response schema for it.
+    #[arg(long = "service", num_args = 1.., value_name = "SERVICE")]
+    pub services: Vec<String>,
+
+    /// Include every described nRPC service.
+    #[arg(long)]
+    pub all_services: bool,
+
+    /// Include every tool as well, when services are selected and no
+    /// `--tag` / `--tool` narrows them. Without a service selection every
+    /// tool is already included.
+    #[arg(long)]
+    pub all_tools: bool,
+}
+
+impl ServiceArgs {
+    fn selection(&self) -> service::Selection<'_> {
+        service::Selection {
+            names: &self.services,
+            all: self.all_services,
+        }
+    }
+
+    /// Whether this run selects tools at all: it names some, asks for all
+    /// of them, or selects no service (the behavior before services).
+    fn wants_tools(&self, tags: &[String], tools: &[String]) -> bool {
+        self.all_tools || !tags.is_empty() || !tools.is_empty() || self.selection().is_none()
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct SnapshotArgs {
     /// Tag filter — include a tool if ANY of its tags match.
@@ -100,6 +150,8 @@ pub struct SnapshotArgs {
     /// Explicit tool IDs to capture (exact match).
     #[arg(long = "tool", num_args = 1.., value_name = "TOOL_ID")]
     pub tools: Vec<String>,
+    #[command(flatten)]
+    pub services: ServiceArgs,
     /// Snapshot file to write.
     #[arg(long, value_name = "PATH")]
     pub out: PathBuf,
@@ -140,6 +192,10 @@ pub struct TypegenSnapshot {
     pub source_query: SnapshotQuery,
     /// Descriptors in `list_tools` order.
     pub descriptors: Vec<ToolDescriptor>,
+    /// Described nRPC services, by name. Additive: absent from a snapshot
+    /// that captured none, and from every snapshot older than the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceRecord>,
 }
 
 /// The filter a snapshot was captured with (for audit / re-execution).
@@ -149,6 +205,12 @@ pub struct SnapshotQuery {
     pub tags: Vec<String>,
     /// `--tool` values (empty = no id filter).
     pub tools: Vec<String>,
+    /// `--service` values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+    /// `--all-services`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_services: bool,
 }
 
 // ── codegen interface ───────────────────────────────────────────────
@@ -198,7 +260,11 @@ async fn run_generate(
     profile_name: &str,
     deadline: Option<crate::deadline::Deadline>,
 ) -> Result<(), CliError> {
-    let (descriptors, meta) = match &args.from_snapshot {
+    let Source {
+        tools: descriptors,
+        services,
+        meta,
+    } = match &args.from_snapshot {
         Some(path) => {
             if args.attach.has_target_flags() {
                 return Err(invalid_args("remote target/bind flags are for live typegen; remove them when using --from-snapshot"));
@@ -213,7 +279,7 @@ async fn run_generate(
                 view.provenance("destination", "flag");
                 return view.emit(output);
             }
-            load_snapshot_source(path, &args.tags, &args.tools)?
+            load_snapshot_source(path, &args.tags, &args.tools, &args.services)?
         }
         None => {
             let Some(ctx) = crate::deadline::run_optional(
@@ -234,7 +300,7 @@ async fn run_generate(
             };
             crate::deadline::run_optional(
                 deadline,
-                fetch_live_source(&args.tags, &args.tools, ctx, deadline),
+                fetch_live_source(&args.tags, &args.tools, &args.services, ctx, deadline),
             )
             .await?
         }
@@ -263,11 +329,29 @@ async fn run_generate(
     // Nothing matched (empty mesh, over-narrow --tag/--tool, or every tool
     // skipped): say so, since `generate` otherwise reports success while
     // writing only the index + metadata files.
-    if usable.is_empty() {
+    if usable.is_empty() && services.is_empty() {
+        let what = if args.services.selection().is_none() {
+            "tools"
+        } else {
+            "tools or services"
+        };
         eprintln!(
-            "warning: no tools to generate (after filters and schema skips); \
+            "warning: no {what} to generate (after filters and schema skips); \
              only index + metadata files will be written."
         );
+    }
+
+    // A tool id is an nRPC service name, so one name can be selected as
+    // both. They would export the same type names; refuse rather than pick.
+    if let Some(both) = services
+        .iter()
+        .find(|s| usable.iter().any(|t| t.tool_id == s.service))
+    {
+        return Err(invalid_args(format!(
+            "`{}` is selected both as a tool and as a described service, and the two would \
+             generate the same names. Narrow the selection with --tool / --service.",
+            both.service
+        )));
     }
 
     // Distinct tool ids can sanitize to the same module basename and would
@@ -277,12 +361,19 @@ async fn run_generate(
         Language::Ts => module_basename,
         Language::Python => python::py_module_name,
     };
-    let mut collisions = basename_collisions(&usable, module_name);
+    // Tools and services share one namespace in the output, so they are
+    // checked together.
+    let named: Vec<ToolDescriptor> = usable
+        .iter()
+        .cloned()
+        .chain(services.iter().map(ServiceRecord::descriptor))
+        .collect();
+    let mut collisions = basename_collisions(&named, module_name);
     // TypeScript re-exports every module through one barrel, so ids whose
     // type prefix coincides (`a_b` / `a__b` → `AB`) would export the same
     // `ABRequest` twice.
     if args.language == Language::Ts {
-        for clash in basename_collisions(&usable, pascal_case) {
+        for clash in basename_collisions(&named, pascal_case) {
             if !collisions.iter().any(|(_, ids)| *ids == clash.1) {
                 collisions.push(clash);
             }
@@ -302,21 +393,33 @@ async fn run_generate(
             })
             .collect::<Vec<_>>()
             .join("; ");
+        if services.is_empty() {
+            return Err(invalid_args(format!(
+                "tool ids collide after sanitization and would overwrite each other's \
+                 generated files or exported names: {detail}. Rename a tool id, or narrow \
+                 the set with --tag / --tool."
+            )));
+        }
         return Err(invalid_args(format!(
-            "tool ids collide after sanitization and would overwrite each other's generated \
-             files or exported names: {detail}. Rename a tool id, or narrow the set with \
-             --tag / --tool."
+            "tool and service ids collide after sanitization and would overwrite each \
+             other's generated files or exported names: {detail}. Rename one, or narrow the \
+             set with --tag / --tool / --service."
         )));
     }
 
     let files = match args.language {
-        Language::Ts => ts::generate(&usable, &meta, &mut skipped)?,
-        Language::Python => python::generate(&usable, &meta, &mut skipped)?,
+        Language::Ts => ts::generate(&usable, &services, &meta, &mut skipped)?,
+        Language::Python => python::generate(&usable, &services, &meta, &mut skipped)?,
     };
 
     if args.from_snapshot.is_none() && !skipped.is_empty() {
+        let what = if services.is_empty() {
+            "tools"
+        } else {
+            "tools or services"
+        };
         return Err(invalid_args(format!(
-            "live typegen cannot render selected tools: {}; no output was written",
+            "live typegen cannot render selected {what}: {}; no output was written",
             skipped.join(", ")
         )));
     }
@@ -326,6 +429,7 @@ async fn run_generate(
     let view = GenerateView {
         language: format!("{:?}", args.language).to_lowercase(),
         tool_count: usable.len() as u64,
+        service_count: services.len() as u64,
         files_written: written,
         skipped,
         out: args.out.display().to_string(),
@@ -360,9 +464,13 @@ async fn run_snapshot(
     else {
         return Ok(());
     };
-    let (descriptors, _meta) = crate::deadline::run_optional(
+    let Source {
+        tools: descriptors,
+        services,
+        meta: _,
+    } = crate::deadline::run_optional(
         deadline,
-        fetch_live_source(&args.tags, &args.tools, ctx, deadline),
+        fetch_live_source(&args.tags, &args.tools, &args.services, ctx, deadline),
     )
     .await?;
 
@@ -372,6 +480,7 @@ async fn run_snapshot(
             d.input_schema.as_ref().map(|s| s.len()).unwrap_or(0) as u64
                 + d.output_schema.as_ref().map(|s| s.len()).unwrap_or(0) as u64
         })
+        .chain(services.iter().map(ServiceRecord::schema_bytes))
         .sum();
 
     let snapshot = TypegenSnapshot {
@@ -380,8 +489,11 @@ async fn run_snapshot(
         source_query: SnapshotQuery {
             tags: args.tags.clone(),
             tools: args.tools.clone(),
+            services: args.services.services.clone(),
+            all_services: args.services.all_services,
         },
         descriptors,
+        services,
     };
 
     // Pretty + stable so snapshots diff cleanly in source control.
@@ -400,6 +512,7 @@ async fn run_snapshot(
 
     let view = SnapshotView {
         tool_count: snapshot.descriptors.len() as u64,
+        service_count: snapshot.services.len() as u64,
         schema_bytes,
         out: args.out.display().to_string(),
     };
@@ -440,21 +553,39 @@ async fn run_diff(args: DiffArgs, output: Option<OutputFormat>) -> Result<(), Cl
 
 // ── descriptor sources ──────────────────────────────────────────────
 
-/// Read descriptors from a snapshot file, optionally narrowing by `--tag`
-/// / `--tool`. Returns the descriptors + provenance for file headers.
+/// What a run generates from: its tools, its described services, and the
+/// provenance for file headers.
+struct Source {
+    tools: Vec<ToolDescriptor>,
+    services: Vec<ServiceRecord>,
+    meta: GenMeta,
+}
+
+/// Read a snapshot file, narrowing its tools by `--tag` / `--tool` and
+/// taking the services the run selects.
 fn load_snapshot_source(
     path: &Path,
     tags: &[String],
     tools: &[String],
-) -> Result<(Vec<ToolDescriptor>, GenMeta), CliError> {
+    services: &ServiceArgs,
+) -> Result<Source, CliError> {
     let snapshot = read_snapshot(path)?;
     let meta = GenMeta {
         source_label: format!("snapshot {}", path.display()),
         captured_at: snapshot.captured_at.clone(),
         format_version: snapshot.format_version,
     };
-    let descriptors = filter_descriptors(snapshot.descriptors, tags, tools);
-    Ok((descriptors, meta))
+    let descriptors = if services.wants_tools(tags, tools) {
+        filter_descriptors(snapshot.descriptors, tags, tools)
+    } else {
+        Vec::new()
+    };
+    let services = service::from_snapshot(snapshot.services, services.selection())?;
+    Ok(Source {
+        tools: descriptors,
+        services,
+        meta,
+    })
 }
 
 /// Read + validate a snapshot file into a [`TypegenSnapshot`].
@@ -511,26 +642,39 @@ async fn prepare_live_context(
 async fn fetch_live_source(
     tags: &[String],
     tools: &[String],
+    services: &ServiceArgs,
     ctx: CliContext,
     deadline: Option<crate::deadline::Deadline>,
-) -> Result<(Vec<ToolDescriptor>, GenMeta), CliError> {
+) -> Result<Source, CliError> {
     let mesh = ctx.require_mesh()?;
-    let descriptors = Box::pin(live::acquire(mesh, tags, tools, deadline)).await?;
-    // Broad observation may legitimately end empty, but must not imply that
-    // the entire mesh has no tools (or that a requested ID was satisfied).
-    if descriptors.is_empty() {
-        eprintln!(
-            "warning: live discovery found no tools within 5s — the capability fold may still \
-             be populating, or this node advertises none; proceeding with an empty set."
-        );
-    }
+    let descriptors = if services.wants_tools(tags, tools) {
+        let descriptors = Box::pin(live::acquire(mesh, tags, tools, deadline)).await?;
+        // Broad observation may legitimately end empty, but must not imply
+        // that the entire mesh has no tools (or that a requested ID was
+        // satisfied).
+        if descriptors.is_empty() {
+            eprintln!(
+                "warning: live discovery found no tools within 5s — the capability fold may \
+                 still be populating, or this node advertises none; proceeding with an empty \
+                 set."
+            );
+        }
+        descriptors
+    } else {
+        Vec::new()
+    };
+    let services = Box::pin(service::acquire(mesh, services.selection(), deadline)).await?;
 
     let meta = GenMeta {
         source_label: "live discovery".to_string(),
         captured_at: now_rfc3339(),
         format_version: SNAPSHOT_FORMAT_VERSION,
     };
-    Ok((descriptors, meta))
+    Ok(Source {
+        tools: descriptors,
+        services,
+        meta,
+    })
 }
 
 /// Await every explicitly requested ID after both filters. Without IDs,
@@ -728,10 +872,18 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 // ── output views ────────────────────────────────────────────────────
 
+/// Omits a count that is zero, so the output of a run that selects no
+/// service is what it was before services existed.
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
 #[derive(Serialize)]
 struct GenerateView {
     language: String,
     tool_count: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    service_count: u64,
     files_written: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped: Vec<String>,
@@ -741,6 +893,8 @@ struct GenerateView {
 #[derive(Serialize)]
 struct SnapshotView {
     tool_count: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    service_count: u64,
     schema_bytes: u64,
     out: String,
 }
@@ -768,6 +922,65 @@ mod tests {
     fn civil_from_days_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(18_993), (2022, 1, 1));
+    }
+
+    /// A snapshot that captured no service is byte for byte what it was
+    /// before the field existed, a snapshot from before it still reads,
+    /// and one with services round-trips them.
+    #[test]
+    fn snapshot_services_are_additive() {
+        let mut snap = TypegenSnapshot {
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            captured_at: "2026-12-18T10:00:00Z".into(),
+            source_query: SnapshotQuery::default(),
+            descriptors: vec![],
+            services: vec![],
+        };
+        let json = serde_json::to_string(&snap).expect("ser");
+        assert_eq!(
+            json,
+            r#"{"format_version":1,"captured_at":"2026-12-18T10:00:00Z","source_query":{"tags":[],"tools":[]},"descriptors":[]}"#
+        );
+        let old: TypegenSnapshot = serde_json::from_str(&json).expect("an older snapshot");
+        assert!(old.services.is_empty());
+        assert!(!old.source_query.all_services);
+
+        snap.services = vec![service::tests::record("summarize")];
+        snap.source_query.services = vec!["summarize".into()];
+        let json = serde_json::to_string(&snap).expect("ser");
+        let back: TypegenSnapshot = serde_json::from_str(&json).expect("de");
+        assert_eq!(back.services, snap.services);
+        assert_eq!(back.source_query.services, ["summarize"]);
+    }
+
+    /// Services are opt-in and tools keep their old default: a run that
+    /// selects nothing takes every tool, and one that names only services
+    /// takes no tool unless it asks for them.
+    #[test]
+    fn naming_only_services_selects_no_tools() {
+        let none = ServiceArgs::default();
+        assert!(none.wants_tools(&[], &[]));
+        assert!(none.selection().is_none());
+
+        let named = ServiceArgs {
+            services: vec!["summarize".into()],
+            ..Default::default()
+        };
+        assert!(!named.wants_tools(&[], &[]));
+        assert!(named.wants_tools(&["search".into()], &[]));
+        assert!(named.wants_tools(&[], &["web_search".into()]));
+
+        let everything = ServiceArgs {
+            all_services: true,
+            all_tools: true,
+            ..Default::default()
+        };
+        assert!(everything.wants_tools(&[], &[]));
+        assert!(!ServiceArgs {
+            all_services: true,
+            ..Default::default()
+        }
+        .wants_tools(&[], &[]));
     }
 
     pub(super) fn desc(tool_id: &str) -> ToolDescriptor {
@@ -880,8 +1093,10 @@ mod tests {
             source_query: SnapshotQuery {
                 tags: vec!["search".into()],
                 tools: vec![],
+                ..Default::default()
             },
             descriptors: vec![],
+            services: vec![],
         };
         let json = serde_json::to_string(&snap).expect("ser");
         let back: TypegenSnapshot = serde_json::from_str(&json).expect("de");

@@ -71,7 +71,7 @@ jobs:
       # the lib units), and the one job that does run them — the Coverage
       # workflow — is information-only / non-gating. Narrowing this list
       # silently drops every feature-gated unit test out of CI.
-      UNIT_FEATURES: "net redex redex-disk cortex netdb meshdb meshos dataforts nat-traversal port-mapping tool batched-ingress cli regex"
+      UNIT_FEATURES: "net redex redex-disk cortex netdb meshdb meshos dataforts nat-traversal port-mapping tool batched-ingress cli regex service-validation"
       # sccache trial job #1 of 3 (see the shared note in `integration-net-core`).
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: "sccache"
@@ -2808,7 +2808,7 @@ jobs:
           rm -f "$JUNIT"
           st=0
           cargo nextest run --no-fail-fast --no-tests=fail \
-            --features "net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures" \
+            --features "net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate" \
             -E 'not test(=review_aborted_startup_writer_cannot_outlive_its_owner)' \
             || st=$?
           # PRESERVE this run's result set before any later step's run
@@ -3087,7 +3087,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
-          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
           REQUIRED="
             a_paid_service_refuses_to_start_without_a_gate
             a_paid_service_refuses_to_start_without_a_journal
@@ -3152,7 +3152,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
-          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
           REQUIRED="
             a_second_owner_is_excluded_after_a_journal_replacement
             a_second_open_in_the_same_process_is_refused
@@ -3196,7 +3196,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
-          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
           REQUIRED="
             a_brief_at_the_wire_limit_round_trips
             a_brief_over_the_wire_limit_is_refused_locally_and_never_sent
@@ -3239,7 +3239,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
-          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
           REQUIRED="
             review_distinct_prepares_cannot_overbook_one_slot
             review_stale_financial_transition_rejects_replacement_admission
@@ -3273,7 +3273,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
-          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
           REQUIRED="
             a_decision_holds_its_capacity_slot_across_an_expiring_reservation
             a_decision_opens_only_on_the_incarnation_it_names
@@ -3325,7 +3325,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
-          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
           REQUIRED="
             review_pre_pin_stale_clock_cannot_reacquire_an_occupied_slot
             review_operator_replacement_cannot_retarget_a_live_launch
@@ -3369,7 +3369,7 @@ jobs:
             review_paid_capacity_survives_old_competitor_reacquisition
             review_free_capacity_survives_old_competitor_reacquisition
           "
-          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+          FEATURES="net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
           out=$(cargo nextest run --color never --no-fail-fast --no-tests=fail \
                   --retries 0 --features "$FEATURES" --test review_round3_provider \
                   -E 'test(review_)' 2>&1) \
@@ -3404,7 +3404,7 @@ jobs:
       # those two would have compiled to nothing and gone silently unverified.
       - name: Run Rust SDK doctests
         if: ${{ !cancelled() }}
-        run: cargo test --doc --features "net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures"
+        run: cargo test --doc --features "net cortex dataforts testing compute nat-traversal port-mapping aggregator tool macros fixtures validate"
 
       # === the streaming-opening fixture authority ======
       # The generator IS the Rust-side conformance verifier for
@@ -6068,7 +6068,9 @@ jobs:
             # OMITS `port-mapping`, `dataforts`, `meshdb`. Add those three
             # code surfaces explicitly so clippy lints them too (clippy
             # only compiles, so the service-adapter features are fine).
-            features: --features "full port-mapping dataforts meshdb"
+            # `validate` is the optional nRPC body validation
+            # (`service_validation`), also outside `full`.
+            features: --features "full port-mapping dataforts meshdb validate"
           - name: node
             path: net/crates/net/bindings/node
             # The widest service-free NAPI surface (no redis default).
@@ -7074,7 +7076,7 @@ jobs:
       # were ever built. A link to a private item in
       # `rtc_bootstrap_acme` reached a release that way.
       - name: Build net-mesh-sdk documentation
-        run: cargo doc -p net-mesh-sdk --no-deps --features "full rtc-bootstrap"
+        run: cargo doc -p net-mesh-sdk --no-deps --features "full rtc-bootstrap validate"
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -7372,7 +7374,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --lib --features "$UNIT_FEATURES webrtc"
         env:
-          UNIT_FEATURES: net redex redex-disk cortex netdb meshdb meshos dataforts nat-traversal port-mapping tool batched-ingress cli regex
+          UNIT_FEATURES: net redex redex-disk cortex netdb meshdb meshos dataforts nat-traversal port-mapping tool batched-ingress cli regex service-validation
 
       - name: Install cargo-nextest
         if: ${{ !cancelled() }}

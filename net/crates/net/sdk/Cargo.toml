@@ -414,6 +414,13 @@ aggregator = ["net"]
 # `MeshNode::list_tools` walks the capability fold which `cortex`
 # enables. `macros` (the `#[tool]` proc-macro) stays opt-in.
 tool = ["net/tool", "cortex", "dep:schemars"]
+# Optional runtime validation of nRPC bodies against a described
+# service's JSON Schemas (`service_validation`): a provider may check
+# requests and its own replies, a caller may check replies and its own
+# requests. Off by default and not part of `full`: a description is a
+# claim nothing checks unless you ask, and a build that never checks one
+# does not carry the validator dependency.
+validate = ["net/service-validation", "net", "cortex"]
 # `#[tool]` proc-macro convenience. Opt-in because it pulls in
 # proc-macro2 / syn / quote (~1.2 MB build artifact) which users
 # who hand-write `metadata_for(...).build()` + `serve_tool(...)`

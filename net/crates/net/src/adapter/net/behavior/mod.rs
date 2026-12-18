@@ -104,6 +104,9 @@ pub mod safety;
 pub mod scheduler_bridge;
 pub mod schema;
 pub mod sensing;
+pub mod service_descriptor;
+#[cfg(feature = "service-validation")]
+pub mod service_validation;
 pub mod subnet;
 pub mod tag;
 pub mod tag_codec;

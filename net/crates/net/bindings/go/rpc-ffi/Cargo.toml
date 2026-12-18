@@ -38,7 +38,10 @@ tool = ["net/tool"]
 # both cdylibs export the same `#[no_mangle]` FFI symbols and the
 # Go test binary's link order resolves them — diverging features
 # corrupt shared types' layouts.
-net = { package = "net-mesh", version = "0.48.0", path = "../../..", features = ["net", "netdb", "redex-disk"] }
+# `service-validation` is on for every build of this crate, not behind a
+# feature of its own: a C function cannot depend on a build feature, since
+# the header and the export baseline are one list.
+net = { package = "net-mesh", version = "0.48.0", path = "../../..", features = ["net", "netdb", "redex-disk", "service-validation"] }
 tokio = { version = "1.48", features = ["rt-multi-thread", "sync", "time"] }
 bytes = "1"
 parking_lot = "0.13"
