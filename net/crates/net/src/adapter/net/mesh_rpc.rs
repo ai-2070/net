@@ -8533,18 +8533,21 @@ impl MeshNode {
         self.call_streaming(target, service, payload, opts).await
     }
 
-    /// The candidate set every service-name call routes over (S2a): the
-    /// nodes advertising `nrpc:<service>`, health-filtered, sorted, and
-    /// authorized for THIS call: protected → the exact pinned provider the
-    /// proof binds; public → the caller-side `may_execute` gate. It is never
-    /// empty on `Ok`.
+    /// The providers of `service` a call carrying `request_headers` may be
+    /// routed to, before health and authorization: every node advertising
+    /// `nrpc:<service>`, narrowed to those matching the selectors the
+    /// headers carry ([`ServiceSelector`]), if any. Never empty on `Ok`.
     ///
-    /// One helper, so the unsensed and sensed verbs, unary and streaming,
-    /// cannot disagree about who is a legitimate target.
-    fn routable_service_candidates(
+    /// Anything that picks a target for a service-name call starts here,
+    /// so a caller that named a contract cannot reach a provider on
+    /// another through a path that resolved providers on its own. The two
+    /// ways to find nobody are told apart: nobody serves the service, or
+    /// providers exist and none matches (the reason then begins with
+    /// [`SELECTOR_MISMATCH_REASON`]).
+    pub fn service_nodes_for_call(
         &self,
         service: &str,
-        opts: &CallOptions,
+        request_headers: &[(String, Vec<u8>)],
     ) -> Result<Vec<u64>, RpcError> {
         let mut candidates = self.find_service_nodes(service);
         if candidates.is_empty() {
@@ -8556,15 +8559,9 @@ impl MeshNode {
                 ),
             });
         }
-
-        // Selection by contract or schema fingerprint
-        // (`ServiceSelector`): keep only the providers that announce what
-        // the caller asked for. It runs before the health and
-        // authorization filters, so a call that finds nobody says why:
-        // providers exist and none matches, which is a different fact
-        // from nobody serving the service at all. A call that names no
-        // selector skips this and is routed exactly as before.
-        let selectors = ServiceSelector::from_headers(&opts.request_headers);
+        // A call that names no selector skips this and is routed exactly
+        // as before.
+        let selectors = ServiceSelector::from_headers(request_headers);
         if !selectors.is_empty() {
             let serving = candidates.len();
             let matching = self.find_service_nodes_matching(service, &selectors);
@@ -8581,6 +8578,23 @@ impl MeshNode {
                 });
             }
         }
+        Ok(candidates)
+    }
+
+    /// The candidate set every service-name call routes over (S2a): the
+    /// nodes advertising `nrpc:<service>`, health-filtered, sorted, and
+    /// authorized for THIS call: protected → the exact pinned provider the
+    /// proof binds; public → the caller-side `may_execute` gate. It is never
+    /// empty on `Ok`.
+    ///
+    /// One helper, so the unsensed and sensed verbs, unary and streaming,
+    /// cannot disagree about who is a legitimate target.
+    fn routable_service_candidates(
+        &self,
+        service: &str,
+        opts: &CallOptions,
+    ) -> Result<Vec<u64>, RpcError> {
+        let mut candidates = self.service_nodes_for_call(service, &opts.request_headers)?;
 
         // Health filtering. Skip candidates the proximity graph
         // marks unhealthy (`!is_available()`). Candidates with no

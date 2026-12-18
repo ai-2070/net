@@ -405,6 +405,43 @@ async fn a_caller_selects_providers_by_contract() {
     };
     assert!(reason.starts_with(SELECTOR_MISMATCH_REASON), "{reason}");
 
+    // A hedged call starts from the same lookup. It races the first
+    // `1 + hedges` providers, which here would be both of them: without
+    // the selector applied, whichever answers first wins, and a caller on
+    // contract 3 gets a contract 2 reply as a success.
+    //
+    // Inverse: resolve hedge candidates with `find_service_nodes` alone —
+    // some of these calls return the other contract.
+    use net_sdk::mesh_rpc_resilience::HedgePolicy;
+    let hedge = HedgePolicy {
+        delay: std::time::Duration::ZERO,
+        hedges: 1,
+    };
+    let hedged = |opts: CallOptionsTyped| {
+        let (caller, hedge) = (&caller, &hedge);
+        async move {
+            caller
+                .call_service_typed_with_hedge::<Request, Reply>(
+                    "summarize",
+                    &Request { text: "t".into() },
+                    opts,
+                    hedge,
+                )
+                .await
+                .map(|reply| reply.summary)
+        }
+    };
+    for _ in 0..12 {
+        assert_eq!(hedged(on("3")).await.unwrap(), "3");
+        assert_eq!(hedged(on("2")).await.unwrap(), "2");
+    }
+    let Err(RpcError::NoRoute { reason, .. }) = hedged(on("9")).await else {
+        panic!("nobody is on contract 9");
+    };
+    assert!(reason.starts_with(SELECTOR_MISMATCH_REASON), "{reason}");
+    // With no contract named, a hedge still races every provider.
+    assert!(hedged(CallOptionsTyped::default()).await.is_ok());
+
     // A contract no provider could declare is refused when the options are
     // built, before any call.
     assert!(CallOptionsTyped::default()
