@@ -7,7 +7,7 @@
 
 use dashmap::DashMap;
 use ed25519_dalek::Signature;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1092,8 +1092,8 @@ impl TokenChain {
 /// novel keys and a peer issuing or replaying signed tokens grew
 /// the cache linearly in `(subject × channel)` cardinality.
 /// Existing entries always refresh; only NEW slot keys are
-/// rejected at the cap. `evict_expired` reclaims slots as their
-/// tokens lapse, so admission resumes once memory pressure eases.
+/// rejected at the cap, and only once the slots of expired tokens
+/// have been reclaimed.
 pub const MAX_TOKEN_SLOTS: usize = 65_536;
 
 /// Soft cap on the number of distinct-scope tokens stored within a
@@ -1186,9 +1186,9 @@ pub const MAX_TOKEN_CLOCK_SKEW_SECS: u64 = 5 * 60;
 /// so a refresh doesn't stack duplicates, but tokens with different
 /// scopes coexist.
 ///
-/// Entries are not evicted automatically — callers should check
-/// `is_valid()` on retrieved tokens, or call [`Self::evict_expired`]
-/// on a cadence.
+/// Expired entries are evicted only to make room in a full cache —
+/// callers should check `is_valid()` on retrieved tokens, or call
+/// [`Self::evict_expired`] on a cadence.
 ///
 /// Capacity is bounded by [`MAX_TOKEN_SLOTS`] (slot count) and
 /// [`MAX_TOKENS_PER_SLOT`] (tokens-with-distinct-scope per slot).
@@ -1217,6 +1217,10 @@ pub struct TokenCache {
     /// cleared; a wildcard later evicted by `evict_expired` just
     /// means the fallback walks an empty slot, which is cheap.
     wildcard_inserted: AtomicBool,
+    /// No cached token expires before this, so a full cache walks its
+    /// slots for expired ones only when there can be some. 0 until the
+    /// first walk.
+    earliest_expiry: AtomicU64,
 }
 
 /// Per-issuer revocation floor. Bumping an issuer's floor invalidates
@@ -1302,6 +1306,7 @@ impl TokenCache {
             revocation: Arc::new(RevocationRegistry::new()),
             clock_skew_secs: 0,
             wildcard_inserted: AtomicBool::new(false),
+            earliest_expiry: AtomicU64::new(0),
         }
     }
 
@@ -1318,6 +1323,7 @@ impl TokenCache {
             revocation: Arc::new(RevocationRegistry::new()),
             clock_skew_secs: skew_secs.min(MAX_TOKEN_CLOCK_SKEW_SECS),
             wildcard_inserted: AtomicBool::new(false),
+            earliest_expiry: AtomicU64::new(0),
         }
     }
 
@@ -1332,6 +1338,7 @@ impl TokenCache {
             revocation,
             clock_skew_secs: 0,
             wildcard_inserted: AtomicBool::new(false),
+            earliest_expiry: AtomicU64::new(0),
         }
     }
 
@@ -1382,16 +1389,17 @@ impl TokenCache {
     /// their exact `channel_hash` slot.
     ///
     /// Bounded by [`MAX_TOKEN_SLOTS`] and
-    /// [`MAX_TOKENS_PER_SLOT`]. When the slot cap is hit, novel
-    /// keys are silently dropped (existing slot keys still
-    /// refresh); when the within-slot cap is hit, novel scope
-    /// bitfields are silently dropped (existing-scope refresh
-    /// still wins). `evict_expired` reclaims slots as tokens
-    /// lapse, restoring admission.
+    /// [`MAX_TOKENS_PER_SLOT`]. When the slot cap is hit, the slots
+    /// of expired tokens are reclaimed; if every slot is live, a
+    /// novel key is dropped with a warning (existing slot keys still
+    /// refresh). When the within-slot cap is hit, novel scope
+    /// bitfields are silently dropped (existing-scope refresh still
+    /// wins).
     pub fn insert_unchecked(&self, token: PermissionToken) {
         let is_wildcard = token.scope.contains(TokenScope::WILDCARD);
         let slot_channel = if is_wildcard { 0 } else { token.channel_hash };
         let key = (*token.subject.as_bytes(), slot_channel);
+        let not_after = token.not_after;
         if is_wildcard {
             // Latch the wildcard-present flag so `check` knows to
             // walk the wildcard slot. Once set, never cleared:
@@ -1428,13 +1436,35 @@ impl TokenCache {
             was_empty
         };
 
+        // After the insert, so a concurrent `evict_expired` either walks
+        // past this token or has its bound lowered here.
+        self.earliest_expiry
+            .fetch_min(not_after, AtomicOrdering::AcqRel);
+
         // Post-insert rollback: if we just admitted a fresh slot
-        // key and the cache is now over the soft cap, remove the
+        // key and the cache is now over the soft cap, make room by
+        // dropping what has expired, and failing that remove the
         // slot we inserted. Concurrent racers all hit this branch
         // and converge to `len() <= MAX_TOKEN_SLOTS`.
         if inserted_novel_key && self.tokens.len() > MAX_TOKEN_SLOTS {
-            self.tokens.remove(&key);
+            let earliest = self.earliest_expiry.load(AtomicOrdering::Acquire);
+            if self.is_past(earliest, current_timestamp()) {
+                self.evict_expired();
+            }
+            if self.tokens.len() > MAX_TOKEN_SLOTS {
+                self.tokens.remove(&key);
+                tracing::warn!(
+                    max_slots = MAX_TOKEN_SLOTS,
+                    "token cache is full of live tokens; a new token was dropped"
+                );
+            }
         }
+    }
+
+    /// Whether a token with this `not_after` can no longer pass
+    /// [`Self::check`], clock skew included.
+    fn is_past(&self, not_after: u64, now: u64) -> bool {
+        not_after.saturating_add(self.clock_skew_secs) <= now
     }
 
     /// Check if an entity is authorized for an action on a channel.
@@ -1621,10 +1651,19 @@ impl TokenCache {
     /// Remove expired tokens.
     pub fn evict_expired(&self) {
         let now = current_timestamp();
+        // Raised first: an insert during the walk lowers it again.
+        self.earliest_expiry
+            .store(u64::MAX, AtomicOrdering::Release);
+        let mut earliest = u64::MAX;
         self.tokens.retain(|_, slot| {
-            slot.retain(|t| t.not_after > now);
+            slot.retain(|t| !self.is_past(t.not_after, now));
+            for t in slot.iter() {
+                earliest = earliest.min(t.not_after);
+            }
             !slot.is_empty()
         });
+        self.earliest_expiry
+            .fetch_min(earliest, AtomicOrdering::AcqRel);
     }
 
     /// Total number of cached tokens across all slots.
@@ -3989,6 +4028,49 @@ mod tests {
         assert_eq!(
             refreshed.nonce, 1111,
             "refresh-of-existing-scope must succeed at cap"
+        );
+    }
+
+    /// A full cache takes a new token when old ones have expired, and
+    /// keeps one that the cache's clock skew still accepts.
+    #[test]
+    fn a_full_cache_reclaims_expired_slots_for_a_new_token() {
+        let issuer = EntityKeypair::generate();
+        let subject = EntityKeypair::generate().entity_id().clone();
+        let cache = TokenCache::with_clock_skew(60);
+        let template =
+            PermissionToken::issue(&issuer, subject.clone(), TokenScope::PUBLISH, 0, 3600, 0);
+        let now = current_timestamp();
+        let fill = |ch: ChannelHash, not_after: u64| {
+            let mut t = template.clone();
+            t.channel_hash = ch;
+            t.not_after = not_after;
+            cache.tokens.insert((*subject.as_bytes(), ch), vec![t]);
+        };
+        let cap = MAX_TOKEN_SLOTS as ChannelHash;
+        fill(0, now - 30); // past, but within the skew
+        fill(1, now - 120); // past
+        for ch in 2..cap {
+            fill(ch, now + 3600);
+        }
+        let held = |ch: ChannelHash| cache.tokens.contains_key(&(*subject.as_bytes(), ch));
+
+        let mut novel = template.clone();
+        novel.channel_hash = cap;
+        cache.insert_unchecked(novel.clone());
+        assert!(held(cap), "the expired slot made room");
+        assert!(held(0), "a token `check` still accepts is kept");
+        assert!(!held(1));
+
+        // Full of live tokens: refused, and without another walk, which
+        // would raise the bound from the kept token's expiry.
+        novel.channel_hash = cap + 1;
+        cache.insert_unchecked(novel);
+        assert!(!held(cap + 1));
+        assert_eq!(cache.tokens.len(), MAX_TOKEN_SLOTS);
+        assert_eq!(
+            cache.earliest_expiry.load(AtomicOrdering::Acquire),
+            now - 30
         );
     }
 
