@@ -37,6 +37,7 @@ Newest last. The tables below keep the state as audited.
 | 8 | 2026-12-19 | The heap segment is a list of immutable pieces and an active tail. An append never copies stored bytes, whoever holds a slice of them | `append_under_a_held_slice_extends_the_same_allocation`, `matches_a_flat_buffer_under_random_operations`, `eviction_releases_the_allocations_behind_it` |
 | 20 | 2026-12-19 | A copy of an envelope the gate already holds is dropped by a read-only lookup, before its signature is checked | `a_duplicate_is_dropped_before_its_signature_is_checked`, including a forged first copy and a forged shorter path |
 | 7 | 2026-12-19 | A fetched chunk over 128 KiB is verified on the blocking pool | `a_large_chunk_is_verified_off_the_ingress_task`, for a good and a bad hash |
+| 5 | 2026-12-19 | The signatures of a publisher's own chain are checked once per chain, not once per publish | `a_chain_that_published_once_is_still_gated_on_every_publish`: tampered, widened, expired, revoked and re-rooted chains are refused after a first success |
 
 ## How to read the tables
 

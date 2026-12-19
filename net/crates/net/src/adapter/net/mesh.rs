@@ -15710,6 +15710,12 @@ pub struct MeshNode {
     /// `TokenCache`, so a delegated publisher isn't fail-closed.
     /// Local to the publish path; not threaded into `DispatchCtx`.
     published_chains: Arc<DashMap<ChannelHash, TokenChain>>,
+    /// Per channel, the chain that last passed the FULL publish gate, its
+    /// signatures included. Publishing with exactly that chain again skips
+    /// the signatures and nothing else. It is compared, never presented: the
+    /// candidates still come from `published_chains` and the token cache, so
+    /// removing a chain from those still stops it.
+    publish_verified: DashMap<ChannelHash, TokenChain>,
     /// This node's publish-rate buckets, one per concrete channel whose
     /// config sets [`ChannelConfig::max_rate_pps`](crate::adapter::net::ChannelConfig::max_rate_pps): `(last refill, tokens)`.
     /// Debited by [`MeshNode::publish_many`] (CPOL-03).
@@ -17440,6 +17446,7 @@ impl MeshNode {
             subscriber_chains,
             subscription_generations,
             published_chains: Arc::new(DashMap::new()),
+            publish_verified: DashMap::new(),
             channel_publish_rate: DashMap::new(),
             auth_guard: Arc::new(AuthGuard::new()),
             unregistered_warned: Arc::new(AtomicBool::new(false)),
@@ -40290,6 +40297,17 @@ impl MeshNode {
         self.published_chains.insert(channel.hash(), chain);
     }
 
+    /// Remember that `chain` passed the full publish gate for a channel.
+    /// Bounded by starting over: a node publishing on more token-gated
+    /// channels than this pays a signature check more often, nothing else.
+    fn note_publish_verified(&self, channel: ChannelHash, chain: &TokenChain) {
+        const MAX_VERIFIED_CHANNELS: usize = 4_096;
+        if self.publish_verified.len() >= MAX_VERIFIED_CHANNELS {
+            self.publish_verified.clear();
+        }
+        self.publish_verified.insert(channel, chain.clone());
+    }
+
     /// Install a MANAGED publish chain for `channel`: one per channel.
     /// Installing the identical chain again is a no-op; a DIFFERENT chain
     /// already installed is refused (never silently overwritten), so a
@@ -50510,14 +50528,36 @@ impl MeshNode {
                     }
                 };
                 let gate = |chain: Option<&TokenChain>| {
-                    cfg.can_publish(
+                    if let Some(chain) = chain {
+                        let seen = self
+                            .publish_verified
+                            .get(&publish_hash)
+                            .is_some_and(|verified| verified.value() == chain);
+                        if seen {
+                            return cfg.can_publish_presigned(
+                                &self_caps,
+                                &self_entity,
+                                publish_hash,
+                                chain,
+                                revocation,
+                                skew,
+                            );
+                        }
+                    }
+                    let permitted = cfg.can_publish(
                         &self_caps,
                         &self_entity,
                         publish_hash,
                         chain,
                         revocation,
                         skew,
-                    )
+                    );
+                    if permitted && cfg.token_required() {
+                        if let Some(chain) = chain {
+                            self.note_publish_verified(publish_hash, chain);
+                        }
+                    }
+                    permitted
                 };
                 // No candidate at all still runs the gate once with
                 // `None`: an untokened channel with only `publish_caps`
