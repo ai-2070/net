@@ -774,6 +774,7 @@ impl CapabilityIndexInner {
     /// [`Self::nodes_with_tag`] gives them. For a question about a family of
     /// tags (`causal:…`): one look at each distinct tag, not at every tag of
     /// every publisher.
+    #[cfg(feature = "meshdb")]
     pub(crate) fn tags(&self) -> impl Iterator<Item = (&str, impl Iterator<Item = NodeId> + '_)> {
         self.by_tag
             .iter()
