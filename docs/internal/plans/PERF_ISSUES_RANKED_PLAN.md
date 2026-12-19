@@ -63,6 +63,7 @@ Newest last. The tables below keep the state as audited.
 | 45, regex | 2026-12-20 | The expression that protects 64-bit ids is built once, not per event: 1.92 → 1.40 µs for a 1 KiB event. Payloads are still base64 | The existing `browser-ts` tests |
 | 46 | 2026-12-20 | The leaf decrypts an inbound packet in the buffer it arrived in, instead of copying it to parse and again to decrypt. A packet that may belong to another session is still copied | `an_owned_packet_is_opened_without_copying_it`. Not timed |
 | 47 | 2026-12-20 | A newly dialed peer adds one line to the peer store; a moved or released one still rewrites it. Writers no longer share the temporary file | `a_new_peer_is_appended_and_every_other_change_rewrites`, `concurrent_dials_are_all_recorded` |
+| 42 | 2026-12-20 | Task and memory queries order references and copy only what they return. The 10 newest of 10,000 tasks: 1.09 → 0.09 ms, in a model of the loop. Every match is still visited | `agrees_with_a_stable_sort_and_truncate` |
 
 ## How to read the tables
 

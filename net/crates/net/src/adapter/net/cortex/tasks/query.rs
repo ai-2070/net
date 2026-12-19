@@ -21,6 +21,7 @@
 use std::collections::HashSet;
 
 pub(super) use super::super::needle::AsciiInsensitiveNeedle as TitleNeedle;
+use super::super::ordered::first_by_key;
 use super::state::TasksState;
 use super::types::{Task, TaskId, TaskStatus};
 
@@ -92,19 +93,19 @@ impl TasksFilterSpec {
 
     /// Collect matching tasks from state, applying order + limit.
     pub(super) fn execute(&self, state: &TasksState) -> Vec<Task> {
-        let mut out: Vec<Task> = state
-            .tasks
-            .values()
-            .filter(|t| self.matches(t))
-            .cloned()
-            .collect();
-        if let Some(order) = self.order_by {
-            sort_tasks(&mut out, order);
+        let matches = state.tasks.values().filter(|t| self.matches(t));
+        match self.order_by {
+            Some(order) => {
+                let (key, descending) = order.key();
+                first_by_key(matches, key, descending, self.limit)
+                    .cloned()
+                    .collect()
+            }
+            None => matches
+                .take(self.limit.unwrap_or(usize::MAX))
+                .cloned()
+                .collect(),
         }
-        if let Some(limit) = self.limit {
-            out.truncate(limit);
-        }
-        out
     }
 }
 
@@ -226,14 +227,17 @@ impl<'a> TasksQuery<'a> {
     }
 }
 
-pub(super) fn sort_tasks(tasks: &mut [Task], order: OrderBy) {
-    match order {
-        OrderBy::IdAsc => tasks.sort_by_key(|t| t.id),
-        OrderBy::IdDesc => tasks.sort_by_key(|t| std::cmp::Reverse(t.id)),
-        OrderBy::CreatedAsc => tasks.sort_by_key(|t| t.created_ns),
-        OrderBy::CreatedDesc => tasks.sort_by_key(|t| std::cmp::Reverse(t.created_ns)),
-        OrderBy::UpdatedAsc => tasks.sort_by_key(|t| t.updated_ns),
-        OrderBy::UpdatedDesc => tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_ns)),
+impl OrderBy {
+    /// The field this orders by, and whether the largest comes first.
+    fn key(self) -> (fn(&Task) -> u64, bool) {
+        match self {
+            Self::IdAsc => (|item| item.id, false),
+            Self::IdDesc => (|item| item.id, true),
+            Self::CreatedAsc => (|item| item.created_ns, false),
+            Self::CreatedDesc => (|item| item.created_ns, true),
+            Self::UpdatedAsc => (|item| item.updated_ns, false),
+            Self::UpdatedDesc => (|item| item.updated_ns, true),
+        }
     }
 }
 

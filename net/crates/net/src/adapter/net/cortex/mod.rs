@@ -26,6 +26,7 @@ mod error;
 mod meta;
 #[cfg(feature = "cortex")]
 mod needle;
+mod ordered;
 pub mod rpc;
 #[cfg(feature = "cortex")]
 pub mod rpc_observer;

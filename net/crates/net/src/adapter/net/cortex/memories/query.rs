@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(super) use super::super::needle::AsciiInsensitiveNeedle as ContentNeedle;
+use super::super::ordered::first_by_key;
 use super::state::MemoriesState;
 use super::types::{Memory, MemoryId};
 
@@ -132,19 +133,19 @@ impl MemoriesFilterSpec {
     /// most because `tx.send(initial.clone())` becomes a Vec
     /// clone of Arcs, not Memory deep-clones.
     pub(super) fn execute(&self, state: &MemoriesState) -> Vec<Arc<Memory>> {
-        let mut out: Vec<Arc<Memory>> = state
-            .memories
-            .values()
-            .filter(|a| self.matches(a.as_ref()))
-            .cloned()
-            .collect();
-        if let Some(order) = self.order_by {
-            sort_memories(&mut out, order);
+        let matches = state.memories.values().filter(|a| self.matches(a.as_ref()));
+        match self.order_by {
+            Some(order) => {
+                let (key, descending) = order.key();
+                first_by_key(matches, |a| key(a), descending, self.limit)
+                    .cloned()
+                    .collect()
+            }
+            None => matches
+                .take(self.limit.unwrap_or(usize::MAX))
+                .cloned()
+                .collect(),
         }
-        if let Some(limit) = self.limit {
-            out.truncate(limit);
-        }
-        out
     }
 }
 
@@ -275,14 +276,17 @@ impl<'a> MemoriesQuery<'a> {
     }
 }
 
-fn sort_memories(memories: &mut [Arc<Memory>], order: OrderBy) {
-    match order {
-        OrderBy::IdAsc => memories.sort_by_key(|m| m.id),
-        OrderBy::IdDesc => memories.sort_by_key(|m| std::cmp::Reverse(m.id)),
-        OrderBy::CreatedAsc => memories.sort_by_key(|m| m.created_ns),
-        OrderBy::CreatedDesc => memories.sort_by_key(|m| std::cmp::Reverse(m.created_ns)),
-        OrderBy::UpdatedAsc => memories.sort_by_key(|m| m.updated_ns),
-        OrderBy::UpdatedDesc => memories.sort_by_key(|m| std::cmp::Reverse(m.updated_ns)),
+impl OrderBy {
+    /// The field this orders by, and whether the largest comes first.
+    fn key(self) -> (fn(&Memory) -> u64, bool) {
+        match self {
+            Self::IdAsc => (|item| item.id, false),
+            Self::IdDesc => (|item| item.id, true),
+            Self::CreatedAsc => (|item| item.created_ns, false),
+            Self::CreatedDesc => (|item| item.created_ns, true),
+            Self::UpdatedAsc => (|item| item.updated_ns, false),
+            Self::UpdatedDesc => (|item| item.updated_ns, true),
+        }
     }
 }
 
