@@ -53798,17 +53798,10 @@ impl MeshNode {
     /// by ascending NodeId. Reads the capability fold; no broadcast.
     pub fn find_replica_candidates(&self, channel_id: &[u8; 32]) -> Vec<u64> {
         let tag = Self::replica_candidate_tag(channel_id);
-        let mut nodes: Vec<u64> = self.capability_fold.with_state(|state| {
-            let mut seen = std::collections::BTreeSet::new();
-            for entry in state.entries.values() {
-                if entry.payload.tags.iter().any(|t| *t == tag) {
-                    seen.insert(entry.node_id);
-                }
-            }
-            seen.into_iter().collect()
-        });
-        nodes.sort_unstable();
-        nodes
+        let nodes: std::collections::BTreeSet<u64> = self
+            .capability_fold
+            .with_state_and_index(|_, index| index.nodes_with_tag(&tag).collect());
+        nodes.into_iter().collect()
     }
 
     /// Annotate the local capability set with a `heat:<hex>=<rate>`

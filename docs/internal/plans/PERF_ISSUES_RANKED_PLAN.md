@@ -48,6 +48,7 @@ Newest last. The tables below keep the state as audited.
 | 3, follow-up | 2026-12-19 | The per-caller and per-organization limits apply only once the guard is half full (for external callers, also half of the external pool). A lone caller on a quiet node can sustain ~1,600 calls/s, or ~1,200 from an external organization. The total and the owner reserve always apply | `a_lone_caller_may_use_half_the_guard_and_the_rest_is_shared`, `an_external_org_may_use_half_the_external_pool_not_all_of_it`, `the_default_caps_sustain_1500_calls_a_second_from_a_lone_caller` |
 | 13 | 2026-12-19 | An MCP call reuses the tool's last descriptor, without a round trip, while the provider's announcement still carries the same schema hash, credential status and substitutability. Paid tools are described every time, and so is any tool whose last call did not succeed | `a_repeated_invoke_does_not_describe_again_until_something_changes`: one describe for ten calls; `a_descriptor_is_reused_only_while_the_announcement_vouches_for_it` |
 | 25 | 2026-12-19 | Planning looks at each distinct tag once, through the fold's tag index, instead of copying every publisher's tags for each step of a lineage | The existing planner tests. Not timed |
+| 26 | 2026-12-19 | A channel's replica set is recomputed only when the capability fold has changed, and its candidates come from the tag index | `the_resolved_set_stands_until_the_fold_changes`. Not timed. On a mesh where some node announces every few hundred ms, only the index helps |
 
 ## How to read the tables
 

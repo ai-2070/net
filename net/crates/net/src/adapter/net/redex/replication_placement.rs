@@ -108,6 +108,10 @@ pub struct MeshReplicaPlacement {
     /// The replica artifact's capabilities: `placement_metadata` as its
     /// metadata, which the colocation and intent axes read.
     artifact_caps: CapabilitySet,
+    /// The set last resolved, and the capability fold's change generation it
+    /// was resolved at. Every input is in the fold, so it stands until the
+    /// fold changes.
+    resolved: parking_lot::Mutex<Option<(u64, Vec<NodeId>)>>,
 }
 
 impl MeshReplicaPlacement {
@@ -137,13 +141,11 @@ impl MeshReplicaPlacement {
             factor,
             strict,
             artifact_caps,
+            resolved: parking_lot::Mutex::new(None),
         }
     }
-}
 
-#[async_trait::async_trait]
-impl ReplicaSetResolver for MeshReplicaPlacement {
-    fn resolve(&self) -> Vec<NodeId> {
+    fn resolve_now(&self) -> Vec<NodeId> {
         let candidates = self
             .mesh
             .find_replica_candidates(self.channel_id.as_bytes());
@@ -164,6 +166,24 @@ impl ReplicaSetResolver for MeshReplicaPlacement {
         select_replica_set(candidates, self.factor, |node| {
             placement.placement_score(&node, &artifact)
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl ReplicaSetResolver for MeshReplicaPlacement {
+    fn resolve(&self) -> Vec<NodeId> {
+        // Read before resolving: a change that lands meanwhile is then seen
+        // as one, next time.
+        let generation = self.mesh.capability_fold().change_generation();
+        let mut resolved = self.resolved.lock();
+        if let Some((at, set)) = resolved.as_ref() {
+            if *at == generation {
+                return set.clone();
+            }
+        }
+        let set = self.resolve_now();
+        *resolved = Some((generation, set.clone()));
+        set
     }
 
     fn factor(&self) -> usize {
@@ -260,6 +280,35 @@ static NEXT_CANDIDATE_HOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The set is recomputed when the capability fold changes, and only then.
+    #[tokio::test]
+    async fn the_resolved_set_stands_until_the_fold_changes() {
+        use crate::adapter::net::{EntityKeypair, MeshNodeConfig};
+        let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x61; 32]);
+        let mesh = Arc::new(
+            MeshNode::new(EntityKeypair::generate(), config)
+                .await
+                .unwrap(),
+        );
+        let channel = ChannelName::new("placement/cached").unwrap();
+        let none = std::collections::BTreeMap::new();
+        let resolver = MeshReplicaPlacement::new(mesh.clone(), channel, 2, false, &none);
+        let me = mesh.node_id();
+
+        assert!(resolver.resolve().is_empty());
+        resolver.ensure_candidate().await;
+        assert_eq!(resolver.resolve(), vec![me], "candidacy is a change");
+        assert_eq!(resolver.resolve(), resolver.resolve_now());
+
+        // With the fold untouched, the answer is the remembered one.
+        let at = mesh.capability_fold().change_generation();
+        *resolver.resolved.lock() = Some((at, vec![7]));
+        assert_eq!(resolver.resolve(), vec![7]);
+
+        resolver.withdraw_candidate().await;
+        assert!(resolver.resolve().is_empty(), "so is withdrawing it");
+    }
 
     #[test]
     fn takes_the_top_factor_by_score_then_node_id() {
