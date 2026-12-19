@@ -50,6 +50,7 @@ Newest last. The tables below keep the state as audited.
 | 25 | 2026-12-19 | Planning looks at each distinct tag once, through the fold's tag index, instead of copying every publisher's tags for each step of a lineage | The existing planner tests. Not timed |
 | 26 | 2026-12-19 | A channel's replica set is recomputed only when the capability fold has changed, and its candidates come from the tag index | `the_resolved_set_stands_until_the_fold_changes`. Not timed. On a mesh where some node announces every few hundred ms, only the index helps |
 | 27 | 2026-12-19 | An idle batched receiver waits in `poll(2)` instead of sleeping 1 ms. In a Linux container, a packet reaching an idle receiver is delivered in 0.12 ms instead of ~1 ms, and idle wakeups drop from 1,000 to 50 a second | `an_idle_batched_receiver_wakes_for_a_packet`, which the old sleep fails; `wait_readable_reports_data_timeouts_and_a_closed_socket` |
+| 33 | 2026-12-19 | A session's packet pool starts empty and makes builders as they are needed | `builders_are_made_when_needed_and_kept` |
 
 ## How to read the tables
 
