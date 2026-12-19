@@ -49,6 +49,7 @@ Newest last. The tables below keep the state as audited.
 | 13 | 2026-12-19 | An MCP call reuses the tool's last descriptor, without a round trip, while the provider's announcement still carries the same schema hash, credential status and substitutability. Paid tools are described every time, and so is any tool whose last call did not succeed | `a_repeated_invoke_does_not_describe_again_until_something_changes`: one describe for ten calls; `a_descriptor_is_reused_only_while_the_announcement_vouches_for_it` |
 | 25 | 2026-12-19 | Planning looks at each distinct tag once, through the fold's tag index, instead of copying every publisher's tags for each step of a lineage | The existing planner tests. Not timed |
 | 26 | 2026-12-19 | A channel's replica set is recomputed only when the capability fold has changed, and its candidates come from the tag index | `the_resolved_set_stands_until_the_fold_changes`. Not timed. On a mesh where some node announces every few hundred ms, only the index helps |
+| 27 | 2026-12-19 | An idle batched receiver waits in `poll(2)` instead of sleeping 1 ms. In a Linux container, a packet reaching an idle receiver is delivered in 0.12 ms instead of ~1 ms, and idle wakeups drop from 1,000 to 50 a second | `an_idle_batched_receiver_wakes_for_a_packet`, which the old sleep fails; `wait_readable_reports_data_timeouts_and_a_closed_socket` |
 
 ## How to read the tables
 

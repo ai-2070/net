@@ -843,9 +843,9 @@ impl BatchedPacketReceiver {
                 // Use `recv_batch` instead, which passes
                 // `MSG_DONTWAIT` per-call. That flag is per-syscall,
                 // not per-fd, so no other consumer is affected. The
-                // existing fallback path (non-blocking + 1ms sleep
-                // when empty) is the design that keeps the shared
-                // socket clean. The `SO_RCVTIMEO` path is gone.
+                // fallback path (non-blocking, then `poll(2)` when
+                // empty) keeps the shared socket clean too. The
+                // `SO_RCVTIMEO` path is gone.
                 let mut transport = super::linux::BatchedTransport::new(fd);
 
                 // Latch the recv instrument once at startup (mirrors the send
@@ -871,6 +871,9 @@ impl BatchedPacketReceiver {
                 const HARD_ERR_ENOTSOCK: i32 = libc::ENOTSOCK;
                 let mut backoff_ms: u64 = 1;
                 const MAX_BACKOFF_MS: u64 = 100;
+                // The longest an idle thread goes without looking at
+                // `shutdown`, so also the longest `drop` waits to join it.
+                const SHUTDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
                 while !thread_shutdown.load(Ordering::Acquire) {
                     let result = transport.recv_batch(super::linux::MAX_BATCH_SIZE);
@@ -879,11 +882,19 @@ impl BatchedPacketReceiver {
                         Ok(packets) => {
                             backoff_ms = 1;
                             if packets.is_empty() {
-                                // No data available right now — yield
-                                // for 1ms and re-check shutdown. The
-                                // sleep is short enough that shutdown
-                                // is observed promptly.
-                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                // Nothing right now: wait for the next
+                                // packet, or until it is time to look at
+                                // `shutdown` again. This used to sleep 1 ms
+                                // whatever arrived meanwhile, which cost a
+                                // packet up to that much latency and an idle
+                                // node a thousand wakeups a second.
+                                //
+                                // A wait that fails falls back to the sleep;
+                                // `recv_batch` meets the same error next and
+                                // handles it below.
+                                if transport.wait_readable(SHUTDOWN_POLL).is_err() {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
                                 continue;
                             }
                             // Capture the batch size before the move so it can
@@ -1451,7 +1462,7 @@ mod tests {
     /// `BatchedPacketReceiver`, drive a few packets through the
     /// recvmmsg loop, and drop it. Exercises the constructor body,
     /// the `Ok(packets)` happy branch, the `Ok([])` empty-batch
-    /// sleep branch (between sends, while the channel is empty),
+    /// wait branch (between sends, while the channel is empty),
     /// and the `Drop::drop` shutdown handshake. Pairs with the
     /// source-pin tripwire above — the tripwire catches a
     /// "simplification" PR; this test catches an actual runtime
@@ -1477,9 +1488,8 @@ mod tests {
                 .unwrap();
         }
 
-        // Drain with a bounded deadline. The 1 ms sleep inside the
-        // empty-batch / WouldBlock branch means the thread re-checks
-        // shutdown promptly; 2 s is generous for loopback delivery.
+        // Drain with a bounded deadline; 2 s is generous for loopback
+        // delivery.
         let mut got = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while got.len() < 3 && std::time::Instant::now() < deadline {
@@ -1534,4 +1544,35 @@ mod tests {
     // cheapest tripwire available — runtime fault injection of EBADF
     // isn't safely possible in modern Rust without leaking the
     // socket.
+
+    /// A packet that arrives while the receiver is idle is delivered when it
+    /// arrives, not at the end of a sleep.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_batched_receiver_wakes_for_a_packet() {
+        let recv_sock = test_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let to = recv_sock.local_addr();
+        let send_sock = test_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mut batched = BatchedPacketReceiver::new(recv_sock.socket_arc());
+        let mut waits = Vec::new();
+        for i in 0..50u8 {
+            // Long enough that the thread is back to waiting, and at a
+            // different point of a 1 ms cycle each time.
+            let pause = std::time::Duration::from_micros(3_000 + u64::from(i) * 20);
+            let until = std::time::Instant::now() + pause;
+            while std::time::Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            let sent = std::time::Instant::now();
+            send_sock.socket_arc().send_to(&[i], to).await.unwrap();
+            let (data, _) = batched.recv().await.unwrap();
+            waits.push(sent.elapsed());
+            assert_eq!(data[0], i);
+        }
+        waits.sort_unstable();
+        // The sleep made the median about 1 ms; now it is about 0.12 ms.
+        let median = waits[waits.len() / 2];
+        eprintln!("median {median:?}, worst {:?}", waits[waits.len() - 1]);
+        assert!(median < std::time::Duration::from_micros(400), "{median:?}");
+    }
 }
