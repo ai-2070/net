@@ -1742,8 +1742,9 @@ impl MeshBlobAdapter {
                             // PERF_AUDIT §6.5 — striper now holds
                             // Bytes; `Bytes::from(Vec<u8>)` is O(1)
                             // (takes ownership of the Vec's buffer).
-                            if let Some(closed) =
-                                striper.push_chunk(bytes::Bytes::from(chunk_bytes), cref)?
+                            if let Some(closed) = striper
+                                .push_chunk_offloaded(bytes::Bytes::from(chunk_bytes), cref)
+                                .await?
                             {
                                 flush_stripe(self, closed, &mut builder, &mut data_chunk_count)
                                     .await?;
@@ -1759,8 +1760,9 @@ impl MeshBlobAdapter {
                     self.store_chunk_prehashed(&chunk_hash, &chunk_bytes)
                         .await?;
                     let cref = ChunkRefV3::data(chunk_hash, chunk_bytes.len() as u32);
-                    if let Some(closed) =
-                        striper.push_chunk(bytes::Bytes::from(chunk_bytes), cref)?
+                    if let Some(closed) = striper
+                        .push_chunk_offloaded(bytes::Bytes::from(chunk_bytes), cref)
+                        .await?
                     {
                         flush_stripe(self, closed, &mut builder, &mut data_chunk_count).await?;
                     }
@@ -1783,7 +1785,10 @@ impl MeshBlobAdapter {
                         // refcount-shared with us; the pre-fix
                         // `.to_vec()` was a full ~1-16 MiB memcpy per
                         // CDC chunk. `chunk_bytes.clone()` is O(1).
-                        if let Some(closed) = striper.push_chunk(chunk_bytes.clone(), cref)? {
+                        if let Some(closed) = striper
+                            .push_chunk_offloaded(chunk_bytes.clone(), cref)
+                            .await?
+                        {
                             flush_stripe(self, closed, &mut builder, &mut data_chunk_count).await?;
                         }
                     }
@@ -1796,7 +1801,10 @@ impl MeshBlobAdapter {
                         .await?;
                     let cref = ChunkRefV3::data(chunk_hash, chunk_bytes.len() as u32);
                     // PERF_AUDIT §6.5 — refcount bump, no memcpy.
-                    if let Some(closed) = striper.push_chunk(chunk_bytes.clone(), cref)? {
+                    if let Some(closed) = striper
+                        .push_chunk_offloaded(chunk_bytes.clone(), cref)
+                        .await?
+                    {
                         flush_stripe(self, closed, &mut builder, &mut data_chunk_count).await?;
                     }
                 }
