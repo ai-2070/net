@@ -999,8 +999,18 @@ impl LeafSession {
     /// The AEAD open and the anti-replay window are both the wire
     /// crate's; a packet whose counter the window refuses is an
     /// error here, never a silently accepted replay.
+    ///
+    /// Copies `raw`, so the caller still has the packet if this session
+    /// turns out not to be the one that can read it. A caller that is done
+    /// with the packet uses [`Self::open_owned_packet`].
     pub fn open_packet(&self, raw: &[u8]) -> Result<OpenedPacket> {
-        let parsed = ParsedPacket::parse(Bytes::copy_from_slice(raw), self.session.peer_addr())
+        self.open_owned_packet(Bytes::copy_from_slice(raw))
+    }
+
+    /// [`Self::open_packet`] without a copy: the packet is decrypted where it
+    /// is, when nobody else holds it, and the events are slices of it.
+    pub fn open_owned_packet(&self, raw: Bytes) -> Result<OpenedPacket> {
+        let parsed = ParsedPacket::parse(raw, self.session.peer_addr())
             .ok_or_else(|| LeafError::Wire("packet did not parse".into()))?;
         if !parsed.header.validate() {
             return Err(LeafError::Wire(
@@ -1015,7 +1025,7 @@ impl LeafSession {
         );
         let rx = self.session.rx_cipher();
         let plain = rx
-            .decrypt_to_bytes(counter, &aad, parsed.payload.clone())
+            .decrypt_to_bytes(counter, &aad, parsed.payload)
             .map_err(|e| LeafError::Wire(format!("decrypt: {e}")))?;
         if !rx.try_admit_rx_counter(counter) {
             return Err(LeafError::Replay);
