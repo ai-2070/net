@@ -57,6 +57,7 @@ Newest last. The tables below keep the state as audited.
 | 23 | 2026-12-19 | Deleting a chunk no longer fsyncs it first, under both map locks; only a deletion that fails syncs the file that stays. A 4 MiB chunk: 5.0 → 1.0 ms (Windows). The sweep yields to the runtime after each chunk. The unlink itself still runs under the locks, which is what keeps a new reference from landing on a chunk being deleted | `a_deleted_file_is_not_synced_first`. The sync after a failed deletion has no test |
 | 31, datagrams | 2026-12-19 | A data packet is offered first to the session that last claimed its source address, and to the others only if that one refuses it. STUN still asks every session, since a check for a new session can come from an address an old one claims. The per-turn scan of every session is unchanged | `a_known_address_asks_only_the_session_that_claimed_it`, `remembered_addresses_are_bounded`. Not timed |
 | 38 | 2026-12-20 | Sending a response looks for its large-response header by walking the header names instead of decoding the whole response, and inserts the route in place when the frame has room and no other holder | `response_names_header_agrees_with_the_decoder`, `inserting_a_route_in_place_or_by_copy_gives_the_same_frame`. Not re-measured |
+| 39 | 2026-12-20 | Every serve path, not only the unary one, remembers the reply channel of each caller, in the same bounded cache. Response frames are allocated once, at their final size | `reply_channels_are_remembered_per_caller`. Not re-measured |
 
 ## How to read the tables
 
