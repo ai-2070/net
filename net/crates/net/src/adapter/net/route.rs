@@ -1424,6 +1424,15 @@ impl RoutingTable {
         }
     }
 
+    /// Record a packet that came in for a stream and went out again: what
+    /// [`Self::record_in`] and [`Self::record_out`] record, in one lookup.
+    pub fn record_forwarded(&self, stream_id: u64, bytes: u64) {
+        if let Some(e) = self.stream_entry_admitted(stream_id) {
+            e.record_in(bytes);
+            e.record_out(bytes);
+        }
+    }
+
     /// Record dropped packet for stream
     pub fn record_drop(&self, stream_id: u64) {
         if let Some(e) = self.stream_entry_admitted(stream_id) {
@@ -2702,6 +2711,17 @@ mod tests {
     /// [`MAX_STREAM_STATS`]; new IDs above the cap are dropped
     /// (existing entries continue to record so legitimate streams
     /// aren't kicked out mid-flight).
+    #[test]
+    fn forwarding_counts_one_packet_each_way() {
+        let table = RoutingTable::new(0x1234);
+        table.record_forwarded(7, 100);
+        table.record_forwarded(7, 50);
+        let stats = table.get_stream_stats(7).unwrap();
+        assert_eq!((stats.get_packets_in(), stats.get_packets_out()), (2, 2));
+        assert_eq!(stats.bytes_in.load(Ordering::Relaxed), 150);
+        assert_eq!(stats.bytes_out.load(Ordering::Relaxed), 150);
+    }
+
     #[test]
     fn record_in_stops_admitting_new_streams_at_cap() {
         let table = RoutingTable::new(0xCAFE);
