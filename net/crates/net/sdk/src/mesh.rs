@@ -597,11 +597,15 @@ impl MeshBuilder {
     }
 
     /// Size the replay guard that protected (org-admitted) calls to this node
-    /// pass through. Its caps are rate limits: an entry lives about 330 s, so
-    /// a cap of N admits about N / 330 calls a second, sustained. The
-    /// defaults allow ~200 a second from one caller, or from one external
-    /// organization, and ~3,100 to the node. An invalid config fails
-    /// [`Self::build`].
+    /// pass through. It remembers each call for about 330 s, so a cap of N
+    /// admits about N / 330 calls a second, sustained.
+    ///
+    /// The defaults allow ~3,100 a second to the node, for up to ~300 MiB.
+    /// One caller on a quiet node may use half of that (an external
+    /// organization, ~1,200 a second); once the guard is that full, each
+    /// caller and each external organization is held to ~200. Set
+    /// `fair_share_from_percent` to 0 to hold them to it always. An invalid
+    /// config fails [`Self::build`].
     pub fn admission_replay(mut self, config: AdmissionReplayConfig) -> Self {
         self.admission_replay = Some(config);
         self

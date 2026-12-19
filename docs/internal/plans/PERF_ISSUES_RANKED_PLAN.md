@@ -45,6 +45,7 @@ Newest last. The tables below keep the state as audited.
 | 36 | 2026-12-19 | Finding an admission or revocation header walks the header names in place and never scans the body | `request_names_header_agrees_with_the_decoder`. Not re-measured |
 | 2, and 1 step 2 | 2026-12-19 | A replica pulls the log as a byte range, up to 256 KiB per round trip, so an event of any size up to 64 MiB replicates. Lost packets are asked for again individually. New dispatch codes `0x24` and `0x25`, used only with a leader whose heartbeat offers them | `events_larger_than_a_packet_replicate`, `full_size_chunks_replicate_to_a_peer`, `a_range_pull_survives_a_lossy_link`, `a_leader_that_predates_ranges_still_replicates_small_events` |
 | 6 | 2026-12-19 | The journal keeps the state it last published in memory and parses the file only at open, after a failed write, or when the file changed behind its owner. Every write still rewrites the whole file, so its cost still grows with history that is never pruned | `an_open_journal_does_not_read_its_file_again`, `a_file_changed_behind_the_owner_is_read_not_papered_over`, `a_failed_or_ambiguous_write_is_settled_by_the_file` |
+| 3, follow-up | 2026-12-19 | The per-caller and per-organization limits apply only once the guard is half full (for external callers, also half of the external pool). A lone caller on a quiet node can sustain ~1,600 calls/s, or ~1,200 from an external organization. The total and the owner reserve always apply | `a_lone_caller_may_use_half_the_guard_and_the_rest_is_shared`, `an_external_org_may_use_half_the_external_pool_not_all_of_it`, `the_default_caps_sustain_1500_calls_a_second_from_a_lone_caller` |
 
 ## How to read the tables
 
@@ -327,9 +328,10 @@ Made by the owner on 2026-12-19.
 3. **Wire changes (1 step 2, 18):** replication goes first. Issue 18 waits until a
    protected relay is shown to be CPU-bound.
 
-The replay caps were raised 16 times, to ~200 calls/s per caller. No target rate
-was given, so this is a choice to confirm; `MeshBuilder::admission_replay`
-overrides it.
+The replay caps were raised 16 times. No call rate needs choosing: the total
+bounds memory (~300 MiB, ~3,100 calls/s per node), and the owner decided the same
+day that the per-caller and per-organization limits apply only once the guard is
+half full. `MeshBuilder::admission_replay` overrides all of it.
 
 Still open: the release that carries the replication wire change (1 step 2). It
 needs no coordination: a replica only uses it with a leader that advertises it,

@@ -211,10 +211,9 @@ fn bench_replay_config() -> AdmissionReplayConfig {
 
 /// One `Mesh` around a hand-built `MeshNodeConfig`.
 ///
-/// `MeshBuilder` exposes no seam for the admission-replay ceilings (see
-/// [`BENCH_REPLAY_ENTRIES_PER_CALLER`]) and none for pinning a known
-/// `EntityKeypair`, both of which [`Pair::protected`] needs — the caller's
-/// node identity must BE the proof subject. So the protected pair goes
+/// `MeshBuilder` exposes no seam for pinning a known `EntityKeypair`, which
+/// [`Pair::protected`] needs — the caller's node identity must BE the proof
+/// subject. So the protected pair goes
 /// through `MeshNode::new` + `Mesh::from_node_arc`, the same public seam
 /// the SDK's own live org tests use (`sdk/src/org/tests_live.rs:176-222`).
 /// Every other knob is copied from `MeshBuilder::build`
