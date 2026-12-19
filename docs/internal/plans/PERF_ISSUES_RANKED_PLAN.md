@@ -42,6 +42,7 @@ Newest last. The tables below keep the state as audited.
 | 1, step 1 | 2026-12-19 | Each chunk that advances a replica asks for the next one at once, one request outstanding. Loopback, 1 KiB events: 13.6 KiB/s → 61 MB/s in memory, where the 62.5 MB/s budget holds it, and 4.1 MB/s on disk | `a_chunk_that_makes_progress_requests_the_next_one_at_once` |
 | 17 | 2026-12-19 | A disk-backed replica syncs once per heartbeat, for every chunk since the last, and advertises a tail only after that. Loopback, on disk: 4.1 → 45 MB/s | `a_failed_sync_holds_the_advertised_tail_until_a_sync_succeeds` now covers several chunks sharing one sync, and a failed one |
 | 22 | 2026-12-19 | `sync_blob` syncs chunk files on the blocking pool, up to eight at once, instead of one after another on an async worker | `sync_blob_fails_when_any_one_chunk_cannot_sync`. Not re-measured |
+| 36 | 2026-12-19 | Finding an admission or revocation header walks the header names in place and never scans the body | `request_names_header_agrees_with_the_decoder`. Not re-measured |
 
 ## How to read the tables
 

@@ -1036,6 +1036,31 @@ fn encode_headers(headers: &[RpcHeader], buf: &mut Vec<u8>) {
     }
 }
 
+/// Whether an encoded [`RpcRequestPayload`] names header `name`, walking its
+/// header section without allocating and never looking at the body.
+///
+/// A request too malformed to walk answers `true`: the caller then decodes it
+/// in full, and that refuses it.
+pub(crate) fn request_names_header(payload: &[u8], name: &str) -> bool {
+    fn walk(payload: &[u8], name: &[u8]) -> Option<bool> {
+        let (&service_len, rest) = payload.split_first()?;
+        // service, deadline_ns (u64), flags (u16)
+        let rest = rest.get(usize::from(service_len) + 8 + 2..)?;
+        let (&count, mut rest) = rest.split_first()?;
+        for _ in 0..count {
+            let (&name_len, after) = rest.split_first()?;
+            let (found, after) = after.split_at_checked(usize::from(name_len))?;
+            if found == name {
+                return Some(true);
+            }
+            let (value_len, after) = after.split_first_chunk::<2>()?;
+            rest = after.get(usize::from(u16::from_le_bytes(*value_len))..)?;
+        }
+        Some(false)
+    }
+    walk(payload, name.as_bytes()).unwrap_or(true)
+}
+
 fn decode_headers(
     cur: &mut std::io::Cursor<&[u8]>,
     data: &[u8],
@@ -10068,6 +10093,48 @@ impl RedexFold<()> for RpcClientFold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The allocation-free header check agrees with the decoder, looks only at
+    /// header NAMES, and hands anything it cannot walk to the decoder.
+    #[test]
+    fn request_names_header_agrees_with_the_decoder() {
+        let wanted = "net-org-admission";
+        let request = |headers: &[(&str, &[u8])], body: &[u8]| RpcRequestPayload {
+            service: "svc.echo".into(),
+            deadline_ns: 7,
+            flags: 0,
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_vec()))
+                .collect(),
+            body: Bytes::copy_from_slice(body),
+        };
+        let name = wanted.as_bytes();
+        let cases = [
+            (request(&[], b""), false),
+            (request(&[(wanted, b"proof")], b""), true),
+            (request(&[("a", b""), (wanted, b"")], b"x"), true),
+            // The name in a value, in the body, or as part of another name.
+            (request(&[("a", name)], b""), false),
+            (request(&[("a", b"1")], name), false),
+            (request(&[("net-org-admission-x", b"1")], b""), false),
+        ];
+        for (request, expected) in cases {
+            let bytes = request.encode();
+            assert_eq!(
+                request_names_header(&bytes, wanted),
+                expected,
+                "{request:?}"
+            );
+            // Cut anywhere, it either still answers from the headers it has or
+            // defers to the decoder, which refuses the frame.
+            for cut in 0..bytes.len() {
+                if !request_names_header(&bytes[..cut], wanted) {
+                    assert!(!expected, "missed a header present in the frame");
+                }
+            }
+        }
+    }
 
     fn header(name: &str, value: &[u8]) -> RpcHeader {
         (name.to_string(), value.to_vec())

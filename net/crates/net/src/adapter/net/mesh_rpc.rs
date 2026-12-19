@@ -1123,12 +1123,10 @@ fn emit_admission_denial(
 /// actually removed; `None` (the overwhelming common case) means "dispatch the
 /// original inbound" with zero decode or re-encode.
 ///
-/// The raw-bytes prefilter keeps this off the hot path: the header NAME appears
-/// verbatim in the postcard-encoded request iff some header carries it, so the
-/// absence of those bytes is a definitive skip. A rare coincidental match inside
-/// a request body only triggers a wasted decode that finds no such HEADER and
-/// returns `None` — never an incorrect rewrite (the removal is header-name
-/// scoped). Only genuinely admission-bearing frames pay the decode/re-encode.
+/// The prefilter keeps this off the hot path: it walks the header names in
+/// place and never looks at the body, so it costs the same for an 8 KB request
+/// as for an empty one. Only genuinely admission-bearing frames pay the
+/// decode/re-encode, and the removal is header-name scoped.
 fn strip_public_admission_header(inbound: &RpcInboundEvent) -> Option<RpcInboundEvent> {
     // REQUEST-only (Kyra #47 final): only the initial REQUEST carries request
     // headers. A CANCEL / control frame for an already-dispatched call has no
@@ -1141,10 +1139,8 @@ fn strip_public_admission_header(inbound: &RpcInboundEvent) -> Option<RpcInbound
         Some(meta) if meta.dispatch == DISPATCH_RPC_REQUEST => {}
         _ => return None,
     }
-    let needle = ORG_ADMISSION_HEADER.as_bytes();
-    if inbound.payload.len() < RPC_FRAME_BODY_OFFSET
-        || !inbound.payload.windows(needle.len()).any(|w| w == needle)
-    {
+    let request = inbound.payload.get(RPC_FRAME_BODY_OFFSET..)?;
+    if !crate::adapter::net::cortex::rpc::request_names_header(request, ORG_ADMISSION_HEADER) {
         return None;
     }
     let mut req = RpcRequestPayload::decode(inbound.payload.slice(RPC_FRAME_BODY_OFFSET..)).ok()?;
@@ -1193,10 +1189,10 @@ async fn ingest_relayed_org_revocations(mesh: &Arc<MeshNode>, inbound: &RpcInbou
     use crate::adapter::net::behavior::org_revocation_relay::{
         decode_relay_header, ORG_REVOCATIONS_HEADER,
     };
-    let needle = ORG_REVOCATIONS_HEADER.as_bytes();
-    if inbound.payload.len() < RPC_FRAME_BODY_OFFSET
-        || !inbound.payload.windows(needle.len()).any(|w| w == needle)
-    {
+    let Some(request) = inbound.payload.get(RPC_FRAME_BODY_OFFSET..) else {
+        return;
+    };
+    if !crate::adapter::net::cortex::rpc::request_names_header(request, ORG_REVOCATIONS_HEADER) {
         return;
     }
     let Ok(req) = RpcRequestPayload::decode(inbound.payload.slice(RPC_FRAME_BODY_OFFSET..)) else {
