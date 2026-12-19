@@ -177,6 +177,18 @@ pub trait CapabilityGateway: Send + Sync {
     /// Full detail for one capability, including its input schema.
     async fn describe(&self, id: &CapabilityId) -> Result<CapabilityDetail, GatewayError>;
 
+    /// The detail the invoke gate decides on: input schema, credential
+    /// status, pricing. An implementation may answer from an earlier
+    /// describe when it can tell that those have not changed; fields the gate
+    /// does not read (the description, say) may then be out of date. The
+    /// default describes every time.
+    async fn describe_for_invoke(
+        &self,
+        id: &CapabilityId,
+    ) -> Result<CapabilityDetail, GatewayError> {
+        self.describe(id).await
+    }
+
     /// Invoke the capability with pre-validated, consent-cleared `arguments`
     /// and return the tool result. A remote owner-scope rejection is
     /// [`GatewayError::Denied`]; a tool-level failure is an `Ok`

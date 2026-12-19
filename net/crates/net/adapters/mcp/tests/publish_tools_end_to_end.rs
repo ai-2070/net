@@ -128,6 +128,97 @@ impl InvokePolicy for DenyEcho {
     }
 }
 
+/// A repeated invoke costs one round trip, not two; and a descriptor that no
+/// longer describes the tool is not decided on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_invoke_does_not_describe_again_until_something_changes() {
+    use net_mcp::serve::{
+        gated_invoke, CapabilityGateway, CapabilityId, ConsentPolicy, GatedOutcome, MeshGateway,
+    };
+
+    let caller = Arc::new(build_mesh(&[0x5Cu8; 32]).await);
+    let host = Arc::new(build_mesh(&[0x5Cu8; 32]).await);
+    handshake(&caller, &host).await;
+    let host_id = host.inner().node_id();
+    let publisher = ServerPublisher::new(Arc::clone(&host));
+    let mut publication = publisher
+        .publish_tools(
+            &local_tools(),
+            Arc::new(LocalTools::default()),
+            ctx(),
+            WrapConfig::owner_only(hermes_impl(), caller.origin_hash()),
+        )
+        .await
+        .expect("publish");
+    let announced = || {
+        let tag = CapabilityFilter::new().require_tag("echo");
+        caller.find_nodes(&tag).contains(&host_id)
+    };
+    assert!(wait_until(announced, Duration::from_secs(5)).await);
+
+    let gateway = MeshGateway::new(Arc::clone(&caller));
+    let id = |tool: &str| CapabilityId::new(host_id.to_string(), tool.to_string());
+    let mut consent = ConsentPolicy::new();
+    consent.allow(id("echo"));
+    consent.allow(id("add"));
+    let invoke = |tool: &str, args| {
+        let (gateway, consent, id) = (&gateway, &consent, id(tool));
+        async move { gated_invoke(gateway, consent, None, None, &id, args).await }
+    };
+    let said = |outcome: GatedOutcome| match outcome {
+        GatedOutcome::Invoked(result) => result.text(),
+        other => panic!("not invoked: {other:?}"),
+    };
+
+    for i in 0..10 {
+        let args = json!({ "message": format!("m{i}") });
+        assert_eq!(said(invoke("echo", args).await), format!("m{i}"));
+    }
+    assert_eq!(gateway.catalog_requests(), 1, "one describe for ten calls");
+    // Each tool is its own descriptor, and validation still uses it.
+    let bad = invoke("add", json!({ "a": "one", "b": 2 })).await;
+    assert!(matches!(bad, GatedOutcome::ValidationFailed(_)), "{bad:?}");
+    let sum = invoke("add", json!({ "a": 1, "b": 2 })).await;
+    assert_eq!((said(sum).as_str(), gateway.catalog_requests()), ("3", 2));
+    // What a person or model asks to see is always fetched.
+    gateway.describe(&id("echo")).await.expect("describe");
+    assert_eq!(gateway.catalog_requests(), 3);
+
+    // `echo` now wants `text`. Once that is announced, the old descriptor is
+    // not used: the argument it allowed is refused before it leaves.
+    let schema = json!({
+        "type": "object",
+        "properties": { "text": { "type": "string" } },
+        "required": ["text"],
+    });
+    let changed = [tool("echo", "Return the text.", schema)];
+    publication.refresh(&changed).await.expect("refresh");
+    let key = "tool::echo::schema_hash";
+    let hash_seen = |mesh: &Mesh| {
+        let seen = mesh.capabilities_of(host_id)?;
+        seen.capabilities.metadata.get(key).cloned()
+    };
+    let wanted = hash_seen(&host).expect("announced on the host");
+    let arrived = || hash_seen(&caller).as_ref() == Some(&wanted);
+    assert!(wait_until(arrived, Duration::from_secs(20)).await);
+    let old = invoke("echo", json!({ "message": "hi" })).await;
+    assert!(matches!(old, GatedOutcome::ValidationFailed(_)), "{old:?}");
+    assert_eq!(gateway.catalog_requests(), 4);
+
+    // A call that does not succeed is followed by a fresh describe.
+    said(invoke("echo", json!({ "text": "hi" })).await);
+    assert_eq!(gateway.catalog_requests(), 4);
+    drop(publication);
+    let echo = id("echo");
+    let once = net_mcp::serve::InvokeSafety::AtMostOnce;
+    let gone = gateway.invoke(&echo, json!({ "text": "hi" }), once, None);
+    let gone = tokio::time::timeout(Duration::from_secs(60), gone).await;
+    let gone = gone.expect("an answer");
+    assert!(!matches!(&gone, Ok(r) if !r.is_error), "{gone:?}");
+    let _ = gateway.describe_for_invoke(&id("echo")).await;
+    assert!(gateway.catalog_requests() > 4);
+}
+
 async fn build_mesh(psk: &[u8; 32]) -> Mesh {
     MeshBuilder::new("127.0.0.1:0", psk)
         .expect("mesh builder")
