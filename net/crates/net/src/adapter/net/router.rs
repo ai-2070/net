@@ -275,8 +275,7 @@ pub struct FairScheduler {
     /// alloc on the per-packet send path that §2.1's batching
     /// wants to route MORE traffic through. The snapshot is
     /// rebuilt only when the stream-set actually changes (the
-    /// vacant arm of `enqueue` / `set_stream_weight`, or after
-    /// `cleanup_empty` evicts at least one entry), so steady-
+    /// vacant arm of `enqueue`, or after `cleanup_empty` evicts at least one entry), so steady-
     /// state dequeue pays a single `ArcSwap::load_full` (a
     /// relaxed-load + Arc clone). Long-lived streams mean
     /// rebuild rate is orders of magnitude below dequeue rate.
@@ -365,9 +364,8 @@ impl FairScheduler {
     /// the snapshot. Must be called *after* the DashMap mutation so
     /// any concurrent rebuild that observes the new version also
     /// observes the mutation. Called from every stream-set mutation
-    /// site: the vacant arm of [`Self::enqueue`] and
-    /// [`Self::set_stream_weight`], and [`Self::cleanup_empty`]
-    /// when at least one entry was removed.
+    /// site: the vacant arm of [`Self::enqueue`], and
+    /// [`Self::cleanup_empty`] when at least one entry was removed.
     fn note_stream_set_changed(&self) {
         self.active_streams_version.fetch_add(1, Ordering::SeqCst);
         self.rebuild_active_streams();
@@ -405,9 +403,11 @@ impl FairScheduler {
 
     /// Set the fair-scheduling weight for a stream. `weight` is a quantum
     /// multiplier: 1 = equal share (default), higher values give the
-    /// stream proportionally more packets per round. Creates the stream
-    /// queue if it doesn't exist yet, so callers can set the weight
-    /// before any traffic flows.
+    /// stream proportionally more packets per round. Can be set before
+    /// any traffic flows: the stream's queue is created by its first
+    /// [`Self::enqueue`], which reads it. Creating the queue here cost
+    /// `max_depth` slots for every stream opened, and most streams never
+    /// go through the scheduler.
     pub fn set_stream_weight(&self, stream_id: u64, weight: u8) {
         let weight = weight.max(1);
         if weight == 1 {
@@ -415,24 +415,11 @@ impl FairScheduler {
         } else {
             self.weights.insert(stream_id, weight);
         }
-        // PERF_AUDIT §3.1 — detect new vs existing so the
-        // active-stream snapshot only rebuilds when the set
-        // actually changes.
-        let was_new = match self.streams.entry(stream_id) {
-            dashmap::mapref::entry::Entry::Occupied(occ) => {
-                occ.get().set_weight(weight);
-                false
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(Arc::new(StreamQueue::new_with_weight(
-                    self.max_depth,
-                    weight,
-                )));
-                true
-            }
-        };
-        if was_new {
-            self.note_stream_set_changed();
+        // `enqueue` reads `weights` while it holds the entry it creates, so
+        // a queue created concurrently has either read the weight above or
+        // is here to be told it.
+        if let Some(queue) = self.streams.get(&stream_id) {
+            queue.set_weight(weight);
         }
     }
 
@@ -2046,15 +2033,26 @@ mod tests {
     #[test]
     fn an_idle_cleanup_keeps_the_configured_stream_weight() {
         let scheduler = FairScheduler::new(1, 16);
+        let send = || {
+            scheduler.enqueue(QueuedPacket {
+                data: Bytes::from_static(b"w"),
+                dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
+                stream_id: 7,
+                priority: false,
+                queued_at: Instant::now(),
+            })
+        };
         scheduler.set_stream_weight(7, 4);
+        assert_eq!(
+            scheduler.stream_count(),
+            0,
+            "a stream that sent nothing through the scheduler has no queue"
+        );
+        send();
+        assert_eq!(scheduler.streams.get(&7).expect("queue").weight(), 4);
+        scheduler.dequeue().expect("the packet");
         assert_eq!(scheduler.cleanup_empty(), 1, "the idle queue is removed");
-        scheduler.enqueue(QueuedPacket {
-            data: Bytes::from_static(b"w"),
-            dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
-            stream_id: 7,
-            priority: false,
-            queued_at: Instant::now(),
-        });
+        send();
         let weight = scheduler.streams.get(&7).expect("queue recreated").weight();
         assert_eq!(weight, 4, "the recreated queue keeps the configured weight");
 
@@ -2107,14 +2105,13 @@ mod tests {
     /// must mutate exactly when the stream set does:
     ///   - enqueue → new stream: rebuild (ArcSwap pointer changes).
     ///   - enqueue → existing stream: NO rebuild (pointer stable).
-    ///   - set_stream_weight → new stream: rebuild.
-    ///   - set_stream_weight → existing stream weight change: NO rebuild.
+    ///   - set_stream_weight: NO rebuild, queue or not.
     ///   - cleanup_empty actually removes something: rebuild.
     ///   - cleanup_empty with nothing to remove: NO rebuild.
     ///
     /// Pre-fix dequeue collected a fresh Vec<u64> from the DashMap
     /// on EVERY call (twice on the quantum-reset path). A regression
-    /// that drops the snapshot-store from any of the three mutation
+    /// that drops the snapshot-store from either of the mutation
     /// sites would silently leave dequeue iterating a stale set.
     #[test]
     fn active_stream_snapshot_tracks_stream_set_changes() {
@@ -2154,30 +2151,30 @@ mod tests {
              regression here defeats the §3.1 fix's steady-state win"
         );
 
-        // set_stream_weight → new stream → rebuild.
-        let before_weight_new = Arc::as_ptr(&scheduler.active_streams.load_full());
+        // set_stream_weight, without a queue (11) and with one (7) → stable.
+        let before_weight = Arc::as_ptr(&scheduler.active_streams.load_full());
         scheduler.set_stream_weight(11, 3);
-        let after_weight_new = scheduler.active_streams.load_full();
-        assert_ne!(
-            Arc::as_ptr(&after_weight_new),
-            before_weight_new,
-            "set_stream_weight on a new stream must rebuild the snapshot"
-        );
-        let mut sorted: Vec<u64> = after_weight_new.iter().copied().collect();
-        sorted.sort_unstable();
-        assert_eq!(sorted, vec![7u64, 11]);
-
-        // set_stream_weight → existing stream → stable.
-        let before_weight_existing = Arc::as_ptr(&scheduler.active_streams.load_full());
-        scheduler.set_stream_weight(11, 5);
+        scheduler.set_stream_weight(7, 5);
         assert_eq!(
             Arc::as_ptr(&scheduler.active_streams.load_full()),
-            before_weight_existing,
-            "set_stream_weight on existing stream must NOT rebuild"
+            before_weight,
+            "set_stream_weight must NOT rebuild"
         );
 
-        // cleanup_empty with nothing to remove (stream 7 has pending
-        // packets) → stable.
+        // A second stream, drained, for cleanup_empty to remove.
+        scheduler.enqueue(QueuedPacket {
+            data: Bytes::from_static(b"c"),
+            dest: PeerAddr::Udp("127.0.0.1:9000".parse().unwrap()),
+            stream_id: 11,
+            priority: false,
+            queued_at: Instant::now(),
+        });
+        let queue = scheduler.streams.get(&11).expect("queue").clone();
+        queue.pop().expect("the packet");
+        drop(queue);
+
+        // cleanup_empty with stream 11 to remove (stream 7 has pending
+        // packets) → rebuild.
         let before_clean_noop = Arc::as_ptr(&scheduler.active_streams.load_full());
         let removed = scheduler.cleanup_empty();
         assert_eq!(
