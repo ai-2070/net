@@ -55,6 +55,7 @@ Newest last. The tables below keep the state as audited.
 | 32 | 2026-12-19 | Compaction copies the surviving part of the data file in 1 MiB pieces instead of reading the whole file into memory and copying the tail again | `copying_a_payload_tail_is_exact_at_every_boundary` and the existing compaction tests. It still runs under the file lock |
 | 37 | 2026-12-19 | A forwarded packet updates its stream's counters with one lookup instead of two | `forwarding_counts_one_packet_each_way`. Not re-measured |
 | 23 | 2026-12-19 | Deleting a chunk no longer fsyncs it first, under both map locks; only a deletion that fails syncs the file that stays. A 4 MiB chunk: 5.0 → 1.0 ms (Windows). The sweep yields to the runtime after each chunk. The unlink itself still runs under the locks, which is what keeps a new reference from landing on a chunk being deleted | `a_deleted_file_is_not_synced_first`. The sync after a failed deletion has no test |
+| 31, datagrams | 2026-12-19 | A data packet is offered first to the session that last claimed its source address, and to the others only if that one refuses it. STUN still asks every session, since a check for a new session can come from an address an old one claims. The per-turn scan of every session is unchanged | `a_known_address_asks_only_the_session_that_claimed_it`, `remembered_addresses_are_bounded`. Not timed |
 
 ## How to read the tables
 
