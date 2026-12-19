@@ -2630,7 +2630,7 @@ async fn on_range_request(
     } else {
         // No more than the class can ever be granted, so that a retry of a
         // refused request succeeds once the bucket has filled.
-        let grant = state.budget.lock().max_class_grant(msg.class, fraction);
+        let grant = state.budget.lock().max_range_grant(msg.class, fraction);
         let grant = grant.min(u64::from(u32::MAX)) as u32;
         match serve_range(&inputs.file, &msg, inputs.channel_id, grant) {
             RangeOutcome::Nack {
@@ -2996,10 +2996,19 @@ mod tests {
         sync_requests: ParkingMutex<Vec<(NodeId, SyncRequest)>>,
         sync_responses: ParkingMutex<Vec<(NodeId, SyncResponse)>>,
         sync_nacks: ParkingMutex<Vec<(NodeId, SyncNack)>>,
+        range_parts: ParkingMutex<Vec<(NodeId, SyncRangePart)>>,
     }
 
     #[async_trait::async_trait]
     impl ReplicationDispatcher for RecorderDispatcher {
+        async fn send_range_part(
+            &self,
+            target: NodeId,
+            msg: SyncRangePart,
+        ) -> Result<(), AdapterError> {
+            self.range_parts.lock().push((target, msg));
+            Ok(())
+        }
         async fn send_heartbeat(
             &self,
             target: NodeId,
@@ -5446,6 +5455,61 @@ mod tests {
         for link in links {
             assert!(link.range_messages.load(AtomicOrdering::Relaxed) > 4);
         }
+    }
+
+    /// A range reply is cut to the bandwidth budget. Whole windows used to go
+    /// out on a full bucket, however small the bucket was.
+    #[tokio::test]
+    async fn a_range_reply_stays_within_a_small_budget() {
+        use super::super::replication_state::TransitionSignal;
+        let inputs = build_inputs(0x20, vec![0x10, 0x20], 60_000);
+        inputs.file.append(&vec![5; 300_000]).unwrap();
+        let (coordinator, _registry) = build_coordinator(0x20, vec![0x10, 0x20]);
+        for (role, why) in [
+            (ReplicaRole::Replica, TransitionSignal::CapabilitySelected),
+            (ReplicaRole::Candidate, TransitionSignal::MissedHeartbeats),
+            (ReplicaRole::Leader, TransitionSignal::ElectionWon),
+        ] {
+            coordinator.transition_to(role, why).await.unwrap();
+        }
+        let budget = BandwidthBudget::new(1.0, 20_000, Instant::now());
+        let state = build_state(
+            Arc::new(Mutex::new(HeartbeatTracker::new(100))),
+            Arc::new(Mutex::new(budget)),
+        );
+        let recorder = Arc::new(RecorderDispatcher::default());
+        let dispatcher = recorder.clone() as Arc<dyn ReplicationDispatcher>;
+        let msg = SyncRangeRequest {
+            channel_id: inputs.channel_id,
+            since_seq: 0,
+            offset: 0,
+            len: super::super::replication_range::RANGE_WINDOW_BYTES,
+            request_id: 1,
+            class: Default::default(),
+            prefix_digest: None,
+        };
+        on_range_request(
+            &inputs,
+            &coordinator,
+            &dispatcher,
+            &state,
+            0x10,
+            msg.clone(),
+        )
+        .await;
+        let sent = || -> usize {
+            let parts = recorder.range_parts.lock();
+            parts.iter().map(|(_, part)| part.bytes.len()).sum()
+        };
+        assert_eq!(sent(), 20_000, "one second's worth");
+        assert!(recorder.sync_nacks.lock().is_empty());
+
+        // The bucket is empty now, so the next one waits.
+        on_range_request(&inputs, &coordinator, &dispatcher, &state, 0x10, msg).await;
+        assert_eq!(sent(), 20_000);
+        let nacks = recorder.sync_nacks.lock();
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].1.error_code, SyncNackError::Backpressure);
     }
 
     /// A leader that does not say it serves ranges is never asked for one:
