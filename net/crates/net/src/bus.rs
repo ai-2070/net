@@ -227,13 +227,14 @@ const IN_FLIGHT_STRIPE_SLOTS: usize = 32;
 /// Striped, cache-padded `in_flight_ingests` counter. Per
 /// PERF_AUDIT §1.1 — splits the single contended `AtomicU64` into
 /// 32 cache-padded slots so each producer hits its own line.
-/// Shutdown's wait-for-zero loop sums the slots.
-struct StripedInFlight {
+/// Shutdown's wait-for-zero loop sums the slots. The C ABI counts its
+/// operations with one as well (`ffi::NetHandle`).
+pub(crate) struct StripedInFlight {
     slots: [CachePadded<AtomicU64>; IN_FLIGHT_STRIPE_SLOTS],
 }
 
 impl StripedInFlight {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
         }
@@ -244,7 +245,7 @@ impl StripedInFlight {
     /// producer thread hit the same cache line; first call
     /// derives an index from `thread::current().id()`.
     #[inline(always)]
-    fn slot_for_current_thread(&self) -> usize {
+    pub(crate) fn slot_for_current_thread(&self) -> usize {
         thread_local! {
             static SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         }
@@ -263,18 +264,23 @@ impl StripedInFlight {
     }
 
     #[inline(always)]
-    fn fetch_add_at(&self, slot: usize, n: u64) {
+    pub(crate) fn fetch_add_at(&self, slot: usize, n: u64) {
         self.slots[slot].fetch_add(n, AtomicOrdering::SeqCst);
     }
 
     #[inline(always)]
-    fn fetch_sub_at(&self, slot: usize, n: u64) {
+    pub(crate) fn fetch_sub_at(&self, slot: usize, n: u64) {
         self.slots[slot].fetch_sub(n, AtomicOrdering::SeqCst);
     }
 
     /// Sum across all slots with SeqCst loads. Cold path —
     /// shutdown's wait-for-zero + reconciliation only.
-    fn sum(&self) -> u64 {
+    ///
+    /// The slots are read one after another, which is enough for
+    /// shutdown: an operation it must wait for was counted before the
+    /// shutdown flag was set, so its slot is seen non-zero until that
+    /// operation ends, and one counted later sees the flag and backs out.
+    pub(crate) fn sum(&self) -> u64 {
         self.slots
             .iter()
             .map(|s| s.load(AtomicOrdering::SeqCst))
