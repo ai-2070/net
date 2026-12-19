@@ -2,8 +2,8 @@
 
 ## Status
 
-**Planned, 2026-12-19.** Nothing here is fixed yet. Checked against `master`
-`ba7005fa3`.
+**In progress since 2026-12-19** on `LZL0/perf`; see [Progress](#progress). Issue 4
+is on hold by the owner's choice. Audited against `master` `ba7005fa3`.
 
 This consolidates the four audit passes and the remediation plan in
 [PR #1641](https://github.com/ai-2070/net/pull/1641), plus what is still open
@@ -19,6 +19,14 @@ order a lot:
   listed under [Dropped or downgraded](#dropped-or-downgraded).
 
 Paths are relative to `net/crates/net/`. `net/` stands for `src/adapter/net/`.
+
+## Progress
+
+Newest last. The tables below keep the state as audited.
+
+| Issue | Date | What changed | Proof |
+|---|---|---|---|
+| 9 | 2026-12-19 | The removal ledger exists only in test and `fixtures` builds | The `org_rpc_streaming` witnesses still read it; a default build has no such field |
 
 ## How to read the tables
 

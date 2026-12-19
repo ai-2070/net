@@ -4854,6 +4854,9 @@ pub struct ProtectedCallRegistry {
     /// The grant-revocation feed, held beside the raise feed and replaced
     /// with it.
     grant_subscription: Mutex<Option<RaiseSubscription>>,
+    /// Test and fixture builds only: it keeps one entry per completed call
+    /// and is never pruned, so a production node must not carry it.
+    #[cfg(any(test, feature = "fixtures"))]
     removals: Mutex<HashMap<(ProtectedCallKey, u64), usize>>,
 }
 
@@ -4884,6 +4887,7 @@ impl ProtectedCallRegistry {
             bytes,
             subscription: Mutex::new(None),
             grant_subscription: Mutex::new(None),
+            #[cfg(any(test, feature = "fixtures"))]
             removals: Mutex::new(HashMap::new()),
         }))
     }
@@ -4973,6 +4977,9 @@ impl ProtectedCallRegistry {
     /// How many times `(key, incarnation)` has been removed. Exactly-once
     /// removal is the property; a ledger makes "exactly once" observable
     /// rather than inferred from a boolean.
+    ///
+    /// Only in test and fixture builds; see the field.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn removals(&self, key: &ProtectedCallKey, incarnation: u64) -> usize {
         self.removals
             .lock()
@@ -5766,11 +5773,14 @@ impl ProtectedCallRegistry {
             }
         }
         drop(inner);
-        *self
-            .removals
-            .lock()
-            .entry((key.clone(), incarnation))
-            .or_insert(0) += 1;
+        #[cfg(any(test, feature = "fixtures"))]
+        {
+            *self
+                .removals
+                .lock()
+                .entry((key.clone(), incarnation))
+                .or_insert(0) += 1;
+        }
         true
     }
 
