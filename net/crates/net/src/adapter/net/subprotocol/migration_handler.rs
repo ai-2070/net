@@ -5,12 +5,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use crate::adapter::net::compute::migration_target::RestoreContext;
-use crate::adapter::net::compute::orchestrator::wire;
+use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::{
     MigrationError, MigrationMessage, MigrationOrchestrator, MigrationSourceHandler,
     MigrationTargetHandler, SnapshotReassembler,
@@ -382,6 +383,16 @@ impl MigrationSubprotocolHandler {
             failure_callback: hooks.failure,
             orchestrator_policy: hooks.orchestrator_policy,
         }
+    }
+
+    /// Drop the reassemblers that have had no chunk for `max_age`, with
+    /// what they hold.
+    fn drop_stale_reassemblers(&self, max_age: Duration) {
+        self.reassemblers.retain(|_, reassembler| {
+            let reassembler = reassembler.get_mut();
+            reassembler.sweep_stale(max_age);
+            reassembler.pending_count() > 0
+        });
     }
 
     /// The source-side authority gate this handler was built with.
@@ -1156,6 +1167,12 @@ impl MigrationSubprotocolHandler {
         total_chunks: u32,
         from_node: u64,
     ) -> Result<Option<Vec<OutboundMigrationMessage>>, MigrationError> {
+        // A reassembler sweeps itself only when it is fed, which one whose
+        // sender gave up never is again: look at the others when a new one
+        // starts.
+        if !self.reassemblers.contains_key(&daemon_origin) {
+            self.drop_stale_reassemblers(MAX_PENDING_REASSEMBLY_AGE);
+        }
         let reassembler_entry = self
             .reassemblers
             .entry(daemon_origin)
@@ -1619,6 +1636,25 @@ mod tests {
 
         let handler = MigrationSubprotocolHandler::new(orch, source, target, 0x1111);
         (handler, reg, origin)
+    }
+
+    /// An abandoned inbound migration does not pin its chunks for ever.
+    #[test]
+    fn a_stale_reassembler_is_dropped_and_a_live_one_kept() {
+        let (handler, _reg, _origin) = setup();
+        let chunk = |origin: u64| {
+            handler
+                .restore_on_target(origin, vec![0; 64], 5, 0, 2, 0x2222)
+                .expect("the first of two chunks")
+        };
+        assert!(chunk(1).is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(chunk(2).is_none());
+        assert_eq!(handler.reassemblers.len(), 2, "neither is old yet");
+
+        handler.drop_stale_reassemblers(Duration::from_millis(50));
+        assert!(!handler.reassemblers.contains_key(&1));
+        assert!(handler.reassemblers.contains_key(&2));
     }
 
     #[test]
