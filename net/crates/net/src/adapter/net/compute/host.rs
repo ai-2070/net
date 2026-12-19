@@ -240,11 +240,9 @@ impl DaemonHost {
 
         self.stats.events_processed += 1;
 
-        // Skip horizon encode when the daemon produced no outputs — it
-        // walks every entry in the horizon map and runs xxh3_64 per
-        // entry, and there's nothing to attach the encoded value to.
-        // Daemons with low output ratio (filtering, observing,
-        // state-update workloads) take this branch most of the time.
+        // Nothing to attach a horizon to. Daemons with low output ratio
+        // (filtering, observing, state-update workloads) take this
+        // branch most of the time.
         if outputs.is_empty() {
             return Ok(Vec::new());
         }
