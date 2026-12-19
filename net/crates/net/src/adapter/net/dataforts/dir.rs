@@ -39,8 +39,8 @@ use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 
 use super::blob::{
-    chunk_payload, BlobAdapter, BlobError, BlobRef, ChunkRef, Encoding, MeshBlobAdapter,
-    BLOB_CHUNK_SIZE_BYTES,
+    chunk_payload, BlobAdapter, BlobError, BlobRef, ChunkRef, ChunkedPayload, Encoding,
+    MeshBlobAdapter, BLOB_CHUNK_SIZE_BYTES,
 };
 use crate::adapter::net::MeshNode;
 
@@ -307,6 +307,21 @@ pub struct DirStats {
 
 // ── Store ───────────────────────────────────────────────────────────
 
+/// Read a file and make the [`BlobRef`] its content is stored under, which
+/// names the content by its hash and lists the hash of each chunk. A file of
+/// one chunk is hashed once, since both are the same hash; a larger one twice.
+fn read_and_hash(path: &Path) -> Result<(BlobRef, bytes::Bytes), DirError> {
+    let bytes = bytes::Bytes::from(std::fs::read(path)?);
+    let chunked = chunk_payload(&bytes)?;
+    let hash = match &chunked {
+        ChunkedPayload::Inline { hash, .. } => *hash,
+        ChunkedPayload::Chunked { .. } => blake3::hash(&bytes).into(),
+    };
+    let uri = format!("mesh://{}", hex(&hash));
+    let blob_ref = chunked.into_blob_ref(uri, Encoding::Replicated)?;
+    Ok((blob_ref, bytes))
+}
+
 /// Walk `root` and store every file as content-addressed blob(s) in
 /// `adapter`, returning the [`BlobRef`] of the directory manifest. The
 /// manifest itself is stored as a blob, so the returned `BlobRef` is
@@ -416,18 +431,14 @@ pub async fn store_dir(adapter: &MeshBlobAdapter, root: &Path) -> Result<BlobRef
                         "dir store: byte semaphore closed".into(),
                     ))
                 })?;
-                let bytes = if meta.len() > BLOCKING_FS_THRESHOLD {
-                    tokio::task::spawn_blocking(move || std::fs::read(&abs))
+                let (blob_ref, bytes) = if meta.len() > BLOCKING_FS_THRESHOLD {
+                    tokio::task::spawn_blocking(move || read_and_hash(&abs))
                         .await
                         .map_err(|e| DirError::Io(std::io::Error::other(e)))??
                 } else {
-                    std::fs::read(&abs)?
+                    read_and_hash(&abs)?
                 };
-                let chunked = chunk_payload(&bytes)?;
-                let hash: [u8; 32] = blake3::hash(&bytes).into();
-                let uri = format!("mesh://{}", hex(&hash));
-                let blob_ref = chunked.into_blob_ref(uri, Encoding::Replicated)?;
-                adapter.store(&blob_ref, &bytes).await?;
+                adapter.store_prehashed(&blob_ref, &bytes).await?;
                 return Ok(Some(DirEntry {
                     path: rel,
                     kind: EntryKind::File {
@@ -2160,6 +2171,43 @@ mod tests {
         store_dir(&store_test_adapter(), &root)
             .await
             .expect("valid Unicode names store");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Files on both sides of the chunk boundary are stored under the hashes
+    /// of their content, and come back whole: what `store_dir` no longer
+    /// hashes again is still right.
+    #[tokio::test]
+    async fn stored_files_are_addressed_by_their_content() {
+        let root = store_test_root("hashes");
+        let chunk = BLOB_CHUNK_SIZE_BYTES as usize;
+        let sizes = [0, 100, chunk, chunk + 1, 2 * chunk, 2 * chunk + 77];
+        let content = |i: usize| -> Vec<u8> {
+            (0..sizes[i])
+                .map(|b| (b * 31 + b / 997 + i) as u8)
+                .collect()
+        };
+        for i in 0..sizes.len() {
+            std::fs::write(root.join(format!("f{i}")), content(i)).unwrap();
+        }
+        let adapter = store_test_adapter();
+        let manifest = store_dir(&adapter, &root).await.unwrap();
+        let manifest = adapter.fetch(&manifest).await.unwrap();
+        let manifest: DirManifest = postcard::from_bytes(&manifest).unwrap();
+        assert_eq!(manifest.entries.len(), sizes.len());
+        for (i, entry) in manifest.entries.iter().enumerate() {
+            let EntryKind::File { blob, .. } = &entry.kind else {
+                panic!("not a file: {}", entry.path);
+            };
+            let blob = BlobRef::decode(blob).unwrap().unwrap();
+            let bytes = content(i);
+            let uri = format!("mesh://{}", blake3::hash(&bytes).to_hex());
+            let expected = chunk_payload(&bytes).unwrap();
+            let expected = expected.into_blob_ref(uri, Encoding::Replicated).unwrap();
+            assert_eq!(blob, expected, "{} bytes", bytes.len());
+            // Reads verify every chunk against its hash.
+            assert!(adapter.fetch(&blob).await.unwrap() == bytes);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

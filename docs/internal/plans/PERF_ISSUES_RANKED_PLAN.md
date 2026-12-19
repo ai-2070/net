@@ -51,6 +51,7 @@ Newest last. The tables below keep the state as audited.
 | 26 | 2026-12-19 | A channel's replica set is recomputed only when the capability fold has changed, and its candidates come from the tag index | `the_resolved_set_stands_until_the_fold_changes`. Not timed. On a mesh where some node announces every few hundred ms, only the index helps |
 | 27 | 2026-12-19 | An idle batched receiver waits in `poll(2)` instead of sleeping 1 ms. In a Linux container, a packet reaching an idle receiver is delivered in 0.12 ms instead of ~1 ms, and idle wakeups drop from 1,000 to 50 a second | `an_idle_batched_receiver_wakes_for_a_packet`, which the old sleep fails; `wait_readable_reports_data_timeouts_and_a_closed_socket` |
 | 33 | 2026-12-19 | A session's packet pool starts empty and makes builders as they are needed | `builders_are_made_when_needed_and_kept` |
+| 21, store side | 2026-12-19 | Storing a directory hashes a file of one chunk (up to 4 MiB) once instead of three times, and a larger one twice instead of three times, off the async worker. Fetches still hash independently of the adapter: that is the check that an adapter returned the right bytes | `stored_files_are_addressed_by_their_content`, on both sides of the chunk boundary. Not re-measured |
 
 ## How to read the tables
 

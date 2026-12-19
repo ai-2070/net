@@ -2753,6 +2753,72 @@ impl MeshBlobAdapter {
         result
     }
 
+    /// [`BlobAdapter::store`] for a `blob` the caller has just computed from
+    /// exactly these `bytes` ([`chunk_payload`]), so that they are not hashed
+    /// a second time. In-crate only, for the reason given on
+    /// [`Self::store_chunk_prehashed`].
+    pub(crate) async fn store_prehashed(
+        &self,
+        blob: &BlobRef,
+        bytes: &Bytes,
+    ) -> Result<(), BlobError> {
+        match blob {
+            BlobRef::Small { hash, .. } => self.store_chunk_prehashed(hash, bytes).await?,
+            BlobRef::Manifest { chunks, .. } => self.store_manifest_chunks(chunks, bytes).await?,
+            BlobRef::Tree { .. } => return self.store(blob, bytes).await,
+        }
+        self.metrics.record_store(bytes.len() as u64);
+        Ok(())
+    }
+
+    /// Store the chunks `bytes` consists of, in `chunks`' order. The caller
+    /// has verified each hash and size against `bytes`.
+    ///
+    /// Chunks are content-addressed so order doesn't matter;
+    /// `buffer_unordered(N)` drives up to N writes in flight.
+    async fn store_manifest_chunks(
+        &self,
+        chunks: &[ChunkRef],
+        bytes: &Bytes,
+    ) -> Result<(), BlobError> {
+        use futures::StreamExt;
+        const MANIFEST_STORE_CONCURRENCY: usize = 16;
+        let mut offset = 0usize;
+        let mut items: Vec<([u8; 32], Bytes)> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let end = offset.saturating_add(chunk.size as usize);
+            if end > bytes.len() {
+                return Err(BlobError::Backend(
+                    "mesh blob: manifest chunks overrun the payload".to_owned(),
+                ));
+            }
+            items.push((chunk.hash, bytes.slice(offset..end)));
+            offset = end;
+        }
+        let mut futs = futures::stream::iter(items.into_iter().map(
+            |(hash, chunk): ([u8; 32], Bytes)| async move {
+                self.store_chunk_prehashed(&hash, &chunk).await
+            },
+        ))
+        .buffer_unordered(MANIFEST_STORE_CONCURRENCY);
+        // Drain the stream fully — don't short-circuit on the first error.
+        // Per cubic-dev-ai code review: `store_chunk` registers a per-hash
+        // entry in `in_flight_stores` on entry and removes it after the inner
+        // store_chunk_locked completes (success or error). Dropping a
+        // buffered future mid-flight skips that cleanup and leaks the entry
+        // until a subsequent `store_chunk` for the same hash happens to evict
+        // it. The fix is to await every started future and surface only the
+        // first error; in-flight stores then run their own cleanup paths
+        // normally.
+        let mut first_err: Option<BlobError> = None;
+        while let Some(result) = futs.next().await {
+            if let Err(e) = result {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// The per-hash lifecycle lock: stores, the GC sweep's deletion and
     /// `delete_chunk` hold it (BLOB-04). Created lazily.
     fn hash_lifecycle(&self, hash: &[u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
@@ -3496,74 +3562,13 @@ impl BlobAdapter for MeshBlobAdapter {
                         )));
                     }
                 }
-                // Parallel chunk store with bounded concurrency. Chunks
-                // are content-addressed so order doesn't matter;
-                // `buffer_unordered(N)` drives up to N writes in flight,
-                // and the surrounding loop drains the stream fully (it
-                // does NOT short-circuit on first `Err` — see drain
-                // comment below). Closure captures owned `Bytes` slices
-                // refcounted from one `Bytes::copy_from_slice(bytes)`
-                // upload-side copy, because a borrowed `&[u8]` shape
-                // can't unify across `buffer_unordered`'s closure HRTB.
-                use bytes::Bytes;
-                use futures::StreamExt;
-                const MANIFEST_STORE_CONCURRENCY: usize = 16;
-                let bytes_arc = Bytes::copy_from_slice(bytes);
-                let bytes_origin = bytes.as_ptr() as usize;
-                let store_items: Vec<([u8; 32], Bytes)> = recomputed_chunks
-                    .iter()
-                    .map(|(rc, chunk_bytes)| {
-                        // SAFETY-style invariant (sound under the
-                        // public chunk_payload contract): every
-                        // `chunk_bytes` slice points into `bytes`
-                        // because `chunk_payload(bytes)` produces
-                        // borrows into its own input. The offset
-                        // is therefore a valid index into
-                        // `bytes_arc`.
-                        let offset = chunk_bytes.as_ptr() as usize - bytes_origin;
-                        let end = offset + chunk_bytes.len();
-                        (rc.hash, bytes_arc.slice(offset..end))
-                    })
-                    .collect();
                 // Trusted: `chunk_payload` produces (hash, &bytes)
                 // pairs where hash = blake3(bytes), and the verify
                 // loop above already asserted hash equality between
                 // the recomputed chunks and the declared manifest
                 // entries. Skip the per-chunk verify pass. (§6.2)
-                let mut futs = futures::stream::iter(store_items.into_iter().map(
-                    |(hash, chunk): ([u8; 32], Bytes)| async move {
-                        self.store_chunk_prehashed(&hash, &chunk).await
-                    },
-                ))
-                .buffer_unordered(MANIFEST_STORE_CONCURRENCY);
-                // Drain the stream fully — don't short-circuit on
-                // the first error. Per cubic-dev-ai code review:
-                // `store_chunk` registers a per-hash entry in
-                // `in_flight_stores` on entry and removes it after
-                // the inner store_chunk_locked completes (success
-                // or error). Dropping a buffered future mid-flight
-                // skips that cleanup and leaks the entry until a
-                // subsequent `store_chunk` for the same hash
-                // happens to evict it. The fix is to await every
-                // started future and surface only the first error;
-                // in-flight stores then run their own cleanup
-                // paths normally. We still preserve "first error
-                // wins" so the caller observes the same failure
-                // they would have under the legacy `result?;`
-                // shape — just without the leaked entries.
-                let mut first_err: Option<BlobError> = None;
-                while let Some(result) = futs.next().await {
-                    if let Err(e) = result {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-                if let Some(e) = first_err {
-                    Err(e)
-                } else {
-                    Ok(())
-                }
+                self.store_manifest_chunks(chunks, &Bytes::copy_from_slice(bytes))
+                    .await
             }
             BlobRef::Tree { .. } => {
                 // Tree-shaped publish lands in Phase A3
