@@ -4187,8 +4187,8 @@ impl MeshBlobAdapter {
     ///
     /// Iterates `BlobRef::Small` as a single chunk; iterates
     /// `BlobRef::Manifest` over every `ChunkRef`. Each chunk's
-    /// underlying `RedexFile::sync` runs sequentially — the call
-    /// order is stable but partial-progress on error means some
+    /// underlying `RedexFile::sync` runs on the blocking pool, several
+    /// at a time, so partial progress on error means some
     /// chunks may have been flushed before the failure point.
     /// Surface as `BlobError::Backend` for the operator to
     /// retry / inspect.
@@ -4209,21 +4209,35 @@ impl MeshBlobAdapter {
                 ));
             }
         };
-        for hash in hashes {
-            let channel = Self::chunk_channel(&hash);
-            // `get_file` returns `None` if no file is registered;
-            // a sync of a not-yet-stored chunk is a layering bug,
-            // surface a typed error.
-            let file = self.redex.get_file(&channel).ok_or_else(|| {
-                BlobError::NotFound(format!(
-                    "mesh blob: chunk {} not stored locally — sync_blob \
-                     requires prior store",
-                    hex32(&hash)
-                ))
-            })?;
-            file.sync()
-                .map_err(|e| BlobError::Backend(format!("mesh blob: chunk sync: {}", e)))?;
-        }
+        // `get_file` returns `None` if no file is registered; a sync of a
+        // not-yet-stored chunk is a layering bug, surfaced as a typed error
+        // before anything is synced.
+        let files = hashes
+            .iter()
+            .map(|hash| {
+                self.redex
+                    .get_file(&Self::chunk_channel(hash))
+                    .ok_or_else(|| {
+                        BlobError::NotFound(format!(
+                            "mesh blob: chunk {} not stored locally — sync_blob \
+                             requires prior store",
+                            hex32(hash)
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Each sync is three fsyncs, ~2 ms a chunk: on the blocking pool, and
+        // several at once, since the files are independent.
+        use futures::TryStreamExt;
+        const CONCURRENT_SYNCS: usize = 8;
+        futures::stream::iter(files.into_iter().map(Ok))
+            .try_for_each_concurrent(CONCURRENT_SYNCS, |file| async move {
+                tokio::task::spawn_blocking(move || file.sync())
+                    .await
+                    .map_err(|e| BlobError::Backend(format!("mesh blob: chunk sync task: {e}")))?
+                    .map_err(|e| BlobError::Backend(format!("mesh blob: chunk sync: {e}")))
+            })
+            .await?;
         Ok(())
     }
 }
@@ -8360,5 +8374,52 @@ mod tests {
             1,
             "the deferred stripe is registered once the deletion is over"
         );
+    }
+
+    /// Chunks sync several at a time; one that cannot still fails the whole
+    /// call, whichever one it is, and a retry covers them all.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test]
+    async fn sync_blob_fails_when_any_one_chunk_cannot_sync() {
+        use super::super::blob_ref::{ChunkRef, Encoding};
+
+        let dir = std::env::temp_dir().join(format!(
+            "net-sync-blob-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let redex = Arc::new(Redex::new().with_persistent_dir(&dir));
+        let adapter = MeshBlobAdapter::new("sync-blob", redex).with_persistent(true);
+        let full = BLOB_CHUNK_SIZE_BYTES as usize;
+        let chunks = [vec![1u8; full], vec![2u8; full], vec![3u8; 100]];
+        let mut refs = Vec::new();
+        for chunk in &chunks {
+            let hash: [u8; 32] = blake3::hash(chunk).into();
+            let one = BlobRef::small("mesh://chunk", hash, chunk.len() as u64);
+            adapter.store(&one, chunk).await.unwrap();
+            refs.push(ChunkRef {
+                hash,
+                size: chunk.len() as u32,
+            });
+        }
+        let file = |n: usize| {
+            let channel = MeshBlobAdapter::chunk_channel(&refs[n].hash);
+            adapter.redex.get_file(&channel).expect("stored")
+        };
+        let blob = BlobRef::manifest("mesh://all", Encoding::Replicated, refs.clone()).unwrap();
+        adapter.sync_blob(&blob).await.unwrap();
+        for n in 0..refs.len() {
+            file(n).fail_next_syncs_for_test(1);
+            let failed = adapter.sync_blob(&blob).await;
+            assert!(
+                matches!(failed, Err(BlobError::Backend(_))),
+                "chunk {n}: {failed:?}"
+            );
+            adapter.sync_blob(&blob).await.expect("the retry");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

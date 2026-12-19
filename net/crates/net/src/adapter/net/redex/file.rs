@@ -1895,7 +1895,7 @@ impl RedexFile {
 
     /// Test-only: make the next `n` [`Self::sync`] calls fail.
     #[cfg(test)]
-    pub(super) fn fail_next_syncs_for_test(&self, n: u32) {
+    pub(crate) fn fail_next_syncs_for_test(&self, n: u32) {
         self.inner
             .injected_sync_failures
             .store(n, std::sync::atomic::Ordering::SeqCst);
