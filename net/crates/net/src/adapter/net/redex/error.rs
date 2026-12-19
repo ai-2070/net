@@ -16,10 +16,9 @@ pub enum RedexError {
 
     /// Segment offset exceeded `u32::MAX`.
     ///
-    /// Fires on long-running persistent files whose lifetime heap
-    /// bytes have crossed the 4 GB `payload_offset` field width.
-    /// Recoverable by reopening the file; disk recovery resets the
-    /// base offset. Sweep-time offset renormalization lands in v2.
+    /// Not expected in practice: live bytes are capped at 3 GB, and each
+    /// retention sweep that evicts something rebases the survivors to
+    /// offset 0.
     #[error("segment offset overflow: offset {offset} exceeds u32::MAX")]
     SegmentOffsetOverflow {
         /// The overflowing absolute offset.

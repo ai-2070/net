@@ -1707,14 +1707,9 @@ impl RedexFile {
             .iter()
             .skip(drop)
             .map(|entry| {
-                #[allow(unused_mut)] // mut is used only on the redex-disk path
                 let mut e = *entry;
-                #[cfg(feature = "redex-disk")]
-                {
-                    if !e.is_inline() && self.inner.disk.is_some() {
-                        e.payload_offset =
-                            (e.payload_offset as u64).saturating_sub(dat_base) as u32;
-                    }
+                if !e.is_inline() {
+                    e.payload_offset = (e.payload_offset as u64).saturating_sub(dat_base) as u32;
                 }
                 e
             })
@@ -1730,10 +1725,9 @@ impl RedexFile {
         state.chain = new_chain;
         state.chain_anchor = new_chain_anchor;
         state.segment.evict_prefix_to(dat_base);
-        #[cfg(feature = "redex-disk")]
-        if self.inner.disk.is_some() {
-            state.segment.rebase_to_zero();
-        }
+        // In-memory files too: offsets are `u32`, so a base that only grew
+        // would end the file after 4 GiB of lifetime payload.
+        state.segment.rebase_to_zero();
 
         // `state` drops at the end of the function — all
         // subsequent appenders see the post-compaction layout.
@@ -1826,9 +1820,20 @@ impl RedexFile {
             // index-first-segment-second sequence, which left the
             // index referencing payload offsets the segment no
             // longer carried on a hypothetical evict panic.
-            let new_index: Vec<RedexEntry> = state.index[drop_count..].to_vec();
+            let new_index: Vec<RedexEntry> = state.index[drop_count..]
+                .iter()
+                .map(|entry| {
+                    let mut e = *entry;
+                    if !e.is_inline() {
+                        e.payload_offset =
+                            (e.payload_offset as u64).saturating_sub(dat_base) as u32;
+                    }
+                    e
+                })
+                .collect();
             let new_timestamps: Vec<u64> = state.timestamps[drop_count..].to_vec();
             state.segment.evict_prefix_to(dat_base);
+            state.segment.rebase_to_zero();
             state.index = new_index;
             state.timestamps = new_timestamps;
         }
@@ -2081,13 +2086,11 @@ fn notify_watchers(watchers: &mut Vec<TailWatcher>, event: &RedexEvent) {
 /// Convert a segment offset to the `u32` field that lives in
 /// `RedexEntry::payload_offset`. Returns
 /// `Err(SegmentOffsetOverflow { offset })` if the absolute segment
-/// offset has passed `u32::MAX` — this can only happen on a
-/// persistent file whose lifetime heap bytes (append + eviction +
-/// re-append) have crossed the 4 GB threshold. The segment itself
-/// caps at 3 GB live, so this fires on `base_offset` growth, not
-/// live-data growth. The right long-term fix is a sweep-time offset
-/// renormalization (v2); until then we surface the overflow instead
-/// of silently truncating.
+/// offset has passed `u32::MAX`. The segment caps at 3 GB live, and
+/// every eviction (`try_sweep_retention`, `skip_to`) rebases the
+/// survivors to offset 0, on disk and in memory alike, so this is not
+/// expected to fire. If it does, the overflow is surfaced instead of
+/// silently truncated.
 #[inline]
 fn offset_to_u32(offset: u64) -> Result<u32, RedexError> {
     u32::try_from(offset).map_err(|_| RedexError::SegmentOffsetOverflow { offset })
@@ -2753,6 +2756,54 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].entry.seq, 7);
         assert_eq!(events[2].entry.seq, 9);
+    }
+
+    /// An entry's offset is a `u32`. The sweep used to rebase it for
+    /// disk-backed files only, so an in-memory file stopped accepting
+    /// appends after 4 GiB of lifetime payload, however little was live.
+    #[test]
+    fn retention_rebases_an_in_memory_file() {
+        let f = RedexFile::new(
+            ChannelName::new("t-mem-rebase").unwrap(),
+            RedexFileConfig::default().with_retention_max_events(2),
+        );
+        f.append(b"first").unwrap();
+        f.append(b"second").unwrap();
+        // Put the file just short of the end of the offset space, as 4 GiB
+        // of appends and sweeps would have.
+        {
+            let mut state = f.inner.state.lock();
+            let shift = u32::MAX - 64;
+            state.segment.force_base_offset(shift as u64);
+            for e in state.index.iter_mut() {
+                e.payload_offset += shift;
+            }
+        }
+        f.append(b"third").unwrap();
+        f.sweep_retention();
+        assert_eq!(f.inner.state.lock().segment.base_offset(), 0);
+
+        let big = vec![7u8; 128];
+        assert_eq!(f.append(&big).unwrap(), 3);
+        let events = f.read_range(0, 100);
+        let payloads: Vec<&[u8]> = events.iter().map(|e| e.payload.as_ref()).collect();
+        assert_eq!(payloads, [b"second".as_ref(), b"third", &big]);
+    }
+
+    /// The same for a replica that skips ahead.
+    #[test]
+    fn skip_to_rebases_the_segment() {
+        let f = make_file("skip/rebase");
+        f.append(b"gone").unwrap();
+        f.inner
+            .state
+            .lock()
+            .segment
+            .force_base_offset(u32::MAX as u64 - 8);
+        f.skip_to(10).unwrap();
+        assert_eq!(f.inner.state.lock().segment.base_offset(), 0);
+        assert_eq!(f.append(&[1u8; 64]).unwrap(), 10);
+        assert_eq!(f.read_range(0, 100)[0].payload.as_ref(), &[1u8; 64]);
     }
 
     #[test]

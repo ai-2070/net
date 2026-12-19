@@ -255,16 +255,15 @@ impl HeapSegment {
 
     /// Reset `base_offset` to zero without touching the buffer.
     ///
-    /// Used by `RedexFile::sweep_retention` after a successful
-    /// `disk.compact_to`: the on-disk dat is now rewritten to start
-    /// at byte 0, so the in-memory segment must follow the same
-    /// renormalization or subsequent appends will compute absolute
-    /// offsets that index past the end of the new on-disk dat (BUG
-    /// #92). Caller is responsible for renormalizing any external
+    /// Used by `RedexFile` after every eviction. On a disk-backed file
+    /// the on-disk dat is now rewritten to start at byte 0, so the
+    /// in-memory segment must follow the same renormalization or
+    /// subsequent appends will compute absolute offsets that index past
+    /// the end of the new on-disk dat (BUG #92). On an in-memory file it
+    /// keeps the offsets inside the `u32` an entry has for them. Caller is responsible for renormalizing any external
     /// offsets (e.g. `RedexEntry::payload_offset` values stored in
     /// the index) by the prior `base_offset` value before calling
     /// this — otherwise reads through `read_at` will misalign.
-    #[cfg(feature = "redex-disk")]
     pub(super) fn rebase_to_zero(&mut self) {
         self.base_offset = 0;
     }
