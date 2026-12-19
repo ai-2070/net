@@ -30,6 +30,7 @@ Newest last. The tables below keep the state as audited.
 | 11 | 2026-12-19 | A closing stripe is encoded on the blocking pool | `offloaded_push_matches_inline_and_yields_while_encoding`: same parity, and the poll returns while it runs |
 | 14 | 2026-12-19 | Whole-second expiries are swept once per second, not per 50 ms tick | `the_stream_sweep_runs_once_per_unix_second`, `an_entry_leaves_on_the_first_tick_of_its_expiry_second` |
 | 16 | 2026-12-19 | The hash ring is sorted once per membership change | `consistent_hash_shares_one_sorted_ring_per_membership` checks every pick against the definition |
+| 19 | 2026-12-19 | `emit` and `emit_batch` serialize straight to bytes. Fields now keep their declared order, where a `Value` sorted them | `a_typed_event_is_encoded_once_and_losslessly` |
 
 ## How to read the tables
 
