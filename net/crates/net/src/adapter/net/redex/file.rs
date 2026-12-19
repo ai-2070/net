@@ -1853,8 +1853,28 @@ impl RedexFile {
     /// `FsyncPolicy` — this is the caller's explicit durability
     /// barrier.
     pub fn close(&self) -> Result<(), RedexError> {
-        if self.inner.closed.swap(true, Ordering::AcqRel) {
+        if !self.shut() {
             return Ok(());
+        }
+        #[cfg(feature = "redex-disk")]
+        if let Some(disk) = self.disk() {
+            disk.sync()?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::close`] for a file that is about to be deleted: the same,
+    /// without the fsync, which would make durable what is going away. A
+    /// caller that then fails to delete it owes it a [`Self::sync`].
+    pub(super) fn close_for_deletion(&self) {
+        self.shut();
+    }
+
+    /// Close to readers, writers and the fsync task. Returns whether this
+    /// call is the one that did.
+    fn shut(&self) -> bool {
+        if self.inner.closed.swap(true, Ordering::AcqRel) {
+            return false;
         }
         let mut state = self.inner.state.lock();
         for w in state.watchers.drain(..) {
@@ -1882,12 +1902,9 @@ impl RedexFile {
             if let Some(shutdown) = self.inner.fsync_shutdown.as_ref() {
                 shutdown.notify_one();
             }
-            if let Some(disk) = self.disk() {
-                disk.sync()?;
-            }
         }
 
-        Ok(())
+        true
     }
 
     /// Whether appends also land in a disk segment, so that

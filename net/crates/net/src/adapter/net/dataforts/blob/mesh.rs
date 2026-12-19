@@ -1283,6 +1283,10 @@ impl MeshBlobAdapter {
             drop(lifecycle_guard);
             self.release_hash_lifecycle(&hash, lifecycle);
             swept = swept.saturating_add(1);
+            // Deleting is blocking file I/O and the loop need not wait for
+            // anything else, so a long sweep would keep this worker from its
+            // other tasks. No lock is held here.
+            tokio::task::yield_now().await;
         }
         self.metrics.record_gc_swept(swept);
         Ok(swept)

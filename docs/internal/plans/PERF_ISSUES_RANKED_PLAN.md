@@ -54,6 +54,7 @@ Newest last. The tables below keep the state as audited.
 | 21, store side | 2026-12-19 | Storing a directory hashes a file of one chunk (up to 4 MiB) once instead of three times, and a larger one twice instead of three times, off the async worker. Fetches still hash independently of the adapter: that is the check that an adapter returned the right bytes | `stored_files_are_addressed_by_their_content`, on both sides of the chunk boundary. Not re-measured |
 | 32 | 2026-12-19 | Compaction copies the surviving part of the data file in 1 MiB pieces instead of reading the whole file into memory and copying the tail again | `copying_a_payload_tail_is_exact_at_every_boundary` and the existing compaction tests. It still runs under the file lock |
 | 37 | 2026-12-19 | A forwarded packet updates its stream's counters with one lookup instead of two | `forwarding_counts_one_packet_each_way`. Not re-measured |
+| 23 | 2026-12-19 | Deleting a chunk no longer fsyncs it first, under both map locks; only a deletion that fails syncs the file that stays. A 4 MiB chunk: 5.0 → 1.0 ms (Windows). The sweep yields to the runtime after each chunk. The unlink itself still runs under the locks, which is what keeps a new reference from landing on a chunk being deleted | `a_deleted_file_is_not_synced_first`. The sync after a failed deletion has no test |
 
 ## How to read the tables
 

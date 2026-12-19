@@ -1065,14 +1065,29 @@ impl Redex {
         match self.files.entry(name.clone()) {
             dashmap::mapref::entry::Entry::Occupied(occ) => {
                 let file = occ.get().clone();
-                file.close()?;
+                // Not `close()`: that fsyncs the segment, and this runs
+                // under the map lock with the next line deleting it.
+                file.close_for_deletion();
                 #[cfg(feature = "redex-disk")]
                 if let Some(base) = self.persistent_dir.as_ref() {
                     let dir = super::disk::channel_dir(base, name);
                     match std::fs::remove_dir_all(&dir) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(RedexError::io(e)),
+                        Err(e) => {
+                            // It stays after all, so it gets the barrier a
+                            // close promises. The deletion's error is the
+                            // one to report.
+                            if let Err(sync) = file.sync() {
+                                tracing::warn!(
+                                    channel = %name.as_str(),
+                                    error = %sync,
+                                    "redex: a file that could not be deleted \
+                                     could not be synced either"
+                                );
+                            }
+                            return Err(RedexError::io(e));
+                        }
                     }
                 }
                 occ.remove();
@@ -1275,6 +1290,40 @@ mod tests {
         // Idempotent on a second call (file already gone, dir gone).
         r.close_and_unlink_file(&name).unwrap();
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Deleting a file does not first make it durable; closing one does.
+    #[cfg(feature = "redex-disk")]
+    #[test]
+    fn a_deleted_file_is_not_synced_first() {
+        let base = std::env::temp_dir().join(format!(
+            "net-redex-nosync-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let r = Redex::new().with_persistent_dir(&base);
+        let open = |name: &ChannelName| {
+            let config = RedexFileConfig::default().with_persistent(true);
+            let file = r.open_file(name, config).unwrap();
+            file.append(&[7; 4096]).unwrap();
+            file
+        };
+        let (deleted, closed) = (cn("gone/deleted"), cn("gone/closed"));
+        let file = open(&deleted);
+        let before = file.sync_count();
+        r.close_and_unlink_file(&deleted).unwrap();
+        assert!(file.is_closed());
+        assert_eq!(file.sync_count(), before);
+        assert!(!super::super::disk::channel_dir(&base, &deleted).exists());
+
+        let file = open(&closed);
+        let before = file.sync_count().unwrap();
+        r.close_file(&closed).unwrap();
+        assert_eq!(file.sync_count(), Some(before + 1));
         let _ = std::fs::remove_dir_all(&base);
     }
 
