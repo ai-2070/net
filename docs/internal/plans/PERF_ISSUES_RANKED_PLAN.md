@@ -34,6 +34,7 @@ Newest last. The tables below keep the state as audited.
 | 24 | 2026-12-19 | Cached rows are shared. A hit copies nothing under the lock, and a row is copied only when the reader takes it | `a_hit_shares_the_stored_rows` |
 | 29 | 2026-12-19 | The queue listing reads the store once and labels each row by the map it came from | `a2a_caller_identity` checks a live and a retained row that share a key |
 | 30 | 2026-12-19 | At most 16,384 (source, destination) pairs are counted | `forwarded_pair_counts_are_bounded` |
+| 8 | 2026-12-19 | The heap segment is a list of immutable pieces and an active tail. An append never copies stored bytes, whoever holds a slice of them | `append_under_a_held_slice_extends_the_same_allocation`, `matches_a_flat_buffer_under_random_operations`, `eviction_releases_the_allocations_behind_it` |
 
 ## How to read the tables
 
