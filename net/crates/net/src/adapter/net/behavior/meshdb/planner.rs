@@ -41,7 +41,9 @@ use serde::{Deserialize, Serialize};
 
 use super::error::MeshError;
 use super::query::{AggregateFn, ChainRef, Expr, JoinKey, JoinKind, MeshQuery, QueryV1, SeqNum};
-use crate::adapter::net::behavior::fold::{capability_bridge, CapabilityFold, Fold};
+use crate::adapter::net::behavior::fold::{
+    capability_bridge, CapabilityFold, CapabilityIndexInner, Fold, FoldState,
+};
 use crate::adapter::net::behavior::predicate::PredicateWire;
 use crate::adapter::net::behavior::tag::{Tag, TaxonomyAxis};
 
@@ -934,41 +936,14 @@ where
     /// symmetric approach `children_of` already uses.
     fn parent_of(&self, child: u64) -> Option<u64> {
         let mut candidates: Vec<(u64, u64)> = Vec::new();
-        self.capability_fold.with_state(|state| {
-            let mut visited: std::collections::HashSet<u64> = std::collections::HashSet::new();
-            for entry in state.entries.values() {
-                let node_id = entry.node_id;
-                if !visited.insert(node_id) {
-                    continue;
-                }
-                // Walk every class entry for this publisher; union
-                // the tag set to match the legacy semantics where
-                // CapabilityIndex.get returned the full per-node
-                // CapabilitySet across all classes.
-                let mut hosts_child = false;
-                let mut fork_candidates: Vec<u64> = Vec::new();
-                if let Some(keys) = state.keys_for(node_id) {
-                    for key in keys {
-                        let Some(e) = state.entries.get(key) else {
-                            continue;
-                        };
-                        for tag in &e.payload.tags {
-                            if let Some(c) = parse_causal_origin_str(tag) {
-                                if c == child {
-                                    hosts_child = true;
-                                }
-                            }
-                            if let Some(p) = parse_fork_str(tag) {
-                                fork_candidates.push(p);
-                            }
-                        }
-                    }
-                }
-                if hosts_child {
-                    for parent in fork_candidates {
-                        candidates.push((parent, node_id));
-                    }
-                }
+        self.capability_fold.with_state_and_index(|state, index| {
+            let hosts = nodes_tagged(index, |tag| parse_causal_origin_str(tag) == Some(child));
+            for node_id in hosts {
+                // Union the tag set of every class entry, to match the
+                // legacy semantics where CapabilityIndex.get returned the
+                // full per-node CapabilitySet across all classes.
+                let parents = tags_of(state, node_id).filter_map(parse_fork_str);
+                candidates.extend(parents.map(|parent| (parent, node_id)));
             }
         });
         candidates.sort_unstable();
@@ -987,34 +962,15 @@ where
     /// deterministic across runs.
     fn children_of(&self, parent: u64) -> Vec<u64> {
         let mut out = Vec::new();
-        let publishers: Vec<u64> = self
-            .capability_fold
-            .with_state(|state| state.by_node.keys().copied().collect());
-        for node_id in publishers {
-            let tags = crate::adapter::net::behavior::fold::capability_tags_for(
-                self.capability_fold,
-                node_id,
-            );
-            let mut has_fork_to_parent = false;
-            let mut causal_candidates: Vec<u64> = Vec::new();
-            for tag in &tags {
-                if let Some(p) = parse_fork_str(tag) {
-                    if p == parent {
-                        has_fork_to_parent = true;
-                    }
-                } else if let Some(origin) = parse_causal_origin_str(tag) {
-                    causal_candidates.push(origin);
-                }
+        self.capability_fold.with_state_and_index(|state, index| {
+            let forks = nodes_tagged(index, |tag| parse_fork_str(tag) == Some(parent));
+            for node_id in forks {
+                let chain = tags_of(state, node_id)
+                    .filter_map(parse_causal_origin_str)
+                    .min();
+                out.extend(chain.filter(|&chain| chain != parent));
             }
-            if has_fork_to_parent {
-                causal_candidates.sort_unstable();
-                if let Some(&chain) = causal_candidates.first() {
-                    if chain != parent {
-                        out.push(chain);
-                    }
-                }
-            }
-        }
+        });
         out.sort_unstable();
         out.dedup();
         out
@@ -1110,39 +1066,37 @@ where
     /// locked-decision-#4 cache key).
     fn collect_coverage(&self, origin_hash: u64) -> Vec<HolderCoverage> {
         let hex = chain_hex(origin_hash);
-        let mut out: Vec<HolderCoverage> = Vec::new();
-        // Single batched walk under one `with_state` lock — the
-        // legacy CapabilityIndex shape returned `(node, tags)`
-        // pairs in one shot, so callers stay on a `1` lock budget
-        // instead of `1 + N` (publishers).
-        let per_node_tags =
-            crate::adapter::net::behavior::fold::capability_tags_for_all(self.capability_fold);
-        for (node_id, tags) in per_node_tags {
-            // Each node may advertise multiple `causal:`
-            // variants for the same chain (presence + tip +
-            // range during transitions). Pick the most
-            // specific one — range > tip > presence — so the
-            // planner gets the tightest claim. Tie-break on the
-            // claim itself so two Range or two Tip claims on
-            // the same node resolve deterministically — the
-            // cache key per locked decision #4 needs byte-
-            // stable plans.
-            let claim = tags
-                .iter()
-                .filter_map(|t| parse_causal_claim_str(t, &hex))
-                .max_by(|a, b| {
-                    specificity_rank(a)
-                        .cmp(&specificity_rank(b))
-                        .then_with(|| claim_cmp_key(a).cmp(&claim_cmp_key(b)))
-                });
-            if let Some(claim) = claim {
-                out.push(HolderCoverage {
-                    node_id,
-                    rtt: (self.rtt_lookup)(node_id),
-                    claim,
-                });
+        let prefix = format!("causal:{hex}");
+        // Each node may advertise multiple `causal:` variants for the same
+        // chain (presence + tip + range during transitions). Pick the most
+        // specific one — range > tip > presence — so the planner gets the
+        // tightest claim. Tie-break on the claim itself so two Range or two
+        // Tip claims on the same node resolve deterministically — the cache
+        // key per locked decision #4 needs byte-stable plans.
+        let rank = |claim: &CausalClaim| (specificity_rank(claim), claim_cmp_key(claim));
+        let mut claims: std::collections::HashMap<u64, CausalClaim> =
+            std::collections::HashMap::new();
+        self.capability_fold.with_state_and_index(|_, index| {
+            for (tag, nodes) in index.tags().filter(|(tag, _)| tag.starts_with(&prefix)) {
+                let Some(claim) = parse_causal_claim_str(tag, &hex) else {
+                    continue;
+                };
+                for node_id in nodes {
+                    let held = claims.entry(node_id).or_insert(claim);
+                    if rank(&claim) > rank(held) {
+                        *held = claim;
+                    }
+                }
             }
-        }
+        });
+        let mut out: Vec<HolderCoverage> = claims
+            .into_iter()
+            .map(|(node_id, claim)| HolderCoverage {
+                node_id,
+                rtt: (self.rtt_lookup)(node_id),
+                claim,
+            })
+            .collect();
         sort_by_proximity(&mut out);
         out
     }
@@ -1538,6 +1492,26 @@ fn parse_causal_origin(tag: &Tag) -> Option<u64> {
         return None;
     }
     parse_causal_body(body)
+}
+
+/// The nodes carrying a tag `wanted` accepts, each once, in node order.
+fn nodes_tagged(
+    index: &CapabilityIndexInner,
+    wanted: impl Fn(&str) -> bool,
+) -> std::collections::BTreeSet<u64> {
+    index
+        .tags()
+        .filter(|(tag, _)| wanted(tag))
+        .flat_map(|(_, nodes)| nodes)
+        .collect()
+}
+
+/// Every tag of every class entry `node_id` published.
+fn tags_of(state: &FoldState<CapabilityFold>, node_id: u64) -> impl Iterator<Item = &str> {
+    let keys = state.keys_for(node_id).into_iter().flatten();
+    keys.filter_map(|key| state.entries.get(key))
+        .flat_map(|entry| entry.payload.tags.iter())
+        .map(|tag| tag.as_str())
 }
 
 /// String-form of [`parse_causal_claim`] — accepts the

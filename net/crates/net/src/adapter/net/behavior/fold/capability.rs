@@ -762,6 +762,31 @@ fn tag_bucket_remove(map: &mut HashMap<TagStr, RoaringBitmap>, tag: &str, slot: 
     }
 }
 
+impl CapabilityIndexInner {
+    /// The nodes with an entry carrying `tag`, one per entry: a node with the
+    /// tag in two classes comes twice.
+    pub(crate) fn nodes_with_tag<'a>(&'a self, tag: &str) -> impl Iterator<Item = NodeId> + 'a {
+        let bits = self.by_tag.get(tag);
+        bits.into_iter().flat_map(|bits| self.nodes_of(bits))
+    }
+
+    /// Every distinct published tag, with the nodes carrying it as
+    /// [`Self::nodes_with_tag`] gives them. For a question about a family of
+    /// tags (`causal:…`): one look at each distinct tag, not at every tag of
+    /// every publisher.
+    pub(crate) fn tags(&self) -> impl Iterator<Item = (&str, impl Iterator<Item = NodeId> + '_)> {
+        self.by_tag
+            .iter()
+            .map(|(tag, bits)| (tag.as_str(), self.nodes_of(bits)))
+    }
+
+    fn nodes_of<'a>(&'a self, bits: &'a RoaringBitmap) -> impl Iterator<Item = NodeId> + 'a {
+        bits.iter()
+            .filter_map(|slot| self.slots.key(slot))
+            .map(|(_, node)| node)
+    }
+}
+
 impl FoldIndex<CapabilityFold> for CapabilityIndexInner {
     fn on_insert(&mut self, key: &(u64, NodeId), payload: &CapabilityMembership) {
         // `admit` refused the Insert if no slot was available, and a
