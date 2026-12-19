@@ -58,6 +58,7 @@ Newest last. The tables below keep the state as audited.
 | 31, datagrams | 2026-12-19 | A data packet is offered first to the session that last claimed its source address, and to the others only if that one refuses it. STUN still asks every session, since a check for a new session can come from an address an old one claims. The per-turn scan of every session is unchanged | `a_known_address_asks_only_the_session_that_claimed_it`, `remembered_addresses_are_bounded`. Not timed |
 | 38 | 2026-12-20 | Sending a response looks for its large-response header by walking the header names instead of decoding the whole response, and inserts the route in place when the frame has room and no other holder | `response_names_header_agrees_with_the_decoder`, `inserting_a_route_in_place_or_by_copy_gives_the_same_frame`. Not re-measured |
 | 39 | 2026-12-20 | Every serve path, not only the unary one, remembers the reply channel of each caller, in the same bounded cache. Response frames are allocated once, at their final size | `reply_channels_are_remembered_per_caller`. Not re-measured |
+| 40 | 2026-12-20 | A service call finds its providers, applies its selectors and asks whether it may execute in one read of the capability fold, without searching each provider's tags again | `service_candidates_agrees_with_the_separate_reads`. Not timed |
 
 ## How to read the tables
 

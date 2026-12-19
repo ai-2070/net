@@ -8497,8 +8497,28 @@ impl MeshNode {
         service: &str,
         request_headers: &[(String, Vec<u8>)],
     ) -> Result<Vec<u64>, RpcError> {
-        let mut candidates = self.find_service_nodes(service);
-        if candidates.is_empty() {
+        let candidates = self.service_candidates(service, request_headers, None)?;
+        Ok(candidates.into_iter().map(|(node, _)| node).collect())
+    }
+
+    /// [`Self::service_nodes_for_call`], each node with whether its
+    /// announcement lets `caller` execute the service, read together.
+    fn service_candidates(
+        &self,
+        service: &str,
+        request_headers: &[(String, Vec<u8>)],
+        caller: Option<u64>,
+    ) -> Result<Vec<(u64, bool)>, RpcError> {
+        // A call that names no selector is narrowed by none.
+        let selectors = ServiceSelector::from_headers(request_headers);
+        let selector_tags: Vec<String> = selectors.iter().map(|s| s.tag(service)).collect();
+        let found = crate::adapter::net::behavior::fold::capability_bridge::service_candidates(
+            self.capability_fold(),
+            &format!("nrpc:{service}"),
+            &selector_tags,
+            caller,
+        );
+        if found.serving == 0 {
             return Err(RpcError::NoRoute {
                 target: 0,
                 reason: format!(
@@ -8507,26 +8527,19 @@ impl MeshNode {
                 ),
             });
         }
-        // A call that names no selector skips this and is routed exactly
-        // as before.
-        let selectors = ServiceSelector::from_headers(request_headers);
-        if !selectors.is_empty() {
-            let serving = candidates.len();
-            let matching = self.find_service_nodes_matching(service, &selectors);
-            candidates.retain(|node_id| matching.contains(node_id));
-            if candidates.is_empty() {
-                let wanted: Vec<String> = selectors.iter().map(ToString::to_string).collect();
-                return Err(RpcError::NoRoute {
-                    target: 0,
-                    reason: format!(
-                        "{SELECTOR_MISMATCH_REASON}: {serving} node(s) advertise \
-                         `nrpc:{service}`, none with {}",
-                        wanted.join(" and "),
-                    ),
-                });
-            }
+        if found.nodes.is_empty() {
+            let wanted: Vec<String> = selectors.iter().map(ToString::to_string).collect();
+            return Err(RpcError::NoRoute {
+                target: 0,
+                reason: format!(
+                    "{SELECTOR_MISMATCH_REASON}: {} node(s) advertise \
+                     `nrpc:{service}`, none with {}",
+                    found.serving,
+                    wanted.join(" and "),
+                ),
+            });
         }
-        Ok(candidates)
+        Ok(found.nodes)
     }
 
     /// The candidate set every service-name call routes over (S2a): the
@@ -8542,7 +8555,9 @@ impl MeshNode {
         service: &str,
         opts: &CallOptions,
     ) -> Result<Vec<u64>, RpcError> {
-        let mut candidates = self.service_nodes_for_call(service, &opts.request_headers)?;
+        // A protected call is not judged by the announcement (see below).
+        let caller = opts.org_proof_intent.is_none().then(|| self.node_id());
+        let mut candidates = self.service_candidates(service, &opts.request_headers, caller)?;
 
         // Health filtering. Skip candidates the proximity graph
         // marks unhealthy (`!is_available()`). Candidates with no
@@ -8559,12 +8574,12 @@ impl MeshNode {
         // the smallest id instead of measured latency).
         if opts.filter_unhealthy {
             let proximity = self.proximity_graph();
-            candidates.retain(
-                |node_id| match proximity.get_node(&Self::proximity_key(*node_id)) {
+            candidates.retain(|(node_id, _)| {
+                match proximity.get_node(&Self::proximity_key(*node_id)) {
                     Some(node) => node.is_available(),
                     None => true, // no proximity data → keep
-                },
-            );
+                }
+            });
             if candidates.is_empty() {
                 return Err(RpcError::NoRoute {
                     target: 0,
@@ -8576,13 +8591,9 @@ impl MeshNode {
             }
         }
 
-        // Sort once so consistent-hash policies (Sticky) produce
-        // a stable ordering across calls regardless of how the
-        // capability index returned the candidates, and so the
-        // LowestLatency-with-no-proximity-data fallback is
-        // deterministic. Cheap — the candidate set is typically
-        // small.
-        candidates.sort_unstable();
+        // In id order, which `service_candidates` promises: consistent-hash
+        // policies (Sticky) and the LowestLatency fallback need an order
+        // that does not change from call to call.
 
         // OA-2 authority split (Kyra #47 final): the caller's authorization for a
         // PROTECTED call is the org proof the PROVIDER's live admission gate
@@ -8619,17 +8630,8 @@ impl MeshNode {
                 });
             }
         } else {
-            let tag = format!("nrpc:{service}");
-            use crate::adapter::net::behavior::fold::capability_bridge;
-            let self_id = self.node_id();
-            let any_candidate = candidates[0];
-            let fold = self.capability_fold();
-            // PERF_AUDIT §4.2 — batch the per-candidate gate so the fold read
-            // lock is taken once and the caller's subnet + groups are parsed
-            // once, not N times.
-            let verdicts = capability_bridge::may_execute_batch(fold, &candidates, &tag, self_id);
-            let mut iter = verdicts.into_iter();
-            candidates.retain(|_| iter.next().unwrap_or(false));
+            let any_candidate = candidates[0].0;
+            candidates.retain(|(_, admitted)| *admitted);
             if candidates.is_empty() {
                 return Err(RpcError::CapabilityDenied {
                     // No authorized target; surface one of the originally-
@@ -8641,7 +8643,7 @@ impl MeshNode {
             }
         }
 
-        Ok(candidates)
+        Ok(candidates.into_iter().map(|(node, _)| node).collect())
     }
 
     /// Capability-routed server-streaming call. Same routing as
