@@ -464,24 +464,32 @@ impl PartKey {
 /// Verified parts, bounded, oldest out.
 #[derive(Debug, Default)]
 struct Dedup {
-    seen: HashMap<PartKey, u64>,
+    /// By origin, so a failed peer's parts are forgotten without walking
+    /// everyone's.
+    seen: HashMap<u64, HashMap<PartKey, u64>>,
     order: VecDeque<(PartKey, u64)>,
     next: u64,
 }
 
 impl Dedup {
     fn contains(&self, key: &PartKey) -> bool {
-        self.seen.contains_key(key)
+        self.seen
+            .get(&key.origin)
+            .is_some_and(|parts| parts.contains_key(key))
     }
 
     fn insert(&mut self, key: PartKey) {
         self.next += 1;
-        self.seen.insert(key, self.next);
+        self.seen
+            .entry(key.origin)
+            .or_default()
+            .insert(key, self.next);
         self.order.push_back((key, self.next));
         while self.order.len() > PART_DEDUP_CAPACITY {
             if let Some((old, seq)) = self.order.pop_front() {
-                if self.seen.get(&old) == Some(&seq) {
-                    self.seen.remove(&old);
+                let newest = self.seen.get(&old.origin).and_then(|p| p.get(&old));
+                if newest == Some(&seq) {
+                    self.forget(&old);
                 }
             }
         }
@@ -491,13 +499,18 @@ impl Dedup {
     /// dropped as a duplicate (the receiver marks a part missing again
     /// when the partial entry it fed expires).
     fn forget(&mut self, key: &PartKey) {
-        self.seen.remove(key);
+        if let Some(parts) = self.seen.get_mut(&key.origin) {
+            parts.remove(key);
+            if parts.is_empty() {
+                self.seen.remove(&key.origin);
+            }
+        }
     }
 
     /// Forget every part of `origin`, so its next copies verify again (and
     /// a direct one pins again) instead of dropping as duplicates.
     fn forget_origin(&mut self, origin: u64) {
-        self.seen.retain(|key, _| key.origin != origin);
+        self.seen.remove(&origin);
     }
 }
 
@@ -1801,6 +1814,15 @@ impl CapabilityParts {
             inner
                 .parts_origins
                 .retain(|_, expiry| u64::from(*expiry) > now_secs);
+            // An origin that departed leaves these two as well: it is bound
+            // again by its next direct part, and has nothing to revive.
+            let (held, store) = (&inner.parts_origins, &inner.store);
+            inner
+                .direct_origins
+                .retain(|origin| held.contains_key(origin) || store.is_complete(*origin).is_some());
+            inner
+                .awaiting_revival
+                .retain(|origin| store.entry_count(*origin) > 0);
         }
         let mono = now.mono_ms;
         inner
