@@ -1210,10 +1210,11 @@ impl DeckClient {
     {
         // Check the current snapshot first — many "wait for
         // state X" calls land on a state that's already true.
-        let snap = self.snapshot_reader.read();
+        let snap = self.snapshot_reader.shared();
         if predicate(&snap) {
-            return snap;
+            return (*snap).clone();
         }
+        drop(snap);
         let ceiling = self
             .config
             .snapshot_poll_interval
@@ -1231,9 +1232,9 @@ impl DeckClient {
                 _ = change_rx.changed() => {}
                 _ = tokio::time::sleep(ceiling) => {}
             }
-            let snap = self.snapshot_reader.read();
+            let snap = self.snapshot_reader.shared();
             if predicate(&snap) {
-                return snap;
+                return (*snap).clone();
             }
         }
     }
@@ -1640,7 +1641,7 @@ impl<'a> IceProposal<'a> {
                 "this DeckClient could not draw its provenance key",
             ));
         }
-        let snap = self.client.snapshot_reader.read();
+        let snap = self.client.snapshot_reader.shared();
         let blast = simulate_ice_proposal(&snap, &self.action);
         Ok(SimulatedIceProposal {
             client: self.client,
@@ -1954,7 +1955,7 @@ impl<'a> AuditQuery<'a> {
     /// returns the matching entries newest-first. Cheap — one
     /// snapshot read + a single iterator pass.
     pub fn collect(self) -> Vec<super::meshos::AdminAuditRecord> {
-        let snap = self.client.snapshot_reader.read();
+        let snap = self.client.snapshot_reader.shared();
         let mut matched: Vec<super::meshos::AdminAuditRecord> = snap
             .admin_audit
             .iter()
@@ -2102,19 +2103,19 @@ impl Stream for AuditStream {
         // Wait for the next poll tick.
         match self.interval.poll_tick(cx) {
             Poll::Ready(_) => {
-                let snap = self.reader.read();
+                let snap = self.reader.shared();
                 let last_seq = self.last_seq;
                 // Ring order is oldest-first; iterate forward.
                 let mut max_seq = last_seq;
-                for record in snap.admin_audit.iter().cloned() {
+                for record in snap.admin_audit.iter() {
                     if record.seq <= last_seq {
                         continue;
                     }
                     if record.seq > max_seq {
                         max_seq = record.seq;
                     }
-                    if self.filter.matches(&record) {
-                        self.queued.push_back(record);
+                    if self.filter.matches(record) {
+                        self.queued.push_back(record.clone());
                     }
                 }
                 self.last_seq = max_seq;
@@ -2246,18 +2247,18 @@ impl Stream for LogStream {
         }
         match self.interval.poll_tick(cx) {
             Poll::Ready(_) => {
-                let snap = self.reader.read();
+                let snap = self.reader.shared();
                 let last_seq = self.last_seq;
                 let mut max_seq = last_seq;
-                for record in snap.log_ring.iter().cloned() {
+                for record in snap.log_ring.iter() {
                     if record.seq <= last_seq {
                         continue;
                     }
                     if record.seq > max_seq {
                         max_seq = record.seq;
                     }
-                    if self.filter.matches(&record) {
-                        self.queued.push_back(record);
+                    if self.filter.matches(record) {
+                        self.queued.push_back(record.clone());
                     }
                 }
                 self.last_seq = max_seq;
@@ -2315,17 +2316,17 @@ impl Stream for FailureStream {
         }
         match self.interval.poll_tick(cx) {
             Poll::Ready(_) => {
-                let snap = self.reader.read();
+                let snap = self.reader.shared();
                 let last_seq = self.last_seq;
                 let mut max_seq = last_seq;
-                for record in snap.recent_failures.iter().cloned() {
+                for record in &snap.recent_failures {
                     if record.seq <= last_seq {
                         continue;
                     }
                     if record.seq > max_seq {
                         max_seq = record.seq;
                     }
-                    self.queued.push_back(record);
+                    self.queued.push_back(record.clone());
                 }
                 self.last_seq = max_seq;
                 if let Some(record) = self.queued.pop_front() {
@@ -2510,7 +2511,7 @@ impl Stream for StatusSummaryStream {
             if !changed && !ticked {
                 return Poll::Pending;
             }
-            let summary = build_status_summary(&this.reader.read());
+            let summary = build_status_summary(&this.reader.shared());
             let should_emit = match &this.last_emitted {
                 None => true,
                 Some(prev) => prev != &summary,
