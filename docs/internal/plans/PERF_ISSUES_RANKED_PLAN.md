@@ -62,6 +62,7 @@ Newest last. The tables below keep the state as audited.
 | 44 | 2026-12-20 | Text with no run of 16 digits goes to `JSON.parse`; the rest to a parser that works on character codes and slices. A 60 KiB snapshot: 0.89 → 0.52 ms with 64-bit ids, 0.84 → 0.18 ms without. `JSON.parse`, which rounds the ids, takes 0.17 ms | `json_lossless.test.ts` compares both paths with `JSON.parse` on what they accept and refuse |
 | 45, regex | 2026-12-20 | The expression that protects 64-bit ids is built once, not per event: 1.92 → 1.40 µs for a 1 KiB event. Payloads are still base64 | The existing `browser-ts` tests |
 | 46 | 2026-12-20 | The leaf decrypts an inbound packet in the buffer it arrived in, instead of copying it to parse and again to decrypt. A packet that may belong to another session is still copied | `an_owned_packet_is_opened_without_copying_it`. Not timed |
+| 47 | 2026-12-20 | A newly dialed peer adds one line to the peer store; a moved or released one still rewrites it. Writers no longer share the temporary file | `a_new_peer_is_appended_and_every_other_change_rewrites`, `concurrent_dials_are_all_recorded` |
 
 ## How to read the tables
 
