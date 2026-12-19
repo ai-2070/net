@@ -367,21 +367,22 @@ impl<R: ChainReader + 'static> MeshQueryExecutor for LocalMeshQueryExecutor<R> {
                     .filter(|c| c.is_fresh_for(options.cache_policy))
                 {
                     let handle = QueryHandle::new(self.allocate_id());
-                    let rows = stream_from_vec(cached.rows, handle.clone());
+                    let rows = stream_from_shared(cached.rows, handle.clone());
                     return Ok(RunningQuery { handle, rows });
                 }
                 // Miss: execute + write back.
-                let rows = collect_operator_rows(&plan.root, self.reader.as_ref(), &self.budget())?;
+                let rows: Arc<[ResultRow]> =
+                    collect_operator_rows(&plan.root, self.reader.as_ref(), &self.budget())?.into();
                 cache.insert(
                     key,
                     super::cache::CachedResult::new(
-                        rows.clone(),
+                        Arc::clone(&rows),
                         std::time::Instant::now(),
                         options.cache_policy,
                     ),
                 );
                 let handle = QueryHandle::new(self.allocate_id());
-                let stream = stream_from_vec(rows, handle.clone());
+                let stream = stream_from_shared(rows, handle.clone());
                 return Ok(RunningQuery {
                     handle,
                     rows: stream,
@@ -1743,6 +1744,19 @@ fn sort_merge_join(
 /// honours the cancellation flag: each yielded row checks the
 /// handle's cancel bit and short-circuits with
 /// [`MeshError::QueryCancelled`] if it has been flipped.
+/// Stream a cached result. Each row is copied as it is yielded, so a consumer
+/// that stops early, or cancels, pays only for what it read.
+pub(super) fn stream_from_shared(rows: Arc<[ResultRow]>, handle: QueryHandle) -> ResultStream {
+    let stream = futures::stream::iter(0..rows.len()).map(move |idx| {
+        if handle.is_cancelled() {
+            Err(MeshError::QueryCancelled)
+        } else {
+            Ok(rows[idx].clone())
+        }
+    });
+    Box::pin(stream)
+}
+
 fn stream_from_vec(rows: Vec<ResultRow>, handle: QueryHandle) -> ResultStream {
     let iter = rows.into_iter();
     let stream = futures::stream::iter(iter).map(move |row| {
