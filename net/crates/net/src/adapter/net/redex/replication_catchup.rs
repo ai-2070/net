@@ -510,8 +510,8 @@ fn check_or_adopt_prefix(
 /// be advertised at once. Advertising a tail that is only buffered would let
 /// the leader relax retention past events a crash then loses here, and the
 /// rejoin could not be served. The replication runtime applies many chunks
-/// between heartbeats and syncs once for all of them instead; see
-/// [`append_sync_response_async`].
+/// between heartbeats and syncs once for all of them instead
+/// (`append_sync_response_async`).
 ///
 /// A no-op sync for heap-only files. It runs whatever the file's
 /// `FsyncPolicy`: the policy governs the background sync, not this barrier.
