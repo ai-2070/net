@@ -423,39 +423,25 @@ pub fn handle_sync_request(
     })
 }
 
-/// Async wrapper around [`apply_sync_response`] that offloads the
-/// blocking body (`append_batch` writes + `file.sync()` fsync, both
-/// of which block the calling task for ms-class durations on disk-
-/// backed channels) to the tokio blocking pool.
+/// Append one response's events off the async runtime, **without** making them
+/// durable. Returns the new tail, which the caller must not advertise for a
+/// disk-backed file until a [`RedexFile::sync`] that started after this
+/// returned has succeeded.
 ///
-/// **PERF_AUDIT §5.5** — the replication runtime's per-channel
-/// `select!` loop calls this on every accepted `SyncResponse`. Pre-
-/// fix the sync `apply_sync_response` ran inline on that task,
-/// pinning a tokio worker thread for the duration of every fsync —
-/// starving every OTHER task scheduled on that worker (other
-/// channels' loops, timers) and degrading runtime scheduler health.
-/// The per-channel loop itself still awaits this wrapper inline —
-/// deliberately, so the advertised tail only advances after the
-/// fsync completes and a subsequent chunk can never be processed
-/// while a prior apply is in flight. The win is confined to the
-/// runtime: blocking work moves to the blocking pool, worker
-/// threads stay available.
-///
-/// `RedexFile` is internally `Arc<RedexFileInner>` so `clone()` is
-/// a refcount bump; `SyncResponse` clones the `Vec<SyncEvent>` once
-/// (each event's `payload: Bytes` is itself a refcount bump after
-/// PERF_AUDIT §5.2 / §5.4). The cloning cost is dominated by the
-/// fsync the wrapper exists to offload.
-pub async fn apply_sync_response_async(
+/// The append can block on disk I/O, so it runs on the blocking pool and the
+/// per-channel loop stays responsive to heartbeats and other messages. The
+/// clone is cheap: `RedexFile` is an `Arc`, and each event's payload is a
+/// refcount bump.
+pub async fn append_sync_response_async(
     file: RedexFile,
     response: SyncResponse,
     expected_channel: ChannelId,
 ) -> Result<u64, ApplyError> {
-    tokio::task::spawn_blocking(move || apply_sync_response(&file, &response, expected_channel))
+    tokio::task::spawn_blocking(move || append_sync_response(&file, &response, expected_channel))
         .await
         .unwrap_or_else(|join_err| {
             Err(ApplyError::AppendFailed(format!(
-                "apply_sync_response_async: spawn_blocking panicked: {join_err}"
+                "append_sync_response_async: spawn_blocking panicked: {join_err}"
             )))
         })
 }
@@ -519,7 +505,36 @@ fn check_or_adopt_prefix(
 ///
 /// On success, applies via [`RedexFile::append_batch`] and returns
 /// the new `next_seq`.
+///
+/// The new tail is durable on return: an fsync follows the append, so it may
+/// be advertised at once. Advertising a tail that is only buffered would let
+/// the leader relax retention past events a crash then loses here, and the
+/// rejoin could not be served. The replication runtime applies many chunks
+/// between heartbeats and syncs once for all of them instead; see
+/// [`append_sync_response_async`].
+///
+/// A no-op sync for heap-only files. It runs whatever the file's
+/// `FsyncPolicy`: the policy governs the background sync, not this barrier.
 pub fn apply_sync_response(
+    file: &RedexFile,
+    response: &SyncResponse,
+    expected_channel: ChannelId,
+) -> Result<u64, ApplyError> {
+    let new_tail = append_sync_response(file, response, expected_channel)?;
+    #[cfg(feature = "redex-disk")]
+    if !response.events.is_empty() {
+        file.sync().map_err(|e| ApplyError::SyncFailed {
+            durable_next: response.first_seq,
+            detail: format!("{e:?}"),
+        })?;
+    }
+    Ok(new_tail)
+}
+
+/// [`apply_sync_response`] without the durability barrier: the events are in
+/// the file and readable, and the caller must sync before it advertises the
+/// returned tail.
+fn append_sync_response(
     file: &RedexFile,
     response: &SyncResponse,
     expected_channel: ChannelId,
@@ -629,30 +644,6 @@ pub fn apply_sync_response(
             },
             other => ApplyError::AppendFailed(format!("{other:?}")),
         })?;
-    // Force a disk sync before returning the new tail so the
-    // replica's next heartbeat advertises a durable seq. Without
-    // this, the runtime broadcasts `tail_seq = post-append` while
-    // the underlying file is still buffered; a crash before the
-    // background `FsyncPolicy::Interval`/`EveryN` fires leaves the
-    // replica returning with a lower tail. The leader, having
-    // already relaxed retention based on the advertised tail,
-    // can't re-supply the gap and the replica hits
-    // `GapBeforeChunk{divergence_suspected}` on rejoin — `skip_to`
-    // then silently overwrites the gap.
-    //
-    // `RedexFile::sync()` is a no-op for heap-only files (no disk
-    // segment) and for the `FsyncPolicy::Never` policy, so the
-    // perf cost is paid only on disk-backed channels that already
-    // opted into durability. The runtime task blocks on this
-    // fsync, which is acceptable: the alternative is the silent
-    // divergence path above.
-    #[cfg(feature = "redex-disk")]
-    {
-        file.sync().map_err(|e| ApplyError::SyncFailed {
-            durable_next: response.first_seq,
-            detail: format!("{e:?}"),
-        })?;
-    }
     // Compute the new tail from the snapshot we already took
     // rather than re-locking via `file.next_seq()`. Pre-fix
     // [perf #72 in `docs/internal/performance/net-perf-analysis.md`] this
@@ -1729,17 +1720,17 @@ mod tests {
     }
 
     // ────────────────────────────────────────────────────────────────
-    // apply_sync_response_async — PERF_AUDIT §5.5
+    // append_sync_response_async — PERF_AUDIT §5.5
     // ────────────────────────────────────────────────────────────────
 
     /// PERF_AUDIT §5.5 — ordering contract of the spawn_blocking
-    /// offload: when `apply_sync_response_async` resolves `Ok`, the
+    /// offload: when `append_sync_response_async` resolves `Ok`, the
     /// apply (append_batch + sync) has COMPLETED — the returned tail
     /// is immediately readable from the file. The runtime advances
     /// the advertised tail (`record_tail_seq`) only after this await
     /// resolves, so "durable before advertise" is preserved.
     #[tokio::test]
-    async fn apply_sync_response_async_resolves_only_after_apply_is_visible() {
+    async fn append_sync_response_async_resolves_only_after_apply_is_visible() {
         let replica = build_file("redex/async_apply");
         let cid = channel_id_for("redex/async_apply");
         let response = SyncResponse {
@@ -1760,7 +1751,7 @@ mod tests {
             prev_digest: None,
         };
 
-        let new_tail = apply_sync_response_async(replica.clone(), response, cid)
+        let new_tail = append_sync_response_async(replica.clone(), response, cid)
             .await
             .unwrap();
         assert_eq!(new_tail, 2);
@@ -1778,7 +1769,7 @@ mod tests {
     /// dropped). A channel mismatch surfaces as the same
     /// `ApplyError` the sync form returns, and nothing is applied.
     #[tokio::test]
-    async fn apply_sync_response_async_propagates_apply_errors() {
+    async fn append_sync_response_async_propagates_apply_errors() {
         let replica = build_file("redex/async_apply_err");
         let expected = channel_id_for("redex/async_apply_err");
         let wrong = channel_id_for("redex/async_apply_err_other");
@@ -1794,7 +1785,7 @@ mod tests {
             prev_digest: None,
         };
 
-        let err = apply_sync_response_async(replica.clone(), response, expected)
+        let err = append_sync_response_async(replica.clone(), response, expected)
             .await
             .expect_err("channel mismatch must propagate");
         assert!(matches!(err, ApplyError::ChannelMismatch { .. }));

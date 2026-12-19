@@ -1857,6 +1857,19 @@ impl RedexFile {
         Ok(())
     }
 
+    /// Whether appends also land in a disk segment, so that
+    /// [`Self::sync`] has something to make durable.
+    pub(super) fn is_disk_backed(&self) -> bool {
+        #[cfg(feature = "redex-disk")]
+        {
+            self.disk().is_some()
+        }
+        #[cfg(not(feature = "redex-disk"))]
+        {
+            false
+        }
+    }
+
     /// Fsync the disk segment (no-op for heap-only files).
     #[cfg(feature = "redex-disk")]
     pub fn sync(&self) -> Result<(), RedexError> {

@@ -53,7 +53,7 @@ use super::replication::{
 };
 use super::replication_budget::BandwidthBudget;
 use super::replication_catchup::{
-    apply_sync_response_async, handle_sync_request, SyncRequestOutcome,
+    append_sync_response_async, handle_sync_request, SyncRequestOutcome,
 };
 use super::replication_coordinator::{ChannelIdentity, CoordinatorError, ReplicationCoordinator};
 use super::replication_heartbeat::HeartbeatTracker;
@@ -697,12 +697,13 @@ struct RuntimeState {
     /// Present when a [`RuntimeInputs::replica_resolver`] drives the
     /// replica set; `None` keeps `inputs.replica_set`.
     placement: Option<PlacementState>,
-    /// The highest tail known durable after a failed sync, or
-    /// `NO_DURABLE_FLOOR` when nothing is pending (BUG_AUDIT_2026_11_14
-    /// REPL-08). An apply can append and then fail its sync: the file's
-    /// `next_seq` (what `tail_provider` reads) has moved, but those
-    /// events are not on disk. Until a sync succeeds, the advertised
-    /// tail is clamped here, and every tick retries the sync.
+    /// The highest tail known durable, or `NO_DURABLE_FLOOR` when
+    /// everything appended is (BUG_AUDIT_2026_11_14 REPL-08). An applied
+    /// chunk moves the file's `next_seq` (what `tail_provider` reads)
+    /// before it is on disk, so it lowers this to where the chunk began.
+    /// The next tick syncs once for every chunk since the last, before it
+    /// advertises anything; until a sync succeeds, the advertised tail is
+    /// clamped here, and every tick retries.
     durable_floor: Arc<AtomicU64>,
     /// REPL-07: the leader this replica last had its log checked
     /// against, with the coordinator's transition count at the time.
@@ -712,14 +713,17 @@ struct RuntimeState {
     verified: Arc<Mutex<Option<(NodeId, u64)>>>,
 }
 
-/// [`RuntimeState::durable_floor`]'s "no failed sync pending".
+/// [`RuntimeState::durable_floor`]'s "nothing waits for a sync".
 const NO_DURABLE_FLOOR: u64 = u64::MAX;
 
-/// Retry a failed durability barrier (REPL-08). Returns the floor the
-/// advertised tail must not exceed, or `None` when everything appended
-/// is durable. The fsync runs on the blocking pool, as the apply path's
-/// does, so a slow or failing disk does not stall this channel's loop.
-async fn durable_floor(file: &RedexFile, floor: &AtomicU64) -> Option<u64> {
+/// Make everything applied so far durable, if anything waits for it (REPL-08).
+/// Returns the floor the advertised tail must not exceed and why, or `None`
+/// when everything appended is durable. The fsync runs on the blocking pool,
+/// so a slow or failing disk does not stall this channel's loop.
+///
+/// Called by the tick, from the same task that applies chunks, so nothing is
+/// appended between the sync and clearing the floor.
+async fn durable_floor(file: &RedexFile, floor: &AtomicU64) -> Option<(u64, String)> {
     let pending = floor.load(AtomicOrdering::Acquire);
     if pending == NO_DURABLE_FLOOR {
         return None;
@@ -734,15 +738,57 @@ async fn durable_floor(file: &RedexFile, floor: &AtomicU64) -> Option<u64> {
             tracing::warn!(
                 durable_through = pending,
                 error = ?e,
-                "replication: durable sync still failing; advertising the durable tail only"
+                "replication: durable sync failing; advertising the durable tail only"
             );
-            return Some(pending);
+            return Some((pending, format!("{e:?}")));
         }
     }
     #[cfg(not(feature = "redex-disk"))]
     let _ = file;
     floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
     None
+}
+
+/// Account for an applied response. `appended_from` is where its events began,
+/// `None` when it carried none. The new tail may be advertised once it is
+/// durable: for a disk-backed file that is after the next tick's sync, and a
+/// heap-only file has nothing to wait for.
+fn note_applied(
+    inputs: &RuntimeInputs,
+    coordinator: &ReplicationCoordinator,
+    floor: &AtomicU64,
+    appended_from: Option<u64>,
+    new_tail: u64,
+) {
+    if inputs.file.is_disk_backed() {
+        if let Some(first_seq) = appended_from {
+            floor.fetch_min(first_seq, AtomicOrdering::AcqRel);
+        }
+        if floor.load(AtomicOrdering::Acquire) != NO_DURABLE_FLOOR {
+            return;
+        }
+    }
+    coordinator.record_tail_seq(new_tail);
+}
+
+/// Apply the disk-pressure policy to a failed append or sync. Under
+/// `Withdraw` the node left its role; with dynamic placement it must also
+/// leave the candidate pool, or the next tick re-selects it and the peers'
+/// re-selection never happens. Only on an actual withdraw: `EvictOldest`, or
+/// a role that was already Idle, must not opt the node out.
+async fn react_to_disk_failure(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    state: &RuntimeState,
+    detail: &str,
+    from: NodeId,
+) {
+    if handle_disk_pressure(coordinator, &inputs.file, detail, from).await {
+        if let (Some(p), Some(resolver)) = (&state.placement, &inputs.replica_resolver) {
+            p.withdrawn.store(true, AtomicOrdering::Release);
+            resolver.withdraw_candidate().await;
+        }
+    }
 }
 
 /// The resolver-driven half of the runtime state.
@@ -1215,7 +1261,17 @@ async fn on_tick(
     // REPL-08: what is on disk bounds what is advertised. The raw tail
     // still drives catch-up below (the events are in the file), so the
     // replica never re-requests what it holds.
-    let floor = durable_floor(&inputs.file, floor).await;
+    let floor = match durable_floor(&inputs.file, floor).await {
+        None => None,
+        Some((durable, detail)) => {
+            // A sync failure is disk trouble, so the pressure policy applies,
+            // as it does to a failed append.
+            let leader = tracker.lock().believed_leader();
+            let leader = leader.unwrap_or(inputs.self_node_id);
+            react_to_disk_failure(inputs, coordinator, state, &detail, leader).await;
+            Some(durable)
+        }
+    };
     // Bump the coordinator's cached tail at every tick so the next
     // transition's announce_chain advertises the real tip. The
     // CAS-monotonic guard inside record_tail_seq drops the write if
@@ -1853,7 +1909,7 @@ async fn on_inbound(
             // loop stays responsive to heartbeats / other inbound
             // messages while the apply lands.
             let apply_outcome =
-                apply_sync_response_async(inputs.file.clone(), msg.clone(), inputs.channel_id)
+                append_sync_response_async(inputs.file.clone(), msg.clone(), inputs.channel_id)
                     .await;
             match apply_outcome {
                 Ok(new_tail) => {
@@ -1862,21 +1918,22 @@ async fn on_inbound(
                     // the apply checked the leader's: no verifying request
                     // is needed until the role or leader changes.
                     *verified.lock() = Some((from, coordinator.transition_count()));
-                    // The apply's sync covered everything appended
-                    // before it, a failed one included (REPL-08). Only a
-                    // chunk with events syncs: an empty one returns
-                    // without touching the disk, so it clears nothing.
-                    if !msg.events.is_empty() {
-                        floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
-                    }
                     // Record the post-apply tail on the coordinator
                     // so capability-tag advertisements ride
                     // `tip_seq=new_tail` instead of the dead-default
                     // 0. find_chain_holders picks the freshest
                     // holder by tip_seq during failover; pre-fix
                     // every Leader/Replica advertised tip_seq=0
-                    // and lex-smallest holder won selection.
-                    coordinator.record_tail_seq(new_tail);
+                    // and lex-smallest holder won selection. Once it is
+                    // durable, that is (REPL-08).
+                    let appended = !msg.events.is_empty();
+                    note_applied(
+                        inputs,
+                        coordinator,
+                        floor,
+                        appended.then_some(msg.first_seq),
+                        new_tail,
+                    );
                     // R-28 catchup-backoff accounting. If the
                     // response advanced our tail, the leader is
                     // making progress — clear any backoff state so
@@ -1937,48 +1994,13 @@ async fn on_inbound(
                             .await;
                     }
                 }
-                Err(super::replication_catchup::ApplyError::SyncFailed {
-                    durable_next,
-                    detail,
-                }) => {
-                    // Appended, not durable (REPL-08): hold the
-                    // advertised tail at what is on disk, and let the
-                    // tick retry the sync. A sync failure is disk
-                    // trouble, so the pressure policy applies too.
-                    floor.fetch_min(durable_next, AtomicOrdering::AcqRel);
-                    let withdrew =
-                        handle_disk_pressure(coordinator, &inputs.file, &detail, from).await;
-                    if withdrew {
-                        if let (Some(p), Some(resolver)) =
-                            (&state.placement, &inputs.replica_resolver)
-                        {
-                            p.withdrawn.store(true, AtomicOrdering::Release);
-                            resolver.withdraw_candidate().await;
-                        }
-                    }
-                }
                 Err(super::replication_catchup::ApplyError::AppendFailed(detail)) => {
                     // Disk-pressure surface — per plan §7, the
                     // local file rejected the append (heap segment
                     // at the 3 GB hard cap, or a disk write fail
                     // on the persistent tier). Consult the
                     // configured `UnderCapacity` policy and react.
-                    let withdrew =
-                        handle_disk_pressure(coordinator, &inputs.file, &detail, from).await;
-                    // Under `Withdraw` the node left its role; with
-                    // dynamic placement it must also leave the
-                    // candidate pool, or the next tick re-selects it
-                    // and the peers' re-selection never happens. Only
-                    // on an actual withdraw: `EvictOldest`, or a role
-                    // that was already Idle, must not opt the node out.
-                    if withdrew {
-                        if let (Some(p), Some(resolver)) =
-                            (&state.placement, &inputs.replica_resolver)
-                        {
-                            p.withdrawn.store(true, AtomicOrdering::Release);
-                            resolver.withdraw_candidate().await;
-                        }
-                    }
+                    react_to_disk_failure(inputs, coordinator, state, &detail, from).await;
                 }
                 Err(super::replication_catchup::ApplyError::Diverged { below_seq }) => {
                     tracing::error!(
@@ -2037,27 +2059,16 @@ async fn on_inbound(
                             // tail matches first_seq. PERF_AUDIT §5.5
                             // — same off-loop offload as the primary
                             // apply path above.
-                            let retry_outcome = apply_sync_response_async(
+                            let retry_outcome = append_sync_response_async(
                                 inputs.file.clone(),
                                 msg.clone(),
                                 inputs.channel_id,
                             )
                             .await;
                             match retry_outcome {
-                                Err(super::replication_catchup::ApplyError::SyncFailed {
-                                    durable_next,
-                                    detail,
-                                }) => {
-                                    floor.fetch_min(durable_next, AtomicOrdering::AcqRel);
-                                    tracing::warn!(
-                                        from = from,
-                                        detail = %detail,
-                                        "replication: apply after skip-ahead appended but did not sync"
-                                    );
-                                }
                                 Ok(new_tail) => {
-                                    floor.store(NO_DURABLE_FLOOR, AtomicOrdering::Release);
-                                    coordinator.record_tail_seq(new_tail);
+                                    let from_seq = (new_tail > first_seq).then_some(first_seq);
+                                    note_applied(inputs, coordinator, floor, from_seq, new_tail);
                                     tracing::trace!(
                                         from = from,
                                         new_tail = new_tail,
@@ -4953,8 +4964,8 @@ mod tests {
         let state = build_state(tracker, build_budget());
         state.outstanding.lock().record(0x20, 0, Instant::now());
 
-        // The chunk appends, and the sync after it fails.
-        file.fail_next_syncs_for_test(1);
+        // The chunk appends. It is not durable yet, so no tail is claimed for
+        // it, on this path or on the capability advertisement.
         on_inbound(
             &inputs,
             &coordinator,
@@ -4983,6 +4994,7 @@ mod tests {
         )
         .await;
         assert_eq!(file.next_seq(), 2, "precondition: the chunk was appended");
+        assert_eq!(coordinator.tail_seq(), 0, "nothing is durable yet");
 
         let last_heartbeat_tail = |d: &RecorderDispatcher| {
             d.heartbeats
@@ -4992,7 +5004,7 @@ mod tests {
                 .find(|(target, _)| *target == 0x20)
                 .map(|(_, hb)| hb.tail_seq)
         };
-        // The retry on this tick fails too: only the durable tail goes out.
+        // The tick's sync fails: only the durable tail goes out.
         file.fail_next_syncs_for_test(1);
         on_tick(
             &inputs,
@@ -5049,6 +5061,41 @@ mod tests {
         )
         .await;
         assert_eq!(last_heartbeat_tail(&dispatcher), Some(2));
+        assert_eq!(coordinator.tail_seq(), 2);
+
+        // Chunks between ticks share one sync: with the only failure armed
+        // for the first, three more chunks in a row all append, and the tick
+        // that cannot sync holds the tail at where the first of them began.
+        file.fail_next_syncs_for_test(1);
+        for seq in 2..5u64 {
+            state.outstanding.lock().record(0x20, seq, Instant::now());
+            let msg = SyncResponse {
+                channel_id: cid,
+                first_seq: seq,
+                leader_first_retained_seq: 0,
+                events: vec![SyncEvent {
+                    event_seq: seq,
+                    payload: bytes::Bytes::from_static(b"c"),
+                }],
+                request_id: seq,
+                prev_digest: None,
+            };
+            let dispatcher = dispatcher.clone() as Arc<dyn ReplicationDispatcher>;
+            let event = Inbound::SyncResponse { from: 0x20, msg };
+            on_inbound(&inputs, &coordinator, &dispatcher, &state, event).await;
+        }
+        assert_eq!(file.next_seq(), 5, "no chunk waited for a sync");
+        for expected in [2, 5] {
+            on_tick(
+                &inputs,
+                &coordinator,
+                &(dispatcher.clone() as Arc<dyn ReplicationDispatcher>),
+                &state,
+            )
+            .await;
+            assert_eq!(last_heartbeat_tail(&dispatcher), Some(expected));
+            assert_eq!(coordinator.tail_seq(), expected);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
