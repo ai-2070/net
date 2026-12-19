@@ -4782,12 +4782,10 @@ fn prepare_response_to_caller(
     #[cfg_attr(not(feature = "webrtc"), allow(unused_mut))]
     let mut fragmented = EventMeta::from_bytes(&payload)
         .is_some_and(|meta| meta.dispatch == crate::adapter::net::cortex::DISPATCH_RPC_RESPONSE)
-        && RpcResponsePayload::decode(payload.slice(EVENT_META_SIZE..)).is_ok_and(|response| {
-            response
-                .headers
-                .iter()
-                .any(|(name, _)| name == crate::adapter::net::cortex::rpc::large_response::HEADER)
-        });
+        && crate::adapter::net::cortex::rpc::response_names_header(
+            &payload[EVENT_META_SIZE..],
+            crate::adapter::net::cortex::rpc::large_response::HEADER,
+        );
     // OA2-E0.2: every server→caller frame (RESPONSE / DEADLINE /
     // REQUEST_GRANT / STREAM_GRANT built for the reply channel)
     // funnels through here, so insert the RpcRouteV1 discriminator —
