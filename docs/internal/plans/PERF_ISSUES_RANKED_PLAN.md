@@ -29,6 +29,7 @@ Newest last. The tables below keep the state as audited.
 | 9 | 2026-12-19 | The removal ledger exists only in test and `fixtures` builds | The `org_rpc_streaming` witnesses still read it; a default build has no such field |
 | 11 | 2026-12-19 | A closing stripe is encoded on the blocking pool | `offloaded_push_matches_inline_and_yields_while_encoding`: same parity, and the poll returns while it runs |
 | 14 | 2026-12-19 | Whole-second expiries are swept once per second, not per 50 ms tick | `the_stream_sweep_runs_once_per_unix_second`, `an_entry_leaves_on_the_first_tick_of_its_expiry_second` |
+| 16 | 2026-12-19 | The hash ring is sorted once per membership change | `consistent_hash_shares_one_sorted_ring_per_membership` checks every pick against the definition |
 
 ## How to read the tables
 
