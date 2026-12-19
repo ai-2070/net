@@ -86,6 +86,40 @@ fn refresh_part(kp: &EntityKeypair, header: &PartHeader) -> Vec<u8> {
     sign(kp, encode_refresh_part(header).expect("encode"))
 }
 
+/// Sources come from the stream's own era, the revision asked about first
+/// and the others by revision, whatever else the node has heard.
+#[test]
+fn the_sources_of_a_revision_are_its_own_streams_and_eras() {
+    let (a, b) = (EntityKeypair::generate(), EntityKeypair::generate());
+    let stream = |kp: &EntityKeypair| StreamId {
+        origin: kp.entity_id().node_id(),
+        scope: 0,
+    };
+    let mut repair = RepairClient::default();
+    let mut note = |kp: &EntityKeypair, era: u64, revision: u32, from: u64| {
+        repair.note_taken(stream(kp), &header(kp, era, revision, 0, 1), from, 0);
+    };
+    note(&a, 2, 5, 15);
+    note(&a, 2, 3, 13);
+    note(&a, 2, 4, 14);
+    note(&a, 2, 4, 13);
+    note(&a, 1, 4, 99); // another era
+    note(&a, 3, 4, 98); // another era
+    note(&b, 2, 4, 97); // another origin
+
+    let sources =
+        |key: RevisionKey, waiter: u64| repair.pull_sources(key, waiter, &no_session, &[]);
+    assert_eq!(sources((stream(&a), 2, 4), 0), [14, 13, 15]);
+    assert_eq!(
+        sources((stream(&a), 2, 4), 14),
+        [13, 15],
+        "never the waiter"
+    );
+    assert_eq!(sources((stream(&a), 2, 9), 0), [13, 14, 15]);
+    assert_eq!(sources((stream(&a), 7, 4), 0), [0u64; 0]);
+    assert_eq!(sources((stream(&b), 2, 4), 0), [97]);
+}
+
 /// What the handler does with a part short of the mesh: admit, verify,
 /// ingest. `None` when it was not admitted.
 fn feed(parts: &CapabilityParts, from: u64, bytes: &[u8], now: Now) -> Option<Ingest> {

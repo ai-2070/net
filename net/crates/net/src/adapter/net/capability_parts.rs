@@ -898,6 +898,23 @@ impl RepairState {
 
 type RevisionKey = (StreamId, u64, u32);
 
+/// Delivering peers by stream and then `(era, revision)`
+/// ([`RepairClient::deliverers`]).
+type Deliverers = HashMap<StreamId, BTreeMap<(u64, u32), Vec<u64>>>;
+
+/// The peers that delivered parts of revision `key`, then those that
+/// delivered parts of its era by revision (so a peer can come twice).
+fn delivered_by(deliverers: &Deliverers, key: RevisionKey) -> impl Iterator<Item = u64> + '_ {
+    let (stream, era, revision) = key;
+    let revisions = deliverers.get(&stream);
+    let own = revisions.and_then(|r| r.get(&(era, revision)));
+    let of_era = revisions
+        .into_iter()
+        .flat_map(move |r| r.range((era, 0)..=(era, u32::MAX)))
+        .map(|(_, peers)| peers);
+    own.into_iter().chain(of_era).flatten().copied()
+}
+
 /// What the relay cache holds of one `Want` ([`PartCache::lookup`]).
 #[derive(Debug, Default)]
 struct CacheLookup {
@@ -1007,8 +1024,10 @@ struct Inner {
 /// ([`org`]), which asks with sealed `Want`s instead of cleartext ones.
 #[derive(Debug, Default)]
 pub(super) struct RepairClient {
-    /// Delivering peers per revision, first delivery first.
-    deliverers: HashMap<RevisionKey, Vec<u64>>,
+    /// Delivering peers, first delivery first, by stream and then by
+    /// `(era, revision)`: a lookup reads one stream's revisions, not every
+    /// origin's.
+    deliverers: Deliverers,
     repairs: HashMap<RevisionKey, RepairState>,
     /// Per repair source, a mirror of the serve budget it answers this
     /// node under ([`REPAIR_SERVE_BUDGET_PER_SEC`]): the repair client
@@ -2052,7 +2071,9 @@ impl RepairClient {
         self.activity.insert(stream, now_ms);
         let peers = self
             .deliverers
-            .entry((stream, header.era, header.revision))
+            .entry(stream)
+            .or_default()
+            .entry((header.era, header.revision))
             .or_default();
         if !peers.contains(&from) && peers.len() < MAX_DELIVERERS {
             peers.push(from);
@@ -2078,8 +2099,13 @@ impl RepairClient {
             .streams()
             .filter_map(|stream| receiver.era(stream).map(|(era, _)| (stream, era)))
             .collect();
-        let current = |key: &RevisionKey| live.get(&key.0) == Some(&key.1);
-        self.deliverers.retain(|key, _| current(key));
+        self.deliverers.retain(|stream, revisions| {
+            let Some(current) = live.get(stream) else {
+                return false;
+            };
+            revisions.retain(|(era, _), _| era == current);
+            !revisions.is_empty()
+        });
         self.activity.retain(|stream, _| live.contains_key(stream));
     }
 
@@ -2114,28 +2140,17 @@ impl RepairClient {
         has_session: &dyn Fn(u64) -> bool,
         extra_sources: &[u64],
     ) -> Vec<u64> {
-        let (stream, era, _) = key;
         let mut sources: Vec<u64> = Vec::new();
         let mut push = |peer: u64| {
             if peer != waiter && !sources.contains(&peer) {
                 sources.push(peer);
             }
         };
-        if let Some(peers) = self.deliverers.get(&key) {
-            peers.iter().copied().for_each(&mut push);
-        }
-        let mut era_peers: Vec<(&RevisionKey, &Vec<u64>)> = self
-            .deliverers
-            .iter()
-            .filter(|((s, e, _), _)| *s == stream && *e == era)
-            .collect();
-        era_peers.sort_by_key(|(key, _)| key.2);
-        for (_, peers) in era_peers {
-            peers.iter().copied().for_each(&mut push);
-        }
+        delivered_by(&self.deliverers, key).for_each(&mut push);
         extra_sources.iter().copied().for_each(&mut push);
-        if has_session(stream.origin) {
-            push(stream.origin);
+        let origin = key.0.origin;
+        if has_session(origin) {
+            push(origin);
         }
         sources
     }
@@ -2245,18 +2260,7 @@ impl RepairClient {
                         sources.push(peer);
                     }
                 };
-                if let Some(peers) = self.deliverers.get(&key) {
-                    peers.iter().copied().for_each(&mut push);
-                }
-                let mut era_peers: Vec<(&RevisionKey, &Vec<u64>)> = self
-                    .deliverers
-                    .iter()
-                    .filter(|((s, era, _), _)| *s == stream && *era == revision.era)
-                    .collect();
-                era_peers.sort_by_key(|(key, _)| key.2);
-                for (_, peers) in era_peers {
-                    peers.iter().copied().for_each(&mut push);
-                }
+                delivered_by(&self.deliverers, key).for_each(&mut push);
                 extra_sources.iter().copied().for_each(&mut push);
                 if has_session(stream.origin) {
                     push(stream.origin);
