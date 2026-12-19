@@ -184,11 +184,11 @@ async fn handshake_and_start(server: &Mesh, caller: &Mesh) {
 /// cannot reopen a used proof (`behavior/org_admission.rs:605-614`).
 /// Nothing an in-process bench admits ever expires during the run, so the
 /// guard grows monotonically with the call count and the SHIPPED per-caller
-/// ceiling (`DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER` = 4096) denies call
-/// 4097 with `AdmissionDenied`.
+/// ceiling (`DEFAULT_MAX_REPLAY_ENTRIES_PER_CALLER` = 65,536) denies the
+/// next call with `AdmissionDenied`.
 ///
 /// That bound is real production behavior, not a bench artifact — one
-/// caller identity gets 4096 protected calls per ~5 min against one
+/// caller identity gets 65,536 protected calls per ~5 min against one
 /// provider — but it is a hard stop for a Criterion loop that issues tens
 /// of thousands. Raising it here keeps the measurement on the admission
 /// path instead of on the guard filling up. Entries are allocated on

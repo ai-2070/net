@@ -50,6 +50,7 @@ use net::adapter::Adapter;
 
 /// Per-stream inbound types: one event with its authenticated sender,
 /// and the pull queue [`Mesh::open_stream_inbox`] returns.
+pub use net::adapter::net::behavior::org_admission_replay::AdmissionReplayConfig;
 pub use net::adapter::net::{StreamInboundEvent, StreamInbox, StreamTerminal, StreamTerminalCause};
 
 /// A registration made by [`Mesh::on_stream_terminal`]. Dropping it
@@ -266,6 +267,8 @@ pub struct MeshBuilder {
     capability_parts: Option<bool>,
     #[cfg(feature = "nat-traversal")]
     auto_direct_upgrade: bool,
+    /// `None` keeps the core's default.
+    admission_replay: Option<AdmissionReplayConfig>,
 }
 
 impl MeshBuilder {
@@ -302,6 +305,7 @@ impl MeshBuilder {
             capability_parts: None,
             #[cfg(feature = "nat-traversal")]
             auto_direct_upgrade: true,
+            admission_replay: None,
         })
     }
 
@@ -592,6 +596,17 @@ impl MeshBuilder {
         self
     }
 
+    /// Size the replay guard that protected (org-admitted) calls to this node
+    /// pass through. Its caps are rate limits: an entry lives about 330 s, so
+    /// a cap of N admits about N / 330 calls a second, sustained. The
+    /// defaults allow ~200 a second from one caller, or from one external
+    /// organization, and ~3,100 to the node. An invalid config fails
+    /// [`Self::build`].
+    pub fn admission_replay(mut self, config: AdmissionReplayConfig) -> Self {
+        self.admission_replay = Some(config);
+        self
+    }
+
     /// Build the mesh node.
     pub async fn build(self) -> Result<Mesh> {
         // Use the caller's identity if one was set, otherwise mint an
@@ -691,6 +706,10 @@ impl MeshBuilder {
         #[cfg(feature = "nat-traversal")]
         {
             config = config.with_auto_direct_upgrade(self.auto_direct_upgrade);
+        }
+
+        if let Some(replay) = self.admission_replay {
+            config = config.with_admission_replay_config(replay);
         }
 
         let mut node = MeshNode::new(keypair, config).await?;
