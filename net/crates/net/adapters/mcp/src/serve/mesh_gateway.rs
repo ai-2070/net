@@ -80,6 +80,13 @@ const MAX_CONCURRENT_FETCHES: usize = 8;
 /// if its provider keeps announcing the same. A bound on trusting this node's
 /// view of the announcement, which may itself have stopped being updated.
 const DESCRIBED_TTL: Duration = Duration::from_secs(60);
+/// How recently a provider must have been heard from for an invoke to go out
+/// without a describe first. The describe is also what finds a dead provider:
+/// it fails in [`DESCRIBE_TIMEOUT`] and runs nothing, where an invoke waits
+/// [`DEFAULT_INVOKE_TIMEOUT`] and cannot say whether the tool ran. Shorter
+/// than a heartbeat interval, so calls in quick succession save the describe
+/// and one after a pause pays for it.
+const HEARD_WITHIN: Duration = Duration::from_secs(2);
 /// The most described tools remembered.
 const MAX_DESCRIBED: usize = 1_024;
 
@@ -213,9 +220,13 @@ impl MeshGateway {
         described.insert(key, entry);
     }
 
-    /// The remembered descriptor of `capability` on `node`, if it is recent
-    /// and the provider's current announcement still bears it out.
+    /// The remembered descriptor of `capability` on `node`, if it is recent,
+    /// the provider was just heard from, and its current announcement still
+    /// bears the descriptor out.
     fn recall_described(&self, node: u64, capability: &str) -> Option<BridgedToolInfo> {
+        if !self.mesh.peer_heard_within(node, HEARD_WITHIN) {
+            return None;
+        }
         let key = (capability.to_string(), node);
         {
             let mut described = self.described.lock();
@@ -715,7 +726,8 @@ impl CapabilityGateway for MeshGateway {
 
     /// The primary's descriptor without a round trip, while its announcement
     /// still carries the same input-schema hash, credential status and
-    /// substitutability, and no price. Every invoke used to describe first,
+    /// substitutability, and no price, and it was heard from a moment ago
+    /// (`HEARD_WITHIN`). Every invoke used to describe first,
     /// which doubled the latency of a fast tool.
     ///
     /// An announcement can trail a change at the provider by its announce
