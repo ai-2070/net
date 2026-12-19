@@ -1435,37 +1435,45 @@ impl RedexFile {
         out
     }
 
-    /// Read the events from `start` that cover the first `bytes` bytes of
+    /// Read the events from `start` that cover the first `bytes.end` bytes of
     /// `[start, end)`, each costing `payload_len + per_event_overhead`: the
-    /// event that reaches `bytes` is the last one read. Where
+    /// event that reaches `bytes.end` is the last one read. Where
     /// [`Self::read_range_limited`] stops before the budget is exceeded, this
     /// stops once it is met, for a caller that wants a byte range.
+    ///
+    /// An event that begins before `bytes.start` is not checked against its
+    /// checksum: a caller reading the range piece by piece had it checked by
+    /// the piece it began in, and checking it again for every piece hashed a
+    /// large event once per piece.
     pub(super) fn read_range_covering(
         &self,
         start: u64,
         end: u64,
-        bytes: u64,
+        bytes: std::ops::Range<u64>,
         per_event_overhead: u64,
     ) -> Vec<RedexEvent> {
         let mut state = self.inner.state.lock();
         let lo = state.index.partition_point(|e| e.seq < start);
         let mut covered: u64 = 0;
-        let entries: Vec<RedexEntry> = state.index[lo..]
-            .iter()
-            .take_while(|e| {
-                let wanted = e.seq < end && covered < bytes;
-                covered = covered
-                    .saturating_add(u64::from(e.payload_len))
-                    .saturating_add(per_event_overhead);
-                wanted
-            })
-            .copied()
-            .collect();
-        let segment = &mut state.segment;
-        entries
-            .iter()
-            .filter_map(|entry| materialize(entry, segment))
-            .collect()
+        let FileState { index, segment, .. } = &mut *state;
+        let mut out = Vec::new();
+        for entry in &index[lo..] {
+            if entry.seq >= end || covered >= bytes.end {
+                break;
+            }
+            out.extend(if covered < bytes.start {
+                load_payload(entry, segment).map(|payload| RedexEvent {
+                    entry: *entry,
+                    payload,
+                })
+            } else {
+                materialize(entry, segment)
+            });
+            covered = covered
+                .saturating_add(u64::from(entry.payload_len))
+                .saturating_add(per_event_overhead);
+        }
+        out
     }
 
     /// Read a single event by sequence. Returns `None` when `seq`
@@ -1984,6 +1992,15 @@ impl RedexFile {
         self.same_instance(other)
     }
 
+    /// Test-only: flip the last live payload byte, behind its checksum.
+    #[cfg(test)]
+    pub(super) fn corrupt_last_payload_byte_for_test(&self) {
+        let mut state = self.inner.state.lock();
+        state.segment.with_bytes_for_test_mut(|bytes| {
+            *bytes.last_mut().expect("a live payload") ^= 1;
+        });
+    }
+
     /// Whether two handles are the same file instance (not merely the
     /// same name: a closed-and-reopened channel is another instance).
     pub(crate) fn same_instance(&self, other: &RedexFile) -> bool {
@@ -2038,12 +2055,10 @@ impl std::fmt::Debug for RedexFile {
 /// returning `None` (same channel `materialize` already uses for
 /// "couldn't construct an event" signals).
 fn materialize(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<RedexEvent> {
-    let payload = if entry.is_inline() {
-        Bytes::copy_from_slice(&entry.inline_payload()?)
-    } else {
-        segment.read(entry.payload_offset as u64, entry.payload_len)?
-    };
+    let payload = load_payload(entry, segment)?;
 
+    #[cfg(test)]
+    PAYLOAD_BYTES_CHECKED.with(|n| n.set(n.get() + payload.len() as u64));
     let stored = entry.checksum();
     let computed = super::entry::payload_checksum(&payload);
     if stored != computed {
@@ -2060,6 +2075,22 @@ fn materialize(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<RedexEve
         entry: *entry,
         payload,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test witness: payload bytes [`materialize`] hashed on this thread.
+    pub(super) static PAYLOAD_BYTES_CHECKED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// An entry's payload as stored, not checked against its checksum.
+fn load_payload(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<Bytes> {
+    if entry.is_inline() {
+        Some(Bytes::copy_from_slice(&entry.inline_payload()?))
+    } else {
+        segment.read(entry.payload_offset as u64, entry.payload_len)
+    }
 }
 
 /// Fsync from a background task. The call blocks for as long as the disk

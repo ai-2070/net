@@ -104,7 +104,12 @@ pub(super) fn serve_range(
 
     let len = request.len.min(max_bytes).clamp(1, RANGE_WINDOW_BYTES);
     let end = request.offset.saturating_add(u64::from(len));
-    let events = file.read_range_covering(request.since_seq, next, end, RECORD_HEADER_BYTES as u64);
+    let events = file.read_range_covering(
+        request.since_seq,
+        next,
+        request.offset..end,
+        RECORD_HEADER_BYTES as u64,
+    );
     let refuse = |error_code, detail| RangeOutcome::Nack {
         error_code,
         leader_first_retained_seq: leader_first_retained(file),
@@ -447,6 +452,42 @@ mod tests {
             }
         }
         panic!("the pull does not finish");
+    }
+
+    /// A large event is hashed for the window it begins in, not again for
+    /// each of the windows it spans.
+    #[test]
+    fn a_large_event_is_checked_once() {
+        use crate::adapter::net::redex::file::PAYLOAD_BYTES_CHECKED;
+        let size = 16 * RANGE_WINDOW_BYTES as usize;
+        let log = [vec![3u8; size], vec![4u8; 10]];
+        let file = file_with(&log);
+        PAYLOAD_BYTES_CHECKED.with(|n| n.set(0));
+        let (pulled, requests) = pull_all(&file, |parts| parts);
+        assert_eq!(pulled, log);
+        assert!(requests > 16, "one window at a time, took {requests}");
+        let checked = PAYLOAD_BYTES_CHECKED.with(|n| n.get());
+        assert!(
+            checked < 2 * size as u64,
+            "hashed {checked} bytes to send {size}"
+        );
+    }
+
+    /// ... and that one check is made: a corrupt event is refused, however
+    /// large.
+    #[test]
+    fn a_corrupt_large_event_is_refused() {
+        let file = file_with(&[vec![3u8; 2 * RANGE_WINDOW_BYTES as usize]]);
+        file.corrupt_last_payload_byte_for_test();
+        let mut pull = RangePull::new(1, 7, 0, None, Instant::now());
+        let request = &request(&mut pull)[0];
+        assert!(matches!(
+            serve_range(&file, request, request.channel_id, u32::MAX),
+            RangeOutcome::Nack {
+                error_code: SyncNackError::BadRange,
+                ..
+            }
+        ));
     }
 
     fn mixed_log() -> Vec<Vec<u8>> {
