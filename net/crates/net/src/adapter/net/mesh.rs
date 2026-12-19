@@ -3092,6 +3092,8 @@ struct DispatchCtx {
     /// handshake responder completes here).
     packet_pool_size: usize,
     default_reliable: bool,
+    /// Streams one session may hold ([`MeshNodeConfig::max_streams`]).
+    max_streams: usize,
     /// Idle/heartbeat window for an established session. Used by the
     /// routed-handshake rotation gate to refuse swapping a live
     /// session's keys until the existing session has gone silent for
@@ -31422,6 +31424,7 @@ impl MeshNode {
             tx_progress: self.tx_progress.clone(),
             packet_pool_size: self.config.packet_pool_size,
             default_reliable: self.config.default_reliable,
+            max_streams: self.config.max_streams,
             session_timeout: self.config.session_timeout,
             busy_liveness: self.session_rotation_defer_window(),
             roster: self.roster.clone(),
@@ -37251,6 +37254,7 @@ impl MeshNode {
             ) {
                 return InboundDisposition::Drop;
             }
+            session.enforce_stream_cap(ctx.max_streams);
             let stream = session.get_or_create_stream_for_packet(
                 stream_id,
                 ctx.default_reliable || reliable_pkt,
