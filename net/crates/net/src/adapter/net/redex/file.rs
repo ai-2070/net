@@ -312,7 +312,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = tokio::time::sleep(d) => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "Interval fsync failed; continuing"
@@ -342,7 +342,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = task_signal.notified() => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "EveryN fsync failed; tail may be unsynced"
@@ -369,7 +369,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = tokio::time::sleep(period) => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (timer) fsync failed; continuing"
@@ -377,7 +377,7 @@ impl RedexFile {
                                 }
                             }
                             _ = task_signal.notified() => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (bytes) fsync failed; continuing"
@@ -407,7 +407,7 @@ impl RedexFile {
                         tokio::select! {
                             _ = task_shutdown.notified() => return,
                             _ = task_signal.notified() => {
-                                if let Err(e) = task_disk.sync() {
+                                if let Err(e) = sync_from_worker(&task_disk) {
                                     tracing::warn!(
                                         error = %e,
                                         "IntervalOrBytes (bytes) fsync failed; continuing"
@@ -2062,6 +2062,19 @@ fn materialize(entry: &RedexEntry, segment: &mut HeapSegment) -> Option<RedexEve
     })
 }
 
+/// Fsync from a background task. The call blocks for as long as the disk
+/// takes, so on a multi-threaded runtime it first hands the worker's other
+/// tasks to another thread. A current-thread runtime has none to hand them
+/// to.
+#[cfg(feature = "redex-disk")]
+fn sync_from_worker(disk: &DiskSegment) -> Result<(), RedexError> {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::CurrentThread => disk.sync(),
+        _ => tokio::task::block_in_place(|| disk.sync()),
+    }
+}
+
 fn notify_watchers(watchers: &mut Vec<TailWatcher>, event: &RedexEvent) {
     // Walk watchers; drop those whose receiver is gone or whose
     // buffer is saturated. On `Full` we make a best-effort attempt
@@ -3470,6 +3483,33 @@ mod tests {
             "50 notifies arriving while worker is parked must coalesce \
              into exactly 1 worker sync"
         );
+        f.close().unwrap();
+    }
+
+    /// A slow disk holds up the file's fsync, not the runtime: with one
+    /// async worker and its fsync stuck, other tasks still run.
+    #[cfg(feature = "redex-disk")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_background_fsync_does_not_hold_an_async_worker() {
+        let dir = tmp_persistent_dir("fsync_slow_disk");
+        let f = make_persistent_with_policy("fsync/slow", &dir, super::FsyncPolicy::EveryN(1));
+        let disk = f.disk().expect("persistent file has disk").clone();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (stuck, is_stuck) = tokio::sync::oneshot::channel();
+        disk.on_next_sync(move || {
+            let _ = stuck.send(());
+            let _ = held.recv();
+        });
+        f.append(b"x").unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, is_stuck)
+            .await
+            .expect("the worker syncs")
+            .unwrap();
+
+        let other = tokio::time::timeout(wait, tokio::spawn(async { 7 })).await;
+        release.send(()).unwrap();
+        assert_eq!(other.expect("another task runs meanwhile").unwrap(), 7);
         f.close().unwrap();
     }
 
