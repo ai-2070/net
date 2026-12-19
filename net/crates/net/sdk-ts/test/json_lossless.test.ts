@@ -41,4 +41,54 @@ describe('parseJsonLossless', () => {
     expect((got as { polluted?: unknown }).polluted).toBeUndefined();
     expect(Object.getOwnPropertyDescriptor(got, '__proto__')?.value).toEqual({ polluted: true });
   });
+
+  // A long integer anywhere sends the whole text through the hand-written
+  // parser; without one `JSON.parse` does the work. Both must agree with
+  // `JSON.parse`, on values and on what they refuse.
+  const BIG = '12345678901234567890';
+  const both = (text: string) => [text, `[${BIG},${text}]`];
+
+  it('agrees with JSON.parse on either path', () => {
+    const good = [
+      '0', '-0', '-1', '1.5', '-0.0', '1E5', '1e+5', '2e-3', '0e0', '123456789012345',
+      '9007199254740991', '-9007199254740991', '12345678901234567890.5', '1234567890123456789e2',
+      '""', '"a"', '"\\""', '"\\\\"', '"\\u00e9\\n\\/"', '"\u2028"', '"\ud83d\ude00"', '"\\ud800"',
+      '{"a":1,"a":2}', '{"":{}}', '{"b":[],"a":[[],{}]}', ' {\t"a" :\r\n[ 1 , 2 ] } ',
+      '{"2":1,"1":2}', 'true', 'false', 'null',
+    ];
+    for (const text of good) {
+      for (const full of both(text)) {
+        const got = parseJsonLossless(full);
+        const want = JSON.parse(full);
+        if (Array.isArray(got) && full !== text) {
+          expect(got[0]).toBe(BigInt(BIG));
+          got[0] = want[0];
+        }
+        expect(got, full).toStrictEqual(want);
+        expect(JSON.stringify(got)).toBe(JSON.stringify(want));
+      }
+    }
+  });
+
+  it('refuses what JSON.parse refuses on either path', () => {
+    const bad = [
+      '', ' ', '{', '}', '[', '[1,]', '[,1]', '{"a":1,}', '{"a" 1}', '{a:1}', "{'a':1}", '[1 2]',
+      '01', '-', '-a', '+1', '.5', '1.', '1.e3', '1e', '1e+', '0x10', 'NaN', 'tru', 'nul', 'undefined',
+      '"', '"open', '"\\', '"\\"', '"\\x"', '"\\u12"', '"\n"', '"\t"', '\u00a01', '1 2', 'true false',
+    ];
+    for (const text of bad) {
+      for (const full of both(text)) {
+        expect(() => JSON.parse(full), full).toThrow(SyntaxError);
+        expect(() => parseJsonLossless(full), full).toThrow(SyntaxError);
+      }
+    }
+  });
+
+  it('keeps the first unsafe integer and the last safe one apart', () => {
+    expect(parseJsonLossless('[9007199254740991,9007199254740992,-9007199254740992]')).toEqual([
+      9007199254740991,
+      9007199254740992n,
+      -9007199254740992n,
+    ]);
+  });
 });

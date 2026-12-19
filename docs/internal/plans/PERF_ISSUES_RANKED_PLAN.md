@@ -59,6 +59,7 @@ Newest last. The tables below keep the state as audited.
 | 38 | 2026-12-20 | Sending a response looks for its large-response header by walking the header names instead of decoding the whole response, and inserts the route in place when the frame has room and no other holder | `response_names_header_agrees_with_the_decoder`, `inserting_a_route_in_place_or_by_copy_gives_the_same_frame`. Not re-measured |
 | 39 | 2026-12-20 | Every serve path, not only the unary one, remembers the reply channel of each caller, in the same bounded cache. Response frames are allocated once, at their final size | `reply_channels_are_remembered_per_caller`. Not re-measured |
 | 40 | 2026-12-20 | A service call finds its providers, applies its selectors and asks whether it may execute in one read of the capability fold, without searching each provider's tags again | `service_candidates_agrees_with_the_separate_reads`. Not timed |
+| 44 | 2026-12-20 | Text with no run of 16 digits goes to `JSON.parse`; the rest to a parser that works on character codes and slices. A 60 KiB snapshot: 0.89 → 0.52 ms with 64-bit ids, 0.84 → 0.18 ms without. `JSON.parse`, which rounds the ids, takes 0.17 ms | `json_lossless.test.ts` compares both paths with `JSON.parse` on what they accept and refuse |
 
 ## How to read the tables
 
