@@ -33,6 +33,7 @@ Newest last. The tables below keep the state as audited.
 | 19 | 2026-12-19 | `emit` and `emit_batch` serialize straight to bytes. Fields now keep their declared order, where a `Value` sorted them | `a_typed_event_is_encoded_once_and_losslessly` |
 | 24 | 2026-12-19 | Cached rows are shared. A hit copies nothing under the lock, and a row is copied only when the reader takes it | `a_hit_shares_the_stored_rows` |
 | 29 | 2026-12-19 | The queue listing reads the store once and labels each row by the map it came from | `a2a_caller_identity` checks a live and a retained row that share a key |
+| 30 | 2026-12-19 | At most 16,384 (source, destination) pairs are counted | `forwarded_pair_counts_are_bounded` |
 
 ## How to read the tables
 

@@ -222,12 +222,7 @@ async fn relayed_transit_between_tenants_is_refused() {
         wire.extend_from_slice(&[0u8; crate::adapter::net::protocol::HEADER_SIZE]);
         Bytes::from(wire)
     };
-    let forwarded = |dest: u64| {
-        ctx.forwarded_app_packets
-            .get(&(0xA1u32, dest))
-            .map(|count| *count)
-            .unwrap_or(0)
-    };
+    let forwarded = |dest: u64| ctx.forwarded_app_packets.get(0xA1u32, dest);
     MeshNode::dispatch_packet(routed(0xB1), PeerAddr::Udp(source), &ctx);
     MeshNode::dispatch_packet(routed(0xA2), PeerAddr::Udp(source), &ctx);
     assert_eq!(
@@ -736,4 +731,20 @@ async fn a_derived_admission_inherits_only_an_admitted_upstreams_tenant() {
     let native = PeerAddr::Udp("127.0.0.1:9".parse().unwrap());
     assert_eq!(derived(native).tenant(), PeerAdmission::default().tenant());
     assert!(!derived(native).is_provisional());
+}
+
+/// The pair's source is whatever the sender wrote in the routing header, so
+/// an invented one per packet must not grow the counter without end.
+#[test]
+fn forwarded_pair_counts_are_bounded() {
+    let forwarded = ForwardedAppPackets::default();
+    forwarded.count(1, 0xB1);
+    for src in 0..(MAX_FORWARDED_PAIRS as u32 * 2) {
+        forwarded.count(src, 0xA2);
+    }
+    assert_eq!(forwarded.pairs.len(), MAX_FORWARDED_PAIRS);
+    // A pair already held goes on counting; one past the bound reads zero.
+    forwarded.count(1, 0xB1);
+    assert_eq!(forwarded.get(1, 0xB1), 2);
+    assert_eq!(forwarded.get(u32::MAX, 0xA2), 0);
 }

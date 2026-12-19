@@ -2688,6 +2688,51 @@ impl UnresolvableEndpointRefusals {
     }
 }
 
+/// The most (source, destination) pairs [`ForwardedAppPackets`] counts.
+#[cfg(feature = "webrtc")]
+const MAX_FORWARDED_PAIRS: usize = 16_384;
+
+/// §10 part 2: application packets forwarded per `(src_id, dest_id)`.
+///
+/// `src_id` is read off a routing header the sender wrote, so the number of
+/// distinct pairs is the sender's to choose. Past [`MAX_FORWARDED_PAIRS`] a
+/// new pair is not counted; pairs already held go on counting.
+#[cfg(feature = "webrtc")]
+#[derive(Default)]
+struct ForwardedAppPackets {
+    pairs: DashMap<(u32, u64), u64>,
+    /// `pairs.len()`, which would otherwise lock every shard to ask.
+    held: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "webrtc")]
+impl ForwardedAppPackets {
+    fn count(&self, src_id: u32, dest_id: u64) {
+        let pair = (src_id, dest_id);
+        if let Some(mut forwarded) = self.pairs.get_mut(&pair) {
+            *forwarded += 1;
+            return;
+        }
+        if self.held.load(Ordering::Relaxed) >= MAX_FORWARDED_PAIRS {
+            return;
+        }
+        match self.pairs.entry(pair) {
+            dashmap::mapref::entry::Entry::Occupied(mut held) => *held.get_mut() += 1,
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(1);
+                self.held.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn get(&self, src_id: u32, dest_id: u64) -> u64 {
+        self.pairs
+            .get(&(src_id, dest_id))
+            .map(|forwarded| *forwarded)
+            .unwrap_or(0)
+    }
+}
+
 /// outlives the dispatch call that scheduled it, so it cannot
 /// borrow.
 #[derive(Clone)]
@@ -2728,7 +2773,7 @@ struct DispatchCtx {
     #[cfg(feature = "webrtc")]
     endpoint_unresolvable_refusals: Arc<UnresolvableEndpointRefusals>,
     #[cfg(feature = "webrtc")]
-    forwarded_app_packets: Arc<DashMap<(u32, u64), u64>>,
+    forwarded_app_packets: Arc<ForwardedAppPackets>,
     #[cfg(feature = "webrtc")]
     rtc_reassembly: Arc<super::rtc::RtcReassembly>,
     #[cfg(feature = "webrtc")]
@@ -13984,7 +14029,7 @@ pub struct MeshNode {
     /// blind to `0x0D02`, which it can separate because
     /// `subprotocol_id` is cleartext AAD-authenticated header.
     #[cfg(feature = "webrtc")]
-    forwarded_app_packets: Arc<DashMap<(u32, u64), u64>>,
+    forwarded_app_packets: Arc<ForwardedAppPackets>,
     /// Leaf-fragment reassembly for the RTC ingress (Stage 5 R4).
     ///
     /// A browser leaf fragments anything over one packet and stamps
@@ -16973,7 +17018,7 @@ impl MeshNode {
             #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
             rtc_restore_pause: Arc::new(super::rtc::RtcInstallPause::default()),
             #[cfg(feature = "webrtc")]
-            forwarded_app_packets: Arc::new(DashMap::new()),
+            forwarded_app_packets: Arc::new(ForwardedAppPackets::default()),
             #[cfg(feature = "webrtc")]
             rtc_reassembly: Arc::new(super::rtc::RtcReassembly::new()),
             #[cfg(all(feature = "webrtc", any(test, feature = "fixtures")))]
@@ -33621,9 +33666,8 @@ impl MeshNode {
                             .and_then(protocol::NetHeader::from_bytes)
                             .map(|h| h.subprotocol_id);
                         if inner_sub != Some(super::rtc::SUBPROTOCOL_RTC_SIGNAL) {
-                            *ctx.forwarded_app_packets
-                                .entry((routing_header.src_id, routing_header.dest_id))
-                                .or_insert(0) += 1;
+                            ctx.forwarded_app_packets
+                                .count(routing_header.src_id, routing_header.dest_id);
                         } else if let Some(stats) = ctx.rtc_stats.as_ref() {
                             stats.note_signal_forwarded();
                         }
@@ -45980,10 +46024,7 @@ impl MeshNode {
     /// construction.
     #[cfg(feature = "webrtc")]
     pub fn forwarded_app_packets(&self, src_id: u32, dest_id: u64) -> u64 {
-        self.forwarded_app_packets
-            .get(&(src_id, dest_id))
-            .map(|e| *e.value())
-            .unwrap_or(0)
+        self.forwarded_app_packets.get(src_id, dest_id)
     }
 
     /// Test-only: send a routed envelope addressed to
