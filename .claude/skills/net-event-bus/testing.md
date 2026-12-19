@@ -36,7 +36,7 @@ that actually round-trips in one process.
 2. Subscribe **before** publishing — subscriptions are hot (§ The race trap).
 3. Set `buffer_capacity` explicitly if you are exercising backpressure. It must
    be a **power of two and at least 1024**, enforced at construction and caught
-   by no compiler. The default is 1,048,576 per shard, so a few thousand events
+   by no compiler. The default is 65,536 per shard, so a few thousand events
    will not fill it.
 4. Always `shutdown` in a teardown hook, even on test failure.
 

@@ -71,9 +71,9 @@ thing that differs from Python, where construction is synchronous.
 
 `ring_buffer_capacity` must be a **power of two and at least 1024**. It is
 validated in the shared core config at construction, so every binding raises the
-same way — and no compile or type check catches it. The default is 1,048,576
-(1M events per shard), which is also why a "demonstrate backpressure" snippet
-that emits a few thousand events into a default node drops nothing at all.
+same way — and no compile or type check catches it. The default is 65,536
+events per shard, which is also why a "demonstrate backpressure" snippet that
+emits a few thousand events into a default node drops nothing at all.
 
 Spelt `bufferCapacity: 1024` in this binding.
 
