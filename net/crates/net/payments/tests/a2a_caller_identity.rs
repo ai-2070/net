@@ -31,6 +31,7 @@ use net_payments::core::terms::PricingTerms;
 use net_payments::engine::{AdmitAll, PaymentEngine};
 use net_payments::facilitator::mock::{MockFacilitator, MOCK_NETWORK, MOCK_SCHEME};
 use net_payments::facilitator::{Facilitator, FacilitatorError, SettleOutcome, VerifyOutcome};
+use net_payments::flow::a2a::json::attempts_json;
 use net_payments::flow::a2a::{
     A2aCallerFlow, A2aPrepareError, A2aProviderChannel, A2aPurchase, A2aPurchaseFile,
     A2aPurchaseStore, A2aSubmit, AttemptGeneration, AttemptResolution, PurchaseAttempt,
@@ -867,6 +868,22 @@ async fn a_settled_purchase_whose_key_was_recreated_is_retained_for_reconciliati
     // retained charge without touching the live attempt.
     let queue = w.flow.attempts().await.expect("attempts");
     assert_eq!(queue.len(), 2, "one live attempt, one retained charge");
+    // The boundary's listing labels each row by the class it was read from:
+    // the two share a key, so only the label says which verb closes which.
+    let rows: serde_json::Value =
+        serde_json::from_str(&attempts_json(&w.flow).await.expect("listing")).expect("json");
+    let rows: Vec<(bool, serde_json::Value)> = rows
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| (row["retained"] == true, row["generation"].clone()))
+        .collect();
+    let generation = |of: &PurchaseAttempt| serde_json::to_value(&of.generation).expect("json");
+    assert_eq!(
+        rows,
+        vec![(false, generation(&live)), (true, generation(&superseded))],
+        "the live row first, then the retained one"
+    );
 
     // Retention keeps both: the replacement's ambiguity and the retained
     // charge are each the caller's only evidence about money.

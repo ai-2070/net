@@ -490,42 +490,26 @@ pub async fn submit_json(flow: &A2aCallerFlow, provider_node: u64, task_id: &str
 /// writes only the archive. A queue whose rows cannot be told apart is a
 /// queue an operator cannot act on.
 ///
-/// The label is the **class of the map each row was read out of**, and each
-/// row is read out of that map by the class-addressed verb that closes it:
-/// `stored_attempt` for the live class, `retained_attempts` for the
-/// archive. It is never recovered afterwards by comparing a row against the
-/// archive listing.
+/// The label is the **class of the map each row was read out of**, and both
+/// maps come from **one** load ([`A2aCallerFlow::attempts_by_class`]). It is
+/// never recovered afterwards by comparing a row against an archive listing:
+/// no field of a record says which map holds it, and the archive entry for an
+/// incarnation is seeded from that incarnation's live disposition, so the two
+/// are built to agree rather than to differ.
 ///
-/// Recovering it by value would be unsound twice over. The two listings are
-/// two separate loads of one file — a store built for cross-process
-/// siblings — so a write or a prune landing between them leaves an archive
-/// row that no longer equals what the queue read, and that charge is then
-/// labelled live: an operator's key-only call closes the live attempt
-/// instead, and the archived charge stays open with nothing left pointing
-/// at it. And equality cannot separate the classes even within one load,
-/// because no field of a record says which map holds it — the archive entry
-/// for an incarnation is seeded from that incarnation's live disposition,
-/// so the two are built to agree rather than to differ. One store read per
-/// key, each through the verb that addresses exactly one class, is the
-/// price of a label that cannot be wrong.
+/// One load also means one moment: two loads of a store built for
+/// cross-process siblings can straddle a write or a prune, and a charge
+/// mislabelled live would have an operator's key-only call close the live
+/// attempt instead. It used to take one load per key, which is the whole
+/// file parsed once per queued purchase.
 pub async fn attempts_json(flow: &A2aCallerFlow) -> Result<String, A2aBoundaryError> {
-    let mut rows: Vec<Value> = Vec::new();
-    for (provider_node, task_id) in my_keys(flow).await? {
-        if let Some(live) = flow
-            .stored_attempt(provider_node, &task_id)
-            .await
-            .map_err(store_failed)?
-        {
-            rows.push(attempt_row(&live, false)?);
-        }
-    }
-    let archive = flow.retained_attempts().await.map_err(store_failed)?;
-    for attempt in &archive {
-        // The identity filter `mine` applies, applied to the archive too:
-        // it is one file as well, and a charge a different caller identity
-        // paid for is not this gateway's to show or to close.
-        if attempt.key == flow.key(attempt.key.provider_node, &attempt.key.task_id) {
-            rows.push(attempt_row(attempt, true)?);
+    let (live, retained) = flow.attempts_by_class().await.map_err(store_failed)?;
+    let mut rows: Vec<Value> = Vec::with_capacity(live.len() + retained.len());
+    for (attempts, retained) in [(&live, false), (&retained, true)] {
+        for attempt in attempts {
+            if is_mine(flow, attempt) {
+                rows.push(attempt_row(attempt, retained)?);
+            }
         }
     }
     serde_json::to_string(&rows)
@@ -543,23 +527,9 @@ fn attempt_row(attempt: &PurchaseAttempt, retained: bool) -> Result<Value, A2aBo
     Ok(row)
 }
 
-/// The `(provider node, task id)` of every key this flow's caller identity
-/// owns, deduplicated, in the order the store lists them.
-///
-/// A key is the only thing taken from the class-blind listing — never a
-/// class, which is what the listing cannot answer.
-async fn my_keys(flow: &A2aCallerFlow) -> Result<Vec<(u64, String)>, A2aBoundaryError> {
-    // A set for the membership test, a Vec for the order: the store is
-    // machine-shared, so a linear `contains` made every queue read quadratic.
-    let mut seen: std::collections::HashSet<(u64, String)> = std::collections::HashSet::new();
-    let mut keys: Vec<(u64, String)> = Vec::new();
-    for attempt in mine(flow).await? {
-        let key = (attempt.key.provider_node, attempt.key.task_id);
-        if seen.insert(key.clone()) {
-            keys.push(key);
-        }
-    }
-    Ok(keys)
+/// Whether this flow's caller identity owns `attempt`.
+fn is_mine(flow: &A2aCallerFlow, attempt: &PurchaseAttempt) -> bool {
+    attempt.key == flow.key(attempt.key.provider_node, &attempt.key.task_id)
 }
 
 /// The stored attempts belonging to this flow's caller identity.
@@ -567,7 +537,7 @@ async fn mine(flow: &A2aCallerFlow) -> Result<Vec<PurchaseAttempt>, A2aBoundaryE
     let attempts = flow.attempts().await.map_err(store_failed)?;
     Ok(attempts
         .into_iter()
-        .filter(|a| a.key == flow.key(a.key.provider_node, &a.key.task_id))
+        .filter(|attempt| is_mine(flow, attempt))
         .collect())
 }
 
