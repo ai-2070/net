@@ -553,6 +553,15 @@ impl OutstandingRequests {
         }
     }
 
+    /// When the newest request still outstanding to `leader` was sent.
+    pub fn newest(&self, leader: NodeId) -> Option<Instant> {
+        // Most recently recorded first: `take` only ever pops.
+        self.entries
+            .iter()
+            .find(|(key, _)| key.0 == leader)
+            .map(|(_, &at)| at)
+    }
+
     /// Drop every entry recorded against `leader`. Called when
     /// the believed leader changes so a re-elected peer doesn't
     /// inherit the prior leader's in-flight token set.
@@ -1309,47 +1318,19 @@ async fn on_tick(
                     tracing::trace!(target=?target, error=?e, "replication: heartbeat send failed");
                 }
             }
-            OutboundMessage::SyncRequest { target, mut msg } => {
-                // R-28 catchup backoff: a buggy/byzantine leader that
-                // advertises an ever-growing tail but ships empty
-                // responses would otherwise loop this branch at the
-                // heartbeat cadence forever. Once the empty-response
-                // count crosses `CATCHUP_BACKOFF_THRESHOLD` (3), the
-                // tracker stamps `backoff_until`; ticks within that
-                // window skip the send entirely. A non-empty response
-                // resets the counter through `record_progress` on the
-                // apply path.
-                if backoff.lock().is_in_backoff(target, now) {
-                    tracing::trace!(
-                        target = target,
-                        "replication: skipping SyncRequest — leader is in catchup backoff"
-                    );
+            OutboundMessage::SyncRequest { target, msg } => {
+                // A catch-up in progress asks for its next chunk as each one
+                // lands (`continue_catchup`), so a request sent moments ago
+                // is that chain's, and a second would only fetch the same
+                // chunk twice. One older than half a tick is taken for lost:
+                // this is what restarts a chain whose request or response
+                // was dropped, and it is the retry there was before.
+                let sent = outstanding.lock().newest(target);
+                let in_flight = Duration::from_millis(inputs.heartbeat_ms / 2);
+                if sent.is_some_and(|at| now.saturating_duration_since(at) < in_flight) {
                     continue;
                 }
-                // R-23 request-token correlation. `tick` emits the
-                // SyncRequest with `request_id = 0` placeholder; the
-                // runtime mints a random 64-bit token from
-                // `getrandom` here, records `(leader, token)` in the
-                // outstanding-requests set, and stamps the wire frame
-                // with the minted value before send. Inbound
-                // SyncResponse / SyncNack must carry a token still
-                // in the set; stale responses (re-issue races, late-
-                // arriving NACKs from prior requests the replica
-                // already timed out) drop on the apply path.
-                let mut id_bytes = [0u8; 8];
-                if getrandom::fill(&mut id_bytes).is_err() {
-                    tracing::trace!(
-                        target = target,
-                        "replication: getrandom failure; skipping SyncRequest this tick"
-                    );
-                    continue;
-                }
-                let token = u64::from_le_bytes(id_bytes);
-                msg.request_id = token;
-                outstanding.lock().record(target, token, now);
-                if let Err(e) = dispatcher.send_sync_request(target, msg).await {
-                    tracing::trace!(target=?target, error=?e, "replication: sync_request send failed");
-                }
+                request_chunk(dispatcher, state, target, msg, now).await;
             }
         }
     }
@@ -1447,6 +1428,90 @@ async fn on_tick(
             }
         }
     }
+}
+
+/// Send one SyncRequest to the leader `target`, unless it is in catch-up
+/// backoff.
+async fn request_chunk(
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    target: NodeId,
+    mut msg: SyncRequest,
+    now: Instant,
+) {
+    // R-28 catchup backoff: a buggy/byzantine leader that advertises an
+    // ever-growing tail but ships empty responses would otherwise be asked
+    // at the heartbeat cadence forever. Once the empty-response count crosses
+    // `CATCHUP_BACKOFF_THRESHOLD` (3), the tracker stamps `backoff_until`;
+    // requests within that window are skipped entirely. A non-empty response
+    // resets the counter through `record_progress` on the apply path.
+    if state.backoff.lock().is_in_backoff(target, now) {
+        tracing::trace!(
+            target = target,
+            "replication: skipping SyncRequest — leader is in catchup backoff"
+        );
+        return;
+    }
+    // R-23 request-token correlation. The SyncRequest comes in with a
+    // `request_id = 0` placeholder; the runtime mints a random 64-bit token
+    // from `getrandom` here, records `(leader, token)` in the
+    // outstanding-requests set, and stamps the wire frame with the minted
+    // value before send. Inbound SyncResponse / SyncNack must carry a token
+    // still in the set; stale responses (re-issue races, late-arriving NACKs
+    // from prior requests the replica already timed out) drop on the apply
+    // path.
+    let mut id_bytes = [0u8; 8];
+    if getrandom::fill(&mut id_bytes).is_err() {
+        tracing::trace!(
+            target = target,
+            "replication: getrandom failure; skipping SyncRequest"
+        );
+        return;
+    }
+    let token = u64::from_le_bytes(id_bytes);
+    msg.request_id = token;
+    state.outstanding.lock().record(target, token, now);
+    if let Err(e) = dispatcher.send_sync_request(target, msg).await {
+        tracing::trace!(target=?target, error=?e, "replication: sync_request send failed");
+    }
+}
+
+/// A chunk from `leader` landed and the local tail is `tail_seq`: if the
+/// leader is known to hold more, ask for the next chunk now.
+///
+/// One request used to go out per tick, and a response carries one packet, so
+/// a channel replicated at most ~8 KB per 500 ms — and replication is
+/// pull-only, so that was the ceiling for new writes too, not just for a
+/// backlog. One request is still outstanding at a time, and the leader's
+/// bandwidth budget still decides what it ships: a refusal ends the chain
+/// until the next tick.
+async fn continue_catchup(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    leader: NodeId,
+    tail_seq: u64,
+) {
+    let behind = {
+        let t = state.tracker.lock();
+        coordinator.role() == ReplicaRole::Replica
+            && t.believed_leader() == Some(leader)
+            && t.peer_state(leader).is_some_and(|p| p.tail_seq > tail_seq)
+    };
+    if !behind {
+        return;
+    }
+    let msg = SyncRequest {
+        channel_id: inputs.channel_id,
+        since_seq: tail_seq,
+        chunk_max: SYNC_REQUEST_CHUNK_MAX_DEFAULT,
+        request_id: 0,
+        class: inputs.default_bandwidth_class,
+        prefix_digest: inputs.file.chain_digest_before(tail_seq),
+    };
+    let now = tokio::time::Instant::now().into_std();
+    request_chunk(dispatcher, state, leader, msg, now).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1867,6 +1932,10 @@ async fn on_inbound(
                         new_tail = new_tail,
                         "replication: applied chunk"
                     );
+                    if new_tail > pre_apply_tail {
+                        continue_catchup(inputs, coordinator, dispatcher, state, from, new_tail)
+                            .await;
+                    }
                 }
                 Err(super::replication_catchup::ApplyError::SyncFailed {
                     durable_next,
@@ -1994,6 +2063,17 @@ async fn on_inbound(
                                         new_tail = new_tail,
                                         "replication: applied chunk after skip-ahead"
                                     );
+                                    if new_tail > first_seq {
+                                        continue_catchup(
+                                            inputs,
+                                            coordinator,
+                                            dispatcher,
+                                            state,
+                                            from,
+                                            new_tail,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -4723,6 +4803,102 @@ mod tests {
             1,
             "Foreground admit must ship a SyncResponse",
         );
+    }
+
+    /// A chunk that advanced the tail asks for the next one at once, from the
+    /// new tail; the tick does not ask for it a second time; and the chain
+    /// ends where the leader's known tail does.
+    #[tokio::test]
+    async fn a_chunk_that_makes_progress_requests_the_next_one_at_once() {
+        use crate::adapter::net::redex::replication::SyncEvent;
+
+        let mut inputs = build_inputs(0x10, vec![0x10, 0x20], 10_000);
+        let file = inputs.file.clone();
+        let tail_file = file.clone();
+        inputs.tail_provider = Arc::new(move || tail_file.next_seq());
+        let cid = inputs.channel_id;
+        let (coordinator, _registry) = build_coordinator(0x10, vec![0x10, 0x20]);
+        coordinator
+            .transition_to(
+                ReplicaRole::Replica,
+                super::super::replication_state::TransitionSignal::CapabilitySelected,
+            )
+            .await
+            .unwrap();
+        let recorder = Arc::new(RecorderDispatcher::default());
+        let dispatcher = recorder.clone() as Arc<dyn ReplicationDispatcher>;
+        let tracker = Arc::new(Mutex::new(HeartbeatTracker::new(10_000)));
+        tracker
+            .lock()
+            .record_heartbeat(0x20, ReplicaRole::Leader, 3, Instant::now());
+        let state = build_state(tracker, build_budget());
+
+        let respond = |first_seq: u64, request_id: u64, events: Vec<SyncEvent>| {
+            let msg = SyncResponse {
+                channel_id: cid,
+                first_seq,
+                leader_first_retained_seq: 0,
+                events,
+                request_id,
+                prev_digest: None,
+            };
+            let event = Inbound::SyncResponse { from: 0x20, msg };
+            on_inbound(&inputs, &coordinator, &dispatcher, &state, event)
+        };
+        let event = |event_seq| SyncEvent {
+            event_seq,
+            payload: bytes::Bytes::from_static(b"event"),
+        };
+        let requests = || recorder.sync_requests.lock().clone();
+
+        // The tick opens the chain.
+        on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+        assert_eq!(requests().len(), 1);
+        // With no tick in between, each chunk draws the next request.
+        for seq in 0..2 {
+            let (leader, request) = requests().pop().unwrap();
+            assert_eq!((leader, request.since_seq), (0x20, seq));
+            respond(seq, request.request_id, vec![event(seq)]).await;
+            assert_eq!(file.next_seq(), seq + 1);
+            assert_eq!(requests().len() as u64, seq + 2);
+        }
+        let (_, last) = requests().pop().unwrap();
+        assert_eq!(last.since_seq, 2);
+        assert_eq!(last.prefix_digest, file.chain_digest_before(2));
+
+        // That request is in flight, so a tick does not duplicate it.
+        on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+        assert_eq!(requests().len(), 3);
+        // Once it is old enough to be lost, a tick asks again.
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(6));
+        if let Some(long_ago) = long_ago {
+            state
+                .outstanding
+                .lock()
+                .take(0x20, last.request_id, Instant::now());
+            state
+                .outstanding
+                .lock()
+                .record(0x20, last.request_id, long_ago);
+            on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+            assert_eq!(requests().len(), 4, "a lost request is retried");
+        }
+
+        // The last known event: caught up, so nothing more is asked for.
+        let before = requests().len();
+        let (_, last) = requests().pop().unwrap();
+        respond(2, last.request_id, vec![event(2)]).await;
+        assert_eq!(file.next_seq(), 3);
+        assert_eq!(requests().len(), before);
+
+        // A response that makes no progress never chains either.
+        state
+            .tracker
+            .lock()
+            .record_heartbeat(0x20, ReplicaRole::Leader, 9, Instant::now());
+        state.outstanding.lock().record(0x20, 77, Instant::now());
+        respond(3, 77, Vec::new()).await;
+        assert_eq!(requests().len(), before);
     }
 
     // BUG_AUDIT_2026_11_14 REPL-08: an apply that appends and then fails
