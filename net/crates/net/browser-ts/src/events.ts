@@ -489,10 +489,11 @@ function invoke<E>(handler: (event: E) => void, event: E): void {
  * regression there.
  */
 export function parseJsonPreservingU64(json: string): unknown {
-  const keys = U64_EVENT_KEYS.join('|');
-  const exact = json.replace(new RegExp(`("(?:${keys})"\\s*:\\s*)(\\d+)`, 'g'), '$1"$2"');
-  return JSON.parse(exact);
+  return JSON.parse(json.replace(UNQUOTED_U64, '$1"$2"'));
 }
+
+/** Built once: every event from the leaf is parsed with it. */
+const UNQUOTED_U64 = new RegExp(`("(?:${U64_EVENT_KEYS.join('|')})"\\s*:\\s*)(\\d+)`, 'g');
 
 /** An object field as a record, or an empty one. */
 function record(value: unknown): Record<string, unknown> {
