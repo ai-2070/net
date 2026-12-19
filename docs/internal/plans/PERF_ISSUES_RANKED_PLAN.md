@@ -43,6 +43,7 @@ Newest last. The tables below keep the state as audited.
 | 17 | 2026-12-19 | A disk-backed replica syncs once per heartbeat, for every chunk since the last, and advertises a tail only after that. Loopback, on disk: 4.1 → 45 MB/s | `a_failed_sync_holds_the_advertised_tail_until_a_sync_succeeds` now covers several chunks sharing one sync, and a failed one |
 | 22 | 2026-12-19 | `sync_blob` syncs chunk files on the blocking pool, up to eight at once, instead of one after another on an async worker | `sync_blob_fails_when_any_one_chunk_cannot_sync`. Not re-measured |
 | 36 | 2026-12-19 | Finding an admission or revocation header walks the header names in place and never scans the body | `request_names_header_agrees_with_the_decoder`. Not re-measured |
+| 2, and 1 step 2 | 2026-12-19 | A replica pulls the log as a byte range, up to 256 KiB per round trip, so an event of any size up to 64 MiB replicates. Lost packets are asked for again individually. New dispatch codes `0x24` and `0x25`, used only with a leader whose heartbeat offers them | `events_larger_than_a_packet_replicate`, `full_size_chunks_replicate_to_a_peer`, `a_range_pull_survives_a_lossy_link`, `a_leader_that_predates_ranges_still_replicates_small_events` |
 
 ## How to read the tables
 
@@ -325,8 +326,13 @@ Made by the owner on 2026-12-19.
 3. **Wire changes (1 step 2, 18):** replication goes first. Issue 18 waits until a
    protected relay is shown to be CPU-bound.
 
-Still open: the target call rate that sets the new replay caps, and the release
-that carries the replication wire change.
+The replay caps were raised 16 times, to ~200 calls/s per caller. No target rate
+was given, so this is a choice to confirm; `MeshBuilder::admission_replay`
+overrides it.
+
+Still open: the release that carries the replication wire change (1 step 2). It
+needs no coordination: a replica only uses it with a leader that advertises it,
+and a mixed pair behaves as before.
 
 ## Measurements
 
@@ -354,6 +360,25 @@ replication runs were one 20 s window each.
 | BLAKE2s MAC / BLAKE3, ~8 KB | 9.6 µs / 1.4 µs |
 | Append plus three fsyncs, 8 KB / 256 KiB | 1.76 ms / 1.83 ms |
 | Load balancer at 50 endpoints, round robin / consistent hash | 0.72 µs / 239 µs |
+
+### After the fixes
+
+Same machine and harness, 2026-12-19. One 20 s window per replication row.
+
+| What | Before | After |
+|---|---|---|
+| Replication, 1 KiB events, in memory | 13.6 KiB/s | 61,400 KiB/s |
+| Replication, 1 KiB events, on disk | 13.6 KiB/s | 62,500 KiB/s |
+| Replication, 64 B events, in memory | not measured | 52,300 KiB/s |
+| Replication, 9,000 B events | none arrived | 61,800 KiB/s |
+| A 4 MiB replicated blob chunk | not attempted; 64 KiB never arrived | 1.0 s, most of it waiting for the next heartbeat |
+| One caller offering 100 protected calls/s for 20 minutes | refused from second 41 | never refused |
+| Token-gated publish, no subscribers | 37.8 µs | 0.33 µs |
+| Redex 1 KiB append, reader holding a slice, 256 MiB live | 82 ms | 0.6 µs |
+
+Replication is now held by its default bandwidth budget, 62.5 MB/s (about
+61,000 KiB/s; short runs also spend the initial credit). The other landed
+fixes were tested but not timed again.
 
 **Limits.** Loopback has no real latency or loss. Fsync and allocator costs
 differ on Linux. The harness is not committed; slice C should add a replication

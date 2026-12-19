@@ -279,6 +279,51 @@ async fn await_roles(
     }
 }
 
+/// A blob of full 4 MiB chunks replicates to a peer. Each chunk is one event
+/// in its own channel, so before range sync none over ~8 KB ever arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_size_chunks_replicate_to_a_peer() {
+    use net::adapter::net::dataforts::blob::{ChunkRef, Encoding};
+
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_a, &node_b).await;
+    let redex_a = Arc::new(Redex::new());
+    let redex_b = Arc::new(Redex::new());
+    redex_a.enable_replication(node_a.clone());
+    redex_b.enable_replication(node_b.clone());
+    let rep_cfg = pinned_replication_cfg(node_a.node_id(), node_b.node_id());
+    let adapter_a =
+        MeshBlobAdapter::new("mesh-a", redex_a.clone()).with_replication(rep_cfg.clone());
+    let adapter_b = MeshBlobAdapter::new("mesh-b", redex_b.clone()).with_replication(rep_cfg);
+
+    let chunk = 4 << 20;
+    let payload: Vec<u8> = (0..2 * chunk + 12_345)
+        .map(|i: usize| (i ^ (i >> 9)) as u8)
+        .collect();
+    let chunks = payload
+        .chunks(chunk)
+        .map(|c| ChunkRef {
+            hash: blake3::hash(c).into(),
+            size: c.len() as u32,
+        })
+        .collect::<Vec<_>>();
+    let blob = BlobRef::manifest("mesh://full-size", Encoding::Replicated, chunks).expect("ref");
+    adapter_a.store(&blob, &payload).await.expect("A store");
+    adapter_b.prefetch(&blob).await.expect("B prefetch");
+    drive_chunk_roles_for(&blob, &redex_a, &redex_b).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let fetched = loop {
+        match adapter_b.fetch(&blob).await {
+            Ok(bytes) => break bytes,
+            Err(e) => assert!(tokio::time::Instant::now() < deadline, "never arrived: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(fetched[..] == payload[..]);
+}
+
 /// A stores a blob; B prefetches it; B reads back the original
 /// bytes via the standard `adapter.fetch` path. Closes the loop
 /// PR-5i opened: the prefetch isn't decision-only any more —

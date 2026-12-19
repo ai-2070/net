@@ -46,6 +46,9 @@ pub struct PeerState {
     /// Replica-side: lag-from-leader = leader_tail - our_tail (the
     /// inverse).
     pub tail_seq: u64,
+    /// `SYNC_FEATURE_*` bits from its most recent heartbeat
+    /// ([`HeartbeatTracker::record_features`]).
+    pub features: u8,
 }
 
 /// Tracker over inbound heartbeats. The coordinator's eventual
@@ -135,6 +138,7 @@ impl HeartbeatTracker {
                 last_seen: now,
                 role,
                 tail_seq,
+                features: 0,
             },
         );
         if role == ReplicaRole::Leader {
@@ -179,6 +183,15 @@ impl HeartbeatTracker {
                     }
                 }
             }
+        }
+    }
+
+    /// Record what `peer`'s heartbeat said it can do. Call it after
+    /// [`Self::record_heartbeat`], which resets it: a peer that came back on
+    /// an older version no longer can.
+    pub fn record_features(&mut self, peer: NodeId, features: u8) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.features = features;
         }
     }
 

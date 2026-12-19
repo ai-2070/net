@@ -41956,8 +41956,9 @@ impl MeshNode {
         router: &dyn super::redex::ReplicationInboundRouter,
     ) {
         use super::redex::{
-            Inbound, SyncHeartbeat, SyncNack, SyncRequest, SyncResponse, DISPATCH_SYNC_HEARTBEAT,
-            DISPATCH_SYNC_NACK, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
+            Inbound, SyncHeartbeat, SyncNack, SyncRangePart, SyncRangeRequest, SyncRequest,
+            SyncResponse, DISPATCH_SYNC_HEARTBEAT, DISPATCH_SYNC_NACK, DISPATCH_SYNC_RANGE_PART,
+            DISPATCH_SYNC_RANGE_REQUEST, DISPATCH_SYNC_REQUEST, DISPATCH_SYNC_RESPONSE,
         };
         if payload.len() < 3 {
             return;
@@ -42007,7 +42008,27 @@ impl MeshNode {
                 ),
                 Err(_) => return,
             },
-            // Reserved range `0x24..0x2F` lands here when a future
+            DISPATCH_SYNC_RANGE_REQUEST => match SyncRangeRequest::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncRangeRequest {
+                        from: from_node,
+                        msg,
+                    },
+                ),
+                Err(_) => return,
+            },
+            DISPATCH_SYNC_RANGE_PART => match SyncRangePart::from_bytes(payload) {
+                Ok(msg) => (
+                    msg.channel_id,
+                    Inbound::SyncRangePart {
+                        from: from_node,
+                        msg,
+                    },
+                ),
+                Err(_) => return,
+            },
+            // Reserved range `0x26..0x2F` lands here when a future
             // peer uses a code we haven't taught yet — silently
             // drop per the opaque-forwarding contract from
             // `SUBPROTOCOLS.md`.
@@ -65237,6 +65258,7 @@ mod replication_dispatch_tests {
             tail_seq: 42,
             role: ReplicaRole::Leader,
             wall_clock_ms: 0,
+            features: 0,
         };
         let payload = hb.to_bytes();
         let router = RecorderRouter::default();
@@ -65352,6 +65374,7 @@ mod replication_dispatch_tests {
             tail_seq: 0,
             role: ReplicaRole::Leader,
             wall_clock_ms: 0,
+            features: 0,
         };
         let mut payload = hb.to_bytes();
         payload[0] = 0x00;
@@ -65372,6 +65395,7 @@ mod replication_dispatch_tests {
             tail_seq: 0,
             role: ReplicaRole::Leader,
             wall_clock_ms: 0,
+            features: 0,
         };
         let payload = hb.to_bytes();
         let router = RecorderRouter::default();

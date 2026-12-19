@@ -537,6 +537,9 @@ impl VirtualCluster {
                 // exercise it (covered by unit tests).
             }
             Inbound::Shutdown => unreachable!("DST harness doesn't queue Shutdown"),
+            Inbound::SyncRangeRequest { .. } | Inbound::SyncRangePart { .. } => {
+                unreachable!("the harness sends no range requests")
+            }
         }
     }
 

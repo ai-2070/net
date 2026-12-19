@@ -1435,6 +1435,39 @@ impl RedexFile {
         out
     }
 
+    /// Read the events from `start` that cover the first `bytes` bytes of
+    /// `[start, end)`, each costing `payload_len + per_event_overhead`: the
+    /// event that reaches `bytes` is the last one read. Where
+    /// [`Self::read_range_limited`] stops before the budget is exceeded, this
+    /// stops once it is met, for a caller that wants a byte range.
+    pub(super) fn read_range_covering(
+        &self,
+        start: u64,
+        end: u64,
+        bytes: u64,
+        per_event_overhead: u64,
+    ) -> Vec<RedexEvent> {
+        let mut state = self.inner.state.lock();
+        let lo = state.index.partition_point(|e| e.seq < start);
+        let mut covered: u64 = 0;
+        let entries: Vec<RedexEntry> = state.index[lo..]
+            .iter()
+            .take_while(|e| {
+                let wanted = e.seq < end && covered < bytes;
+                covered = covered
+                    .saturating_add(u64::from(e.payload_len))
+                    .saturating_add(per_event_overhead);
+                wanted
+            })
+            .copied()
+            .collect();
+        let segment = &mut state.segment;
+        entries
+            .iter()
+            .filter_map(|entry| materialize(entry, segment))
+            .collect()
+    }
+
     /// Read a single event by sequence. Returns `None` when `seq`
     /// has been evicted or was never appended. Convenience over
     /// [`Self::read_range(seq, seq + 1)`]; saves the `Vec`

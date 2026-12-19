@@ -10,9 +10,13 @@
 //! - `SyncResponse`  (`0x21`, leader → replica) — variable; bounded by
 //!   the matching request's `chunk_max`, plus an optional 8-byte
 //!   prev digest (REPL-07).
-//! - `SyncHeartbeat` (`0x22`, bidirectional)    — 52 bytes, fixed.
+//! - `SyncHeartbeat` (`0x22`, bidirectional)    — 52 bytes, plus one
+//!   feature byte.
 //! - `SyncNack`      (`0x23`, leader → replica) — variable; carries
 //!   an optional UTF-8 diagnostic.
+//! - `SyncRangeRequest` (`0x24`, replica → leader) and `SyncRangePart`
+//!   (`0x25`, leader → replica): a byte range of the log in as many packets
+//!   as it needs. Sent only to a leader whose heartbeat says it serves them.
 //!
 //! Encoding conventions (LOCKED, mirroring §2 of the plan):
 //!
@@ -26,8 +30,8 @@
 //!
 //! Election is wire-free — `StandbyGroup` invokes RedEX's deterministic
 //! `elect()` selection function from local state, so no `LEADER_ELECTION`
-//! dispatch code exists. Reserved range `0x24..=0x2F` (12 codes) is held
-//! for future variants (range-bounded sync, parallel-stream sync, etc.).
+//! dispatch code exists. Reserved range `0x26..=0x2F` (10 codes) is held
+//! for future variants.
 //!
 //! Codec layer only — daemon, heartbeat loop, election integration, and
 //! `ReplicationCoordinator` itself land in Phases C / D / E.
@@ -54,10 +58,17 @@ pub const DISPATCH_SYNC_HEARTBEAT: u8 = 0x22;
 /// Leader → replica: structured rejection (typed `error_code`).
 pub const DISPATCH_SYNC_NACK: u8 = 0x23;
 
+/// Replica → leader: ask for a byte range of the log.
+pub const DISPATCH_SYNC_RANGE_REQUEST: u8 = 0x24;
+/// Leader → replica: one packet of the answer to a range request.
+pub const DISPATCH_SYNC_RANGE_PART: u8 = 0x25;
+
+/// [`SyncHeartbeat::features`]: the sender answers [`SyncRangeRequest`]s.
+pub const SYNC_FEATURE_RANGES: u8 = 1;
+
 /// Reserved range upper bound (exclusive) for future
-/// `DISPATCH_REPLICA_SYNC` variants. `0x24..0x2F` is reserved for
-/// range-bounded sync, parallel-stream sync, etc.; document each new
-/// code in `SUBPROTOCOLS.md` as it lands.
+/// `DISPATCH_REPLICA_SYNC` variants. `0x26..0x2F` is unassigned;
+/// document each new code in `SUBPROTOCOLS.md` as it lands.
 pub const DISPATCH_REPLICA_SYNC_RESERVED_END: u8 = 0x30;
 
 /// Fixed encoded size of a v0.2 [`SyncRequest`] message including
@@ -81,8 +92,9 @@ pub const SYNC_REQUEST_SIZE_V2_CLASS: usize = SYNC_REQUEST_SIZE + 1; // 56
 /// that predates the field reads the class byte and ignores the rest.
 pub const SYNC_REQUEST_SIZE_V3_DIGEST: usize = SYNC_REQUEST_SIZE_V2_CLASS + 8; // 64
 
-/// Fixed encoded size of a [`SyncHeartbeat`] message including the
-/// 3-byte subprotocol header.
+/// Encoded size of a [`SyncHeartbeat`] message without features,
+/// including the 3-byte subprotocol header. One that has any is a byte
+/// longer; a decoder that predates the byte ignores it.
 pub const SYNC_HEARTBEAT_SIZE: usize = 3 + 32 + 8 + 1 + 8; // 52
 
 /// Domain-separation label for the BLAKE2s hash that turns a channel
@@ -341,6 +353,53 @@ pub struct SyncHeartbeat {
     /// liveness logic — those route through `tail_seq` + reliable-
     /// stream ack accounting.
     pub wall_clock_ms: u64,
+    /// What the sender can do beyond the original protocol, as
+    /// `SYNC_FEATURE_*` bits. Zero from a peer that predates the field.
+    pub features: u8,
+}
+
+/// Replica → leader: ask for `len` bytes of the log seen as a byte stream
+/// from `since_seq`, starting `offset` bytes in. The stream is each event in
+/// order as `event_seq (u64 LE) ‖ payload_len (u32 LE) ‖ payload`, so it can
+/// carry an event of any size and any number of events. Answered by
+/// [`SyncRangePart`]s, or refused by a [`SyncNack`] as a [`SyncRequest`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRangeRequest {
+    /// 32-byte BLAKE2s hash of the channel name.
+    pub channel_id: ChannelId,
+    /// The event the byte stream starts at: the replica's tail.
+    pub since_seq: u64,
+    /// First byte wanted, counted from the start of the stream.
+    pub offset: u64,
+    /// Bytes wanted. The leader may send fewer.
+    pub len: u32,
+    /// Replica-minted correlation token, echoed on every part.
+    pub request_id: u64,
+    /// Bandwidth class, as on [`SyncRequest::class`].
+    pub class: super::bandwidth::BandwidthClass,
+    /// The replica's chain digest below `since_seq`, checked as
+    /// [`SyncRequest::prefix_digest`] is.
+    pub prefix_digest: Option<u64>,
+}
+
+/// Leader → replica: one packet of the answer to a [`SyncRangeRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRangePart {
+    /// 32-byte BLAKE2s hash of the channel name.
+    pub channel_id: ChannelId,
+    /// Echo of [`SyncRangeRequest::request_id`].
+    pub request_id: u64,
+    /// Echo of [`SyncRangeRequest::since_seq`].
+    pub since_seq: u64,
+    /// Where `bytes` start in the stream.
+    pub offset: u64,
+    /// Where the whole answer ends in the stream, the same on every part.
+    pub reply_end: u64,
+    /// The leader's chain digest below `since_seq`, as on
+    /// [`SyncResponse::prev_digest`].
+    pub prev_digest: Option<u64>,
+    /// Stream bytes. Empty only when the leader has nothing at `offset`.
+    pub bytes: bytes::Bytes,
 }
 
 /// Leader → replica: structured rejection. The leader MUST emit this
@@ -676,15 +735,19 @@ impl SyncResponse {
 // ============================================================================
 
 impl SyncHeartbeat {
-    /// Serialize to bytes. Fixed [`SYNC_HEARTBEAT_SIZE`] (52) bytes.
+    /// Serialize to bytes: [`SYNC_HEARTBEAT_SIZE`] (52), and one more when
+    /// [`features`](Self::features) has any.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(SYNC_HEARTBEAT_SIZE);
+        let mut buf = Vec::with_capacity(SYNC_HEARTBEAT_SIZE + 1);
         put_header(&mut buf, DISPATCH_SYNC_HEARTBEAT);
         buf.put_slice(self.channel_id.as_bytes());
         buf.put_u64_le(self.tail_seq);
         buf.put_u8(self.role.to_wire());
         buf.put_u64_le(self.wall_clock_ms);
         debug_assert_eq!(buf.len(), SYNC_HEARTBEAT_SIZE);
+        if self.features != 0 {
+            buf.put_u8(self.features);
+        }
         buf
     }
 
@@ -704,11 +767,120 @@ impl SyncHeartbeat {
         let role_byte = cursor.get_u8();
         let role = ReplicaRole::from_wire(role_byte).ok_or(WireError::BadRole(role_byte))?;
         let wall_clock_ms = cursor.get_u64_le();
+        let features = if cursor.has_remaining() {
+            cursor.get_u8()
+        } else {
+            0
+        };
         Ok(Self {
             channel_id,
             tail_seq,
             role,
             wall_clock_ms,
+            features,
+        })
+    }
+}
+
+// ============================================================================
+// SyncRangeRequest — 0x24, replica → leader
+// SyncRangePart    — 0x25, leader → replica
+// ============================================================================
+
+/// Encoded size of a [`SyncRangeRequest`], including the 3-byte header.
+pub const SYNC_RANGE_REQUEST_SIZE: usize = 3 + 32 + 8 + 8 + 4 + 8 + 1 + 1 + 8;
+
+/// A [`SyncRangePart`]'s bytes besides the stream bytes it carries.
+const SYNC_RANGE_PART_FIXED_BYTES: usize = 3 + 32 + 8 + 8 + 8 + 8 + 1 + 8;
+
+/// The most stream bytes one [`SyncRangePart`] carries: what fits one packet.
+pub const SYNC_RANGE_PART_MAX_BYTES: usize =
+    net_wire::protocol::MAX_EVENT_SIZE - SYNC_RANGE_PART_FIXED_BYTES;
+
+/// Write an optional digest at a fixed width: a presence byte, then the value.
+fn put_digest(buf: &mut Vec<u8>, digest: Option<u64>) {
+    buf.put_u8(u8::from(digest.is_some()));
+    buf.put_u64_le(digest.unwrap_or(0));
+}
+
+/// The inverse of [`put_digest`]. Caller ensures 9 bytes remain.
+fn get_digest(cursor: &mut &[u8]) -> Option<u64> {
+    let present = cursor.get_u8() != 0;
+    let value = cursor.get_u64_le();
+    present.then_some(value)
+}
+
+impl SyncRangeRequest {
+    /// Serialize to [`SYNC_RANGE_REQUEST_SIZE`] bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(SYNC_RANGE_REQUEST_SIZE);
+        put_header(&mut buf, DISPATCH_SYNC_RANGE_REQUEST);
+        buf.put_slice(self.channel_id.as_bytes());
+        buf.put_u64_le(self.since_seq);
+        buf.put_u64_le(self.offset);
+        buf.put_u32_le(self.len);
+        buf.put_u64_le(self.request_id);
+        buf.put_u8(self.class.as_u8());
+        put_digest(&mut buf, self.prefix_digest);
+        debug_assert_eq!(buf.len(), SYNC_RANGE_REQUEST_SIZE);
+        buf
+    }
+
+    /// Deserialize from bytes. Bytes past the known fields are left for
+    /// future ones.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
+        let mut cursor = check_header(data, DISPATCH_SYNC_RANGE_REQUEST)?;
+        if data.len() < SYNC_RANGE_REQUEST_SIZE {
+            return Err(WireError::Truncated {
+                need: SYNC_RANGE_REQUEST_SIZE,
+                have: data.len(),
+            });
+        }
+        Ok(Self {
+            channel_id: get_channel_id(&mut cursor),
+            since_seq: cursor.get_u64_le(),
+            offset: cursor.get_u64_le(),
+            len: cursor.get_u32_le(),
+            request_id: cursor.get_u64_le(),
+            class: super::bandwidth::BandwidthClass::from_wire_or_default(cursor.get_u8()),
+            prefix_digest: get_digest(&mut cursor),
+        })
+    }
+}
+
+impl SyncRangePart {
+    /// Serialize to bytes: a fixed header, then the stream bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(SYNC_RANGE_PART_FIXED_BYTES + self.bytes.len());
+        put_header(&mut buf, DISPATCH_SYNC_RANGE_PART);
+        buf.put_slice(self.channel_id.as_bytes());
+        buf.put_u64_le(self.request_id);
+        buf.put_u64_le(self.since_seq);
+        buf.put_u64_le(self.offset);
+        buf.put_u64_le(self.reply_end);
+        put_digest(&mut buf, self.prev_digest);
+        debug_assert_eq!(buf.len(), SYNC_RANGE_PART_FIXED_BYTES);
+        buf.put_slice(&self.bytes);
+        buf
+    }
+
+    /// Deserialize from bytes. Everything after the header is stream bytes.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, WireError> {
+        let mut cursor = check_header(data, DISPATCH_SYNC_RANGE_PART)?;
+        if data.len() < SYNC_RANGE_PART_FIXED_BYTES {
+            return Err(WireError::Truncated {
+                need: SYNC_RANGE_PART_FIXED_BYTES,
+                have: data.len(),
+            });
+        }
+        Ok(Self {
+            channel_id: get_channel_id(&mut cursor),
+            request_id: cursor.get_u64_le(),
+            since_seq: cursor.get_u64_le(),
+            offset: cursor.get_u64_le(),
+            reply_end: cursor.get_u64_le(),
+            prev_digest: get_digest(&mut cursor),
+            bytes: bytes::Bytes::copy_from_slice(cursor),
         })
     }
 }
@@ -1129,6 +1301,7 @@ mod tests {
                 tail_seq: 0xCAFE,
                 role,
                 wall_clock_ms: 1_700_000_000_000,
+                features: 0,
             };
             let bytes = original.to_bytes();
             assert_eq!(bytes.len(), SYNC_HEARTBEAT_SIZE);
@@ -1144,6 +1317,7 @@ mod tests {
             tail_seq: 0,
             role: ReplicaRole::Leader,
             wall_clock_ms: 0,
+            features: 0,
         }
         .to_bytes();
         // role byte is at offset 3 + 32 + 8 = 43
@@ -1420,5 +1594,65 @@ mod tests {
                 "{cut}-byte frame"
             );
         }
+    }
+
+    #[test]
+    fn range_messages_round_trip_and_refuse_every_truncation() {
+        for digest in [None, Some(0), Some(u64::MAX)] {
+            let request = SyncRangeRequest {
+                channel_id: ChannelId::from_bytes([7; 32]),
+                since_seq: 11,
+                offset: u64::MAX - 1,
+                len: 262_144,
+                request_id: 99,
+                class: super::super::bandwidth::BandwidthClass::Background,
+                prefix_digest: digest,
+            };
+            let wire = request.to_bytes();
+            assert_eq!(wire.len(), SYNC_RANGE_REQUEST_SIZE);
+            assert_eq!(SyncRangeRequest::from_bytes(&wire), Ok(request));
+            for cut in 0..wire.len() {
+                assert!(SyncRangeRequest::from_bytes(&wire[..cut]).is_err());
+            }
+
+            let part = SyncRangePart {
+                channel_id: ChannelId::from_bytes([7; 32]),
+                request_id: 99,
+                since_seq: 11,
+                offset: 5,
+                reply_end: 5 + SYNC_RANGE_PART_MAX_BYTES as u64,
+                prev_digest: digest,
+                bytes: vec![3u8; SYNC_RANGE_PART_MAX_BYTES].into(),
+            };
+            let wire = part.to_bytes();
+            assert_eq!(wire.len(), net_wire::protocol::MAX_EVENT_SIZE);
+            assert_eq!(SyncRangePart::from_bytes(&wire), Ok(part));
+            for cut in 0..SYNC_RANGE_PART_FIXED_BYTES {
+                assert!(SyncRangePart::from_bytes(&wire[..cut]).is_err());
+            }
+        }
+    }
+
+    /// The feature byte is how a replica learns what its leader can serve, so
+    /// both directions of a mixed-version pair have to read it right.
+    #[test]
+    fn the_heartbeat_feature_byte_is_optional_both_ways() {
+        let mut hb = SyncHeartbeat {
+            channel_id: ChannelId::from_bytes([7; 32]),
+            tail_seq: 3,
+            role: ReplicaRole::Leader,
+            wall_clock_ms: 5,
+            features: SYNC_FEATURE_RANGES,
+        };
+        let wire = hb.to_bytes();
+        assert_eq!(wire.len(), SYNC_HEARTBEAT_SIZE + 1);
+        assert_eq!(SyncHeartbeat::from_bytes(&wire), Ok(hb.clone()));
+        // An older sender's frame, which is also all an older receiver reads.
+        hb.features = 0;
+        assert_eq!(hb.to_bytes(), wire[..SYNC_HEARTBEAT_SIZE]);
+        assert_eq!(
+            SyncHeartbeat::from_bytes(&wire[..SYNC_HEARTBEAT_SIZE]),
+            Ok(hb)
+        );
     }
 }

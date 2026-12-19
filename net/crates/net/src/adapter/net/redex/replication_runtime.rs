@@ -49,7 +49,8 @@ use tokio::task::JoinHandle;
 
 use super::file::RedexFile;
 use super::replication::{
-    ChannelId, ReplicaRole, SyncHeartbeat, SyncNack, SyncRequest, SyncResponse,
+    ChannelId, ReplicaRole, SyncHeartbeat, SyncNack, SyncNackError, SyncRangePart,
+    SyncRangeRequest, SyncRequest, SyncResponse, SYNC_FEATURE_RANGES,
 };
 use super::replication_budget::BandwidthBudget;
 use super::replication_catchup::{
@@ -57,6 +58,7 @@ use super::replication_catchup::{
 };
 use super::replication_coordinator::{ChannelIdentity, CoordinatorError, ReplicationCoordinator};
 use super::replication_heartbeat::HeartbeatTracker;
+use super::replication_range::{serve_range, RangeOutcome, RangePull, RangeStep, Taken};
 use super::replication_step::{
     election_outcome, tick, OutboundMessage, TickInputs, SYNC_REQUEST_CHUNK_MAX_DEFAULT,
 };
@@ -108,6 +110,25 @@ pub trait ReplicationDispatcher: Send + Sync {
     /// Send a [`SyncNack`] to `target`. See trait-level note on
     /// `Ok(())` semantics.
     async fn send_sync_nack(&self, target: NodeId, msg: SyncNack) -> Result<(), AdapterError>;
+    /// Send a [`SyncRangeRequest`] to the leader `target`. See trait-level
+    /// note on `Ok(())` semantics. The default refuses, for a dispatcher that
+    /// predates range sync.
+    async fn send_range_request(
+        &self,
+        _target: NodeId,
+        _msg: SyncRangeRequest,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Fatal("range sync is not supported".into()))
+    }
+    /// Send a [`SyncRangePart`] to `target`. See trait-level note on `Ok(())`
+    /// semantics, and [`Self::send_range_request`] on the default.
+    async fn send_range_part(
+        &self,
+        _target: NodeId,
+        _msg: SyncRangePart,
+    ) -> Result<(), AdapterError> {
+        Err(AdapterError::Fatal("range sync is not supported".into()))
+    }
 }
 
 /// RTT-lookup function the election uses. Production routes
@@ -177,6 +198,22 @@ impl ReplicationDispatcher for crate::adapter::net::MeshNode {
     async fn send_sync_nack(&self, target: NodeId, msg: SyncNack) -> Result<(), AdapterError> {
         send_redex_payload(self, target, msg.to_bytes()).await
     }
+
+    async fn send_range_request(
+        &self,
+        target: NodeId,
+        msg: SyncRangeRequest,
+    ) -> Result<(), AdapterError> {
+        send_redex_payload(self, target, msg.to_bytes()).await
+    }
+
+    async fn send_range_part(
+        &self,
+        target: NodeId,
+        msg: SyncRangePart,
+    ) -> Result<(), AdapterError> {
+        send_redex_payload(self, target, msg.to_bytes()).await
+    }
 }
 
 /// Resolve a `NodeId` to its peer `SocketAddr` and ship `payload`
@@ -238,6 +275,20 @@ pub enum Inbound {
         from: NodeId,
         /// Wire-format nack.
         msg: SyncNack,
+    },
+    /// Peer (replica) asked us (leader) for a byte range of the log.
+    SyncRangeRequest {
+        /// Originating replica.
+        from: NodeId,
+        /// Wire-format request.
+        msg: SyncRangeRequest,
+    },
+    /// Peer (leader) sent one packet of a byte range we asked for.
+    SyncRangePart {
+        /// Originating leader.
+        from: NodeId,
+        /// Wire-format part.
+        msg: SyncRangePart,
     },
     /// Shutdown signal from `Redex::open_file` cleanup or from
     /// channel-close. Drives `coordinator.transition_to(Idle,
@@ -345,7 +396,10 @@ pub struct ReplicationRuntimeHandle {
 fn is_priority_event(event: &Inbound) -> bool {
     matches!(
         event,
-        Inbound::Shutdown | Inbound::SyncResponse { .. } | Inbound::SyncNack { .. }
+        Inbound::Shutdown
+            | Inbound::SyncResponse { .. }
+            | Inbound::SyncNack { .. }
+            | Inbound::SyncRangePart { .. }
     )
 }
 
@@ -711,6 +765,9 @@ struct RuntimeState {
     /// count, `tick` sends a verifying request even with nothing to
     /// fetch.
     verified: Arc<Mutex<Option<(NodeId, u64)>>>,
+    /// The range pull in progress, if any. While there is one, the tick sends
+    /// no [`SyncRequest`] of its own.
+    pull: Arc<Mutex<Option<RangePull>>>,
 }
 
 /// [`RuntimeState::durable_floor`]'s "nothing waits for a sync".
@@ -862,6 +919,7 @@ pub fn spawn_replication_runtime(
         outstanding: Arc::new(Mutex::new(OutstandingRequests::new())),
         durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
         verified: Arc::new(Mutex::new(None)),
+        pull: Arc::new(Mutex::new(None)),
         placement: inputs.replica_resolver.as_ref().map(|_| PlacementState {
             set: Mutex::new(inputs.replica_set.clone()),
             set_since: Mutex::new(tokio::time::Instant::now()),
@@ -918,6 +976,13 @@ async fn run(
         // heartbeat flood saturating the low-priority lane can't
         // starve SyncResponse / SyncNack / Shutdown — they ride
         // the priority lane and get drained ahead of the flood.
+        let retry_at = state.pull.lock().as_ref().map(|p| p.retry_at);
+        let pull_timer = async {
+            match retry_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             event = priority_inbox.recv() => {
@@ -942,6 +1007,9 @@ async fn run(
             }
             _ = interval.tick() => {
                 on_tick(&inputs, &coordinator, &dispatcher, &state).await;
+            }
+            _ = pull_timer => {
+                on_pull_timeout(&inputs, &coordinator, &dispatcher, &state).await;
             }
             event = inbox.recv() => {
                 match event {
@@ -1231,6 +1299,7 @@ async fn on_tick(
         placement: _,
         durable_floor: floor,
         verified,
+        pull,
     } = state;
     // Source `now` from tokio's clock so the silence-detection
     // pass inside the tracker tick honors tokio::time::pause() in
@@ -1381,6 +1450,11 @@ async fn on_tick(
                 // chunk twice. One older than half a tick is taken for lost:
                 // this is what restarts a chain whose request or response
                 // was dropped, and it is the retry there was before.
+                if pull.lock().is_some() {
+                    // A range pull has its own retry timer, and drops itself
+                    // once its leader is no longer followed.
+                    continue;
+                }
                 let sent = outstanding.lock().newest(target);
                 let in_flight = Duration::from_millis(inputs.heartbeat_ms / 2);
                 if sent.is_some_and(|at| now.saturating_duration_since(at) < in_flight) {
@@ -1538,9 +1612,10 @@ async fn request_chunk(
 /// One request used to go out per tick, and a response carries one packet, so
 /// a channel replicated at most ~8 KB per 500 ms — and replication is
 /// pull-only, so that was the ceiling for new writes too, not just for a
-/// backlog. One request is still outstanding at a time, and the leader's
-/// bandwidth budget still decides what it ships: a refusal ends the chain
-/// until the next tick.
+/// backlog. A leader that serves ranges now sends a window of packets per round
+/// trip ([`start_pull`]); an older one, one packet. Either way one request is
+/// outstanding at a time, and the leader's bandwidth budget decides what it
+/// ships.
 async fn continue_catchup(
     inputs: &RuntimeInputs,
     coordinator: &Arc<ReplicationCoordinator>,
@@ -1555,8 +1630,28 @@ async fn continue_catchup(
             && t.believed_leader() == Some(leader)
             && t.peer_state(leader).is_some_and(|p| p.tail_seq > tail_seq)
     };
+    let pulling = {
+        let mut slot = state.pull.lock();
+        match slot.as_mut() {
+            Some(pull) if pull.leader == leader && pull.base_seq == tail_seq => {
+                if !behind && !pull.mid_event() {
+                    *slot = None;
+                    return;
+                }
+                pull.prefix_digest = inputs.file.chain_digest_before(tail_seq);
+                true
+            }
+            _ => false,
+        }
+    };
+    if pulling {
+        return request_range(inputs, dispatcher, state).await;
+    }
     if !behind {
         return;
+    }
+    if serves_ranges(state, leader) {
+        return start_pull(inputs, dispatcher, state, leader, tail_seq).await;
     }
     let msg = SyncRequest {
         channel_id: inputs.channel_id,
@@ -1584,8 +1679,9 @@ async fn on_inbound(
         backoff,
         outstanding,
         placement: _,
-        durable_floor: floor,
-        verified,
+        durable_floor: _,
+        verified: _,
+        pull,
     } = state;
     // Peer-auth gate. Every inbound replication message must come
     // from a peer in the channel's configured replica_set; any
@@ -1606,6 +1702,8 @@ async fn on_inbound(
         Inbound::SyncRequest { from, .. } => Some(*from),
         Inbound::SyncResponse { from, .. } => Some(*from),
         Inbound::SyncNack { from, .. } => Some(*from),
+        Inbound::SyncRangeRequest { from, .. } => Some(*from),
+        Inbound::SyncRangePart { from, .. } => Some(*from),
     };
     if let Some(from) = from_node {
         if !current_replica_set(inputs, state).contains(&from) {
@@ -1638,12 +1736,16 @@ async fn on_inbound(
             // under tokio::time::pause() — std::Instant::now()
             // wouldn't advance with virtual time and the tick-driven
             // silence check would never fire deterministically.
-            tracker.lock().record_heartbeat(
-                from,
-                msg.role,
-                msg.tail_seq,
-                tokio::time::Instant::now().into_std(),
-            );
+            {
+                let mut t = tracker.lock();
+                t.record_heartbeat(
+                    from,
+                    msg.role,
+                    msg.tail_seq,
+                    tokio::time::Instant::now().into_std(),
+                );
+                t.record_features(from, msg.features);
+            }
             // Dual-leader convergence. A symmetric-RTT election or
             // a partition heal can leave two peers both believing
             // they are Leader for the same channel. Without
@@ -1898,225 +2000,13 @@ async fn on_inbound(
                 );
                 return;
             }
-            // Snapshot the pre-apply tail so the post-apply
-            // result can be classified as "empty" (apply returned
-            // the same tail, no events landed) vs "progress"
-            // (tail advanced). Drives the R-28 catchup-backoff
-            // accounting below.
-            let pre_apply_tail = inputs.file.next_seq();
-            // PERF_AUDIT §5.5 — offload the blocking append_batch +
-            // fsync to the blocking pool so the per-channel select
-            // loop stays responsive to heartbeats / other inbound
-            // messages while the apply lands.
-            let apply_outcome =
-                append_sync_response_async(inputs.file.clone(), msg.clone(), inputs.channel_id)
-                    .await;
-            match apply_outcome {
-                Ok(new_tail) => {
-                    // REPL-07: the leader accepted this replica's prefix
-                    // (or could not check it, which no retry changes), and
-                    // the apply checked the leader's: no verifying request
-                    // is needed until the role or leader changes.
-                    *verified.lock() = Some((from, coordinator.transition_count()));
-                    // Record the post-apply tail on the coordinator
-                    // so capability-tag advertisements ride
-                    // `tip_seq=new_tail` instead of the dead-default
-                    // 0. find_chain_holders picks the freshest
-                    // holder by tip_seq during failover; pre-fix
-                    // every Leader/Replica advertised tip_seq=0
-                    // and lex-smallest holder won selection. Once it is
-                    // durable, that is (REPL-08).
-                    let appended = !msg.events.is_empty();
-                    note_applied(
-                        inputs,
-                        coordinator,
-                        floor,
-                        appended.then_some(msg.first_seq),
-                        new_tail,
-                    );
-                    // R-28 catchup-backoff accounting. If the
-                    // response advanced our tail, the leader is
-                    // making progress — clear any backoff state so
-                    // the next tick can issue another SyncRequest
-                    // immediately. If the response was empty
-                    // (apply returned the same tail) while the
-                    // leader's advertised tail is still strictly
-                    // greater than ours, record an empty strike.
-                    // After `CATCHUP_BACKOFF_THRESHOLD` consecutive
-                    // empties, the tracker stamps a backoff window
-                    // that the outbound dispatch consults.
-                    if new_tail > pre_apply_tail {
-                        backoff.lock().record_progress(from);
-                    } else {
-                        // Pre-fix the strike fired whenever the
-                        // CACHED heartbeat tail was still above ours
-                        // — the cached value can be hundreds of ms
-                        // stale, so a replica that caught up between
-                        // the heartbeat and the response would
-                        // strike against a leader that has nothing
-                        // to send. After
-                        // `CATCHUP_BACKOFF_THRESHOLD` such false
-                        // strikes the leader sat in a 1–30 s
-                        // backoff while nothing was actually wrong.
-                        //
-                        // Guard the strike on heartbeat freshness:
-                        // only when the leader's most recent
-                        // heartbeat is inside the miss-threshold
-                        // window do we trust its claimed `tail_seq`
-                        // as evidence the leader has more data to
-                        // ship. A stale heartbeat is no signal —
-                        // skip the strike entirely.
-                        let now = tokio::time::Instant::now().into_std();
-                        let strike = {
-                            let t = tracker.lock();
-                            let peer = t.peer_state(from);
-                            let lag = t.peer_lag(from, now);
-                            let fresh_window = std::time::Duration::from_millis(
-                                t.heartbeat_ms().saturating_mul(t.miss_threshold() as u64),
-                            );
-                            matches!(
-                                (peer, lag),
-                                (Some(p), Some(elapsed))
-                                    if elapsed < fresh_window && p.tail_seq > new_tail
-                            )
-                        };
-                        if strike {
-                            backoff.lock().record_empty(from, now);
-                        }
-                    }
-                    tracing::trace!(
-                        from = from,
-                        new_tail = new_tail,
-                        "replication: applied chunk"
-                    );
-                    if new_tail > pre_apply_tail {
-                        continue_catchup(inputs, coordinator, dispatcher, state, from, new_tail)
-                            .await;
-                    }
-                }
-                Err(super::replication_catchup::ApplyError::AppendFailed(detail)) => {
-                    // Disk-pressure surface — per plan §7, the
-                    // local file rejected the append (heap segment
-                    // at the 3 GB hard cap, or a disk write fail
-                    // on the persistent tier). Consult the
-                    // configured `UnderCapacity` policy and react.
-                    react_to_disk_failure(inputs, coordinator, state, &detail, from).await;
-                }
-                Err(super::replication_catchup::ApplyError::Diverged { below_seq }) => {
-                    tracing::error!(
-                        from = from,
-                        below_seq = below_seq,
-                        "replication: the leader's chain digest differs from the local log's; nothing appended"
-                    );
-                    quarantine_diverged(inputs, coordinator, state, from, below_seq).await;
-                }
-                Err(super::replication_catchup::ApplyError::GapBeforeChunk {
-                    first_seq,
-                    local_next,
-                    divergence_suspected,
-                }) => {
-                    // Plan §8 skip-ahead — the leader trimmed past
-                    // our local tail; the chunk's first_seq is
-                    // strictly above local_next. Skip the local
-                    // sequence forward to first_seq and retry the
-                    // apply (the chunk's events line up with the
-                    // new tail). On persistent files
-                    // `skip_to` returns an error and we fall back
-                    // to log+drop; the heartbeat-cycle recovery
-                    // path catches us up on the next tick.
-                    coordinator.metrics().incr_skip_ahead();
-                    match inputs.file.skip_to(first_seq) {
-                        Ok(()) => {
-                            // R-13: `first_seq > local_next` is the
-                            // `GapBeforeChunk` invariant; use
-                            // saturating_sub for defense-in-depth.
-                            debug_assert!(first_seq > local_next);
-                            // R-5: when divergence is suspected,
-                            // surface it at warn level with an
-                            // explicit message so operator dashboards
-                            // can see split-brain post-mortems
-                            // separately from routine retention
-                            // trims.
-                            if divergence_suspected {
-                                tracing::warn!(
-                                    from = from,
-                                    from_seq = local_next,
-                                    to_seq = first_seq,
-                                    gap = first_seq.saturating_sub(local_next),
-                                    "replication: skip-ahead crossed leader's retained range — \
-                                     divergent log suspected (split-brain post-mortem)"
-                                );
-                            } else {
-                                tracing::warn!(
-                                    from = from,
-                                    from_seq = local_next,
-                                    to_seq = first_seq,
-                                    gap = first_seq.saturating_sub(local_next),
-                                    "replication: skip-ahead — leader trimmed past local tail"
-                                );
-                            }
-                            // Retry the apply now that the local
-                            // tail matches first_seq. PERF_AUDIT §5.5
-                            // — same off-loop offload as the primary
-                            // apply path above.
-                            let retry_outcome = append_sync_response_async(
-                                inputs.file.clone(),
-                                msg.clone(),
-                                inputs.channel_id,
-                            )
-                            .await;
-                            match retry_outcome {
-                                Ok(new_tail) => {
-                                    let from_seq = (new_tail > first_seq).then_some(first_seq);
-                                    note_applied(inputs, coordinator, floor, from_seq, new_tail);
-                                    tracing::trace!(
-                                        from = from,
-                                        new_tail = new_tail,
-                                        "replication: applied chunk after skip-ahead"
-                                    );
-                                    if new_tail > first_seq {
-                                        continue_catchup(
-                                            inputs,
-                                            coordinator,
-                                            dispatcher,
-                                            state,
-                                            from,
-                                            new_tail,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        from = from,
-                                        error = ?e,
-                                        "replication: apply after skip-ahead failed"
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                from = from,
-                                first_seq = first_seq,
-                                error = %e,
-                                "replication: skip_to rejected; falling back to heartbeat-cycle recovery"
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Remaining ApplyError variants — channel
-                    // mismatch, monotonicity violation, stale
-                    // chunk. Log + drop; reliable-stream /
-                    // heartbeat cycle recovers.
-                    tracing::warn!(
-                        from = from,
-                        error = ?e,
-                        "replication: apply_sync_response failed"
-                    );
-                }
-            }
+            apply_chunk(inputs, coordinator, dispatcher, state, from, msg).await;
+        }
+        Inbound::SyncRangeRequest { from, msg } => {
+            on_range_request(inputs, coordinator, dispatcher, state, from, msg).await;
+        }
+        Inbound::SyncRangePart { from, msg } => {
+            on_range_part(inputs, coordinator, dispatcher, state, from, msg).await;
         }
         Inbound::SyncNack { from, msg } => {
             // R-12: defense-in-depth — validate channel_id at the
@@ -2161,6 +2051,23 @@ async fn on_inbound(
                     return;
                 }
             }
+            // A refusal of the range pull. Backpressure leaves it in place to
+            // ask again shortly, with what it already has; anything else ends
+            // it, and is handled like the same answer to a SyncRequest.
+            let pulling = {
+                let mut slot = pull.lock();
+                let ours = slot.as_ref().is_some_and(|p| p.id == msg.request_id);
+                if ours && msg.error_code == SyncNackError::Backpressure {
+                    let wait = Duration::from_millis(inputs.heartbeat_ms / 4);
+                    if let Some(p) = slot.as_mut() {
+                        p.retry_at = tokio::time::Instant::now() + wait;
+                        p.refused();
+                    }
+                } else if ours {
+                    *slot = None;
+                }
+                ours
+            };
             // Replicas key their retry policy on `error_code`.
             // Phase D §2 retry policy:
             //   1 NotLeader   → re-resolve leader (clear tracker
@@ -2170,7 +2077,6 @@ async fn on_inbound(
             //   3 Backpressure → exponential backoff (handled by
             //                    not issuing the next request)
             //   4 ChannelClosed → withdraw replica role
-            use super::replication::SyncNackError;
             match msg.error_code {
                 SyncNackError::NotLeader => {
                     // R-4: actually clear the believed leader so
@@ -2242,8 +2148,18 @@ async fn on_inbound(
                         "replication: NACK Backpressure — deferring next request"
                     );
                 }
+                SyncNackError::EventTooLarge if !pulling && serves_ranges(state, from) => {
+                    // Too large for one packet, which is all a SyncResponse
+                    // is: fetch it as a byte range instead.
+                    let tail = inputs.file.next_seq();
+                    if msg.since_seq == tail && follows(coordinator, state, from) {
+                        start_pull(inputs, dispatcher, state, from, tail).await;
+                    }
+                }
                 SyncNackError::EventTooLarge => {
-                    // REPL-01: the event cannot cross this transport.
+                    // REPL-01: the event cannot cross this transport (the
+                    // leader predates range sync, or the event is over the
+                    // 64 MiB ceiling).
                     // Skipping it would lose it, so hold position (the
                     // next request asks again) and say why, loudly.
                     tracing::warn!(
@@ -2282,6 +2198,477 @@ async fn on_inbound(
                 }
             }
         }
+    }
+}
+
+/// Replica-side: apply a chunk from the leader `from`, which the caller has
+/// checked is the one this replica follows, and act on the outcome.
+async fn apply_chunk(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    from: NodeId,
+    msg: SyncResponse,
+) {
+    let RuntimeState {
+        tracker,
+        backoff,
+        durable_floor: floor,
+        verified,
+        ..
+    } = state;
+    // Snapshot the pre-apply tail so the post-apply
+    // result can be classified as "empty" (apply returned
+    // the same tail, no events landed) vs "progress"
+    // (tail advanced). Drives the R-28 catchup-backoff
+    // accounting below.
+    let pre_apply_tail = inputs.file.next_seq();
+    // PERF_AUDIT §5.5 — offload the blocking append_batch +
+    // fsync to the blocking pool so the per-channel select
+    // loop stays responsive to heartbeats / other inbound
+    // messages while the apply lands.
+    let apply_outcome =
+        append_sync_response_async(inputs.file.clone(), msg.clone(), inputs.channel_id).await;
+    match apply_outcome {
+        Ok(new_tail) => {
+            // REPL-07: the leader accepted this replica's prefix
+            // (or could not check it, which no retry changes), and
+            // the apply checked the leader's: no verifying request
+            // is needed until the role or leader changes.
+            *verified.lock() = Some((from, coordinator.transition_count()));
+            // Record the post-apply tail on the coordinator
+            // so capability-tag advertisements ride
+            // `tip_seq=new_tail` instead of the dead-default
+            // 0. find_chain_holders picks the freshest
+            // holder by tip_seq during failover; pre-fix
+            // every Leader/Replica advertised tip_seq=0
+            // and lex-smallest holder won selection. Once it is
+            // durable, that is (REPL-08).
+            let appended = !msg.events.is_empty();
+            note_applied(
+                inputs,
+                coordinator,
+                floor,
+                appended.then_some(msg.first_seq),
+                new_tail,
+            );
+            // R-28 catchup-backoff accounting. If the
+            // response advanced our tail, the leader is
+            // making progress — clear any backoff state so
+            // the next tick can issue another SyncRequest
+            // immediately. If the response was empty
+            // (apply returned the same tail) while the
+            // leader's advertised tail is still strictly
+            // greater than ours, record an empty strike.
+            // After `CATCHUP_BACKOFF_THRESHOLD` consecutive
+            // empties, the tracker stamps a backoff window
+            // that the outbound dispatch consults.
+            if new_tail > pre_apply_tail {
+                backoff.lock().record_progress(from);
+            } else {
+                // Pre-fix the strike fired whenever the
+                // CACHED heartbeat tail was still above ours
+                // — the cached value can be hundreds of ms
+                // stale, so a replica that caught up between
+                // the heartbeat and the response would
+                // strike against a leader that has nothing
+                // to send. After
+                // `CATCHUP_BACKOFF_THRESHOLD` such false
+                // strikes the leader sat in a 1–30 s
+                // backoff while nothing was actually wrong.
+                //
+                // Guard the strike on heartbeat freshness:
+                // only when the leader's most recent
+                // heartbeat is inside the miss-threshold
+                // window do we trust its claimed `tail_seq`
+                // as evidence the leader has more data to
+                // ship. A stale heartbeat is no signal —
+                // skip the strike entirely.
+                let now = tokio::time::Instant::now().into_std();
+                let strike = {
+                    let t = tracker.lock();
+                    let peer = t.peer_state(from);
+                    let lag = t.peer_lag(from, now);
+                    let fresh_window = std::time::Duration::from_millis(
+                        t.heartbeat_ms().saturating_mul(t.miss_threshold() as u64),
+                    );
+                    matches!(
+                        (peer, lag),
+                        (Some(p), Some(elapsed))
+                            if elapsed < fresh_window && p.tail_seq > new_tail
+                    )
+                };
+                if strike {
+                    backoff.lock().record_empty(from, now);
+                }
+            }
+            tracing::trace!(
+                from = from,
+                new_tail = new_tail,
+                "replication: applied chunk"
+            );
+            if new_tail > pre_apply_tail {
+                continue_catchup(inputs, coordinator, dispatcher, state, from, new_tail).await;
+            }
+        }
+        Err(super::replication_catchup::ApplyError::AppendFailed(detail)) => {
+            // Disk-pressure surface — per plan §7, the
+            // local file rejected the append (heap segment
+            // at the 3 GB hard cap, or a disk write fail
+            // on the persistent tier). Consult the
+            // configured `UnderCapacity` policy and react.
+            react_to_disk_failure(inputs, coordinator, state, &detail, from).await;
+        }
+        Err(super::replication_catchup::ApplyError::Diverged { below_seq }) => {
+            tracing::error!(
+                from = from,
+                below_seq = below_seq,
+                "replication: the leader's chain digest differs from the local log's; nothing appended"
+            );
+            quarantine_diverged(inputs, coordinator, state, from, below_seq).await;
+        }
+        Err(super::replication_catchup::ApplyError::GapBeforeChunk {
+            first_seq,
+            local_next,
+            divergence_suspected,
+        }) => {
+            // Plan §8 skip-ahead — the leader trimmed past
+            // our local tail; the chunk's first_seq is
+            // strictly above local_next. Skip the local
+            // sequence forward to first_seq and retry the
+            // apply (the chunk's events line up with the
+            // new tail). On persistent files
+            // `skip_to` returns an error and we fall back
+            // to log+drop; the heartbeat-cycle recovery
+            // path catches us up on the next tick.
+            coordinator.metrics().incr_skip_ahead();
+            match inputs.file.skip_to(first_seq) {
+                Ok(()) => {
+                    // R-13: `first_seq > local_next` is the
+                    // `GapBeforeChunk` invariant; use
+                    // saturating_sub for defense-in-depth.
+                    debug_assert!(first_seq > local_next);
+                    // R-5: when divergence is suspected,
+                    // surface it at warn level with an
+                    // explicit message so operator dashboards
+                    // can see split-brain post-mortems
+                    // separately from routine retention
+                    // trims.
+                    if divergence_suspected {
+                        tracing::warn!(
+                            from = from,
+                            from_seq = local_next,
+                            to_seq = first_seq,
+                            gap = first_seq.saturating_sub(local_next),
+                            "replication: skip-ahead crossed leader's retained range — \
+                             divergent log suspected (split-brain post-mortem)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            from = from,
+                            from_seq = local_next,
+                            to_seq = first_seq,
+                            gap = first_seq.saturating_sub(local_next),
+                            "replication: skip-ahead — leader trimmed past local tail"
+                        );
+                    }
+                    // Retry the apply now that the local
+                    // tail matches first_seq. PERF_AUDIT §5.5
+                    // — same off-loop offload as the primary
+                    // apply path above.
+                    let retry_outcome = append_sync_response_async(
+                        inputs.file.clone(),
+                        msg.clone(),
+                        inputs.channel_id,
+                    )
+                    .await;
+                    match retry_outcome {
+                        Ok(new_tail) => {
+                            let from_seq = (new_tail > first_seq).then_some(first_seq);
+                            note_applied(inputs, coordinator, floor, from_seq, new_tail);
+                            tracing::trace!(
+                                from = from,
+                                new_tail = new_tail,
+                                "replication: applied chunk after skip-ahead"
+                            );
+                            if new_tail > first_seq {
+                                continue_catchup(
+                                    inputs,
+                                    coordinator,
+                                    dispatcher,
+                                    state,
+                                    from,
+                                    new_tail,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                from = from,
+                                error = ?e,
+                                "replication: apply after skip-ahead failed"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        from = from,
+                        first_seq = first_seq,
+                        error = %e,
+                        "replication: skip_to rejected; falling back to heartbeat-cycle recovery"
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            // Remaining ApplyError variants — channel
+            // mismatch, monotonicity violation, stale
+            // chunk. Log + drop; reliable-stream /
+            // heartbeat cycle recovers.
+            tracing::warn!(
+                from = from,
+                error = ?e,
+                "replication: apply_sync_response failed"
+            );
+        }
+    }
+}
+
+/// Whether this replica follows `leader` right now.
+fn follows(coordinator: &ReplicationCoordinator, state: &RuntimeState, leader: NodeId) -> bool {
+    coordinator.role() == ReplicaRole::Replica
+        && state.tracker.lock().believed_leader() == Some(leader)
+}
+
+/// Whether `leader` answers range requests.
+fn serves_ranges(state: &RuntimeState, leader: NodeId) -> bool {
+    let peer = state.tracker.lock().peer_state(leader);
+    peer.is_some_and(|p| p.features & SYNC_FEATURE_RANGES != 0)
+}
+
+/// Start pulling the log from `leader` at the local tail `tail_seq`.
+async fn start_pull(
+    inputs: &RuntimeInputs,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    leader: NodeId,
+    tail_seq: u64,
+) {
+    let now = tokio::time::Instant::now();
+    if state.backoff.lock().is_in_backoff(leader, now.into_std()) {
+        return;
+    }
+    let mut id = [0u8; 8];
+    if getrandom::fill(&mut id).is_err() {
+        return;
+    }
+    let digest = inputs.file.chain_digest_before(tail_seq);
+    let pull = RangePull::new(leader, u64::from_le_bytes(id), tail_seq, digest, now);
+    *state.pull.lock() = Some(pull);
+    request_range(inputs, dispatcher, state).await;
+}
+
+/// Ask for the bytes the pull is missing, and set its timer.
+async fn request_range(
+    inputs: &RuntimeInputs,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+) {
+    let now = tokio::time::Instant::now();
+    let (leader, msgs) = {
+        let mut slot = state.pull.lock();
+        let Some(pull) = slot.as_mut() else {
+            return;
+        };
+        pull.retry_at = now + pull.patience((inputs.rtt_lookup)(pull.leader));
+        let ranges = pull.requests();
+        let message = |(offset, len)| SyncRangeRequest {
+            channel_id: inputs.channel_id,
+            since_seq: pull.base_seq,
+            offset,
+            len,
+            request_id: pull.id,
+            class: inputs.default_bandwidth_class,
+            prefix_digest: pull.prefix_digest,
+        };
+        let msgs: Vec<_> = ranges.into_iter().map(message).collect();
+        // So that a NACK is recognised, as for any request.
+        let mut outstanding = state.outstanding.lock();
+        outstanding.record(pull.leader, pull.id, now.into_std());
+        (pull.leader, msgs)
+    };
+    for msg in msgs {
+        if let Err(e) = dispatcher.send_range_request(leader, msg).await {
+            tracing::trace!(target = ?leader, error = ?e, "replication: range request send failed");
+            return;
+        }
+    }
+}
+
+/// Nothing arrived for the pull in a while: ask again, or give it up. The
+/// tick then starts over with a [`SyncRequest`], as the backoff allows.
+async fn on_pull_timeout(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+) {
+    let Some(leader) = state.pull.lock().as_ref().map(|p| p.leader) else {
+        return;
+    };
+    if !follows(coordinator, state, leader) {
+        *state.pull.lock() = None;
+        return;
+    }
+    let again = state.pull.lock().as_mut().is_some_and(RangePull::stalled);
+    if again {
+        request_range(inputs, dispatcher, state).await;
+    } else {
+        *state.pull.lock() = None;
+        let now = tokio::time::Instant::now().into_std();
+        state.backoff.lock().record_empty(leader, now);
+        tracing::warn!(
+            leader = leader,
+            "replication: the leader stopped answering range requests"
+        );
+    }
+}
+
+/// Fold one part into the pull, and apply the events it completes.
+async fn on_range_part(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    from: NodeId,
+    part: SyncRangePart,
+) {
+    // The same gates as a SyncResponse: the right channel, an answer to what
+    // was asked, and from the leader this replica follows.
+    if part.channel_id != inputs.channel_id || !follows(coordinator, state, from) {
+        return;
+    }
+    let window = {
+        let mut slot = state.pull.lock();
+        let Some(pull) = slot
+            .as_mut()
+            .filter(|p| p.leader == from && p.id == part.request_id)
+        else {
+            return;
+        };
+        match pull.accept(part) {
+            RangeStep::Wait => {
+                // Still arriving, so a slow link is not asked twice for what
+                // it is carrying already.
+                let patience = pull.patience((inputs.rtt_lookup)(from));
+                pull.retry_at = tokio::time::Instant::now() + patience;
+                return;
+            }
+            RangeStep::Gap => None,
+            RangeStep::WindowDone => Some((pull.base_seq, pull.prev_digest, pull.take_events())),
+        }
+    };
+    match window {
+        None | Some((_, _, Taken::Partial)) => request_range(inputs, dispatcher, state).await,
+        Some((_, _, Taken::Nothing)) => *state.pull.lock() = None,
+        Some((_, _, Taken::Malformed)) => {
+            *state.pull.lock() = None;
+            let now = tokio::time::Instant::now().into_std();
+            state.backoff.lock().record_empty(from, now);
+            tracing::warn!(
+                from = from,
+                "replication: malformed range part; pull dropped"
+            );
+        }
+        Some((first_seq, prev_digest, Taken::Events(events))) => {
+            let chunk = SyncResponse {
+                channel_id: inputs.channel_id,
+                first_seq,
+                // The pull started at the local tail, so there is no gap.
+                leader_first_retained_seq: first_seq,
+                request_id: 0,
+                events,
+                prev_digest,
+            };
+            // Requests the next window if the chunk advanced the tail.
+            apply_chunk(inputs, coordinator, dispatcher, state, from, chunk).await;
+            let tail = inputs.file.next_seq();
+            let mut slot = state.pull.lock();
+            if slot.as_ref().is_some_and(|p| p.base_seq != tail) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Leader-side: answer a replica's range request.
+async fn on_range_request(
+    inputs: &RuntimeInputs,
+    coordinator: &Arc<ReplicationCoordinator>,
+    dispatcher: &Arc<dyn ReplicationDispatcher>,
+    state: &RuntimeState,
+    from: NodeId,
+    msg: SyncRangeRequest,
+) {
+    if msg.channel_id != inputs.channel_id {
+        return;
+    }
+    let refuse = |error_code, leader_first_retained_seq, detail| SyncNack {
+        channel_id: inputs.channel_id,
+        since_seq: msg.since_seq,
+        error_code,
+        leader_first_retained_seq,
+        request_id: msg.request_id,
+        detail,
+    };
+    let fraction = inputs.background_fraction;
+    let outcome = if coordinator.role() != ReplicaRole::Leader {
+        Err(refuse(SyncNackError::NotLeader, 0, String::new()))
+    } else {
+        // No more than the class can ever be granted, so that a retry of a
+        // refused request succeeds once the bucket has filled.
+        let grant = state.budget.lock().max_class_grant(msg.class, fraction);
+        let grant = grant.min(u64::from(u32::MAX)) as u32;
+        match serve_range(&inputs.file, &msg, inputs.channel_id, grant) {
+            RangeOutcome::Nack {
+                error_code,
+                leader_first_retained_seq,
+                detail,
+            } => Err(refuse(error_code, leader_first_retained_seq, detail)),
+            RangeOutcome::Parts(parts) => {
+                let bytes: u64 = parts.iter().map(|p| p.bytes.len() as u64).sum();
+                let now = tokio::time::Instant::now().into_std();
+                let mut budget = state.budget.lock();
+                if budget.try_consume_with_class(bytes, msg.class, now, fraction) {
+                    Ok((parts, bytes))
+                } else {
+                    Err(refuse(SyncNackError::Backpressure, 0, String::new()))
+                }
+            }
+        }
+    };
+    let (parts, mut unsent) = match outcome {
+        Ok(served) => served,
+        Err(nack) => {
+            if let Err(e) = dispatcher.send_sync_nack(from, nack).await {
+                tracing::trace!(from = from, error = ?e, "replication: range NACK send failed");
+            }
+            return;
+        }
+    };
+    coordinator.metrics().incr_sync_bytes(unsent);
+    for part in parts {
+        let bytes = part.bytes.len() as u64;
+        if let Err(e) = dispatcher.send_range_part(from, part).await {
+            // Give back what did not go out; the replica asks again.
+            state.budget.lock().refund(unsent);
+            tracing::trace!(from = from, error = ?e, "replication: range part send failed");
+            return;
+        }
+        unsent -= bytes;
     }
 }
 
@@ -2723,6 +3110,7 @@ mod tests {
             placement: None,
             durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
             verified: Arc::new(Mutex::new(None)),
+            pull: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2803,6 +3191,7 @@ mod tests {
                     tail_seq: 99,
                     role: ReplicaRole::Leader,
                     wall_clock_ms: 1_700_000_000_000,
+                    features: 0,
                 },
             })
             .await
@@ -2864,6 +3253,7 @@ mod tests {
                     tail_seq: 99,
                     role: ReplicaRole::Leader,
                     wall_clock_ms: 0,
+                    features: 0,
                 },
             },
         )
@@ -2920,6 +3310,7 @@ mod tests {
                     tail_seq: 42,
                     role: ReplicaRole::Leader,
                     wall_clock_ms: 0,
+                    features: 0,
                 },
             },
         )
@@ -2962,6 +3353,7 @@ mod tests {
                     tail_seq: 99,
                     role: ReplicaRole::Leader,
                     wall_clock_ms: 1_700_000_000_000,
+                    features: 0,
                 },
             })
             .await
@@ -3065,6 +3457,7 @@ mod tests {
                     tail_seq: 99,
                     role: ReplicaRole::Leader,
                     wall_clock_ms: 1_700_000_000_000,
+                    features: 0,
                 },
             })
             .await
@@ -3408,6 +3801,7 @@ mod tests {
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                 verified: Arc::new(Mutex::new(None)),
+                pull: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -3450,6 +3844,7 @@ mod tests {
                     placement: None,
                     durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                     verified: Arc::new(Mutex::new(None)),
+                    pull: Arc::new(Mutex::new(None)),
                 },
                 event,
             )
@@ -3528,6 +3923,7 @@ mod tests {
                     tail_seq: 0,
                     role: ReplicaRole::Replica,
                     wall_clock_ms: 0,
+                    features: 0,
                 },
             });
         }
@@ -3578,6 +3974,7 @@ mod tests {
                     tail_seq: 0,
                     role: ReplicaRole::Replica,
                     wall_clock_ms: 0,
+                    features: 0,
                 },
             };
             // try_dispatch returns the event back when buffer
@@ -3622,6 +4019,7 @@ mod tests {
                     tail_seq: 0,
                     role: ReplicaRole::Replica,
                     wall_clock_ms: 0,
+                    features: 0,
                 },
             });
         }
@@ -3687,6 +4085,7 @@ mod tests {
                     tail_seq: 0,
                     role: ReplicaRole::Replica,
                     wall_clock_ms: 0,
+                    features: 0,
                 },
             })
             .await;
@@ -3718,6 +4117,7 @@ mod tests {
                     tail_seq: 99,
                     role: ReplicaRole::Leader,
                     wall_clock_ms: 0,
+                    features: 0,
                 },
             })
             .await
@@ -4235,6 +4635,7 @@ mod tests {
                 tail_seq: 7,
                 role: ReplicaRole::Leader,
                 wall_clock_ms: 0,
+                features: 0,
             },
         };
         on_inbound(
@@ -4380,6 +4781,7 @@ mod tests {
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                 verified: Arc::new(Mutex::new(None)),
+                pull: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -4458,6 +4860,7 @@ mod tests {
                 placement: None,
                 durable_floor: Arc::new(AtomicU64::new(NO_DURABLE_FLOOR)),
                 verified: Arc::new(Mutex::new(None)),
+                pull: Arc::new(Mutex::new(None)),
             },
             event,
         )
@@ -4523,6 +4926,7 @@ mod tests {
                     tail_seq: 99,
                     role: ReplicaRole::Leader,
                     wall_clock_ms: 1_700_000_000_000,
+                    features: 0,
                 },
             })
             .await
@@ -4910,6 +5314,161 @@ mod tests {
         state.outstanding.lock().record(0x20, 77, Instant::now());
         respond(3, 77, Vec::new()).await;
         assert_eq!(requests().len(), before);
+    }
+
+    /// An in-process link between two runtimes that loses what it is told to.
+    #[derive(Default)]
+    struct LossyLink {
+        me: NodeId,
+        peer: std::sync::OnceLock<Arc<ReplicationRuntimeHandle>>,
+        /// Lose every `n`th range message. Zero loses none.
+        lose_every: usize,
+        /// Behave as a node that predates range sync.
+        old: bool,
+        range_messages: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LossyLink {
+        async fn deliver(&self, event: Inbound) -> Result<(), AdapterError> {
+            if let Some(peer) = self.peer.get() {
+                let _ = peer.try_dispatch(event);
+            }
+            Ok(())
+        }
+        async fn deliver_range(&self, event: Inbound) -> Result<(), AdapterError> {
+            let n = 1 + self.range_messages.fetch_add(1, AtomicOrdering::Relaxed);
+            if n.is_multiple_of(self.lose_every) {
+                return Ok(());
+            }
+            self.deliver(event).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReplicationDispatcher for LossyLink {
+        async fn send_heartbeat(
+            &self,
+            _: NodeId,
+            mut msg: SyncHeartbeat,
+        ) -> Result<(), AdapterError> {
+            if self.old {
+                msg.features = 0;
+            }
+            self.deliver(Inbound::Heartbeat { from: self.me, msg })
+                .await
+        }
+        async fn send_sync_request(&self, _: NodeId, msg: SyncRequest) -> Result<(), AdapterError> {
+            self.deliver(Inbound::SyncRequest { from: self.me, msg })
+                .await
+        }
+        async fn send_sync_response(
+            &self,
+            _: NodeId,
+            msg: SyncResponse,
+        ) -> Result<(), AdapterError> {
+            self.deliver(Inbound::SyncResponse { from: self.me, msg })
+                .await
+        }
+        async fn send_sync_nack(&self, _: NodeId, msg: SyncNack) -> Result<(), AdapterError> {
+            self.deliver(Inbound::SyncNack { from: self.me, msg }).await
+        }
+        async fn send_range_request(
+            &self,
+            _: NodeId,
+            msg: SyncRangeRequest,
+        ) -> Result<(), AdapterError> {
+            self.deliver_range(Inbound::SyncRangeRequest { from: self.me, msg })
+                .await
+        }
+        async fn send_range_part(&self, _: NodeId, msg: SyncRangePart) -> Result<(), AdapterError> {
+            self.deliver_range(Inbound::SyncRangePart { from: self.me, msg })
+                .await
+        }
+    }
+
+    /// Two live runtimes: 0x20 leads with `leader_file`, 0x10 follows into
+    /// the returned file.
+    fn linked_pair(
+        leader_file: RedexFile,
+        link: impl Fn() -> LossyLink,
+    ) -> (RedexFile, [Arc<LossyLink>; 2]) {
+        let replica_file = build_file_for_tests();
+        let start = |me: NodeId, file: RedexFile| {
+            let mut inputs = build_inputs(me, vec![0x10, 0x20], 100);
+            let tail = file.clone();
+            inputs.tail_provider = Arc::new(move || tail.next_seq());
+            inputs.file = file;
+            inputs.bootstrap_replica = true;
+            inputs.leader_pinned = Some(0x20);
+            let (coordinator, _registry) = build_coordinator(me, vec![0x10, 0x20]);
+            let link = Arc::new(LossyLink { me, ..link() });
+            let handle =
+                spawn_replication_runtime(inputs, coordinator, link.clone(), build_budget());
+            (link, Arc::new(handle))
+        };
+        let (replica, replica_handle) = start(0x10, replica_file.clone());
+        let (leader, leader_handle) = start(0x20, leader_file);
+        let _ = replica.peer.set(leader_handle);
+        let _ = leader.peer.set(replica_handle);
+        (replica_file, [replica, leader])
+    }
+
+    async fn wait_for_tail(file: &RedexFile, tail: u64) {
+        for _ in 0..3_000 {
+            if file.next_seq() >= tail {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("stuck at {} of {tail}", file.next_seq());
+    }
+
+    /// Requests and parts are lost in every position, the end of a reply
+    /// included, and the log still arrives whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_range_pull_survives_a_lossy_link() {
+        let leader_file = build_file_for_tests();
+        for i in 0..400usize {
+            let len = if i % 200 == 0 { 700_000 } else { i * 3 };
+            leader_file.append(&vec![i as u8; len]).unwrap();
+        }
+        let (file, links) = linked_pair(leader_file.clone(), || LossyLink {
+            lose_every: 4,
+            ..Default::default()
+        });
+        wait_for_tail(&file, 400).await;
+        let (got, sent) = (file.read_range(0, 400), leader_file.read_range(0, 400));
+        assert_eq!(got.len(), 400);
+        for (got, sent) in got.iter().zip(&sent) {
+            assert_eq!(got.entry.seq, sent.entry.seq);
+            assert!(got.payload == sent.payload, "event {}", sent.entry.seq);
+        }
+        for link in links {
+            assert!(link.range_messages.load(AtomicOrdering::Relaxed) > 4);
+        }
+    }
+
+    /// A leader that does not say it serves ranges is never asked for one:
+    /// what fits a packet still replicates, and an event that does not is held
+    /// at, not skipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leader_that_predates_ranges_still_replicates_small_events() {
+        let leader_file = build_file_for_tests();
+        for i in 0..300u32 {
+            leader_file.append(&[i as u8; 500]).unwrap();
+        }
+        leader_file.append(&vec![1; 9_000]).unwrap();
+        leader_file.append(b"behind it").unwrap();
+        let (file, links) = linked_pair(leader_file, || LossyLink {
+            old: true,
+            ..Default::default()
+        });
+        wait_for_tail(&file, 300).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(file.next_seq(), 300, "held at the large event");
+        for link in links {
+            assert_eq!(link.range_messages.load(AtomicOrdering::Relaxed), 0);
+        }
     }
 
     // BUG_AUDIT_2026_11_14 REPL-08: an apply that appends and then fails

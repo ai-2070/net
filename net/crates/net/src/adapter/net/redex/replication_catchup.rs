@@ -202,6 +202,64 @@ pub enum ApplyError {
     },
 }
 
+/// The leader's first retained seq, for a response (R-5: disambiguate a
+/// retention trim from split-brain divergence) and for a NACK (R-40: drive the
+/// replica's one-shot `skip_to` recovery, so a below-retention replica doesn't
+/// BadRange-thrash by advancing one seq per round trip).
+///
+/// When nothing is retained, either the leader has no events yet or retention
+/// evicted every one. Either way the first seq it could serve is its
+/// allocation frontier, `next_seq` (0 for a fresh file). Mapping a fully
+/// evicted index to 0 sent the replica's BadRange recovery one seq per round
+/// trip across the whole evicted history (REPL-05).
+pub(super) fn leader_first_retained(file: &RedexFile) -> u64 {
+    file.lowest_retained_seq()
+        .unwrap_or_else(|| file.next_seq())
+}
+
+/// Leader-side: may the asking replica's log be extended from `since_seq`?
+/// Returns the NACK that refuses it: for the wrong channel, or a diverged log.
+///
+/// REPL-07: the replica's log must match ours below the join point, or every
+/// event we ship extends a history we never had. A replica holding entries
+/// past our tail has diverged whether or not it can vouch for its prefix: we
+/// will issue those sequences with our own payloads. Otherwise, without a
+/// digest (the replica cannot vouch for its prefix, or predates the field), or
+/// when we cannot vouch for ours, there is nothing to compare.
+pub(super) fn check_join(
+    file: &RedexFile,
+    channel_id: ChannelId,
+    since_seq: u64,
+    prefix_digest: Option<u64>,
+    expected_channel: ChannelId,
+) -> Option<SyncRequestOutcome> {
+    let (error_code, detail) = if channel_id != expected_channel {
+        (
+            SyncNackError::ChannelClosed,
+            format!("channel mismatch: request {channel_id:?} vs expected {expected_channel:?}"),
+        )
+    } else {
+        let local_next = file.next_seq();
+        let detail = if since_seq > local_next {
+            format!("replica's log reaches seq {since_seq} past the leader's tail {local_next}")
+        } else {
+            match (prefix_digest, file.chain_digest_before(since_seq)) {
+                (Some(theirs), Some(ours)) if ours != theirs => format!(
+                    "chain digest below seq {since_seq} differs: \
+                     leader {ours:#018x}, replica {theirs:#018x}"
+                ),
+                _ => return None,
+            }
+        };
+        (SyncNackError::Diverged, detail)
+    };
+    Some(SyncRequestOutcome::Nack {
+        error_code,
+        leader_first_retained_seq: leader_first_retained(file),
+        detail,
+    })
+}
+
 /// Leader-side: given an inbound `SyncRequest`, read the matching
 /// range from `file` and assemble a `SyncResponse` honoring the
 /// `chunk_max` byte budget. The caller has already confirmed this
@@ -236,65 +294,17 @@ pub fn handle_sync_request(
     request: &SyncRequest,
     expected_channel: ChannelId,
 ) -> SyncRequestOutcome {
-    // Capture leader's first retained seq for both the success
-    // path (R-5: disambiguate retention-trim from split-brain
-    // divergence) and the NACK path (R-40: drive the replica's
-    // one-shot `skip_to` recovery so a below-retention replica
-    // doesn't BadRange-thrash by advancing one seq per round trip).
-    // `None` means nothing is retained: either the leader has no events
-    // yet, or retention evicted every one. Either way the first seq it
-    // could serve is its allocation frontier, `next_seq` (0 for a fresh
-    // file). Mapping a fully evicted index to 0 sent the replica's
-    // BadRange recovery one seq per round trip across the whole evicted
-    // history (REPL-05).
-    let leader_first_retained_seq = file
-        .lowest_retained_seq()
-        .unwrap_or_else(|| file.next_seq());
-
-    if request.channel_id != expected_channel {
-        return SyncRequestOutcome::Nack {
-            error_code: SyncNackError::ChannelClosed,
-            leader_first_retained_seq,
-            detail: format!(
-                "channel mismatch: request {:?} vs expected {:?}",
-                request.channel_id, expected_channel,
-            ),
-        };
+    let leader_first_retained_seq = leader_first_retained(file);
+    if let Some(refused) = check_join(
+        file,
+        request.channel_id,
+        request.since_seq,
+        request.prefix_digest,
+        expected_channel,
+    ) {
+        return refused;
     }
-
     let local_next = file.next_seq();
-
-    // REPL-07: the replica's log must match ours below the join point,
-    // or every event we ship extends a history we never had. A replica
-    // holding entries past our tail has diverged whether or not it can
-    // vouch for its prefix: we will issue those sequences with our own
-    // payloads. Otherwise, without a digest (the replica cannot vouch
-    // for its prefix, or predates the field), or when we cannot vouch
-    // for ours, there is nothing to compare.
-    let diverged = if request.since_seq > local_next {
-        Some(format!(
-            "replica's log reaches seq {} past the leader's tail {}",
-            request.since_seq, local_next
-        ))
-    } else {
-        match (
-            request.prefix_digest,
-            file.chain_digest_before(request.since_seq),
-        ) {
-            (Some(replica_digest), Some(ours)) if ours != replica_digest => Some(format!(
-                "chain digest below seq {} differs: leader {ours:#018x}, replica {replica_digest:#018x}",
-                request.since_seq
-            )),
-            _ => None,
-        }
-    };
-    if let Some(detail) = diverged {
-        return SyncRequestOutcome::Nack {
-            error_code: SyncNackError::Diverged,
-            leader_first_retained_seq,
-            detail,
-        };
-    }
 
     if request.since_seq >= local_next {
         // Replica is caught up. Empty chunk is the signal.
