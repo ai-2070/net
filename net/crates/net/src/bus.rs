@@ -3500,7 +3500,7 @@ mod tests {
         const STALL: Duration = Duration::from_secs(3_600);
         let config = EventBusConfig::builder()
             .num_shards(1)
-            .backpressure_mode(BackpressureMode::FailProducer)
+            .backpressure_mode(crate::config::BackpressureMode::FailProducer)
             .adapter_timeout(STALL)
             .build()
             .unwrap();
