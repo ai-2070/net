@@ -996,6 +996,8 @@ struct Inner {
     /// session recovering, or a verified direct part from it. Either one
     /// reinstalls the held union (RECONNECTION_LATENCY_PLAN slice 1).
     awaiting_revival: HashSet<u64>,
+    /// The unix second the whole-second expiries were last swept for.
+    swept_secs: Option<u64>,
     stats: CapabilityPartStats,
 }
 
@@ -1192,6 +1194,7 @@ impl CapabilityParts {
                 direct_origins: HashSet::new(),
                 owners: HashMap::new(),
                 awaiting_revival: HashSet::new(),
+                swept_secs: None,
                 stats: CapabilityPartStats::default(),
             }),
             wake: tokio::sync::Notify::new(),
@@ -1721,7 +1724,13 @@ impl CapabilityParts {
         inner.receiver.tick(now);
         let events = inner.receiver.take_events();
         inner.apply_events(events, None, None);
-        inner.store.expire(now_secs);
+        // Everything below that expires does so on a whole unix second, so
+        // it is swept once per second, not on every [`PARTS_TICK`].
+        let new_second = inner.swept_secs != Some(now_secs);
+        inner.swept_secs = Some(now_secs);
+        if new_second {
+            inner.store.expire(now_secs);
+        }
 
         let mut out = Housekeeping::default();
         if inner
@@ -1768,10 +1777,12 @@ impl CapabilityParts {
             .sum::<u64>();
 
         // Bounded state.
-        inner.cache.prune(now_secs);
-        inner
-            .parts_origins
-            .retain(|_, expiry| u64::from(*expiry) > now_secs);
+        if new_second {
+            inner.cache.prune(now_secs);
+            inner
+                .parts_origins
+                .retain(|_, expiry| u64::from(*expiry) > now_secs);
+        }
         let mono = now.mono_ms;
         inner
             .verify_buckets
