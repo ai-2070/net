@@ -95,19 +95,16 @@ use super::protocol::{self, EventFrame, PacketFlags, HEADER_SIZE, MAGIC, TAG_SIZ
 /// receiver in lockstep.
 const PACKET_WIRE_OVERHEAD: usize = HEADER_SIZE + TAG_SIZE;
 
-/// Drainer wake interval for the pending-stream-grants queue. The
+/// Fallback wake interval for the pending-stream-grants drainer. The
 /// receive path enqueues `(peer_node_id, stream_id) → total_consumed`
-/// on every accepted packet and notifies the drainer; the drainer
-/// also self-wakes on this interval as a safety net so a single
-/// inbound packet whose Notify fires during a contention race still
-/// gets emitted within bounded time. Grants are authoritative —
-/// every emission carries the receiver's full `total_consumed` —
-/// so the slight delay between enqueue and emission only affects
-/// freshness, not correctness. 1 ms keeps the worst-case
-/// backpressure-clearing latency well under the SDK's
-/// `send_with_retry` initial 5 ms backoff. See T1.1 in
+/// on every accepted packet and then notifies the drainer, whose
+/// `Notify` stores that permit if the drainer is busy, so no grant
+/// waits for this interval. It bounds how long the drainer takes to
+/// see a shutdown that was signalled between its check and its wait
+/// (`notify_waiters` stores nothing). It was 1 ms, about a thousand
+/// wakeups a second on every idle node. See T1.1 in
 /// `PERF_AUDIT_2026_05_19_NRPC.md`.
-const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
+const STREAM_GRANT_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Tick interval for the timeout-driven retransmit loop (STREAM_RETRANSMIT
 /// D-4). Half the reliability RTO (`ReliableStream::DEFAULT_RTO`, 50 ms)
@@ -37554,15 +37551,10 @@ impl MeshNode {
 
         tokio::spawn(async move {
             while !shutdown.load(Ordering::Acquire) {
-                // Wait for either a fresh enqueue or the drain
-                // interval, whichever fires first. The interval
-                // wake is a safety net for the case where a Notify
-                // signal raced ahead of the enqueue itself (Notify
-                // has sticky-permits semantics, so a `notify_one`
-                // followed by another `notify_one` before any
-                // `.notified()` await collapses to a single wake —
-                // a borderline-pathological case but worth covering
-                // since the cost is just a 1 ms sleep).
+                // Wait for a fresh enqueue. The receive path notifies
+                // after it inserts, so permits that collapse into one
+                // wake still find every entry in the map below. The
+                // interval is for shutdown (see the constant).
                 tokio::select! {
                     _ = notify.notified() => {}
                     _ = tokio::time::sleep(STREAM_GRANT_DRAIN_INTERVAL) => {}

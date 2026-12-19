@@ -22,6 +22,9 @@ use tokio::sync::Notify;
 use super::protocol::HEADER_SIZE;
 use super::route::{RoutingHeader, RoutingTable, ROUTING_HEADER_SIZE};
 
+/// How often an idle send loop wakes to drop the queues of idle streams.
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
 // --- Phase 0 instrument (NRPC_SEND_LOOP_BATCHING_PLAN) -------------------
 //
 // Measures the send loop's *drain run-length*: how many packets
@@ -1273,17 +1276,11 @@ impl NetRouter {
                     // observed on the next loop iteration regardless
                     // of which side won the race; no notify is lost.
                     //
-                    // The 1ms polling fallback is **defensive
-                    // paranoia**, not load-bearing for correctness:
-                    // it bounds the worst-case wakeup latency under
-                    // any future refactor that accidentally breaks
-                    // the permit-stash invariant. It also catches
-                    // the edge case where a `select!` branch fires
-                    // while `notified()` is still in its
-                    // pre-sleep registration window, dropping the
-                    // notified future without consuming the permit.
-                    // Cost: at most one wakeup per millisecond on
-                    // an idle router; negligible.
+                    // The timer is not how packets are found: it drops
+                    // the queues of streams that went idle, which
+                    // `dequeue` otherwise does once per 1,024 calls. It
+                    // was 1 ms, "at most one wakeup per millisecond on
+                    // an idle router", on every node all the time.
                     //
                     // The audit suggested `Notify::notify_waiters`
                     // — that's wrong for this site: `notify_waiters`
@@ -1293,7 +1290,9 @@ impl NetRouter {
                     // close.
                     tokio::select! {
                         _ = scheduler.wait() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                        _ = tokio::time::sleep(IDLE_SWEEP_INTERVAL) => {
+                            scheduler.cleanup_empty();
+                        }
                     }
                 }
             }
@@ -1303,6 +1302,9 @@ impl NetRouter {
     /// Stop the router
     pub fn stop(&self) {
         self.running.store(false, Ordering::Release);
+        // The send loop may be waiting for a packet; the stored permit
+        // reaches it even if it is only about to.
+        self.scheduler.notify.notify_one();
     }
 
     /// Check if running
@@ -1700,6 +1702,37 @@ mod tests {
         if let Some(h) = third {
             let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
         }
+    }
+
+    /// An idle send loop sleeps until there is a packet, or a stop.
+    #[tokio::test]
+    async fn an_idle_send_loop_waits_for_a_packet_or_a_stop() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = RouterConfig::new(0x1234, "127.0.0.1:0".parse().unwrap());
+        let router = NetRouter::new(config).await.unwrap();
+        let loop_task = router.start().expect("started");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let polls = router.scheduler.dequeue_call_count.load(Ordering::Relaxed);
+        assert!(polls < 5, "polled {polls} times with nothing to send");
+
+        let started = Instant::now();
+        router.scheduler.enqueue(QueuedPacket {
+            data: Bytes::from_static(b"late"),
+            dest: PeerAddr::Udp(receiver.local_addr().unwrap()),
+            stream_id: 1,
+            priority: false,
+            queued_at: Instant::now(),
+        });
+        let mut buf = [0u8; 16];
+        let (len, _) = receiver.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"late");
+        router.stop();
+        loop_task.await.unwrap();
+        assert!(
+            started.elapsed() < IDLE_SWEEP_INTERVAL / 2,
+            "a packet and a stop each wake the loop, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
