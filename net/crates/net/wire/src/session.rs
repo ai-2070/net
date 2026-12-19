@@ -314,19 +314,19 @@ pub const CONTROL_STREAM_ID: u64 = u64::MAX;
 ///
 /// `DashMap::new()` sizes its shard count from the host's CPU count
 /// (four per CPU, as cache-padded locks): 8 KiB per map on a 32-thread
-/// host, two maps per session. Under `compact-buffers` (firmware, one
-/// or two cores, one thread driving the node) the count is pinned to
-/// four, the minimum that still shards, so a session's footprint does
-/// not depend on the machine.
+/// host, two maps per session. The retransmit tick locks every shard of
+/// every session each 25 ms, streams or none, so the count is what a tick
+/// costs. It is 16, what a 4-CPU host gets by default: only the threads
+/// sending to this one peer share the map. Under `compact-buffers`
+/// (firmware, one or two cores, one thread driving the node) it is four,
+/// the minimum that still shards.
 fn session_map<K: Eq + std::hash::Hash, V>() -> DashMap<K, V> {
-    #[cfg(feature = "compact-buffers")]
-    {
-        DashMap::with_shard_amount(4)
-    }
-    #[cfg(not(feature = "compact-buffers"))]
-    {
-        DashMap::new()
-    }
+    const SHARDS: usize = if cfg!(feature = "compact-buffers") {
+        4
+    } else {
+        16
+    };
+    DashMap::with_shard_amount(SHARDS)
 }
 
 impl NetSession {
