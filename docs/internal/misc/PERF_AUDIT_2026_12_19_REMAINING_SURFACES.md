@@ -41,6 +41,7 @@ Newest last. The tables below keep the state as audited.
 | 112 | 2026-12-20 | Retry records last an hour. Reassemblers with no chunk for 5 minutes go when another migration starts, which is also the sweep missing in 66 | `completed_records_expire`, `a_stale_reassembler_is_dropped_and_a_live_one_kept` |
 | 80 | 2026-12-20 | The default ring is 65,536 slots per shard and the queue behind it 32 batches. A producer that relied on the old default for longer bursts sets `ring_buffer_capacity` | `a_stalled_adapter_pushes_back_at_the_default_sizes` |
 | 98 | 2026-12-20 | A session's maps have 16 shards. On a 32-thread host with no streams open: 7.6 → 0.95 µs per peer and tick | Timed in a release build, 100,000 ticks |
+| 52 | 2026-12-20 | The router sends scheduled packets through the node's own socket, relayed ones included, and counts those the OS refuses. A 4 MiB chunk between two nodes on the machine's LAN address: 6.46 → 0.050 s | `scheduled_packets_leave_from_the_nodes_socket`, `a_node_sends_scheduled_packets_from_its_own_address` |
 
 Two issues marked Easy were left alone:
 

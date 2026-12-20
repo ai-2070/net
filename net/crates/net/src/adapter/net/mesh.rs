@@ -16109,9 +16109,8 @@ impl MeshNode {
 
         let router_config = RouterConfig {
             local_id: node_id,
-            // Router binds to an ephemeral port for its send loop. It uses
-            // this socket only for forwarding packets — the main socket
-            // handles all receives.
+            // The router's own socket stays unused here: it sends through
+            // the node's sink, installed below.
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             max_queue_depth: config.max_queue_depth,
             fair_quantum: config.fair_quantum,
@@ -16122,6 +16121,7 @@ impl MeshNode {
             .map_err(|e| AdapterError::Connection(format!("router bind failed: {}", e)))?;
 
         let router = Arc::new(router);
+        router.set_sink(sink.clone());
 
         // R1: the scheduler drain needs the SAME admission side the
         // sink got. Without this handoff a `scheduled` stream's
@@ -33734,9 +33734,7 @@ impl MeshNode {
                     // Not for us — forward without decrypting (header-only
                     // routing). We send via the main socket so the
                     // receiving node sees `source` = our bound addr,
-                    // which it can use as a reply path. `router.start()`'s
-                    // internal scheduler has a separate ephemeral socket
-                    // and would make `source` unusable for replies.
+                    // which it can use as a reply path.
                     //
                     // A node holding gateway credentials is in PROTECTED
                     // mode and will not relay an untagged legacy packet
