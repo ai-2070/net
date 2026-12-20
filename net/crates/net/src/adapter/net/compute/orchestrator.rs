@@ -233,6 +233,13 @@ pub mod wire {
     /// Wire type: target acknowledges activation.
     pub const MSG_ACTIVATE_ACK: u8 = 9;
 
+    /// The daemon an encoded message is about: every message has it right
+    /// after its type.
+    pub fn daemon_origin(message: &[u8]) -> Option<u64> {
+        let origin = message.get(1..9)?;
+        origin.try_into().ok().map(u64::from_le_bytes)
+    }
+
     /// The largest encoded migration message one subprotocol event can
     /// carry. Every migration message rides one unfragmented packet.
     pub const MAX_MIGRATION_MESSAGE_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
@@ -2693,6 +2700,70 @@ mod tests {
             }
             _ => panic!("expected SnapshotReady"),
         }
+    }
+
+    /// Every message names its daemon in the same place, which is how the node
+    /// keeps each daemon's messages in order without decoding them.
+    #[test]
+    fn every_message_names_its_daemon_after_its_type() {
+        let daemon_origin = 0x1122_3344_5566_7788;
+        let messages = [
+            MigrationMessage::TakeSnapshot {
+                daemon_origin,
+                target_node: 1,
+            },
+            MigrationMessage::SnapshotReady {
+                daemon_origin,
+                snapshot_bytes: vec![1],
+                seq_through: 1,
+                chunk_index: 0,
+                total_chunks: 1,
+            },
+            MigrationMessage::RestoreComplete {
+                daemon_origin,
+                restored_seq: 1,
+            },
+            MigrationMessage::ReplayComplete {
+                daemon_origin,
+                replayed_seq: 1,
+                target_head: CausalLink::genesis(1, 0),
+            },
+            MigrationMessage::CutoverNotify {
+                daemon_origin,
+                target_node: 1,
+            },
+            MigrationMessage::CleanupComplete {
+                daemon_origin,
+                final_through: Some(1),
+            },
+            MigrationMessage::MigrationFailed {
+                daemon_origin,
+                reason: MigrationFailureReason::NotReady,
+            },
+            MigrationMessage::BufferedEvents {
+                daemon_origin,
+                events: vec![],
+            },
+            MigrationMessage::ActivateTarget {
+                daemon_origin,
+                final_through: None,
+            },
+            MigrationMessage::ActivateAck {
+                daemon_origin,
+                replayed_seq: 1,
+            },
+        ];
+        let types: Vec<u8> = messages
+            .iter()
+            .map(|message| {
+                let encoded = wire::encode(message).unwrap();
+                assert_eq!(wire::daemon_origin(&encoded), Some(daemon_origin));
+                encoded[0]
+            })
+            .collect();
+        let all: Vec<u8> = (wire::MSG_TAKE_SNAPSHOT..=wire::MSG_ACTIVATE_ACK).collect();
+        assert_eq!(types, all, "every type is covered");
+        assert_eq!(wire::daemon_origin(&[0; 8]), None);
     }
 
     /// The largest snapshot that is sent is the largest a target accepts.

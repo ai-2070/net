@@ -13,6 +13,7 @@ are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`.
 | Slice | Date | What changed | Proof |
 |---|---|---|---|
 | 1 | 2026-12-20 | A migration whose peer fails or that makes no progress ends with an error. After the handover the pending message is repeated, and a source answers each repeat with the same final events. A source that gave up refuses a late cutover. New failure kind `outcome-unknown`, and `MigrationOpts::progress_timeout` | `a_migration_that_loses_a_message_still_ends` (every message type, lost once and always, with two and three nodes), `a_repeated_cutover_carries_the_final_events_again`, `a_failed_peer_ends_a_migration_and_never_leaves_two_daemons`, `a_source_that_gave_up_refuses_a_late_cutover`, `wait_returns_when_the_target_stops_answering` |
+| 2 | 2026-12-20 | Migration messages are handled on a task for each daemon, in order, and not on the ingress task. What waits is limited to 128 MiB for the node | `a_slow_restore_does_not_stop_the_node_from_receiving`, `a_daemon_has_one_task_while_it_has_messages`, `what_waits_is_bounded` |
 
 **Changed from the plan as agreed.** The receive path already does what
 slice 2 was to add. It records, acknowledges and orders packets of the
@@ -167,7 +168,7 @@ nodes.
 Each is one commit or PR, and leaves migration working.
 
 1. **Fail instead of hanging.** The last table, on today's datagrams. Done.
-2. **Handle messages off the ingress task**, in order for each daemon.
+2. **Handle messages off the ingress task**, in order for each daemon. Done.
 3. **Send reliably** to peers that announce the tag: the queue, the resend
    descriptor, the SDK's initial messages, and forwarding through an
    orchestrator. A send counts as progress.

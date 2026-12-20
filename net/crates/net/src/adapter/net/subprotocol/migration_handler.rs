@@ -756,6 +756,13 @@ impl MigrationSubprotocolHandler {
                 daemon_origin,
                 restored_seq,
             } => {
+                // This node ended the migration while it was also restoring
+                // the daemon: undo that.
+                if from_node == self.local_node_id && !self.orchestrator.is_migrating(daemon_origin)
+                {
+                    let _ = self.target_handler.abort(daemon_origin);
+                    return Ok(outbound);
+                }
                 // Target has restored — orchestrator may send buffered events.
                 // If there are no buffered events, send an empty BufferedEvents
                 // anyway: the target's reply (ReplayComplete) is what drives
