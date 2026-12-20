@@ -562,15 +562,10 @@ impl NetSession {
     /// why sharing one sentinel across implicit lifetimes is not an
     /// ownership identity.
     #[inline]
-    fn implicit_stream_state(&self, stream_id: u64, reliable: bool) -> StreamState {
+    fn implicit_stream_state(&self, stream_id: u64, reliable: bool, window: u32) -> StreamState {
         self.continue_closed(
             stream_id,
-            StreamState::new_full_with_epoch(
-                reliable,
-                1,
-                DEFAULT_STREAM_WINDOW_BYTES,
-                self.next_stream_epoch(),
-            ),
+            StreamState::new_full_with_epoch(reliable, 1, window, self.next_stream_epoch()),
         )
     }
 
@@ -783,9 +778,13 @@ impl NetSession {
         &self,
         stream_id: u64,
     ) -> dashmap::mapref::one::RefMut<'_, u64, StreamState> {
-        self.streams
-            .entry(stream_id)
-            .or_insert_with(|| self.implicit_stream_state(stream_id, self.default_reliable))
+        self.streams.entry(stream_id).or_insert_with(|| {
+            self.implicit_stream_state(
+                stream_id,
+                self.default_reliable,
+                DEFAULT_STREAM_WINDOW_BYTES,
+            )
+        })
     }
 
     /// Allocate the next TX sequence on `stream_id`, debit
@@ -879,9 +878,27 @@ impl NetSession {
         reliable: bool,
         mode_boundary: Option<u64>,
     ) -> dashmap::mapref::one::RefMut<'_, u64, StreamState> {
+        self.get_or_create_stream_for_packet_with_window(
+            stream_id,
+            reliable,
+            mode_boundary,
+            DEFAULT_STREAM_WINDOW_BYTES,
+        )
+    }
+
+    /// [`Self::get_or_create_stream_for_packet`] for a packet that says what
+    /// window its stream is to have. A window is fixed when the stream is
+    /// created, and the packet creates it before anyone can open it.
+    pub fn get_or_create_stream_for_packet_with_window(
+        &self,
+        stream_id: u64,
+        reliable: bool,
+        mode_boundary: Option<u64>,
+        window: u32,
+    ) -> dashmap::mapref::one::RefMut<'_, u64, StreamState> {
         let stream = self.streams.entry(stream_id).or_insert_with(|| {
             self.peer_created_streams.fetch_add(1, Ordering::Relaxed);
-            self.implicit_stream_state(stream_id, reliable)
+            self.implicit_stream_state(stream_id, reliable, window)
         });
         match mode_boundary {
             // A stated boundary promotes as well as places: it is

@@ -160,7 +160,37 @@ impl Default for SocketBufferConfig {
     }
 }
 
+/// Receive buffer of a mesh node: what arrives while its one receive task is
+/// busy waits here, and is lost when it is full. A few blob transfers at once
+/// have megabytes in flight.
+const MESH_RECV_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
+/// What a socket is always asked for at least: see [`set_buffer_size`].
+const MIN_BUFFER_SIZE: usize = 256 * 1024;
+
+/// Set a buffer size, or the largest half, quarter and so on of it that the
+/// system takes. Linux silently gives less than asked; the BSDs and macOS
+/// refuse a size over their limit, and a smaller buffer is better than no
+/// socket.
+fn set_buffer_size(size: usize, set: impl Fn(usize) -> io::Result<()>) -> io::Result<()> {
+    let mut asked = size;
+    loop {
+        match set(asked) {
+            Err(_) if asked / 2 >= MIN_BUFFER_SIZE => asked /= 2,
+            result => return result,
+        }
+    }
+}
+
 impl SocketBufferConfig {
+    /// The default of a [`MeshNode`](super::MeshNode).
+    pub fn for_mesh() -> Self {
+        Self {
+            recv_buffer_size: MESH_RECV_BUFFER_SIZE,
+            send_buffer_size: MIN_BUFFER_SIZE,
+        }
+    }
+
     /// Configuration for tests with smaller buffers
     pub fn for_testing() -> Self {
         Self {
@@ -203,8 +233,8 @@ impl NetSocket {
         )?;
 
         // Set buffer sizes
-        socket2.set_recv_buffer_size(config.recv_buffer_size)?;
-        socket2.set_send_buffer_size(config.send_buffer_size)?;
+        set_buffer_size(config.recv_buffer_size, |n| socket2.set_recv_buffer_size(n))?;
+        set_buffer_size(config.send_buffer_size, |n| socket2.set_send_buffer_size(n))?;
 
         // The port is this node's alone. No SO_REUSEADDR: for UDP it buys
         // nothing (no TIME_WAIT), and it let a second process bind the same
@@ -270,6 +300,20 @@ impl NetSocket {
     #[inline]
     pub fn socket(&self) -> &UdpSocket {
         &self.socket
+    }
+
+    /// The receive buffer the system gave this socket, as it would be asked
+    /// for, which may be less than it was. Zero if the system does not say.
+    pub fn recv_buffer_size(&self) -> usize {
+        let size = socket2::SockRef::from(&*self.socket)
+            .recv_buffer_size()
+            .unwrap_or(0);
+        // Linux reports twice the size, the half being for its own use.
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            size / 2
+        } else {
+            size
+        }
     }
 
     /// Get a clone of the Arc socket
@@ -1102,6 +1146,29 @@ fn set_exclusive_addr_use(socket: &socket2::Socket) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A system that refuses a buffer over its limit gets asked for less,
+    /// and one that refuses even a small one is an error.
+    #[test]
+    fn a_refused_buffer_size_is_halved_until_it_is_taken() {
+        const MIB: usize = 1024 * 1024;
+        let set = |size: usize, limit: usize| {
+            let taken = std::cell::Cell::new(0);
+            let result = set_buffer_size(size, |n| {
+                if n > limit {
+                    return Err(io::ErrorKind::OutOfMemory.into());
+                }
+                taken.set(n);
+                Ok(())
+            });
+            result.map(|()| taken.get()).ok()
+        };
+        assert_eq!(set(4 * MIB, 8 * MIB), Some(4 * MIB));
+        assert_eq!(set(64 * MIB, 5 * MIB), Some(4 * MIB));
+        assert_eq!(set(4 * MIB, 300 * 1024), Some(MIN_BUFFER_SIZE));
+        assert_eq!(set(4 * MIB, 1_000), None);
+        assert_eq!(set(8 * 1024, 1_000), None);
+    }
 
     async fn test_socket(addr: SocketAddr) -> io::Result<NetSocket> {
         NetSocket::with_config(addr, SocketBufferConfig::for_testing()).await
