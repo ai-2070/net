@@ -1,6 +1,7 @@
 # Stream windows and congestion control (audit issue 59)
 
-**Status:** proposed 2026-12-20, awaiting a decision. Nothing is built.
+**Status:** approved 2026-12-20, with every recommendation below. Step 1 is
+built; steps 2 and 3 are not.
 
 ## Summary
 
@@ -76,13 +77,25 @@ what does not fit behind a lost packet.
 
 ### Step 1: learn the round trip
 
-- The session takes a first sample from its handshake.
+- Until a session knows its round trip, its streams time out after 300 ms, not
+  50.
 - An acknowledgement of a *resent* packet gives an upper bound, the time since
-  its first transmission. The session's timeout is raised to fit it, never
-  lowered. That is what short streams have to offer.
+  its first transmission. Until a real round trip is measured, the session's
+  timeout is raised to twice that. It is what short streams have to offer.
 
-Small. Alone it saves every new stream over 50 ms its resent first burst. With
-step 3 it makes the difference between 2.6 and 8.4 MB/s at 100 ms.
+Small. Alone it saves every new stream on a path over 50 ms its resent first
+burst. With step 3 it makes the difference between 2.6 and 8.4 MB/s at 100 ms.
+
+The first draft took a sample from the handshake instead. Its answer can be
+held back for seconds, and it would serve the connecting side only.
+
+The price: a lost last packet of a session's very first exchange is sent again
+after 300 ms, not 50, and a peer that never acknowledged anything is given up
+on after 12 s, not 7.
+
+Measured with step 1 against master, 1 MiB windows: 2.6 → 8.4 MB/s at 100 ms,
+1.1 → 4.3 at 200 ms, on the first stream of a session too. On the narrow links
+above, with loss and on loopback there is no difference beyond the noise.
 
 ### Step 2: one congestion window per session
 

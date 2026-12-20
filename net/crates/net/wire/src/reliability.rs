@@ -6,7 +6,7 @@
 
 use bytes::Bytes;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -211,11 +211,10 @@ pub trait ReliabilityMode: Send + Sync {
     /// [`Self::on_nack`] for the `Arc`-sharing contract.
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>>;
 
-    /// Share the retransmit timeout the session's streams have learned, in
-    /// nanoseconds, zero until one has. They run over one path, so a new
-    /// stream starts from it instead of finding out again, and adds what it
-    /// learns itself. Default: ignored.
-    fn share_path_rto(&mut self, _path_rto: &Arc<AtomicU64>) {}
+    /// Share the retransmit timeout the session's streams have learned. They
+    /// run over one path, so a new stream starts from it instead of finding
+    /// out again, and adds what it learns itself. Default: ignored.
+    fn share_path_rto(&mut self, _path_rto: &Arc<PathRto>) {}
 
     /// Called when a fresh packet goes out on this stream: the unacked
     /// packets already waiting out a timeout backoff, to resend beside it.
@@ -617,9 +616,10 @@ struct UnackedPacket {
     descriptor: Arc<RetransmitDescriptor>,
     /// Time when packet was sent
     sent_at: Instant,
-    /// Whether the packet was sent more than once, so that its
-    /// acknowledgement says nothing about the round trip (Karn).
-    resent: bool,
+    /// When the packet was first sent, if it was sent more than once. Its
+    /// acknowledgement then gives no round trip, as it may answer either
+    /// (Karn), but one that it cannot exceed.
+    first_sent_at: Option<Instant>,
     /// How many times it timed out. A resend that a NACK asked for is not
     /// counted: the peer is there, and the count decides when it is not.
     retries: u8,
@@ -633,6 +633,70 @@ impl UnackedPacket {
     #[inline]
     fn seq(&self) -> u64 {
         self.descriptor.seq
+    }
+
+    /// Note that the packet is sent again at `now`.
+    #[inline]
+    fn sent_again(&mut self, now: Instant) {
+        self.first_sent_at.get_or_insert(self.sent_at);
+        self.sent_at = now;
+    }
+}
+
+/// The retransmit timeout that the streams of one session have learned
+/// ([`ReliabilityMode::share_path_rto`]).
+#[derive(Debug, Default)]
+pub struct PathRto {
+    /// Nanoseconds, zero until something is known.
+    nanos: AtomicU64,
+    /// Whether it comes from a round trip and not from a bound on one.
+    measured: AtomicBool,
+}
+
+impl PathRto {
+    fn get(&self) -> Option<Duration> {
+        let nanos = self.nanos.load(Ordering::Relaxed);
+        (nanos > 0).then(|| Duration::from_nanos(nanos))
+    }
+
+    fn is_measured(&self) -> bool {
+        self.measured.load(Ordering::Relaxed)
+    }
+
+    /// Take what a round trip gave.
+    pub(crate) fn measure(&self, rto: Duration) {
+        self.nanos.store(rto.as_nanos() as u64, Ordering::Relaxed);
+        self.measured.store(true, Ordering::Relaxed);
+    }
+
+    /// Take what a bound gave. A caller that finds [`Self::is_measured`]
+    /// false may race with a measurement; the next one corrects it.
+    fn raise(&self, rto: Duration) {
+        self.nanos
+            .fetch_max(rto.as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// What the packets of one acknowledgement say about the path.
+#[derive(Default)]
+struct Acknowledged {
+    /// The round trip of the newest one that was sent once.
+    round_trip: Option<Duration>,
+    /// Of those sent again: a round trip that the path's cannot exceed, and
+    /// the longest backoff.
+    at_most: Option<Duration>,
+    backoff: u8,
+}
+
+impl Acknowledged {
+    fn add(&mut self, packet: &UnackedPacket, now: Instant) {
+        let Some(first) = packet.first_sent_at else {
+            self.round_trip = Some(now.duration_since(packet.sent_at));
+            return;
+        };
+        let since = now.duration_since(first);
+        self.at_most = Some(self.at_most.map_or(since, |least| least.min(since)));
+        self.backoff = self.backoff.max(packet.backoff);
     }
 }
 
@@ -776,7 +840,7 @@ pub struct ReliableStream {
     /// acknowledgement could arrive, and the stream never learned the RTT.
     backoff: u8,
     /// See [`ReliabilityMode::share_path_rto`].
-    path_rto: Option<Arc<AtomicU64>>,
+    path_rto: Option<Arc<PathRto>>,
 }
 
 impl ReliableStream {
@@ -788,6 +852,13 @@ impl ReliableStream {
     /// near-zero localhost RTT can't drive the RTO below the grant-drain
     /// + processing latency and cause spurious resends.
     pub const MIN_RTO: Duration = Duration::from_millis(10);
+
+    /// The RTO of a stream whose session has not learned its path's round
+    /// trip. [`Self::DEFAULT_RTO`] is too short for most paths between
+    /// continents; QUIC assumes a round trip of 333 ms. It lasts until the
+    /// session's first acknowledgement, and a lost packet with others behind
+    /// it does not wait for it: the receiver asks for that one.
+    pub const UNKNOWN_PATH_RTO: Duration = Duration::from_millis(300);
 
     /// Upper bound on the adaptive RTO (H-5). Caps how long a genuinely
     /// lost packet waits before the timeout backstop resends it.
@@ -1035,17 +1106,33 @@ impl ReliableStream {
         self.rto = (srtt + self.rttvar * 4).clamp(Self::MIN_RTO, Self::MAX_RTO);
         self.backoff = 0;
         if let Some(path_rto) = &self.path_rto {
-            path_rto.store(self.rto.as_nanos() as u64, Ordering::Relaxed);
+            path_rto.measure(self.rto);
         }
     }
 
-    /// Account for one batch of acknowledged packets: the newest RTT sample
-    /// among those never resent, or else the longest backoff of those that
-    /// were.
-    fn learn_from_acked(&mut self, sample: Option<Duration>, resent_backoff: u8) {
-        match sample {
-            Some(rtt) => self.update_rto(rtt),
-            None => self.backoff = self.backoff.max(resent_backoff),
+    /// Account for one batch of acknowledged packets.
+    ///
+    /// Without a round trip, the stream keeps the backoff that got its
+    /// packets acknowledged. If the whole session has none yet, it takes
+    /// twice the bound instead, and so do the streams after it: a short
+    /// stream on a slow path has nothing else to offer, and each used to
+    /// start over with a timeout that its first packets could not meet.
+    /// Where a round trip is known, a resent packet more likely was lost.
+    fn learn_from(&mut self, said: Acknowledged) {
+        let measured = self.srtt.is_some()
+            || self
+                .path_rto
+                .as_ref()
+                .is_some_and(|path| path.is_measured());
+        match (said.round_trip, said.at_most) {
+            (Some(round_trip), _) => self.update_rto(round_trip),
+            (None, Some(at_most)) if !measured => {
+                self.rto = self.rto.max(at_most * 2).min(Self::MAX_RTO);
+                if let Some(path_rto) = &self.path_rto {
+                    path_rto.raise(self.rto);
+                }
+            }
+            _ => self.backoff = self.backoff.max(said.backoff),
         }
     }
 
@@ -1339,7 +1426,7 @@ impl ReliabilityMode for ReliableStream {
         self.pending.push_back(UnackedPacket {
             descriptor,
             sent_at: SystemClock::now(),
-            resent: false,
+            first_sent_at: None,
             retries: 0,
             backoff: self.backoff,
         });
@@ -1494,11 +1581,12 @@ impl ReliabilityMode for ReliableStream {
                 if unacked.seq() != missing_seq {
                     continue;
                 }
-                if !unacked.resent || now.duration_since(unacked.sent_at) >= round_trip {
+                if unacked.first_sent_at.is_none()
+                    || now.duration_since(unacked.sent_at) >= round_trip
+                {
                     retransmits.push(Arc::clone(&unacked.descriptor));
-                    unacked.resent = true;
+                    unacked.sent_again(now);
                     unacked.backoff = unacked.backoff.max(backoff);
-                    unacked.sent_at = now;
                 }
                 break;
             }
@@ -1512,11 +1600,11 @@ impl ReliabilityMode for ReliableStream {
         retransmits
     }
 
-    fn share_path_rto(&mut self, path_rto: &Arc<AtomicU64>) {
+    fn share_path_rto(&mut self, path_rto: &Arc<PathRto>) {
         // Only ever to wait longer: a short path is learned from the first
         // acknowledgement anyway, and a guess that is too short costs a resend
         // and the congestion window.
-        let learned = Duration::from_nanos(path_rto.load(Ordering::Relaxed));
+        let learned = path_rto.get().unwrap_or(Self::UNKNOWN_PATH_RTO);
         self.rto = self.rto.max(learned);
         self.path_rto = Some(Arc::clone(path_rto));
     }
@@ -1533,7 +1621,7 @@ impl ReliabilityMode for ReliableStream {
         for unacked in self.pending.iter_mut() {
             // In backoff: resent at least once, and not yet given up on.
             if unacked.retries > 0 && unacked.retries < max_retries {
-                unacked.sent_at = now;
+                unacked.sent_again(now);
                 out.push(Arc::clone(&unacked.descriptor));
             }
         }
@@ -1568,10 +1656,9 @@ impl ReliabilityMode for ReliableStream {
             {
                 if unacked.retries < max_retries {
                     retransmits.push(Arc::clone(&unacked.descriptor));
-                    unacked.resent = true;
+                    unacked.sent_again(now);
                     unacked.retries += 1;
                     unacked.backoff = unacked.backoff.saturating_add(1);
-                    unacked.sent_at = now;
                     true // keep — still recoverable
                 } else {
                     gave_up = true;
@@ -1655,18 +1742,13 @@ impl ReliabilityMode for ReliableStream {
         // outlives the acknowledgement of its contents, and this
         // frontier is what still proves the acknowledgement happened.
         self.ack_frontier = Some(self.ack_frontier.map_or(ack_seq, |f| f.max(ack_seq)));
-        let mut sample = None;
-        let mut resent_backoff = 0;
+        let mut said = Acknowledged::default();
         let mut acked = 0usize;
         while let Some(front) = self.pending.front() {
             if front.seq() >= ack_seq {
                 break;
             }
-            if !front.resent {
-                sample = Some(now.duration_since(front.sent_at));
-            } else {
-                resent_backoff = resent_backoff.max(front.backoff);
-            }
+            said.add(front, now);
             acked += 1;
             self.pending.pop_front();
         }
@@ -1691,11 +1773,7 @@ impl ReliabilityMode for ReliableStream {
                     // than panic if it ever ceases to hold.
                     break;
                 };
-                if !u.resent {
-                    sample = Some(now.duration_since(u.sent_at));
-                } else {
-                    resent_backoff = resent_backoff.max(u.backoff);
-                }
+                said.add(&u, now);
                 acked += 1;
                 // Don't bump `idx` — the slot now holds what was
                 // at `idx + 1`.
@@ -1703,7 +1781,7 @@ impl ReliabilityMode for ReliableStream {
                 idx += 1;
             }
         }
-        self.learn_from_acked(sample, resent_backoff);
+        self.learn_from(said);
         for _ in 0..acked {
             self.grow_cwnd();
         }
@@ -1748,8 +1826,7 @@ impl ReliabilityMode for ReliableStream {
         // loss the window holds ONLY the genuinely missing packets,
         // so `get_timed_out` resends O(lost), not O(window).
         let now = SystemClock::now();
-        let mut sample: Option<Duration> = None;
-        let mut resent_backoff = 0;
+        let mut said = Acknowledged::default();
         let mut sacked = 0usize;
         self.pending.retain(|unacked| {
             let seq = unacked.seq();
@@ -1758,18 +1835,14 @@ impl ReliabilityMode for ReliableStream {
                 // Karn: only never-retransmitted packets sample RTT.
                 // Front-to-back walk ⇒ the newest such packet's
                 // sample wins (same convention as `on_ack`).
-                if !unacked.resent {
-                    sample = Some(now.duration_since(unacked.sent_at));
-                } else {
-                    resent_backoff = resent_backoff.max(unacked.backoff);
-                }
+                said.add(unacked, now);
                 sacked += 1;
                 false
             } else {
                 true
             }
         });
-        self.learn_from_acked(sample, resent_backoff);
+        self.learn_from(said);
         // Conservative cwnd growth (R-3): SACKed packets are
         // delivered, so they count as acked — but the growth applied
         // per update is capped at the current cwnd, so one delayed
@@ -1840,7 +1913,7 @@ impl ReliabilityMode for ReliableStream {
         self.pending.push_back(UnackedPacket {
             descriptor,
             sent_at: SystemClock::now(),
-            resent: false,
+            first_sent_at: None,
             retries: 0,
             backoff: self.backoff,
         });
@@ -2250,8 +2323,7 @@ mod tests {
         assert_eq!(s.get_timed_out().len(), 1, "timed-out packet retransmitted");
         s.on_ack(1); // ack — but seq 0 was retransmitted
         assert_eq!(
-            s.rto,
-            Duration::from_millis(10),
+            s.srtt, None,
             "Karn: no RTT sample taken from a retransmitted packet"
         );
     }
@@ -2287,14 +2359,14 @@ mod tests {
     /// a path learned to be fast does not shorten the initial RTO.
     #[test]
     fn a_new_stream_starts_from_the_rto_of_its_path() {
-        let path = Arc::new(AtomicU64::new(0));
+        let path = Arc::new(PathRto::default());
         let stream = || {
             let mut s = ReliableStream::new();
             s.share_path_rto(&path);
             s
         };
         let mut first = stream();
-        assert_eq!(first.rto, ReliableStream::DEFAULT_RTO);
+        assert_eq!(first.rto, ReliableStream::UNKNOWN_PATH_RTO);
         first.update_rto(Duration::from_millis(100));
         assert_eq!(stream().rto, Duration::from_millis(300));
         assert_eq!(
@@ -2304,6 +2376,52 @@ mod tests {
         first.srtt = None;
         first.update_rto(Duration::from_millis(1));
         assert_eq!(stream().rto, ReliableStream::DEFAULT_RTO);
+    }
+
+    /// Streams too short to ever get a packet through once still tell the
+    /// next ones how long the path takes.
+    #[test]
+    fn short_streams_teach_a_slow_path() {
+        let rtt = Duration::from_millis(400);
+        let path = Arc::new(PathRto::default());
+        let resent = [0, 1, 2].map(|_| {
+            let mut s = ReliableStream::new();
+            s.share_path_rto(&path);
+            one_round_trip(&mut s, 0, rtt)
+        });
+        assert!(resent[0] > 0, "precondition: slower than a session assumes");
+        assert_eq!(resent[1..], [0, 0]);
+    }
+
+    /// What a resent packet teaches is a bound, for want of better: a real
+    /// round trip replaces it, also when it is much shorter.
+    #[test]
+    fn a_round_trip_replaces_a_bound() {
+        let path = Arc::new(PathRto::default());
+        let mut s = ReliableStream::new();
+        s.share_path_rto(&path);
+        let bound = |at_most| Acknowledged {
+            at_most: Some(Duration::from_millis(at_most)),
+            backoff: 2,
+            ..Default::default()
+        };
+        s.learn_from(bound(400));
+        assert_eq!((s.rto, s.backoff), (Duration::from_millis(800), 0));
+        s.learn_from(bound(5_000));
+        assert_eq!(s.rto, ReliableStream::MAX_RTO);
+        s.update_rto(Duration::from_millis(20));
+        let learned = Duration::from_millis(60);
+        assert_eq!(s.rto, learned);
+        assert_eq!(path.get(), Some(learned));
+        // From here on a resent packet is an outage, not a slow path, for
+        // this stream and for a new one.
+        let mut new = ReliableStream::new();
+        new.share_path_rto(&path);
+        for mut s in [s, new] {
+            s.learn_from(bound(400));
+            assert_eq!((s.rto, s.backoff), (learned, 2));
+        }
+        assert_eq!(path.get(), Some(learned));
     }
 
     #[test]
@@ -3557,8 +3675,7 @@ mod tests {
         assert_eq!(s.get_timed_out().len(), 2, "both retransmitted");
         s.on_ack_ranges(0, &[(1, 2)]);
         assert_eq!(
-            s.rto,
-            Duration::from_millis(10),
+            s.srtt, None,
             "Karn: no RTT sample from a retransmitted SACKed packet"
         );
     }

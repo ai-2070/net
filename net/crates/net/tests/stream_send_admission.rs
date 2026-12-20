@@ -402,7 +402,7 @@ async fn wire12_an_exhausted_send_half_is_refused_and_reported() {
         .await
         .expect("accepted by the transport");
     let horizon = net_wire::reliability::ReliableStream::give_up_horizon(
-        net_wire::reliability::ReliableStream::DEFAULT_RTO,
+        net_wire::reliability::ReliableStream::UNKNOWN_PATH_RTO,
         net_wire::reliability::ReliableStream::DEFAULT_MAX_RETRIES,
     );
     assert!(

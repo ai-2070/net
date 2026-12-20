@@ -6611,7 +6611,8 @@ mod tests {
         // arrived. The receive side is given a reading past the
         // reassembly TTL, so the slots the filler heads hold are
         // reaped as those rebuilt pieces arrive.
-        std::thread::sleep(core::time::Duration::from_millis(80));
+        let timeout = net_wire::reliability::ReliableStream::UNKNOWN_PATH_RTO;
+        std::thread::sleep(timeout + core::time::Duration::from_millis(30));
         a.tick(clock::now());
         let later =
             clock::now() + core::time::Duration::from_millis(crate::frame::REASSEMBLY_TTL_MS + 1);
@@ -7670,7 +7671,7 @@ mod tests {
     /// Driven by real exhaustion, not an injected `send_failed` entry:
     /// the publication is queued, never delivered and therefore never
     /// acknowledged, and the wire's own RTO/retry machinery
-    /// (`ReliableStream::DEFAULT_RTO`, `DEFAULT_MAX_RETRIES`) gives up
+    /// (`ReliableStream::UNKNOWN_PATH_RTO`, `DEFAULT_MAX_RETRIES`) gives up
     /// on it. What is asserted is the refusal a caller sees, that
     /// nothing new was queued, and that another channel on the same
     /// session is untouched — a per-stream verdict, not a session one.
@@ -7694,7 +7695,7 @@ mod tests {
         // iteration count, so a change to that pacing moves this test
         // with it instead of breaking it.
         let horizon = net_wire::reliability::ReliableStream::give_up_horizon(
-            net_wire::reliability::ReliableStream::DEFAULT_RTO,
+            net_wire::reliability::ReliableStream::UNKNOWN_PATH_RTO,
             net_wire::reliability::ReliableStream::DEFAULT_MAX_RETRIES,
         );
         // Through the seam, not `std::time::Instant`: the boundary
@@ -7820,7 +7821,7 @@ mod tests {
         // dependency-boundary test denies a direct `Instant` anywhere
         // in this file, test code included.
         let horizon = net_wire::reliability::ReliableStream::give_up_horizon(
-            net_wire::reliability::ReliableStream::DEFAULT_RTO,
+            net_wire::reliability::ReliableStream::UNKNOWN_PATH_RTO,
             net_wire::reliability::ReliableStream::DEFAULT_MAX_RETRIES,
         );
         let started = clock::now();
@@ -7903,7 +7904,7 @@ mod tests {
         a.take_outbound();
 
         let horizon = net_wire::reliability::ReliableStream::give_up_horizon(
-            net_wire::reliability::ReliableStream::DEFAULT_RTO,
+            net_wire::reliability::ReliableStream::UNKNOWN_PATH_RTO,
             net_wire::reliability::ReliableStream::DEFAULT_MAX_RETRIES,
         );
         let started = clock::now();
