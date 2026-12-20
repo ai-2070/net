@@ -392,12 +392,14 @@ println!("ingested: {}, dropped: {}, evicted: {}, dispatched: {}",
 
 ```typescript
 const stats = node.stats();
-console.log(`ingested: ${stats.eventsIngested}, dropped: ${stats.eventsDropped}, evicted: ${stats.eventsEvicted}`);
+console.log(`ingested: ${stats.eventsIngested}`);
+console.log(`dropped: ${stats.eventsDropped}, evicted: ${stats.eventsEvicted}`);
 ```
 
 ```python
 stats = node.stats()
-print(f"ingested: {stats.events_ingested}, dropped: {stats.events_dropped}, evicted: {stats.events_evicted}")
+print(f"ingested: {stats.events_ingested}")
+print(f"dropped: {stats.events_dropped}, evicted: {stats.events_evicted}")
 ```
 
 ```go
