@@ -144,6 +144,9 @@ pub struct NetSession {
     // thread-local pool's nonce sequencing).
     /// Per-stream state
     streams: DashMap<u64, StreamState>,
+    /// The retransmit timeout the reliable streams have learned, for new ones
+    /// to start from (`ReliabilityMode::share_path_rto`).
+    path_rto: Arc<AtomicU64>,
     /// Out-of-order arrivals this session's reliable streams are
     /// holding, summed across streams.
     ///
@@ -363,6 +366,7 @@ impl NetSession {
             peer_addr,
             rx_cipher,
             streams: session_map(),
+            path_rto: Arc::new(AtomicU64::new(0)),
             inorder_held: AtomicUsize::new(0),
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
@@ -571,6 +575,8 @@ impl NetSession {
     }
 
     /// Continue a closed predecessor's send half on its successor (RPC-04).
+    /// Every stream of this session is created through here, so this is also
+    /// where it joins the session's retransmit timeout.
     ///
     /// A peer that kept its receive stream holds that predecessor's
     /// frontier, so a successor restarting at sequence 0 had every packet
@@ -583,7 +589,8 @@ impl NetSession {
     /// to be fresh. The grant quarantine is lifted for the id: the ack
     /// rule there is what keeps a predecessor's late grant from crediting
     /// the successor now.
-    fn continue_closed(&self, stream_id: u64, state: StreamState) -> StreamState {
+    fn continue_closed(&self, stream_id: u64, mut state: StreamState) -> StreamState {
+        state.share_path_rto(&self.path_rto);
         let tail = {
             let mut closed = self.closed_tx.lock();
             let tail = closed.tails.remove(&stream_id);
@@ -2833,6 +2840,8 @@ pub struct StreamState {
     rx_seq: AtomicU64,
     /// Reliability mode for this stream
     reliability: parking_lot::Mutex<Box<dyn ReliabilityMode>>,
+    /// The session's `path_rto`, for a mode that replaces this one.
+    path_rto: Option<Arc<AtomicU64>>,
     /// Inbound event queue (for poll_shard)
     inbound: SegQueue<StoredEvent>,
     /// Stream is active
@@ -3262,6 +3271,7 @@ impl StreamState {
             tx_seq: AtomicU64::new(0),
             rx_seq: AtomicU64::new(0),
             reliability: parking_lot::Mutex::new(create_reliability_mode(reliable, max_pending)),
+            path_rto: None,
             inbound: SegQueue::new(),
             active: AtomicBool::new(true),
             last_activity: AtomicU64::new(current_timestamp()),
@@ -3291,6 +3301,13 @@ impl StreamState {
             epoch,
             inorder: parking_lot::Mutex::new(InOrderBuffer::default()),
         }
+    }
+
+    /// Start from the retransmit timeout the session's streams have learned,
+    /// and add to it.
+    fn share_path_rto(&mut self, path_rto: &Arc<AtomicU64>) {
+        self.reliability.get_mut().share_path_rto(path_rto);
+        self.path_rto = Some(Arc::clone(path_rto));
     }
 
     /// What this stream's send half leaves for a successor (RPC-04).
@@ -3536,6 +3553,9 @@ impl StreamState {
         let mut upgraded =
             create_reliability_mode(true, ReliableStream::max_pending_for_window(self.tx_window));
         upgraded.resume_rx_at(boundary);
+        if let Some(path_rto) = &self.path_rto {
+            upgraded.share_path_rto(path_rto);
+        }
         *guard = upgraded;
         self.rx_mode_boundary.store(boundary, Ordering::Release);
         self.rx_boundary_signalled
@@ -7393,6 +7413,37 @@ mod tests {
             state.with_reliability(|r| r.retransmit_headroom()),
             Some(31)
         );
+    }
+
+    /// Streams of one session share the retransmit timeout their path needs,
+    /// however the stream came to be reliable.
+    #[test]
+    fn a_streams_learned_rto_reaches_the_sessions_other_streams() {
+        let peer = PeerAddr::Udp("127.0.0.1:9000".parse().unwrap());
+        let session = NetSession::new(test_keys(), peer, 4, false);
+        session.open_stream_full(1, true, 1, 0);
+        let learned = std::time::Duration::from_millis(400).as_nanos() as u64;
+        session.path_rto.store(learned, Ordering::Relaxed);
+        session.open_stream_full(2, true, 1, 0);
+        session.get_or_create_stream_for_packet(3, false, None);
+        session.get_or_create_stream_for_packet(3, true, Some(0));
+        for id in [1, 2, 3] {
+            let state = session.try_stream(id).unwrap();
+            state.with_reliability(|r| {
+                r.on_send(Arc::new(RetransmitDescriptor {
+                    seq: 0,
+                    stream_id: id,
+                    events: vec![Bytes::from_static(b"x")],
+                    flags: crate::protocol::PacketFlags::RELIABLE,
+                    fragment: None,
+                    header: None,
+                }))
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let due = session.collect_timed_out_retransmits();
+        let due: Vec<u64> = due.iter().map(|d| d.stream_id).collect();
+        assert_eq!(due, [1], "only the stream from before it was learned");
     }
 
     fn pending_descriptors(session: &NetSession, stream_id: u64) -> Vec<(u64, usize, bool)> {

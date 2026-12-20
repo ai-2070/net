@@ -6,6 +6,7 @@
 
 use bytes::Bytes;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -206,6 +207,12 @@ pub trait ReliabilityMode: Send + Sync {
     /// Get descriptors that need retransmission due to timeout. See
     /// [`Self::on_nack`] for the `Arc`-sharing contract.
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>>;
+
+    /// Share the retransmit timeout the session's streams have learned, in
+    /// nanoseconds, zero until one has. They run over one path, so a new
+    /// stream starts from it instead of finding out again, and adds what it
+    /// learns itself. Default: ignored.
+    fn share_path_rto(&mut self, _path_rto: &Arc<AtomicU64>) {}
 
     /// Called when a fresh packet goes out on this stream: the unacked
     /// packets already waiting out a timeout backoff, to resend beside it.
@@ -609,6 +616,10 @@ struct UnackedPacket {
     sent_at: Instant,
     /// Number of retransmission attempts
     retries: u8,
+    /// How many times the RTO is doubled for the current wait: what the
+    /// stream had backed off to when the packet was sent, and one more for
+    /// each attempt since.
+    backoff: u8,
 }
 
 impl UnackedPacket {
@@ -748,6 +759,17 @@ pub struct ReliableStream {
     abandoned_seq: Option<u64>,
     /// Set by [`ReliabilityMode::abandon_send`]; never cleared.
     send_abandoned: bool,
+    /// How many times the RTO is doubled for a new packet (RFC 6298 §5.5 to
+    /// §5.7). An acknowledged packet that was resent leaves its backoff here,
+    /// and the next RTT sample clears it.
+    ///
+    /// Such a packet gives no sample (Karn). On a path slower than the
+    /// initial RTO every packet is one, and with the backoff kept per packet
+    /// only, each new one started over at 50 ms, was resent before its
+    /// acknowledgement could arrive, and the stream never learned the RTT.
+    backoff: u8,
+    /// See [`ReliabilityMode::share_path_rto`].
+    path_rto: Option<Arc<AtomicU64>>,
 }
 
 impl ReliableStream {
@@ -898,6 +920,8 @@ impl ReliableStream {
             ack_frontier: None,
             abandoned_seq: None,
             send_abandoned: false,
+            backoff: 0,
+            path_rto: None,
         }
     }
 
@@ -1002,6 +1026,20 @@ impl ReliableStream {
         }
         let srtt = self.srtt.unwrap_or(rtt);
         self.rto = (srtt + self.rttvar * 4).clamp(Self::MIN_RTO, Self::MAX_RTO);
+        self.backoff = 0;
+        if let Some(path_rto) = &self.path_rto {
+            path_rto.store(self.rto.as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Account for one batch of acknowledged packets: the newest RTT sample
+    /// among those never resent, or else the longest backoff of those that
+    /// were.
+    fn learn_from_acked(&mut self, sample: Option<Duration>, resent_backoff: u8) {
+        match sample {
+            Some(rtt) => self.update_rto(rtt),
+            None => self.backoff = self.backoff.max(resent_backoff),
+        }
     }
 
     /// Number of unacknowledged packets that the stream evicted from
@@ -1295,6 +1333,7 @@ impl ReliabilityMode for ReliableStream {
             descriptor,
             sent_at: SystemClock::now(),
             retries: 0,
+            backoff: self.backoff,
         });
     }
 
@@ -1440,6 +1479,7 @@ impl ReliabilityMode for ReliableStream {
                 if unacked.seq() == missing_seq && unacked.retries < self.max_retries {
                     retransmits.push(Arc::clone(&unacked.descriptor));
                     unacked.retries += 1;
+                    unacked.backoff = unacked.backoff.saturating_add(1);
                     unacked.sent_at = SystemClock::now();
                     break;
                 }
@@ -1454,12 +1494,20 @@ impl ReliabilityMode for ReliableStream {
         retransmits
     }
 
+    fn share_path_rto(&mut self, path_rto: &Arc<AtomicU64>) {
+        // Only ever to wait longer: a short path is learned from the first
+        // acknowledgement anyway, and a guess that is too short costs a resend
+        // and the congestion window.
+        let learned = Duration::from_nanos(path_rto.load(Ordering::Relaxed));
+        self.rto = self.rto.max(learned);
+        self.path_rto = Some(Arc::clone(path_rto));
+    }
+
     fn take_backed_off(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
         let now = SystemClock::now();
-        if self
-            .last_backed_off_resend
-            .is_some_and(|at| now.duration_since(at) < self.rto)
-        {
+        if self.last_backed_off_resend.is_some_and(|at| {
+            now.duration_since(at) < Self::retransmit_timeout(self.rto, self.backoff)
+        }) {
             return Vec::new();
         }
         let max_retries = self.max_retries;
@@ -1498,11 +1546,12 @@ impl ReliabilityMode for ReliableStream {
         // spans seconds and a receiver that is late rather than gone
         // keeps its stream.
         self.pending.retain_mut(|unacked| {
-            if now.duration_since(unacked.sent_at) > Self::retransmit_timeout(rto, unacked.retries)
+            if now.duration_since(unacked.sent_at) > Self::retransmit_timeout(rto, unacked.backoff)
             {
                 if unacked.retries < max_retries {
                     retransmits.push(Arc::clone(&unacked.descriptor));
                     unacked.retries += 1;
+                    unacked.backoff = unacked.backoff.saturating_add(1);
                     unacked.sent_at = now;
                     true // keep — still recoverable
                 } else {
@@ -1588,6 +1637,7 @@ impl ReliabilityMode for ReliableStream {
         // frontier is what still proves the acknowledgement happened.
         self.ack_frontier = Some(self.ack_frontier.map_or(ack_seq, |f| f.max(ack_seq)));
         let mut sample = None;
+        let mut resent_backoff = 0;
         let mut acked = 0usize;
         while let Some(front) = self.pending.front() {
             if front.seq() >= ack_seq {
@@ -1595,6 +1645,8 @@ impl ReliabilityMode for ReliableStream {
             }
             if front.retries == 0 {
                 sample = Some(now.duration_since(front.sent_at));
+            } else {
+                resent_backoff = resent_backoff.max(front.backoff);
             }
             acked += 1;
             self.pending.pop_front();
@@ -1622,6 +1674,8 @@ impl ReliabilityMode for ReliableStream {
                 };
                 if u.retries == 0 {
                     sample = Some(now.duration_since(u.sent_at));
+                } else {
+                    resent_backoff = resent_backoff.max(u.backoff);
                 }
                 acked += 1;
                 // Don't bump `idx` — the slot now holds what was
@@ -1630,9 +1684,7 @@ impl ReliabilityMode for ReliableStream {
                 idx += 1;
             }
         }
-        if let Some(rtt) = sample {
-            self.update_rto(rtt);
-        }
+        self.learn_from_acked(sample, resent_backoff);
         for _ in 0..acked {
             self.grow_cwnd();
         }
@@ -1678,6 +1730,7 @@ impl ReliabilityMode for ReliableStream {
         // so `get_timed_out` resends O(lost), not O(window).
         let now = SystemClock::now();
         let mut sample: Option<Duration> = None;
+        let mut resent_backoff = 0;
         let mut sacked = 0usize;
         self.pending.retain(|unacked| {
             let seq = unacked.seq();
@@ -1688,6 +1741,8 @@ impl ReliabilityMode for ReliableStream {
                 // sample wins (same convention as `on_ack`).
                 if unacked.retries == 0 {
                     sample = Some(now.duration_since(unacked.sent_at));
+                } else {
+                    resent_backoff = resent_backoff.max(unacked.backoff);
                 }
                 sacked += 1;
                 false
@@ -1695,9 +1750,7 @@ impl ReliabilityMode for ReliableStream {
                 true
             }
         });
-        if let Some(rtt) = sample {
-            self.update_rto(rtt);
-        }
+        self.learn_from_acked(sample, resent_backoff);
         // Conservative cwnd growth (R-3): SACKed packets are
         // delivered, so they count as acked — but the growth applied
         // per update is capped at the current cwnd, so one delayed
@@ -1769,6 +1822,7 @@ impl ReliabilityMode for ReliableStream {
             descriptor,
             sent_at: SystemClock::now(),
             retries: 0,
+            backoff: self.backoff,
         });
     }
 
@@ -2180,6 +2234,56 @@ mod tests {
             Duration::from_millis(10),
             "Karn: no RTT sample taken from a retransmitted packet"
         );
+    }
+
+    /// Send one packet and acknowledge it `rtt` later, sweeping for timeouts
+    /// meanwhile. Returns how often it was resent.
+    fn one_round_trip(s: &mut ReliableStream, seq: u64, rtt: Duration) -> usize {
+        let sent = std::time::Instant::now();
+        s.on_send(descriptor(seq, Bytes::from_static(b"x")));
+        let mut resent = 0;
+        while sent.elapsed() < rtt {
+            std::thread::sleep(Duration::from_millis(5));
+            resent += s.get_timed_out().len();
+        }
+        s.on_ack(seq + 1);
+        resent
+    }
+
+    /// A path slower than the initial RTO is learned. Every packet used to be
+    /// resent before its acknowledgement arrived, so none gave a sample.
+    #[test]
+    fn a_slow_path_is_learned_after_a_few_spurious_resends() {
+        let rtt = Duration::from_millis(170);
+        let mut s = ReliableStream::new();
+        let resent: Vec<usize> = (0..5).map(|n| one_round_trip(&mut s, n, rtt)).collect();
+        assert!(resent[0] > 0, "precondition: slower than the initial RTO");
+        assert_eq!(resent[2..], [0, 0, 0], "{resent:?}");
+        assert!(s.rto > rtt, "{:?}", s.rto);
+        assert_eq!(s.backoff, 0);
+    }
+
+    /// What one stream learned about the path, the next one starts with, and
+    /// a path learned to be fast does not shorten the initial RTO.
+    #[test]
+    fn a_new_stream_starts_from_the_rto_of_its_path() {
+        let path = Arc::new(AtomicU64::new(0));
+        let stream = || {
+            let mut s = ReliableStream::new();
+            s.share_path_rto(&path);
+            s
+        };
+        let mut first = stream();
+        assert_eq!(first.rto, ReliableStream::DEFAULT_RTO);
+        first.update_rto(Duration::from_millis(100));
+        assert_eq!(stream().rto, Duration::from_millis(300));
+        assert_eq!(
+            one_round_trip(&mut stream(), 0, Duration::from_millis(120)),
+            0
+        );
+        first.srtt = None;
+        first.update_rto(Duration::from_millis(1));
+        assert_eq!(stream().rto, ReliableStream::DEFAULT_RTO);
     }
 
     #[test]

@@ -188,10 +188,10 @@ Snapshots larger than 7,000 bytes (fitting within the 8,192-byte MTU) are automa
 | Constraint | Limit | Source |
 |---|---|---|
 | `MAX_SNAPSHOT_CHUNK_SIZE` | 7,000 bytes per chunk | Wire overhead + 8,192-byte MTU |
-| `MAX_SNAPSHOT_SIZE` | ~28 TB (`u32::MAX` chunks x 7,000 bytes) | `chunk_index: u32` / `total_chunks: u32` |
+| `MAX_SNAPSHOT_SIZE` | 64 MiB | What a target buffers of one snapshot, `MAX_PENDING_REASSEMBLY_BYTES` |
 | `StateSnapshot` wire format | ~4 GB | `state_len: u32` in `to_bytes()` |
 
-The practical limit is the `StateSnapshot` serialization at ~4 GB (`state_len: u32`). At present, snapshots beyond that limit panic in `to_bytes()`; `MigrationError::SnapshotTooLarge` applies to chunk-count overflow at `MAX_SNAPSHOT_SIZE` (~28 TB).
+A larger snapshot is refused at the source with `MigrationError::SnapshotTooLarge`, before anything is sent. Chunks are single datagrams that are not resent, so on a lossy link a snapshot of many chunks can still fail to arrive; bound the wait with `MigrationHandle::wait_with_timeout`.
 
 ### Capability Advertisement
 

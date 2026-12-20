@@ -3855,6 +3855,11 @@ pub struct MeshNodeConfig {
     /// compel. Safe defaults, not universal limits; see
     /// [`MeshNodeConfig::with_admission_rate_limit`].
     pub admission_rate_limit: super::behavior::org_admission_replay::AdmissionRateLimitConfig,
+    /// How many protected (org-admitted) calls may be active at once, per
+    /// node, caller and organization. See
+    /// [`MeshNodeConfig::with_protected_call_limits`].
+    #[cfg(feature = "cortex")]
+    pub protected_call_limits: super::cortex::rpc::CallLimits,
     /// How often this node re-announces its own capabilities to keep its
     /// entry alive. Capability entries carry a TTL (default 300 s) and the
     /// fold sweeper evicts them on expiry, so without a periodic
@@ -4353,6 +4358,8 @@ impl MeshNodeConfig {
             capability_gc_interval: Duration::from_secs(60),
             admission_replay: super::behavior::org_admission_replay::AdmissionReplayConfig::default(
             ),
+            #[cfg(feature = "cortex")]
+            protected_call_limits: super::cortex::rpc::CallLimits::q1_defaults(),
             capability_reannounce_interval: Duration::from_secs(150),
             announce_noise_key: false,
             capability_parts: capability_parts_default(),
@@ -4506,6 +4513,16 @@ impl MeshNodeConfig {
         config: super::behavior::org_admission_replay::AdmissionReplayConfig,
     ) -> Self {
         self.admission_replay = config;
+        self
+    }
+
+    /// How many protected (org-admitted) calls may be active at once. A call
+    /// holds its slot until its handler returns, so a caller with N slots is
+    /// served at most N / handler time calls a second: at the default 256 and
+    /// a 100 ms handler, 2,560. Validated at node construction.
+    #[cfg(feature = "cortex")]
+    pub fn with_protected_call_limits(mut self, limits: super::cortex::rpc::CallLimits) -> Self {
+        self.protected_call_limits = limits;
         self
     }
 
@@ -16109,9 +16126,8 @@ impl MeshNode {
 
         let router_config = RouterConfig {
             local_id: node_id,
-            // Router binds to an ephemeral port for its send loop. It uses
-            // this socket only for forwarding packets — the main socket
-            // handles all receives.
+            // The router's own socket stays unused here: it sends through
+            // the node's sink, installed below.
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             max_queue_depth: config.max_queue_depth,
             fair_quantum: config.fair_quantum,
@@ -16122,6 +16138,7 @@ impl MeshNode {
             .map_err(|e| AdapterError::Connection(format!("router bind failed: {}", e)))?;
 
         let router = Arc::new(router);
+        router.set_sink(sink.clone());
 
         // R1: the scheduler drain needs the SAME admission side the
         // sink got. Without this handoff a `scheduled` stream's
@@ -17032,7 +17049,10 @@ impl MeshNode {
             static_keypair,
             node_id,
             #[cfg(feature = "cortex")]
-            protected_call_registry_key: super::cortex::rpc::next_protected_call_registry_key(),
+            protected_call_registry_key: super::cortex::rpc::org_registry_node_created(
+                config.protected_call_limits,
+            )
+            .map_err(|e| AdapterError::Fatal(format!("invalid protected-call limits: {e}")))?,
             config,
             socket,
             sink,
@@ -33734,9 +33754,7 @@ impl MeshNode {
                     // Not for us — forward without decrypting (header-only
                     // routing). We send via the main socket so the
                     // receiving node sees `source` = our bound addr,
-                    // which it can use as a reply path. `router.start()`'s
-                    // internal scheduler has a separate ephemeral socket
-                    // and would make `source` unusable for replies.
+                    // which it can use as a reply path.
                     //
                     // A node holding gateway credentials is in PROTECTED
                     // mode and will not relay an untagged legacy packet

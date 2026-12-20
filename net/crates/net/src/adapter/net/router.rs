@@ -674,8 +674,10 @@ pub struct NetRouter {
     /// Configuration
     #[allow(dead_code)]
     config: RouterConfig,
-    /// UDP socket
+    /// UDP socket. Sends only while no `sink` is installed.
     socket: Arc<UdpSocket>,
+    /// The node's outbound surface ([`Self::set_sink`]).
+    sink: std::sync::OnceLock<super::transport::PeerSink>,
     /// Routing table
     routing_table: Arc<RoutingTable>,
     /// Fair scheduler
@@ -711,6 +713,33 @@ pub struct NetRouter {
     /// read `PeerInfo::admission` itself.
     #[cfg(feature = "webrtc")]
     provisional: Arc<arc_swap::ArcSwapOption<dashmap::DashSet<PeerAddr>>>,
+}
+
+/// Send one datagram from the scheduler drain, counting one the OS refuses.
+/// A refusal used to be discarded, which hid that a socket bound to loopback
+/// cannot reach another host at all.
+async fn send_counted(socket: &UdpSocket, packet: &[u8], to: SocketAddr, dropped: &AtomicU64) {
+    if let Err(e) = socket.send_to(packet, to).await {
+        dropped.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(%to, error = %e, "router: scheduled packet not sent");
+    }
+}
+
+/// Send one packet to a blind relay. Only the node's own endpoint is bound
+/// there, so a router without a sink has no way to send it.
+async fn send_relayed(
+    sink: Option<&super::transport::PeerSink>,
+    packet: &[u8],
+    to: PeerAddr,
+    dropped: &AtomicU64,
+) {
+    let sent = match sink {
+        Some(sink) => sink.send(packet, to).await.is_ok(),
+        None => false,
+    };
+    if !sent {
+        dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Submit one packet to a DataChannel from the scheduler drain.
@@ -760,6 +789,7 @@ impl NetRouter {
         Ok(Self {
             config,
             socket: Arc::new(socket),
+            sink: std::sync::OnceLock::new(),
             routing_table,
             scheduler,
             running: Arc::new(AtomicBool::new(false)),
@@ -778,6 +808,18 @@ impl NetRouter {
             #[cfg(feature = "webrtc")]
             provisional: Arc::new(arc_swap::ArcSwapOption::empty()),
         })
+    }
+
+    /// Send through the node's outbound surface instead of the router's own
+    /// socket. Takes effect at the next [`Self::start`], and only the first
+    /// call counts.
+    ///
+    /// The packets are the node's, so they have to leave from its address.
+    /// The peer knows the node by that address, a NAT or a blind relay has a
+    /// mapping for that address only, and the router's own socket is bound to
+    /// loopback, from where no other host can be reached.
+    pub fn set_sink(&self, sink: super::transport::PeerSink) {
+        let _ = self.sink.set(sink);
     }
 
     /// Install the §12 provisional-endpoint projection (F3).
@@ -1011,12 +1053,13 @@ impl NetRouter {
 
     /// Send a packet directly (bypassing routing).
     ///
-    /// The router owns its own ephemeral socket — a different socket from
-    /// the node's [`PeerSink`](super::transport::PeerSink) — so the
-    /// endpoint is resolved to its UDP tuple here, at the boundary, and
-    /// submitted on that socket exactly as before. Only the `Udp` variant
-    /// is live in this stage.
+    /// Through the node's [`PeerSink`](super::transport::PeerSink) when one
+    /// is installed ([`Self::set_sink`]). A standalone router sends on its own
+    /// socket, where a relayed endpoint is not reachable.
     pub async fn send_to(&self, data: &[u8], dest: PeerAddr) -> std::io::Result<usize> {
+        if let Some(sink) = self.sink.get() {
+            return sink.send(data, dest).await;
+        }
         match dest {
             PeerAddr::Udp(addr) => self.socket.send_to(data, addr).await,
             // A blind relay forwards only from the registered/bound endpoint,
@@ -1073,15 +1116,19 @@ impl NetRouter {
             return None;
         }
 
-        let socket = self.socket.clone();
+        let sink = self.sink.get().cloned();
+        let socket = match &sink {
+            Some(sink) => sink.udp_socket().socket_arc(),
+            None => self.socket.clone(),
+        };
         let scheduler = self.scheduler.clone();
         let running = self.running.clone();
         let drop_every_n = self.test_drop_every_n.clone();
         let drop_counter = self.test_drop_counter.clone();
         #[cfg(feature = "webrtc")]
         let rtc = self.rtc.clone();
-        // Counts packets this loop cannot send: RTC refusals, and relayed
-        // destinations (never sendable from the router's own socket).
+        // Counts packets this loop cannot send: those the OS or the RTC side
+        // refuses, and relayed destinations on a router without a sink.
         let dropped = self.packets_dropped.clone();
 
         Some(tokio::spawn(async move {
@@ -1101,12 +1148,12 @@ impl NetRouter {
             const MAX_DRAIN: usize = 64;
             let mut groups: Vec<(PeerAddr, Vec<Bytes>)> = Vec::new();
             // Linux-only batched sender over the same socket fd. The send loop
-            // is the socket's sole, single-threaded sender, so it owns one
+            // is this transport's only user, so it owns one
             // `BatchedTransport` for its whole lifetime and reuses the iovec /
             // mmsghdr / sockaddr scratch across every flush — no per-flush
             // allocation. (`PacketSender::send_batch` builds a fresh transport
-            // each call to stay shareable across concurrent senders; here there
-            // is exactly one sender, so we hold the reusable form directly.)
+            // each call to stay shareable across concurrent senders.) The node
+            // sends on the same socket meanwhile, which the kernel allows.
             #[cfg(target_os = "linux")]
             let mut batch_sender = {
                 use std::os::unix::io::AsRawFd;
@@ -1135,17 +1182,14 @@ impl NetRouter {
                     // zero-overhead path. Guarded by the live `current_depth`.
                     if scheduler.current_depth() == 0 {
                         if !drop_injected(&drop_every_n, &drop_counter) {
-                            // Partitioned by endpoint variant; only the
-                            // `Udp` arm is live in this stage. The send
-                            // itself is byte-for-byte the previous one.
+                            // Partitioned by endpoint variant.
                             match first.dest {
                                 PeerAddr::Udp(addr) => {
-                                    let _ = socket.send_to(&first.data, addr).await;
+                                    send_counted(&socket, &first.data, addr, &dropped).await;
                                 }
-                                // Not sendable from this socket (see
-                                // `NetRouter::send_to`): count the drop.
                                 PeerAddr::Relayed { .. } => {
-                                    dropped.fetch_add(1, Ordering::Relaxed);
+                                    send_relayed(sink.as_ref(), &first.data, first.dest, &dropped)
+                                        .await;
                                 }
                                 // R5-A: see `NetRouter::send_to`.
                                 #[cfg(not(feature = "webrtc"))]
@@ -1196,13 +1240,14 @@ impl NetRouter {
                         if data.is_empty() {
                             continue;
                         }
-                        // Endpoint-variant partition for the flush. Only
-                        // `Udp` is live; the grouping above, `MAX_DRAIN`
-                        // and the drain instrumentation stay whole-drain.
-                        // Relayed destinations are not sendable from this
-                        // socket (see `NetRouter::send_to`): count the drops.
+                        // Endpoint-variant partition for the flush. The
+                        // grouping above, `MAX_DRAIN` and the drain
+                        // instrumentation stay whole-drain. Relayed packets
+                        // are framed one by one, so there is no batch.
                         if matches!(*dest, PeerAddr::Relayed { .. }) {
-                            dropped.fetch_add(data.len() as u64, Ordering::Relaxed);
+                            for packet in data {
+                                send_relayed(sink.as_ref(), packet, *dest, &dropped).await;
+                            }
                             continue;
                         }
                         #[cfg(feature = "webrtc")]
@@ -1251,13 +1296,13 @@ impl NetRouter {
                             // or spinning.
                             let sent = batch_sender.send_batch(data, dest).unwrap_or(0);
                             for d in &data[sent..] {
-                                let _ = socket.send_to(d, dest).await;
+                                send_counted(&socket, d, dest, &dropped).await;
                             }
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
                             for d in data {
-                                let _ = socket.send_to(d, dest).await;
+                                send_counted(&socket, d, dest, &dropped).await;
                             }
                         }
                         if measure_drain {
@@ -1738,6 +1783,100 @@ mod tests {
             "a packet and a stop each wake the loop, took {:?}",
             started.elapsed()
         );
+    }
+
+    /// With a sink installed, scheduled packets leave from the node's socket,
+    /// one at a time and in a batch, to a peer and to a blind relay. A packet
+    /// the OS refuses is counted.
+    #[tokio::test]
+    async fn scheduled_packets_leave_from_the_nodes_socket() {
+        use crate::adapter::net::transport::{NetSocket, PeerSink};
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let receiver = UdpSocket::bind(loopback).await.unwrap();
+        let node = Arc::new(NetSocket::new(loopback).await.unwrap());
+        let router = NetRouter::new(RouterConfig::new(0x1234, loopback))
+            .await
+            .unwrap();
+        router.set_sink(PeerSink::new(node.clone()));
+        let to = receiver.local_addr().unwrap();
+        let relayed = PeerAddr::Relayed {
+            relay: to,
+            channel: 7,
+        };
+        let queue = |dest| {
+            let packet = QueuedPacket {
+                data: Bytes::from_static(b"scheduled"),
+                dest,
+                stream_id: 1,
+                priority: false,
+                queued_at: Instant::now(),
+            };
+            assert!(router.scheduler.enqueue(packet));
+        };
+        // Queued before the loop runs, so these go out as one batch.
+        for _ in 0..5 {
+            queue(PeerAddr::Udp(to));
+        }
+        queue(relayed);
+        queue(relayed);
+        let loop_task = router.start().expect("started");
+        let mut buf = [0u8; 64];
+        let mut framed = 0;
+        for n in 0..9 {
+            if n == 7 {
+                // And one by one, with nothing else waiting.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                queue(PeerAddr::Udp(to));
+            } else if n == 8 {
+                queue(relayed);
+            }
+            let recv = receiver.recv_from(&mut buf);
+            let recv = tokio::time::timeout(Duration::from_secs(5), recv).await;
+            let (len, from) = recv.expect("a packet").unwrap();
+            assert_eq!(from, node.local_addr(), "packet {n}");
+            assert!(buf[..len].ends_with(b"scheduled"));
+            framed += usize::from(len > b"scheduled".len());
+        }
+        assert_eq!(framed, 3, "a relayed packet carries its channel");
+        assert_eq!(router.stats().packets_dropped, 0);
+
+        // An IPv6 peer cannot be reached from an IPv4 socket.
+        queue(PeerAddr::Udp("[::1]:9".parse().unwrap()));
+        for _ in 0..100 {
+            if router.stats().packets_dropped == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(router.stats().packets_dropped, 1);
+        router.stop();
+        loop_task.await.unwrap();
+    }
+
+    /// A node's scheduled streams leave from the node's own address.
+    #[tokio::test]
+    async fn a_node_sends_scheduled_packets_from_its_own_address() {
+        use crate::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig};
+        use crate::adapter::Adapter;
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let receiver = UdpSocket::bind(loopback).await.unwrap();
+        let config = MeshNodeConfig::new(loopback, [0x33; 32]);
+        let node = MeshNode::new(EntityKeypair::generate(), config).await;
+        let node = Arc::new(node.unwrap());
+        node.start();
+        assert!(node.router().scheduler().enqueue(QueuedPacket {
+            data: Bytes::from_static(b"scheduled"),
+            dest: PeerAddr::Udp(receiver.local_addr().unwrap()),
+            stream_id: 1,
+            priority: false,
+            queued_at: Instant::now(),
+        }));
+        let mut buf = [0u8; 64];
+        let recv = receiver.recv_from(&mut buf);
+        let recv = tokio::time::timeout(Duration::from_secs(5), recv).await;
+        let (len, from) = recv.expect("a packet").unwrap();
+        assert_eq!((&buf[..len], from), (&b"scheduled"[..], node.local_addr()));
+        node.shutdown().await.unwrap();
     }
 
     #[tokio::test]
