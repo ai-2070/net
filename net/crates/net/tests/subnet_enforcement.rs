@@ -201,6 +201,7 @@ async fn subnet_local_partitions_a_b_from_c() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -281,6 +282,7 @@ async fn parent_visible_admits_descendant_rejects_sibling() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -333,6 +335,7 @@ async fn without_policy_subnet_local_delivers_everywhere() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -437,6 +440,7 @@ async fn default_visibility_global_delivers_across_subnets_on_unregistered_publi
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -474,6 +478,7 @@ async fn default_visibility_subnet_local_filters_unregistered_publish_cross_subn
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -529,6 +534,7 @@ async fn registered_visibility_overrides_default_visibility_knob() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a

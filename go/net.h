@@ -625,7 +625,11 @@ int      net_mesh_unsubscribe_channel(net_meshnode_t* handle,
 /* Publish one payload to every subscriber. `config_json`:
  *   { "reliability": "reliable" | "fire_and_forget",
  *     "on_failure":  "best_effort" | "fail_fast" | "collect",
- *     "max_inflight": 32 }
+ *     "max_inflight": 32,
+ *     "max_wait_ms": 5000 }
+ * `max_wait_ms` is how long to wait for a subscriber whose send window is
+ * full, before it counts as failed; 0 never waits. By default a reliable
+ * publish waits up to 5 seconds and a fire-and-forget one does not wait.
  * May be NULL. Writes a JSON `PublishReport` to `*out_json`. */
 int      net_mesh_publish(net_meshnode_t* handle,
                           const char* channel,

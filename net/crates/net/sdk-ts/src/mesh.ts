@@ -1027,6 +1027,7 @@ export class MeshNode {
         reliability: config?.reliability,
         onFailure: config?.onFailure,
         maxInflight: config?.maxInflight,
+        maxWaitMs: config?.maxWaitMs,
       });
       return {
         attempted: raw.attempted,
@@ -1697,6 +1698,12 @@ export interface PublishConfig {
   onFailure?: OnFailure;
   /** Max concurrent per-peer sends. Default 32. */
   maxInflight?: number;
+  /**
+   * How long to wait for a subscriber whose send window is full, before it
+   * counts as failed; 0 never waits. Default: 5000 when reliable, 0 when
+   * fire-and-forget.
+   */
+  maxWaitMs?: number;
 }
 
 /** Per-peer report returned by {@link MeshNode.publish}. */

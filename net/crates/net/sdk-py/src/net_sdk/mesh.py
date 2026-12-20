@@ -83,6 +83,9 @@ class PublishConfig(TypedDict, total=False):
     reliability: Reliability
     on_failure: OnFailure
     max_inflight: int
+    max_wait_ms: int
+    """How long to wait for a subscriber whose send window is full, before it
+    counts as failed; 0 never waits. Default 5000 when reliable, 0 otherwise."""
 
 
 class PublishError(TypedDict):
@@ -436,6 +439,7 @@ class MeshNode:
         reliability: Optional[Reliability] = None,
         on_failure: Optional[OnFailure] = None,
         max_inflight: Optional[int] = None,
+        max_wait_ms: Optional[int] = None,
     ) -> PublishReport:
         """Fan ``payload`` out to every subscriber of ``channel``.
 
@@ -443,6 +447,10 @@ class MeshNode:
         Subscribers receive it through :meth:`recv` /
         :meth:`poll_shard`, or per stream through
         :meth:`open_stream_inbox`.
+
+        A subscriber whose send window is full is waited for up to
+        ``max_wait_ms`` before it counts as failed: by default 5 seconds
+        when reliable, and not at all otherwise.
         """
         return self._native.publish(
             channel,
@@ -450,6 +458,7 @@ class MeshNode:
             reliability=reliability,
             on_failure=on_failure,
             max_inflight=max_inflight,
+            max_wait_ms=max_wait_ms,
         )
 
     # ── Receiving ────────────────────────────────────────────────────
@@ -1192,6 +1201,7 @@ class AsyncMeshNode:
         reliability: Optional[Reliability] = None,
         on_failure: Optional[OnFailure] = None,
         max_inflight: Optional[int] = None,
+        max_wait_ms: Optional[int] = None,
     ) -> PublishReport:
         return await self._native.publish(
             channel,
@@ -1199,6 +1209,7 @@ class AsyncMeshNode:
             reliability=reliability,
             on_failure=on_failure,
             max_inflight=max_inflight,
+            max_wait_ms=max_wait_ms,
         )
 
     # ── Receiving ────────────────────────────────────────────────────

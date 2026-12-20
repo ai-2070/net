@@ -2781,6 +2781,7 @@ struct PublishConfigInput {
     reliability: Option<String>,
     on_failure: Option<String>,
     max_inflight: Option<u32>,
+    max_wait_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -2863,6 +2864,7 @@ pub unsafe extern "C" fn net_mesh_publish(
         reliability,
         on_failure,
         max_inflight,
+        max_wait: cfg_in.max_wait_ms.map(std::time::Duration::from_millis),
     };
     let publisher = ChannelPublisher::new(name, publish_cfg);
 

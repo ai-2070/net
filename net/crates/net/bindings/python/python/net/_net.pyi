@@ -1342,10 +1342,16 @@ class NetMesh:
         reliability: Optional[str] = None,
         on_failure: Optional[str] = None,
         max_inflight: Optional[int] = None,
+        max_wait_ms: Optional[int] = None,
     ) -> dict:
         """Fan one payload to every subscriber. Returns a
         `PublishReport` dict: `{attempted, delivered, errors}` where
-        `errors` is a list of `{node_id, message}`."""
+        `errors` is a list of `{node_id, message}`.
+
+        `max_wait_ms` is how long to wait for a subscriber whose send window
+        is full, before it counts as failed; 0 never waits. By default a
+        reliable publish waits up to 5 seconds, a fire-and-forget one not at
+        all."""
         ...
 
     def poll_shard(self, shard_id: int, limit: int) -> list[StoredEvent]:
@@ -4046,6 +4052,7 @@ class AsyncNetMesh:
         reliability: Optional[str] = None,
         on_failure: Optional[str] = None,
         max_inflight: Optional[int] = None,
+        max_wait_ms: Optional[int] = None,
     ) -> Dict[str, Any]: ...
     async def announce_capabilities(self, caps: Dict[str, Any]) -> None: ...
     def open_stream(

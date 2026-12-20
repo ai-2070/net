@@ -269,6 +269,7 @@ fn publisher_for(channel: ChannelName) -> ChannelPublisher {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     )
 }

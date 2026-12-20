@@ -67,7 +67,12 @@ def test_async_verbs_are_awaited_with_their_arguments(anode) -> None:
     async_native.subscribe_channel.assert_awaited_once_with(7, "c", b"tok")
     async_native.unsubscribe_channel.assert_awaited_once_with(7, "c")
     async_native.publish.assert_awaited_once_with(
-        "c", b"p", reliability="reliable", on_failure=None, max_inflight=2
+        "c",
+        b"p",
+        reliability="reliable",
+        on_failure=None,
+        max_inflight=2,
+        max_wait_ms=None,
     )
     async_native.poll.assert_awaited_once_with(9)
     async_native.announce_capabilities.assert_awaited_once_with({"tags": []})

@@ -5325,6 +5325,8 @@ async fn send_prepared_response(
         reply_channel.clone(),
         PublishConfig {
             reliability: crate::adapter::net::Reliability::Reliable,
+            // Whoever sends the response waits, where it holds up nobody.
+            max_wait: Some(std::time::Duration::ZERO),
             ..PublishConfig::default()
         },
     );

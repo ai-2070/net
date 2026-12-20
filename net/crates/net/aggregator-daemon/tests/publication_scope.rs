@@ -189,6 +189,7 @@ async fn publish_from_daemon(hub: &BootedDaemon, channel: &ChannelName) -> (usiz
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = hub

@@ -50804,7 +50804,9 @@ impl MeshNode {
                 &self.membership_fence,
             );
         };
-        subscribers.retain(|peer_id| {
+        // `first` is the decision the publish starts with; a send that waited
+        // asks again, and is not another packet to the gateway's counters.
+        let admit = |peer_id: &u64, first: bool| {
             // (1) Subnet visibility. Cheap check first — a peer in
             // the wrong subnet should short-circuit before any
             // auth-cache probing.
@@ -50815,7 +50817,7 @@ impl MeshNode {
                 let peer_subnet = self.peer_subnets.get(peer_id).map(|e| *e.value());
                 Self::subnet_visible(self.local_subnet, peer_subnet, visibility, export_targets)
             };
-            if let Some(gw) = self.subnet_gateway.as_ref() {
+            if let (Some(gw), true) = (self.subnet_gateway.as_ref(), first) {
                 if visible {
                     gw.record_forward();
                 } else {
@@ -50976,7 +50978,16 @@ impl MeshNode {
                 return false;
             }
             true
-        });
+        };
+        subscribers.retain(|peer_id| admit(peer_id, true));
+        // Asked again after a wait: the peer may have unsubscribed, or lost
+        // its right to the channel.
+        let still_admitted = |peer_id: u64| {
+            self.roster
+                .subscriber_mode(peer_id, publisher.channel())
+                .is_some()
+                && admit(&peer_id, false)
+        };
 
         let mut report = PublishReport {
             attempted: subscribers.len(),
@@ -50991,9 +51002,22 @@ impl MeshNode {
         let stream_id = Self::publish_stream_id(publisher.channel());
         let max_inflight = publisher.config().max_inflight;
         let on_failure = publisher.config().on_failure;
+        let max_wait = publisher.config().effective_max_wait();
 
-        use tokio::sync::Semaphore;
-        let sem = Arc::new(Semaphore::new(max_inflight.max(1)));
+        // Bounds the sends in flight; see `publish_leg`.
+        let permits = tokio::sync::Semaphore::new(max_inflight.max(1));
+        let send = |peer_id: u64| {
+            self.publish_leg(
+                peer_id,
+                channel_hash,
+                stream_id,
+                reliable,
+                events,
+                max_wait,
+                &permits,
+                &still_admitted,
+            )
+        };
 
         match on_failure {
             OnFailure::FailFast => {
@@ -51007,10 +51031,7 @@ impl MeshNode {
                 report.attempted = 0;
                 for peer_id in &subscribers {
                     report.attempted += 1;
-                    match self
-                        .publish_to_peer(*peer_id, channel_hash, stream_id, reliable, events)
-                        .await
-                    {
+                    match send(*peer_id).await {
                         Ok(()) => report.delivered += 1,
                         Err(e) => {
                             report.errors.push((*peer_id, e));
@@ -51021,39 +51042,11 @@ impl MeshNode {
                 Ok(report)
             }
             OnFailure::BestEffort | OnFailure::Collect => {
-                let mut handles = Vec::with_capacity(subscribers.len());
-                // Hoist the events into an `Arc<[Bytes]>` once and
-                // clone the `Arc` per spawned task instead of
-                // calling `events.to_vec()` per peer. Pre-fix
-                // [discovery-routing perf #109 in
-                // `docs/internal/performance/net-discovery-routing-analysis.md`]
-                // a 100-subscriber × 1000-event broadcast did 100
-                // Vec allocations + 100K `Bytes` refcount bumps;
-                // post-fix it's 1 Vec alloc + 1K `Bytes` bumps +
-                // 100 `Arc` bumps. The spawned task derefs the
-                // `Arc<[Bytes]>` to `&[Bytes]` at the
-                // `publish_to_peer` call site.
-                let events_shared: Arc<[Bytes]> = events.to_vec().into();
-                for peer_id in subscribers {
-                    let permit = Arc::clone(&sem);
-                    let events_for_task: Arc<[Bytes]> = Arc::clone(&events_shared);
-                    let fut = async move {
-                        let _permit = permit.acquire_owned().await.ok();
-                        (
-                            peer_id,
-                            self.publish_to_peer(
-                                peer_id,
-                                channel_hash,
-                                stream_id,
-                                reliable,
-                                &events_for_task,
-                            )
-                            .await,
-                        )
-                    };
-                    handles.push(fut);
-                }
-                let results = futures::future::join_all(handles).await;
+                let send = &send;
+                let sends = subscribers
+                    .into_iter()
+                    .map(|peer_id| async move { (peer_id, send(peer_id).await) });
+                let results = futures::future::join_all(sends).await;
                 for (peer_id, res) in results {
                     match res {
                         Ok(()) => report.delivered += 1,
@@ -51070,6 +51063,71 @@ impl MeshNode {
                     return Err(roster_publish_failure(report.attempted, &report.errors));
                 }
                 Ok(report)
+            }
+        }
+    }
+
+    /// One subscriber's send of a publish: [`Self::publish_to_peer`], which
+    /// waits up to `max_wait` while the subscriber's window is full, unless a
+    /// publish already waited that long and the subscriber took nothing since.
+    ///
+    /// `permits` bounds the sends, not the waits: slow subscribers must not
+    /// hold up the others. `still_admitted` is asked before each retry.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_leg(
+        &self,
+        peer_node_id: u64,
+        channel_hash: ChannelHash,
+        stream_id: u64,
+        reliable: bool,
+        events: &[Bytes],
+        max_wait: Duration,
+        permits: &tokio::sync::Semaphore,
+        still_admitted: &(impl Fn(u64) -> bool + Sync),
+    ) -> Result<(), AdapterError> {
+        const BACKOFF_CAP: Duration = Duration::from_millis(32);
+        let mut pacer = RetryPacer::new(Duration::from_millis(1), BACKOFF_CAP);
+        let mut give_up: Option<tokio::time::Instant> = None;
+        let on_stream = |f: fn(&StreamState) -> bool| {
+            self.peers
+                .get(&peer_node_id)
+                .and_then(|p| p.session.try_stream(stream_id).map(|s| f(&s)))
+                .unwrap_or(false)
+        };
+        loop {
+            let sent = {
+                let _permit = permits.acquire().await.ok();
+                self.publish_to_peer(peer_node_id, channel_hash, stream_id, reliable, events)
+                    .await
+            };
+            let refused = match sent {
+                Err(e) if !max_wait.is_zero() && is_publish_backpressure(&e) => e,
+                sent => return sent,
+            };
+            let now = tokio::time::Instant::now();
+            if give_up.is_none() && on_stream(StreamState::tx_stalled) {
+                return Err(refused);
+            }
+            let left = give_up
+                .get_or_insert(now + max_wait)
+                .saturating_duration_since(now);
+            if left.is_zero() {
+                on_stream(|stream| {
+                    stream.set_tx_stalled();
+                    true
+                });
+                return Err(refused);
+            }
+            pacer
+                .pause(
+                    || self.watch_peer_stream(peer_node_id, stream_id),
+                    left.min(BACKOFF_CAP),
+                )
+                .await;
+            if !still_admitted(peer_node_id) {
+                return Err(AdapterError::Connection(format!(
+                    "publish: {peer_node_id:#x} left the channel while its window was full"
+                )));
             }
         }
     }
@@ -75150,6 +75208,10 @@ mod service_descriptor_tests;
 #[cfg(test)]
 #[path = "mesh_stream_inbound_tests.rs"]
 mod stream_inbound_tests;
+
+#[cfg(test)]
+#[path = "mesh_publish_wait_tests.rs"]
+mod publish_wait_tests;
 
 #[cfg(test)]
 #[path = "mesh_send_admission_tests.rs"]
