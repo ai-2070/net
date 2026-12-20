@@ -219,6 +219,13 @@ pub trait ReliabilityMode: Send + Sync {
     /// [`Self::on_nack`] for the `Arc`-sharing contract.
     fn get_timed_out(&mut self) -> Vec<Arc<RetransmitDescriptor>>;
 
+    /// The lost packets that the congestion window has room for now, after an
+    /// acknowledgement. [`Self::get_timed_out`] returns them as well, but only
+    /// as often as it is called. Default: nothing.
+    fn take_resends(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
+        Vec::new()
+    }
+
     /// Join the path of the session's streams: start from the retransmit
     /// timeout they have learned instead of finding out again, add to it, and
     /// share their congestion window. Before anything is sent. Default:
@@ -1523,6 +1530,7 @@ impl ReliabilityMode for ReliableStream {
         let round_trip = self.srtt.unwrap_or(self.rto);
         let backoff = self.backoff.saturating_add(1);
         let mut newest_lost = None;
+        let mut lost = 0;
 
         // Find packets to retransmit based on NACK. Return the
         // pre-encryption descriptors so the caller can rebuild
@@ -1562,6 +1570,7 @@ impl ReliabilityMode for ReliableStream {
                 {
                     unacked.lost = true;
                     self.share.lose(unacked.bytes);
+                    lost += unacked.bytes;
                     newest_lost = newest_lost.max(Some(unacked.sent_at));
                     unacked.backoff = unacked.backoff.max(backoff);
                 }
@@ -1569,9 +1578,13 @@ impl ReliabilityMode for ReliableStream {
             }
         }
         if let Some(sent_at) = newest_lost {
-            self.share.cut(Loss::Packet, sent_at, now);
+            self.share.cut(Loss::Packet, lost, sent_at, now);
         }
         self.resend_lost(now)
+    }
+
+    fn take_resends(&mut self) -> Vec<Arc<RetransmitDescriptor>> {
+        self.resend_lost(SystemClock::now())
     }
 
     fn join_path(&mut self, path: &Arc<Path>) {
@@ -1609,6 +1622,7 @@ impl ReliabilityMode for ReliableStream {
         let rto = self.rto;
         let max_retries = self.max_retries;
         let mut newest_lost = None;
+        let mut lost = 0;
         let mut again = false;
         let mut forgotten = 0;
         let mut gave_up = false;
@@ -1634,6 +1648,7 @@ impl ReliabilityMode for ReliableStream {
                 if unacked.retries < max_retries {
                     unacked.lost = true;
                     self.share.lose(unacked.bytes);
+                    lost += unacked.bytes;
                     newest_lost = newest_lost.max(Some(unacked.sent_at));
                     again |= unacked.retries > 0;
                     unacked.retries += 1;
@@ -1663,7 +1678,7 @@ impl ReliabilityMode for ReliableStream {
         }
         if let Some(sent_at) = newest_lost {
             let loss = if again { Loss::Again } else { Loss::Packet };
-            self.share.cut(loss, sent_at, now);
+            self.share.cut(loss, lost, sent_at, now);
         }
         self.resend_lost(now)
     }
@@ -2391,14 +2406,14 @@ mod tests {
         let before = window(&s);
         std::thread::sleep(ms(15));
         let resent = s.get_timed_out();
-        let kept = before / 8 * 7;
+        let kept = before / 2; // everything was lost
         assert_eq!(window(&s), kept);
         assert_eq!(resent.len() as u64, kept.div_ceil(resent[0].wire_bytes()));
         assert_eq!(resent[0].seq, 0, "the oldest first");
         assert!(s.get_timed_out().is_empty(), "no room until some arrive");
         s.on_ack(4);
-        let more: Vec<u64> = s.get_timed_out().iter().map(|d| d.seq).collect();
-        assert_eq!(more, [28, 29, 30, 31, 32], "four made room, and it grew");
+        let more: Vec<u64> = s.take_resends().iter().map(|d| d.seq).collect();
+        assert_eq!(more, [16, 17, 18, 19, 20], "four made room, and it grew");
 
         // What is lost again after that says the path carries next to nothing.
         std::thread::sleep(ReliableStream::retransmit_timeout(s.rto, 1) + ms(5));

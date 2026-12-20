@@ -39,8 +39,8 @@ const ROUND_SAMPLES: u32 = 4;
 /// How hard a loss says the path is overloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Loss {
-    /// A packet is missing, or its acknowledgement is late: half the window,
-    /// or an eighth if the path has no queue.
+    /// A packet is missing, or its acknowledgement is late: half the window.
+    /// If the path has no queue, as much as was lost, but at least an eighth.
     Packet,
     /// It is missing after a timeout already sent it again, so next to
     /// nothing gets through: the least window.
@@ -73,6 +73,9 @@ struct State {
     /// The last time the window was cut. A packet sent before then was lost
     /// to what that cut already answered.
     cut_at: Option<Instant>,
+    /// The window before that cut, and what was lost of it so far.
+    cut_from: u64,
+    cut_lost: u64,
     /// Until then, streams with their share in flight leave room to others.
     yield_until: Option<Instant>,
     /// The shortest round trip seen, and the newest.
@@ -100,6 +103,8 @@ impl Default for Path {
                 lost: 0,
                 streams: 0,
                 cut_at: None,
+                cut_from: 0,
+                cut_lost: 0,
                 yield_until: None,
                 least_round_trip: None,
                 round_trip: Duration::ZERO,
@@ -342,22 +347,32 @@ impl PathShare {
         self.change(&mut state, bytes, 0);
     }
 
-    /// Cut the window for a loss found `now`, once per round trip: not if
-    /// everything lost, the newest at `sent_at`, was sent before the last cut.
-    pub(crate) fn cut(&self, loss: Loss, sent_at: Instant, now: Instant) {
+    /// Cut the window for `bytes` found lost `now`, the newest sent at
+    /// `sent_at`. Once per round trip: what was sent before the last cut only
+    /// shows how deep that one should have been.
+    pub(crate) fn cut(&self, loss: Loss, bytes: u64, sent_at: Instant, now: Instant) {
         let mut state = self.path.state.lock();
-        if state.cut_at.is_some_and(|cut| sent_at < cut) {
-            return;
+        let same = state.cut_at.is_some_and(|cut| sent_at < cut);
+        if same {
+            state.cut_lost += bytes;
+        } else {
+            (state.cut_at, state.cut_from, state.cut_lost) = (Some(now), state.window, bytes);
         }
-        state.cut_at = Some(now);
-        let kept = match loss {
-            Loss::Packet if !state.queued => state.window - state.window / 8,
-            _ => state.window / 2,
+        let from = state.cut_from;
+        let taken = if same || (loss == Loss::Packet && !state.queued) {
+            state.cut_lost.max(from / 8).min(from / 2)
+        } else {
+            from / 2
         };
-        state.threshold = kept.max(LEAST_WINDOW_BYTES);
+        let kept = (from - taken).max(LEAST_WINDOW_BYTES);
         state.window = match loss {
-            Loss::Packet => state.threshold,
-            Loss::Again => LEAST_WINDOW_BYTES,
+            Loss::Again if !same => LEAST_WINDOW_BYTES,
+            _ => state.window.min(kept),
+        };
+        state.threshold = if same {
+            state.threshold.min(kept)
+        } else {
+            kept
         };
     }
 }
@@ -413,7 +428,7 @@ mod tests {
         fill(&mut large);
         assert_eq!(fill(&mut small), 1);
         let old = SystemClock::now() - Duration::from_secs(1);
-        large.cut(Loss::Packet, old, SystemClock::now());
+        large.cut(Loss::Packet, PACKET, old, SystemClock::now());
         path.state.lock().window = INITIAL_WINDOW_BYTES;
         large.acknowledged(8 * PACKET, 0, old, None);
         assert!(!large.try_send(PACKET), "it has more than its share");
@@ -430,19 +445,23 @@ mod tests {
         let (path, [a, b]) = shares();
         let sent = SystemClock::now();
         let at = |ms| sent + Duration::from_millis(ms);
-        a.cut(Loss::Packet, sent, at(1));
+        a.cut(Loss::Packet, PACKET, sent, at(1));
         assert_eq!(path.window(), INITIAL_WINDOW_BYTES / 8 * 7, "a bad link");
+        b.cut(Loss::Packet, 9 * PACKET, sent, at(1));
+        assert_eq!(path.window(), 22 * PACKET, "ten of 32 were lost");
+        b.cut(Loss::Packet, 9 * PACKET, sent, at(1));
+        assert_eq!(path.window(), 16 * PACKET, "but no more than half");
         {
             let mut state = path.state.lock();
             state.window = INITIAL_WINDOW_BYTES;
             state.queued = true;
         }
-        a.cut(Loss::Packet, at(2), at(50));
-        b.cut(Loss::Packet, at(49), at(51));
+        a.cut(Loss::Packet, PACKET, at(2), at(50));
+        b.cut(Loss::Packet, PACKET, at(49), at(51));
         assert_eq!(path.window(), INITIAL_WINDOW_BYTES / 2, "one overload");
-        b.cut(Loss::Packet, at(50), at(100));
+        b.cut(Loss::Packet, PACKET, at(50), at(100));
         assert_eq!(path.window(), INITIAL_WINDOW_BYTES / 4, "and another");
-        b.cut(Loss::Again, at(101), at(150));
+        b.cut(Loss::Again, PACKET, at(101), at(150));
         assert_eq!(path.window(), LEAST_WINDOW_BYTES);
     }
 
@@ -480,7 +499,7 @@ mod tests {
         a.lose(20 * PACKET);
         let now = SystemClock::now();
         path.state.lock().queued = true;
-        a.cut(Loss::Packet, now, now);
+        a.cut(Loss::Packet, 20 * PACKET, now, now);
         let mut resent = 0;
         while a.try_resend(PACKET, false) {
             resent += 1;
