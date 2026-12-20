@@ -453,6 +453,7 @@ mod tests {
                 seq_through: 0,
                 chunk_index,
                 total_chunks: 3,
+                proof: None,
             };
             Bytes::from(wire::encode(&message).unwrap())
         };

@@ -146,6 +146,7 @@ fn target_failure_mid_chunking_releases_orchestrator_and_allows_retarget() {
             seq_through,
             chunk_index,
             total_chunks,
+            ..
         } = chunk
         {
             let res = target_reassembler
@@ -228,6 +229,7 @@ fn target_failure_mid_chunking_releases_orchestrator_and_allows_retarget() {
         seq_through: st,
         chunk_index,
         total_chunks,
+        ..
     } = &chunks[half]
     {
         let res = target_reassembler
@@ -302,6 +304,7 @@ fn target_failure_mid_chunking_releases_orchestrator_and_allows_retarget() {
             seq_through,
             chunk_index,
             total_chunks,
+            ..
         } = chunk
         {
             let res = second_reassembler

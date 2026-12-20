@@ -100,7 +100,7 @@ If the target could not reach the daemon's state that way, the source refuses th
 
 #### Who may orchestrate
 
-`TakeSnapshot` is the message that *establishes* the orchestrator binding for a daemon. Every later message is accepted only from the one participant that sends it, as recorded earlier in the migration. The target learns who the source is from the orchestrator, once it has restored the daemon, and replays events from that node only. But the first message has nothing to check against — so the source decides by policy. The target's first message is a `SnapshotReady`: it takes whoever sends that for the orchestrator, unless `DaemonFactoryRegistry::bind_expected_orchestrator` has named one.
+`TakeSnapshot` is the message that *establishes* the orchestrator binding for a daemon. Every later message is accepted only from the one participant that sends it, as recorded earlier in the migration. The target learns who the source is from the orchestrator, once it has restored the daemon, and replays events from that node only. But the first message has nothing to check against — so the source decides by policy. The target's first message is a chunk of the snapshot, and there the daemon decides: see "What a target accepts" below.
 
 Handling `TakeSnapshot` is a privileged operation: the source snapshots the named daemon, returns the chunks to the sender, and — when identity transport is enabled — seals the daemon's private Ed25519 seed to whatever `target_node` the *sender* named. Mesh admission is not a sufficient boundary for that, so `MigrationOrchestratorPolicy` gates it:
 
@@ -121,6 +121,15 @@ runtime.set_migration_orchestrator_policy(
 Call it before `DaemonRuntime::start()`; the policy is captured when the subprotocol handler is installed, and setting it later returns an error rather than silently not applying. A refused request gets a `MigrationFailed` reply naming the reason, so a misconfigured orchestrator fails loudly instead of timing out.
 
 An empty allowlist means "no remote orchestrators", not "all" — the unconfigured case never widens access. `AnyAdmittedPeer` restores the pre-0.35 behaviour and is defensible only where the PSK is held exclusively by trusted operators.
+
+**What a target accepts.** The source signs the snapshot with the daemon's own key, and the signature names the target and the orchestrator. The target takes a snapshot only if
+
+- it expects the daemon (`expect_migration`, `register_migration_target_identity`), and
+- the daemon has signed it for this target and for the node that delivers it.
+
+Anything else is refused before a byte of it is kept. An older source does not sign, and neither does one that runs the daemon without its private key. A target takes their snapshots only from an orchestrator that it has named itself, in its own `MigrationOrchestratorPolicy` or with `DaemonFactoryRegistry::bind_expected_orchestrator`. So upgrade sources before targets, or name the orchestrator on both.
+
+The signature does not say when it was made: a node that was the orchestrator of an earlier migration to the same target could deliver that snapshot again, if the target expects the daemon once more.
 
 This is a deployment control, not a transferable authority: it cannot express delegation, expiry, or per-daemon scope. An issuer-signed migration entitlement binding subject, source origin, target, permitted phases and validity remains the complete design.
 
