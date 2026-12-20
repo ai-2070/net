@@ -371,7 +371,9 @@ impl DaemonRuntime {
     }
 
     /// Name the nodes allowed to drive a migration against daemons
-    /// hosted by this runtime.
+    /// hosted by this runtime, and to bring this runtime a daemon whose
+    /// snapshot is not signed: from an older source, or one that runs the
+    /// daemon without its private key. A signed one needs no such permission.
     ///
     /// Defaults to [`MigrationOrchestratorPolicy::LocalOnly`], which
     /// refuses every remote `TakeSnapshot`. A cross-node migration
@@ -1706,13 +1708,20 @@ impl DaemonRuntime {
         // unsealed. `Ok(None)` is reserved for "snapshot already
         // carries an envelope" — return the original chunks.
         match self.maybe_seal_local_snapshot(origin_hash, target_node, &reassembled) {
-            Ok(Some(sealed)) => chunk_snapshot(origin_hash, sealed, seq_through).map_err(|e| {
-                let _ = self
-                    .inner
-                    .orchestrator
-                    .abort_migration(origin_hash, format!("rechunk after seal failed: {e}"));
-                DaemonError::Migration(e)
-            }),
+            // The sealed snapshot is another one, and needs its own signature.
+            Ok(Some(sealed)) => chunk_snapshot(origin_hash, sealed, seq_through)
+                .and_then(|mut chunks| {
+                    let orchestrator = &self.inner.orchestrator;
+                    orchestrator.sign_snapshot(origin_hash, target_node, &mut chunks)?;
+                    Ok(chunks)
+                })
+                .map_err(|e| {
+                    let _ = self
+                        .inner
+                        .orchestrator
+                        .abort_migration(origin_hash, format!("rechunk after seal failed: {e}"));
+                    DaemonError::Migration(e)
+                }),
             Ok(None) => Ok(msgs),
             Err(e) => {
                 let _ = self

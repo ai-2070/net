@@ -174,6 +174,14 @@ const GRANT_EVENTS_PER_PACKET: usize =
 /// `announce_capabilities` after connecting (as the e2e tests do).
 pub const ACK_RANGES_CAPABILITY_TAG: &str = "net.reliable.stream_ack_ranges@1";
 
+/// Capability tag of a node that makes room for what arrives behind a lost
+/// packet when the sender's window has grown past the default: up to
+/// [`LARGEST_STREAM_WINDOW_BYTES`](super::LARGEST_STREAM_WINDOW_BYTES) per
+/// stream, from a pool per session. Towards a peer without it, default windows
+/// do not grow: it would refuse those packets, and they would have to be sent
+/// again. Announced like [`ACK_RANGES_CAPABILITY_TAG`].
+pub const REORDER_POOL_CAPABILITY_TAG: &str = "net.reliable.reorder_pool@1";
+
 /// TTL for the per-peer ack-ranges capability-gate cache. Capability
 /// entries change on announcement cadence (seconds to minutes); the
 /// drainer asks at up to 1 kHz per session, so gate lookups read
@@ -35535,7 +35543,7 @@ impl MeshNode {
                 &parsed,
                 (decrypted.len() + PACKET_WIRE_OVERHEAD) as u64,
                 Self::charges_inbound_bytes(parsed.header.subprotocol_id),
-                Self::window_for_new_stream(&parsed, &decrypted),
+                Self::window_for_new_stream(&parsed),
                 session,
                 ctx,
             ) {
@@ -35702,6 +35710,18 @@ impl MeshNode {
                                 r.on_ack(grant.ack_seq);
                                 r.take_resends()
                             });
+                            if state.wants_larger_window()
+                                && session.peer_takes_larger_windows(|| {
+                                    super::behavior::fold::capability::capability_tags_for(
+                                        &ctx.capability_fold,
+                                        from_node,
+                                    )
+                                    .iter()
+                                    .any(|tag| tag == REORDER_POOL_CAPABILITY_TAG)
+                                })
+                            {
+                                state.grow_tx_window();
+                            }
                             drop(state);
                             resend_from_dispatch(session, resends, &parsed, from_node, ctx);
                             ctx.tx_progress
@@ -37522,27 +37542,15 @@ impl MeshNode {
     }
 
     /// The window for a stream that the arriving packet creates: the
-    /// default, unless the packet requests a blob transfer, which says, or
-    /// belongs to a migration, whose streams all have the same.
-    /// [`MeshNode::open_stream`] comes too late to ask for another.
-    fn window_for_new_stream(parsed: &ParsedPacket, decrypted: &Bytes) -> u32 {
-        #[cfg(feature = "dataforts")]
-        if parsed.header.subprotocol_id == super::dataforts::blob::SUBPROTOCOL_BLOB_TRANSFER {
-            use super::dataforts::blob::transfer::TransferControl;
-            let events = EventFrame::read_events(decrypted.clone(), parsed.header.event_count);
-            let request = events
-                .first()
-                .map(|e| TransferControl::decode_with_window(e));
-            if let Some(Ok((_, window))) = request {
-                return window;
-            }
-        }
+    /// default, unless the packet belongs to a migration, whose streams all
+    /// have the same. [`MeshNode::open_stream`] comes too late to ask for
+    /// another.
+    fn window_for_new_stream(parsed: &ParsedPacket) -> u32 {
         if parsed.header.subprotocol_id == SUBPROTOCOL_MIGRATION
             && parsed.header.flags.contains(PacketFlags::RELIABLE)
         {
             return migration::STREAM_WINDOW_BYTES;
         }
-        let _ = decrypted;
         super::DEFAULT_STREAM_WINDOW_BYTES
     }
 
@@ -52326,7 +52334,9 @@ impl MeshNode {
         } else {
             caps
         };
-        let caps = caps.add_tag(migration::MIGRATION_STREAM_TAG.to_string());
+        let caps = caps
+            .add_tag(migration::MIGRATION_STREAM_TAG.to_string())
+            .add_tag(REORDER_POOL_CAPABILITY_TAG.to_string());
 
         // Stage 5 ruling 4: advertise that this node's stream
         // receive path reassembles leaf fragment groups, so a
@@ -54297,9 +54307,7 @@ impl MeshNode {
         holder: u64,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
-        use super::dataforts::blob::transfer::{
-            next_transfer_stream_id_to, transfer_window, TransferControl,
-        };
+        use super::dataforts::blob::transfer::{next_transfer_stream_id_to, TransferControl};
         use super::dataforts::blob::BlobError;
 
         let engine = self.blob_transfer_engine.read().clone().ok_or_else(|| {
@@ -54337,24 +54345,15 @@ impl MeshNode {
         // otherwise the receive stream (auto-created on first packet, or
         // by the control send below) defaults to fire-and-forget and
         // never asks for a retransmit. Receiver-only, so no scheduled
-        // flag / fairness weight is needed. The window is the holder's:
-        // it is also the room for what arrives behind a lost packet.
-        let window = transfer_window(self.socket.recv_buffer_size(), engine.pending_count());
+        // flag / fairness weight is needed.
         let _ = self.open_stream(
             holder,
             stream_id,
-            StreamConfig::new()
-                .with_reliability(super::Reliability::Reliable)
-                .with_window_bytes(window),
+            StreamConfig::new().with_reliability(super::Reliability::Reliable),
         );
 
         if let Err(e) = self
-            .send_transfer_control(
-                holder,
-                stream_id,
-                &TransferControl::Request { hash },
-                window,
-            )
+            .send_transfer_control(holder, stream_id, &TransferControl::Request { hash })
             .await
         {
             engine.cancel_pending(stream_id);
@@ -54474,7 +54473,6 @@ impl MeshNode {
         peer: u64,
         stream_id: u64,
         control: &super::dataforts::blob::transfer::TransferControl,
-        window: u32,
     ) -> Result<(), super::AdapterError> {
         let (dest_addr, session) = match self.peers.get(&peer) {
             Some(p) => (p.value().addr(), p.value().session.clone()),
@@ -54484,7 +54482,7 @@ impl MeshNode {
                 )))
             }
         };
-        let bytes = bytes::Bytes::from(control.encode_with_window(window).map_err(|e| {
+        let bytes = bytes::Bytes::from(postcard::to_allocvec(control).map_err(|e| {
             super::AdapterError::Connection(format!("transfer control: encode failed: {e}"))
         })?);
         let pool = session.thread_local_pool();

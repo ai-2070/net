@@ -40,9 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::BlobError;
 use super::mesh::MeshBlobAdapter;
-use crate::adapter::net::{
-    MeshNode, Reliability, Stream, StreamConfig, DEFAULT_STREAM_WINDOW_BYTES,
-};
+use crate::adapter::net::{MeshNode, Reliability, Stream, StreamConfig};
 
 /// Subprotocol ID for blob transfer. Next free family after the
 /// existing `0x04xx..0x10xx` allocations (fold is `0x1000`). Both the
@@ -159,51 +157,6 @@ pub fn next_transfer_stream_id_to(local: u64, peer: u64) -> u64 {
 /// backpressure).
 const DATA_FRAME_BYTES: usize = 8000;
 
-/// The largest tx-credit window for a serving transfer stream, in on-wire
-/// bytes; see [`transfer_window`] for the one a transfer gets.
-///
-/// Sized to ≈ `DEFAULT_MAX_PENDING` (32) frames worth: `DEFAULT_MAX_PENDING
-/// × DATA_FRAME_BYTES` ≈ 256 KiB. Charged on-wire bytes per packet exceed
-/// `DATA_FRAME_BYTES` (Net header + AEAD tag + framing), so this admits
-/// *fewer* than 32 packets in flight.
-///
-/// Since H-1 the reliability **retransmit window auto-sizes from this
-/// tx-window** (`ReliableStream::max_pending_for_window`), so the
-/// "in-flight ≤ retransmit-window" invariant holds automatically for any
-/// window value — an unacked packet aged past the retransmit window
-/// would be evicted and unrecoverable, but the retransmit window now
-/// always covers the flow-control window. This constant therefore no
-/// longer *manually* couples to the fixed 32 (pre-H-1 it had to).
-///
-/// On a slow link one chunk stream sends this much per round trip. It's
-/// kept modest because concurrent transfers keep the pipe full across
-/// streams, and over loopback the latency per datagram is the limit, not
-/// credit. (An earlier 5 MiB window pre-dated H-1's auto-sizing and,
-/// against the then-fixed 32-packet retransmit window, let concurrent
-/// large transfers drop packets past recovery — see
-/// tests/transfer_concurrency.rs.) A multi-MiB chunk refills this window
-/// several times; a refill that finds no credit waits in
-/// `send_with_retry`, which resumes on the receiver's grant.
-///
-/// Both ends need the same: the requester opens its stream with it, to have
-/// room for what arrives behind a lost packet, and states it in the request
-/// ([`TransferControl::encode_with_window`]).
-const TRANSFER_STREAM_WINDOW_BYTES: u32 =
-    crate::adapter::net::ReliableStream::DEFAULT_MAX_PENDING as u32 * DATA_FRAME_BYTES as u32;
-
-/// The window for one of `transfers` now running to a node whose socket has
-/// `recv_buffer` bytes: its share of them.
-///
-/// The holders send their windows in bursts, and on a fast link several
-/// arrive before the receiver has read one. What does not fit its buffer is
-/// lost and sent again, which costs more than a larger window gains. Never
-/// below the default of a stream, which is what transfers had before.
-pub(crate) fn transfer_window(recv_buffer: usize, transfers: usize) -> u32 {
-    u32::try_from(recv_buffer / transfers.max(1))
-        .unwrap_or(u32::MAX)
-        .clamp(DEFAULT_STREAM_WINDOW_BYTES, TRANSFER_STREAM_WINDOW_BYTES)
-}
-
 /// Upper bound the receiver accepts for a chunk's `total_len`, so a
 /// misbehaving holder can't claim a huge length and OOM the buffer.
 /// Generous above the 4 MiB single-chunk max.
@@ -218,7 +171,7 @@ const SEND_RETRIES: usize = 64;
 
 /// Cap on how far ahead of the next-expected sequence the receiver will
 /// buffer out-of-order transfer packets. The sender can't have more than
-/// its tx window (`TRANSFER_STREAM_WINDOW_BYTES` ≈ 32 frames) in flight,
+/// its window in flight, at most 1 MiB or about 130 frames,
 /// so legitimate reordering never spans more than that; 1024 leaves
 /// margin while bounding the reorder buffer (a far-future seq is dropped
 /// and the sender retransmits it once the gap closes). Also bounds memory
@@ -231,36 +184,11 @@ const MAX_REORDER_AHEAD: u64 = 1024;
 /// the transfer stream ID. Sent requester → holder to initiate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferControl {
-    /// "Send me the chunk addressed by `hash` on this stream." The frame is
-    /// followed by 4 bytes that are not part of it, the window to send with.
+    /// "Send me the chunk addressed by `hash` on this stream."
     Request {
         /// 32-byte BLAKE3 content address.
         hash: [u8; 32],
     },
-}
-
-impl TransferControl {
-    /// The frame, followed by the window the requester's end of the stream
-    /// has, as 4 little-endian bytes. A holder from before it was sent
-    /// ignores what follows the frame.
-    pub(crate) fn encode_with_window(&self, window: u32) -> Result<Vec<u8>, postcard::Error> {
-        let mut bytes = postcard::to_allocvec(self)?;
-        bytes.extend_from_slice(&window.to_le_bytes());
-        Ok(bytes)
-    }
-
-    /// Read [`Self::encode_with_window`]. The window is the one to serve the
-    /// transfer with: never more than [`TRANSFER_STREAM_WINDOW_BYTES`],
-    /// whatever the peer says, and the default from a requester that does
-    /// not say, as its end has that.
-    pub(crate) fn decode_with_window(payload: &[u8]) -> Result<(Self, u32), postcard::Error> {
-        let (control, rest) = postcard::take_from_bytes(payload)?;
-        let window = rest
-            .first_chunk()
-            .map_or(DEFAULT_STREAM_WINDOW_BYTES, |le| u32::from_le_bytes(*le))
-            .clamp(DEFAULT_STREAM_WINDOW_BYTES, TRANSFER_STREAM_WINDOW_BYTES);
-        Ok((control, window))
-    }
 }
 
 /// First data-plane event on the transfer stream, holder → requester.
@@ -439,11 +367,6 @@ impl BlobTransferEngine {
         );
     }
 
-    /// How many transfers to this node are running.
-    pub(crate) fn pending_count(&self) -> usize {
-        self.pending.len()
-    }
-
     /// How long the pending transfer on `stream_id` has gone without a
     /// packet. `None` once it has settled (or was never registered).
     pub fn idle_for(&self, stream_id: u64) -> Option<std::time::Duration> {
@@ -552,7 +475,7 @@ impl BlobTransferEngine {
     /// as secrets (don't log/publish them to parties who shouldn't read
     /// the content), or layer channel/capability auth above this transport.
     pub fn on_request(&self, requester: u64, stream_id: u64, payload: &[u8]) {
-        let (control, window) = match TransferControl::decode_with_window(payload) {
+        let control = match postcard::from_bytes(payload) {
             Ok(c) => c,
             Err(e) => {
                 tracing::debug!(error = %e, requester, "blob transfer: bad control frame");
@@ -565,7 +488,7 @@ impl BlobTransferEngine {
         };
         let adapter = self.adapter.clone();
         tokio::spawn(async move {
-            serve_chunk(mesh, adapter, requester, stream_id, hash, window).await;
+            serve_chunk(mesh, adapter, requester, stream_id, hash).await;
         });
     }
 
@@ -748,13 +671,10 @@ async fn serve_chunk(
     requester: u64,
     stream_id: u64,
     hash: [u8; 32],
-    window: u32,
 ) {
-    // The request has created the stream, with this window.
     let cfg = StreamConfig::new()
         .with_reliability(Reliability::Reliable)
         .with_scheduled(true)
-        .with_window_bytes(window)
         .with_fairness_weight(1);
     // `open_stream` requires `requester` to be a connected peer (an
     // established, authenticated session), so this is also the
@@ -783,13 +703,10 @@ async fn serve_chunk(
                 .is_ok()
             {
                 // One reliable event per ~8 KiB frame.
-                // `TRANSFER_STREAM_WINDOW_BYTES` (~256 KB) is a sixteenth
-                // of a 4 MiB chunk, so the per-event credit does run dry
-                // mid-chunk and a send waits in `send_with_retry` until
-                // the receiver's grant lands. One chunk stream is
-                // therefore paced by that window; a large file gets its
-                // throughput from several chunk streams at once
-                // (`dataforts::dir::MAX_CHUNKS_IN_FLIGHT_PER_FILE`).
+                // The window starts far below a 4 MiB chunk, so the
+                // per-event credit does run dry and a send waits in
+                // `send_with_retry` until the receiver's grant lands.
+                // The window doubles then, up to 1 MiB.
                 // Per-event (not batched) keeps each `send_with_retry`
                 // independently safe: a one-packet call can't partially
                 // commit and then resend a duplicate under a fresh
@@ -889,48 +806,6 @@ mod tests {
             // bit 61 set.
             assert_ne!(id & TRANSFER_STREAM_FLAG, 0);
         }
-    }
-
-    /// One transfer gets the largest window even from a buffer of the size
-    /// Linux gives by default, and many share what there is.
-    #[test]
-    fn transfers_share_the_receive_buffer() {
-        const MIB: usize = 1024 * 1024;
-        let most = TRANSFER_STREAM_WINDOW_BYTES;
-        assert_eq!(transfer_window(4 * MIB, 1), most);
-        assert_eq!(transfer_window(4 * MIB, 16), most);
-        assert_eq!(transfer_window(4 * MIB, 32), 131_072);
-        assert_eq!(transfer_window(4 * MIB, 1_000), DEFAULT_STREAM_WINDOW_BYTES);
-        assert_eq!(transfer_window(212_992, 1), 212_992);
-        assert_eq!(transfer_window(212_992, 8), DEFAULT_STREAM_WINDOW_BYTES);
-        assert_eq!(transfer_window(0, 0), DEFAULT_STREAM_WINDOW_BYTES);
-        assert_eq!(transfer_window(usize::MAX, 1), most);
-    }
-
-    /// The window rides behind the request, where a holder that does not
-    /// know of it ignores it; and a peer's word for it is bounded.
-    #[test]
-    fn a_request_carries_its_window() {
-        let request = TransferControl::Request { hash: [7; 32] };
-        let plain = postcard::to_allocvec(&request).unwrap();
-        let window = |bytes: &[u8]| TransferControl::decode_with_window(bytes).unwrap();
-
-        let sent = request
-            .encode_with_window(TRANSFER_STREAM_WINDOW_BYTES)
-            .unwrap();
-        assert_eq!(window(&sent), (request, TRANSFER_STREAM_WINDOW_BYTES));
-        assert_eq!(postcard::from_bytes::<TransferControl>(&sent), Ok(request));
-
-        assert_eq!(window(&plain), (request, DEFAULT_STREAM_WINDOW_BYTES));
-        for (claimed, served) in [
-            (0, DEFAULT_STREAM_WINDOW_BYTES),
-            (100_000, 100_000),
-            (u32::MAX, TRANSFER_STREAM_WINDOW_BYTES),
-        ] {
-            let bytes = request.encode_with_window(claimed).unwrap();
-            assert_eq!(window(&bytes).1, served);
-        }
-        assert!(TransferControl::decode_with_window(&plain[..20]).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Stream windows and congestion control (audit issue 59)
 
-**Status:** approved 2026-12-20, with every recommendation below. Steps 1
-and 2 are built; step 3 is not.
+**Status:** approved 2026-12-20, with every recommendation below. All three
+steps are built.
 
 ## Summary
 
@@ -127,18 +127,22 @@ with. It keeps its own window.
 
 ### Step 3: windows that grow
 
-- A stream with the default window starts at 64 KiB and doubles after a round
-  trip in which the window was what held it back and nothing was lost. The
-  limit is 1 MiB. On a fast LAN that also helps: 305 → 678 MB/s for one stream.
-- A window the caller chose stays as chosen.
+- A reliable stream with the default window starts at 64 KiB and doubles after
+  a round trip in which the window was what held it back. The limit is 1 MiB.
+  Losses need no look of their own: the congestion window is asked first, so a
+  send refused for a full stream window found room in it.
+- A window the caller chose stays as chosen. So does that of a fire-and-forget
+  stream, which no congestion window holds back.
 - The receiver makes room to match: up to 1 MiB per stream for what arrives
   behind a lost packet, from a pool of 4 MiB per session. Each stream keeps the
-  64 KiB it has now outside the pool.
-- The receiver announces it with a capability tag, as for SACK ranges. Towards
-  a peer without the tag, windows stay at 64 KiB. Browser peers do not announce
-  it at first.
-- Blob transfers and migration use the same mechanism, and their own constants
-  go.
+  window it has outside the pool. A small packet counts as 512 bytes, as in the
+  retransmit window, so many small ones are bounded too.
+- The receiver announces it with the tag `net.reliable.reorder_pool@1`. Towards
+  a peer without it, windows stay at 64 KiB. Browser peers do not announce it.
+- Blob transfers use default streams and no longer send their window with the
+  request. That was added after the last release, so no peer depends on it.
+  Migration keeps its fixed 512 KiB on both ends: it knows the peer supports it,
+  and a snapshot gains nothing from starting smaller.
 
 There is no new message on the wire in any step.
 
@@ -166,10 +170,34 @@ two or three runs each:
 The bold rows are the price. Eight windows recover from random loss, and fill a
 fast link, sooner than one.
 
+### Step 3, measured
+
+Against step 2, same setup, one run each unless stated:
+
+| Case | Step 2 | With step 3 |
+|---|---|---|
+| 1 stream, 10 / 50 / 100 / 200 ms | 5.1 / 1.2 / 0.6 / 0.3 MB/s | 55 / 14 / 7.0 / 3.6 |
+| 1 stream, 1% loss, 50 ms, 3 runs | 1.2 | 6.3–9.3 |
+| 8 streams, 1% loss, 50 ms, 3 runs | 5.2–6.8 | 6.3–9.2 |
+| 1 stream, 5 MB/s link | 1.2, 0.1% resent | 4.6, 7% |
+| 1 stream, 20 MB/s link, 64 MiB | 2.8 | 17–18, 1–3% |
+| 8 streams, 1–5 MB/s links, 2 runs each | at the link's rate | the same |
+| 8 blob chunks, 1–3 MB/s, 2 runs each | none fail | none fail |
+| 8 blob chunks, 3 MB/s, 5 ms of queue, 128 runs | none fail | none fail |
+| 8 blob chunks, 50 ms | 29 MB/s | 51 |
+| 1 blob chunk at a time, 50 ms | 4.6 MB/s | 9.7 |
+| 1 stream, loopback, 3 runs | 330 MB/s | 860–880 |
+| 8 streams, loopback, 3 runs | 713–727 MB/s | 876–906 |
+| 8 streams, loopback, 208 KiB buffers, 3 runs | 483–491 MB/s | 495–524 |
+| **32 blob chunks, loopback, 208 KiB buffers** | 467 MB/s | **364** |
+
+The bold row is the price: many large windows at once overrun a small socket
+buffer before the congestion window learns it.
+
 ## Memory
 
-A session can make a receiver hold 64 KiB for each of 4,096 streams today,
-256 MiB. The pool adds 4 MiB at most. The sender keeps what is unacknowledged,
+A session can make a receiver hold 64 KiB for each of 4,096 streams, 256 MiB,
+as before. The pool adds 4 MiB at most. The sender keeps what is unacknowledged,
 up to the session's congestion window.
 
 ## Not in this plan

@@ -14,7 +14,8 @@ use crate::adapter::net::compute::migration_target::RestoreContext;
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::{
     Handover, MigrationCheck, MigrationError, MigrationMessage, MigrationOrchestrator,
-    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, SnapshotReassembler,
+    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, SnapshotProof,
+    SnapshotReassembler,
 };
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -118,6 +119,11 @@ pub struct OutboundMigrationMessage {
 /// name its orchestrators (or opt into
 /// [`AnyAdmittedPeer`](Self::AnyAdmittedPeer)) for a cross-node
 /// migration to be accepted.
+///
+/// # On a target
+///
+/// A target asks for the daemon's signature instead ([`SnapshotProof`]), and
+/// takes an unsigned snapshot only from a node that this policy permits.
 ///
 /// # Scope
 ///
@@ -263,7 +269,7 @@ pub type EnvelopeUnsealFn = Arc<
 /// | `pre_cleanup`     | source   | source-side Unsubscribe teardown           |
 /// | `readiness`       | target   | gate inbound migrations on runtime state   |
 /// | `failure`         | source   | surface structured reason to SDK caller    |
-/// | `orchestrator_policy` | source | who may drive a migration against us   |
+/// | `orchestrator_policy` | both   | who may drive a migration against us   |
 ///
 /// `orchestrator_policy` is not an `Option`: its `Default` is the
 /// fail-closed [`MigrationOrchestratorPolicy::LocalOnly`], so a test
@@ -288,9 +294,29 @@ pub struct MigrationHandlerHooks {
     /// Source-side failure observer — surfaces structured reason
     /// codes to the SDK.
     pub failure: Option<FailureCallback>,
-    /// Source-side authority gate for inbound `TakeSnapshot`. See
-    /// [`MigrationOrchestratorPolicy`]; defaults to `LocalOnly`.
+    /// Authority gate for inbound `TakeSnapshot`, and for a snapshot that its
+    /// daemon has not signed. See [`MigrationOrchestratorPolicy`]; defaults to
+    /// `LocalOnly`.
     pub orchestrator_policy: MigrationOrchestratorPolicy,
+}
+
+/// A snapshot on its way to this node.
+struct Incoming {
+    /// Who sends it, and the proof that they may. The chunks that follow the
+    /// first are only compared with these, which spares a signature check for
+    /// each.
+    from_node: u64,
+    proof: Option<SnapshotProof>,
+    reassembler: SnapshotReassembler,
+}
+
+/// What a `SnapshotReady` carries besides the daemon.
+struct SnapshotChunk {
+    snapshot_bytes: Vec<u8>,
+    seq_through: u64,
+    chunk_index: u32,
+    total_chunks: u32,
+    proof: Option<SnapshotProof>,
 }
 
 /// Dispatcher for migration subprotocol (`0x0500`) messages.
@@ -309,13 +335,13 @@ pub struct MigrationSubprotocolHandler {
     source_handler: Arc<MigrationSourceHandler>,
     target_handler: Arc<MigrationTargetHandler>,
     local_node_id: u64,
-    /// Per-target reassemblers for incoming snapshot chunks. One entry
+    /// Snapshots on their way here, from nodes that may send them. One entry
     /// per in-flight inbound migration. Lazily created on first chunk,
     /// torn down after successful restore or failure.
     ///
     /// Wrapped in `Mutex` because `SnapshotReassembler::feed` requires
     /// `&mut self`.
-    reassemblers: DashMap<u64, Mutex<SnapshotReassembler>>,
+    reassemblers: DashMap<u64, Mutex<Incoming>>,
     /// Identity-transport context. `None` = envelopes ignored
     /// (pre-identity-envelope fallback).
     identity_context: Option<MigrationIdentityContext>,
@@ -404,7 +430,7 @@ impl MigrationSubprotocolHandler {
     /// what they hold.
     fn drop_stale_reassemblers(&self, max_age: Duration) {
         self.reassemblers.retain(|_, reassembler| {
-            let reassembler = reassembler.get_mut();
+            let reassembler = &mut reassembler.get_mut().reassembler;
             reassembler.sweep_stale(max_age);
             reassembler.pending_count() > 0
         });
@@ -599,6 +625,21 @@ impl MigrationSubprotocolHandler {
                         )
                         .map_err(|e| e.to_string())
                     });
+                let orch = self
+                    .source_handler
+                    .orchestrator_node(daemon_origin)
+                    .unwrap_or(from_node);
+                let chunks = chunks.and_then(|mut chunks| {
+                    if let Some(keypair) = self
+                        .orchestrator
+                        .daemon_registry()
+                        .daemon_keypair(daemon_origin)
+                    {
+                        SnapshotProof::sign(&mut chunks, &keypair, target_node, orch)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(chunks)
+                });
                 let chunks = match chunks {
                     Ok(chunks) => chunks,
                     Err(detail) => {
@@ -617,10 +658,6 @@ impl MigrationSubprotocolHandler {
                         return Ok(outbound);
                     }
                 };
-                let orch = self
-                    .source_handler
-                    .orchestrator_node(daemon_origin)
-                    .unwrap_or(from_node);
                 for chunk in chunks {
                     outbound.push(OutboundMigrationMessage {
                         dest_node: orch,
@@ -635,6 +672,7 @@ impl MigrationSubprotocolHandler {
                 seq_through,
                 chunk_index,
                 total_chunks,
+                proof,
             } => {
                 // Peer-auth gate. SnapshotReady is always source→
                 // {orchestrator,target}. The orchestrator records
@@ -644,17 +682,10 @@ impl MigrationSubprotocolHandler {
                 // sender doesn't match the recorded principal for
                 // whichever role we are in.
                 //
-                // Third-tier fallback closes a TOFU window: when
-                // neither orchestrator-side nor target-side state
-                // has a record (the orchestrator lives on a remote
-                // node and we've not yet received any messages for
-                // this origin), the first `SnapshotReady` would
-                // otherwise bind whoever sent it as the orchestrator
-                // inside `restore_on_target`. Operators who know
-                // the orchestrator out-of-band can pre-bind it via
-                // `DaemonFactoryRegistry::bind_expected_orchestrator`;
-                // when bound, a mismatching sender is rejected
-                // here, before `restore_on_target` records them.
+                // With neither, this is a target hearing of the
+                // migration for the first time: `restore_on_target`
+                // asks for the daemon's signature, or that the
+                // orchestrator has been named here in advance.
                 if let Some(expected) = self.orchestrator.source_node(daemon_origin) {
                     if expected != from_node {
                         return Err(MigrationError::WrongPeer {
@@ -663,7 +694,8 @@ impl MigrationSubprotocolHandler {
                             expected,
                         });
                     }
-                } else if let Some(expected) = self.target_handler.orchestrator_node(daemon_origin)
+                } else if let Some(expected) =
+                    self.target_handler.active_orchestrator_node(daemon_origin)
                 {
                     if expected != from_node {
                         return Err(MigrationError::WrongPeer {
@@ -720,10 +752,13 @@ impl MigrationSubprotocolHandler {
 
                         if let Some(out) = self.restore_on_target(
                             daemon_origin,
-                            snapshot_bytes,
-                            seq_through,
-                            chunk_index,
-                            total_chunks,
+                            SnapshotChunk {
+                                snapshot_bytes,
+                                seq_through,
+                                chunk_index,
+                                total_chunks,
+                                proof,
+                            },
                             from_node,
                         )? {
                             outbound.extend(out);
@@ -733,14 +768,18 @@ impl MigrationSubprotocolHandler {
                         // Middle of the chain (or orchestrator node forwarding
                         // to a remote target). Let the orchestrator update its
                         // own phase state and emit the forward.
-                        let forward = self.orchestrator.on_snapshot_ready(
+                        let mut forward = self.orchestrator.on_snapshot_ready(
                             daemon_origin,
                             snapshot_bytes,
                             seq_through,
                             chunk_index,
                             total_chunks,
                         )?;
-                        if let MigrationMessage::SnapshotReady { .. } = &forward {
+                        if let MigrationMessage::SnapshotReady {
+                            proof: forwarded, ..
+                        } = &mut forward
+                        {
+                            *forwarded = proof;
                             outbound.push(OutboundMigrationMessage {
                                 dest_node: target,
                                 payload: wire::encode(&forward)?,
@@ -755,10 +794,13 @@ impl MigrationSubprotocolHandler {
                         // authority on whether this node should accept.
                         if let Some(out) = self.restore_on_target(
                             daemon_origin,
-                            snapshot_bytes,
-                            seq_through,
-                            chunk_index,
-                            total_chunks,
+                            SnapshotChunk {
+                                snapshot_bytes,
+                                seq_through,
+                                chunk_index,
+                                total_chunks,
+                                proof,
+                            },
                             from_node,
                         )? {
                             outbound.extend(out);
@@ -1159,7 +1201,12 @@ impl MigrationSubprotocolHandler {
                 // forever (or until the same origin migrated again
                 // with a higher `seq_through`). With many ephemeral
                 // daemons this would be an unbounded leak.
-                self.reassemblers.remove(&daemon_origin);
+                //
+                // Without a record, only the word of who sends the
+                // chunks counts.
+                self.reassemblers.remove_if(&daemon_origin, |_, incoming| {
+                    known || incoming.lock().from_node == from_node
+                });
 
                 // Cleanup completeness: neither `StandbyGroup` nor
                 // `CapabilityIndex` holds per-daemon
@@ -1391,6 +1438,70 @@ impl MigrationSubprotocolHandler {
         Ok(())
     }
 
+    /// Whether this node takes a snapshot of `daemon_origin` from the migration
+    /// that `orchestrator_node` drives, decided before any of it is kept.
+    /// `shape` is its `seq_through` and number of chunks.
+    fn admit_snapshot(
+        &self,
+        daemon_origin: u64,
+        shape: (u64, u32),
+        proof: Option<&SnapshotProof>,
+        orchestrator_node: u64,
+    ) -> Result<(), crate::adapter::net::compute::MigrationFailureReason> {
+        use crate::adapter::net::compute::MigrationFailureReason as Reason;
+
+        let refused = |why: &str| Err(Reason::StateFailed(format!("target refused: {why}")));
+        let factories = self.target_handler.factories();
+        match proof {
+            Some(proof) => {
+                // Not again for each chunk.
+                let checked = self.reassemblers.get(&daemon_origin).is_some_and(|known| {
+                    let known = known.lock();
+                    known.proof.as_ref() == Some(proof)
+                        && (known.from_node == orchestrator_node
+                            || orchestrator_node == self.local_node_id)
+                });
+                let (through, chunks) = shape;
+                let local = self.local_node_id;
+                if !checked
+                    && !proof.is_valid(daemon_origin, through, chunks, local, orchestrator_node)
+                {
+                    return refused("the daemon has not signed this snapshot for this migration");
+                }
+            }
+            None => {
+                let named = factories.expected_orchestrator(daemon_origin)
+                    == Some(orchestrator_node)
+                    || self
+                        .orchestrator_policy
+                        .permits(orchestrator_node, self.local_node_id);
+                if !named {
+                    return refused(
+                        "the snapshot is not signed by the daemon, because the source runs an \
+                         older version or without the daemon's private key. This target takes \
+                         it only from an orchestrator that its own migration policy names",
+                    );
+                }
+            }
+        }
+        if self.target_handler.is_migrating(daemon_origin) {
+            return Ok(());
+        }
+        // Readiness first: a runtime that is still registering may not have
+        // come to this daemon's factory yet. The source retries with backoff.
+        if self
+            .readiness_callback
+            .as_ref()
+            .is_some_and(|ready| !ready())
+        {
+            return Err(Reason::NotReady);
+        }
+        if !factories.contains(daemon_origin) {
+            return Err(Reason::FactoryNotFound);
+        }
+        Ok(())
+    }
+
     /// Feed a snapshot chunk into the target-side reassembler. When the
     /// full snapshot is assembled, resolve a factory for the daemon and
     /// call `restore_snapshot`, then emit `RestoreComplete` back to the
@@ -1402,26 +1513,75 @@ impl MigrationSubprotocolHandler {
     fn restore_on_target(
         &self,
         daemon_origin: u64,
-        snapshot_bytes: Vec<u8>,
-        seq_through: u64,
-        chunk_index: u32,
-        total_chunks: u32,
+        chunk: SnapshotChunk,
         from_node: u64,
     ) -> Result<Option<Vec<OutboundMigrationMessage>>, MigrationError> {
+        let SnapshotChunk {
+            snapshot_bytes,
+            seq_through,
+            chunk_index,
+            total_chunks,
+            proof,
+        } = chunk;
+        // Nothing is kept for a sender that may not send it, or for a daemon
+        // that is not expected. One answer says so, to the first chunk, and
+        // leaves alone what others may be sending for the same daemon.
+        let drives = self.orchestrator.is_migrating(daemon_origin);
+        let orchestrator_node = if drives {
+            self.local_node_id
+        } else {
+            from_node
+        };
+        let shape = (seq_through, total_chunks);
+        if let Err(reason) =
+            self.admit_snapshot(daemon_origin, shape, proof.as_ref(), orchestrator_node)
+        {
+            tracing::debug!(
+                origin = format!("{daemon_origin:#x}"),
+                from = format!("{from_node:#x}"),
+                %reason,
+                "snapshot refused",
+            );
+            // A late copy of a chunk whose daemon has gone live here.
+            let arrived = self.target_handler.orchestrator_node(daemon_origin) == Some(from_node)
+                && self.orchestrator.daemon_registry().contains(daemon_origin);
+            if chunk_index > 0 || arrived {
+                return Ok(None);
+            }
+            return Ok(Some(vec![OutboundMigrationMessage {
+                dest_node: from_node,
+                payload: wire::encode(&MigrationMessage::MigrationFailed {
+                    daemon_origin,
+                    reason,
+                })?,
+            }]));
+        }
         // A reassembler sweeps itself only when it is fed, which one whose
         // sender gave up never is again: look at the others when a new one
         // starts.
         if !self.reassemblers.contains_key(&daemon_origin) {
             self.drop_stale_reassemblers(MAX_PENDING_REASSEMBLY_AGE);
         }
-        let reassembler_entry = self
-            .reassemblers
-            .entry(daemon_origin)
-            .or_insert_with(|| Mutex::new(SnapshotReassembler::new()));
+        let reassembler_entry = self.reassemblers.entry(daemon_origin).or_insert_with(|| {
+            Mutex::new(Incoming {
+                from_node,
+                proof: proof.clone(),
+                reassembler: SnapshotReassembler::new(),
+            })
+        });
 
         let assembled = {
-            let mut reassembler = reassembler_entry.lock();
-            reassembler
+            let mut incoming = reassembler_entry.lock();
+            if (incoming.from_node, &incoming.proof) != (from_node, &proof) {
+                // Another attempt: none of the chunks of the last one fit.
+                *incoming = Incoming {
+                    from_node,
+                    proof: proof.clone(),
+                    reassembler: SnapshotReassembler::new(),
+                };
+            }
+            incoming
+                .reassembler
                 .feed(
                     daemon_origin,
                     snapshot_bytes,
@@ -1442,6 +1602,13 @@ impl MigrationSubprotocolHandler {
 
         // Drop the reassembler entry now that we've completed.
         self.reassemblers.remove(&daemon_origin);
+        if proof.is_some_and(|proof| !proof.covers(&assembled_bytes)) {
+            return Ok(Some(self.fail_migration(
+                daemon_origin,
+                from_node,
+                "the snapshot is not the one that the daemon signed",
+            )?));
+        }
 
         // Parse the snapshot. A parse failure is a hard migration failure.
         let snapshot = match StateSnapshot::from_bytes(&assembled_bytes) {
@@ -1459,10 +1626,8 @@ impl MigrationSubprotocolHandler {
         // node knows both if it is the orchestrator itself; the snapshot then
         // came straight from the source. Otherwise it came from the
         // orchestrator, who names the source once the daemon is restored.
-        let (orchestrator_node, source_node) = match self.orchestrator.source_node(daemon_origin) {
-            Some(source) => (self.local_node_id, source),
-            None => (from_node, from_node),
-        };
+        let source_node = self.orchestrator.source_node(daemon_origin);
+        let source_node = source_node.unwrap_or(from_node);
 
         // If this origin is already under migration here, the source is
         // retrying because our earlier `RestoreComplete` didn't make it
@@ -1473,20 +1638,6 @@ impl MigrationSubprotocolHandler {
         // (`ActivateAck`), not just until the first locally-successful
         // restore.
         if !self.target_handler.is_migrating(daemon_origin) {
-            // Readiness check first: if the runtime is still in
-            // `Registering`, respond `NotReady` so the source can
-            // retry with backoff rather than burning the attempt
-            // on a target that's still booting.
-            if let Some(readiness) = &self.readiness_callback {
-                if !readiness() {
-                    return Ok(Some(self.fail_migration_with_reason(
-                        daemon_origin,
-                        from_node,
-                        crate::adapter::net::compute::MigrationFailureReason::NotReady,
-                    )?));
-                }
-            }
-
             let inputs = match self.target_handler.factories().construct(daemon_origin) {
                 Some(i) => i,
                 None => {
@@ -1908,10 +2059,22 @@ mod tests {
     #[test]
     fn a_stale_reassembler_is_dropped_and_a_live_one_kept() {
         let (handler, _reg, _origin) = setup();
+        let factories = handler.target_handler().factories();
         let chunk = |origin: u64| {
-            handler
-                .restore_on_target(origin, vec![0; 64], 5, 0, 2, 0x2222)
-                .expect("the first of two chunks")
+            let new = || Box::new(TestDaemon { value: 0 }) as Box<dyn MeshDaemon>;
+            factories
+                .register_placeholder(origin, DaemonHostConfig::default(), new)
+                .unwrap();
+            assert!(factories.bind_expected_orchestrator(origin, 0x2222));
+            let first_of_two = SnapshotChunk {
+                snapshot_bytes: vec![0; 64],
+                seq_through: 5,
+                chunk_index: 0,
+                total_chunks: 2,
+                proof: None,
+            };
+            let answer = handler.restore_on_target(origin, first_of_two, 0x2222);
+            answer.unwrap()
         };
         assert!(chunk(1).is_none());
         std::thread::sleep(Duration::from_millis(60));
@@ -1933,7 +2096,10 @@ mod tests {
         lose: Box<dyn FnMut(u8, u64) -> bool>,
         /// The target is of a version that does not say it can replay.
         old_target: bool,
-        /// Before each message, its receiver gets these from an outsider.
+        /// The source is of a version that does not sign snapshots.
+        old_source: bool,
+        /// Before each message, its receiver gets these from an outsider, and
+        /// the message itself.
         forged: Vec<MigrationMessage>,
         dead: Vec<u64>,
     }
@@ -1971,9 +2137,15 @@ mod tests {
                 let orch = Arc::new(orch.with_source_handler(source.clone()));
                 let target = MigrationTargetHandler::new_with_factories(reg.clone(), factories);
                 let seen = failures.clone();
+                // Only the source has to name the orchestrator.
+                let orchestrator_policy = if id == SOURCE {
+                    MigrationOrchestratorPolicy::allowlist([orchestrator])
+                } else {
+                    MigrationOrchestratorPolicy::LocalOnly
+                };
                 let hooks = MigrationHandlerHooks {
                     failure: Some(Arc::new(move |_, reason| seen.lock().push(reason))),
-                    orchestrator_policy: MigrationOrchestratorPolicy::AnyAdmittedPeer,
+                    orchestrator_policy,
                     ..Default::default()
                 };
                 let handler = MigrationSubprotocolHandler::with_hooks(
@@ -1991,6 +2163,7 @@ mod tests {
                 origin,
                 lose: Box::new(lose),
                 old_target: false,
+                old_source: false,
                 forged: Vec::new(),
                 dead: Vec::new(),
             }
@@ -2026,13 +2199,19 @@ mod tests {
                 if self.old_target && message.payload[0] == wire::MSG_REPLAY_COMPLETE {
                     message.payload.truncate(1 + 8 + 8 + 32);
                 }
+                let unsigned = self.old_source && from == SOURCE;
+                if unsigned && message.payload[0] == wire::MSG_SNAPSHOT_READY {
+                    let signed = message.payload.len();
+                    message.payload.truncate(signed - SnapshotProof::SIZE);
+                }
                 let remote = from != to;
                 let gone = self.dead.contains(&from) || self.dead.contains(&to);
                 if gone || (remote && (self.lose)(message.payload[0], from)) {
                     continue;
                 }
-                for forged in &self.forged {
-                    let forged = wire::encode(forged).unwrap();
+                let copied = (!self.forged.is_empty()).then(|| message.payload.clone());
+                let forged = self.forged.iter().map(|m| wire::encode(m).unwrap());
+                for forged in forged.chain(copied) {
                     let drives = self.orchestrator(to).is_migrating(self.origin);
                     let answers = self.nodes[&to].0.handle_message(&forged, 0x6666);
                     // The migration may well recover from these; refused they
@@ -2157,10 +2336,11 @@ mod tests {
     }
 
     /// An admitted peer that has no part in a migration forges every message
-    /// of one, to each participant at every step, and changes nothing.
+    /// of one, to each participant at every step, and changes nothing. Nor
+    /// does it by sending on what the participants say themselves.
     ///
-    /// `TakeSnapshot` is not among them: who may begin a migration is for
-    /// [`MigrationOrchestratorPolicy`] to say.
+    /// The target holds the daemon's key already, so a snapshot of the daemon
+    /// in any state is one that it could restore.
     #[test]
     fn an_outsider_cannot_take_part_in_a_migration() {
         use crate::adapter::net::compute::{
@@ -2183,14 +2363,26 @@ mod tests {
                 channel: channel("forged"),
                 token_bytes: None,
             };
+            let snapshot = net.nodes[&SOURCE].1.snapshot(daemon_origin);
+            let mut snapshot = snapshot.unwrap().unwrap();
+            snapshot.state = Bytes::copy_from_slice(&999u64.to_le_bytes());
+            let of_its_own = signed_chunks(&snapshot, 1, &EntityKeypair::generate(), 0x6666);
+            let unsigned = |chunk_index, total_chunks| MigrationMessage::SnapshotReady {
+                daemon_origin,
+                snapshot_bytes: snapshot.to_bytes(),
+                seq_through: 0,
+                chunk_index,
+                total_chunks,
+                proof: None,
+            };
             net.forged = vec![
-                MigrationMessage::SnapshotReady {
+                MigrationMessage::TakeSnapshot {
                     daemon_origin,
-                    snapshot_bytes: vec![0; 100],
-                    seq_through: 0,
-                    chunk_index: 0,
-                    total_chunks: 1,
+                    target_node: 0x6666,
                 },
+                unsigned(0, 1),
+                unsigned(0, 2),
+                of_its_own[0].clone(),
                 MigrationMessage::RestoreComplete {
                     daemon_origin,
                     restored_seq: 0,
@@ -2253,6 +2445,168 @@ mod tests {
             let subscriptions = net.nodes[&TARGET].1.with_host(daemon_origin, host);
             assert_eq!(subscriptions.unwrap(), 0, "{case}: no forged subscription");
         }
+    }
+
+    /// `snapshot` in `parts` chunks, signed by `keypair` for `TARGET`.
+    fn signed_chunks(
+        snapshot: &StateSnapshot,
+        parts: usize,
+        keypair: &EntityKeypair,
+        orchestrator: u64,
+    ) -> Vec<MigrationMessage> {
+        let bytes = snapshot.to_bytes();
+        let chunks = bytes.chunks(bytes.len().div_ceil(parts));
+        let mut chunks: Vec<_> = chunks
+            .enumerate()
+            .map(|(i, chunk)| MigrationMessage::SnapshotReady {
+                daemon_origin: snapshot.entity_id.origin_hash(),
+                snapshot_bytes: chunk.to_vec(),
+                seq_through: snapshot.through_seq,
+                chunk_index: i as u32,
+                total_chunks: parts as u32,
+                proof: None,
+            })
+            .collect();
+        SnapshotProof::sign(&mut chunks, keypair, TARGET, orchestrator).unwrap();
+        chunks
+    }
+
+    /// An older source does not sign, and its daemon stays with it unless the
+    /// target has named the orchestrator itself.
+    #[test]
+    fn an_unsigned_snapshot_needs_an_orchestrator_the_target_has_named() {
+        for named in [false, true] {
+            let mut net = Net::new(0x3333, |_, _| false);
+            net.old_source = true;
+            if named {
+                let target = net.nodes[&TARGET].0.target_handler();
+                let factories = target.factories();
+                assert!(factories.bind_expected_orchestrator(net.origin, 0x3333));
+            }
+            net.start(0x3333);
+            net.run_until_over(0x3333);
+            let failures = net.failures.lock();
+            if named {
+                assert_eq!((net.live_on(), &failures[..]), (vec![TARGET], &[][..]));
+            } else {
+                assert_eq!(net.live_on(), [SOURCE]);
+                let why = failures[0].to_string();
+                assert!(why.contains("not signed by the daemon"), "{why}");
+            }
+        }
+    }
+
+    /// Nothing is kept of a snapshot before it is known to be welcome, and
+    /// one node's word does not disturb what another is sending.
+    #[test]
+    fn a_target_keeps_only_chunks_it_may_take() {
+        let keypair = EntityKeypair::generate();
+        let daemon = DaemonHost::new(
+            Box::new(TestDaemon { value: 1 }),
+            keypair.clone(),
+            DaemonHostConfig::default(),
+        );
+        let snapshot = |value: u64| {
+            let mut snapshot = daemon.take_snapshot().unwrap();
+            snapshot.state = Bytes::copy_from_slice(&value.to_le_bytes());
+            snapshot
+        };
+        let net = Net::new(0x3333, |_, _| false);
+        let (target, daemons) = &net.nodes[&TARGET];
+        let send = |message: &MigrationMessage, from| {
+            let answers = target.handle_message(&wire::encode(message).unwrap(), from);
+            let answers = answers.unwrap().into_iter();
+            answers
+                .map(|answer| (answer.dest_node, wire::decode(&answer.payload).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let genuine = signed_chunks(&snapshot(7), 2, &keypair, 0x3333);
+
+        // Signed, but this node does not expect the daemon.
+        match &send(&genuine[0], 0x3333)[..] {
+            [(0x3333, MigrationMessage::MigrationFailed { reason, .. })] => {
+                assert_eq!(
+                    reason.to_string(),
+                    "no factory registered on target for this daemon"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(target.reassemblers.is_empty());
+
+        let factories = target.target_handler().factories();
+        let new = || Box::new(TestDaemon { value: 0 }) as Box<dyn MeshDaemon>;
+        factories
+            .register(keypair.clone(), DaemonHostConfig::default(), new)
+            .unwrap();
+        // The end of an earlier attempt of the same orchestrator. The daemon
+        // had other state then, at the same sequence.
+        let earlier = signed_chunks(&snapshot(6), 2, &keypair, 0x3333);
+        assert!(send(&earlier[1], 0x3333).is_empty());
+        assert!(send(&genuine[0], 0x3333).is_empty());
+        assert_eq!(target.reassemblers.len(), 1);
+
+        // Others sending the same, and their own, are told no, once.
+        let forged = signed_chunks(&snapshot(666), 2, &EntityKeypair::generate(), 0x6666);
+        for chunks in [&genuine, &forged] {
+            let answers = send(&chunks[0], 0x6666);
+            assert!(
+                matches!(
+                    answers[..],
+                    [(0x6666, MigrationMessage::MigrationFailed { .. })]
+                ),
+                "{answers:?}"
+            );
+            assert!(send(&chunks[1], 0x6666).is_empty());
+        }
+        let failed = MigrationMessage::MigrationFailed {
+            daemon_origin: keypair.origin_hash(),
+            reason: crate::adapter::net::compute::MigrationFailureReason::NotReady,
+        };
+        send(&failed, 0x6666);
+
+        let answers = send(&genuine[1], 0x3333);
+        assert!(
+            matches!(
+                answers[..],
+                [(0x3333, MigrationMessage::RestoreComplete { .. })]
+            ),
+            "{answers:?}"
+        );
+        let restored = daemons.snapshot(keypair.origin_hash()).unwrap().unwrap();
+        assert_eq!(restored.state[..], 7u64.to_le_bytes());
+    }
+
+    /// The orchestrator passes the chunks on and cannot change them.
+    #[test]
+    fn a_snapshot_changed_on_the_way_is_not_restored() {
+        let keypair = EntityKeypair::generate();
+        let daemon = DaemonHost::new(
+            Box::new(TestDaemon { value: 1 }),
+            keypair.clone(),
+            DaemonHostConfig::default(),
+        );
+        let net = Net::new(0x3333, |_, _| false);
+        let (target, daemons) = &net.nodes[&TARGET];
+        let factories = target.target_handler().factories();
+        let new = || Box::new(TestDaemon { value: 0 }) as Box<dyn MeshDaemon>;
+        factories
+            .register(keypair.clone(), DaemonHostConfig::default(), new)
+            .unwrap();
+        let snapshot = daemon.take_snapshot().unwrap();
+        let mut chunks = signed_chunks(&snapshot, 1, &keypair, 0x3333);
+        let mut changed = snapshot;
+        changed.state = Bytes::copy_from_slice(&666u64.to_le_bytes());
+        if let MigrationMessage::SnapshotReady { snapshot_bytes, .. } = &mut chunks[0] {
+            *snapshot_bytes = changed.to_bytes();
+        }
+        let message = wire::encode(&chunks[0]).unwrap();
+        let answers = target.handle_message(&message, 0x3333).unwrap();
+        assert!(matches!(
+            wire::decode(&answers[0].payload),
+            Ok(MigrationMessage::MigrationFailed { .. })
+        ));
+        assert!(!daemons.contains(keypair.origin_hash()));
     }
 
     /// A target that cannot replay events takes over a daemon that had none,
