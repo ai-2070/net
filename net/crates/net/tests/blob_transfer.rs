@@ -299,3 +299,43 @@ async fn an_abandoned_chunk_fetch_leaves_no_pending_transfer() {
         engine_b.list_pending().len()
     );
 }
+
+/// The requester closes its stream on a transfer's last packet. The holder
+/// hears that the packet arrived all the same, so it is done with the stream
+/// then, and does not resend to a peer that has everything until it gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_holder_is_done_when_the_requester_is() {
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    handshake(&node_b, &node_a).await;
+    let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+    for n in 0..8u8 {
+        let mut bytes = payload(300_000);
+        bytes[0] = n;
+        let (hash, blob_ref) = small_ref(&bytes);
+        adapter_a.store(&blob_ref, &bytes).await.expect("A store");
+        let got = node_b
+            .transfer_fetch_chunk(a_id, hash)
+            .await
+            .expect("fetch");
+        assert_eq!(got.as_ref(), bytes.as_slice());
+    }
+    // Giving up takes two and a half seconds at least.
+    let serving = || {
+        let streams = node_a.all_stream_stats(b_id);
+        let transfers = streams.iter().filter(|(id, _)| id & (1 << 61) != 0);
+        transfers.filter(|(id, _)| id & (1 << 48) == 0).count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(1_500);
+    while serving() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} of 8 transfers still being served",
+            serving()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

@@ -467,6 +467,42 @@ struct PendingStreamGrant {
     session: Arc<NetSession>,
     peer_addr: PeerAddr,
     total_consumed: u64,
+    /// The cumulative ack when it was queued. The drainer reads a fresher one
+    /// from the stream; this is for a stream closed in between, as a receiver
+    /// does on the last packet it was waiting for. Without it the sender
+    /// never heard that its last packets had arrived, and sent them again
+    /// until it gave up.
+    ack_seq: u64,
+}
+
+/// Queue `grant`, in place of one already waiting for the same stream: the
+/// consumed total is authoritative, so the latest counts. The ack does not go
+/// back. A late duplicate that arrives after the stream was closed opens it
+/// anew, with nothing received, and must not take back what was.
+fn queue_stream_grant(
+    pending: &mut HashMap<(u64, u64), PendingStreamGrant>,
+    stream_id: u64,
+    mut grant: PendingStreamGrant,
+) {
+    use std::collections::hash_map::Entry;
+    match pending.entry((grant.session.session_id(), stream_id)) {
+        Entry::Vacant(entry) => {
+            entry.insert(grant);
+        }
+        Entry::Occupied(mut entry) => {
+            grant.ack_seq = grant.ack_seq.max(entry.get().ack_seq);
+            entry.insert(grant);
+        }
+    }
+}
+
+/// A queued grant of one session: what [`build_session_control_events`]
+/// needs of a [`PendingStreamGrant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct QueuedGrant {
+    stream_id: u64,
+    total_consumed: u64,
+    ack_seq: u64,
 }
 
 /// What the receive path must do with one arrival, decided by
@@ -513,19 +549,25 @@ enum InboundDisposition {
 #[allow(clippy::type_complexity)]
 fn group_grants_by_session(
     drained: HashMap<(u64, u64), PendingStreamGrant>,
-) -> HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<(u64, u64)>)> {
-    let mut by_session: HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<(u64, u64)>)> = HashMap::new();
+) -> HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<QueuedGrant>)> {
+    let mut by_session: HashMap<u64, (Arc<NetSession>, PeerAddr, Vec<QueuedGrant>)> =
+        HashMap::new();
     for ((session_id, stream_id), grant) in drained {
         let PendingStreamGrant {
             session,
             peer_addr,
             total_consumed,
+            ack_seq,
         } = grant;
         by_session
             .entry(session_id)
             .or_insert_with(|| (session.clone(), peer_addr, Vec::new()))
             .2
-            .push((stream_id, total_consumed));
+            .push(QueuedGrant {
+                stream_id,
+                total_consumed,
+                ack_seq,
+            });
     }
     by_session
 }
@@ -806,13 +848,18 @@ fn sweep_ack_ranges_cache(cache: &DashMap<u64, (bool, Instant)>, max_age: Durati
 #[allow(clippy::type_complexity)]
 fn build_session_control_events(
     session: &Arc<NetSession>,
-    grants: &[(u64, u64)],
+    grants: &[QueuedGrant],
     emit_ack_ranges: bool,
 ) -> (Vec<(u64, Bytes)>, Vec<Bytes>, Vec<Bytes>) {
     let mut grant_entries: Vec<(u64, Bytes)> = Vec::with_capacity(grants.len());
     let mut nack_events: Vec<Bytes> = Vec::new();
     let mut ack_events: Vec<Bytes> = Vec::new();
-    for &(stream_id, total_consumed) in grants {
+    for &QueuedGrant {
+        stream_id,
+        total_consumed,
+        ack_seq: queued_ack,
+    } in grants
+    {
         // One `try_stream` + ONE reliability lock per stream: read the
         // cumulative ack, the piggyback NACK, and (when the peer
         // advertises support) the SACK ranges from a SINGLE consistent
@@ -822,8 +869,9 @@ fn build_session_control_events(
         // stale grant/NACK with a fresher SACK (or a NACK for a gap
         // that had already healed). The codec invariant "every range
         // strictly above `ack_seq`" holds because both come from this
-        // one snapshot. A missing / non-reliable stream contributes a
-        // zero cumulative ack (H-9) and no gap frames.
+        // one snapshot. A non-reliable stream contributes a zero
+        // cumulative ack (H-9) and no gap frames; a closed one, and one
+        // opened anew since, the ack queued with the grant.
         let (ack_seq, nack, ranges) = session
             .try_stream(stream_id)
             .map(|s| {
@@ -837,6 +885,12 @@ fn build_session_control_events(
                 })
             })
             .unwrap_or((0, None, Vec::new()));
+        // A stream opened anew has only gaps its sender has nothing for.
+        let (ack_seq, nack, ranges) = if ack_seq < queued_ack {
+            (queued_ack, None, Vec::new())
+        } else {
+            (ack_seq, nack, ranges)
+        };
         let payload = StreamWindow {
             stream_id,
             total_consumed,
@@ -37262,6 +37316,7 @@ impl MeshNode {
         // known, and the one early return above it returns `Drop`
         // outright rather than reading this.
         let mut disposition;
+        let ack_seq;
         let total_consumed = {
             // Make the receive-side stream reliable when the packet is
             // RELIABLE-flagged, so it tracks SACK and can NACK lost
@@ -37329,21 +37384,22 @@ impl MeshNode {
             disposition = InboundDisposition::Deliver(lifetime);
             let ordered =
                 stream.reliable_mode() && Self::charges_inbound_bytes(parsed.header.subprotocol_id);
-            let frontier = ordered.then(|| stream.with_reliability(|r| r.rx_ack_seq()));
-            let accepted = if frontier.is_some_and(|next_expected| {
-                seq > next_expected && !stream.has_reorder_room(payload_bytes as usize)
-            }) {
-                disposition = InboundDisposition::Drop;
-                false
-            } else {
-                stream.with_reliability(|r| r.on_receive(seq))
+            let no_room_after = ordered
+                .then(|| stream.with_reliability(|r| r.rx_ack_seq()))
+                .filter(|next_expected| {
+                    seq > *next_expected && !stream.has_reorder_room(payload_bytes as usize)
+                });
+            let accepted;
+            (accepted, ack_seq) = match no_room_after {
+                Some(next_expected) => (false, next_expected),
+                None => stream.with_reliability(|r| (r.on_receive(seq), r.rx_ack_seq())),
             };
             if accepted {
                 stream.update_rx_seq(seq);
                 // Ordered and still above the contiguous frontier:
                 // recorded and acknowledged, but not the consumer's
                 // until what precedes it has been delivered.
-                if ordered && seq >= stream.with_reliability(|r| r.rx_ack_seq()) {
+                if ordered && seq >= ack_seq {
                     disposition = InboundDisposition::Hold(lifetime);
                 }
             } else {
@@ -37401,12 +37457,14 @@ impl MeshNode {
         // new entry on its next cycle).
         {
             let mut guard = ctx.pending_stream_grants.lock();
-            guard.insert(
-                (peer_session.session_id(), stream_id),
+            queue_stream_grant(
+                &mut guard,
+                stream_id,
                 PendingStreamGrant {
                     session: peer_session,
                     peer_addr,
                     total_consumed,
+                    ack_seq,
                 },
             );
         }
@@ -67120,6 +67178,15 @@ mod stream_ack_batching_tests {
             session: session.clone(),
             peer_addr: PeerAddr::Udp(addr.parse().unwrap()),
             total_consumed: consumed,
+            ack_seq: 0,
+        }
+    }
+
+    fn queued(stream_id: u64, total_consumed: u64) -> QueuedGrant {
+        QueuedGrant {
+            stream_id,
+            total_consumed,
+            ack_seq: 0,
         }
     }
 
@@ -67183,11 +67250,11 @@ mod stream_ack_batching_tests {
         assert_eq!(grouped.len(), 1, "one session ⇒ one batch");
         let (_, peer_addr, grants) = &grouped[&s.session_id()];
         assert_eq!(*peer_addr, PeerAddr::Udp(addr.parse().unwrap()));
-        let mut seen: Vec<(u64, u64)> = grants.clone();
+        let mut seen = grants.clone();
         seen.sort_unstable();
         assert_eq!(
             seen,
-            (0..100u64).map(|i| (i, i * 10)).collect::<Vec<_>>(),
+            (0..100u64).map(|i| queued(i, i * 10)).collect::<Vec<_>>(),
             "every stream survives grouping exactly once with its value"
         );
     }
@@ -67204,7 +67271,7 @@ mod stream_ack_batching_tests {
         let sid = 42u64;
         s.get_or_create_stream_for_packet(sid, true, None);
 
-        let grants = vec![(sid, 1000u64)];
+        let grants = vec![queued(sid, 1000)];
         let (entries, _nacks, _acks) = build_session_control_events(&s, &grants, false);
         assert_eq!(entries.len(), 1);
 
@@ -67218,6 +67285,53 @@ mod stream_ack_batching_tests {
         // that actually cleared the socket.
         state.note_grant_sent();
         assert_eq!(state.credit_grants_sent(), 1);
+    }
+
+    /// A stream closed between the packet and the drain, as a receiver does
+    /// on the last one it waited for, still acknowledges that packet. An open
+    /// one answers for itself.
+    #[test]
+    fn a_grant_for_a_closed_stream_keeps_its_ack() {
+        let s = session_at("127.0.0.1:7008");
+        for id in [1, 2] {
+            s.get_or_create_stream_for_packet(id, true, None)
+                .with_reliability(|r| assert!(r.on_receive(0) && r.on_receive(1)));
+        }
+        s.close_stream(1);
+        let grants = [1, 2].map(|id| QueuedGrant {
+            ack_seq: 1,
+            ..queued(id, 10)
+        });
+        let (entries, nacks, _) = build_session_control_events(&s, &grants, true);
+        let acks: Vec<u64> = entries
+            .iter()
+            .map(|(_, event)| StreamWindow::decode(event).unwrap().ack_seq)
+            .collect();
+        assert_eq!(acks, [1, 2]);
+        assert!(nacks.is_empty());
+    }
+
+    /// Nor does a late duplicate take it back, by opening the closed stream
+    /// anew before the drain.
+    #[test]
+    fn a_late_duplicate_does_not_take_back_an_ack() {
+        let addr = "127.0.0.1:7009";
+        let s = session_at(addr);
+        let mut queue = HashMap::new();
+        for (consumed, ack_seq) in [(500, 5), (100, 0)] {
+            let grant = PendingStreamGrant {
+                ack_seq,
+                ..pending(&s, addr, consumed)
+            };
+            queue_stream_grant(&mut queue, 1, grant);
+        }
+        s.get_or_create_stream_for_packet(1, true, None)
+            .with_reliability(|r| r.on_receive(4));
+        let (_, _, grants) = &group_grants_by_session(queue)[&s.session_id()];
+        let (entries, nacks, ranges) = build_session_control_events(&s, grants, true);
+        assert!(nacks.is_empty() && ranges.is_empty());
+        let sent = StreamWindow::decode(&entries[0].1).unwrap();
+        assert_eq!((sent.total_consumed, sent.ack_seq), (100, 5));
     }
 
     /// Grant entries stay paired (stream id ↔ encoded event) so the
@@ -67242,7 +67356,7 @@ mod stream_ack_batching_tests {
                 assert!(r.on_receive(5));
             });
 
-        let grants = vec![(1u64, 10u64), (2u64, 20u64)];
+        let grants = vec![queued(1, 10), queued(2, 20)];
         let (entries, nacks, acks) = build_session_control_events(&s, &grants, true);
 
         assert_eq!(entries.len(), 2);
@@ -67382,7 +67496,7 @@ mod stream_ack_batching_tests {
             });
 
         let (grants, nacks, acks) =
-            build_session_control_events(&session, &[(3u64, 10u64)], supported);
+            build_session_control_events(&session, &[queued(3, 10)], supported);
         assert_eq!(grants.len(), 1, "grant still emitted");
         assert_eq!(nacks.len(), 1, "legacy NACK still emitted for the gap");
         assert!(
