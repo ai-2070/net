@@ -43,6 +43,7 @@ Newest last. The tables below keep the state as audited.
 | 98 | 2026-12-20 | A session's maps have 16 shards. On a 32-thread host with no streams open: 7.6 → 0.95 µs per peer and tick | Timed in a release build, 100,000 ticks |
 | 52 | 2026-12-20 | The router sends scheduled packets through the node's own socket, relayed ones included, and counts those the OS refuses. A 4 MiB chunk between two nodes on the machine's LAN address: 6.46 → 0.050 s | `scheduled_packets_leave_from_the_nodes_socket`, `a_node_sends_scheduled_packets_from_its_own_address` |
 | 55 | 2026-12-20 | `MeshBuilder::protected_call_limits` sets the active-call limits. A call refused for capacity is no longer charged to the failed-admission budget. The defaults are unchanged: 64 calls per caller. A refusal for replay capacity is still charged, since it follows the signature checks | `calls_over_the_active_limit_do_not_throttle_the_caller`, `impossible_active_call_limits_are_refused` |
+| 53 | 2026-12-20 | A resent packet's backed-off timeout stays in force for new packets until one that was not resent gives a round-trip sample, and a new stream starts from what the session's streams have learned. A 1 MiB chunk through a delaying proxy: at 100 ms 406 → 595 KiB/s and 2.0 → 1.1 sends per frame; at 200 ms 159 → 299 KiB/s and 3.1 → 1.1. What limits it now is the 64 KiB window (59) | `a_slow_path_is_learned_after_a_few_spurious_resends`, `a_new_stream_starts_from_the_rto_of_its_path`, `a_streams_learned_rto_reaches_the_sessions_other_streams` |
 
 Two issues marked Easy were left alone:
 
