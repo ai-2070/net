@@ -64,16 +64,20 @@ pub struct EventBusConfig {
     pub producer_nonce_path: Option<PathBuf>,
 }
 
+/// [`EventBusConfig::ring_buffer_capacity`] unless configured.
+///
+/// A ring touches all its slots, 48 bytes each, in normal use, and
+/// back-pressure starts only when it is full: 1M slots was 48 MiB per shard,
+/// and a stalled adapter took gigabytes of events before any was refused or
+/// evicted.
+const DEFAULT_RING_BUFFER_CAPACITY: usize = 1 << 16;
+
 impl Default for EventBusConfig {
     fn default() -> Self {
         let cpus = num_cpus();
         Self {
             num_shards: cpus,
-            // A ring touches all its slots, 48 bytes each, in normal use,
-            // and back-pressure starts only when it is full: 1M slots was
-            // 48 MiB per shard, and a stalled adapter took gigabytes of
-            // events before any was refused or evicted.
-            ring_buffer_capacity: 1 << 16,
+            ring_buffer_capacity: DEFAULT_RING_BUFFER_CAPACITY,
             backpressure_mode: BackpressureMode::DropOldest,
             batch: BatchConfig::default(),
             adapter: AdapterConfig::Noop,
@@ -269,7 +273,9 @@ impl EventBusConfigBuilder {
         };
         let config = EventBusConfig {
             num_shards,
-            ring_buffer_capacity: self.ring_buffer_capacity.unwrap_or(1 << 20),
+            ring_buffer_capacity: self
+                .ring_buffer_capacity
+                .unwrap_or(DEFAULT_RING_BUFFER_CAPACITY),
             backpressure_mode: self
                 .backpressure_mode
                 .unwrap_or(BackpressureMode::DropOldest),
@@ -974,6 +980,8 @@ mod tests {
         assert!(config.num_shards > 0);
         // Documented in the bindings and the skills as well.
         assert_eq!(config.ring_buffer_capacity, 65_536);
+        let built = EventBusConfig::builder().build().unwrap();
+        assert_eq!(built.ring_buffer_capacity, config.ring_buffer_capacity);
     }
 
     #[test]
