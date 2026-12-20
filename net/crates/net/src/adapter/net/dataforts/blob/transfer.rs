@@ -964,8 +964,18 @@ mod tests {
 
     /// A large chunk is verified off the caller's thread (the ingress task),
     /// and verified all the same.
-    #[tokio::test]
-    async fn a_large_chunk_is_verified_off_the_ingress_task() {
+    #[test]
+    fn a_large_chunk_is_verified_off_the_ingress_task() {
+        // One blocking thread, so that the test can hold the hash back.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(large_chunk_is_verified_off_the_caller());
+    }
+
+    async fn large_chunk_is_verified_off_the_caller() {
         use crate::adapter::net::identity::EntityKeypair;
         use crate::adapter::net::redex::Redex;
         use crate::adapter::net::MeshNodeConfig;
@@ -986,6 +996,9 @@ mod tests {
         for (n, expected) in [(1, hash), (2, [0u8; 32])] {
             let sid = transfer_stream_id(n);
             let (tx, mut rx) = tokio::sync::oneshot::channel();
+            // Keeps the blocking thread busy until dropped.
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
             engine.register_pending(sid, 7, expected, tx);
             engine.on_data(7, sid, 0, vec![Bytes::from(header.clone())]);
             engine.on_data(7, sid, 1, vec![Bytes::from(chunk.clone())]);
@@ -996,6 +1009,7 @@ mod tests {
                 ),
                 "the last packet must not wait for the hash"
             );
+            drop(hold);
             assert!(engine.idle_for(sid).is_none(), "settled, not idle");
             match rx.await.expect("a verdict") {
                 Ok(bytes) => assert_eq!((expected, bytes.len()), (hash, chunk.len())),

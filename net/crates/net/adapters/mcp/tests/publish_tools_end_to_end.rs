@@ -219,6 +219,55 @@ async fn a_repeated_invoke_does_not_describe_again_until_something_changes() {
     assert!(gateway.catalog_requests() > 4);
 }
 
+/// A provider that has gone quiet is described again before it is invoked. The
+/// describe is what finds it dead, quickly and without a call whose outcome
+/// nobody knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_went_quiet_is_described_before_it_is_invoked() {
+    use net_mcp::serve::{CapabilityGateway, CapabilityId, MeshGateway};
+
+    let caller = Arc::new(build_mesh(&[0x5Du8; 32]).await);
+    let host = Arc::new(build_mesh(&[0x5Du8; 32]).await);
+    handshake(&caller, &host).await;
+    let host_id = host.inner().node_id();
+    let _publication = ServerPublisher::new(Arc::clone(&host))
+        .publish_tools(
+            &local_tools(),
+            Arc::new(LocalTools::default()),
+            ctx(),
+            WrapConfig::owner_only(hermes_impl(), caller.origin_hash()),
+        )
+        .await
+        .expect("publish");
+    let announced = || {
+        let tag = CapabilityFilter::new().require_tag("echo");
+        caller.find_nodes(&tag).contains(&host_id)
+    };
+    assert!(wait_until(announced, Duration::from_secs(5)).await);
+
+    let gateway = MeshGateway::new(Arc::clone(&caller));
+    let echo = CapabilityId::new(host_id.to_string(), "echo".to_string());
+    for _ in 0..2 {
+        gateway.describe_for_invoke(&echo).await.expect("describe");
+    }
+    assert_eq!(gateway.catalog_requests(), 1, "remembered");
+
+    // The host vanishes without a word.
+    let addr = host.inner().local_addr().to_string();
+    caller.block_peer(&addr).expect("block");
+    let quiet = || !caller.peer_heard_within(host_id, Duration::from_secs(2));
+    assert!(wait_until(quiet, Duration::from_secs(10)).await);
+    assert!(caller.capabilities_of(host_id).is_some(), "still announced");
+    let asked = gateway.describe_for_invoke(&echo);
+    let asked = tokio::time::timeout(Duration::from_secs(1), asked).await;
+    assert!(!matches!(asked, Ok(Ok(_))), "answered from memory");
+    assert_eq!(gateway.catalog_requests(), 2);
+
+    // Back again, it answers as before.
+    caller.unblock_peer(&addr).expect("unblock");
+    gateway.describe_for_invoke(&echo).await.expect("describe");
+}
+
 async fn build_mesh(psk: &[u8; 32]) -> Mesh {
     MeshBuilder::new("127.0.0.1:0", psk)
         .expect("mesh builder")

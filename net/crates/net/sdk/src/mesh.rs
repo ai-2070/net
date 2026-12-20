@@ -1111,6 +1111,17 @@ impl Mesh {
         self.node.peer_count()
     }
 
+    /// Whether `peer_node_id` has sent this node anything authenticated
+    /// within `window`, heartbeats included. `false` when there is no session
+    /// with it.
+    ///
+    /// Cheap, and sends nothing. A peer that just died still counts as heard
+    /// until `window` has passed, and an idle one is heard only once per
+    /// heartbeat interval (5 s by default).
+    pub fn peer_heard_within(&self, peer_node_id: u64, window: Duration) -> bool {
+        self.node.peer_session_heard_within(peer_node_id, window)
+    }
+
     // ---- Sending ----
 
     /// Send a serializable event to a direct peer.

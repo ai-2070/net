@@ -459,7 +459,7 @@ impl RedexFile {
         self.inner.state.lock().index.is_empty()
     }
 
-    /// Sum of `payload_len` across every currently-retained entry.
+    /// Sum of the payload sizes of every currently-retained entry.
     /// Reflects the substrate's authoritative view of bytes-on-disk
     /// after retention trim; callers that maintain their own
     /// monotonic byte counters (e.g. greedy's GreedyCacheRegistry)
@@ -468,7 +468,11 @@ impl RedexFile {
     /// shouldn't call it per-event.
     pub fn retained_bytes(&self) -> u64 {
         let state = self.inner.state.lock();
-        state.index.iter().map(|e| u64::from(e.payload_len)).sum()
+        state
+            .index
+            .iter()
+            .map(|e| u64::from(e.payload_size()))
+            .sum()
     }
 
     /// Next sequence to be assigned (== total append count since open,
@@ -1373,7 +1377,7 @@ impl RedexFile {
     }
 
     /// Read events in `[start, end)` up to a cumulative byte budget,
-    /// where each event costs `payload_len + per_event_overhead`.
+    /// where each event costs its payload's size plus `per_event_overhead`.
     /// Pre-walks the index (which is cheap — `RedexEntry: Copy`,
     /// no payload touch, no checksum) to find the first index slice
     /// whose cost sum reaches `max_payload_bytes`, then materializes
@@ -1418,7 +1422,7 @@ impl RedexFile {
         let mut acc: u64 = 0;
         let mut take_count: usize = 0;
         for entry in range {
-            let cost = u64::from(entry.payload_len).saturating_add(per_event_overhead);
+            let cost = u64::from(entry.payload_size()).saturating_add(per_event_overhead);
             if take_count > 0 && acc.saturating_add(cost) > max_payload_bytes {
                 break;
             }
@@ -1436,10 +1440,11 @@ impl RedexFile {
     }
 
     /// Read the events from `start` that cover the first `bytes.end` bytes of
-    /// `[start, end)`, each costing `payload_len + per_event_overhead`: the
-    /// event that reaches `bytes.end` is the last one read. Where
-    /// [`Self::read_range_limited`] stops before the budget is exceeded, this
-    /// stops once it is met, for a caller that wants a byte range.
+    /// `[start, end)`, each costing its payload's size plus
+    /// `per_event_overhead`: the event that reaches `bytes.end` is the last one
+    /// read. Where [`Self::read_range_limited`] stops before the budget is
+    /// exceeded, this stops once it is met, for a caller that wants a byte
+    /// range.
     ///
     /// An event that begins before `bytes.start` is not checked against its
     /// checksum: a caller reading the range piece by piece had it checked by
@@ -1470,7 +1475,7 @@ impl RedexFile {
                 materialize(entry, segment)
             });
             covered = covered
-                .saturating_add(u64::from(entry.payload_len))
+                .saturating_add(u64::from(entry.payload_size()))
                 .saturating_add(per_event_overhead);
         }
         out
@@ -2630,6 +2635,21 @@ mod tests {
     /// returns Vec::new() without taking the file lock or walking
     /// the index. Ensures the limited variant matches the
     /// unbounded variant's edge-case contract.
+    /// An inline entry costs its 8 bytes. Its `payload_len` field is payload:
+    /// here `u32::MAX`, which used to end both reads at the first event.
+    #[test]
+    fn bounded_reads_count_an_inline_payload_as_eight_bytes() {
+        let f = make_file("t/inline_cost");
+        for _ in 0..50 {
+            f.append_inline(&[0xFF; INLINE_PAYLOAD_SIZE]).unwrap();
+        }
+        // Ten events at 8 + 12 bytes each.
+        assert_eq!(f.read_range_limited(0, 50, 200, 12).len(), 10);
+        assert_eq!(f.read_range_covering(0, 50, 0..200, 12).len(), 10);
+        assert_eq!(f.read_range_covering(0, 50, 0..201, 12).len(), 11);
+        assert_eq!(f.retained_bytes(), 400);
+    }
+
     #[test]
     fn read_range_limited_empty_range_short_circuits() {
         let f = make_file("perf-5-1-empty");

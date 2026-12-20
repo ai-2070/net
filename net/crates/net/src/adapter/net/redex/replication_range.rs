@@ -21,7 +21,7 @@
 //! how a replica assembles it ([`RangePull`]). Sending, timers and applying
 //! are the runtime's.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -178,6 +178,9 @@ pub(super) enum RangeStep {
     /// Nothing to do yet.
     Wait,
     /// The reply ended with bytes missing: send [`RangePull::requests`] again.
+    /// Only said of a reply that brought some of what was asked for. Asking
+    /// again at once for what a reply did not bring could go on forever, so
+    /// that is left to the timer, which gives up in the end.
     Gap,
     /// Everything the leader sent for this window is here: call
     /// [`RangePull::take_events`].
@@ -225,6 +228,8 @@ pub(super) struct RangePull {
     /// answer shows what is still missing: the answers to the others before
     /// it may be on their way.
     last_asked: u64,
+    /// Whether any new bytes arrived since the last request.
+    progressed: bool,
     stalls: u32,
 }
 
@@ -249,6 +254,7 @@ impl RangePull {
             window_end: u64::from(RANGE_WINDOW_BYTES),
             reply_end: None,
             last_asked: 0,
+            progressed: false,
             stalls: 0,
         }
     }
@@ -267,6 +273,7 @@ impl RangePull {
             from = from.max(end);
         }
         self.last_asked = gaps.last().map_or(0, |&(offset, _)| offset);
+        self.progressed = false;
         gaps
     }
 
@@ -309,7 +316,10 @@ impl RangePull {
         }
         let had = self.contiguous.len() as u64;
         if end > had {
-            self.ahead.entry(part.offset).or_insert(part.bytes);
+            if let Entry::Vacant(slot) = self.ahead.entry(part.offset) {
+                slot.insert(part.bytes);
+                self.progressed = true;
+            }
             while let Some(first) = self.ahead.first_entry() {
                 let have = self.contiguous.len() as u64;
                 if *first.key() > have {
@@ -326,7 +336,7 @@ impl RangePull {
         }
         if have >= reply_end {
             RangeStep::WindowDone
-        } else if ends_reply {
+        } else if ends_reply && self.progressed {
             RangeStep::Gap
         } else {
             RangeStep::Wait
@@ -577,6 +587,49 @@ mod tests {
         assert_eq!(pull.accept(again[1].clone()), RangeStep::Wait);
         assert_eq!(pull.accept(again[2].clone()), RangeStep::WindowDone);
         assert!(matches!(pull.take_events(), Taken::Events(e) if e.len() == 1));
+    }
+
+    /// Inline entries hold payload where others hold a length. Millisecond
+    /// timestamps read as lengths of about 400, so the leader stopped reading
+    /// short of the gap it was asked for and the two repeated themselves.
+    #[test]
+    fn a_gap_in_a_log_of_inline_events_is_filled() {
+        let file = file_with(&[]);
+        let stamp = |i: u64| (1_766_000_000_000 + i).to_le_bytes();
+        for i in 0..2_000 {
+            file.append_inline(&stamp(i)).unwrap();
+        }
+        let mut first = true;
+        let (got, requests) = pull_all(&file, |mut parts| {
+            if std::mem::take(&mut first) {
+                assert!(parts.len() > 2);
+                parts.remove(0);
+            }
+            parts
+        });
+        assert_eq!(got.len(), 2_000);
+        assert!((0..).zip(&got).all(|(i, b)| b[..] == stamp(i)));
+        assert_eq!(requests, 3, "the window, its gap, and the end");
+    }
+
+    /// A reply without any of the bytes asked for is not answered with the
+    /// same request: the timer asks again, and in the end gives up.
+    #[test]
+    fn a_reply_that_brings_nothing_waits_for_the_timer() {
+        let file = file_with(&[vec![3u8; 50_000]]);
+        let mut pull = RangePull::new(1, 7, 0, None, Instant::now());
+        let parts = serve(&file, &request(&mut pull));
+        let last = parts.last().unwrap().clone();
+        assert_eq!(pull.accept(last.clone()), RangeStep::Gap);
+        assert_eq!(request(&mut pull).len(), 1);
+        let mut empty = parts[0].clone();
+        empty.bytes = Bytes::new();
+        empty.reply_end = empty.offset;
+        assert_eq!(pull.accept(empty), RangeStep::Wait);
+        // Nor is a part that is here already.
+        assert_eq!(pull.accept(last), RangeStep::Wait);
+        let tries = std::iter::repeat_with(|| pull.stalled()).take_while(|&again| again);
+        assert_eq!(tries.count() as u32, MAX_STALLS);
     }
 
     /// A leader is trusted to lead, not to be bug-free: nothing it sends may
