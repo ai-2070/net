@@ -619,12 +619,12 @@ impl MeshBuilder {
     }
 
     /// Set how many protected (org-admitted) calls to this node may be active
-    /// at once: 4,096 in all, 64 per caller and 512 per external organization
+    /// at once: 4,096 in all, 256 per caller and 512 per external organization
     /// by default ([`ProtectedCallLimits::q1_defaults`]).
     ///
     /// A call holds its slot until its handler returns, so a caller with N
-    /// slots is served at most N / handler time calls a second: at 64 slots
-    /// and a 100 ms handler, 640. A call over the limit is refused as
+    /// slots is served at most N / handler time calls a second: at 256 slots
+    /// and a 100 ms handler, 2,560. A call over the limit is refused as
     /// unavailable and may be retried. Invalid limits fail [`Self::build`].
     #[cfg(feature = "cortex")]
     pub fn protected_call_limits(mut self, limits: ProtectedCallLimits) -> Self {

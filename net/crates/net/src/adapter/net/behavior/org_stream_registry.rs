@@ -416,12 +416,13 @@ pub struct CallLimits {
 }
 
 impl CallLimits {
-    /// The Q1 initial defaults: 4096 / 64 / 512, 300 s default lifetime,
-    /// 3600 s maximum, 30 s verification deadline.
+    /// The production defaults: 4096 / 256 / 512, 300 s default lifetime,
+    /// 3600 s maximum, 30 s verification deadline. Q1 started the per-caller
+    /// ceiling at 64.
     pub const fn q1_defaults() -> Self {
         Self {
             max_active_node: 4096,
-            max_active_per_caller: 64,
+            max_active_per_caller: 256,
             max_active_per_org: 512,
             lifetime: LifetimePolicy::q1_defaults(),
             verification_deadline_ns: 30 * 1_000_000_000,
@@ -3049,23 +3050,23 @@ mod tests {
         let limits = CallLimits::q1_defaults();
         let h = harness_with(limits, ByteLimits::q1_defaults());
 
-        // Caller 0 alone reaches the 64-call per-caller ceiling while the
-        // node still has 4032 free slots, so the refusal names the CALLER.
-        for call in 0..64u64 {
+        // Caller 0 alone reaches the 256-call per-caller ceiling while the
+        // node still has 3840 free slots, so the refusal names the CALLER.
+        for call in 0..256u64 {
             h.registry
                 .reserve(opening(key(0, call)))
                 .unwrap_or_else(|e| panic!("caller 0 call {call}: {e:?}"));
         }
         assert_eq!(
             h.registry
-                .reserve(opening(key(0, 64)))
-                .expect_err("65th for caller 0"),
+                .reserve(opening(key(0, 256)))
+                .expect_err("257th for caller 0"),
             Denial::ActiveStreamCapacity(CapacityScope::Caller)
         );
 
-        // 63 more saturated callers bring the node to exactly 4096.
-        for caller in 1..64u64 {
-            for call in 0..64u64 {
+        // 15 more saturated callers bring the node to exactly 4096.
+        for caller in 1..16u64 {
+            for call in 0..256u64 {
                 h.registry
                     .reserve(opening(key(caller, call)))
                     .unwrap_or_else(|e| panic!("caller {caller} call {call}: {e:?}"));
@@ -3074,7 +3075,7 @@ mod tests {
         assert_eq!(h.registry.active_node(), 4096);
         assert_eq!(
             h.registry
-                .reserve(opening(key(64, 0)))
+                .reserve(opening(key(16, 0)))
                 .expect_err("4097th on the node"),
             Denial::ActiveStreamCapacity(CapacityScope::Node)
         );

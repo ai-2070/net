@@ -4518,8 +4518,8 @@ impl MeshNodeConfig {
 
     /// How many protected (org-admitted) calls may be active at once. A call
     /// holds its slot until its handler returns, so a caller with N slots is
-    /// served at most N / handler time calls a second: at the default 64 and
-    /// a 100 ms handler, 640. Validated at node construction.
+    /// served at most N / handler time calls a second: at the default 256 and
+    /// a 100 ms handler, 2,560. Validated at node construction.
     #[cfg(feature = "cortex")]
     pub fn with_protected_call_limits(mut self, limits: super::cortex::rpc::CallLimits) -> Self {
         self.protected_call_limits = limits;
