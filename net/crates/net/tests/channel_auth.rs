@@ -350,6 +350,7 @@ async fn publish_denied_by_own_cap_filter() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let result = a.mesh.publish(&publisher, Bytes::from_static(b"x")).await;
@@ -380,6 +381,7 @@ async fn unauth_channel_accepts_everyone() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -460,6 +462,7 @@ async fn subscribe_survives_a_dropped_membership_datagram() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -521,6 +524,7 @@ async fn token_gated_prefix_channel_subscribes_and_delivers() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     // The publisher is the channel's own root, so it needs a PUBLISH
@@ -823,6 +827,7 @@ async fn token_bound_queue_group_worker_receives_events() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = a
@@ -1003,6 +1008,7 @@ fn fire_and_forget(name: &ChannelName) -> ChannelPublisher {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     )
 }
@@ -1222,6 +1228,7 @@ async fn a_chain_that_published_once_is_still_gated_on_every_publish() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let publishes = || async {

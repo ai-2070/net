@@ -129,6 +129,8 @@ let report = mesh.publish(&publisher, payload).await?;
 
 Per-peer concurrency is bounded by `PublishConfig.max_inflight` (default 32) via a `Semaphore`. The default is fine for rosters up to a few hundred subscribers; larger fan-outs need tuning or a different primitive — this helper is explicitly **not** the right tool for millions-of-subscribers pub/sub.
 
+A subscriber takes 64 KiB in flight. What a publish does when that window is full depends on `PublishConfig.max_wait`. By default a reliable publish waits for the subscriber up to 5 seconds and then reports it in `PublishReport.errors`, and a fire-and-forget one reports it at once. The other subscribers get the payload meanwhile, but `publish` returns only when all are settled, so one slow subscriber slows the publisher down to its pace. One that took nothing for a whole wait is not waited for again until it takes something. `with_max_wait(Duration::ZERO)` never waits.
+
 ### Non-goals (non-negotiable)
 
 - **No multicast packet primitive.** One `publish` call = N independent unicasts, one per subscriber. There is no packet that "delivers to many peers in one socket op," no tree dissemination, no gossip.

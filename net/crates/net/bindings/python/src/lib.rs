@@ -2855,6 +2855,9 @@ mod mesh_bindings {
         ///     on_failure: 'best_effort' | 'fail_fast' | 'collect'.
         ///         Default 'best_effort'.
         ///     max_inflight: Concurrent per-peer sends. Default 32.
+        ///     max_wait_ms: How long to wait for a subscriber whose send
+        ///         window is full, before it counts as failed; 0 never
+        ///         waits. Default 5000 when reliable, 0 otherwise.
         #[pyo3(signature = (
             channel,
             payload,
@@ -2862,6 +2865,7 @@ mod mesh_bindings {
             reliability = None,
             on_failure = None,
             max_inflight = None,
+            max_wait_ms = None,
         ))]
         fn publish<'py>(
             &self,
@@ -2871,6 +2875,7 @@ mod mesh_bindings {
             reliability: Option<&str>,
             on_failure: Option<&str>,
             max_inflight: Option<u32>,
+            max_wait_ms: Option<u64>,
         ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
             let node = self.get_node()?;
             let name = InnerChannelName::new(channel).map_err(|e| {
@@ -2880,6 +2885,7 @@ mod mesh_bindings {
                 reliability: Reliability::FireAndForget,
                 on_failure: InnerOnFailure::BestEffort,
                 max_inflight: 32,
+                max_wait: max_wait_ms.map(std::time::Duration::from_millis),
             };
             if let Some(r) = reliability {
                 pub_cfg.reliability = parse_reliability_cfg(r)?;
@@ -2892,7 +2898,7 @@ mod mesh_bindings {
             }
             let publisher = ChannelPublisher::new(name, pub_cfg);
             let payload_bytes = bytes::Bytes::copy_from_slice(payload);
-            // A reliable publish waits for per-subscriber acks: GIL released
+            // A reliable publish waits for full send windows: GIL released
             // (SDK audit 2026-10-11).
             let report: InnerPublishReport = py
                 .detach(|| {
@@ -4187,6 +4193,7 @@ mod mesh_bindings {
             reliability = None,
             on_failure = None,
             max_inflight = None,
+            max_wait_ms = None,
         ))]
         fn publish<'py>(
             &self,
@@ -4196,6 +4203,7 @@ mod mesh_bindings {
             reliability: Option<&str>,
             on_failure: Option<&str>,
             max_inflight: Option<u32>,
+            max_wait_ms: Option<u64>,
         ) -> PyResult<Bound<'py, PyAny>> {
             let name = InnerChannelName::new(channel).map_err(|e| {
                 super::ChannelError::new_err(format!("channel: invalid name: {}", e))
@@ -4204,6 +4212,7 @@ mod mesh_bindings {
                 reliability: Reliability::FireAndForget,
                 on_failure: InnerOnFailure::BestEffort,
                 max_inflight: 32,
+                max_wait: max_wait_ms.map(std::time::Duration::from_millis),
             };
             if let Some(r) = reliability {
                 pub_cfg.reliability = parse_reliability_cfg(r)?;

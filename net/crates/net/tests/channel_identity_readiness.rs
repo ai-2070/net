@@ -204,6 +204,7 @@ async fn a_fresh_subscriber_with_no_advertised_capabilities_subscribes_and_recei
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let report = publisher

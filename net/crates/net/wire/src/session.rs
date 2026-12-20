@@ -2859,6 +2859,8 @@ pub struct StreamState {
     reliability: parking_lot::Mutex<Box<dyn ReliabilityMode>>,
     /// The session's `path_rto`, for a mode that replaces this one.
     path_rto: Option<Arc<AtomicU64>>,
+    /// See [`Self::set_tx_stalled`].
+    tx_stalled: AtomicBool,
     /// Inbound event queue (for poll_shard)
     inbound: SegQueue<StoredEvent>,
     /// Stream is active
@@ -3289,6 +3291,7 @@ impl StreamState {
             rx_seq: AtomicU64::new(0),
             reliability: parking_lot::Mutex::new(create_reliability_mode(reliable, max_pending)),
             path_rto: None,
+            tx_stalled: AtomicBool::new(false),
             inbound: SegQueue::new(),
             active: AtomicBool::new(true),
             last_activity: AtomicU64::new(current_timestamp()),
@@ -3733,6 +3736,20 @@ impl StreamState {
         self.tx_window
     }
 
+    /// Note that a sender waited for this stream's full window in vain, so
+    /// that the next one need not. Holds until the receiver takes something.
+    #[inline]
+    pub fn set_tx_stalled(&self) {
+        self.tx_stalled.store(true, Ordering::Release);
+    }
+
+    /// Whether a sender waited in vain ([`Self::set_tx_stalled`]) and the
+    /// receiver has taken nothing since.
+    #[inline]
+    pub fn tx_stalled(&self) -> bool {
+        self.tx_stalled.load(Ordering::Acquire)
+    }
+
     /// Current remaining send credit in bytes. Approaches `0` as the
     /// sender pushes packets without a corresponding receiver grant;
     /// the next acquire at `0` returns Backpressure.
@@ -4084,6 +4101,9 @@ impl StreamState {
                 Err(current) => prev = current,
             }
         };
+        if self.tx_stalled() {
+            self.tx_stalled.store(false, Ordering::Release);
+        }
         // Order matters, and so does width. `overdraft` and the
         // consumed watermarks are `u64`; only the application-credit
         // *representation* (`tx_credit_remaining`) is `u32`. So the

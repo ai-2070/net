@@ -293,6 +293,7 @@ async fn wire_publish_summary_reaches_subscriber_on_remote_node() {
             reliability: Reliability::FireAndForget,
             on_failure: OnFailure::BestEffort,
             max_inflight: 16,
+            ..PublishConfig::default()
         },
     );
     let test_payload = postcard::to_allocvec(&SummaryAnnouncement {

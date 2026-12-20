@@ -1440,6 +1440,9 @@ impl Mesh {
     /// `config.on_failure` controls whether per-peer errors
     /// short-circuit the fan-out. Returns a [`PublishReport`]
     /// describing per-peer outcomes.
+    ///
+    /// A reliable publish waits for a subscriber whose send window is full,
+    /// up to `config.max_wait`, 5 seconds by default.
     pub async fn publish(
         &self,
         channel: &ChannelName,
