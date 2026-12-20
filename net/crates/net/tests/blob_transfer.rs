@@ -339,3 +339,88 @@ async fn the_holder_is_done_when_the_requester_is() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
+
+/// A UDP link that delivers every datagram `delay` after it was sent, in
+/// order. Returns where the one end finds `a`, and where the other finds `b`.
+async fn slow_link(a: SocketAddr, b: SocketAddr, delay: Duration) -> (SocketAddr, SocketAddr) {
+    use tokio::net::UdpSocket;
+    // Room for a whole window at once, or the link loses some of it.
+    let bind = || async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let buffer = socket2::SockRef::from(&socket);
+        buffer.set_recv_buffer_size(SOCKET_BUF).unwrap();
+        Arc::new(socket)
+    };
+    let (faces_a, faces_b) = (bind().await, bind().await);
+    let addrs = (faces_b.local_addr().unwrap(), faces_a.local_addr().unwrap());
+    for (from, to, dest) in [(faces_a.clone(), faces_b.clone(), b), (faces_b, faces_a, a)] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                // On Windows an earlier send to a closed port fails here.
+                if let Ok((n, _)) = from.recv_from(&mut buf).await {
+                    let due = tokio::time::Instant::now() + delay;
+                    if tx.send((due, buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((due, datagram)) = rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                let _ = to.send_to(&datagram, dest).await;
+            }
+        });
+    }
+    addrs
+}
+
+/// The holder keeps the transfer's whole window in flight, not the 64 KiB a
+/// stream gets by default: the request, arriving on the transfer's stream,
+/// opened it with that before the holder asked for more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_fetch_fills_its_window_on_a_slow_link() {
+    const ONE_WAY: Duration = Duration::from_millis(10);
+    let node_a = build_node().await;
+    let node_b = build_node().await;
+    let (a_seen_by_b, _) = slow_link(node_a.local_addr(), node_b.local_addr(), ONE_WAY).await;
+    let (a_id, b_id) = (node_a.node_id(), node_b.node_id());
+    let accept = {
+        let node_a = node_a.clone();
+        tokio::spawn(async move { node_a.accept(b_id).await })
+    };
+    node_b
+        .connect(a_seen_by_b, node_a.public_key(), a_id)
+        .await
+        .expect("connect");
+    accept.await.unwrap().expect("accept");
+    node_a.start();
+    node_b.start();
+
+    let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
+    node_a.serve_blob_transfer(adapter_a.clone());
+    node_b.serve_blob_transfer(Arc::new(MeshBlobAdapter::new("b", Arc::new(Redex::new()))));
+    let fetch = async |bytes: Vec<u8>| {
+        let (hash, blob_ref) = small_ref(&bytes);
+        adapter_a.store(&blob_ref, &bytes).await.expect("A store");
+        let started = std::time::Instant::now();
+        let got = node_b.transfer_fetch_chunk(a_id, hash).await;
+        assert_eq!(got.expect("fetch").as_ref(), bytes.as_slice());
+        started.elapsed()
+    };
+
+    // What a round trip takes here, timers included.
+    let mut round_trip = Duration::MAX;
+    for n in 0..5 {
+        round_trip = round_trip.min(fetch(vec![n; 100]).await);
+    }
+    let elapsed = fetch(payload(1024 * 1024)).await;
+    // 17 windows of 64 KiB, or 5 of 256.
+    let round_trips = elapsed.as_secs_f64() / round_trip.as_secs_f64();
+    assert!(
+        round_trips < 11.0,
+        "{round_trips:.1} round trips of {round_trip:?}"
+    );
+}

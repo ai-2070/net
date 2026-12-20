@@ -3816,7 +3816,10 @@ pub struct MeshNodeConfig {
     pub handshake_timeout: Duration,
     /// Handshake retries
     pub handshake_retries: usize,
-    /// Socket buffer config
+    /// Socket buffer config. The default receive buffer is 4 MiB, or what
+    /// the system allows: on Linux that is `net.core.rmem_max`, often about
+    /// 200 KiB, and raising it lets more bulk transfers run at once without
+    /// losing packets.
     pub socket_buffers: SocketBufferConfig,
     /// Max queue depth per stream for the fair scheduler.
     pub max_queue_depth: usize,
@@ -4390,7 +4393,7 @@ impl MeshNodeConfig {
             rtc: None,
             handshake_timeout: Duration::from_secs(5),
             handshake_retries: 3,
-            socket_buffers: SocketBufferConfig::for_testing(),
+            socket_buffers: SocketBufferConfig::for_mesh(),
             max_queue_depth: 1024,
             fair_quantum: 16,
             stream_idle_timeout: Duration::from_secs(300),
@@ -35432,6 +35435,7 @@ impl MeshNode {
                 &parsed,
                 (decrypted.len() + PACKET_WIRE_OVERHEAD) as u64,
                 Self::charges_inbound_bytes(parsed.header.subprotocol_id),
+                Self::window_for_new_stream(&parsed, &decrypted),
                 session,
                 ctx,
             ) {
@@ -36798,7 +36802,15 @@ impl MeshNode {
         // sequence, carried to reassembly instead of re-read there.
         let mut accepted: Option<StreamLifetime> = released;
         if released.is_none() && parsed.header.subprotocol_id == 0 {
-            match Self::account_inbound_stream_packet(&parsed, payload_bytes, true, session, ctx) {
+            let window = super::DEFAULT_STREAM_WINDOW_BYTES;
+            match Self::account_inbound_stream_packet(
+                &parsed,
+                payload_bytes,
+                true,
+                window,
+                session,
+                ctx,
+            ) {
                 // Same ordering rule as the control-plane site above.
                 InboundDisposition::Deliver(lifetime)
                     if session.holds_in_order(parsed.header.stream_id) =>
@@ -37287,10 +37299,13 @@ impl MeshNode {
     /// whereupon the next grant refunds credit for bytes a *different*
     /// producer on that stream still has in flight. See
     /// [`Self::charges_inbound_bytes`].
+    ///
+    /// `window` is what the stream gets if this packet creates it.
     fn account_inbound_stream_packet(
         parsed: &ParsedPacket,
         payload_bytes: u64,
         charge_bytes: bool,
+        window: u32,
         session: &NetSession,
         ctx: &DispatchCtx,
     ) -> InboundDisposition {
@@ -37359,10 +37374,11 @@ impl MeshNode {
                 return InboundDisposition::Drop;
             }
             session.enforce_stream_cap(ctx.max_streams);
-            let stream = session.get_or_create_stream_for_packet(
+            let stream = session.get_or_create_stream_for_packet_with_window(
                 stream_id,
                 ctx.default_reliable || reliable_pkt,
                 stated_boundary,
+                window,
             );
             // **FIFO within a reliable stream.** Room to hold an
             // out-of-order arrival is reserved BEFORE the sequence is
@@ -37589,6 +37605,25 @@ impl MeshNode {
         }
         let _ = subprotocol_id;
         false
+    }
+
+    /// The window for a stream that the arriving packet creates: the
+    /// default, unless the packet requests a blob transfer, which says.
+    /// [`MeshNode::open_stream`] comes too late to ask for another.
+    fn window_for_new_stream(parsed: &ParsedPacket, decrypted: &Bytes) -> u32 {
+        #[cfg(feature = "dataforts")]
+        if parsed.header.subprotocol_id == super::dataforts::blob::SUBPROTOCOL_BLOB_TRANSFER {
+            use super::dataforts::blob::transfer::TransferControl;
+            let events = EventFrame::read_events(decrypted.clone(), parsed.header.event_count);
+            let request = events
+                .first()
+                .map(|e| TransferControl::decode_with_window(e));
+            if let Some(Ok((_, window))) = request {
+                return window;
+            }
+        }
+        let _ = (parsed, decrypted);
+        super::DEFAULT_STREAM_WINDOW_BYTES
     }
 
     /// Does a frame carrying `subprotocol_id` have its **bytes**
@@ -54284,7 +54319,9 @@ impl MeshNode {
         holder: u64,
         hash: [u8; 32],
     ) -> Result<bytes::Bytes, super::dataforts::blob::BlobError> {
-        use super::dataforts::blob::transfer::{next_transfer_stream_id_to, TransferControl};
+        use super::dataforts::blob::transfer::{
+            next_transfer_stream_id_to, transfer_window, TransferControl,
+        };
         use super::dataforts::blob::BlobError;
 
         let engine = self.blob_transfer_engine.read().clone().ok_or_else(|| {
@@ -54322,15 +54359,24 @@ impl MeshNode {
         // otherwise the receive stream (auto-created on first packet, or
         // by the control send below) defaults to fire-and-forget and
         // never asks for a retransmit. Receiver-only, so no scheduled
-        // flag / fairness weight is needed.
+        // flag / fairness weight is needed. The window is the holder's:
+        // it is also the room for what arrives behind a lost packet.
+        let window = transfer_window(self.socket.recv_buffer_size(), engine.pending_count());
         let _ = self.open_stream(
             holder,
             stream_id,
-            StreamConfig::new().with_reliability(super::Reliability::Reliable),
+            StreamConfig::new()
+                .with_reliability(super::Reliability::Reliable)
+                .with_window_bytes(window),
         );
 
         if let Err(e) = self
-            .send_transfer_control(holder, stream_id, &TransferControl::Request { hash })
+            .send_transfer_control(
+                holder,
+                stream_id,
+                &TransferControl::Request { hash },
+                window,
+            )
             .await
         {
             engine.cancel_pending(stream_id);
@@ -54450,6 +54496,7 @@ impl MeshNode {
         peer: u64,
         stream_id: u64,
         control: &super::dataforts::blob::transfer::TransferControl,
+        window: u32,
     ) -> Result<(), super::AdapterError> {
         let (dest_addr, session) = match self.peers.get(&peer) {
             Some(p) => (p.value().addr(), p.value().session.clone()),
@@ -54459,7 +54506,7 @@ impl MeshNode {
                 )))
             }
         };
-        let bytes = bytes::Bytes::from(postcard::to_allocvec(control).map_err(|e| {
+        let bytes = bytes::Bytes::from(control.encode_with_window(window).map_err(|e| {
             super::AdapterError::Connection(format!("transfer control: encode failed: {e}"))
         })?);
         let pool = session.thread_local_pool();

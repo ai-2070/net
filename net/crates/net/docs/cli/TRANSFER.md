@@ -248,6 +248,11 @@ fetch concurrency keeps the transport saturated regardless of how the
 bytes are partitioned. The `recv-dir` summary reports
 `throughput_mib_s` for the run.
 
+On Linux the receiving node's socket buffer is limited by
+`net.core.rmem_max`, often to about 200 KiB. Many transfers at once on a fast
+link overrun it, and what is lost is sent again. Raise the limit to 4 MiB
+(`sysctl -w net.core.rmem_max=4194304`), which is what a node asks for.
+
 ### Memory use
 
 `send-blob` and `recv-blob` **stream to and from disk** — they never hold
