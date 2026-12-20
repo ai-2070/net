@@ -85,6 +85,21 @@ use super::protocol::{MeshDbFrame, MeshDbFrameError, MeshDbRequest, MeshDbRespon
 /// loop.
 pub const MESHDB_RESPONSE_INBOX_CAPACITY: usize = 64;
 
+/// Announced by a node that takes MeshDB frames on a reliable stream and
+/// paces results by [`MeshDbRequest::Grant`]. Towards a peer without it,
+/// frames go as datagrams, as before: a lost one ends the call, and a
+/// caller that reads slowly can be sent more than it holds.
+pub const MESHDB_STREAM_TAG: &str = "net.meshdb.stream@1";
+
+/// How many result batches a server sends to a caller that grants
+/// credit before it waits for more: what the caller's inbox holds, less
+/// one for the `End` behind the final batch.
+pub const MESHDB_RESULT_CREDIT: u32 = MESHDB_RESPONSE_INBOX_CAPACITY as u32 - 1;
+
+/// How long a server waits for a caller to read a batch before it ends
+/// the call.
+const MESHDB_CREDIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Bound for the per-call mpsc that buffers outbound response
 /// frames on the server side. Pre-encoded byte vectors;
 /// over-capacity bumps a drop counter rather than blocking the
@@ -257,6 +272,12 @@ pub trait MeshDbWireSender: Send + Sync {
         Err(TransportError::Other(
             "this sender cannot ship pre-encoded frames".to_string(),
         ))
+    }
+
+    /// Whether `peer` takes MeshDB frames on a reliable stream and grants
+    /// credit for results ([`MESHDB_STREAM_TAG`]). Default: no.
+    fn takes_streams(&self, _peer: u64) -> bool {
+        false
     }
 }
 
@@ -558,6 +579,10 @@ impl MeshDbTransport for MeshDbWireTransport {
         // `MeshDbResponse` → `Result<ResultRow, MeshError>` and
         // un-registers the caller on terminal frame or drop.
         let inflight = self.inflight.clone();
+        let granter = self.sender.takes_streams(node).then(|| Granter {
+            sender: self.sender.clone(),
+            read: 0,
+        });
         let stream = ResponseStreamGuard {
             inner: ReceiverStream::new(rx),
             call_id,
@@ -565,6 +590,7 @@ impl MeshDbTransport for MeshDbWireTransport {
             inflight,
             overflowed,
             terminated: false,
+            granter,
         };
         Ok(Box::pin(stream))
     }
@@ -574,7 +600,7 @@ fn request_call_id(r: &MeshDbRequest) -> u64 {
     match r {
         MeshDbRequest::Execute { call_id, .. } => *call_id,
         MeshDbRequest::Resume { call_id, .. } => *call_id,
-        MeshDbRequest::Cancel { call_id } => *call_id,
+        MeshDbRequest::Cancel { call_id } | MeshDbRequest::Grant { call_id, .. } => *call_id,
     }
 }
 
@@ -593,6 +619,37 @@ struct ResponseStreamGuard {
     /// See `InflightCaller::overflowed`.
     overflowed: Arc<std::sync::atomic::AtomicBool>,
     terminated: bool,
+    /// Grants the server credit for what was read, if it takes it.
+    granter: Option<Granter>,
+}
+
+/// The batches a caller has read and not granted yet
+/// ([`MeshDbRequest::Grant`]).
+struct Granter {
+    sender: Arc<dyn MeshDbWireSender>,
+    read: u32,
+}
+
+impl Granter {
+    /// One batch was read. Grants half the credit at a time, so the
+    /// server has the other half to go on with meanwhile.
+    fn read_one(&mut self, node: u64, call_id: u64) {
+        self.read += 1;
+        if self.read < MESHDB_RESULT_CREDIT / 2 {
+            return;
+        }
+        let batches = std::mem::take(&mut self.read);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        runtime.spawn(async move {
+            let grant = MeshDbFrame::Request(MeshDbRequest::Grant { call_id, batches });
+            if let Err(e) = sender.send_frame(node, grant).await {
+                tracing::debug!(error = %e, call_id, "meshdb: a grant was not sent");
+            }
+        });
+    }
 }
 
 impl Drop for ResponseStreamGuard {
@@ -626,6 +683,12 @@ impl Stream for ResponseStreamGuard {
                 {
                     if *node == 0 {
                         *node = self.node;
+                    }
+                }
+                if let MeshDbResponse::Batch { batch, .. } = &resp {
+                    let (node, call_id) = (self.node, self.call_id);
+                    if let (false, Some(granter)) = (batch.r#final, self.granter.as_mut()) {
+                        granter.read_one(node, call_id);
                     }
                 }
                 if matches!(
@@ -768,6 +831,9 @@ struct ServerCallHandle {
     /// per-call task observes this between row sends and exits
     /// early via the standard `QueryCancelled` path.
     cancel: Arc<Notify>,
+    /// Batches the caller has room for, if it grants credit
+    /// ([`MeshDbRequest::Grant`]).
+    credit: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl MeshDbServer {
@@ -892,19 +958,27 @@ impl MeshDbServer {
                 }
 
                 let cancel = Arc::new(Notify::new());
+                let credit = sender
+                    .takes_streams(peer)
+                    .then(|| Arc::new(tokio::sync::Semaphore::new(MESHDB_RESULT_CREDIT as usize)));
                 self.inflight.write().insert(
                     (peer, call_id),
                     ServerCallHandle {
                         cancel: cancel.clone(),
+                        credit: credit.clone(),
                     },
                 );
                 let executor = self.executor.clone();
                 let inflight = self.inflight.clone();
+                let call = ServerCall {
+                    peer,
+                    call_id,
+                    sender,
+                    cancel,
+                    credit,
+                };
                 tokio::spawn(async move {
-                    run_server_call(
-                        peer, call_id, plan, options, executor, sender, cancel, inflight,
-                    )
-                    .await;
+                    run_server_call(call, plan, options, executor, inflight).await;
                 });
             }
             MeshDbRequest::Cancel { call_id } => {
@@ -925,6 +999,18 @@ impl MeshDbServer {
                     }
                     // Cap reached: drop. The late `Execute` runs
                     // normally; degraded but bounded.
+                }
+            }
+            MeshDbRequest::Grant { call_id, batches } => {
+                // Never more than the inbox holds: a caller cannot buy
+                // itself a larger window than its own.
+                let guard = self.inflight.read();
+                if let Some(credit) = guard
+                    .get(&(peer, call_id))
+                    .and_then(|handle| handle.credit.as_ref())
+                {
+                    let room = MESHDB_RESULT_CREDIT as usize - credit.available_permits();
+                    credit.add_permits((batches as usize).min(room));
                 }
             }
             MeshDbRequest::Resume { call_id, .. } => {
@@ -955,23 +1041,84 @@ impl MeshDbServer {
     }
 }
 
+/// What one server-side call needs to answer its caller.
+struct ServerCall {
+    peer: u64,
+    call_id: u64,
+    sender: Arc<dyn MeshDbWireSender>,
+    /// See `ServerCallHandle`.
+    cancel: Arc<Notify>,
+    credit: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl ServerCall {
+    async fn send(&self, response: MeshDbResponse) -> Result<(), TransportError> {
+        self.sender
+            .send_frame(self.peer, MeshDbFrame::Response(response))
+            .await
+    }
+
+    /// End the call with `error`, best effort.
+    async fn fail(&self, error: MeshError) {
+        let call_id = self.call_id;
+        let _ = self.send(MeshDbResponse::Error { call_id, error }).await;
+    }
+
+    /// Send one batch, once the caller has room for it. `false` when the
+    /// call is over: cancelled, or the batch could not be sent, or the
+    /// caller read nothing for [`MESHDB_CREDIT_WAIT`]. Every one of those
+    /// has sent the caller its terminal already, if it could.
+    async fn send_batch(&self, batch: ResultBatch) -> bool {
+        if let Some(credit) = &self.credit {
+            let waited = tokio::select! {
+                biased;
+                _ = self.cancel.notified() => Err(MeshError::QueryCancelled),
+                permit = tokio::time::timeout(MESHDB_CREDIT_WAIT, credit.acquire()) => match permit {
+                    Ok(Ok(permit)) => {
+                        permit.forget();
+                        Ok(())
+                    }
+                    _ => Err(MeshError::ExecutorError {
+                        node: 0,
+                        detail: format!(
+                            "the caller read no result batch for {}s",
+                            MESHDB_CREDIT_WAIT.as_secs()
+                        ),
+                    }),
+                },
+            };
+            if let Err(error) = waited {
+                self.fail(error).await;
+                return false;
+            }
+        }
+        let call_id = self.call_id;
+        // MDB-02: a data frame that cannot be sent ends the call with an
+        // `Error` terminal (best effort) instead of returning silently and
+        // leaving the caller waiting for a terminal that never comes.
+        if let Err(e) = self.send(MeshDbResponse::Batch { call_id, batch }).await {
+            self.fail(MeshError::ExecutorError {
+                // node 0: the caller names the responding peer.
+                node: 0,
+                detail: format!("result batch could not be sent: {e}"),
+            })
+            .await;
+            return false;
+        }
+        true
+    }
+}
+
 /// Drive one server-side query call to completion. Drains the
 /// executor's row stream into `MESHDB_SERVER_BATCH_ROWS`-sized
 /// batches and ships them as `MeshDbResponse::Batch` frames;
 /// terminates with `End` on clean drain, `Error` on executor
 /// failure or `Cancel` notification.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one per-call task's whole state, moved in once"
-)]
 async fn run_server_call(
-    peer: u64,
-    call_id: u64,
+    call: ServerCall,
     plan: super::planner::ExecutionPlan,
     options: super::executor::ExecuteOptions,
     executor: Arc<dyn MeshQueryExecutor>,
-    sender: Arc<dyn MeshDbWireSender>,
-    cancel: Arc<Notify>,
     inflight: Arc<RwLock<HashMap<(u64, u64), ServerCallHandle>>>,
 ) {
     // Always unregister on exit — Drop guard avoids leaking the
@@ -987,8 +1134,8 @@ async fn run_server_call(
         }
     }
     let _guard = InflightGuard {
-        peer,
-        call_id,
+        peer: call.peer,
+        call_id: call.call_id,
         inflight,
     };
 
@@ -998,15 +1145,7 @@ async fn run_server_call(
     let running = match executor.execute_with(plan, options).await {
         Ok(r) => r,
         Err(err) => {
-            let _ = sender
-                .send_frame(
-                    peer,
-                    MeshDbFrame::Response(MeshDbResponse::Error {
-                        call_id,
-                        error: err,
-                    }),
-                )
-                .await;
+            call.fail(err).await;
             return;
         }
     };
@@ -1015,55 +1154,13 @@ async fn run_server_call(
     let mut batch: Vec<super::query::ResultRow> = Vec::with_capacity(MESHDB_SERVER_BATCH_ROWS);
     let mut batch_bytes = BATCH_FRAME_OVERHEAD;
 
-    // MDB-02: a data frame that cannot be sent ends the call with an
-    // `Error` terminal (best effort) instead of returning silently and
-    // leaving the caller waiting for a terminal that never comes.
-    async fn send_batch_or_terminate(
-        sender: &dyn MeshDbWireSender,
-        peer: u64,
-        call_id: u64,
-        batch: ResultBatch,
-    ) -> bool {
-        let sent = sender
-            .send_frame(
-                peer,
-                MeshDbFrame::Response(MeshDbResponse::Batch { call_id, batch }),
-            )
-            .await;
-        if let Err(e) = sent {
-            let _ = sender
-                .send_frame(
-                    peer,
-                    MeshDbFrame::Response(MeshDbResponse::Error {
-                        call_id,
-                        // node 0: the caller names the responding peer.
-                        error: MeshError::ExecutorError {
-                            node: 0,
-                            detail: format!("result batch could not be sent: {e}"),
-                        },
-                    }),
-                )
-                .await;
-            return false;
-        }
-        true
-    }
-
     // Race the cancel notify against the next row.
     loop {
         tokio::select! {
             biased;
-            _ = cancel.notified() => {
+            _ = call.cancel.notified() => {
                 handle.cancel();
-                let _ = sender
-                    .send_frame(
-                        peer,
-                        MeshDbFrame::Response(MeshDbResponse::Error {
-                            call_id,
-                            error: MeshError::QueryCancelled,
-                        }),
-                    )
-                    .await;
+                call.fail(MeshError::QueryCancelled).await;
                 return;
             }
             item = stream.next() => {
@@ -1075,22 +1172,15 @@ async fn run_server_call(
                         // must drop.
                         if row_bytes > MESHDB_MAX_FRAME_BYTES - BATCH_FRAME_OVERHEAD {
                             handle.cancel();
-                            let _ = sender
-                                .send_frame(
-                                    peer,
-                                    MeshDbFrame::Response(MeshDbResponse::Error {
-                                        call_id,
-                                        error: MeshError::ExecutorError {
-                                            node: 0,
-                                            detail: format!(
-                                                "result row of {row_bytes} encoded bytes \
-                                                 exceeds the {MESHDB_MAX_FRAME_BYTES}-byte \
-                                                 response frame limit"
-                                            ),
-                                        },
-                                    }),
-                                )
-                                .await;
+                            call.fail(MeshError::ExecutorError {
+                                node: 0,
+                                detail: format!(
+                                    "result row of {row_bytes} encoded bytes \
+                                     exceeds the {MESHDB_MAX_FRAME_BYTES}-byte \
+                                     response frame limit"
+                                ),
+                            })
+                            .await;
                             return;
                         }
                         // Flush first if this row would push the frame
@@ -1098,9 +1188,8 @@ async fn run_server_call(
                         if !batch.is_empty() && batch_bytes + row_bytes > MESHDB_MAX_FRAME_BYTES {
                             let chunk = std::mem::take(&mut batch);
                             batch_bytes = BATCH_FRAME_OVERHEAD;
-                            if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::chunk(chunk))
-                                .await
-                            {
+                            if !call.send_batch(ResultBatch::chunk(chunk)).await {
+                                handle.cancel();
                                 return;
                             }
                         }
@@ -1109,20 +1198,14 @@ async fn run_server_call(
                         if batch.len() >= MESHDB_SERVER_BATCH_ROWS {
                             let chunk = std::mem::take(&mut batch);
                             batch_bytes = BATCH_FRAME_OVERHEAD;
-                            if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::chunk(chunk))
-                                .await
-                            {
+                            if !call.send_batch(ResultBatch::chunk(chunk)).await {
+                                handle.cancel();
                                 return;
                             }
                         }
                     }
                     Some(Err(err)) => {
-                        let _ = sender
-                            .send_frame(
-                                peer,
-                                MeshDbFrame::Response(MeshDbResponse::Error { call_id, error: err }),
-                            )
-                            .await;
+                        call.fail(err).await;
                         return;
                     }
                     None => break,
@@ -1142,15 +1225,14 @@ async fn run_server_call(
     // present at the end of a complete stream, a missing terminal frame
     // unambiguously means truncation (`translate_responses` surfaces it
     // as a protocol error rather than masking the lost rows).
-    if !send_batch_or_terminate(&*sender, peer, call_id, ResultBatch::last(batch)).await {
+    if !call.send_batch(ResultBatch::last(batch)).await {
         return;
     }
     // Redundant terminal kept for wire-uniformity with consumers that
     // key on `End`; the receiver returns on the `final = true` batch
     // above, so a lost `End` no longer changes the outcome.
-    let _ = sender
-        .send_frame(peer, MeshDbFrame::Response(MeshDbResponse::End { call_id }))
-        .await;
+    let call_id = call.call_id;
+    let _ = call.send(MeshDbResponse::End { call_id }).await;
 }
 
 // =============================================================================
@@ -1168,15 +1250,87 @@ async fn run_server_call(
 /// would leak both forever.
 pub struct MeshNodeMeshDbSender {
     mesh: Weak<crate::adapter::net::MeshNode>,
+    /// The reliable stream to each peer that takes one
+    /// ([`MESHDB_STREAM_TAG`]). Frames of every call to the peer share
+    /// it; those of one call are sent one after another, so they stay
+    /// in order.
+    lanes: DashMap<u64, crate::adapter::net::stream_handle::Stream>,
+    /// Whether a peer takes one, and since when that is known.
+    takes: DashMap<u64, (bool, std::time::Instant)>,
 }
+
+/// How long [`MeshNodeMeshDbSender`] trusts what a peer's announcement
+/// said: an announcement can come after the first query.
+const TAKES_STREAMS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a frame may wait for room on a lane before its call fails.
+const LANE_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl MeshNodeMeshDbSender {
     /// Construct from a strong reference; the sender holds Weak.
     pub fn new(mesh: &Arc<crate::adapter::net::MeshNode>) -> Self {
         Self {
             mesh: Arc::downgrade(mesh),
+            lanes: DashMap::new(),
+            takes: DashMap::new(),
         }
     }
+
+    /// Send `bytes` on the reliable stream to `peer`, opening it if there
+    /// is none, and again once if it ended (the session was replaced, or
+    /// it was closed for being idle).
+    async fn send_on_lane(
+        &self,
+        mesh: &Arc<crate::adapter::net::MeshNode>,
+        peer: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        use crate::adapter::net::stream::StreamError;
+        let events = [bytes::Bytes::from(bytes)];
+        let give_up = tokio::time::Instant::now() + LANE_SEND_WAIT;
+        let mut reopened = false;
+        loop {
+            let lane = match self.lanes.get(&peer).map(|lane| lane.clone()) {
+                Some(lane) => lane,
+                None => {
+                    let lane = open_lane(mesh, peer)?;
+                    self.lanes.insert(peer, lane.clone());
+                    lane
+                }
+            };
+            match mesh.send_with_retry(&lane, &events, 8).await {
+                Ok(()) => return Ok(()),
+                Err(StreamError::Backpressure) if tokio::time::Instant::now() < give_up => {}
+                Err(e) if reopened || matches!(e, StreamError::Backpressure) => {
+                    return Err(TransportError::Other(format!("meshdb stream: {e}")));
+                }
+                Err(_) => {
+                    self.lanes
+                        .remove_if(&peer, |_, open| open.stream_id() == lane.stream_id());
+                    reopened = true;
+                }
+            }
+        }
+    }
+}
+
+/// Open a reliable stream for MeshDB frames to `peer`, with an id nothing
+/// in the session has used: the id of one whose peer stopped answering
+/// stays refused.
+fn open_lane(
+    mesh: &Arc<crate::adapter::net::MeshNode>,
+    peer: u64,
+) -> Result<crate::adapter::net::stream_handle::Stream, TransportError> {
+    use crate::adapter::net::{Reliability, StreamConfig};
+    let mut nonce = [0; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| TransportError::Other(format!("no random bytes: {e}")))?;
+    let nonce = u64::from_le_bytes(nonce) >> 16;
+    let protocol = super::protocol::SUBPROTOCOL_MESHDB;
+    let mut config = StreamConfig::new().with_reliability(Reliability::Reliable);
+    config.subprotocol_id = protocol;
+    mesh.open_stream(peer, u64::from(protocol) << 48 | nonce, config)
+        .map_err(|e| TransportError::Other(format!("meshdb stream: {e}")))
 }
 
 #[async_trait]
@@ -1188,6 +1342,23 @@ impl MeshDbWireSender for MeshNodeMeshDbSender {
         self.send_encoded(target_node, bytes).await
     }
 
+    fn takes_streams(&self, peer: u64) -> bool {
+        if let Some(known) = self.takes.get(&peer) {
+            if known.1.elapsed() < TAKES_STREAMS_TTL {
+                return known.0;
+            }
+        }
+        let Some(mesh) = self.mesh.upgrade() else {
+            return false;
+        };
+        let takes = mesh
+            .peer_capability_tags(peer)
+            .iter()
+            .any(|tag| tag == MESHDB_STREAM_TAG);
+        self.takes.insert(peer, (takes, std::time::Instant::now()));
+        takes
+    }
+
     async fn send_encoded(&self, target_node: u64, bytes: Vec<u8>) -> Result<(), TransportError> {
         let mesh = self
             .mesh
@@ -1195,6 +1366,9 @@ impl MeshDbWireSender for MeshNodeMeshDbSender {
             .ok_or_else(|| TransportError::Other("mesh node dropped".into()))?;
         if mesh.peer_addr(target_node).is_none() {
             return Err(TransportError::NoRoute(target_node));
+        }
+        if self.takes_streams(target_node) {
+            return self.send_on_lane(&mesh, target_node, bytes).await;
         }
         // Node-keyed. The target is already a node id; resolving it to
         // an address and back would reach only peers this node holds a
@@ -1314,6 +1488,184 @@ mod tests {
                 .map_err(|e| TransportError::Other(e.to_string()))?;
             Ok(())
         }
+    }
+
+    /// A [`SenderTo`] to a peer that takes streams and grants credit, which
+    /// counts the result batches it sends.
+    struct StreamSenderTo {
+        inner: SenderTo,
+        batches: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MeshDbWireSender for StreamSenderTo {
+        async fn send_frame(
+            &self,
+            target_node: u64,
+            frame: MeshDbFrame,
+        ) -> Result<(), TransportError> {
+            if matches!(frame, MeshDbFrame::Response(MeshDbResponse::Batch { .. })) {
+                self.batches
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.send_frame(target_node, frame).await
+        }
+
+        fn takes_streams(&self, _peer: u64) -> bool {
+            true
+        }
+    }
+
+    /// Issue 73: a caller that grants credit is sent no more than its inbox
+    /// holds, however slowly it reads, and gets every row once it does.
+    /// Without credit the server sent the whole result at once, and the
+    /// call failed past 64 batches unless the caller kept up.
+    #[tokio::test]
+    async fn a_slow_reader_gets_a_large_result_whole() {
+        const ROWS: u64 = 10_000;
+        let wire = Arc::new(InMemoryWire::default());
+        let (node_a, node_b) = (0xA, 0xB);
+        let sender = |local_node| {
+            Arc::new(StreamSenderTo {
+                inner: SenderTo {
+                    wire: wire.clone(),
+                    local_node,
+                },
+                batches: Default::default(),
+            })
+        };
+        let dispatcher_a = Arc::new(MeshDbWireDispatcher::new(sender(node_a)));
+        wire.register(node_a, dispatcher_a.clone());
+        let reader_b = Arc::new(InMemoryChainReader::default());
+        for seq in 0..ROWS {
+            reader_b.append(0xCAFE, SeqNum(seq), seq.to_le_bytes().to_vec());
+        }
+        let executor_b: Arc<dyn MeshQueryExecutor> =
+            Arc::new(LocalMeshQueryExecutor::new(reader_b));
+        let server_b = MeshDbServer::new(executor_b, MeshDbAccessPolicy::AllPeersMayReadEveryChain);
+        let sender_b = sender(node_b);
+        let dispatcher_b = Arc::new(MeshDbWireDispatcher::new(sender_b.clone()));
+        dispatcher_b.set_server(Some(server_b.clone()));
+        wire.register(node_b, dispatcher_b);
+
+        let fed_a =
+            crate::adapter::net::behavior::meshdb::federated::FederatedMeshQueryExecutor::new(
+                dispatcher_a.transport(),
+            );
+        let plan = atomic_plan(OperatorPlan::BetweenRead {
+            origin: 0xCAFE,
+            start: SeqNum(0),
+            end: SeqNum(ROWS),
+        });
+        let running = fed_a.execute(plan).await.expect("execute");
+        let sent = || sender_b.batches.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(sent(), MESHDB_RESULT_CREDIT as usize, "the server waits");
+
+        use futures::StreamExt;
+        let mut stream = running.rows;
+        let mut seen = 0;
+        while let Some(item) = stream.next().await {
+            assert_eq!(item.expect("row").seq, SeqNum(seen));
+            seen += 1;
+        }
+        assert_eq!(seen, ROWS);
+        assert_eq!(server_b.inflight_calls(), 0);
+    }
+
+    /// Issue 73, over real nodes: a large result reaches a caller that reads
+    /// slowly, on a link that loses one packet in 50. Each lost datagram used
+    /// to take its batch's rows with it, and a result over 64 batches failed
+    /// unless the caller kept up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_result_crosses_a_lossy_link_to_a_slow_reader() {
+        use crate::adapter::net::behavior::capability::CapabilitySet;
+        use crate::adapter::net::{
+            EntityKeypair, MeshNode, MeshNodeConfig, StreamDeliverHook, StreamDeliverVerdict,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const ROWS: u64 = 20_000;
+        let node = || async {
+            let config = MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32])
+                .with_heartbeat_interval(std::time::Duration::from_millis(100))
+                .with_session_timeout(std::time::Duration::from_secs(10));
+            Arc::new(
+                MeshNode::new(EntityKeypair::generate(), config)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let (a, b) = (node().await, node().await);
+        let (accepted, connected) = tokio::join!(
+            b.accept(a.node_id()),
+            a.connect(b.local_addr(), b.public_key(), b.node_id())
+        );
+        accepted.unwrap();
+        connected.unwrap();
+        a.start();
+        b.start();
+
+        let reader = Arc::new(InMemoryChainReader::default());
+        for seq in 0..ROWS {
+            reader.append(0xCAFE, SeqNum(seq), seq.to_le_bytes().to_vec());
+        }
+        let executor: Arc<dyn MeshQueryExecutor> = Arc::new(LocalMeshQueryExecutor::new(reader));
+        let server = MeshDbServer::new(executor, MeshDbAccessPolicy::AllPeersMayReadEveryChain);
+        let (_b, _) = enable_meshdb_on_mesh(&b, Some(server.clone()));
+        let (_a, transport) = enable_meshdb_on_mesh(&a, None);
+        for n in [&a, &b] {
+            n.announce_capabilities(CapabilitySet::new()).await.unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let tagged = |of: &MeshNode, peer: u64| {
+            of.peer_capability_tags(peer)
+                .iter()
+                .any(|tag| tag == MESHDB_STREAM_TAG)
+        };
+        while !(tagged(&a, b.node_id()) && tagged(&b, a.node_id())) {
+            assert!(tokio::time::Instant::now() < deadline, "no announcement");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let lost = Arc::new(AtomicU64::new(0));
+        let (counter, sent) = (lost.clone(), AtomicU64::new(0));
+        let hook: StreamDeliverHook = Arc::new(move |stream, _, _| {
+            let meshdb = stream >> 48 == u64::from(super::super::protocol::SUBPROTOCOL_MESHDB);
+            let lose = meshdb && sent.fetch_add(1, Ordering::Relaxed) % 50 == 49;
+            counter.fetch_add(u64::from(lose), Ordering::Relaxed);
+            let verdict = if lose {
+                StreamDeliverVerdict::Lose
+            } else {
+                StreamDeliverVerdict::Deliver
+            };
+            Box::pin(async move { verdict })
+        });
+        b.set_stream_deliver_hook_for_test(Some(hook));
+
+        let fed = crate::adapter::net::behavior::meshdb::federated::FederatedMeshQueryExecutor::new(
+            transport,
+        );
+        let mut plan = atomic_plan(OperatorPlan::BetweenRead {
+            origin: 0xCAFE,
+            start: SeqNum(0),
+            end: SeqNum(ROWS),
+        });
+        plan.root.target_nodes = vec![b.node_id()];
+        let running = fed.execute(plan).await.expect("execute");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        use futures::StreamExt;
+        let mut stream = running.rows;
+        let mut seen = 0;
+        let read = async {
+            while let Some(item) = stream.next().await {
+                assert_eq!(item.expect("row").seq, SeqNum(seen));
+                seen += 1;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), read)
+            .await
+            .expect("the result keeps coming");
+        assert_eq!(seen, ROWS);
+        assert!(lost.load(Ordering::Relaxed) > 0, "nothing was lost");
     }
 
     /// Test-only ChainReader backed by a BTreeMap.
@@ -1838,17 +2190,14 @@ mod tests {
 
         let sender = Arc::new(CapturingSender::default());
         let inflight = Arc::new(RwLock::new(HashMap::new()));
-        run_server_call(
-            0xB,
-            42,
-            plan,
-            ExecuteOptions::default(),
-            executor,
-            sender.clone(),
-            Arc::new(Notify::new()),
-            inflight,
-        )
-        .await;
+        let call = ServerCall {
+            peer: 0xB,
+            call_id: 42,
+            sender: sender.clone(),
+            cancel: Arc::new(Notify::new()),
+            credit: None,
+        };
+        run_server_call(call, plan, ExecuteOptions::default(), executor, inflight).await;
 
         let frames = sender.frames.lock();
         let total_rows: usize = frames
@@ -1907,14 +2256,18 @@ mod tests {
             end: SeqNum(n),
         });
         let sender = Arc::new(SizedCapturingSender::default());
+        let call = ServerCall {
+            peer: 0xB,
+            call_id: 42,
+            sender: sender.clone(),
+            cancel: Arc::new(Notify::new()),
+            credit: None,
+        };
         run_server_call(
-            0xB,
-            42,
+            call,
             plan,
             ExecuteOptions::default(),
             executor,
-            sender.clone(),
-            Arc::new(Notify::new()),
             Arc::new(RwLock::new(HashMap::new())),
         )
         .await;

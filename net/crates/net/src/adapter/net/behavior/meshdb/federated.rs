@@ -1000,7 +1000,7 @@ impl MeshDbTransport for LoopbackTransport {
             MeshDbRequest::Resume { .. } => Err(TransportError::Other(
                 "Resume not yet implemented in LoopbackTransport (Phase B-4+)".to_string(),
             )),
-            MeshDbRequest::Cancel { .. } => {
+            MeshDbRequest::Cancel { .. } | MeshDbRequest::Grant { .. } => {
                 // Best-effort: surface as a no-op. The federated
                 // executor's local cancel still fires; remote-
                 // side cancellation propagation is a later
