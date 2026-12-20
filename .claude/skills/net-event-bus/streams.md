@@ -35,7 +35,7 @@ Reliability mode is per-stream and chosen at `open_stream`:
 - `FireAndForget` — no NACKs, no retransmit, lowest latency. **Default** (`net/crates/net/wire/src/stream.rs:117`).
 - `Reliable` — selective NACKs, retransmit on loss, congestion-windowed. **No-loss and in-order**: the receive path reorders, so delivery is FIFO within the stream (`docs/TRANSPORT.md:134`) — a consumer that needs ordering takes it as delivered; it does not reorder by `seq` itself. `Reliable` means "every byte arrives", and bytes arrive in send order — the docstring at `stream.rs:41-49` states it: *"Reliable here means 'no loss', and delivery is in-order."*
 
-Credit window is in **bytes**, defaulting to `DEFAULT_STREAM_WINDOW_BYTES = 65_536` (64 KB) per stream (`net/crates/net/wire/src/stream.rs:79`). `StreamConfig` exposes **five** knobs: `reliability`, `window_bytes`, `fairness_weight`, `scheduled`, and `close_behavior` (`stream.rs:87-112`) — `close_behavior` decides whether pending outbound packets are drained (`DrainThenClose`) or dropped (`DropAndClose`, the default) at close. `scheduled: false` (the default) sends each packet straight to the socket; `scheduled: true` routes *originating* sends through the router's fair scheduler so `set_stream_weight` actually applies on this stream — use it for bulk transfers that shouldn't monopolize the link against other scheduled streams (it's what the blob-transfer engine rides). Pass `window_bytes = 0` to disable backpressure entirely on that one stream — there are valid reasons (small bursty control channels) but it's an escape hatch.
+Credit window is in **bytes**, defaulting to `DEFAULT_STREAM_WINDOW_BYTES = 65_536` (64 KB) per stream (`net/crates/net/wire/src/stream.rs`). A reliable stream with exactly that window doubles it, up to `LARGEST_STREAM_WINDOW_BYTES` (1 MiB), while the window is what holds it back and the peer announces `net.reliable.reorder_pool@1`; any other window stays as set. `StreamConfig` exposes **five** knobs: `reliability`, `window_bytes`, `fairness_weight`, `scheduled`, and `close_behavior` (`stream.rs:87-112`) — `close_behavior` decides whether pending outbound packets are drained (`DrainThenClose`) or dropped (`DropAndClose`, the default) at close. `scheduled: false` (the default) sends each packet straight to the socket; `scheduled: true` routes *originating* sends through the router's fair scheduler so `set_stream_weight` actually applies on this stream — use it for bulk transfers that shouldn't monopolize the link against other scheduled streams (it's what the blob-transfer engine rides). Pass `window_bytes = 0` to disable backpressure entirely on that one stream — there are valid reasons (small bursty control channels) but it's an escape hatch.
 
 Streams hang off the **mesh** transport's `MeshNode`. They are not a feature of the `Net` (event-bus) handle — `Net::builder()...build()` does not produce a `Mesh`. Calls to `open_stream` go through `Mesh` (Rust SDK) / `MeshNode` (TS / Python).
 
@@ -320,13 +320,13 @@ loop {
 }
 ```
 
-Credit-grant math: `5 MB / 64 KB ≈ 80` round trips, each a `StreamWindow` packet B → A. Fine on a typical mesh link; on high-RTT links raise `window_bytes` rather than trying to pipeline another way.
+Credit-grant math: a reliable default stream starts at 64 KB per round trip and doubles to 1 MiB, so `5 MB` takes about 9 round trips, each a `StreamWindow` packet B → A. Setting `window_bytes` yourself fixes the window at that value.
 
 ---
 
 ## What streams are NOT
 
-- **Not TCP.** Each `Reliable` stream has its own Reno-style congestion window + adaptive RTO, but there is no *cross-stream* congestion control: two streams to the same peer don't share a window or a congestion state — they each have their own. And ordering is per-stream `seq`, not a single connection-ordered byte stream — sort by `seq` if you need order.
+- **Not TCP.** The `Reliable` streams of one session share one congestion window and the round trip it has learned, so two streams to the same peer take turns on the link instead of each pushing a window of its own. But each stream is its own sequence space. And ordering is per-stream `seq`, not a single connection-ordered byte stream — sort by `seq` if you need order.
 - **Not publish-subscribe.** One sender, one receiver. There is no fan-out. If you want fan-out, use a channel on the bus, or open one stream per receiver.
 - **Not durable.** No replay; close = state gone. If you need durability, persist on the receive side or pair with RedEX / a Redis adapter at the application layer.
 
