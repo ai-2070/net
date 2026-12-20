@@ -1418,13 +1418,14 @@ impl MigrationSubprotocolHandler {
             }
         };
 
-        // `source_node` is the daemon's pre-migration host — tracked here
-        // only for the target-handler's internal bookkeeping. It is NOT
-        // where `RestoreComplete` gets sent (see below).
-        let source_node = self
-            .orchestrator
-            .source_node(daemon_origin)
-            .unwrap_or(from_node);
+        // Who drives the migration, and where the daemon comes from. This
+        // node knows both if it is the orchestrator itself; the snapshot then
+        // came straight from the source. Otherwise it came from the
+        // orchestrator, who names the source once the daemon is restored.
+        let (orchestrator_node, source_node) = match self.orchestrator.source_node(daemon_origin) {
+            Some(source) => (self.local_node_id, source),
+            None => (from_node, from_node),
+        };
 
         // If this origin is already under migration here, the source is
         // retrying because our earlier `RestoreComplete` didn't make it
@@ -1487,8 +1488,7 @@ impl MigrationSubprotocolHandler {
                     daemon_origin,
                     snapshot: &snapshot,
                     source_node,
-                    // orchestrator: whoever forwarded SnapshotReady to us
-                    orchestrator_node: from_node,
+                    orchestrator_node,
                 },
                 keypair,
                 move || daemon,
@@ -2019,7 +2019,7 @@ mod tests {
     /// waited for ever.
     #[test]
     fn a_migration_that_loses_a_message_still_ends() {
-        for orchestrator in [SOURCE, 0x3333] {
+        for orchestrator in [SOURCE, TARGET, 0x3333] {
             for lost in ALL_TYPES {
                 for times in [1, usize::MAX] {
                     let case = format!("from {orchestrator:#x}, type {lost} lost {times} times");
