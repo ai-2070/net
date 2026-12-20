@@ -11,6 +11,7 @@ use bytes::Buf;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
+use super::bindings::{MoveEntry, SubscriptionChange};
 use super::migration::{MigrationError, MigrationFailureReason, MigrationPhase, MigrationState};
 use super::migration_source::MigrationSourceHandler;
 use super::registry::DaemonRegistry;
@@ -193,6 +194,18 @@ pub enum MigrationMessage {
         first: Option<u64>,
     },
 
+    /// A subscription that the daemon took or left at its source after the
+    /// snapshot. Sent along with [`Self::BufferedEvents`] to a target that
+    /// `replays`, and ordered among them by `position`.
+    SubscriptionChanged {
+        /// Origin hash of daemon being migrated.
+        daemon_origin: u64,
+        /// Its place, counted as `first` is in [`Self::BufferedEvents`].
+        position: u64,
+        /// What changed.
+        change: SubscriptionChange,
+    },
+
     /// Phase 5→6: Source has cleaned up; target should now go live.
     ///
     /// Emitted by the orchestrator once it observes `CleanupComplete`. The
@@ -242,6 +255,8 @@ pub mod wire {
     pub const MSG_ACTIVATE_TARGET: u8 = 8;
     /// Wire type: target acknowledges activation.
     pub const MSG_ACTIVATE_ACK: u8 = 9;
+    /// Wire type: a subscription changed at the source after the snapshot.
+    pub const MSG_SUBSCRIPTION_CHANGED: u8 = 10;
 
     /// Whether an encoded message makes the ones sent before it for the same
     /// daemon pointless: it begins an attempt, or it ends one.
@@ -294,48 +309,65 @@ pub mod wire {
         }
     };
 
-    /// Split `events` into `BufferedEvents` messages that each encode
-    /// within [`MAX_MIGRATION_MESSAGE_BYTES`], keeping their order.
+    /// The messages that carry `entries` to the target, the first of which
+    /// has the position `first`. Events go into `BufferedEvents` that each
+    /// encode within [`MAX_MIGRATION_MESSAGE_BYTES`].
     ///
     /// BUG_AUDIT_2026_11_14 SUBP-04: cutover used to send every final
     /// buffered event in one message, so two 4 KiB events already
     /// exceeded the packet ceiling and the target could never receive
     /// them, while the source unregistered itself. The target orders
-    /// pending events by position, counted from `first`, so the chunks may
-    /// arrive in any order. An event above [`MAX_BUFFERED_EVENT_PAYLOAD`]
-    /// still gets a message of its own; a daemon that processed one stays at
-    /// its source, so one arriving here is a bug, and the send backstop drops
+    /// pending entries by position, so the messages may arrive in any
+    /// order. An entry above [`MAX_BUFFERED_EVENT_PAYLOAD`] still gets
+    /// a message of its own; a daemon that logged one stays at its
+    /// source, so one arriving here is a bug, and the send backstop drops
     /// it loudly.
-    pub fn chunk_buffered_events(
+    pub fn handover_messages(
         daemon_origin: u64,
         first: u64,
-        events: Vec<CausalEvent>,
+        entries: Vec<MoveEntry>,
     ) -> Vec<MigrationMessage> {
         let mut out = Vec::new();
-        let mut next = first;
-        let mut flush = |events: Vec<CausalEvent>| {
-            let first = Some(next);
-            next = next.saturating_add(events.len() as u64);
-            out.push(MigrationMessage::BufferedEvents {
-                daemon_origin,
-                events,
-                first,
-            });
-        };
-        let mut chunk = Vec::new();
+        // Events not sent yet: the position of the first, and their bytes.
+        let mut events = Vec::new();
+        let mut events_from = first;
         let mut bytes = BUFFERED_EVENTS_FIXED_BYTES;
-        for event in events {
-            let cost = BUFFERED_EVENT_OVERHEAD_BYTES + event.payload.len();
-            if !chunk.is_empty() && bytes + cost > MAX_MIGRATION_MESSAGE_BYTES {
-                flush(std::mem::take(&mut chunk));
-                bytes = BUFFERED_EVENTS_FIXED_BYTES;
+        let mut send = |events: &mut Vec<CausalEvent>, first, change: Option<MigrationMessage>| {
+            if !events.is_empty() {
+                out.push(MigrationMessage::BufferedEvents {
+                    daemon_origin,
+                    events: std::mem::take(events),
+                    first: Some(first),
+                });
             }
-            bytes += cost;
-            chunk.push(event);
+            out.extend(change);
+        };
+        for (i, entry) in entries.into_iter().enumerate() {
+            let position = first.saturating_add(i as u64);
+            match entry {
+                MoveEntry::Event(event) => {
+                    let cost = BUFFERED_EVENT_OVERHEAD_BYTES + event.payload.len();
+                    if bytes + cost > MAX_MIGRATION_MESSAGE_BYTES {
+                        send(&mut events, events_from, None);
+                    }
+                    if events.is_empty() {
+                        events_from = position;
+                        bytes = BUFFERED_EVENTS_FIXED_BYTES;
+                    }
+                    bytes += cost;
+                    events.push(event);
+                }
+                MoveEntry::Subscription(change) => {
+                    let change = MigrationMessage::SubscriptionChanged {
+                        daemon_origin,
+                        position,
+                        change,
+                    };
+                    send(&mut events, events_from, Some(change));
+                }
+            }
         }
-        if !chunk.is_empty() {
-            flush(chunk);
-        }
+        send(&mut events, events_from, None);
         out
     }
 
@@ -499,6 +531,16 @@ pub mod wire {
                 buf.put_u8(MSG_ACTIVATE_ACK);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*replayed_seq);
+            }
+            MigrationMessage::SubscriptionChanged {
+                daemon_origin,
+                position,
+                change,
+            } => {
+                buf.put_u8(MSG_SUBSCRIPTION_CHANGED);
+                buf.put_u64_le(*daemon_origin);
+                buf.put_u64_le(*position);
+                buf.extend_from_slice(&change.to_bytes());
             }
         }
 
@@ -761,6 +803,21 @@ pub mod wire {
                 Ok(MigrationMessage::ActivateAck {
                     daemon_origin: cur.get_u64_le(),
                     replayed_seq: cur.get_u64_le(),
+                })
+            }
+            MSG_SUBSCRIPTION_CHANGED => {
+                let malformed =
+                    || MigrationError::StateFailed("malformed SubscriptionChanged".into());
+                if cur.remaining() < 16 {
+                    return Err(malformed());
+                }
+                let daemon_origin = cur.get_u64_le();
+                let position = cur.get_u64_le();
+                let change = SubscriptionChange::from_bytes(cur.chunk()).ok_or_else(malformed)?;
+                Ok(MigrationMessage::SubscriptionChanged {
+                    daemon_origin,
+                    position,
+                    change,
                 })
             }
             _ => Err(MigrationError::StateFailed(format!(
@@ -2720,6 +2777,63 @@ mod tests {
         }
     }
 
+    fn subscription_change(channel: &str) -> SubscriptionChange {
+        SubscriptionChange {
+            binding: super::super::SubscriptionBinding {
+                publisher: 9,
+                channel: crate::adapter::net::channel::ChannelName::new(channel).unwrap(),
+                token_bytes: Some(vec![1; 200]),
+            },
+            held: true,
+        }
+    }
+
+    /// Events and subscription changes keep their positions, whatever message
+    /// each ends up in.
+    #[test]
+    fn handover_messages_keep_every_position() {
+        let event = |len: usize| {
+            MoveEntry::Event(CausalEvent {
+                link: CausalLink::genesis(1, 0),
+                payload: bytes::Bytes::from(vec![0; len]),
+                received_at: 0,
+            })
+        };
+        let change = || MoveEntry::Subscription(subscription_change("a"));
+        let max = wire::MAX_BUFFERED_EVENT_PAYLOAD;
+        let entries = vec![
+            change(),
+            event(10),
+            event(10),
+            change(),
+            change(),
+            event(max),
+            event(max),
+            event(10),
+        ];
+        let count = entries.len() as u64;
+        let mut covered = Vec::new();
+        for message in wire::handover_messages(7, 41, entries) {
+            let encoded = wire::encode(&message).unwrap();
+            assert!(encoded.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
+            match wire::decode(&encoded).unwrap() {
+                MigrationMessage::BufferedEvents { first, events, .. } => {
+                    let first = first.unwrap();
+                    covered.extend(first..first + events.len() as u64);
+                }
+                MigrationMessage::SubscriptionChanged {
+                    position, change, ..
+                } => {
+                    assert_eq!(change, subscription_change("a"));
+                    covered.push(position);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(covered, (41..41 + count).collect::<Vec<_>>());
+        assert!(wire::handover_messages(7, 41, vec![]).is_empty());
+    }
+
     /// Every message names its daemon in the same place, which is how the node
     /// keeps each daemon's messages in order without decoding them.
     #[test]
@@ -2773,6 +2887,11 @@ mod tests {
                 daemon_origin,
                 replayed_seq: 1,
             },
+            MigrationMessage::SubscriptionChanged {
+                daemon_origin,
+                position: 1,
+                change: subscription_change("a"),
+            },
         ];
         let types: Vec<u8> = messages
             .iter()
@@ -2782,7 +2901,7 @@ mod tests {
                 encoded[0]
             })
             .collect();
-        let all: Vec<u8> = (wire::MSG_TAKE_SNAPSHOT..=wire::MSG_ACTIVATE_ACK).collect();
+        let all: Vec<u8> = (wire::MSG_TAKE_SNAPSHOT..=wire::MSG_SUBSCRIPTION_CHANGED).collect();
         assert_eq!(types, all, "every type is covered");
         assert_eq!(wire::daemon_origin(&[0; 8]), None);
     }

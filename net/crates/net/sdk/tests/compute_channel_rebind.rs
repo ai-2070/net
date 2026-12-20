@@ -24,7 +24,9 @@ use tokio::time::sleep;
 use net::adapter::net::compute::DaemonError as CoreDaemonError;
 use net::adapter::net::state::causal::CausalEvent;
 use net_sdk::capabilities::CapabilityFilter;
-use net_sdk::compute::{DaemonHostConfig, DaemonRuntime, MeshDaemon, SubscriptionBinding};
+use net_sdk::compute::{
+    DaemonError, DaemonHostConfig, DaemonRuntime, MeshDaemon, SubscriptionBinding,
+};
 use net_sdk::mesh::{Mesh, MeshBuilder};
 use net_sdk::{ChannelConfig, ChannelId, ChannelName, Identity, Visibility};
 
@@ -34,6 +36,8 @@ const PSK: [u8; 32] = [0x42u8; 32];
 
 struct EchoCounter {
     count: u64,
+    /// How long `restore` takes.
+    restore: Duration,
 }
 
 impl MeshDaemon for EchoCounter {
@@ -51,6 +55,7 @@ impl MeshDaemon for EchoCounter {
         Some(Bytes::copy_from_slice(&self.count.to_le_bytes()))
     }
     fn restore(&mut self, state: Bytes) -> Result<(), CoreDaemonError> {
+        std::thread::sleep(self.restore);
         if state.len() != 8 {
             return Err(CoreDaemonError::RestoreFailed(format!(
                 "counter needs 8 bytes, got {}",
@@ -65,7 +70,11 @@ impl MeshDaemon for EchoCounter {
 }
 
 fn echo_factory() -> impl Fn() -> Box<dyn MeshDaemon> + Send + Sync + 'static {
-    || Box::new(EchoCounter { count: 0 })
+    slow_factory(Duration::ZERO)
+}
+
+fn slow_factory(restore: Duration) -> impl Fn() -> Box<dyn MeshDaemon> + Send + Sync + 'static {
+    move || Box::new(EchoCounter { count: 0, restore })
 }
 
 // ---- Harness -----------------------------------------------------------
@@ -397,6 +406,117 @@ async fn auto_replay_rebinds_subscriptions_on_target_after_migration() {
         "publisher's roster must drop the source promptly after \
          Cutover — source-side Unsubscribe teardown didn't fire",
     );
+}
+
+/// While a daemon moves, it subscribes to one channel and leaves another.
+/// Afterwards the publisher has the target on the first and nobody on the
+/// second. What was subscribed at the time of the snapshot used to be all that
+/// counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscriptions_changed_during_a_move_are_the_targets() {
+    let Trio {
+        source_rt,
+        target_rt,
+        publisher,
+    } = build_trio().await;
+    source_rt
+        .register_factory("echo-counter", echo_factory())
+        .unwrap();
+    target_rt
+        .register_factory("echo-counter", slow_factory(Duration::from_millis(1_500)))
+        .unwrap();
+    for rt in [&source_rt, &target_rt] {
+        rt.start().await.unwrap();
+        rt.mesh().start().expect("mesh start");
+    }
+    publisher.start().expect("mesh start");
+    sleep(Duration::from_millis(100)).await;
+
+    let [kept, dropped, taken] = ["lab/kept", "lab/dropped", "lab/taken"].map(|name| {
+        let channel = ChannelName::new(name).unwrap();
+        let id = ChannelId::new(channel.clone());
+        publisher.register_channel(ChannelConfig::new(id).with_visibility(Visibility::Global));
+        channel
+    });
+    let identity = Identity::generate();
+    let daemon = source_rt
+        .spawn(
+            "echo-counter",
+            identity.clone(),
+            DaemonHostConfig::default(),
+        )
+        .await
+        .expect("spawn")
+        .origin_hash;
+    target_rt
+        .register_migration_target_identity("echo-counter", identity, DaemonHostConfig::default())
+        .expect("pre-register target");
+    let pub_id = publisher.inner().node_id();
+    for channel in [&kept, &dropped] {
+        source_rt
+            .subscribe_channel(daemon, pub_id, channel.clone(), None)
+            .await
+            .expect("subscribe");
+    }
+
+    let source = source_rt.mesh().inner().node_id();
+    let target = target_rt.mesh().inner().node_id();
+    let migration = source_rt
+        .start_migration(daemon, source, target)
+        .await
+        .expect("start_migration");
+    sleep(Duration::from_millis(200)).await;
+    source_rt
+        .subscribe_channel(daemon, pub_id, taken.clone(), None)
+        .await
+        .expect("subscribe during the move");
+    source_rt
+        .unsubscribe_channel(daemon, pub_id, dropped.clone())
+        .await
+        .expect("unsubscribe during the move");
+    assert_eq!(target_rt.daemon_count(), 0, "precondition: still restoring");
+    migration
+        .wait_with_timeout(Duration::from_secs(10))
+        .await
+        .expect("migration Complete");
+
+    let members = |channel: &ChannelName| {
+        let id = ChannelId::new(channel.clone());
+        publisher.inner().roster().members(&id)
+    };
+    let settled = wait_until(Duration::from_secs(5), Duration::from_millis(50), || {
+        members(&kept) == [target] && members(&taken) == [target] && members(&dropped).is_empty()
+    })
+    .await;
+    assert!(
+        settled,
+        "target {target:#x}: kept {:x?}, taken {:x?}, dropped {:x?}",
+        members(&kept),
+        members(&taken),
+        members(&dropped)
+    );
+    let mut ledger: Vec<ChannelName> = target_rt
+        .subscriptions(daemon)
+        .unwrap()
+        .into_iter()
+        .map(|sub| sub.channel)
+        .collect();
+    ledger.sort_by_key(|channel| channel.as_str().to_string());
+    assert_eq!(ledger, [kept.clone(), taken]);
+
+    // The source no longer speaks for the daemon.
+    for result in [
+        source_rt
+            .subscribe_channel(daemon, pub_id, dropped.clone(), None)
+            .await,
+        source_rt.unsubscribe_channel(daemon, pub_id, kept).await,
+    ] {
+        assert!(
+            matches!(result, Err(DaemonError::Core(CoreDaemonError::NotFound(_)))),
+            "{result:?}"
+        );
+    }
+    assert!(members(&dropped).is_empty());
 }
 
 async fn wait_until<F: FnMut() -> bool>(total: Duration, step: Duration, mut cond: F) -> bool {

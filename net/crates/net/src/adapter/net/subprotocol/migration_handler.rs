@@ -14,7 +14,7 @@ use crate::adapter::net::compute::migration_target::RestoreContext;
 use crate::adapter::net::compute::orchestrator::{wire, MAX_PENDING_REASSEMBLY_AGE};
 use crate::adapter::net::compute::{
     Handover, MigrationCheck, MigrationError, MigrationMessage, MigrationOrchestrator,
-    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, SnapshotReassembler,
+    MigrationPhase, MigrationSourceHandler, MigrationTargetHandler, MoveEntry, SnapshotReassembler,
 };
 use crate::adapter::net::identity::EntityKeypair;
 use crate::adapter::net::state::snapshot::StateSnapshot;
@@ -206,6 +206,16 @@ pub type PostRestoreCallback = Arc<dyn Fn(u64) + Send + Sync>;
 /// Sync on the dispatcher thread; async work must `tokio::spawn`.
 pub type PreCleanupCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// Fired on the target when a moved daemon goes live, with the
+/// `(publisher, channel)` pairs whose subscription changed at the source after
+/// the snapshot. The snapshot's ledger has been replayed to the publishers by
+/// then ([`PostRestoreCallback`]); these are to be brought in line with the
+/// daemon's ledger as it is now.
+///
+/// Sync on the dispatcher thread; async work must `tokio::spawn`.
+pub type SubscriptionsChangedCallback =
+    Arc<dyn Fn(u64, Vec<(u64, crate::adapter::net::channel::ChannelName)>) + Send + Sync>;
+
 /// Readiness predicate — returns `true` when the local runtime is
 /// prepared to accept inbound migrations (target path). When
 /// populated and the predicate returns `false`, the dispatcher
@@ -249,6 +259,7 @@ pub type EnvelopeUnsealFn = Arc<
 /// |-------------------|----------|--------------------------------------------|
 /// | `identity`        | both     | auto-seal / auto-open identity envelopes   |
 /// | `post_restore`    | target   | kick off channel re-bind replay            |
+/// | `subscriptions_changed` | target | re-bind what changed during the move  |
 /// | `pre_cleanup`     | source   | source-side Unsubscribe teardown           |
 /// | `readiness`       | target   | gate inbound migrations on runtime state   |
 /// | `failure`         | source   | surface structured reason to SDK caller    |
@@ -266,6 +277,8 @@ pub struct MigrationHandlerHooks {
     /// Target-side post-restore callback — drives subscription
     /// replay.
     pub post_restore: Option<PostRestoreCallback>,
+    /// Target-side callback for subscriptions that changed during the move.
+    pub subscriptions_changed: Option<SubscriptionsChangedCallback>,
     /// Source-side pre-cleanup callback — drives Unsubscribe
     /// teardown.
     pub pre_cleanup: Option<PreCleanupCallback>,
@@ -311,6 +324,7 @@ pub struct MigrationSubprotocolHandler {
     /// subscription replay. `None` = no hook (used by tests and
     /// pre-Stage-3 callers).
     post_restore_callback: Option<PostRestoreCallback>,
+    subscriptions_changed_callback: Option<SubscriptionsChangedCallback>,
     /// Pre-cleanup callback, fired on the source side at
     /// `CutoverNotify` handling just before the daemon is
     /// unregistered. Drives source-side Unsubscribe teardown
@@ -378,6 +392,7 @@ impl MigrationSubprotocolHandler {
             reassemblers: DashMap::new(),
             identity_context: hooks.identity,
             post_restore_callback: hooks.post_restore,
+            subscriptions_changed_callback: hooks.subscriptions_changed,
             pre_cleanup_callback: hooks.pre_cleanup,
             readiness_callback: hooks.readiness,
             failure_callback: hooks.failure,
@@ -900,7 +915,7 @@ impl MigrationSubprotocolHandler {
                 // chunked so each message fits one packet (SUBP-04).
                 // Before, they all went in one message, and two 4 KiB
                 // events already made it undeliverable.
-                for events_msg in wire::chunk_buffered_events(daemon_origin, first, final_events) {
+                for events_msg in wire::handover_messages(daemon_origin, first, final_events) {
                     outbound.push(OutboundMigrationMessage {
                         dest_node: target_node,
                         payload: wire::encode(&events_msg)?,
@@ -1154,7 +1169,10 @@ impl MigrationSubprotocolHandler {
                 // We are the target — replay events
                 let target = &self.target_handler;
                 let replayed_seq = match first {
-                    Some(first) => target.replay_from(daemon_origin, first, events)?,
+                    Some(first) => {
+                        let events = events.into_iter().map(MoveEntry::Event).collect();
+                        target.replay_from(daemon_origin, first, events)?
+                    }
                     None => target.replay_events(daemon_origin, events)?,
                 };
 
@@ -1187,6 +1205,21 @@ impl MigrationSubprotocolHandler {
                     self.activate_and_ack(daemon_origin, dest, &mut outbound)?;
                 }
             }
+
+            MigrationMessage::SubscriptionChanged {
+                daemon_origin,
+                position,
+                change,
+            } => {
+                let entry = MoveEntry::Subscription(change);
+                let target = &self.target_handler;
+                target.replay_from(daemon_origin, position, vec![entry])?;
+                // It may be what an earlier ActivateTarget waited for.
+                let dest = target.orchestrator_node(daemon_origin).unwrap_or(from_node);
+                if target.take_ready_activation(daemon_origin) {
+                    self.activate_and_ack(daemon_origin, dest, &mut outbound)?;
+                }
+            }
         }
 
         Ok(outbound)
@@ -1201,7 +1234,7 @@ impl MigrationSubprotocolHandler {
         outbound: &mut Vec<OutboundMigrationMessage>,
     ) -> Result<(), MigrationError> {
         let first = first_position(Some(done.final_through), done.final_events.len());
-        for events in wire::chunk_buffered_events(daemon_origin, first, done.final_events) {
+        for events in wire::handover_messages(daemon_origin, first, done.final_events) {
             outbound.push(OutboundMigrationMessage {
                 dest_node: done.target_node,
                 payload: wire::encode(&events)?,
@@ -1291,6 +1324,17 @@ impl MigrationSubprotocolHandler {
         outbound: &mut Vec<OutboundMigrationMessage>,
     ) -> Result<(), MigrationError> {
         let replayed_seq = self.target_handler.activate(daemon_origin)?;
+        // Everything the source did is applied, so the ledger is final.
+        let changed = self
+            .target_handler
+            .take_changed_subscriptions(daemon_origin);
+        if let Some(callback) = self
+            .subscriptions_changed_callback
+            .as_ref()
+            .filter(|_| !changed.is_empty())
+        {
+            callback(daemon_origin, changed);
+        }
         let ack_dest = self
             .target_handler
             .orchestrator_node(daemon_origin)
@@ -1967,7 +2011,7 @@ mod tests {
     }
 
     const ALL_TYPES: std::ops::RangeInclusive<u8> =
-        wire::MSG_TAKE_SNAPSHOT..=wire::MSG_ACTIVATE_ACK;
+        wire::MSG_TAKE_SNAPSHOT..=wire::MSG_SUBSCRIPTION_CHANGED;
 
     /// Lose each message type once, then always. Whatever is lost, the
     /// migration ends, and the daemon is live in exactly one place unless the
@@ -2056,7 +2100,10 @@ mod tests {
                 assert_eq!(net.live_on(), [SOURCE]);
                 assert_eq!(value(&net, SOURCE), 103);
                 let why = failures[0].to_string();
-                assert!(why.contains("3 events arrived during the move"), "{why}");
+                assert!(
+                    why.contains("3 events or subscription changes arrived"),
+                    "{why}"
+                );
             }
         }
     }
@@ -2065,7 +2112,12 @@ mod tests {
     /// the same events and the same frontier, not a confirmation without them.
     #[test]
     fn a_repeated_cutover_carries_the_final_events_again() {
-        for lost in [wire::MSG_BUFFERED_EVENTS, wire::MSG_CLEANUP_COMPLETE] {
+        let channel = |name| crate::adapter::net::channel::ChannelName::new(name).unwrap();
+        for lost in [
+            wire::MSG_BUFFERED_EVENTS,
+            wire::MSG_SUBSCRIPTION_CHANGED,
+            wire::MSG_CLEANUP_COMPLETE,
+        ] {
             let mut left = 1;
             let mut net = Net::new(0x3333, move |kind, from| {
                 let lose = kind == lost && from == SOURCE && left > 0;
@@ -2081,6 +2133,12 @@ mod tests {
                 if kind == wire::MSG_RESTORE_COMPLETE && !std::mem::replace(&mut sent, true) {
                     for from in [0xA, 0xB] {
                         source.deliver(origin, &event(from)).unwrap();
+                        let subscribe = |host: &DaemonHost| {
+                            host.record_subscription(from, channel("taken"), None);
+                            host.record_subscription(from, channel("dropped"), None);
+                            host.forget_subscription(from, &channel("dropped"));
+                        };
+                        source.with_host(origin, subscribe).unwrap();
                     }
                 }
                 inner(kind, from)
@@ -2090,6 +2148,16 @@ mod tests {
             assert_eq!(*net.failures.lock(), [], "type {lost}");
             assert_eq!(net.live_on(), [TARGET]);
             assert_eq!(value(&net, TARGET), 102, "type {lost}: both events");
+            let target = &net.nodes[&TARGET].1;
+            let ledger = target.with_host(net.origin, |host| host.bindings_snapshot());
+            let mut held: Vec<_> = ledger
+                .unwrap()
+                .subscriptions
+                .into_iter()
+                .map(|sub| (sub.publisher, sub.channel))
+                .collect();
+            held.sort_by_key(|(publisher, _)| *publisher);
+            assert_eq!(held, [0xA, 0xB].map(|from| (from, channel("taken"))));
         }
     }
 

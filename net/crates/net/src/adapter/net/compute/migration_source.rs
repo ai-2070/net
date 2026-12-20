@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
+use super::bindings::MoveEntry;
 use super::migration::{MigrationError, MigrationPhase};
 use super::registry::DaemonRegistry;
-use crate::adapter::net::state::causal::CausalEvent;
 use crate::adapter::net::state::snapshot::StateSnapshot;
 
 /// Per-daemon source-side migration state.
@@ -31,7 +31,7 @@ struct SourceMigrationState {
     /// How many events the daemon has processed since the snapshot.
     logged: Arc<AtomicUsize>,
     /// Those events, and the position of the last one, from the cutover on.
-    final_events: Vec<CausalEvent>,
+    final_events: Vec<MoveEntry>,
     final_through: u64,
     started_at: Instant,
 }
@@ -45,7 +45,7 @@ struct SourceMigrationState {
 struct HandedOver {
     target_node: u64,
     orchestrator_node: u64,
-    final_events: Vec<CausalEvent>,
+    final_events: Vec<MoveEntry>,
     final_through: u64,
     at: Instant,
 }
@@ -63,7 +63,7 @@ pub struct Handover {
     /// Whom to tell.
     pub orchestrator_node: u64,
     /// Events the target does not have yet.
-    pub final_events: Vec<CausalEvent>,
+    pub final_events: Vec<MoveEntry>,
     /// The last sequence this source accepted.
     pub final_through: u64,
 }
@@ -250,7 +250,8 @@ impl MigrationSourceHandler {
     }
 
     /// Phase 4: Cutover — the daemon stops here. Returns the events it has
-    /// processed since the snapshot, for the target to replay.
+    /// processed since the snapshot and the changes to its subscriptions, for
+    /// the target to replay.
     ///
     /// `replays` says whether the target can. Fails if it cannot reach the
     /// daemon's state from here; the migration is then over at this source and
@@ -259,7 +260,7 @@ impl MigrationSourceHandler {
         &self,
         daemon_origin: u64,
         replays: bool,
-    ) -> Result<Vec<CausalEvent>, MigrationError> {
+    ) -> Result<Vec<MoveEntry>, MigrationError> {
         let entry = self
             .migrations
             .get(&daemon_origin)
@@ -436,7 +437,7 @@ mod tests {
     use crate::adapter::net::behavior::capability::CapabilityFilter;
     use crate::adapter::net::compute::{DaemonError, DaemonHost, DaemonHostConfig, MeshDaemon};
     use crate::adapter::net::identity::EntityKeypair;
-    use crate::adapter::net::state::causal::CausalLink;
+    use crate::adapter::net::state::causal::{CausalEvent, CausalLink};
     use bytes::Bytes;
 
     struct StatefulDaemon {
@@ -530,8 +531,12 @@ mod tests {
         }
         assert_eq!(handler.buffered_event_count(origin), Some(3));
         let sent = handler.on_cutover(origin, true).unwrap();
-        let links = |events: &[CausalEvent]| events.iter().map(|e| e.link).collect::<Vec<_>>();
-        assert_eq!(links(&sent), links(&events), "in order, without the first");
+        let links = sent.iter().map(|entry| match entry {
+            MoveEntry::Event(event) => event.link,
+            other => panic!("{other:?}"),
+        });
+        assert!(links.eq(events.iter().map(|event| event.link)), "in order");
+        assert_eq!(sent.len(), 3, "without the one before the snapshot");
         let through = snapshot.through_seq + 3;
         assert_eq!(handler.final_through(origin), Some(through));
 

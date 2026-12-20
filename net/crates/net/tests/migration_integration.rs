@@ -22,8 +22,8 @@ use net::adapter::net::compute::{
     chunk_snapshot, DaemonError, DaemonHost, DaemonHostConfig, DaemonRegistry, ForkGroup,
     ForkGroupConfig, GroupCoordinator, GroupError, GroupHealth, MemberInfo, MemberRole, MeshDaemon,
     MigrationMessage, MigrationOrchestrator, MigrationPhase, MigrationSourceHandler,
-    MigrationTargetHandler, ReplicaGroup, ReplicaGroupConfig, Scheduler, SnapshotReassembler,
-    StandbyGroup, StandbyGroupConfig, MAX_SNAPSHOT_CHUNK_SIZE,
+    MigrationTargetHandler, MoveEntry, ReplicaGroup, ReplicaGroupConfig, Scheduler,
+    SnapshotReassembler, StandbyGroup, StandbyGroupConfig, MAX_SNAPSHOT_CHUNK_SIZE,
 };
 use net::adapter::net::continuity::discontinuity::fork_sentinel;
 use net::adapter::net::identity::{EntityId, EntityKeypair};
@@ -3687,7 +3687,7 @@ fn a_refused_take_snapshot_is_answered_not_dropped() {
 fn the_largest_bufferable_event_decodes_at_the_target() {
     use net::adapter::net::compute::orchestrator::wire;
     let event = make_sized_event(0xAA, 1, wire::MAX_BUFFERED_EVENT_PAYLOAD);
-    for msg in wire::chunk_buffered_events(0xAA, 1, vec![event]) {
+    for msg in wire::handover_messages(0xAA, 1, vec![MoveEntry::Event(event)]) {
         let bytes = wire::encode(&msg).unwrap();
         assert!(bytes.len() <= wire::MAX_MIGRATION_MESSAGE_BYTES);
         assert!(

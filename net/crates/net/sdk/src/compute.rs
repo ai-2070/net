@@ -71,6 +71,7 @@ use ::net::adapter::net::identity::EntityId;
 use ::net::adapter::net::subprotocol::{
     FailureCallback, MigrationHandlerHooks, MigrationOrchestratorPolicy,
     MigrationSubprotocolHandler, PostRestoreCallback, PreCleanupCallback, ReadinessCallback,
+    SubscriptionsChangedCallback,
 };
 
 use crate::identity::Identity;
@@ -621,6 +622,15 @@ impl DaemonRuntime {
                 replay_subscriptions(inner, origin_hash).await;
             });
         });
+        let inner_for_changes = self.inner.clone();
+        let rt_for_changes = rt.clone();
+        let subscriptions_changed: SubscriptionsChangedCallback =
+            Arc::new(move |origin_hash: u64, changed| {
+                let inner = inner_for_changes.clone();
+                rt_for_changes.spawn(async move {
+                    sync_subscriptions(&inner, origin_hash, changed).await;
+                });
+            });
         let inner_for_teardown = self.inner.clone();
         let rt_for_teardown = rt.clone();
         let pre_cleanup: PreCleanupCallback = Arc::new(move |origin_hash: u64| {
@@ -670,6 +680,7 @@ impl DaemonRuntime {
             MigrationHandlerHooks {
                 identity: Some(ctx),
                 post_restore: Some(post_restore),
+                subscriptions_changed: Some(subscriptions_changed),
                 pre_cleanup: Some(pre_cleanup),
                 readiness: Some(readiness),
                 failure: Some(failure),
@@ -1286,12 +1297,33 @@ impl DaemonRuntime {
         // `with_host` reaches into the registry's per-daemon mutex;
         // since this is SDK-level code we do the minimum work
         // under the lock (a single DashMap insert).
-        if let Err(e) = self.inner.registry.with_host(origin_hash, |host| {
-            host.record_subscription(publisher, channel, token_bytes);
-        }) {
-            return Err(DaemonError::Core(e));
-        }
-        Ok(())
+        let binding = SubscriptionBinding {
+            publisher,
+            channel,
+            token_bytes,
+        };
+        let recorded = self.inner.registry.with_host(origin_hash, |host| {
+            let here = !host.has_moved();
+            if here {
+                let SubscriptionBinding {
+                    publisher,
+                    channel,
+                    token_bytes,
+                } = binding.clone();
+                host.record_subscription(publisher, channel, token_bytes);
+            }
+            here
+        });
+        let error = match recorded {
+            Ok(true) => return Ok(()),
+            // Handed over to another node while the publisher answered: the
+            // caller has to ask the daemon's runtime there.
+            Ok(false) => CoreDaemonError::NotFound(origin_hash),
+            Err(e) => e,
+        };
+        // This node joined for nobody.
+        leave_unheld_channels(&self.inner, Some(origin_hash), vec![binding]).await;
+        Err(DaemonError::Core(error))
     }
 
     /// Unsubscribe a specific daemon from a channel. Symmetric to
@@ -1304,14 +1336,14 @@ impl DaemonRuntime {
         channel: ChannelName,
     ) -> Result<(), DaemonError> {
         self.require_ready()?;
-        if !self.inner.registry.contains(origin_hash) {
-            return Err(DaemonError::Core(CoreDaemonError::NotFound(origin_hash)));
-        }
         // Membership is per NODE on the wire. Only leave the publisher's
         // roster when no other daemon on this runtime still holds the
         // same (publisher, channel) — otherwise one daemon's unsubscribe
         // silently cut off its co-located siblings (SDK audit 2026-10-11).
         let _membership = self.inner.membership.lock().await;
+        if !self.inner.registry.contains(origin_hash) {
+            return Err(DaemonError::Core(CoreDaemonError::NotFound(origin_hash)));
+        }
         if !subscription_held_elsewhere(&self.inner, Some(origin_hash), publisher, &channel) {
             self.inner
                 .mesh
@@ -1324,10 +1356,19 @@ impl DaemonRuntime {
                     )))
                 })?;
         }
-        let _ = self.inner.registry.with_host(origin_hash, |host| {
-            host.forget_subscription(publisher, &channel);
+        // A daemon handed over to another node meanwhile still has the channel
+        // there. `stop` takes the lock too, so it is no other reason.
+        let forgotten = self.inner.registry.with_host(origin_hash, |host| {
+            let here = !host.has_moved();
+            if here {
+                host.forget_subscription(publisher, &channel);
+            }
+            here
         });
-        Ok(())
+        match forgotten {
+            Ok(true) => Ok(()),
+            _ => Err(DaemonError::Core(CoreDaemonError::NotFound(origin_hash))),
+        }
     }
 
     /// Pre-register a factory on the target node keyed by the
@@ -1967,33 +2008,49 @@ impl std::fmt::Debug for DaemonHandle {
 /// Runs in a tokio task spawned by the post-restore callback
 /// installed on `MigrationSubprotocolHandler`.
 async fn replay_subscriptions(inner: Arc<Inner>, origin_hash: u64) {
-    let bindings = match inner
+    let bindings = inner
         .registry
         .with_host(origin_hash, |host| host.bindings_snapshot().subscriptions)
-    {
-        Ok(list) => list,
-        Err(_) => return,
-    };
-    for sub in bindings {
+        .unwrap_or_default();
+    let keys = bindings.into_iter().map(|sub| (sub.publisher, sub.channel));
+    sync_subscriptions(&inner, origin_hash, keys.collect()).await;
+}
+
+/// Bring this node's membership of `channels` in line with the daemon's
+/// ledger: join those it has, and leave those that no daemon here has.
+///
+/// The ledger is read for each channel in turn, under `Inner::membership`,
+/// so that two of these, or one and a call to `unsubscribe_channel`, end with
+/// what the ledger says whichever comes last.
+async fn sync_subscriptions(inner: &Inner, origin_hash: u64, channels: Vec<(u64, ChannelName)>) {
+    for (publisher, channel) in channels {
+        let _membership = inner.membership.lock().await;
+        let held = inner
+            .registry
+            .with_host(origin_hash, |host| host.bindings_snapshot().subscriptions)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|sub| sub.publisher == publisher && sub.channel == channel);
+        let mesh = inner.mesh.inner();
+        let Some(sub) = held else {
+            let left = SubscriptionBinding {
+                publisher,
+                channel,
+                token_bytes: None,
+            };
+            leave_unheld_channels(inner, None, vec![left]).await;
+            continue;
+        };
         let token = sub
             .token_bytes
             .as_deref()
             .and_then(|bytes| PermissionToken::from_bytes(bytes).ok());
         let result = match token {
             Some(tok) => {
-                inner
-                    .mesh
-                    .inner()
-                    .subscribe_channel_with_token(sub.publisher, sub.channel.clone(), tok)
+                mesh.subscribe_channel_with_token(publisher, channel.clone(), tok)
                     .await
             }
-            None => {
-                inner
-                    .mesh
-                    .inner()
-                    .subscribe_channel(sub.publisher, sub.channel.clone())
-                    .await
-            }
+            None => mesh.subscribe_channel(publisher, channel.clone()).await,
         };
         if let Err(e) = result {
             // Non-fatal: one subscription failing (publisher
@@ -2005,8 +2062,8 @@ async fn replay_subscriptions(inner: Arc<Inner>, origin_hash: u64) {
             // event on the migration phase stream (plan §
             // *Error surface*) to surface failures programmatically.
             eprintln!(
-                "channel re-bind replay failed: daemon={:#x} channel={} publisher={:#x} error={}",
-                origin_hash, sub.channel, sub.publisher, e,
+                "channel re-bind replay failed: daemon={origin_hash:#x} channel={channel} \
+                 publisher={publisher:#x} error={e}",
             );
         }
     }

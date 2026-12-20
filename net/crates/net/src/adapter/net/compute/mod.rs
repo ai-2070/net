@@ -20,7 +20,7 @@ pub mod replica_group;
 mod scheduler;
 pub mod standby_group;
 
-pub use bindings::{DaemonBindings, SubscriptionBinding};
+pub use bindings::{DaemonBindings, MoveEntry, SubscriptionBinding, SubscriptionChange};
 pub use daemon::{
     DaemonControl, DaemonError, DaemonHealth, DaemonHostConfig, DaemonLifecycleEvent,
     DaemonLifecycleObserver, DaemonStats, MeshDaemon,

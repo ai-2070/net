@@ -11,6 +11,7 @@
 use bytes::{Buf, BufMut};
 
 use crate::adapter::net::channel::ChannelName;
+use crate::adapter::net::state::causal::CausalEvent;
 
 /// One subscription a daemon holds on a specific publisher for a
 /// specific channel. The `publisher` is a `node_id`; the `token`
@@ -31,6 +32,61 @@ pub struct SubscriptionBinding {
     /// Serialized `PermissionToken`, if the subscribe carried one.
     /// `None` on open (unauthenticated) channels.
     pub token_bytes: Option<Vec<u8>>,
+}
+
+/// Something that happened to a daemon after the snapshot it moves with, for
+/// the target to do again.
+#[derive(Debug, Clone)]
+pub enum MoveEntry {
+    /// It processed an event.
+    Event(CausalEvent),
+    /// It subscribed to a channel or left one.
+    Subscription(SubscriptionChange),
+}
+
+impl MoveEntry {
+    /// The bytes that have no fixed size.
+    pub(super) fn size(&self) -> usize {
+        match self {
+            Self::Event(event) => event.payload.len(),
+            Self::Subscription(SubscriptionChange { binding, .. }) => {
+                let token = binding.token_bytes.as_ref().map_or(0, Vec::len);
+                binding.channel.as_str().len() + token
+            }
+        }
+    }
+}
+
+/// A daemon subscribed to a channel, or left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionChange {
+    /// The subscription. Without its token if the daemon left.
+    pub binding: SubscriptionBinding,
+    /// Whether the daemon has it from here on.
+    pub held: bool,
+}
+
+impl SubscriptionChange {
+    /// One byte for `held`, then the binding as a [`DaemonBindings`] of one.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let subscriptions = vec![self.binding.clone()];
+        let mut bytes = vec![u8::from(self.held)];
+        bytes.extend(DaemonBindings { subscriptions }.to_bytes());
+        bytes
+    }
+
+    /// Decode what [`Self::to_bytes`] wrote; nothing else is accepted.
+    pub fn from_bytes(data: &[u8]) -> Option<Self> {
+        let (held, binding) = data.split_first()?;
+        let held = match held {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let mut bindings = DaemonBindings::from_bytes(binding)?.subscriptions;
+        let binding = bindings.pop().filter(|_| bindings.is_empty())?;
+        Some(Self { binding, held })
+    }
 }
 
 /// Per-daemon subscription ledger — the full set the daemon held at
@@ -184,6 +240,37 @@ mod tests {
 
     fn ch(s: &str) -> ChannelName {
         ChannelName::new(s).unwrap()
+    }
+
+    #[test]
+    fn a_subscription_change_decodes_to_itself_and_nothing_else() {
+        for (held, token_bytes) in [(true, Some(vec![1, 2, 3])), (true, None), (false, None)] {
+            let change = SubscriptionChange {
+                binding: SubscriptionBinding {
+                    publisher: 7,
+                    channel: ch("a/b"),
+                    token_bytes,
+                },
+                held,
+            };
+            let bytes = change.to_bytes();
+            assert_eq!(SubscriptionChange::from_bytes(&bytes), Some(change));
+            for len in 0..bytes.len() {
+                assert_eq!(SubscriptionChange::from_bytes(&bytes[..len]), None);
+            }
+        }
+        // A list of two, and of none.
+        let binding = SubscriptionBinding {
+            publisher: 7,
+            channel: ch("a"),
+            token_bytes: None,
+        };
+        let two = DaemonBindings {
+            subscriptions: vec![binding.clone(), binding],
+        };
+        let two = [vec![1], two.to_bytes()].concat();
+        assert_eq!(SubscriptionChange::from_bytes(&two), None);
+        assert_eq!(SubscriptionChange::from_bytes(&[1, 0, 0, 0, 0]), None);
     }
 
     #[test]
