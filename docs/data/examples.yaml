@@ -80,11 +80,10 @@ examples:
       c: observe.c
     absent: {}
     run:
-      # DropOldest is the one mode that loses events without reporting it, which
-      # is the whole point of the example. Measured, not assumed: 20,000 events
-      # into a 1024-slot buffer gave ingested=20000/dropped=0 for DropOldest and
-      # 1023/18977 for both DropNewest and FailProducer.
-      expect: "loses events silently"
+      # DropOldest is the one mode that loses events without telling the
+      # producer, which is the whole point of the example. 20,000 events into a
+      # 1024-slot buffer give dropped=0 for it, and the loss in evicted.
+      expect: "[Oo]ldest .*dropped=0 .*evicted=[1-9]"
       timeout_s: 120
       not_wired: {}
 

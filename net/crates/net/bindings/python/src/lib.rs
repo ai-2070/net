@@ -268,12 +268,17 @@ impl EventIterator {
 pub struct Stats {
     #[pyo3(get)]
     pub events_ingested: u64,
+    /// Events refused due to backpressure; the producer was told.
     #[pyo3(get)]
     pub events_dropped: u64,
+    /// Events accepted and then evicted from a full buffer to make room
+    /// for newer ones. This is the loss under `drop_oldest`, the default
+    /// mode, where the producer is told nothing.
+    #[pyo3(get)]
+    pub events_evicted: u64,
     /// Batches handed to the adapter: the only counter of dispatch
     /// progress. `events_ingested` counts what the bus accepted, not
-    /// what reached the adapter, and under the default `drop_oldest`
-    /// mode `events_dropped` does not see evictions.
+    /// what reached the adapter.
     #[pyo3(get)]
     pub batches_dispatched: u64,
 }
@@ -282,8 +287,8 @@ pub struct Stats {
 impl Stats {
     fn __repr__(&self) -> String {
         format!(
-            "Stats(events_ingested={}, events_dropped={}, batches_dispatched={})",
-            self.events_ingested, self.events_dropped, self.batches_dispatched
+            "Stats(events_ingested={}, events_dropped={}, events_evicted={}, batches_dispatched={})",
+            self.events_ingested, self.events_dropped, self.events_evicted, self.batches_dispatched
         )
     }
 }
@@ -878,6 +883,9 @@ impl Net {
                 .load(std::sync::atomic::Ordering::Relaxed),
             events_dropped: stats
                 .events_dropped
+                .load(std::sync::atomic::Ordering::Relaxed),
+            events_evicted: stats
+                .events_evicted
                 .load(std::sync::atomic::Ordering::Relaxed),
             batches_dispatched: stats
                 .batches_dispatched

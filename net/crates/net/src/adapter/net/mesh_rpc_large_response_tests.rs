@@ -769,3 +769,124 @@ async fn shared_request_deadline_stops_large_sender_before_credit_stall_timeout(
 async fn server_shutdown_stops_large_sender_and_releases_slot() {
     stopped_sender_returns_slot(SenderEnd::Shutdown).await;
 }
+
+/// Answers one full packet, once `0` calls are waiting to.
+struct TogetherHandler(tokio::sync::Barrier);
+#[async_trait::async_trait]
+impl RpcHandler for TogetherHandler {
+    async fn call(&self, _ctx: RpcContext) -> Result<RpcResponsePayload, RpcHandlerError> {
+        self.0.wait().await;
+        Ok(RpcResponsePayload {
+            status: RpcStatus::Ok,
+            headers: vec![],
+            body: Bytes::from(vec![b'x'; 7_900]),
+        })
+    }
+}
+
+/// Replies that finish together can be more than the reply stream's 64 KiB
+/// window. The ones that met a full window were dropped, and their callers
+/// waited out their deadlines.
+#[tokio::test]
+async fn replies_that_finish_together_all_arrive() {
+    const CALLS: usize = 64;
+    let (caller, server) = connected_pair(true).await;
+    let handler = TogetherHandler(tokio::sync::Barrier::new(CALLS));
+    let _serve = server.serve_rpc("together", Arc::new(handler)).unwrap();
+    let calls = (0..CALLS).map(|_| {
+        caller.call(
+            server.node_id(),
+            "together",
+            Bytes::new(),
+            CallOptions {
+                deadline: Some(Instant::now() + Duration::from_secs(10)),
+                ..Default::default()
+            },
+        )
+    });
+    let replies = futures::future::join_all(calls).await;
+    let lost = replies.iter().filter(|r| r.is_err()).count();
+    assert_eq!(lost, 0, "of {CALLS} replies");
+    assert!(replies.iter().flatten().all(|r| r.body.len() == 7_900));
+    caller.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// A caller whose window is full holds up neither another caller of the
+/// service nor its own reply for longer than the window stays full.
+#[tokio::test]
+async fn a_full_reply_window_holds_up_only_its_own_caller() {
+    let (slow, server) = connected_pair(false).await;
+    let quick = Arc::new(
+        MeshNode::new(
+            EntityKeypair::generate(),
+            MeshNodeConfig::new("127.0.0.1:0".parse().unwrap(), [0x42; 32]),
+        )
+        .await
+        .unwrap(),
+    );
+    let accept = {
+        let (server, quick_id) = (server.clone(), quick.node_id());
+        tokio::spawn(async move { server.accept(quick_id).await.unwrap() })
+    };
+    quick
+        .connect(server.local_addr(), server.public_key(), server.node_id())
+        .await
+        .unwrap();
+    accept.await.unwrap();
+    for node in [&slow, &quick, &server] {
+        node.start();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _serve = server
+        .serve_rpc("window", Arc::new(SizedHandler(calls.clone())))
+        .unwrap();
+    let call = |from: &Arc<MeshNode>| {
+        let (from, to) = (from.clone(), server.node_id());
+        tokio::spawn(async move {
+            let options = CallOptions {
+                deadline: Some(Instant::now() + Duration::from_secs(10)),
+                ..Default::default()
+            };
+            from.call(to, "window", Bytes::from_static(b"x"), options)
+                .await
+        })
+    };
+    // Both are subscribed to their reply channels before the window fills.
+    call(&slow).await.unwrap().unwrap();
+    call(&quick).await.unwrap().unwrap();
+
+    let channel = ChannelName::new(&format!(
+        "window.replies.{:016x}",
+        slow.identity.entity_id().origin_hash()
+    ))
+    .unwrap();
+    let stream = MeshNode::publish_stream_id(&ChannelId::new(channel));
+    let session = server.peers.get(&slow.node_id()).unwrap().session.clone();
+    let credit = session.try_stream(stream).unwrap().tx_credit_remaining();
+    // Not through the guard: it takes a sequence number as well, and the
+    // caller would wait for the packet that never carried it.
+    assert!(session
+        .try_stream(stream)
+        .unwrap()
+        .try_acquire_tx_credit(credit));
+    let waiting: Vec<_> = (0..3).map(|_| call(&slow)).collect();
+    while calls.load(Ordering::SeqCst) < 5 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let others = tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..5 {
+            call(&quick).await.unwrap().unwrap();
+        }
+    });
+    others.await.expect("the other caller is served meanwhile");
+    assert!(waiting.iter().all(|call| !call.is_finished()));
+
+    session.try_stream(stream).unwrap().refund_tx_credit(credit);
+    for call in waiting {
+        assert_eq!(call.await.unwrap().unwrap().body.len(), 5);
+    }
+    for node in [slow, quick, server] {
+        node.shutdown().await.unwrap();
+    }
+}

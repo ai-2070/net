@@ -213,6 +213,10 @@ int net_poll(
 /*
  * Get event bus statistics.
  *
+ * The object holds events_ingested, events_dropped (refused; the producer was
+ * told), events_evicted (accepted, then evicted to make room for newer events:
+ * the loss under the default DropOldest mode) and batches_dispatched.
+ *
  * @param handle Event bus handle.
  * @param out_buffer Output buffer for JSON statistics.
  * @param buffer_len Size of output buffer.

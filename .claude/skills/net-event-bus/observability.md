@@ -2,7 +2,7 @@
 
 Under the default `DropOldest` (and the alternative `DropNewest`) backpressure modes, the bus loses events **silently** — `emit()` returns success even when the event was evicted. Without instrumentation you have no signal that data is being lost. This file lists the stats surfaces every SDK exposes, what each counter means, the tuning knobs, and how to wire them into Prometheus / OpenTelemetry.
 
-If your service ships to production on the default config without scraping `events_dropped`, you will not learn about your first outage from the bus.
+If your service ships to production on the default config without scraping `events_evicted`, you will not learn about your first outage from the bus.
 
 ---
 
@@ -17,14 +17,15 @@ Source: `net/crates/net/sdk/src/net.rs:26-33` (the SDK `Stats` struct) and `net/
 | Field | Type | Meaning |
 |---|---|---|
 | `events_ingested` | `u64` | Total events the bus accepted into a shard's ring buffer. |
-| `events_dropped` | `u64` | Events the bus rejected — either evicted by `DropOldest`, dropped at the boundary by `DropNewest`, surfaced as `Ingestion` errors under `FailProducer`, or sampled away under `Sample(N)`. Includes events that timed out at the Phase 3 adapter-flush barrier. |
+| `events_dropped` | `u64` | Events the bus refused — dropped at the boundary by `DropNewest`, surfaced as `Ingestion` errors under `FailProducer`, or sampled away under `Sample(N)` — and events lost in a shutdown. Not evictions. |
+| `events_evicted` | `u64` | Events accepted and then evicted to make room for newer ones under `DropOldest`, the default. The producer is told nothing. Not in releases up to 0.49. |
 | `batches_dispatched` | `u64` | Batches successfully handed to the adapter. |
 
 The underlying `EventBusStats` (visible via `node.bus().stats()`) additionally exposes `events_dispatched: AtomicU64` — total events that made it through to the adapter (sum across batches). The Phase 2 flush invariant is stated against this counter:
 
-> By the time `flush()` returns, `events_dispatched + events_dropped >= events_ingested_at_flush_entry` (`net/crates/net/src/bus.rs:168-171`).
+> By the time `flush()` returns, `events_dispatched + events_lost_after_ingest + events_evicted >= events_ingested_at_flush_entry`, unless it gave up at its deadline (2 s at most) with a warning.
 
-Every event ingested before the flush call is accounted for in exactly one bucket — dispatched or dropped.
+Every event ingested before the flush call is accounted for in exactly one bucket — dispatched, lost after it was accepted, or evicted.
 
 ### TypeScript (`Stats`)
 
@@ -34,8 +35,10 @@ Source: `net/crates/net/bindings/node/index.d.ts:1890-1895`.
 |---|---|---|
 | `eventsIngested` | `bigint` | Same as Rust `events_ingested`. |
 | `eventsDropped` | `bigint` | Same as Rust `events_dropped`. |
+| `eventsEvicted` | `bigint` | Same as Rust `events_evicted`. |
+| `batchesDispatched` | `bigint` | Same as Rust `batches_dispatched`. |
 
-The TS binding **does not surface `batches_dispatched`** at the `Stats` shape. If you need it, drop into the Rust core via a custom binding. The values are `bigint` not `number` because production busses outrun `i64::MAX` on a multi-month uptime — don't `Number(s.eventsIngested)` blindly.
+The values are `bigint` not `number` because production busses outrun `i64::MAX` on a multi-month uptime — don't `Number(s.eventsIngested)` blindly.
 
 ### Python (`net.Stats`)
 
@@ -45,8 +48,10 @@ Source: `net/crates/net/bindings/python/src/lib.rs:159-172` and `net/crates/net/
 |---|---|---|
 | `events_ingested` | `int` | Same as Rust. |
 | `events_dropped` | `int` | Same as Rust. |
+| `events_evicted` | `int` | Same as Rust. |
+| `batches_dispatched` | `int` | Same as Rust. |
 
-Python also does not surface `batches_dispatched`. Python int handles `u64` natively.
+Python int handles `u64` natively.
 
 ### Go / C (`net_stats_t`)
 
@@ -58,6 +63,9 @@ Source: `net/crates/net/include/net.h:92-97`. Exposed via `net_stats(handle, buf
 | `events_dropped` | `uint64_t` | Same as Rust. |
 | `batches_dispatched` | `uint64_t` | Same as Rust. |
 
+`net_stats_t` is allocated by the caller, so its layout is fixed and it has no
+`events_evicted`. That counter is in the JSON form only.
+
 **The Go binding does *not* use these field names.** It mirrors `net_stats_ex`
 in *content*, but the struct is Go-cased and one field is misspelled:
 
@@ -65,28 +73,29 @@ in *content*, but the struct is Go-cased and one field is misspelled:
 |---|---|
 | `EventsIngested` | — |
 | `EventsDropped` | — |
+| `EventsEvicted` | From the JSON form, which is what the Go binding reads. |
 | `BatchesDispatched` | First shipped misspelled as `BatchesDispathed`. That name remains as a deprecated alias with the same value; a release from before the fix has only the misspelling. |
 
 The `json:` tags do carry the snake_case names, so a JSON round-trip looks like
 the C header; direct field access does not. `Stats()` also returns
 `(*Stats, error)` in Go, where the other bindings return the struct directly.
 
-`examples/observe.go` uses all three fields, so this stays true or CI breaks.
+`examples/observe.go` uses all four fields, so this stays true or CI breaks.
 
 ### Cross-SDK naming
 
-Snake-case everywhere except TS, which is camel-case (`eventsIngested` / `eventsDropped`). Field set is **not** uniform: Rust, Go, and C have all three counters; TS and Python expose only ingested + dropped.
+Snake-case everywhere except TS, which is camel-case (`eventsIngested` / `eventsDropped` / `eventsEvicted`). Every binding has all four counters, except C's `net_stats_t`, which lacks `events_evicted`.
 
 ---
 
 ## The silent-drop trap
 
-Under `DropOldest` (default) and `DropNewest`, **nothing surfaces at the call site when an event is dropped.** `emit()` returns a `Receipt`. `publish()` returns `true`. The drop is visible only in `events_dropped`.
+Under `DropOldest` (default) and `DropNewest`, **nothing surfaces at the call site when an event is dropped.** `emit()` returns a `Receipt`. `publish()` returns `true`. The loss is visible only in `events_evicted` (`DropOldest`) or `events_dropped` (`DropNewest`).
 
 Always alert on:
 
-- **Rate** — `rate(events_dropped[1m]) > 0` sustained for >5 minutes.
-- **Ratio** — `events_dropped / (events_ingested + events_dropped)`. >1% sustained means something is genuinely wrong (consumer can't keep up, transport is slow, shards are too few). Spikes during scale events are normal — alert on the sustained baseline, not the peaks.
+- **Rate** — `rate(events_dropped[1m]) + rate(events_evicted[1m]) > 0` sustained for >5 minutes.
+- **Ratio** — `(events_dropped + events_evicted) / (events_ingested + events_dropped)`. >1% sustained means something is genuinely wrong (consumer can't keep up, transport is slow, shards are too few). Spikes during scale events are normal — alert on the sustained baseline, not the peaks.
 
 If the workload cannot tolerate silent drops at all, switch to `Backpressure::FailProducer` so the producer learns synchronously. That trades silent loss for a noisy error path — pick deliberately.
 
@@ -185,6 +194,7 @@ use prometheus::{IntGauge, register_int_gauge};
 
 let ingested = register_int_gauge!("net_events_ingested", "Total ingested").unwrap();
 let dropped  = register_int_gauge!("net_events_dropped",  "Total dropped").unwrap();
+let evicted  = register_int_gauge!("net_events_evicted",  "Total evicted").unwrap();
 
 tokio::spawn({
     let node = node.clone();
@@ -195,6 +205,7 @@ tokio::spawn({
             let s = node.stats();
             ingested.set(s.events_ingested as i64);
             dropped.set(s.events_dropped as i64);
+            evicted.set(s.events_evicted as i64);
         }
     }
 });
@@ -233,7 +244,7 @@ Do not try to map each bus event to an OTel span — they are aggregate counters
 | Knob | Where | When to touch |
 |---|---|---|
 | `shards` | `Net::builder().shards(N)` (Rust) / `NetNode({ shards: N })` (TS) / `Net(num_shards=N)` (Py/Go/C) | Default = `available_parallelism()`. Increase only if a single shard's drain worker is CPU-saturated. |
-| `ring_buffer_capacity` | builder / config (`net/crates/net/src/config.rs:21`) | Default `1 << 20` per shard. Increase if `events_dropped` spikes on bursty traffic. Memory cost = `shards × capacity × avg_event_size`. |
+| `ring_buffer_capacity` | builder / config (`net/crates/net/src/config.rs:21`) | Default `1 << 16` per shard. Increase if `events_evicted` or `events_dropped` spikes on bursty traffic. Memory cost = `shards × capacity × avg_event_size`. |
 | `batch.max_delay` | `BatchConfig` (`net/crates/net/src/config.rs:301,317`) | Default `10 ms`. Lower for latency, higher for throughput. Presets: `low_latency` = 1 ms, `high_throughput` = 5 ms. |
 | `backpressure` | `Backpressure::{DropOldest,DropNewest,FailProducer,Sample(N)}` (`net/crates/net/sdk/src/config.rs:12-29`) | `DropOldest` (default) = newest-wins. `DropNewest` = oldest-wins. `FailProducer` surfaces a real error. `Sample(N)` keeps 1-in-N when overloaded. |
 | `adapter_timeout` | builder (`net/crates/net/src/config.rs:39,73`) | Phase 3 cap on `adapter.flush()`. Default `30 s`. Lower if your adapter is local + cheap; events that miss this window count toward `events_dropped`. |
@@ -245,7 +256,7 @@ Do not try to map each bus event to an OTel span — they are aggregate counters
 
 ## Phase 2 flush invariant
 
-`flush()` is a delivery barrier. It blocks until `events_dispatched + events_dropped >= events_ingested_at_flush_entry` (`net/crates/net/src/bus.rs:859-905`). Every event ingested before the call entered is, by the time `flush` returns, accounted for in exactly one bucket — dispatched to the adapter or counted as a drop. Use `flush()` before `shutdown()` if you cannot tolerate the in-flight loss documented in `runtime.md` § "The shutdown contract".
+`flush()` is a delivery barrier. It blocks until `events_dispatched + events_lost_after_ingest + events_evicted >= events_ingested_at_flush_entry`, or its deadline passes. Every event ingested before the call entered is then accounted for in exactly one bucket — dispatched to the adapter, lost after it was accepted, or evicted. Use `flush()` before `shutdown()` if you cannot tolerate the in-flight loss documented in `runtime.md` § "The shutdown contract".
 
 Default shutdown budget under default config: Phase 1 (~5 s ring drain) + Phase 2 (~2 s flush wait) + Phase 3 (`adapter_timeout`, default 30 s). If you've lowered `adapter_timeout`, the total shutdown deadline shrinks accordingly.
 

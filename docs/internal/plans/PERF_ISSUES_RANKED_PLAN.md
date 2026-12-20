@@ -65,6 +65,7 @@ Newest last. The tables below keep the state as audited.
 | 47 | 2026-12-20 | A newly dialed peer adds one line to the peer store; a moved or released one still rewrites it. Writers no longer share the temporary file | `a_new_peer_is_appended_and_every_other_change_rewrites`, `concurrent_dials_are_all_recorded` |
 | 42 | 2026-12-20 | Task and memory queries order references and copy only what they return. The 10 newest of 10,000 tasks: 1.09 → 0.09 ms, in a model of the loop. Every match is still visited | `agrees_with_a_stable_sort_and_truncate` |
 | 43, Deck | 2026-12-20 | The Deck's audit, log, failure and status streams, `watch`, audit queries and ICE simulation read the shared snapshot instead of copying it on each poll. `snapshots()` still copies, since it hands the snapshot over. MeshOS still builds two per 500 ms | The existing Deck tests. Not timed |
+| 28, events | 2026-12-20 | On its own branch, PR #1653: three C functions return events as byte records, and Go's `ReadRange`, `Tail` and `RecvShard` use them. Reading 100 events of 1 KiB from Go: 1.52 → 0.029 ms. Node's `poll` moves a payload nothing else holds. Tasks, memories and statistics still cross as JSON | `events_as_bytes_match_the_json_form`, `shard_records_have_the_documented_layout`, `abi_stability_records_test.go` |
 
 ## How to read the tables
 

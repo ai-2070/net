@@ -10,12 +10,12 @@
 //! The usual advice — "backpressure is silent, so watch `events_dropped`" — is
 //! wrong for the one mode where it matters most, and that mode is the default.
 //!
-//! Both counters sit at the **producer boundary**: they record what the bus
-//! accepted or refused from you, not what survived to an adapter.
+//! `events_dropped` sits at the **producer boundary**: it counts what the bus
+//! refused from you, not what was lost after it was accepted.
 //!
 //!   - `DropOldest` (the default) evicts to make room, so the producer always
-//!     succeeds and `events_dropped` never moves. Events are lost and nothing
-//!     in-process says so.
+//!     succeeds and `events_dropped` never moves. The loss shows only in
+//!     `events_evicted`.
 //!   - `DropNewest` and `FailProducer` refuse the producer instead, so the
 //!     `emit` call *and* `events_dropped` both see it.
 //!
@@ -50,8 +50,8 @@ async fn measure(label: &str, mode: Backpressure) -> net_sdk::error::Result<()> 
 
     let s = node.stats();
     println!(
-        "{label:<13} ingested={:<6} dropped={:<6} emit_errors={}",
-        s.events_ingested, s.events_dropped, refused
+        "{label:<13} ingested={:<6} dropped={:<6} evicted={:<6} emit_errors={}",
+        s.events_ingested, s.events_dropped, s.events_evicted, refused
     );
 
     node.shutdown().await
@@ -63,7 +63,7 @@ async fn main() -> net_sdk::error::Result<()> {
     measure("DropOldest", Backpressure::DropOldest).await?;
     measure("DropNewest", Backpressure::DropNewest).await?;
     measure("FailProducer", Backpressure::FailProducer).await?;
-    println!("\nDropOldest loses events silently — and it is the default.");
-    println!("The other two refuse the producer, so emit() and the counter agree.");
+    println!("\nDropOldest tells the producer nothing — and it is the default. Watch evicted.");
+    println!("The other two refuse the producer, so emit() and dropped agree.");
     Ok(())
 }

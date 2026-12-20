@@ -10,11 +10,11 @@ import (
 // keeps in step, so code written against either reads the same number.
 func TestStatsCarriesBothSpellingsOfBatchesDispatched(t *testing.T) {
 	stats, err := parseStats([]byte(
-		`{"events_ingested":7,"events_dropped":2,"batches_dispatched":5}`))
+		`{"events_ingested":7,"events_dropped":2,"events_evicted":3,"batches_dispatched":5}`))
 	if err != nil {
 		t.Fatalf("parseStats: %v", err)
 	}
-	if stats.EventsIngested != 7 || stats.EventsDropped != 2 {
+	if stats.EventsIngested != 7 || stats.EventsDropped != 2 || stats.EventsEvicted != 3 {
 		t.Fatalf("counters = %+v", stats)
 	}
 	if stats.BatchesDispatched != 5 {

@@ -8,12 +8,13 @@
  * The usual advice — "backpressure is silent, so watch events_dropped" — is
  * wrong for the one mode where it matters most, and that mode is the default.
  *
- * Both counters sit at the producer boundary: they record what the bus accepted
- * or refused from you, not what survived to an adapter.
+ * events_dropped sits at the producer boundary: it counts what the bus refused
+ * from you, not what was lost after it was accepted.
  *
  *   - DropOldest (the default) evicts to make room, so net_ingest_raw always
- *     succeeds and events_dropped never moves. Events are lost and nothing
- *     in-process says so.
+ *     succeeds and events_dropped never moves. The loss shows only in
+ *     events_evicted, which net_stats_t does not have (its layout is fixed):
+ *     read it from net_stats, the JSON form.
  *   - DropNewest and FailProducer refuse the producer instead, so the ingest
  *     call and events_dropped both see it.
  *
@@ -27,6 +28,7 @@
 
 #include "net.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int measure(const char *mode, const char *config) {
@@ -43,6 +45,18 @@ static int measure(const char *mode, const char *config) {
         if (net_ingest_raw(node, json, len) < 0) refused++;
     }
 
+    char json_stats[1024];
+    int written = net_stats(node, json_stats, sizeof json_stats - 1);
+    if (written < 0) {
+        fprintf(stderr, "net_stats failed\n");
+        net_shutdown(node);
+        return 1;
+    }
+    json_stats[written] = '\0';
+    const char *key = "\"events_evicted\":";
+    const char *found = strstr(json_stats, key);
+    unsigned long long evicted = found ? strtoull(found + strlen(key), NULL, 10) : 0;
+
     net_stats_t stats;
     if (net_stats_ex(node, &stats) < 0) {
         fprintf(stderr, "net_stats_ex failed\n");
@@ -50,10 +64,11 @@ static int measure(const char *mode, const char *config) {
         return 1;
     }
 
-    printf("%-14s ingested=%-6llu dropped=%-6llu batches=%-6llu ingest_errors=%ld\n",
+    printf("%-14s ingested=%-6llu dropped=%-6llu evicted=%-6llu batches=%-6llu ingest_errors=%ld\n",
            mode,
            (unsigned long long)stats.events_ingested,
            (unsigned long long)stats.events_dropped,
+           evicted,
            (unsigned long long)stats.batches_dispatched,
            refused);
 
@@ -76,7 +91,7 @@ int main(void) {
                 "{\"num_shards\":1,\"ring_buffer_capacity\":1024,"
                 "\"backpressure_mode\":\"FailProducer\"}")) return 1;
 
-    printf("\nDropOldest loses events silently — and it is the default.\n");
-    printf("The other two refuse the producer, so ingest and the counter agree.\n");
+    printf("\nDropOldest tells the producer nothing — and it is the default.\n");
+    printf("Watch evicted. The other two refuse, so ingest and dropped agree.\n");
     return 0;
 }

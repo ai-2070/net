@@ -78,14 +78,14 @@ These bite regardless of language.
 - **Subscribe is hot.** A subscriber sees events emitted *after* it subscribed,
   plus whatever is still in the ring buffer. There is no replay-from-zero. If
   the user wants replay, that is RedEX or an adapter — not the bus.
-- **`events_dropped` does not detect the default mode's losses.** Both counters
-  sit at the *producer* boundary: they record what the bus accepted or refused
-  from you, not what survived to an adapter. `drop_oldest` — the default —
-  evicts to make room, so the producer always succeeds and the counter never
-  moves. `drop_newest` and `fail_producer` refuse the producer, so the emit call
-  and the counter agree. If you need to know that events were lost under the
-  default, compare against what the adapter received downstream.
-  `examples/observe.*` prints all three side by side.
+- **`events_dropped` does not detect the default mode's losses.** It sits at the
+  *producer* boundary and counts what the bus refused from you. `drop_oldest` —
+  the default — evicts to make room, so the producer always succeeds and
+  `events_dropped` never moves: that loss is in `events_evicted`
+  (`eventsEvicted` in TypeScript, `EventsEvicted` in Go; C reads it from the
+  JSON of `net_stats`). `drop_newest` and `fail_producer` refuse the producer,
+  so the emit call and `events_dropped` agree. `examples/observe.*` prints all
+  three side by side. Releases up to 0.49 have no `events_evicted`.
 - **`_channel` is reserved** in TypeScript and Python channel payloads. Do not
   put your own field there.
 - **Transport is set at construction.** A node has exactly one. To bridge
