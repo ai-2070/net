@@ -385,7 +385,8 @@ fn batch_packets_within(
 /// datagram was a hole nothing could fill. Now every packet has a reserved
 /// retransmit slot, the stream's effective mode and the boundary. Their bytes
 /// are debited without refusal — they never had byte backpressure — and
-/// they are not congestion-gated, but a reliable batch the descriptor window
+/// they are not held to the session's congestion window, only counted in it,
+/// as a batch is refused or sent as a whole. But a reliable batch the descriptor window
 /// cannot own is refused before anything is sent.
 pub(super) fn admit_batch(
     session: &Arc<NetSession>,
@@ -769,6 +770,53 @@ fn retire_session_receive_lifetime(
 fn retire_session_lifetime(session: &Arc<NetSession>) {
     session.retire_receive_lifetime();
     session.deactivate();
+}
+
+/// Rebuild `resends` and send them back where `parsed`, which asked or made
+/// room for them, came from.
+///
+/// `dispatch_packet` is sync, so this encrypts the packets under the
+/// session's builder and hands the awaiting sends to a task.
+fn resend_from_dispatch(
+    session: &NetSession,
+    resends: Vec<Arc<super::RetransmitDescriptor>>,
+    parsed: &ParsedPacket,
+    from_node: u64,
+    ctx: &DispatchCtx,
+) {
+    if resends.is_empty() {
+        return;
+    }
+    let packets: Vec<Bytes> = {
+        let pool = session.thread_local_pool();
+        let mut builder = pool.get();
+        resends
+            .iter()
+            .map(|d| rebuild_packet(&mut builder, d))
+            .collect()
+    };
+    // Resend along the peer's own route: across a relay hop the repair rides
+    // a routing header like everything else.
+    let route = ctx
+        .peers
+        .get(&from_node)
+        .map(|p| p.wire_route(ctx.local_node_id))
+        .filter(|r| r.addr == parsed.source)
+        .unwrap_or(WireRoute {
+            addr: parsed.source,
+            header: None,
+        });
+    let sink = ctx.sink.clone();
+    let control_stats = ctx.control_stats.clone();
+    tokio::spawn(async move {
+        for p in packets {
+            if sink.send(&route.frame(&p), route.addr).await.is_ok() {
+                control_stats
+                    .retransmit_packets_sent
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
 }
 
 /// Capability gate for `StreamAckRanges` emission (STREAM_ACK_BATCHING
@@ -35650,8 +35698,12 @@ impl MeshNode {
                             // cumulative ack (H-9) — stops acked packets
                             // from lingering, timing out, and spuriously
                             // resending (or, post-H-3, spuriously failing).
-                            state.with_reliability(|r| r.on_ack(grant.ack_seq));
+                            let resends = state.with_reliability(|r| {
+                                r.on_ack(grant.ack_seq);
+                                r.take_resends()
+                            });
                             drop(state);
+                            resend_from_dispatch(session, resends, &parsed, from_node, ctx);
                             ctx.tx_progress
                                 .advanced(session.session_id(), grant.stream_id);
                         }
@@ -35675,7 +35727,6 @@ impl MeshNode {
         // to a spawned task.
         if parsed.header.subprotocol_id == SUBPROTOCOL_STREAM_NACK {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
-            let mut packets: Vec<Bytes> = Vec::new();
             for payload in events {
                 let sn = match StreamNack::decode(&payload) {
                     Ok(sn) => sn,
@@ -35696,44 +35747,8 @@ impl MeshNode {
                     missing_bitmap: sn.missing_bitmap,
                 };
                 let descriptors = state.with_reliability(|r| r.on_nack(&nack));
-                if descriptors.is_empty() {
-                    continue;
-                }
-                let pool = session.thread_local_pool();
-                let mut builder = pool.get();
-                for d in &descriptors {
-                    // PERF_AUDIT §2.10: `builder.build` already
-                    // returns owned `Bytes`; the pre-fix
-                    // `Bytes::copy_from_slice(&p)` added a second
-                    // allocation + full-packet memcpy per
-                    // retransmit. Loss-path only, but the burst
-                    // fires exactly when the link is stressed.
-                    packets.push(rebuild_packet(&mut builder, d));
-                }
-            }
-            if !packets.is_empty() {
-                let sink = ctx.sink.clone();
-                // Resend along the peer's own route: across a relay hop
-                // the repair rides a routing header like everything else.
-                let route = ctx
-                    .peers
-                    .get(&from_node)
-                    .map(|p| p.wire_route(ctx.local_node_id))
-                    .filter(|r| r.addr == parsed.source)
-                    .unwrap_or(WireRoute {
-                        addr: parsed.source,
-                        header: None,
-                    });
-                let control_stats = ctx.control_stats.clone();
-                tokio::spawn(async move {
-                    for p in packets {
-                        if sink.send(&route.frame(&p), route.addr).await.is_ok() {
-                            control_stats
-                                .retransmit_packets_sent
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                });
+                drop(state);
+                resend_from_dispatch(session, descriptors, &parsed, from_node, ctx);
             }
             return;
         }
@@ -35744,7 +35759,7 @@ impl MeshNode {
         // retransmit window so the RTO backstop resends only the
         // genuinely missing ones — pre-R-3 a single lost head packet
         // RTO-flooded every tracked packet behind it and collapsed
-        // cwnd. Accepted unconditionally: the capability gate applies
+        // the window. Accepted unconditionally: the capability gate applies
         // to EMISSION only (negotiation, not authority).
         if parsed.header.subprotocol_id == SUBPROTOCOL_STREAM_ACK {
             let events = EventFrame::read_events(decrypted, parsed.header.event_count);
@@ -35763,8 +35778,12 @@ impl MeshNode {
                 let Some(state) = session.try_stream(ack.stream_id) else {
                     continue;
                 };
-                state.with_reliability(|r| r.on_ack_ranges(ack.ack_seq, &ack.ranges));
+                let resends = state.with_reliability(|r| {
+                    r.on_ack_ranges(ack.ack_seq, &ack.ranges);
+                    r.take_resends()
+                });
                 drop(state);
+                resend_from_dispatch(session, resends, &parsed, from_node, ctx);
                 ctx.tx_progress
                     .advanced(session.session_id(), ack.stream_id);
             }
@@ -51276,8 +51295,8 @@ impl MeshNode {
         // with no statement of where reliability began (WIRE-03). Its
         // retransmit slot is reserved, so the window can no longer evict
         // an unacknowledged publish to make room (RPC-06): a full window
-        // refuses as backpressure. Publish was never congestion-gated and
-        // has no retry contract, so it stays ungated.
+        // refuses as backpressure, and so does the session's congestion
+        // window.
         let needed = wire_bytes_for_payload(payload_bytes);
         let credit_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         // Bounded exponential backoff between credit attempts (review
@@ -51307,11 +51326,13 @@ impl MeshNode {
                 requested_reliable: reliable,
                 lossy: false,
                 credit: CreditMode::Windowed,
-                congestion: false,
+                congestion: true,
                 reservation: None,
             }) {
                 TxAdmission::Admitted(ticket) => break ticket,
-                TxAdmission::WindowFull | TxAdmission::DescriptorsFull
+                TxAdmission::WindowFull
+                | TxAdmission::DescriptorsFull
+                | TxAdmission::CongestionFull
                     if fragment_session.is_some()
                         && tokio::time::Instant::now() < credit_deadline =>
                 {
@@ -56830,7 +56851,7 @@ impl MeshNode {
         // Refuses a stream that isn't open, or whose live state is a
         // different lifetime than the handle's (a close + reopen under the
         // same id must not silently reroute the send), and a reliable call
-        // the descriptor or congestion window cannot own — retryable,
+        // the descriptor window cannot own — retryable,
         // because an acknowledgement frees a slot, and refused before the
         // first commit, so `send_with_retry` may replay the whole slice.
         // A one-packet call's admission is all of that by itself.
@@ -57278,6 +57299,14 @@ impl MeshNode {
             let batch = std::slice::from_ref(&piece);
             let piece_bytes = wire_bytes_for_payload(EventFrame::LEN_SIZE + piece.len());
             loop {
+                // Each piece waits for its own room in the congestion
+                // window: a group is admitted whole, but eight packets at
+                // once are too much for a narrow link.
+                if !ticket.try_clear(piece_bytes) {
+                    await_credit_or_stall(&mut pacer, || self.watch_stream(stream), stall_deadline)
+                        .await?;
+                    continue;
+                }
                 // The stamp is one-shot: `build` consumes it, so it
                 // is set on every attempt.
                 builder.set_fragment(stamp.fragment_id, stamp.fragment_offset, stamp.frag_flags);

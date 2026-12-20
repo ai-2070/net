@@ -1,7 +1,7 @@
 # Stream windows and congestion control (audit issue 59)
 
-**Status:** approved 2026-12-20, with every recommendation below. Step 1 is
-built; steps 2 and 3 are not.
+**Status:** approved 2026-12-20, with every recommendation below. Steps 1
+and 2 are built; step 3 is not.
 
 ## Summary
 
@@ -99,21 +99,28 @@ above, with loss and on loopback there is no difference beyond the noise.
 
 ### Step 2: one congestion window per session
 
-- The congestion window, its threshold and the reaction to loss move from
-  `ReliableStream` to the session. A loss on any stream cuts the shared window,
-  once per round trip.
-- It starts at 32 packets for the session, which is what each stream starts
-  with now.
+- The congestion window moves from `ReliableStream` to the session
+  (`wire/src/path.rs`). It counts bytes, not packets, as packets differ a
+  hundredfold in size. A loss on any stream cuts it, once per round trip.
+- It starts at 256 KiB, 32 full packets, which is what each stream started with.
+- Each packet asks for room just before it is sent, so a large event no longer
+  goes out as a burst of eight.
 - A stream with nothing in flight may always send one packet, so no stream
-  starves and none can deadlock on the others.
-- Waiting senders are served in turn. They wait as they do for credit today.
-- It applies to every reliable sender. Channel publishes and RPC replies are
-  exempt from congestion control today; they would wait instead, up to the
-  limits they already have for a full window (5 s and 30 s).
+  starves and none can deadlock on the others. One with less than its share of
+  the window has a claim on what the larger ones get acknowledged.
+- Lost packets are held to it too, and go before new ones. All of them used to
+  be sent again at once. The oldest one of a stream never waits.
+- It applies to every reliable sender that can wait. Publishes and RPC replies
+  wait up to the limits they already have for a full window (5 s and 30 s).
+  RPC requests now wait as well, up to the call's deadline; they used to fail
+  on a full window. Raw batches (`send_to_peer_node`, `send_routed`) and browser
+  peers do not ask, but what they send counts.
 - Slow start ends when the round trip grows clearly above the session's
-  minimum, not only at the first loss. Otherwise one large window overshoots
-  a short queue: 2.9 MB/s with 1 MiB on the 5 MB/s link, against 4.6 with 256
-  KiB.
+  minimum, not only at the first loss.
+- While the round trip shows no queue, a loss is taken for a bad link: the
+  window gives up an eighth, not half, and grows by a sixteenth per round trip
+  if that is more than a packet. With Reno's rules alone, one window for eight
+  streams fell from 9.4 to 2.2 MB/s at 1% loss and 50 ms.
 
 Fire-and-forget traffic stays outside: it has no acknowledgements to count
 with. It keeps its own window.
@@ -134,6 +141,30 @@ with. It keeps its own window.
   go.
 
 There is no new message on the wire in any step.
+
+### Step 2, measured
+
+Against master with step 1, 8 streams with 64 KiB windows or 8 blob chunks,
+two or three runs each:
+
+| Case | Before | With step 2 |
+|---|---|---|
+| 8 streams, 5 MB/s, 50 ms of queue | 4.0–4.6 MB/s, 5% resent | 4.4–4.8, 2% |
+| 8 streams, 5 MB/s, 5 ms of queue | streams fail | 3.0–3.5, 4% |
+| 8 streams, 2 MB/s | 1.7–1.9, 18% | 1.9–2.0, 0.4% |
+| 8 streams, 1 MB/s | streams fail | 1.0, 2% |
+| 8 chunks, 3 MB/s, 50 ms of queue | 0 and 2 of 8 fail, 36% | none fail, 1.5% |
+| 8 chunks, 3 MB/s, 5 ms of queue | 6 and 7 of 8 fail | none fail, 6% |
+| 8 chunks, 1 MB/s | 4 and 6 of 8 fail | none fail, 2.5% |
+| 1 stream, 1 MiB window, 1% loss, 50 ms | 2.3–2.5 MB/s | 7.6–9.8 |
+| **8 streams, 1% loss, 50 ms** | 9.3–9.5 MB/s | **5.6–6.3** |
+| **8 chunks, 50 ms, no limit** | 36 MB/s | **29** |
+| 8 streams, loopback, 4 MiB buffers | 736 MB/s | 706 |
+| **8 streams, loopback, 208 KiB buffers** | 557 MB/s | **444** |
+| 64 streams, loopback, 208 KiB buffers | 119 MB/s | 302 |
+
+The bold rows are the price. Eight windows recover from random loss, and fill a
+fast link, sooner than one.
 
 ## Memory
 

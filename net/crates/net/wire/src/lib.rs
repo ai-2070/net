@@ -62,6 +62,7 @@ pub mod crypto;
 pub mod event;
 pub mod noise_resolver;
 pub mod parsed_packet;
+pub mod path;
 pub mod peer_addr;
 pub mod pool;
 pub mod protocol;

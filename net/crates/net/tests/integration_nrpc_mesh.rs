@@ -124,6 +124,35 @@ impl RpcHandler for SlowHandler {
 // Tests.
 // ============================================================================
 
+/// More requests at once than the window of their stream takes wait for it.
+/// The ones past the first 64 KiB used to fail as a transport error.
+#[tokio::test]
+async fn calls_wait_for_room_in_the_request_window() {
+    const CALLS: usize = 100;
+    let (caller, server) = (build_node().await, build_node().await);
+    handshake_pair(&caller, &server).await;
+    let _serve = server.serve_rpc("echo", Arc::new(EchoHandler)).unwrap();
+    let body = Bytes::from(vec![7u8; 4096]);
+    let calls = (0..CALLS).map(|_| {
+        let opts = CallOptions {
+            deadline: Some(Instant::now() + Duration::from_secs(20)),
+            ..Default::default()
+        };
+        caller.call(server.node_id(), "echo", body.clone(), opts)
+    });
+    let failed: Vec<_> = futures::future::join_all(calls)
+        .await
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} failed: {:?}",
+        failed.len(),
+        failed[0]
+    );
+}
+
 #[tokio::test]
 async fn rpc_large_response_preserves_packet_boundary_and_rejects_over_limit() {
     struct SizedResponse(Arc<AtomicUsize>);

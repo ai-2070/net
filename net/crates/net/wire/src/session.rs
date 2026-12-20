@@ -24,11 +24,12 @@ use crate::route_hop::SharedHopReplayWindow;
 // `SharedPacketPool` is intentionally absent — `NetSession` uses
 // only `SharedLocalPool` as the single TX-side AEAD source.
 use crate::parsed_packet::ParsedPacket;
+use crate::path::Path;
 use crate::pool::SharedLocalPool;
 use crate::protocol::PacketFlags;
 use crate::reliability::{
-    create_reliability_mode, PathRto, ReliabilityMode, ReliableStream, ReserveOutcome,
-    RetransmitDescriptor, StreamMode,
+    create_reliability_mode, ReliabilityMode, ReliableStream, ReserveOutcome, RetransmitDescriptor,
+    StreamMode,
 };
 use crate::stream::DEFAULT_STREAM_WINDOW_BYTES;
 
@@ -144,9 +145,9 @@ pub struct NetSession {
     // thread-local pool's nonce sequencing).
     /// Per-stream state
     streams: DashMap<u64, StreamState>,
-    /// The retransmit timeout the reliable streams have learned, for new ones
-    /// to start from (`ReliabilityMode::share_path_rto`).
-    path_rto: Arc<PathRto>,
+    /// What the reliable streams share: the retransmit timeout they have
+    /// learned and the congestion window (`ReliabilityMode::join_path`).
+    path: Arc<Path>,
     /// Out-of-order arrivals this session's reliable streams are
     /// holding, summed across streams.
     ///
@@ -366,7 +367,7 @@ impl NetSession {
             peer_addr,
             rx_cipher,
             streams: session_map(),
-            path_rto: Arc::default(),
+            path: Arc::default(),
             inorder_held: AtomicUsize::new(0),
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
@@ -571,7 +572,7 @@ impl NetSession {
 
     /// Continue a closed predecessor's send half on its successor (RPC-04).
     /// Every stream of this session is created through here, so this is also
-    /// where it joins the session's retransmit timeout.
+    /// where it joins the session's [`Path`].
     ///
     /// A peer that kept its receive stream holds that predecessor's
     /// frontier, so a successor restarting at sequence 0 had every packet
@@ -585,7 +586,7 @@ impl NetSession {
     /// rule there is what keeps a predecessor's late grant from crediting
     /// the successor now.
     fn continue_closed(&self, stream_id: u64, mut state: StreamState) -> StreamState {
-        state.share_path_rto(&self.path_rto);
+        state.join_path(&self.path);
         let tail = {
             let mut closed = self.closed_tx.lock();
             let tail = closed.tails.remove(&stream_id);
@@ -1250,7 +1251,7 @@ impl NetSession {
         let positions = req.positions.max(1);
         // The map ref is released before the ticket can drop, so the
         // ticket's settlement cannot deadlock re-acquiring it.
-        let (epoch, first_seq, boundary, reliable, tracked) = {
+        let (epoch, first_seq, boundary, reliable, tracked, cleared) = {
             let Some(state) = self.streams.get(&req.stream_id) else {
                 return TxAdmission::StreamClosed;
             };
@@ -1265,36 +1266,43 @@ impl NetSession {
                 return TxAdmission::SendFailed;
             }
             let reliable = req.requested_reliable || state.tx_promoted();
-            let mut tracked = false;
-            let mut from_call = false;
-            if reliable && req.congestion {
-                from_call = req
+            let from_call = reliable
+                && req
                     .reservation
                     .as_ref()
                     .is_some_and(|call| call.covers(self, req.stream_id, epoch, positions));
-                tracked = from_call
-                    || match mode.try_reserve(positions as usize, true) {
+            let tracked = reliable
+                && (from_call
+                    || match mode.try_reserve(positions as usize) {
                         ReserveOutcome::Reserved => true,
                         ReserveOutcome::Untracked => false,
                         ReserveOutcome::DescriptorsFull => return TxAdmission::DescriptorsFull,
-                        ReserveOutcome::CongestionFull => return TxAdmission::CongestionFull,
-                    };
-            } else if reliable {
-                tracked = match mode.try_reserve(positions as usize, false) {
-                    ReserveOutcome::Reserved => true,
-                    ReserveOutcome::Untracked => false,
-                    ReserveOutcome::DescriptorsFull | ReserveOutcome::CongestionFull => {
-                        return TxAdmission::DescriptorsFull
-                    }
-                };
-            }
-            if req.credit == CreditMode::Unconditional {
+                    });
+            let gated = tracked && req.congestion;
+            // Only the first position, which is the one to be sent now.
+            let cleared = if gated {
+                req.bytes.div_ceil(positions)
+            } else {
+                0
+            };
+            let refusal = if gated && !mode.try_clear(cleared) {
+                Some(TxAdmission::CongestionFull)
+            } else if req.credit == CreditMode::Unconditional {
                 state.note_tx_bytes_sent(req.bytes);
+                None
             } else if !state.try_acquire_tx_credit(req.bytes) {
+                if gated {
+                    mode.release_cleared(cleared);
+                }
+                Some(TxAdmission::WindowFull)
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
                 if tracked && !from_call {
                     mode.release_reserved(positions as usize);
                 }
-                return TxAdmission::WindowFull;
+                return refusal;
             }
             if from_call {
                 if let Some(call) = req.reservation {
@@ -1308,7 +1316,7 @@ impl NetSession {
                 state.promote_tx_at(first_seq);
             }
             let boundary = state.tx_mode_boundary.load(Ordering::Acquire);
-            (epoch, first_seq, boundary, reliable, tracked)
+            (epoch, first_seq, boundary, reliable, tracked, cleared)
         };
         TxAdmission::Admitted(TxTicket {
             session: Arc::clone(self),
@@ -1327,6 +1335,8 @@ impl NetSession {
                 PacketFlags::NONE
             },
             tracked,
+            congestion: req.congestion,
+            cleared,
             group: None,
             unconditional: req.credit == CreditMode::Unconditional,
         })
@@ -1368,11 +1378,10 @@ impl NetSession {
         }
         let mut slots = 0;
         if packets > 0 && (requested_reliable || state.tx_promoted()) {
-            match state.reliability.lock().try_reserve(packets as usize, true) {
+            match state.reliability.lock().try_reserve(packets as usize) {
                 ReserveOutcome::Reserved => slots = packets,
                 ReserveOutcome::Untracked => {}
                 ReserveOutcome::DescriptorsFull => return Err(TxAdmission::DescriptorsFull),
-                ReserveOutcome::CongestionFull => return Err(TxAdmission::CongestionFull),
             }
         }
         drop(state);
@@ -1403,10 +1412,12 @@ pub struct TxRequest<'a> {
     pub lossy: bool,
     /// How the bytes are charged.
     pub credit: CreditMode,
-    /// Whether a reliable admission is held to the congestion window. A
-    /// producer that has never been congestion-gated, and has no caller to
-    /// hand a retryable refusal to, passes `false`: its reliable packets
-    /// still need retransmit slots, which it is refused without.
+    /// Whether a reliable admission is held to the session's congestion
+    /// window. It is asked for one position at a time, when that is to be
+    /// sent: here for the first, and [`TxTicket::try_clear`] for the others.
+    /// A producer with no caller to hand a retryable refusal to passes
+    /// `false`: its packets still need retransmit slots, which it is refused
+    /// without, and still count in the window.
     pub congestion: bool,
     /// The call's own retransmit slots, if it reserved any up front.
     pub reservation: Option<&'a mut TxCallReservation>,
@@ -1569,6 +1580,10 @@ pub struct TxTicket {
     base_flags: PacketFlags,
     /// Whether each owned position holds a reserved retransmit slot.
     tracked: bool,
+    /// Whether they are held to the congestion window.
+    congestion: bool,
+    /// What the next position has been given of it, in bytes.
+    cleared: u32,
     /// The event and fragment id, when these positions are one fragment
     /// group — what lets a drop complete the group instead of breaking it.
     group: Option<(Bytes, u16)>,
@@ -1636,6 +1651,26 @@ impl TxTicket {
         self.flags_at(self.seq())
     }
 
+    /// Whether the next position, of `bytes`, may be sent now. `false` is no
+    /// room in the congestion window; ask again after an acknowledgement.
+    /// [`NetSession::admit_tx`] has asked for the first position.
+    pub fn try_clear(&mut self, bytes: u32) -> bool {
+        if !self.tracked || !self.congestion || self.cleared > 0 {
+            return true;
+        }
+        let cleared = match self.session.try_stream(self.stream_id) {
+            Some(state) if state.epoch() == self.epoch => {
+                state.with_reliability(|r| r.try_clear(bytes))
+            }
+            // Nothing to keep back: the send will find out.
+            _ => return true,
+        };
+        if cleared {
+            self.cleared = bytes;
+        }
+        cleared
+    }
+
     /// The transport ACCEPTED the next position's packet. `bytes` of this
     /// ticket's credit are the receiver's now, and a reliable position's
     /// descriptor takes its reserved slot — `descriptor` is only called
@@ -1648,7 +1683,7 @@ impl TxTicket {
                 if state.epoch() == self.epoch {
                     let mut mode = state.reliability.lock();
                     if self.tracked {
-                        mode.register_reserved(descriptor);
+                        mode.register_reserved(descriptor, self.cleared);
                     } else {
                         // Admitted before the stream kept descriptors; a
                         // concurrent upgrade may keep them now.
@@ -1657,6 +1692,7 @@ impl TxTicket {
                 }
             }
         }
+        self.cleared = 0;
         self.bytes_left = self.bytes_left.saturating_sub(bytes);
         self.settled += 1;
         if self.settled == self.positions {
@@ -1677,12 +1713,15 @@ impl Drop for TxTicket {
             return;
         }
         let mut mode = state.reliability.lock();
+        if self.cleared > 0 {
+            mode.release_cleared(self.cleared);
+        }
         let reliable = self.reliable();
         let first_unsettled = self.first_seq + u64::from(self.settled);
         let end = self.first_seq + u64::from(self.positions);
         let keep = |mode: &mut Box<dyn ReliabilityMode>, descriptor| {
             if self.tracked {
-                mode.register_reserved(descriptor);
+                mode.register_reserved(descriptor, 0);
             } else {
                 mode.on_send(descriptor);
             }
@@ -2857,8 +2896,8 @@ pub struct StreamState {
     rx_seq: AtomicU64,
     /// Reliability mode for this stream
     reliability: parking_lot::Mutex<Box<dyn ReliabilityMode>>,
-    /// The session's `path_rto`, for a mode that replaces this one.
-    path_rto: Option<Arc<PathRto>>,
+    /// The session's, for a mode that replaces this one.
+    path: Option<Arc<Path>>,
     /// See [`Self::set_tx_stalled`].
     tx_stalled: AtomicBool,
     /// Inbound event queue (for poll_shard)
@@ -3290,7 +3329,7 @@ impl StreamState {
             tx_seq: AtomicU64::new(0),
             rx_seq: AtomicU64::new(0),
             reliability: parking_lot::Mutex::new(create_reliability_mode(reliable, max_pending)),
-            path_rto: None,
+            path: None,
             tx_stalled: AtomicBool::new(false),
             inbound: SegQueue::new(),
             active: AtomicBool::new(true),
@@ -3323,11 +3362,10 @@ impl StreamState {
         }
     }
 
-    /// Start from the retransmit timeout the session's streams have learned,
-    /// and add to it.
-    fn share_path_rto(&mut self, path_rto: &Arc<PathRto>) {
-        self.reliability.get_mut().share_path_rto(path_rto);
-        self.path_rto = Some(Arc::clone(path_rto));
+    /// See [`ReliabilityMode::join_path`].
+    fn join_path(&mut self, path: &Arc<Path>) {
+        self.reliability.get_mut().join_path(path);
+        self.path = Some(Arc::clone(path));
     }
 
     /// What this stream's send half leaves for a successor (RPC-04).
@@ -3573,8 +3611,8 @@ impl StreamState {
         let mut upgraded =
             create_reliability_mode(true, ReliableStream::max_pending_for_window(self.tx_window));
         upgraded.resume_rx_at(boundary);
-        if let Some(path_rto) = &self.path_rto {
-            upgraded.share_path_rto(path_rto);
+        if let Some(path) = &self.path {
+            upgraded.join_path(path);
         }
         *guard = upgraded;
         self.rx_mode_boundary.store(boundary, Ordering::Release);
@@ -7397,22 +7435,44 @@ mod tests {
         drop(in_progress);
     }
 
-    /// WIRE-14 (the reservation half) — admissions count against the
-    /// congestion window before they are on the wire; with nothing
-    /// outstanding, one larger than the window still goes.
+    /// WIRE-14 — admissions count against the congestion window before they
+    /// are on the wire, whichever stream they are of, and a group takes its
+    /// room packet by packet.
     #[test]
-    fn wire14_reservations_count_against_the_congestion_window() {
+    fn wire14_admissions_count_against_the_sessions_congestion_window() {
+        const PACKET: u32 = 8192;
         let (session, _) = admission_session(8, true, 1 << 20);
-        let held = admit(&session, request(8, 31, 1, true));
-        assert!(matches!(
-            session.admit_tx(request(8, 8, 1, true)),
-            TxAdmission::CongestionFull
-        ));
-        let last = admit(&session, request(8, 1, 1, true));
-        drop(last);
-        drop(held);
-        let oversized = admit(&session, request(8, 40, 1, true));
-        assert_eq!(oversized.positions, 40);
+        session.open_stream_full(9, true, 1, 1 << 20);
+        let held: Vec<_> = (0..31)
+            .map(|_| admit(&session, request(8, 1, PACKET, true)))
+            .collect();
+        let mut group = admit(&session, request(9, 3, 3 * PACKET, true));
+        assert!(group.try_clear(PACKET), "admitted with it");
+        for id in [8, 9] {
+            assert!(matches!(
+                session.admit_tx(request(id, 1, PACKET, true)),
+                TxAdmission::CongestionFull
+            ));
+        }
+        let state = session.try_stream(8).unwrap();
+        assert_eq!(state.tx_credit_remaining(), (1 << 20) - 31 * PACKET);
+        drop(state);
+        let d = tx_descriptor(&group);
+        group.commit(PACKET, || d);
+        // The descriptor is empty, so the packet that went is small.
+        assert!(group.try_clear(PACKET));
+        let d = tx_descriptor(&group);
+        group.commit(PACKET, || d);
+        let mut ungated = request(8, 1, 2 * PACKET, true);
+        ungated.congestion = false;
+        let ungated = admit(&session, ungated);
+        assert!(group.try_clear(PACKET), "it counts once it is sent");
+        drop((group, ungated));
+        held.into_iter().rev().for_each(drop);
+        let small = u64::from(FILLER_WIRE_BYTES);
+        assert_eq!(session.path.in_flight(), 2 * small, "the rest was not sent");
+        session.close_stream(9);
+        assert_eq!(session.path.in_flight(), 0);
     }
 
     /// WIRE-06 — the boundary is the stream's, not the call's: if the packet
@@ -7460,7 +7520,7 @@ mod tests {
         let session = NetSession::new(test_keys(), peer, 4, false);
         session.open_stream_full(1, true, 1, 0);
         let learned = std::time::Duration::from_millis(900);
-        session.path_rto.measure(learned);
+        session.path.measure(learned);
         session.open_stream_full(2, true, 1, 0);
         session.get_or_create_stream_for_packet(3, false, None);
         session.get_or_create_stream_for_packet(3, true, Some(0));
