@@ -141,6 +141,10 @@ pub enum MigrationMessage {
         /// orchestrator lives on a third node and has no local
         /// daemon registry entry to read from.
         target_head: CausalLink,
+        /// Whether the target replays events by the `first` of
+        /// [`Self::BufferedEvents`]. `false` from a target that predates it
+        /// (the flag is trailing on the wire, ignored by older decoders).
+        replays: bool,
     },
 
     /// Phase 4: Source stops accepting writes, routing switches.
@@ -149,6 +153,8 @@ pub enum MigrationMessage {
         daemon_origin: u64,
         /// Target node that is now authoritative.
         target_node: u64,
+        /// The flag of [`Self::ReplayComplete`], passed on to the source.
+        replays: bool,
     },
 
     /// Phase 5: Source cleaned up.
@@ -179,8 +185,12 @@ pub enum MigrationMessage {
     BufferedEvents {
         /// Origin hash of daemon being migrated.
         daemon_origin: u64,
-        /// Events to replay, in causal order.
+        /// Events to replay, in the order the source processed them.
         events: Vec<CausalEvent>,
+        /// The position of the first event. Positions count on from the
+        /// snapshot's `through_seq`. `None` from a source that predates it
+        /// (trailing on the wire), which never had events to send.
+        first: Option<u64>,
     },
 
     /// Phase 5→6: Source has cleaned up; target should now go live.
@@ -255,9 +265,9 @@ pub mod wire {
     /// carry. Every migration message rides one unfragmented packet.
     pub const MAX_MIGRATION_MESSAGE_BYTES: usize = net_wire::protocol::MAX_EVENT_SIZE;
 
-    /// A `BufferedEvents` message's fixed bytes: type, `daemon_origin`
-    /// and the event count.
-    pub const BUFFERED_EVENTS_FIXED_BYTES: usize = 1 + 8 + 4;
+    /// A `BufferedEvents` message's fixed bytes: type, `daemon_origin`,
+    /// the event count and the first event's position.
+    pub const BUFFERED_EVENTS_FIXED_BYTES: usize = 1 + 8 + 4 + 8;
 
     /// One buffered event's encoded bytes besides its payload: the
     /// causal link, the payload length and `received_at`.
@@ -291,34 +301,40 @@ pub mod wire {
     /// buffered event in one message, so two 4 KiB events already
     /// exceeded the packet ceiling and the target could never receive
     /// them, while the source unregistered itself. The target orders
-    /// pending events by sequence, so the chunks may arrive in any
-    /// order. An event above [`MAX_BUFFERED_EVENT_PAYLOAD`] still gets
-    /// a message of its own; `buffer_event` refuses such events, so one
-    /// arriving here is a bug, and the send backstop drops it loudly.
+    /// pending events by position, counted from `first`, so the chunks may
+    /// arrive in any order. An event above [`MAX_BUFFERED_EVENT_PAYLOAD`]
+    /// still gets a message of its own; a daemon that processed one stays at
+    /// its source, so one arriving here is a bug, and the send backstop drops
+    /// it loudly.
     pub fn chunk_buffered_events(
         daemon_origin: u64,
+        first: u64,
         events: Vec<CausalEvent>,
     ) -> Vec<MigrationMessage> {
         let mut out = Vec::new();
+        let mut next = first;
+        let mut flush = |events: Vec<CausalEvent>| {
+            let first = Some(next);
+            next = next.saturating_add(events.len() as u64);
+            out.push(MigrationMessage::BufferedEvents {
+                daemon_origin,
+                events,
+                first,
+            });
+        };
         let mut chunk = Vec::new();
         let mut bytes = BUFFERED_EVENTS_FIXED_BYTES;
         for event in events {
             let cost = BUFFERED_EVENT_OVERHEAD_BYTES + event.payload.len();
             if !chunk.is_empty() && bytes + cost > MAX_MIGRATION_MESSAGE_BYTES {
-                out.push(MigrationMessage::BufferedEvents {
-                    daemon_origin,
-                    events: std::mem::take(&mut chunk),
-                });
+                flush(std::mem::take(&mut chunk));
                 bytes = BUFFERED_EVENTS_FIXED_BYTES;
             }
             bytes += cost;
             chunk.push(event);
         }
         if !chunk.is_empty() {
-            out.push(MigrationMessage::BufferedEvents {
-                daemon_origin,
-                events: chunk,
-            });
+            flush(chunk);
         }
         out
     }
@@ -335,6 +351,13 @@ pub mod wire {
             u32::try_from(n).map_err(|_| {
                 MigrationError::StateFailed(format!("{} length {} exceeds u32::MAX", field, n))
             })
+        }
+
+        // A flag added to a message is a trailing byte, left out when unset.
+        fn put_flag(buf: &mut Vec<u8>, flag: bool) {
+            if flag {
+                buf.put_u8(1);
+            }
         }
 
         let mut buf = Vec::with_capacity(128);
@@ -376,19 +399,23 @@ pub mod wire {
                 daemon_origin,
                 replayed_seq,
                 target_head,
+                replays,
             } => {
                 buf.put_u8(MSG_REPLAY_COMPLETE);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*replayed_seq);
                 buf.extend_from_slice(&target_head.to_bytes());
+                put_flag(&mut buf, *replays);
             }
             MigrationMessage::CutoverNotify {
                 daemon_origin,
                 target_node,
+                replays,
             } => {
                 buf.put_u8(MSG_CUTOVER_NOTIFY);
                 buf.put_u64_le(*daemon_origin);
                 buf.put_u64_le(*target_node);
+                put_flag(&mut buf, *replays);
             }
             MigrationMessage::CleanupComplete {
                 daemon_origin,
@@ -437,6 +464,7 @@ pub mod wire {
             MigrationMessage::BufferedEvents {
                 daemon_origin,
                 events,
+                first,
             } => {
                 let event_count = len_u32("events", events.len())?;
                 buf.put_u8(MSG_BUFFERED_EVENTS);
@@ -449,6 +477,9 @@ pub mod wire {
                     buf.put_u32_le(payload_len);
                     buf.extend_from_slice(&event.payload);
                     buf.put_u64_le(event.received_at);
+                }
+                if let Some(first) = first {
+                    buf.put_u64_le(*first);
                 }
             }
             MigrationMessage::ActivateTarget {
@@ -578,6 +609,7 @@ pub mod wire {
                     daemon_origin,
                     replayed_seq,
                     target_head,
+                    replays: cur.remaining() >= 1 && cur.get_u8() != 0,
                 })
             }
             MSG_CUTOVER_NOTIFY => {
@@ -589,6 +621,7 @@ pub mod wire {
                 Ok(MigrationMessage::CutoverNotify {
                     daemon_origin: cur.get_u64_le(),
                     target_node: cur.get_u64_le(),
+                    replays: cur.remaining() >= 1 && cur.get_u8() != 0,
                 })
             }
             MSG_CLEANUP_COMPLETE => {
@@ -701,9 +734,11 @@ pub mod wire {
                         received_at,
                     });
                 }
+                let first = (cur.remaining() >= 8).then(|| cur.get_u64_le());
                 Ok(MigrationMessage::BufferedEvents {
                     daemon_origin,
                     events,
+                    first,
                 })
             }
             MSG_ACTIVATE_TARGET => {
@@ -1279,6 +1314,8 @@ struct MigrationRecord {
     repeated: bool,
     /// The source's final sequence, once it has reported it.
     final_through: Option<u64>,
+    /// Whether the target can replay events (see `ReplayComplete`).
+    replays: bool,
     /// Ended by [`MigrationOrchestrator::check_progress`]: no message moves
     /// it on any more, so that the reason reported stays the true one.
     ended: bool,
@@ -1296,6 +1333,7 @@ impl MigrationRecord {
             sent_at: now,
             repeated: false,
             final_through: None,
+            replays: false,
             ended: false,
         }
     }
@@ -1718,11 +1756,8 @@ impl MigrationOrchestrator {
 
         record.superposition.advance(MigrationPhase::Replay);
 
-        // No buffered events ride here — buffering goes through the
-        // source-side handler exclusively (`MigrationSourceHandler::buffer_event`
-        // / `on_cutover`'s drain). The orchestrator never holds a
-        // buffer of its own; the only buffered-events surface is
-        // the source's drain at cutover time.
+        // No events ride here: the source's daemon goes on processing until
+        // the cutover, and sends what it processed then.
         Ok(None)
     }
 
@@ -1780,7 +1815,16 @@ impl MigrationOrchestrator {
         Ok(MigrationMessage::CutoverNotify {
             daemon_origin,
             target_node,
+            replays: record.replays,
         })
+    }
+
+    /// Note whether the target can replay events, for the cutover that
+    /// [`Self::on_replay_complete`] sends.
+    pub fn set_target_replays(&self, daemon_origin: u64, replays: bool) {
+        if let Some(entry) = self.migrations.get(&daemon_origin) {
+            entry.lock().replays = replays;
+        }
     }
 
     /// Handle cutover acknowledged by source.
@@ -1958,6 +2002,7 @@ impl MigrationOrchestrator {
                     message: MigrationMessage::CutoverNotify {
                         daemon_origin,
                         target_node: target,
+                        replays: record.replays,
                     },
                 });
                 // And if the source is gone by now, this alone can finish it.
@@ -2398,8 +2443,8 @@ mod tests {
 
         let (reg, origin) = setup_registry();
         let source_handler = Arc::new(MigrationSourceHandler::new(reg.clone()));
-        let orch =
-            MigrationOrchestrator::new(reg, 0x1111).with_source_handler(source_handler.clone());
+        let orch = MigrationOrchestrator::new(reg.clone(), 0x1111)
+            .with_source_handler(source_handler.clone());
 
         let _ = orch.start_migration(origin, 0x1111, 0x2222).unwrap();
 
@@ -2416,11 +2461,11 @@ mod tests {
                 payload: Bytes::from_static(b"buffered"),
                 received_at: 0,
             };
-            assert!(source_handler.buffer_event(origin, event).unwrap());
+            reg.deliver(origin, &event).unwrap();
         }
 
         let drained = source_handler
-            .on_cutover(origin)
+            .on_cutover(origin, true)
             .expect("post-fix on_cutover must find the local-source migration record");
         assert_eq!(
             drained.len(),
@@ -2428,55 +2473,6 @@ mod tests {
             "cutover must drain the buffered events for forwarding to target — \
              pre-fix this returned `DaemonNotFound` for local-source migrations \
              and the buffered events were silently lost",
-        );
-    }
-
-    /// Regression: with the source handler registered,
-    /// `source_handler.buffer_event` is now invokable for a
-    /// local-source migration. Pre-fix it returned `Ok(false)`
-    /// ("no migration active") because `start_snapshot` had never
-    /// run. Pin the fix-enabled-functionality directly: a caller
-    /// that funnels post-snapshot events through
-    /// `source_handler.buffer_event` gets them buffered (and
-    /// drainable at cutover via `on_cutover`).
-    #[test]
-    fn local_source_migration_enables_source_handler_buffering() {
-        use crate::adapter::net::state::causal::CausalEvent;
-        use bytes::Bytes;
-
-        let (reg, origin) = setup_registry();
-        let source_handler = Arc::new(MigrationSourceHandler::new(reg.clone()));
-        let orch =
-            MigrationOrchestrator::new(reg, 0x1111).with_source_handler(source_handler.clone());
-
-        let _ = orch.start_migration(origin, 0x1111, 0x2222).unwrap();
-
-        // Now post-snapshot events can be buffered via the source
-        // handler. Pre-fix this returned `Ok(false)` because
-        // `is_migrating(origin)` was false.
-        let event = CausalEvent {
-            link: CausalLink {
-                origin_hash: origin,
-                horizon_encoded: 0,
-                sequence: 1,
-                parent_hash: 0,
-            },
-            payload: Bytes::from_static(b"post-snapshot event"),
-            received_at: 0,
-        };
-        let buffered = source_handler.buffer_event(origin, event).unwrap();
-        assert!(
-            buffered,
-            "fix must enable source-handler buffering for \
-             local-source migrations — pre-fix `buffer_event` returned \
-             `Ok(false)` because the migration was never registered",
-        );
-
-        let drained = source_handler.take_buffered_events(origin).unwrap();
-        assert_eq!(
-            drained.len(),
-            1,
-            "buffered event must be drainable through the source handler",
         );
     }
 
@@ -2749,10 +2745,12 @@ mod tests {
                 daemon_origin,
                 replayed_seq: 1,
                 target_head: CausalLink::genesis(1, 0),
+                replays: true,
             },
             MigrationMessage::CutoverNotify {
                 daemon_origin,
                 target_node: 1,
+                replays: true,
             },
             MigrationMessage::CleanupComplete {
                 daemon_origin,
@@ -2765,6 +2763,7 @@ mod tests {
             MigrationMessage::BufferedEvents {
                 daemon_origin,
                 events: vec![],
+                first: None,
             },
             MigrationMessage::ActivateTarget {
                 daemon_origin,
@@ -2809,6 +2808,7 @@ mod tests {
         assert!(!starts_over(MigrationMessage::CutoverNotify {
             daemon_origin: 1,
             target_node: 0,
+            replays: true,
         }));
         assert!(!wire::starts_over(&[]));
     }
@@ -3482,14 +3482,23 @@ mod tests {
         let msg = MigrationMessage::BufferedEvents {
             daemon_origin: 0xAAAA,
             events,
+            first: Some(41),
         };
         let encoded = wire::encode(&msg).unwrap();
+        // A source that predates `first` sends the rest of it.
+        let old = wire::decode(&encoded[..encoded.len() - 8]).unwrap();
+        assert!(matches!(
+            old,
+            MigrationMessage::BufferedEvents { events, first: None, .. } if events.len() == 2
+        ));
         let decoded = wire::decode(&encoded).unwrap();
         match decoded {
             MigrationMessage::BufferedEvents {
                 daemon_origin,
                 events,
+                first,
             } => {
+                assert_eq!(first, Some(41));
                 assert_eq!(daemon_origin, 0xAAAA);
                 assert_eq!(events.len(), 2);
                 assert_eq!(events[0].payload, Bytes::from_static(b"event1"));
@@ -3500,6 +3509,38 @@ mod tests {
                 assert_eq!(events[1].received_at, 200);
             }
             _ => panic!("expected BufferedEvents"),
+        }
+    }
+
+    /// The flags are trailing bytes: an older node ignores them, and what it
+    /// sends decodes without them.
+    #[test]
+    fn whether_a_target_replays_is_a_trailing_byte() {
+        let replays = |bytes: &[u8]| match wire::decode(bytes).unwrap() {
+            MigrationMessage::ReplayComplete { replays, .. }
+            | MigrationMessage::CutoverNotify { replays, .. } => replays,
+            other => panic!("{other:?}"),
+        };
+        for flag in [false, true] {
+            let messages = [
+                MigrationMessage::ReplayComplete {
+                    daemon_origin: 1,
+                    replayed_seq: 2,
+                    target_head: CausalLink::genesis(1, 0),
+                    replays: flag,
+                },
+                MigrationMessage::CutoverNotify {
+                    daemon_origin: 1,
+                    target_node: 2,
+                    replays: flag,
+                },
+            ];
+            for (message, old_len) in messages.iter().zip([49, 17]) {
+                let encoded = wire::encode(message).unwrap();
+                assert_eq!(encoded.len(), old_len + usize::from(flag));
+                assert_eq!(replays(&encoded), flag);
+                assert!(!replays(&encoded[..old_len]));
+            }
         }
     }
 

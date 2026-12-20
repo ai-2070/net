@@ -62,7 +62,11 @@ impl TargetMigrationState {
     /// + count caps. Caller surfaces `MigrationError::BufferFull`
     ///   to the wire so the source can back off rather than wedging
     ///   the target's RSS.
-    fn try_insert_pending(&mut self, event: CausalEvent) -> Result<(), MigrationError> {
+    fn try_insert_pending(
+        &mut self,
+        position: u64,
+        event: CausalEvent,
+    ) -> Result<(), MigrationError> {
         let event_bytes = event.payload.len();
         if self.pending_events.len() >= MAX_PENDING_EVENTS
             || self.pending_bytes.saturating_add(event_bytes) > MAX_PENDING_BUFFER_BYTES
@@ -72,7 +76,7 @@ impl TargetMigrationState {
                 bytes: self.pending_bytes,
             });
         }
-        if let Some(prev) = self.pending_events.insert(event.link.sequence, event) {
+        if let Some(prev) = self.pending_events.insert(position, event) {
             // Same-seq overwrite — net byte delta is (new - old).
             // Subtract the old size; the new size was already
             // pre-checked against the cap above.
@@ -94,13 +98,9 @@ impl TargetMigrationState {
     /// — used by drain_pending's restore-tail path, where the
     /// events were already counted before being drained for the
     /// delivery attempt that failed mid-batch.
-    fn reinsert_pending(&mut self, event: CausalEvent) {
+    fn reinsert_pending(&mut self, position: u64, event: CausalEvent) {
         let bytes = event.payload.len();
-        if self
-            .pending_events
-            .insert(event.link.sequence, event)
-            .is_none()
-        {
+        if self.pending_events.insert(position, event).is_none() {
             self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         }
     }
@@ -298,14 +298,37 @@ impl MigrationTargetHandler {
             .map(|e| e.orchestrator_node)
     }
 
-    /// Phase 3: Replay buffered events from the source.
+    /// Phase 3: Replay events the source's copy has processed since the
+    /// snapshot. `first` is the position of the first; the snapshot ends at
+    /// its `through_seq`, and the events count on from there. Each is replayed
+    /// once, in order. Returns the position replayed through.
     ///
-    /// Events are inserted into a BTreeMap keyed by sequence and replayed
-    /// in strict order. Returns the sequence number replayed through.
+    /// Their outputs are dropped: the source has sent them.
+    pub fn replay_from(
+        &self,
+        daemon_origin: u64,
+        first: u64,
+        events: Vec<CausalEvent>,
+    ) -> Result<u64, MigrationError> {
+        let events = events.into_iter().enumerate();
+        let events = events.map(|(i, event)| (first.saturating_add(i as u64), event));
+        self.replay(daemon_origin, events)
+    }
+
+    /// [`Self::replay_from`] for events placed by their own sequence.
     pub fn replay_events(
         &self,
         daemon_origin: u64,
         events: Vec<CausalEvent>,
+    ) -> Result<u64, MigrationError> {
+        let events = events.into_iter().map(|event| (event.link.sequence, event));
+        self.replay(daemon_origin, events)
+    }
+
+    fn replay(
+        &self,
+        daemon_origin: u64,
+        events: impl Iterator<Item = (u64, CausalEvent)>,
     ) -> Result<u64, MigrationError> {
         let entry = self
             .migrations
@@ -332,8 +355,8 @@ impl MigrationTargetHandler {
         // gets BufferFull and must back off; partial inserts that
         // already landed are kept (no rollback) so subsequent
         // contiguous drain still makes progress on the prefix.
-        for event in events {
-            state.try_insert_pending(event)?;
+        for (position, event) in events {
+            state.try_insert_pending(position, event)?;
         }
 
         // Replay in order
@@ -376,7 +399,7 @@ impl MigrationTargetHandler {
         if state.phase == MigrationPhase::Cutover {
             return Ok(false);
         }
-        state.try_insert_pending(event)?;
+        state.try_insert_pending(event.link.sequence, event)?;
 
         // Try to drain any contiguous events
         self.drain_pending(&mut state)?;
@@ -617,7 +640,7 @@ impl MigrationTargetHandler {
         let mut next_seq = state.replayed_through.saturating_add(1);
 
         while let Some(event) = state.remove_pending(next_seq) {
-            to_replay.push(event);
+            to_replay.push((next_seq, event));
             // saturating_add: same rationale as above.
             next_seq = next_seq.saturating_add(1);
         }
@@ -637,7 +660,7 @@ impl MigrationTargetHandler {
         // landed; on failure we persist the prefix and restore the tail.
         let mut delivered = 0usize;
         let mut failure: Option<MigrationError> = None;
-        for event in &to_replay {
+        for (_, event) in &to_replay {
             match self.daemon_registry.deliver(state.daemon_origin, event) {
                 Ok(_) => delivered += 1,
                 Err(e) => {
@@ -648,8 +671,7 @@ impl MigrationTargetHandler {
         }
 
         if delivered > 0 {
-            let last = &to_replay[delivered - 1];
-            state.replayed_through = last.link.sequence;
+            state.replayed_through = to_replay[delivered - 1].0;
         }
 
         if let Some(err) = failure {
@@ -658,8 +680,8 @@ impl MigrationTargetHandler {
             // event with sequence > the failed one — already removed
             // upstream — would be lost forever, since the source has
             // moved on and won't re-send it.
-            for event in to_replay.into_iter().skip(delivered) {
-                state.reinsert_pending(event);
+            for (position, event) in to_replay.into_iter().skip(delivered) {
+                state.reinsert_pending(position, event);
             }
             return Err(err);
         }

@@ -774,6 +774,7 @@ impl MigrationSubprotocolHandler {
                     .unwrap_or(MigrationMessage::BufferedEvents {
                         daemon_origin,
                         events: Vec::new(),
+                        first: None,
                     });
                 outbound.push(OutboundMigrationMessage {
                     dest_node: from_node, // send back to target
@@ -785,6 +786,7 @@ impl MigrationSubprotocolHandler {
                 daemon_origin,
                 replayed_seq,
                 target_head,
+                replays,
             } => {
                 // Once is enough. The target also says this after the source's
                 // final events, which follow the cutover; answering with
@@ -797,6 +799,7 @@ impl MigrationSubprotocolHandler {
                 ) {
                     return Ok(outbound);
                 }
+                self.orchestrator.set_target_replays(daemon_origin, replays);
                 // Target finished replay — orchestrator initiates cutover
                 let cutover_msg = self.orchestrator.on_replay_complete(
                     daemon_origin,
@@ -821,6 +824,7 @@ impl MigrationSubprotocolHandler {
             MigrationMessage::CutoverNotify {
                 daemon_origin,
                 target_node,
+                replays,
             } => {
                 if !self.source_handler.is_migrating(daemon_origin) {
                     // A repeat: our answer, or the events, did not arrive.
@@ -855,17 +859,48 @@ impl MigrationSubprotocolHandler {
                 // locally and never involved `source_handler`). Treat that as
                 // "no buffered events to drain" rather than a hard error so
                 // local-source migrations can still reach cleanup.
-                let final_events = match self.source_handler.on_cutover(daemon_origin) {
+                //
+                // The orchestrator is read first: a refusal and `cleanup` both
+                // clear the record, and the answer must not go to whatever hop
+                // the message came from.
+                let dest = self
+                    .source_handler
+                    .orchestrator_node(daemon_origin)
+                    .unwrap_or(from_node);
+                let final_events = match self.source_handler.on_cutover(daemon_origin, replays) {
                     Ok(events) => events,
                     Err(MigrationError::DaemonNotFound(_)) => Vec::new(),
+                    // The target could not take over without losing events, so
+                    // the daemon has stayed here.
+                    Err(MigrationError::StateFailed(why)) => {
+                        tracing::warn!(
+                            origin = format!("{daemon_origin:#x}"),
+                            why,
+                            "migration refused at the cutover; the daemon goes on here",
+                        );
+                        let reason =
+                            crate::adapter::net::compute::MigrationFailureReason::StateFailed(why);
+                        outbound.push(OutboundMigrationMessage {
+                            dest_node: dest,
+                            payload: wire::encode(&MigrationMessage::MigrationFailed {
+                                daemon_origin,
+                                reason,
+                            })?,
+                        });
+                        return Ok(outbound);
+                    }
                     Err(e) => return Err(e),
                 };
+                // Carried to the target, which activates only once it has
+                // replayed the events through it (SUBP-05).
+                let final_through = self.source_handler.final_through(daemon_origin);
+                let first = first_position(final_through, final_events.len());
 
                 // If there are last-moment events, send them to target,
                 // chunked so each message fits one packet (SUBP-04).
                 // Before, they all went in one message, and two 4 KiB
                 // events already made it undeliverable.
-                for events_msg in wire::chunk_buffered_events(daemon_origin, final_events) {
+                for events_msg in wire::chunk_buffered_events(daemon_origin, first, final_events) {
                     outbound.push(OutboundMigrationMessage {
                         dest_node: target_node,
                         payload: wire::encode(&events_msg)?,
@@ -882,20 +917,6 @@ impl MigrationSubprotocolHandler {
                     Err(MigrationError::DaemonNotFound(_)) => {}
                     Err(e) => return Err(e),
                 }
-
-                // Capture the orchestrator BEFORE `cleanup()` clears the
-                // source-side migration record — once it's gone,
-                // `orchestrator_node()` returns None and we'd silently
-                // fall back to `from_node`, defeating the whole point of
-                // recording the orchestrator at `start_snapshot` time.
-                let dest = self
-                    .source_handler
-                    .orchestrator_node(daemon_origin)
-                    .unwrap_or(from_node);
-                // The final frontier, read before cleanup clears the
-                // record: the target activates only once it has received
-                // events through it (SUBP-05).
-                let final_through = self.source_handler.final_through(daemon_origin);
 
                 // Fire the pre-cleanup callback BEFORE unregistering
                 // the daemon — the host still holds the subscription
@@ -1128,9 +1149,14 @@ impl MigrationSubprotocolHandler {
             MigrationMessage::BufferedEvents {
                 daemon_origin,
                 events,
+                first,
             } => {
                 // We are the target — replay events
-                let replayed_seq = self.target_handler.replay_events(daemon_origin, events)?;
+                let target = &self.target_handler;
+                let replayed_seq = match first {
+                    Some(first) => target.replay_from(daemon_origin, first, events)?,
+                    None => target.replay_events(daemon_origin, events)?,
+                };
 
                 // Ship the freshly-replayed daemon's chain head to
                 // the orchestrator so its `SuperpositionState`'s
@@ -1145,6 +1171,7 @@ impl MigrationSubprotocolHandler {
                     daemon_origin,
                     replayed_seq,
                     target_head,
+                    replays: true,
                 };
                 let dest = self
                     .target_handler
@@ -1173,7 +1200,8 @@ impl MigrationSubprotocolHandler {
         done: Handover,
         outbound: &mut Vec<OutboundMigrationMessage>,
     ) -> Result<(), MigrationError> {
-        for events in wire::chunk_buffered_events(daemon_origin, done.final_events) {
+        let first = first_position(Some(done.final_through), done.final_events.len());
+        for events in wire::chunk_buffered_events(daemon_origin, first, done.final_events) {
             outbound.push(OutboundMigrationMessage {
                 dest_node: done.target_node,
                 payload: wire::encode(&events)?,
@@ -1682,6 +1710,12 @@ impl std::fmt::Debug for MigrationSubprotocolHandler {
     }
 }
 
+/// The position of the first of `count` events that end at `through`.
+fn first_position(through: Option<u64>, count: usize) -> u64 {
+    let next = through.unwrap_or(0).saturating_add(1);
+    next.saturating_sub(count as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1797,6 +1831,8 @@ mod tests {
         origin: u64,
         /// Whether to lose the message, given its type and the sender.
         lose: Box<dyn FnMut(u8, u64) -> bool>,
+        /// The target is of a version that does not say it can replay.
+        old_target: bool,
         dead: Vec<u64>,
     }
 
@@ -1852,6 +1888,7 @@ mod tests {
                 failures,
                 origin,
                 lose: Box::new(lose),
+                old_target: false,
                 dead: Vec::new(),
             }
         }
@@ -1881,8 +1918,11 @@ mod tests {
         fn deliver(&mut self, from: u64, messages: Vec<OutboundMigrationMessage>) {
             let mut queue: std::collections::VecDeque<_> =
                 messages.into_iter().map(|m| (from, m)).collect();
-            while let Some((from, message)) = queue.pop_front() {
+            while let Some((from, mut message)) = queue.pop_front() {
                 let to = message.dest_node;
+                if self.old_target && message.payload[0] == wire::MSG_REPLAY_COMPLETE {
+                    message.payload.truncate(1 + 8 + 8 + 32);
+                }
                 let remote = from != to;
                 let gone = self.dead.contains(&from) || self.dead.contains(&to);
                 if gone || (remote && (self.lose)(message.payload[0], from)) {
@@ -1973,6 +2013,54 @@ mod tests {
         }
     }
 
+    /// An event of one of several senders, each of which counts its own.
+    fn event(from: u64) -> CausalEvent {
+        CausalEvent {
+            link: CausalLink {
+                sequence: 40,
+                ..CausalLink::genesis(from, 0)
+            },
+            payload: Bytes::from_static(b"event"),
+            received_at: 0,
+        }
+    }
+
+    fn value(net: &Net, on: u64) -> u64 {
+        let snapshot = net.nodes[&on].1.snapshot(net.origin).unwrap().unwrap();
+        u64::from_le_bytes(snapshot.state[..8].try_into().unwrap())
+    }
+
+    /// A target that cannot replay events takes over a daemon that had none,
+    /// and leaves one that did at its source, events included.
+    #[test]
+    fn an_old_target_does_not_lose_events() {
+        for events in [0, 3] {
+            let mut net = Net::new(0x3333, |_, _| false);
+            net.old_target = true;
+            let (origin, source) = (net.origin, net.nodes[&SOURCE].1.clone());
+            let mut left = events;
+            net.lose = Box::new(move |kind, _| {
+                if kind == wire::MSG_RESTORE_COMPLETE {
+                    for _ in 0..std::mem::take(&mut left) {
+                        source.deliver(origin, &event(0xA)).unwrap();
+                    }
+                }
+                false
+            });
+            net.start(0x3333);
+            net.run_until_over(0x3333);
+            let failures = net.failures.lock().clone();
+            if events == 0 {
+                assert_eq!((net.live_on(), failures), (vec![TARGET], vec![]));
+            } else {
+                assert_eq!(net.live_on(), [SOURCE]);
+                assert_eq!(value(&net, SOURCE), 103);
+                let why = failures[0].to_string();
+                assert!(why.contains("3 events arrived during the move"), "{why}");
+            }
+        }
+    }
+
     /// The source's final events survive a loss: the repeated cutover brings
     /// the same events and the same frontier, not a confirmation without them.
     #[test]
@@ -1985,23 +2073,14 @@ mod tests {
                 lose
             });
             let (origin, mut sent) = (net.origin, false);
-            let source = net.nodes[&SOURCE].0.source_handler().clone();
+            let source = net.nodes[&SOURCE].1.clone();
             let inner = std::mem::replace(&mut net.lose, Box::new(|_, _| false));
             let mut inner = inner;
             net.lose = Box::new(move |kind, from| {
                 // Two events reach the source once it has taken the snapshot.
                 if kind == wire::MSG_RESTORE_COMPLETE && !std::mem::replace(&mut sent, true) {
-                    for seq in 1..=2 {
-                        let link = CausalLink {
-                            sequence: seq,
-                            ..CausalLink::genesis(origin, 0)
-                        };
-                        let event = CausalEvent {
-                            link,
-                            payload: Bytes::from_static(b"event"),
-                            received_at: 0,
-                        };
-                        assert!(source.buffer_event(origin, event).unwrap());
+                    for from in [0xA, 0xB] {
+                        source.deliver(origin, &event(from)).unwrap();
                     }
                 }
                 inner(kind, from)
@@ -2010,13 +2089,7 @@ mod tests {
             net.run_until_over(0x3333);
             assert_eq!(*net.failures.lock(), [], "type {lost}");
             assert_eq!(net.live_on(), [TARGET]);
-            let value = net.nodes[&TARGET]
-                .1
-                .snapshot(net.origin)
-                .unwrap()
-                .unwrap()
-                .state;
-            assert_eq!(value[..], 102u64.to_le_bytes(), "type {lost}: both events");
+            assert_eq!(value(&net, TARGET), 102, "type {lost}: both events");
         }
     }
 

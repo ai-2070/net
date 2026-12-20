@@ -1,9 +1,10 @@
 //! Source-side migration handler.
 //!
-//! Manages the source node's role in migration: taking a snapshot, buffering
-//! events during transfer/replay, executing cutover (stop writes), and
-//! cleaning up the daemon after the target is live.
+//! Manages the source node's role in migration: taking a snapshot, executing
+//! cutover (stop the daemon, send on what it processed since), and cleaning up
+//! the daemon after the target is live.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,15 +15,6 @@ use super::migration::{MigrationError, MigrationPhase};
 use super::registry::DaemonRegistry;
 use crate::adapter::net::state::causal::CausalEvent;
 use crate::adapter::net::state::snapshot::StateSnapshot;
-
-/// Maximum bytes of buffered events the source will hold per
-/// daemon before refusing further inserts with
-/// `MigrationError::BufferFull`. Mirrors the target's
-/// `MAX_PENDING_BUFFER_BYTES` (64 MiB).
-const MAX_SOURCE_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
-/// Companion event-count cap. Mirrors `MAX_BUFFERED_EVENTS` in
-/// the orchestrator's wire-decode path (1_000_000).
-const MAX_SOURCE_BUFFERED_EVENTS: usize = 1_000_000;
 
 /// Per-daemon source-side migration state.
 #[allow(dead_code)]
@@ -36,17 +28,11 @@ struct SourceMigrationState {
     orchestrator_node: u64,
     phase: MigrationPhase,
     snapshot: Option<StateSnapshot>,
-    /// Events buffered between snapshot and cutover, in sequence order.
-    buffered_events: Vec<CausalEvent>,
-    /// Running byte total of `buffered_events.payload` sizes. Updated
-    /// on push / drain so `buffer_event`'s cap check is O(1).
-    /// Pre-fix the check recomputed the sum with `iter().map().sum()`
-    /// on every insert — O(N) per call, O(N²) over the lifetime of
-    /// a migration, which is exactly the shape the byte cap exists
-    /// to bound against (a wedged target plus a high-volume daemon).
-    buffered_bytes: usize,
-    /// Last buffered event sequence number.
-    last_buffered_seq: u64,
+    /// How many events the daemon has processed since the snapshot.
+    logged: Arc<AtomicUsize>,
+    /// Those events, and the position of the last one, from the cutover on.
+    final_events: Vec<CausalEvent>,
+    final_through: u64,
     started_at: Instant,
 }
 
@@ -66,7 +52,7 @@ struct HandedOver {
 
 /// How long a source can answer a repeated cutover for. Longer than an
 /// orchestrator repeats it by default, and short enough that what it holds
-/// (up to [`MAX_SOURCE_BUFFERED_BYTES`]) does not linger.
+/// (up to 64 MiB of events) does not linger.
 const HANDED_OVER_TTL: Duration = Duration::from_secs(600);
 
 /// The source's answer to a cutover.
@@ -86,7 +72,7 @@ pub struct Handover {
 ///
 /// The source handler:
 /// 1. Takes a snapshot of the daemon (phase 0)
-/// 2. Buffers events arriving for the daemon during migration (phases 0-3)
+/// 2. Has the daemon's host log what it processes from then on (phases 0-3)
 /// 3. Stops accepting writes at cutover (phase 4)
 /// 4. Unregisters the daemon and cleans up (phase 5)
 pub struct MigrationSourceHandler {
@@ -187,6 +173,9 @@ impl MigrationSourceHandler {
                 entry.insert(());
             }
         }
+        // Looked at again under the claim: a migration can have been recorded
+        // since, and a second snapshot would begin its event log anew.
+        let recorded = self.migrations.contains_key(&daemon_origin);
         // RAII drop of the claim regardless of which branch we exit
         // through. Keeping the claim past `migrations.entry` insert
         // is fine — the contains_key check at the top of subsequent
@@ -206,9 +195,13 @@ impl MigrationSourceHandler {
             origin: daemon_origin,
         };
 
-        let snapshot = self
+        if recorded {
+            return Err(MigrationError::AlreadyMigrating(daemon_origin));
+        }
+
+        let (snapshot, logged) = self
             .daemon_registry
-            .snapshot(daemon_origin)
+            .begin_move(daemon_origin)
             .map_err(|e| MigrationError::StateFailed(e.to_string()))?
             .ok_or_else(|| {
                 MigrationError::StateFailed("daemon is stateless or snapshot failed".into())
@@ -233,9 +226,9 @@ impl MigrationSourceHandler {
             orchestrator_node,
             phase: MigrationPhase::Snapshot,
             snapshot: Some(snapshot.clone()),
-            buffered_events: Vec::new(),
-            buffered_bytes: 0,
-            last_buffered_seq: snapshot.through_seq,
+            logged,
+            final_events: Vec::new(),
+            final_through: snapshot.through_seq,
             started_at: Instant::now(),
         }));
 
@@ -251,109 +244,21 @@ impl MigrationSourceHandler {
             .map(|e| e.lock().orchestrator_node)
     }
 
-    /// Buffer an event arriving for a daemon during migration.
-    ///
-    /// Events are buffered during Snapshot through Replay phases.
-    /// Returns `Ok(true)` if buffered, `Ok(false)` if no migration active
-    /// or past cutover. Returns `Err` if the daemon was cut over (writes rejected).
-    pub fn buffer_event(
-        &self,
-        daemon_origin: u64,
-        event: CausalEvent,
-    ) -> Result<bool, MigrationError> {
-        let entry = match self.migrations.get(&daemon_origin) {
-            Some(entry) => entry,
-            None => return Ok(false),
-        };
-
-        let mut state = entry.lock();
-        match state.phase {
-            MigrationPhase::Snapshot
-            | MigrationPhase::Transfer
-            | MigrationPhase::Restore
-            | MigrationPhase::Replay => {
-                // Per-daemon byte + count cap. A stuck migration
-                // (target wedged in Restore/Replay because of an
-                // upstream stall) plus a high-volume daemon would
-                // otherwise grow the buffer without bound on the
-                // source side; the wire-decode cap downstream
-                // (MAX_BUFFERED_EVENTS) is post-encode and never
-                // sees this. Surface BufferFull so the orchestrator
-                // can abort cleanly rather than OOM the node.
-                //
-                // Running `buffered_bytes` counter keeps this O(1)
-                // per insert — mirrors the target's `pending_bytes`
-                // shape. Pre-fix this recomputed the sum on every
-                // call (O(N²) over the migration life), exactly
-                // matching the attack shape the byte cap exists to
-                // bound against.
-                let event_bytes = event.payload.len();
-                // BUG_AUDIT_2026_11_14 SUBP-04: an event no single
-                // `BufferedEvents` message can carry would be drained at
-                // cutover with no way to reach the target. Refuse it
-                // here, at acceptance, where the producer still sees it.
-                let max_payload = super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD;
-                if event_bytes > max_payload {
-                    return Err(MigrationError::StateFailed(format!(
-                        "daemon {daemon_origin:#x}: a {event_bytes}-byte event cannot be buffered for migration; one BufferedEvents message carries at most {max_payload} payload bytes"
-                    )));
-                }
-                let would_be_bytes = state.buffered_bytes.saturating_add(event_bytes);
-                if state.buffered_events.len() >= MAX_SOURCE_BUFFERED_EVENTS
-                    || would_be_bytes > MAX_SOURCE_BUFFERED_BYTES
-                {
-                    // Report `would_be_bytes` (post-insert total)
-                    // rather than `buffered_bytes` (pre-insert). The
-                    // pre-insert value can read `< MAX` for a
-                    // `BufferFull` error, which confuses operator
-                    // dashboards interpreting the field as "the
-                    // size that exceeded the cap." Post-insert
-                    // matches the cap comparison and makes the
-                    // error self-explanatory.
-                    return Err(MigrationError::BufferFull {
-                        events: state.buffered_events.len().saturating_add(1),
-                        bytes: would_be_bytes,
-                    });
-                }
-                state.last_buffered_seq = event.link.sequence;
-                state.buffered_bytes = state.buffered_bytes.saturating_add(event_bytes);
-                state.buffered_events.push(event);
-                Ok(true)
-            }
-            MigrationPhase::Cutover | MigrationPhase::Complete => {
-                // After cutover, source rejects writes
-                Err(MigrationError::StateFailed(format!(
-                    "daemon {:#x} has been cut over, writes rejected",
-                    daemon_origin,
-                )))
-            }
-        }
-    }
-
     /// Check if a daemon is being migrated from this node.
     pub fn is_migrating(&self, daemon_origin: u64) -> bool {
         self.migrations.contains_key(&daemon_origin)
     }
 
-    /// Get buffered events for transfer to the target (during
-    /// snapshot/transfer/restore/replay phases — i.e. the same
-    /// phases that `buffer_event` accepts writes in).
+    /// Phase 4: Cutover — the daemon stops here. Returns the events it has
+    /// processed since the snapshot, for the target to replay.
     ///
-    /// Drains the buffer — events are moved, not copied.
-    ///
-    /// Returns `WrongPhase` if invoked after cutover. Pre-fix
-    /// the call had no phase guard, so a caller that drained
-    /// post-cutover would silently get an empty `Vec` (since
-    /// `on_cutover` already drained the buffer to its return
-    /// value and any post-cutover writes are rejected by
-    /// `buffer_event`). Distinguishing "no events were
-    /// buffered" from "you called drain in the wrong phase" via
-    /// a typed error catches the latter at the boundary instead
-    /// of letting it manifest as missing-event diagnostics
-    /// downstream.
-    pub fn take_buffered_events(
+    /// `replays` says whether the target can. Fails if it cannot reach the
+    /// daemon's state from here; the migration is then over at this source and
+    /// the daemon goes on.
+    pub fn on_cutover(
         &self,
         daemon_origin: u64,
+        replays: bool,
     ) -> Result<Vec<CausalEvent>, MigrationError> {
         let entry = self
             .migrations
@@ -361,34 +266,24 @@ impl MigrationSourceHandler {
             .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
 
         let mut state = entry.lock();
-        match state.phase {
-            MigrationPhase::Snapshot
-            | MigrationPhase::Transfer
-            | MigrationPhase::Restore
-            | MigrationPhase::Replay => {
-                state.buffered_bytes = 0;
-                Ok(std::mem::take(&mut state.buffered_events))
+        if state.phase != MigrationPhase::Cutover {
+            match self.daemon_registry.hand_over(daemon_origin, replays) {
+                Ok((events, through)) => {
+                    state.final_events = events;
+                    state.final_through = through;
+                }
+                Err(why) => {
+                    drop(state);
+                    drop(entry);
+                    let _ = self.abort(daemon_origin);
+                    return Err(MigrationError::StateFailed(why));
+                }
             }
-            other => Err(MigrationError::WrongPhase {
-                expected: MigrationPhase::Replay,
-                got: other,
-            }),
+            state.phase = MigrationPhase::Cutover;
         }
-    }
 
-    /// Phase 4: Cutover — stop accepting writes for this daemon.
-    pub fn on_cutover(&self, daemon_origin: u64) -> Result<Vec<CausalEvent>, MigrationError> {
-        let entry = self
-            .migrations
-            .get(&daemon_origin)
-            .ok_or(MigrationError::DaemonNotFound(daemon_origin))?;
-
-        let mut state = entry.lock();
-        state.phase = MigrationPhase::Cutover;
-
-        // The remaining buffered events, for the final sync. They stay here
-        // too, for a cutover that has to be repeated.
-        Ok(state.buffered_events.clone())
+        // They stay here too, for a cutover that has to be repeated.
+        Ok(state.final_events.clone())
     }
 
     /// What this source sent when it handed `daemon_origin` over, if it did
@@ -422,20 +317,21 @@ impl MigrationSourceHandler {
             }
             !orphan
         });
+        for origin in &orphans {
+            self.daemon_registry.end_move(*origin);
+        }
         orphans
     }
 
-    /// The last event sequence this source accepted for `daemon_origin`'s
-    /// migration, or `None` with no migration record. With nothing
-    /// buffered it is the snapshot's `through_seq`, which the
-    /// last-buffered sequence starts from, so the target has reached it at
-    /// restore. Read at
-    /// cutover, before [`Self::cleanup`], and carried to the target as the
-    /// final frontier it must reach before activating (SUBP-05).
+    /// The position of the last event the daemon processed here, or `None`
+    /// with no migration record. Without any since the snapshot it is the
+    /// snapshot's `through_seq`, which the target has reached at restore. Read
+    /// after [`Self::on_cutover`] and before [`Self::cleanup`], and carried to
+    /// the target as what it must reach before activating (SUBP-05).
     pub fn final_through(&self, daemon_origin: u64) -> Option<u64> {
         self.migrations
             .get(&daemon_origin)
-            .map(|e| e.lock().last_buffered_seq)
+            .map(|e| e.lock().final_through)
     }
 
     /// Phase 5: Cleanup — unregister daemon from this node.
@@ -445,7 +341,7 @@ impl MigrationSourceHandler {
     /// after which the source's daemon copy is safe to retire); any
     /// pre-cutover call would otherwise unregister a live daemon
     /// while the target is still restoring, stranding new traffic
-    /// in `DaemonNotFound` and losing source-side `buffered_events`.
+    /// in `DaemonNotFound` and losing the events it has processed since.
     ///
     /// When no migration record exists for `daemon_origin`, this is
     /// a no-op success. A forged or replayed `CleanupComplete` for an
@@ -474,8 +370,8 @@ impl MigrationSourceHandler {
             let done = HandedOver {
                 target_node: state.target_node,
                 orchestrator_node: state.orchestrator_node,
-                final_events: std::mem::take(&mut state.buffered_events),
-                final_through: state.last_buffered_seq,
+                final_events: std::mem::take(&mut state.final_events),
+                final_through: state.final_through,
                 at: Instant::now(),
             };
             self.handed_over.insert(daemon_origin, done);
@@ -497,7 +393,9 @@ impl MigrationSourceHandler {
     ///
     /// Clears migration state. The daemon remains registered locally.
     pub fn abort(&self, daemon_origin: u64) -> Result<(), MigrationError> {
-        self.migrations.remove(&daemon_origin);
+        if self.migrations.remove(&daemon_origin).is_some() {
+            self.daemon_registry.end_move(daemon_origin);
+        }
         Ok(())
     }
 
@@ -513,14 +411,14 @@ impl MigrationSourceHandler {
         self.migrations.len()
     }
 
-    /// Currently-buffered event count for `daemon_origin`'s active
-    /// migration, if one exists. Used by snapshot-source adapters
+    /// How many events `daemon_origin` has processed since the snapshot of
+    /// its active migration, if one exists. Used by snapshot-source adapters
     /// to populate `MigrationSnapshot::buffered_events` truthfully
     /// instead of hardcoding `0`.
     pub fn buffered_event_count(&self, daemon_origin: u64) -> Option<usize> {
         self.migrations
             .get(&daemon_origin)
-            .map(|e| e.lock().buffered_events.len())
+            .map(|e| e.lock().logged.load(Ordering::Relaxed))
     }
 }
 
@@ -619,46 +517,92 @@ mod tests {
     }
 
     #[test]
-    fn test_buffer_events() {
+    fn events_processed_during_a_move_are_handed_over() {
         let (reg, origin) = setup();
-        let handler = MigrationSourceHandler::new(reg);
+        reg.deliver(origin, &make_event(origin, 9)).unwrap();
+        let handler = MigrationSourceHandler::new(reg.clone());
+        let snapshot = handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
 
-        handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+        // Two senders, each with its own sequence.
+        let events = [(0xA, 7), (0xB, 7), (0xA, 8)].map(|(from, seq)| make_event(from, seq));
+        for event in &events {
+            reg.deliver(origin, event).unwrap();
+        }
+        assert_eq!(handler.buffered_event_count(origin), Some(3));
+        let sent = handler.on_cutover(origin, true).unwrap();
+        let links = |events: &[CausalEvent]| events.iter().map(|e| e.link).collect::<Vec<_>>();
+        assert_eq!(links(&sent), links(&events), "in order, without the first");
+        let through = snapshot.through_seq + 3;
+        assert_eq!(handler.final_through(origin), Some(through));
 
-        assert!(handler.buffer_event(origin, make_event(origin, 1)).unwrap());
-        assert!(handler.buffer_event(origin, make_event(origin, 2)).unwrap());
-        assert!(handler.buffer_event(origin, make_event(origin, 3)).unwrap());
-
-        let events = handler.take_buffered_events(origin).unwrap();
-        assert_eq!(events.len(), 3);
+        let late = reg.deliver(origin, &make_event(0xA, 9));
+        assert!(matches!(late, Err(DaemonError::NotFound(_))), "{late:?}");
     }
 
+    /// When the target could not reach the daemon's state, the daemon stays.
     #[test]
-    fn test_buffer_event_no_migration() {
-        let (reg, _origin) = setup();
-        let handler = MigrationSourceHandler::new(reg);
-
-        let result = handler.buffer_event(0xDEAD, make_event(0xDEAD, 1)).unwrap();
-        assert!(!result);
+    fn a_daemon_stays_if_its_events_cannot_be_handed_over() {
+        let too_big = super::super::orchestrator::wire::MAX_BUFFERED_EVENT_PAYLOAD + 1;
+        type Disturb = Box<dyn Fn(&DaemonRegistry, u64)>;
+        let cases: [(&str, bool, Disturb); 3] = [
+            (
+                "cannot replay",
+                false,
+                Box::new(|reg, origin| {
+                    reg.deliver(origin, &make_event(0xA, 1)).unwrap();
+                }),
+            ),
+            (
+                "at most",
+                true,
+                Box::new(move |reg, origin| {
+                    let payload = Bytes::from(vec![0; too_big]);
+                    let event = CausalEvent {
+                        payload,
+                        ..make_event(0xA, 1)
+                    };
+                    reg.deliver(origin, &event).unwrap();
+                }),
+            ),
+            (
+                "state was replaced",
+                true,
+                Box::new(|reg, origin| {
+                    let snapshot = reg.snapshot(origin).unwrap().unwrap();
+                    reg.restore_from_snapshot(origin, &snapshot).unwrap();
+                }),
+            ),
+        ];
+        for (why, replays, disturb) in cases {
+            let (reg, origin) = setup();
+            let handler = MigrationSourceHandler::new(reg.clone());
+            handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+            disturb(&reg, origin);
+            let refused = handler.on_cutover(origin, replays).unwrap_err();
+            assert!(refused.to_string().contains(why), "{refused}");
+            assert!(handler.runs_here(origin));
+            reg.deliver(origin, &make_event(0xA, 2)).unwrap();
+            handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+            assert!(handler.on_cutover(origin, false).unwrap().is_empty());
+        }
     }
 
+    /// A migration given up leaves nothing behind that stops the daemon or
+    /// keeps its events.
     #[test]
-    fn test_cutover_rejects_writes() {
+    fn a_daemon_goes_on_after_an_abort() {
         let (reg, origin) = setup();
-        let handler = MigrationSourceHandler::new(reg);
-
-        handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
-        handler.buffer_event(origin, make_event(origin, 1)).unwrap();
-
-        // Cutover
-        let remaining = handler.on_cutover(origin).unwrap();
-        assert_eq!(remaining.len(), 1);
-
-        // After cutover, buffer_event should reject
-        let err = handler
-            .buffer_event(origin, make_event(origin, 2))
-            .unwrap_err();
-        assert!(err.to_string().contains("cut over"));
+        let handler = MigrationSourceHandler::new(reg.clone());
+        for cut_over in [false, true] {
+            handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
+            if cut_over {
+                handler.on_cutover(origin, true).unwrap();
+            }
+            handler.abort(origin).unwrap();
+            reg.deliver(origin, &make_event(0xA, 1)).unwrap();
+            assert_eq!(handler.buffered_event_count(origin), None);
+        }
+        assert_eq!(reg.stats(origin).unwrap().events_processed, 2);
     }
 
     #[test]
@@ -667,7 +611,7 @@ mod tests {
         let handler = MigrationSourceHandler::new(reg.clone());
 
         handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
-        handler.on_cutover(origin).unwrap();
+        handler.on_cutover(origin, true).unwrap();
         handler.cleanup(origin).unwrap();
 
         assert!(!handler.is_migrating(origin));
@@ -734,39 +678,5 @@ mod tests {
             "cleanup for an origin with no migration record must not unregister the local daemon",
         );
         assert!(!handler.is_migrating(origin));
-    }
-
-    /// Regression: `take_buffered_events` must refuse to drain
-    /// after `on_cutover` has transitioned the daemon into the
-    /// `Cutover` phase. Pre-fix the call had no phase guard, so
-    /// a caller invoking it post-cutover silently received an
-    /// empty `Vec` (since `on_cutover` already drained the
-    /// buffer to its return value). The empty result was
-    /// indistinguishable from "no events were ever buffered,"
-    /// pushing diagnosis of the misuse to whatever downstream
-    /// code consumed the empty list. Post-fix it returns
-    /// `WrongPhase { expected: Replay, got: Cutover }` so the
-    /// programming error surfaces at the boundary.
-    #[test]
-    fn take_buffered_events_after_cutover_returns_wrong_phase() {
-        let (reg, origin) = setup();
-        let handler = MigrationSourceHandler::new(reg);
-
-        handler.start_snapshot(origin, 0x2222, 0x1111).unwrap();
-        handler.buffer_event(origin, make_event(origin, 1)).unwrap();
-        // on_cutover drains and transitions to Cutover phase.
-        let _ = handler.on_cutover(origin).unwrap();
-
-        let err = handler.take_buffered_events(origin).unwrap_err();
-        match err {
-            MigrationError::WrongPhase { expected, got } => {
-                assert_eq!(expected, MigrationPhase::Replay);
-                assert_eq!(got, MigrationPhase::Cutover);
-            }
-            other => panic!(
-                "expected WrongPhase {{ expected: Replay, got: Cutover }}, got {:?}",
-                other
-            ),
-        }
     }
 }

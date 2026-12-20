@@ -83,6 +83,10 @@ pub trait MeshDaemon: Send + Sync {
     ///
     /// The output `Bytes` values become payloads in the daemon's own causal
     /// chain (the runtime wraps them in CausalLinks automatically).
+    ///
+    /// The same events must lead to the same state: when a daemon moves to
+    /// another node, or a standby takes over, its new copy processes the
+    /// events since the last snapshot once more, with the outputs dropped.
     fn process(&mut self, event: &CausalEvent) -> Result<Vec<Bytes>, DaemonError>;
 
     /// Serialize current state for migration/checkpoint.
