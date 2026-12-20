@@ -18,6 +18,7 @@ pub mod orchestrator;
 mod registry;
 pub mod replica_group;
 mod scheduler;
+mod snapshot_proof;
 pub mod standby_group;
 
 pub use bindings::{DaemonBindings, MoveEntry, SubscriptionBinding, SubscriptionChange};
@@ -41,6 +42,7 @@ pub use orchestrator::{
 pub use registry::DaemonRegistry;
 pub use replica_group::{ReplicaGroup, ReplicaGroupConfig, SUBPROTOCOL_REPLICA_GROUP};
 pub use scheduler::{PlacementDecision, PlacementReason, Scheduler, SchedulerError, SensedOrder};
+pub use snapshot_proof::SnapshotProof;
 pub use standby_group::{MemberRole, StandbyGroup, StandbyGroupConfig};
 
 /// Recovery hook for replication / fork / standby groups whose

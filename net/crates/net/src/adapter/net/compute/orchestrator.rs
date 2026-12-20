@@ -15,6 +15,7 @@ use super::bindings::{MoveEntry, SubscriptionChange};
 use super::migration::{MigrationError, MigrationFailureReason, MigrationPhase, MigrationState};
 use super::migration_source::MigrationSourceHandler;
 use super::registry::DaemonRegistry;
+use super::snapshot_proof::SnapshotProof;
 use crate::adapter::net::continuity::superposition::SuperpositionState;
 use crate::adapter::net::identity::EntityId;
 use crate::adapter::net::state::causal::{CausalEvent, CausalLink};
@@ -120,6 +121,10 @@ pub enum MigrationMessage {
         chunk_index: u32,
         /// Total number of chunks for this snapshot.
         total_chunks: u32,
+        /// The daemon's signature over the whole snapshot. Without one, the
+        /// target takes the snapshot only from an orchestrator it has named
+        /// itself. Trailing on the wire, ignored by older decoders.
+        proof: Option<SnapshotProof>,
     },
 
     /// Phase 2→3: Target restored daemon from snapshot.
@@ -414,6 +419,7 @@ pub mod wire {
                 seq_through,
                 chunk_index,
                 total_chunks,
+                proof,
             } => {
                 let payload_len = len_u32("snapshot_bytes", snapshot_bytes.len())?;
                 buf.put_u8(MSG_SNAPSHOT_READY);
@@ -423,6 +429,9 @@ pub mod wire {
                 buf.put_u32_le(*total_chunks);
                 buf.put_u32_le(payload_len);
                 buf.extend_from_slice(snapshot_bytes);
+                if let Some(proof) = proof {
+                    buf.extend_from_slice(&proof.to_bytes());
+                }
             }
             MigrationMessage::RestoreComplete {
                 daemon_origin,
@@ -622,12 +631,14 @@ pub mod wire {
                 }
                 let mut snapshot_bytes = vec![0u8; len];
                 cur.copy_to_slice(&mut snapshot_bytes);
+                let proof = cur.chunk().first_chunk().map(SnapshotProof::from_bytes);
                 Ok(MigrationMessage::SnapshotReady {
                     daemon_origin,
                     snapshot_bytes,
                     seq_through,
                     chunk_index,
                     total_chunks,
+                    proof,
                 })
             }
             MSG_RESTORE_COMPLETE => {
@@ -977,6 +988,7 @@ pub fn chunk_snapshot(
             seq_through,
             chunk_index: 0,
             total_chunks: 1,
+            proof: None,
         }]);
     }
 
@@ -992,6 +1004,7 @@ pub fn chunk_snapshot(
             seq_through,
             chunk_index: i as u32,
             total_chunks,
+            proof: None,
         })
         .collect())
 }
@@ -1648,6 +1661,10 @@ impl MigrationOrchestrator {
                 .try_to_bytes()
                 .map_err(|e| MigrationError::StateFailed(e.to_string()))
                 .and_then(|bytes| chunk_snapshot(daemon_origin, bytes, snapshot.through_seq))
+                .and_then(|mut chunks| {
+                    self.sign_snapshot(daemon_origin, target_node, &mut chunks)?;
+                    Ok(chunks)
+                })
                 .inspect_err(|_| {
                     if let Some(handler) = &self.source_handler {
                         let _ = handler.abort(daemon_origin);
@@ -1676,6 +1693,21 @@ impl MigrationOrchestrator {
                 daemon_origin,
                 target_node,
             }])
+        }
+    }
+
+    /// Sign the snapshot in `chunks` for `target_node` with the key of the
+    /// daemon, which runs on this node, as the orchestrator of its migration.
+    /// Signing again replaces the proof: do so when the snapshot has changed.
+    pub fn sign_snapshot(
+        &self,
+        daemon_origin: u64,
+        target_node: u64,
+        chunks: &mut [MigrationMessage],
+    ) -> Result<(), MigrationError> {
+        match self.daemon_registry.daemon_keypair(daemon_origin) {
+            Some(keypair) => SnapshotProof::sign(chunks, &keypair, target_node, self.local_node_id),
+            None => Ok(()),
         }
     }
 
@@ -1794,6 +1826,7 @@ impl MigrationOrchestrator {
             seq_through,
             chunk_index,
             total_chunks,
+            proof: None,
         })
     }
 
@@ -2748,6 +2781,7 @@ mod tests {
             seq_through: 42,
             chunk_index: 0,
             total_chunks: 1,
+            proof: None,
         };
         let encoded = wire::encode(&msg).unwrap();
         let decoded = wire::decode(&encoded).unwrap();
@@ -2758,6 +2792,7 @@ mod tests {
                 seq_through,
                 chunk_index,
                 total_chunks,
+                ..
             } => {
                 assert_eq!(daemon_origin, 0xBBBB);
                 assert_eq!(snapshot_bytes, vec![1, 2, 3, 4, 5]);
@@ -2861,6 +2896,7 @@ mod tests {
                 seq_through: 1,
                 chunk_index: 0,
                 total_chunks: 1,
+                proof: None,
             },
             MigrationMessage::RestoreComplete {
                 daemon_origin,
@@ -2926,6 +2962,7 @@ mod tests {
             seq_through: u64::MAX,
             chunk_index,
             total_chunks: 1 << 20,
+            proof: None,
         };
         let starts_over = |message| wire::starts_over(&wire::encode(&message).unwrap());
         assert!(starts_over(chunk(0)));
@@ -2957,6 +2994,7 @@ mod tests {
                 seq_through,
                 chunk_index,
                 total_chunks,
+                ..
             } = chunk
             else {
                 panic!("expected SnapshotReady");
@@ -3017,6 +3055,7 @@ mod tests {
                 seq_through,
                 chunk_index,
                 total_chunks,
+                ..
             } = chunk
             {
                 let result = reassembler
@@ -3541,6 +3580,7 @@ mod tests {
             seq_through: 99,
             chunk_index: 2,
             total_chunks: 5,
+            proof: None,
         };
         let encoded = wire::encode(&msg).unwrap();
         let decoded = wire::decode(&encoded).unwrap();

@@ -2822,7 +2822,10 @@ async fn test_migration_snapshot_over_wire() {
         factories_a,
     ));
     let handler_a = Arc::new(MigrationSubprotocolHandler::new(
-        orch_a, source_a, target_a, nid_a,
+        orch_a.clone(),
+        source_a,
+        target_a,
+        nid_a,
     ));
     node_a.set_migration_handler(handler_a);
 
@@ -2838,11 +2841,11 @@ async fn test_migration_snapshot_over_wire() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // A sends TakeSnapshot to B
-    let msg = MigrationMessage::TakeSnapshot {
-        daemon_origin,
-        target_node: nid_a,
+    let first = orch_a.start_migration(daemon_origin, nid_b, nid_a).unwrap();
+    let [msg @ MigrationMessage::TakeSnapshot { .. }] = &first[..] else {
+        panic!("{first:?}");
     };
-    let encoded = migration_wire::encode(&msg).unwrap();
+    let encoded = migration_wire::encode(msg).unwrap();
     node_a
         .send_subprotocol(addr_b, SUBPROTOCOL_MIGRATION, &encoded)
         .await
@@ -2850,12 +2853,10 @@ async fn test_migration_snapshot_over_wire() {
 
     tokio::time::sleep(Duration::from_millis(2000)).await;
 
-    // Verify B processed TakeSnapshot: source handler is in snapshot state
-    let second_try = source_b.start_snapshot(daemon_origin, 0x9999, 0x1111);
-    assert!(
-        second_try.is_err(),
-        "B should have processed TakeSnapshot over wire — source handler in snapshot state"
-    );
+    // B took it, and the rest followed: the daemon has moved to A.
+    assert!(registry_a.contains(daemon_origin));
+    assert!(!registry_b.contains(daemon_origin));
+    assert!(!orch_a.is_migrating(daemon_origin));
 
     node_a.shutdown().await.unwrap();
     node_b.shutdown().await.unwrap();
