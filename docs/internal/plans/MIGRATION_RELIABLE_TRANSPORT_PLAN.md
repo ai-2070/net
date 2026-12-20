@@ -28,6 +28,13 @@ Time to move a snapshot between two nodes on one machine, debug build
 The datagrams of the last row met no injected loss: the unpaced burst overruns
 the receiver's socket buffer.
 
+**After the merge (2026-12-20):** about one run in 25 of the 1% case stalled.
+NACKs used up a packet's retries while its resend was still on its way, and the
+stream failed within milliseconds. That was the transport's fault, for every
+reliable stream, and is fixed there. The receiver now also opens a migration
+stream with the sender's window. The same table's streams after both: 17, 75 and
+447 ms without loss, 24, 135 and 502 ms with it.
+
 **Slice 4 was not built.** It was to have the target say that it has begun to
 restore, so that a slow `restore()` would not be taken for a stall. Since each
 piece of the snapshot that is sent counts as progress, the 60 s already start
