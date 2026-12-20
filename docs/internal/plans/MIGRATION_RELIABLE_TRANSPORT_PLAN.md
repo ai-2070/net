@@ -1,11 +1,16 @@
 # Daemon migration over a reliable stream: plan
 
-**Status: proposed (2026-12-20). Not started.** Closes audit issue 54 of
+**Status: being built (2026-12-20)** on `LZL0/migration-reliable`. The
+[decisions](#decisions) were agreed and the build authorized the same day;
+[Progress](#progress) says which slices have landed. Closes audit issue 54 of
 [`PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md`](../misc/PERF_AUDIT_2026_12_19_REMAINING_SURFACES.md)
 and the part of issue 66 that restores a snapshot on the ingress task. Written
 on `LZL0/perf-critical` `f2011722c`; line numbers refer to that commit. Paths
-are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`. The
-[decisions at the end](#decisions-needed) should be settled before slice 1.
+are relative to `net/crates/net/`; `net/` stands for `src/adapter/net/`.
+
+## Progress
+
+Nothing has landed yet.
 
 ## The gap
 
@@ -140,7 +145,7 @@ accepts either.
 |---|---|
 | A stream gives up, before cutover | Fails the migration. The source keeps the daemon |
 | A peer is declared failed, before cutover | The same |
-| Either, after cutover has been sent | Does not revive the source. Reports that the outcome is unknown, with the phase it reached |
+| Either, after cutover has been sent | Does not revive the source. Repeats the pending message until it is answered or the time runs out, then reports that the outcome is unknown, with the phase it reached |
 | No progress for a set time | The same as a failure in that phase |
 
 After cutover the source may already have stopped, and the target may already
@@ -198,16 +203,17 @@ when none is lost. If it matters, issue 59 is the fix, not a special case here.
 - **Send everything twice.** Raises the odds without changing them in kind, at
   twice the traffic.
 
-## Decisions needed
+## Decisions
 
-1. **Is "outcome unknown" right after cutover?** The alternative is to retry
-   `ActivateTarget` until the target answers or is declared failed, and only
-   then report. Recommended: retry first, then report.
-2. **How long without progress is a failure?** Recommended: 60 s, and settable
-   in `MigrationOpts`. `restore()` is user code and may be slow, so the target
-   should report that it has begun. That is a new message, sent only to peers
-   with the tag.
-3. **Should `wait` keep having no deadline of its own?** Recommended: yes. With
-   slice 1 it always returns.
-4. **May slice 1 ship alone?** Recommended: yes. It turns the hang into an
-   error on the current wire format.
+Agreed 2026-12-20.
+
+1. **Contact lost after cutover:** repeat the activation until the target
+   answers or is given up on, then report "outcome unknown". The source is not
+   revived.
+2. **No progress for 60 s is a failure**, settable in `MigrationOpts`.
+   `restore()` is user code and may be slow, so the target reports that it has
+   begun. That is a new message, sent only to peers that announce the tag.
+3. **`wait` keeps having no deadline of its own.** With slice 1 it always
+   returns.
+4. **Slice 1 may ship alone.** It turns the hang into an error on the current
+   wire format.
