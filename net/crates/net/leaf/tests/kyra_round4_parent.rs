@@ -216,7 +216,8 @@ fn completed_duplicate(duplicate_head: bool) {
     if duplicate_head {
         // Withhold feedback; the production sender rebuilds fresh-counter packets.
         b.take_outbound();
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Past the timeout of a session that has not learned its round trip.
+        std::thread::sleep(std::time::Duration::from_millis(330));
         a.tick(net_leaf::clock::now());
         let resent = a.take_outbound();
         assert_eq!(resent.len(), 2);

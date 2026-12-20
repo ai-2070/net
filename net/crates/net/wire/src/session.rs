@@ -27,8 +27,8 @@ use crate::parsed_packet::ParsedPacket;
 use crate::pool::SharedLocalPool;
 use crate::protocol::PacketFlags;
 use crate::reliability::{
-    create_reliability_mode, ReliabilityMode, ReliableStream, ReserveOutcome, RetransmitDescriptor,
-    StreamMode,
+    create_reliability_mode, PathRto, ReliabilityMode, ReliableStream, ReserveOutcome,
+    RetransmitDescriptor, StreamMode,
 };
 use crate::stream::DEFAULT_STREAM_WINDOW_BYTES;
 
@@ -146,7 +146,7 @@ pub struct NetSession {
     streams: DashMap<u64, StreamState>,
     /// The retransmit timeout the reliable streams have learned, for new ones
     /// to start from (`ReliabilityMode::share_path_rto`).
-    path_rto: Arc<AtomicU64>,
+    path_rto: Arc<PathRto>,
     /// Out-of-order arrivals this session's reliable streams are
     /// holding, summed across streams.
     ///
@@ -366,7 +366,7 @@ impl NetSession {
             peer_addr,
             rx_cipher,
             streams: session_map(),
-            path_rto: Arc::new(AtomicU64::new(0)),
+            path_rto: Arc::default(),
             inorder_held: AtomicUsize::new(0),
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
@@ -2858,7 +2858,7 @@ pub struct StreamState {
     /// Reliability mode for this stream
     reliability: parking_lot::Mutex<Box<dyn ReliabilityMode>>,
     /// The session's `path_rto`, for a mode that replaces this one.
-    path_rto: Option<Arc<AtomicU64>>,
+    path_rto: Option<Arc<PathRto>>,
     /// See [`Self::set_tx_stalled`].
     tx_stalled: AtomicBool,
     /// Inbound event queue (for poll_shard)
@@ -3325,7 +3325,7 @@ impl StreamState {
 
     /// Start from the retransmit timeout the session's streams have learned,
     /// and add to it.
-    fn share_path_rto(&mut self, path_rto: &Arc<AtomicU64>) {
+    fn share_path_rto(&mut self, path_rto: &Arc<PathRto>) {
         self.reliability.get_mut().share_path_rto(path_rto);
         self.path_rto = Some(Arc::clone(path_rto));
     }
@@ -7459,8 +7459,8 @@ mod tests {
         let peer = PeerAddr::Udp("127.0.0.1:9000".parse().unwrap());
         let session = NetSession::new(test_keys(), peer, 4, false);
         session.open_stream_full(1, true, 1, 0);
-        let learned = std::time::Duration::from_millis(400).as_nanos() as u64;
-        session.path_rto.store(learned, Ordering::Relaxed);
+        let learned = std::time::Duration::from_millis(900);
+        session.path_rto.measure(learned);
         session.open_stream_full(2, true, 1, 0);
         session.get_or_create_stream_for_packet(3, false, None);
         session.get_or_create_stream_for_packet(3, true, Some(0));
@@ -7477,7 +7477,7 @@ mod tests {
                 }))
             });
         }
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::thread::sleep(std::time::Duration::from_millis(450));
         let due = session.collect_timed_out_retransmits();
         let due: Vec<u64> = due.iter().map(|d| d.stream_id).collect();
         assert_eq!(due, [1], "only the stream from before it was learned");

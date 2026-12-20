@@ -115,7 +115,8 @@ fn kyra_retransmitted_fragment_does_not_destroy_acknowledged_partial() {
     // Lose original piece 1 and its predecessor's ACK. Both sequences
     // are legitimately retransmitted with fresh AEAD counters.
     b.take_outbound();
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    // Past the timeout of a session that has not learned its round trip.
+    std::thread::sleep(std::time::Duration::from_millis(330));
     a.tick(net_leaf::clock::now());
     let resent = a.take_outbound();
     assert_eq!(
