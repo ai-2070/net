@@ -79,7 +79,15 @@ pub enum CloseBehavior {
 /// MTU-sized ones in flight. Callers who want the v1-style
 /// "unbounded" escape hatch can explicitly set
 /// `with_window_bytes(0)`.
+///
+/// A reliable stream with this window starts with it and doubles it up to
+/// [`LARGEST_STREAM_WINDOW_BYTES`] while it is what holds the stream back, if
+/// the peer makes room for that. With any other, the window stays as it is.
 pub const DEFAULT_STREAM_WINDOW_BYTES: u32 = 65_536;
+
+/// How far the window of a stream with the default one grows. 64 KiB per
+/// round trip is 0.6 MB/s at 100 ms.
+pub const LARGEST_STREAM_WINDOW_BYTES: u32 = 1 << 20;
 
 /// Per-stream configuration supplied at `open_stream` time.
 ///
@@ -95,7 +103,7 @@ pub struct StreamConfig {
     /// decrements on each socket send; receiver-driven `StreamWindow`
     /// grants replenish the counter. `0` disables backpressure
     /// (unbounded — v1 escape hatch). Defaults to
-    /// [`DEFAULT_STREAM_WINDOW_BYTES`].
+    /// [`DEFAULT_STREAM_WINDOW_BYTES`], which grows with the stream's needs.
     pub window_bytes: u32,
     /// Fair-scheduler quantum multiplier. `1` is equal-share; higher
     /// means this stream gets proportionally more packets per round.
@@ -313,8 +321,9 @@ pub struct StreamStats {
     /// headroom. Receiver-driven `StreamWindow` grants replenish
     /// this counter.
     pub tx_credit_remaining: u32,
-    /// Configured initial credit window in bytes. Informational —
-    /// `0` disables backpressure entirely on this stream.
+    /// The credit window in bytes: as configured, or what a default one has
+    /// grown to ([`DEFAULT_STREAM_WINDOW_BYTES`]). Informational — `0`
+    /// disables backpressure entirely on this stream.
     pub tx_window: u32,
     /// Cumulative `StreamWindow` grants received from the peer since
     /// the stream opened (sender side).

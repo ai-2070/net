@@ -351,6 +351,10 @@ pub trait ReliabilityMode: Send + Sync {
         None
     }
 
+    /// Allow `max_pending` packets in the retransmit window, for a stream
+    /// whose send window grew. Default no-op.
+    fn grow_retransmit_window(&mut self, _max_pending: usize) {}
+
     /// Reserve retransmit slots for `positions` packets that are being
     /// admitted now and will register their descriptors later (RPC-06).
     ///
@@ -1256,26 +1260,17 @@ impl ReliableStream {
         (!sack) & mask
     }
 
-    /// Budgeted reorder-acceptance horizon in packets (R-2): how far
-    /// above `next_expected` an out-of-order arrival is accepted.
-    /// Scales with the stream's window-derived budget (`max_pending`
-    /// mirrors the rx window bytes / [`Self::MIN_TRACKED_PACKET_BYTES`]
-    /// sizing) and floors at the legacy 64, so default-window streams
-    /// keep their pre-R-2 behavior exactly.
+    /// Reorder-acceptance horizon in packets (R-2): how far above
+    /// `next_expected` an out-of-order arrival is accepted.
     ///
-    /// Caveat (review HORIZON): `max_pending` is derived from the
-    /// stream's `tx_window`, and this reuses it as the *receive-side*
-    /// acceptance budget. That is correct only because a stream is
-    /// currently constructed with one window value feeding both the
-    /// tx retransmit-window sizing and the rx credit
-    /// (`StreamState::new_full_with_epoch`). If tx and rx windows ever
-    /// become independently configurable, the horizon must be driven
-    /// by the rx budget explicitly (an rx-window arg into the
-    /// reliability state) rather than piggybacking `max_pending` —
-    /// otherwise the receiver would accept out-of-order seqs against
-    /// the *sender's* window, which R-2 explicitly warns against.
+    /// What the largest window a default stream grows to can put there, or
+    /// this stream's own if that is more. The sender's window is not this
+    /// side's to know: it grows while the stream runs. This bounds the index,
+    /// not memory: what may be held is counted in bytes, in
+    /// `StreamState::has_reorder_room`.
     pub fn reorder_horizon(&self) -> u64 {
-        (self.max_pending as u64).clamp(64, Self::MAX_REORDER_PACKETS)
+        let grown = Self::max_pending_for_window(crate::stream::LARGEST_STREAM_WINDOW_BYTES);
+        (self.max_pending.max(grown) as u64).min(Self::MAX_REORDER_PACKETS)
     }
 
     /// Out-of-order arrivals accepted into the range index (R-2).
@@ -1849,6 +1844,10 @@ impl ReliabilityMode for ReliableStream {
     #[inline]
     fn retransmit_headroom(&self) -> Option<usize> {
         Some(self.max_pending.saturating_sub(self.in_flight()))
+    }
+
+    fn grow_retransmit_window(&mut self, max_pending: usize) {
+        self.max_pending = self.max_pending.max(max_pending);
     }
 
     fn try_reserve(&mut self, positions: usize) -> ReserveOutcome {
@@ -2836,8 +2835,7 @@ mod tests {
         assert!(mode.on_receive(0));
         assert!(mode.on_receive(1));
 
-        // Sequence 100 is too far ahead (beyond 64-bit window)
-        assert!(!mode.on_receive(100));
+        assert!(!mode.on_receive(2 + mode.reorder_horizon() + 1));
 
         assert_eq!(mode.ack_seq(), 1);
     }
@@ -3449,29 +3447,18 @@ mod tests {
         assert!(s.build_nack().is_none(), "no gaps left");
     }
 
-    /// R-2 budgeted horizon: default windows keep the legacy 64
-    /// exactly; large windows scale it up (the pre-R-2 cliff: one
-    /// lost head packet capped usable in-flight at 64 regardless of
-    /// window).
+    /// R-2: the horizon covers the largest window that a default stream grows
+    /// to, and scales with a larger one.
     #[test]
-    fn reorder_horizon_floors_at_64_and_scales_with_window() {
-        // Default (max_pending = 32) → horizon 64: identical to the
-        // legacy bitmap behavior at both edges.
-        let mut s = ReliableStream::new();
-        assert!(s.on_receive(0)); // next_expected = 1
-        assert!(s.on_receive(1 + 64), "offset 64 accepted (legacy edge)");
-        assert!(!s.on_receive(1 + 65), "offset 65 rejected (legacy edge)");
-        assert_eq!(s.out_of_order_dropped_horizon(), 1);
-
-        // Window-sized stream → horizon = max_pending.
-        let mut big = ReliableStream::with_settings(Duration::from_millis(50), 1000, 3);
-        assert!(big.on_receive(0));
-        assert!(
-            big.on_receive(1 + 1000),
-            "offset 1000 accepted with a 1000-packet window"
-        );
-        assert!(!big.on_receive(1 + 1001), "offset 1001 rejected");
-        assert_eq!(big.reorder_horizon(), 1000);
+    fn reorder_horizon_covers_a_grown_window_and_scales_beyond() {
+        for (max_pending, horizon) in [(32, 2048), (5000, 5000)] {
+            let mut s = ReliableStream::with_settings(Duration::from_millis(50), max_pending, 3);
+            assert_eq!(s.reorder_horizon(), horizon);
+            assert!(s.on_receive(0)); // next_expected = 1
+            assert!(s.on_receive(1 + horizon));
+            assert!(!s.on_receive(2 + horizon));
+            assert_eq!(s.out_of_order_dropped_horizon(), 1);
+        }
     }
 
     /// R-2 capacity bound: a 33rd disjoint hole is rejected (counted),

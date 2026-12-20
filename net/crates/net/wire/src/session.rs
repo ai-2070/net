@@ -31,7 +31,7 @@ use crate::reliability::{
     create_reliability_mode, ReliabilityMode, ReliableStream, ReserveOutcome, RetransmitDescriptor,
     StreamMode,
 };
-use crate::stream::DEFAULT_STREAM_WINDOW_BYTES;
+use crate::stream::{DEFAULT_STREAM_WINDOW_BYTES, LARGEST_STREAM_WINDOW_BYTES};
 
 /// How long a **fire-and-forget** stream's send credit may make no
 /// progress, with bytes outstanding, before those bytes are written off
@@ -148,6 +148,11 @@ pub struct NetSession {
     /// What the reliable streams share: the retransmit timeout they have
     /// learned and the congestion window (`ReliabilityMode::join_path`).
     path: Arc<Path>,
+    /// What the streams' holds have of [`REORDER_POOL_BYTES`].
+    reorder_pool: Arc<AtomicUsize>,
+    /// Whether the peer makes room for windows above the default, and when
+    /// that was last asked ([`Self::peer_takes_larger_windows`]).
+    larger_windows: parking_lot::Mutex<(bool, Option<Instant>)>,
     /// Out-of-order arrivals this session's reliable streams are
     /// holding, summed across streams.
     ///
@@ -368,6 +373,8 @@ impl NetSession {
             rx_cipher,
             streams: session_map(),
             path: Arc::default(),
+            reorder_pool: Arc::default(),
+            larger_windows: Default::default(),
             inorder_held: AtomicUsize::new(0),
             last_activity: AtomicU64::new(current_timestamp()),
             // The handshake that created the session was itself inbound.
@@ -587,6 +594,7 @@ impl NetSession {
     /// the successor now.
     fn continue_closed(&self, stream_id: u64, mut state: StreamState) -> StreamState {
         state.join_path(&self.path);
+        state.inorder.get_mut().pool = Arc::clone(&self.reorder_pool);
         let tail = {
             let mut closed = self.closed_tx.lock();
             let tail = closed.tails.remove(&stream_id);
@@ -1276,7 +1284,10 @@ impl NetSession {
                     || match mode.try_reserve(positions as usize) {
                         ReserveOutcome::Reserved => true,
                         ReserveOutcome::Untracked => false,
-                        ReserveOutcome::DescriptorsFull => return TxAdmission::DescriptorsFull,
+                        ReserveOutcome::DescriptorsFull => {
+                            state.window_was_full.store(true, Ordering::Relaxed);
+                            return TxAdmission::DescriptorsFull;
+                        }
                     });
             let gated = tracked && req.congestion;
             // Only the first position, which is the one to be sent now.
@@ -1381,7 +1392,10 @@ impl NetSession {
             match state.reliability.lock().try_reserve(packets as usize) {
                 ReserveOutcome::Reserved => slots = packets,
                 ReserveOutcome::Untracked => {}
-                ReserveOutcome::DescriptorsFull => return Err(TxAdmission::DescriptorsFull),
+                ReserveOutcome::DescriptorsFull => {
+                    state.window_was_full.store(true, Ordering::Relaxed);
+                    return Err(TxAdmission::DescriptorsFull);
+                }
             }
         }
         drop(state);
@@ -2102,13 +2116,13 @@ impl NetSession {
             tx_window: u32,
         ) {
             if existing.fairness_weight() != fairness_weight.max(1)
-                || existing.tx_window() != tx_window
+                || existing.opened_window != tx_window
             {
                 tracing::warn!(
                     stream_id = format!("{:#x}", stream_id),
                     existing_weight = existing.fairness_weight(),
                     new_weight = fairness_weight,
-                    existing_tx_window = existing.tx_window(),
+                    existing_tx_window = existing.opened_window,
                     new_tx_window = tx_window,
                     "open_stream: ignoring conflicting config; first open wins"
                 );
@@ -2310,6 +2324,19 @@ impl NetSession {
                 );
             }
         }
+    }
+
+    /// Whether the peer makes room for what a larger window than the default
+    /// can leave behind a lost packet. `ask` finds out; a "no" is asked again
+    /// after a second, as the peer may not have announced itself yet.
+    pub fn peer_takes_larger_windows(&self, ask: impl FnOnce() -> bool) -> bool {
+        const ASK_AGAIN: Duration = Duration::from_secs(1);
+        let mut state = self.larger_windows.lock();
+        let (yes, asked) = &mut *state;
+        if !*yes && asked.is_none_or(|asked| asked.elapsed() >= ASK_AGAIN) {
+            (*yes, *asked) = (ask(), Some(SystemClock::now()));
+        }
+        *yes
     }
 
     /// Whether this stream is holding any out-of-order arrival.
@@ -2955,7 +2982,13 @@ pub struct StreamState {
     /// send path. `0` disables backpressure entirely (v1 "unbounded"
     /// escape hatch). Non-zero: `tx_credit_remaining` starts here and
     /// is decremented on each socket send.
-    tx_window: u32,
+    tx_window: AtomicU32,
+    /// `tx_window` as the stream was opened. It only grows from the default.
+    opened_window: u32,
+    /// Whether a send was refused for a full window since it last grew, and
+    /// what had been sent then ([`Self::wants_larger_window`]).
+    window_was_full: AtomicBool,
+    grown_at: AtomicU64,
     /// Bytes of send credit the sender may still use on this stream
     /// before `send_on_stream` returns `StreamError::Backpressure`.
     /// Decremented on each socket send (atomic CAS). Recomputed
@@ -3109,16 +3142,94 @@ pub struct HeldFrame {
 /// the only copy. A frame that does not fit is therefore never
 /// accepted: the sequence stays outstanding, the sender keeps its
 /// descriptor, and the ordinary NACK/RTO path brings it back.
-/// Holding is bounded by the bytes this receiver already promised as
-/// credit — the window the sender may have in flight is exactly the
-/// window that may need holding.
-#[derive(Default)]
+///
+/// Every stream may hold as much as its own window. The sender's may be
+/// larger, as it grows while the stream runs: beyond its own window a stream
+/// holds up to [`LARGEST_STREAM_WINDOW_BYTES`], from a pool that all streams
+/// of the session share.
 struct InOrderBuffer {
     /// Held frames by sequence. A repeat of a held sequence replaces
     /// its entry rather than queueing a second copy of it.
     held: std::collections::BTreeMap<u64, HeldFrame>,
-    /// Decrypted bytes currently held, for the budget check.
+    /// What the held frames cost ([`Self::cost`]).
     bytes: usize,
+    /// What this stream may hold without asking the pool.
+    own: usize,
+    /// What it has from the pool: `bytes` beyond `own`.
+    pooled: usize,
+    /// What all streams of the session have from it.
+    pool: Arc<AtomicUsize>,
+}
+
+/// What the streams of one session may hold beyond a window each.
+const REORDER_POOL_BYTES: usize = 4 << 20;
+
+impl InOrderBuffer {
+    fn new(own: usize) -> Self {
+        Self {
+            held: Default::default(),
+            bytes: 0,
+            own,
+            pooled: 0,
+            pool: Arc::default(),
+        }
+    }
+
+    /// A frame's bytes. A small one counts as much as the retransmit window
+    /// reckons with, so that many small ones are bounded too.
+    fn cost(bytes: usize) -> usize {
+        bytes.max(ReliableStream::MIN_TRACKED_PACKET_BYTES as usize)
+    }
+
+    fn has_room(&self, bytes: usize) -> bool {
+        let total = self.bytes.saturating_add(Self::cost(bytes));
+        if self.held.is_empty() || total <= self.own {
+            return true;
+        }
+        let more = total - self.own - self.pooled;
+        total <= LARGEST_STREAM_WINDOW_BYTES as usize
+            && self.pool.load(Ordering::Relaxed) + more <= REORDER_POOL_BYTES
+    }
+
+    fn insert(&mut self, seq: u64, frame: HeldFrame) -> bool {
+        let mut bytes = self.bytes + Self::cost(frame.decrypted.len());
+        let replaced = self.held.insert(seq, frame);
+        if let Some(previous) = &replaced {
+            bytes -= Self::cost(previous.decrypted.len());
+        }
+        self.set_bytes(bytes);
+        replaced.is_none()
+    }
+
+    fn remove(&mut self, seq: u64) -> Option<HeldFrame> {
+        let frame = self.held.remove(&seq)?;
+        self.set_bytes(self.bytes - Self::cost(frame.decrypted.len()));
+        Some(frame)
+    }
+
+    fn clear(&mut self) -> usize {
+        let dropped = self.held.len();
+        self.held.clear();
+        self.set_bytes(0);
+        dropped
+    }
+
+    fn set_bytes(&mut self, bytes: usize) {
+        self.bytes = bytes;
+        let pooled = bytes.saturating_sub(self.own);
+        if pooled > self.pooled {
+            self.pool.fetch_add(pooled - self.pooled, Ordering::Relaxed);
+        } else if pooled < self.pooled {
+            self.pool.fetch_sub(self.pooled - pooled, Ordering::Relaxed);
+        }
+        self.pooled = pooled;
+    }
+}
+
+impl Drop for InOrderBuffer {
+    fn drop(&mut self) {
+        self.set_bytes(0);
+    }
 }
 
 /// Receive-side credit bookkeeping for the v2 round-trip window.
@@ -3339,7 +3450,10 @@ impl StreamState {
             rx_boundary_signalled: AtomicBool::new(false),
             tx_mode_boundary: AtomicU64::new(u64::MAX),
             fairness_weight: fairness_weight.max(1),
-            tx_window,
+            tx_window: AtomicU32::new(tx_window),
+            opened_window: tx_window,
+            window_was_full: AtomicBool::new(false),
+            grown_at: AtomicU64::new(0),
             // Implicit initial window: the sender starts with full
             // credit so the first send doesn't eat a handshake round
             // trip.
@@ -3358,7 +3472,11 @@ impl StreamState {
             credit_grants_sent: AtomicU64::new(0),
             rx_credit: RxCreditState::new(tx_window),
             epoch,
-            inorder: parking_lot::Mutex::new(InOrderBuffer::default()),
+            // A window of `0` disables backpressure, not the hold: one full
+            // packet can always be held.
+            inorder: parking_lot::Mutex::new(InOrderBuffer::new(
+                (tx_window as usize).max(crate::protocol::MAX_PACKET_SIZE),
+            )),
         }
     }
 
@@ -3400,12 +3518,13 @@ impl StreamState {
         // A receiver that kept its stream then reports a total including
         // the predecessor's bytes, which the sent-watermark clamp bounds to
         // a one-time overshoot of less than one packet.
-        if self.tx_window == 0 || tail.max_consumed_seen <= crate::protocol::MAX_PACKET_SIZE as u64
+        if self.opened_window == 0
+            || tail.max_consumed_seen <= crate::protocol::MAX_PACKET_SIZE as u64
         {
             return false;
         }
         let in_flight = tail.tx_bytes_sent.saturating_sub(tail.max_consumed_seen);
-        let open = u64::from(self.tx_window).saturating_sub(in_flight);
+        let open = u64::from(self.tx_window()).saturating_sub(in_flight);
         let credit = open.min(tail.max_consumed_seen - 1);
         self.tx_bytes_sent
             .store(tail.tx_bytes_sent, Ordering::Release);
@@ -3457,7 +3576,7 @@ impl StreamState {
                 // The predecessor's control debt is owed to a receiver
                 // that no longer exists; the fresh one never reports it.
                 self.overdraft.store(0, Ordering::Release);
-                let open = u64::from(self.tx_window).saturating_sub(own);
+                let open = u64::from(self.tx_window()).saturating_sub(own);
                 self.tx_credit_remaining
                     .store(open.min(u64::from(u32::MAX)) as u32, Ordering::Release);
             }
@@ -3608,8 +3727,10 @@ impl StreamState {
             Some(boundary) => boundary,
             None => guard.rx_resume_point().unwrap_or(0),
         };
-        let mut upgraded =
-            create_reliability_mode(true, ReliableStream::max_pending_for_window(self.tx_window));
+        let mut upgraded = create_reliability_mode(
+            true,
+            ReliableStream::max_pending_for_window(self.tx_window()),
+        );
         upgraded.resume_rx_at(boundary);
         if let Some(path) = &self.path {
             upgraded.join_path(path);
@@ -3669,30 +3790,15 @@ impl StreamState {
             .is_ok()
     }
 
-    /// Bytes of out-of-order frames this stream may hold at once.
-    ///
-    /// The receive window is the natural budget: it is the amount
-    /// this receiver has already told the sender it may have in
-    /// flight, so it is exactly the amount that can need holding.
-    /// A window of `0` disables backpressure rather than the hold,
-    /// so the floor keeps at least one maximum-size packet holdable
-    /// — otherwise the first reordered arrival on such a stream
-    /// would be refused forever.
-    #[inline]
-    fn reorder_budget(&self) -> usize {
-        (self.tx_window as usize).max(crate::protocol::MAX_PACKET_SIZE)
-    }
-
     /// Whether a `bytes`-long frame can be held without exceeding
-    /// this stream's reorder budget.
+    /// this stream's own window and what the session's pool has left.
     ///
     /// Asked BEFORE the sequence is offered to the reliability mode:
     /// a sequence that is accepted is recorded as received and
     /// SACKed, and the sender then stops owning it.
     #[inline]
     pub fn has_reorder_room(&self, bytes: usize) -> bool {
-        let buffer = self.inorder.lock();
-        buffer.held.is_empty() || buffer.bytes.saturating_add(bytes) <= self.reorder_budget()
+        self.inorder.lock().has_room(bytes)
     }
 
     /// Hold one out-of-order arrival until the sequences before it
@@ -3703,17 +3809,7 @@ impl StreamState {
     /// Prefer [`NetSession::hold_in_order_frame`], which keeps the
     /// session's release fast path in step.
     pub fn hold_out_of_order(&self, seq: u64, frame: HeldFrame) -> bool {
-        let mut buffer = self.inorder.lock();
-        let bytes = frame.decrypted.len();
-        let replaced = buffer.held.insert(seq, frame);
-        buffer.bytes = buffer.bytes.saturating_add(bytes);
-        match replaced {
-            Some(previous) => {
-                buffer.bytes = buffer.bytes.saturating_sub(previous.decrypted.len());
-                false
-            }
-            None => true,
-        }
+        self.inorder.lock().insert(seq, frame)
     }
 
     /// Take the lowest held frame whose sequence is now covered —
@@ -3729,9 +3825,7 @@ impl StreamState {
         if seq >= next_expected {
             return None;
         }
-        let frame = buffer.held.remove(&seq)?;
-        buffer.bytes = buffer.bytes.saturating_sub(frame.decrypted.len());
-        Some(frame)
+        buffer.remove(seq)
     }
 
     /// How many out-of-order arrivals this stream is holding.
@@ -3745,11 +3839,7 @@ impl StreamState {
     /// in front of these frames are never arriving and releasing
     /// them would be delivery out of order.
     pub fn clear_in_order_hold(&self) -> usize {
-        let mut buffer = self.inorder.lock();
-        let dropped = buffer.held.len();
-        buffer.held.clear();
-        buffer.bytes = 0;
-        dropped
+        self.inorder.lock().clear()
     }
 
     /// Fair-scheduler weight for this stream.
@@ -3771,7 +3861,44 @@ impl StreamState {
     /// — backpressure is disabled for this stream (v1 escape hatch).
     #[inline]
     pub fn tx_window(&self) -> u32 {
-        self.tx_window
+        self.tx_window.load(Ordering::Acquire)
+    }
+
+    /// Whether [`Self::grow_tx_window`] would help: the window has been what
+    /// held a send back, for a whole round trip since it last grew.
+    ///
+    /// Only a reliable stream with the default window. A refusal for a full
+    /// window means that the session's congestion window had room, which is
+    /// asked first, so losses need no further look here.
+    pub fn wants_larger_window(&self) -> bool {
+        self.window_was_full.load(Ordering::Relaxed)
+            && self.opened_window == DEFAULT_STREAM_WINDOW_BYTES
+            && self.tx_window() < LARGEST_STREAM_WINDOW_BYTES
+            && self.tx_promoted()
+            && self.max_consumed_seen() >= self.grown_at.load(Ordering::Relaxed)
+    }
+
+    /// Double the send window, up to [`LARGEST_STREAM_WINDOW_BYTES`], if
+    /// [`Self::wants_larger_window`]. Only for a peer that makes room for
+    /// what may then arrive behind a lost packet
+    /// ([`NetSession::peer_takes_larger_windows`]): one that does not refuses
+    /// it, and it has to be sent again.
+    pub fn grow_tx_window(&self) {
+        let mut mode = self.reliability.lock();
+        if !self.wants_larger_window() {
+            return;
+        }
+        let window = self.tx_window();
+        let larger = window.saturating_mul(2).min(LARGEST_STREAM_WINDOW_BYTES);
+        mode.grow_retransmit_window(ReliableStream::max_pending_for_window(larger));
+        self.window_was_full.store(false, Ordering::Relaxed);
+        self.grown_at.store(self.tx_bytes_sent(), Ordering::Relaxed);
+        // The window before the credit, which a grant cuts to the window.
+        self.tx_window.store(larger, Ordering::Release);
+        let more = larger - window;
+        let paid = self.retire_overdraft(u64::from(more)) as u32;
+        self.tx_credit_remaining
+            .fetch_add(more - paid, Ordering::AcqRel);
     }
 
     /// Note that a sender waited for this stream's full window in vain, so
@@ -3832,7 +3959,7 @@ impl StreamState {
     /// `tx_window == 0` disables the check; all requests admit and
     /// the counter is not touched.
     pub fn try_acquire_tx_credit(&self, bytes: u32) -> bool {
-        if self.tx_window == 0 {
+        if self.opened_window == 0 {
             return true;
         }
         loop {
@@ -3848,6 +3975,7 @@ impl StreamState {
                     continue;
                 }
                 self.backpressure_events.fetch_add(1, Ordering::Relaxed);
+                self.window_was_full.store(true, Ordering::Relaxed);
                 return false;
             }
             if self
@@ -3909,7 +4037,7 @@ impl StreamState {
     /// Same publication order as `try_acquire_tx_credit`: remaining
     /// first, then the watermark.
     pub fn note_tx_bytes_sent(&self, bytes: u32) {
-        if self.tx_window == 0 {
+        if self.opened_window == 0 {
             return;
         }
         // `update` returns the PREVIOUS value, so `prev` is always
@@ -3949,7 +4077,7 @@ impl StreamState {
     /// double-credit this whole ledger exists to prevent. The
     /// distinction is admission, not delivery.
     pub fn refund_control_debit(&self, bytes: u32) {
-        if self.tx_window == 0 {
+        if self.opened_window == 0 {
             return;
         }
         let paid = self.retire_overdraft(bytes as u64) as u32;
@@ -3991,7 +4119,7 @@ impl StreamState {
     /// refunding those bytes back to a `tx_window` ceiling would
     /// strand legitimately-granted credit.
     pub fn refund_tx_credit(&self, bytes: u32) {
-        if self.tx_window == 0 {
+        if self.opened_window == 0 {
             return;
         }
         self.tx_credit_remaining
@@ -4073,7 +4201,7 @@ impl StreamState {
     /// the `u64` delta, then narrow what survives.
     pub fn apply_authoritative_grant(&self, total_consumed: u64) {
         self.credit_grants_received.fetch_add(1, Ordering::Relaxed);
-        if self.tx_window == 0 {
+        if self.opened_window == 0 {
             return;
         }
         // The receiver never counts bytes this sender wrote off as
@@ -4176,7 +4304,7 @@ impl StreamState {
         if credit_add == 0 {
             return delta;
         }
-        let window = self.tx_window;
+        let window = self.tx_window();
         self.tx_credit_remaining
             .update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 v.saturating_add(credit_add).min(window)
@@ -4266,7 +4394,7 @@ impl StreamState {
     /// Never on a reliable stream: retransmission delivers its bytes,
     /// so they are never lost for good.
     fn reclaim_lost_fire_and_forget_credit(&self, now: Instant) -> u64 {
-        if self.tx_window == 0 || self.reliable_mode() {
+        if self.opened_window == 0 || self.reliable_mode() {
             return 0;
         }
         let Some(mut checkpoint) = self.tx_reclaim_checkpoint.try_lock() else {
@@ -4768,33 +4896,127 @@ mod tests {
         assert_eq!(st.tx_credit_remaining(), 1000, "stale grant ignored");
     }
 
-    /// Review HORIZON: a stream is built from ONE `tx_window` that sizes
-    /// BOTH the sender retransmit window (`max_pending`) AND the
-    /// receiver reorder-acceptance horizon — [`Self::new_full_with_epoch`]
-    /// feeds `tx_window` through [`ReliableStream::max_pending_for_window`],
-    /// and `reorder_horizon` re-clamps that same value. This pins the
-    /// exact acceptance boundary against the tx-window-derived budget,
-    /// so that giving the receiver an INDEPENDENT rx window later fails
-    /// HERE (a deliberate update) instead of silently shifting reorder
-    /// acceptance / memory semantics.
+    /// Review HORIZON: how far ahead of a gap a receiver accepts does not
+    /// depend on its own window, which says nothing about the sender's: a
+    /// default one grows. A larger one of its own counts.
     #[test]
-    fn reorder_horizon_shares_the_tx_window_budget() {
-        for tx_window in [0u32, 4096, 1 << 16, 1 << 24, u32::MAX] {
-            let expected_horizon = (ReliableStream::max_pending_for_window(tx_window) as u64)
-                .clamp(64, ReliableStream::MAX_REORDER_PACKETS);
+    fn the_reorder_horizon_covers_a_grown_window() {
+        for (tx_window, horizon) in [
+            (0u32, 2048),
+            (DEFAULT_STREAM_WINDOW_BYTES, 2048),
+            (1 << 22, 8192),
+            (u32::MAX, ReliableStream::MAX_REORDER_PACKETS),
+        ] {
             let st = StreamState::new_full(true, 1, tx_window);
             st.with_reliability(|r| {
                 assert!(r.on_receive(0)); // next_expected = 1
-                assert!(
-                    r.on_receive(1 + expected_horizon),
-                    "offset == horizon ({expected_horizon}) accepted (window={tx_window})"
-                );
-                assert!(
-                    !r.on_receive(1 + expected_horizon + 1),
-                    "offset horizon+1 rejected (window={tx_window})"
-                );
+                assert!(r.on_receive(1 + horizon), "window={tx_window}");
+                assert!(!r.on_receive(2 + horizon), "window={tx_window}");
             });
         }
+    }
+
+    /// A default window doubles once per round trip while it is what holds a
+    /// reliable stream back, and takes the retransmit window with it.
+    #[test]
+    fn a_default_window_grows_while_it_holds_the_stream_back() {
+        const KIB: u32 = 1024;
+        let (session, _) = admission_session(5, true, DEFAULT_STREAM_WINDOW_BYTES);
+        let state = || session.try_stream(5).unwrap();
+        let fill = |piece: u32| {
+            while state().try_acquire_tx_credit(piece) {}
+        };
+        drop(admit(&session, request(5, 1, 1, true)));
+        state().apply_authoritative_grant(0);
+        assert!(!state().wants_larger_window(), "nothing was refused");
+        fill(KIB);
+        for window in [128 * KIB, 256 * KIB, 512 * KIB, 1024 * KIB] {
+            assert!(state().wants_larger_window());
+            state().grow_tx_window();
+            assert_eq!(state().tx_window(), window);
+            assert_eq!(state().tx_credit_remaining(), window / 2);
+            let slots = state().with_reliability(|r| r.retransmit_headroom());
+            assert_eq!(slots, Some(window as usize / 512));
+            fill(KIB);
+            let sent = state().tx_bytes_sent();
+            state().apply_authoritative_grant(sent - u64::from(window / 2) - 1);
+            assert!(!state().wants_larger_window(), "not a round trip yet");
+            state().apply_authoritative_grant(sent);
+            fill(KIB);
+        }
+        assert!(!state().wants_larger_window(), "as large as they get");
+        session.open_stream_with(5, true, 1);
+        assert_eq!(state().tx_window(), 1024 * KIB, "a reopen changes nothing");
+    }
+
+    #[test]
+    fn a_chosen_window_and_a_fire_and_forget_one_stay() {
+        for (reliable, window) in [
+            (true, 32 * 1024),
+            (true, 128 * 1024),
+            (false, DEFAULT_STREAM_WINDOW_BYTES),
+        ] {
+            let (session, _) = admission_session(6, reliable, window);
+            drop(admit(&session, request(6, 1, 1, reliable)));
+            let state = session.try_stream(6).unwrap();
+            while state.try_acquire_tx_credit(1024) {}
+            state.apply_authoritative_grant(u64::from(window));
+            state.grow_tx_window();
+            assert_eq!(state.tx_window(), window);
+        }
+    }
+
+    fn held_frame(bytes: usize) -> HeldFrame {
+        let header = crate::protocol::NetHeader::new(
+            1,
+            1,
+            1,
+            [0; crate::protocol::NONCE_SIZE],
+            bytes as u16,
+            1,
+            PacketFlags::RELIABLE,
+        );
+        HeldFrame {
+            parsed: ParsedPacket {
+                header,
+                payload: Bytes::new(),
+                source: PeerAddr::Udp("127.0.0.1:1".parse().unwrap()),
+            },
+            decrypted: Bytes::from(vec![0; bytes]),
+        }
+    }
+
+    /// Beyond a window of its own, each stream holds up to 1 MiB from a pool
+    /// of the session, which gets it back however the hold ends.
+    #[test]
+    fn holds_beyond_the_window_share_a_pool() {
+        const PIECE: usize = 8 * 1024;
+        let session = admission_session(1, true, DEFAULT_STREAM_WINDOW_BYTES).0;
+        let hold = |id: u64| {
+            session.open_stream_with(id, true, 1);
+            let state = session.try_stream(id).unwrap();
+            let mut held = 0;
+            while state.has_reorder_room(PIECE) {
+                assert!(state.hold_out_of_order(held + 1, held_frame(PIECE)));
+                held += 1;
+            }
+            held as usize * PIECE
+        };
+        const MIB: usize = 1 << 20;
+        let own = DEFAULT_STREAM_WINDOW_BYTES as usize;
+        for id in 1..=4 {
+            assert_eq!(hold(id), MIB, "stream {id}");
+        }
+        assert_eq!(hold(5), own + 4 * own, "what the pool has left");
+        assert_eq!(hold(6), own, "a window of its own all the same");
+        session.try_stream(1).unwrap().clear_in_order_hold();
+        session.close_stream(2);
+        let state = session.try_stream(3).unwrap();
+        while state.take_in_order_below(u64::MAX).is_some() {}
+        drop(state);
+        session.close_stream(5);
+        let pooled = session.reorder_pool.load(Ordering::Relaxed);
+        assert_eq!(pooled, MIB - own, "only stream 4 has any");
     }
 
     /// Pin discovery-routing perf #108: the per-session NodeId

@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use net::adapter::net::behavior::capability::CapabilitySet;
 use net::adapter::net::dataforts::blob::{BlobAdapter, BlobRef, MeshBlobAdapter};
 use net::adapter::net::redex::Redex;
 use net::adapter::net::{EntityKeypair, MeshNode, MeshNodeConfig, SocketBufferConfig};
@@ -377,11 +378,10 @@ async fn slow_link(a: SocketAddr, b: SocketAddr, delay: Duration) -> (SocketAddr
     addrs
 }
 
-/// The holder keeps the transfer's whole window in flight, not the 64 KiB a
-/// stream gets by default: the request, arriving on the transfer's stream,
-/// opened it with that before the holder asked for more.
+/// The window of a transfer's stream grows while it is what holds the holder
+/// back, once the requester has said that it makes room for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_chunk_fetch_fills_its_window_on_a_slow_link() {
+async fn a_chunk_fetch_outgrows_the_default_window_on_a_slow_link() {
     const ONE_WAY: Duration = Duration::from_millis(10);
     let node_a = build_node().await;
     let node_b = build_node().await;
@@ -398,6 +398,18 @@ async fn a_chunk_fetch_fills_its_window_on_a_slow_link() {
     accept.await.unwrap().expect("accept");
     node_a.start();
     node_b.start();
+    node_b
+        .announce_capabilities(CapabilitySet::new())
+        .await
+        .expect("announce");
+    let heard = async {
+        while !node_a.test_capability_fold_has(b_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), heard)
+        .await
+        .expect("A hears B's announcement");
 
     let adapter_a = Arc::new(MeshBlobAdapter::new("a", Arc::new(Redex::new())));
     node_a.serve_blob_transfer(adapter_a.clone());
@@ -417,7 +429,7 @@ async fn a_chunk_fetch_fills_its_window_on_a_slow_link() {
         round_trip = round_trip.min(fetch(vec![n; 100]).await);
     }
     let elapsed = fetch(payload(1024 * 1024)).await;
-    // 17 windows of 64 KiB, or 5 of 256.
+    // 17 windows of 64 KiB, or 5 that double each time.
     let round_trips = elapsed.as_secs_f64() / round_trip.as_secs_f64();
     assert!(
         round_trips < 11.0,

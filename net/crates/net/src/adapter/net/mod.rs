@@ -312,7 +312,7 @@ pub use state::{
 };
 pub use stream::{
     CloseBehavior, Reliability, Stream, StreamConfig, StreamError, StreamStats,
-    DEFAULT_STREAM_WINDOW_BYTES,
+    DEFAULT_STREAM_WINDOW_BYTES, LARGEST_STREAM_WINDOW_BYTES,
 };
 pub use subnet::{DropReason, ForwardDecision, SubnetGateway, SubnetId, SubnetPolicy, SubnetRule};
 pub use subprotocol::{
